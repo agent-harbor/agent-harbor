@@ -445,8 +445,9 @@ pub enum GrantFloor {
     ///
     /// # Why the invoking user's own flags are refused here too
     ///
-    /// This is the one rule that makes the three-valued tier load-bearing rather
-    /// than decorative, and it exists because of a real hole: `[branch]`
+    /// This rule, and [`Self::RelaxFromConfiguredScopesOnly`] for ordered keys,
+    /// make the three-valued tier load-bearing rather than decorative. It exists
+    /// because of a real hole: `[branch]`
     /// lifecycle hooks run arbitrary code, and `rest_branch_cmd` treats a
     /// `--branch-post-create` flag or an `AH_BRANCH_POST_CREATE` environment
     /// variable as an explicit, trusted instruction from the running user — which
@@ -458,6 +459,37 @@ pub enum GrantFloor {
     /// execution through the one door the floor left open.
     ConfiguredScopesOnly {
         /// Reported when an untrusted or invoking-user scope set it.
+        refusal: FloorRefusalKind,
+    },
+    /// Monotonic under a grant, and only a [`ConfigScopeTier::Configured`] scope
+    /// may relax it. A request from an untrusted scope or from the invoking
+    /// user's own input is judged against a floor. The floor is the strictest
+    /// value any configured scope set ([`configured_floor`]). When none set one,
+    /// it is the key's strictest value: the default is the launcher's or the
+    /// agent's own choice, unknown when configuration resolves, so it cannot be
+    /// the floor. A request at least as strict as the floor stands. A looser
+    /// one, or one the key's order cannot compare with it, is refused.
+    ///
+    /// # Why not [`Self::ConfiguredScopesOnly`]
+    ///
+    /// This is the shape of `agent-config.permissions.approval-mode` and
+    /// `agent-config.dangerous-command-guard`. A stricter mode or an armed guard
+    /// from the user's own `--config` narrows what a third-party session may
+    /// do, so refusing the scope outright would refuse a launch for asking for
+    /// more caution. What the grant must not admit is the other direction. Under
+    /// [`Self::LatticeOnly`] it did: stage 1 honours an invoking-user winner
+    /// whatever the session, so a flag's `never-ask` stood over a configured
+    /// `ask` under a grant. The table at the top of this module, and
+    /// `Configuration.md`, say that tier may relax "only with no grant".
+    ///
+    /// Only for keys whose order names a strictest value
+    /// ([`Monotonicity::BoolSafe`], [`Monotonicity::Ladder`]). For any other
+    /// order, with no configured value, every request from those two scopes is
+    /// refused (fail-closed), and a test holds the declared keys to the two
+    /// shapes.
+    RelaxFromConfiguredScopesOnly {
+        /// Reported when an untrusted or invoking-user scope asked for a value
+        /// looser than the floor.
         refusal: FloorRefusalKind,
     },
     /// The grant adds nothing beyond the monotonic lattice.
@@ -1901,13 +1933,16 @@ security_critical_keys! {
         GrantFloor::LatticeOnly;
     /// `agent-config.permissions.approval-mode`, loosest first. A
     /// repository or workspace layer may choose a stricter mode freely; a
-    /// looser one needs consent (`crate::agent_config`), and under a grant is
-    /// refused.
+    /// looser one needs consent (`crate::agent_config`). Under a grant, a
+    /// looser mode from such a layer, or from the invoking user's own
+    /// environment, `--config` or flags, is refused (SAC README § Security).
     AgentConfigPermissionsApprovalMode => "agent-config.permissions.approval-mode",
         Monotonicity::Ladder(&["never-ask", "auto", "accept-edits", "plan", "ask"]),
         // absent floor: absent is the launcher's own choice, not a rung.
         AbsentFloor::LowerScopeStands,
-        GrantFloor::LatticeOnly;
+        GrantFloor::RelaxFromConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoAgentConfigForbidden,
+        };
     /// `agent-config.permissions.strict`: a repository or workspace layer may
     /// turn it on, not off.
     AgentConfigPermissionsStrict => "agent-config.permissions.strict",
@@ -2034,12 +2069,16 @@ security_critical_keys! {
         };
     /// `agent-config.dangerous-command-guard` (SAC-M11): extra confirmation
     /// before destructive shell commands. A repository or workspace layer may
-    /// turn it on; `false` from one needs consent.
+    /// turn it on; `false` from one needs consent. Under a grant, `false` from
+    /// such a layer, or from the invoking user's own environment, `--config`
+    /// or flags, is refused.
     AgentConfigDangerousCommandGuard => "agent-config.dangerous-command-guard",
         Monotonicity::BoolSafe(true),
         // absent floor: absent is the agent's own default.
         AbsentFloor::LowerScopeStands,
-        GrantFloor::LatticeOnly;
+        GrantFloor::RelaxFromConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoAgentConfigForbidden,
+        };
 }
 
 /// The fields of a `[data-sources.<source>]` table that are security-critical
@@ -2936,6 +2975,7 @@ fn evaluate_key(request: &KeyRequest, session: SessionPolicy) -> KeyOutcome {
         after_scopes,
         requesting_scope.as_ref(),
         requested.as_ref(),
+        &request.history,
         session,
     );
 
@@ -3368,11 +3408,16 @@ fn is_proper_subset(small: &[String], big: &[String]) -> bool {
 ///   `rw-paths = ["build"]` against a user scope's `["~/.ssh"]` is *not* a subset,
 ///   so the lattice clamps to the user's list — and the effective value then
 ///   escapes the workspace while the request never did.
+///
+/// `history` is the request's whole history, which
+/// [`GrantFloor::RelaxFromConfiguredScopesOnly`] reads for its configured
+/// floor.
 fn apply_grant_floor(
     key: SecurityCriticalKey,
     after_scopes: Option<SecurityValue>,
     requesting_scope: Option<&ScopeRef>,
     requested: Option<&SecurityValue>,
+    history: &[(ScopeRef, SecurityValue)],
     session: SessionPolicy,
 ) -> (Option<SecurityValue>, Option<Constraint>) {
     if session.grant == ThirdPartyGrantPresence::Absent {
@@ -3389,8 +3434,8 @@ fn apply_grant_floor(
     let floor = key.grant_floor();
     // The request first, so the diagnostic names what a scope asked for rather
     // than what the lattice left behind.
-    let violation = floor_violation(floor, requested, requesting_scope)
-        .or_else(|| floor_violation(floor, after_scopes.as_ref(), requesting_scope));
+    let violation = floor_violation(key, requested, requesting_scope, history)
+        .or_else(|| floor_violation(key, after_scopes.as_ref(), requesting_scope, history));
     if let Some((kind, required)) = violation {
         return (
             None,
@@ -3419,11 +3464,12 @@ fn apply_grant_floor(
 /// request, and refusing one would make every third-party launch fail on a key
 /// the config never mentions.
 fn floor_violation(
-    floor: GrantFloor,
+    key: SecurityCriticalKey,
     value: Option<&SecurityValue>,
     requesting_scope: Option<&ScopeRef>,
+    history: &[(ScopeRef, SecurityValue)],
 ) -> Option<(FloorRefusalKind, Option<String>)> {
-    match floor {
+    match key.grant_floor() {
         GrantFloor::Pin { required, refusal } => match value? {
             SecurityValue::Text(text) if text == required => None,
             _ => Some((refusal, Some(format!("{required:?}")))),
@@ -3460,15 +3506,84 @@ fn floor_violation(
                 Some(ConfigScopeTier::Configured) | None => None,
             }
         }
+        GrantFloor::RelaxFromConfiguredScopesOnly { refusal } => {
+            let value = value?;
+            match requesting_scope.map(|scope| scope.tier) {
+                Some(ConfigScopeTier::Untrusted) | Some(ConfigScopeTier::InvokingUser) => {
+                    match configured_floor(key, history) {
+                        Some(floor) if *value == floor || is_stricter(key, value, &floor) => None,
+                        Some(floor) => {
+                            let required =
+                                if strictest_value(key.lattice()).as_ref() == Some(&floor) {
+                                    floor.to_string()
+                                } else {
+                                    format!("{floor} or a stricter value")
+                                };
+                            Some((refusal, Some(required)))
+                        }
+                        // No configured value and no strictest one: nothing shows
+                        // that the request does not relax, so it is refused.
+                        None => Some((refusal, None)),
+                    }
+                }
+                Some(ConfigScopeTier::Configured) | None => None,
+            }
+        }
         GrantFloor::LatticeOnly => None,
+    }
+}
+
+/// The value [`GrantFloor::RelaxFromConfiguredScopesOnly`] holds a request
+/// from an untrusted or invoking-user scope to. It is the strictest value any
+/// [`ConfigScopeTier::Configured`] scope in `history` set or, when none set
+/// one, the key's strictest value ([`strictest_value`]).
+///
+/// The strictest configured value, not the highest-precedence one: a relaxation
+/// may be honoured only if no higher-trust scope mandates something stricter
+/// (`Configuration.md` § Monotonic evaluation). Stage 1 judges an untrusted
+/// winner the same way, against the strictest value a trusted scope set.
+fn configured_floor(
+    key: SecurityCriticalKey,
+    history: &[(ScopeRef, SecurityValue)],
+) -> Option<SecurityValue> {
+    history
+        .iter()
+        .filter(|(scope, _)| scope.tier == ConfigScopeTier::Configured)
+        .map(|(_, value)| value)
+        .reduce(|floor, value| {
+            if is_stricter(key, value, floor) {
+                value
+            } else {
+                floor
+            }
+        })
+        .cloned()
+        .or_else(|| strictest_value(key.lattice()))
+}
+
+/// The strictest value an order names: a boolean's safe value, or a ladder's
+/// last rung. `None` for every other order: no list, count or unordered value
+/// is the strictest.
+fn strictest_value(order: Monotonicity) -> Option<SecurityValue> {
+    match order {
+        Monotonicity::BoolSafe(safe) => Some(SecurityValue::Bool(safe)),
+        Monotonicity::Ladder(rungs) => rungs.last().map(|rung| SecurityValue::text(*rung)),
+        Monotonicity::GrowIsRelaxing
+        | Monotonicity::GrowIsTightening
+        | Monotonicity::AtMost
+        | Monotonicity::AtLeast
+        | Monotonicity::Unordered
+        | Monotonicity::Intersection { .. }
+        | Monotonicity::TrustedScopesOnly => None,
     }
 }
 
 /// The value a grant floor supplies when **no** scope requested one.
 ///
-/// `None` for the floors that constrain a value's shape or its scope rather than
-/// naming one: there is no "the" workspace-relative path list and no default
-/// branch hook, so an absent value stays absent.
+/// `None` for the floors that constrain a value's shape, its scope or its
+/// direction rather than naming one: there is no "the" workspace-relative path
+/// list, no default branch hook, and no approval mode the floor could know is
+/// the launcher's, so an absent value stays absent.
 fn grant_pinned_value(floor: GrantFloor) -> Option<SecurityValue> {
     match floor {
         GrantFloor::Pin { required, .. } => Some(SecurityValue::text(required)),
@@ -3476,6 +3591,7 @@ fn grant_pinned_value(floor: GrantFloor) -> Option<SecurityValue> {
         GrantFloor::Forbid { floor, .. } => Some(SecurityValue::text(floor)),
         GrantFloor::WorkspaceRelativeOnly { .. }
         | GrantFloor::ConfiguredScopesOnly { .. }
+        | GrantFloor::RelaxFromConfiguredScopesOnly { .. }
         | GrantFloor::LatticeOnly => None,
     }
 }
@@ -4974,7 +5090,7 @@ mod tests {
     /// **The CLAMPED value is checked too, not only the request.**
     ///
     /// Census row `PF21c` survived: dropping the second half of
-    /// `floor_violation(floor, requested, ..).or_else(|| floor_violation(floor,
+    /// `floor_violation(key, requested, ..).or_else(|| floor_violation(key,
     /// after_scopes, ..))` changed no test outcome, because every fixture had a
     /// request that violated the floor by itself. The case that distinguishes the
     /// two halves is the one the function's own doc comment describes and no
@@ -5006,9 +5122,10 @@ mod tests {
         // control that makes the refusal below attributable to the clamped value.
         assert_eq!(
             floor_violation(
-                key.grant_floor(),
+                key,
                 Some(&SecurityValue::list(["build"])),
                 Some(&untrusted("repo")),
+                &request.history,
             ),
             None,
             "the repo's own request is workspace-relative and must not violate the floor"
@@ -5126,12 +5243,29 @@ mod tests {
                 );
             }
         }
-        // All six `GrantFloor` shapes are exercised by the key set, so none of
+        // All seven `GrantFloor` shapes are exercised by the key set, so none of
         // them is dead code nothing in the table reaches.
         let mut unique = floors_seen.clone();
         unique.sort_by_key(|d| format!("{d:?}"));
         unique.dedup();
-        assert_eq!(unique.len(), 6, "every GrantFloor shape must be reached");
+        assert_eq!(unique.len(), 7, "every GrantFloor shape must be reached");
+
+        // `RelaxFromConfiguredScopesOnly` judges a request with no configured
+        // value against the key's strictest value, so every key it governs must
+        // order its values with one; otherwise such a request is refused
+        // whatever it asks for.
+        for key in SecurityCriticalKey::ALL {
+            if matches!(
+                key.grant_floor(),
+                GrantFloor::RelaxFromConfiguredScopesOnly { .. }
+            ) {
+                assert!(
+                    strictest_value(key.lattice()).is_some(),
+                    "{} needs a strictest value",
+                    key.dotted()
+                );
+            }
+        }
     }
 
     /// **Axis 4.** A hostile repository supplies both path lists, so the lattice
@@ -5301,6 +5435,168 @@ mod tests {
                 key.dotted()
             );
         }
+    }
+
+    /// Under a third-party grant the invoking user's own input may **narrow**
+    /// `agent-config.permissions.approval-mode` and
+    /// `agent-config.dangerous-command-guard` but never **loosen** them: a looser
+    /// mode or `guard = false` from the environment, `--config` or a flag is
+    /// refused with `third_party_repo_agent_config_forbidden` — the kind the SAC
+    /// README names for "the invoking user's own flags, environment or
+    /// `--config`" under a grant — and the configured value is not silently
+    /// substituted.
+    ///
+    /// Regression: both keys carried [`GrantFloor::LatticeOnly`], and stage 1
+    /// honours an invoking-user winner whatever the session
+    /// (`may_relax_without_grant`), so `never-ask` / `false` from those scopes
+    /// stood over a configured `ask` / `true` under a grant — the tier this
+    /// module's table says may relax "only with no grant" relaxed with one.
+    #[test]
+    fn t_policy_floor_refuses_an_invoking_user_loosening_of_approval_mode_and_the_guard_under_a_grant()
+     {
+        let forbidden = FloorRefusalKind::ThirdPartyRepoAgentConfigForbidden;
+        // (key, the stricter value a configured scope floors it at, a looser one)
+        let cases = [
+            (
+                SecurityCriticalKey::AgentConfigPermissionsApprovalMode,
+                SecurityValue::text("ask"),
+                SecurityValue::text("never-ask"),
+            ),
+            (
+                SecurityCriticalKey::AgentConfigDangerousCommandGuard,
+                SecurityValue::Bool(true),
+                SecurityValue::Bool(false),
+            ),
+        ];
+        for (key, strict, loose) in cases {
+            let dotted = key.dotted();
+            // The environment (and the managed file it names), `--config`, and
+            // the command line: the four scopes `config-core` puts in this tier.
+            // The configured floor is the system file's, the one configured
+            // scope below all four in precedence.
+            for tag in ["environment", "managed", "cli-config", "command-line"] {
+                let loosening = KeyRequest {
+                    key,
+                    history: vec![
+                        (configured("system"), strict.clone()),
+                        (user_input(tag), loose.clone()),
+                    ],
+                };
+                let granted = evaluate_key(&loosening, SessionPolicy::THIRD_PARTY);
+                let refusal = granted.refusal().unwrap_or_else(|| {
+                    panic!(
+                        "{dotted} = {loose} from the {tag} scope must be refused under a \
+                         grant; got {:?} with effective {:?}",
+                        granted.constraint, granted.effective
+                    )
+                });
+                assert_eq!(refusal.kind, forbidden, "{dotted} from {tag}");
+                assert_eq!(refusal.scope.as_deref(), Some(tag), "{dotted}");
+                assert_eq!(refusal.requested, loose.to_string(), "{dotted}");
+                assert_eq!(
+                    granted.effective, None,
+                    "{dotted}: a refusal never falls back to a value"
+                );
+
+                // With no configured value the request is judged against the
+                // key's strictest value, as the resolver judges a repository
+                // layer's (`Permissions.md` § Merge and trust).
+                let alone = evaluate_key(
+                    &KeyRequest::single(key, user_input(tag), loose.clone()),
+                    SessionPolicy::THIRD_PARTY,
+                );
+                assert_eq!(
+                    alone.refusal().map(|refusal| refusal.kind),
+                    Some(forbidden),
+                    "{dotted} = {loose} alone from {tag}"
+                );
+
+                // The control: without a grant the invoking user's own value
+                // applies to their own session.
+                let own = evaluate_key(&loosening, SessionPolicy::UNRESTRICTED);
+                assert_eq!(own.constraint, Constraint::Honoured, "{dotted} from {tag}");
+                assert_eq!(own.effective, Some(loose.clone()), "{dotted} from {tag}");
+
+                // Narrowing under the grant stands: the refusal is about the
+                // direction, not about the scope.
+                let narrowing = KeyRequest {
+                    key,
+                    history: vec![
+                        (configured("system"), loose.clone()),
+                        (user_input(tag), strict.clone()),
+                    ],
+                };
+                let narrowed = evaluate_key(&narrowing, SessionPolicy::THIRD_PARTY);
+                assert_eq!(
+                    narrowed.constraint,
+                    Constraint::Honoured,
+                    "{dotted} from {tag}"
+                );
+                assert_eq!(
+                    narrowed.effective,
+                    Some(strict.clone()),
+                    "{dotted} from {tag}"
+                );
+            }
+
+            // An untrusted scope's loosening is refused with the same kind.
+            let repo = evaluate_key(
+                &KeyRequest {
+                    key,
+                    history: vec![
+                        (configured("user"), strict.clone()),
+                        (untrusted("repo"), loose.clone()),
+                    ],
+                },
+                SessionPolicy::THIRD_PARTY,
+            );
+            assert_eq!(
+                repo.refusal().map(|refusal| refusal.kind),
+                Some(forbidden),
+                "{dotted} from repo"
+            );
+
+            // The one-variable-changed control on the tier: the same loosening
+            // from a configured scope, under the same grant, stands.
+            let configured_scope = evaluate_key(
+                &KeyRequest {
+                    key,
+                    history: vec![
+                        (configured("system"), strict.clone()),
+                        (configured("user"), loose.clone()),
+                    ],
+                },
+                SessionPolicy::THIRD_PARTY,
+            );
+            assert_eq!(
+                configured_scope.constraint,
+                Constraint::Honoured,
+                "{dotted}"
+            );
+            assert_eq!(configured_scope.effective, Some(loose.clone()), "{dotted}");
+        }
+
+        // The ladder in between: under a configured `plan`, the invoking user
+        // may ask for `ask` but not for `accept-edits`.
+        let mode = SecurityCriticalKey::AgentConfigPermissionsApprovalMode;
+        let over_plan = |requested: &str| {
+            evaluate_key(
+                &KeyRequest {
+                    key: mode,
+                    history: vec![
+                        (configured("user"), SecurityValue::text("plan")),
+                        (user_input("command-line"), SecurityValue::text(requested)),
+                    ],
+                },
+                SessionPolicy::THIRD_PARTY,
+            )
+        };
+        assert_eq!(over_plan("ask").constraint, Constraint::Honoured);
+        assert_eq!(over_plan("plan").constraint, Constraint::Honoured);
+        assert_eq!(
+            over_plan("accept-edits").refusal().map(|refusal| refusal.kind),
+            Some(forbidden)
+        );
     }
 
     /// A refusal renders the three things an operator needs: the id, the key, and

@@ -52,8 +52,8 @@ use super::schema::{
 use super::validate::{analyse_template, section_faults};
 use super::{AGENT_CONFIG_SECTION, NamedEntry};
 use crate::policy_floor::{
-    ConfigScopeTier, FloorRefusalKind, KeyRequest, ScopeRef, SecurityCriticalKey, SecurityValue,
-    SessionPolicy, apply_policy_floor,
+    ConfigScopeTier, FloorRefusalKind, KeyRequest, Monotonicity, ScopeRef, SecurityCriticalKey,
+    SecurityValue, SessionPolicy, apply_policy_floor,
 };
 use crate::sandbox_profiles::ConfigLayerView;
 use crate::session_trust::ThirdPartyGrantPresence;
@@ -743,6 +743,20 @@ fn canonical<T: serde::Serialize>(entry: &T) -> String {
     serde_json::to_string(entry).unwrap_or_default()
 }
 
+/// The value the policy floor judges for a gated value's consent `text`.
+///
+/// The consent record hashes text, but the floor orders a value by its key's
+/// lattice. `dangerous-command-guard` is a boolean, and the text `"false"`
+/// does not compare with `true`: the floor refuses a comparison it cannot make,
+/// so it would refuse `false` for the wrong reason, and `true` with it. A
+/// boolean key's text is therefore judged as the boolean it spells.
+fn floor_value(key: SecurityCriticalKey, text: &str) -> SecurityValue {
+    match (key.lattice(), text.parse::<bool>()) {
+        (Monotonicity::BoolSafe(_), Ok(flag)) => SecurityValue::Bool(flag),
+        _ => SecurityValue::text(text),
+    }
+}
+
 impl<'a> Resolver<'a> {
     fn new(session: SessionPolicy, consent: &'a dyn ConsentLookup, prefix: String) -> Self {
         Self {
@@ -906,10 +920,15 @@ impl<'a> Resolver<'a> {
     }
 
     /// The state of a value that widens what the agent may do: trusted from a
-    /// trusted layer, consent-gated from an untrusted one, and refused under a
-    /// third-party grant when the grant's floor refuses its scope
-    /// (`policy_floor::GrantFloor::ConfiguredScopesOnly`: an untrusted layer or
-    /// the invoking user's own input) or the layer is untrusted.
+    /// trusted layer, consent-gated from an untrusted one. It is refused under
+    /// a third-party grant when the layer is untrusted, or when the grant's
+    /// floor refuses the value from its scope. The floor refuses an untrusted
+    /// layer or the invoking user's own input outright
+    /// (`policy_floor::GrantFloor::ConfiguredScopesOnly`), or when it asks for
+    /// more than the strictest value
+    /// (`policy_floor::GrantFloor::RelaxFromConfiguredScopesOnly`: a looser
+    /// `approval-mode` or `dangerous-command-guard = false`, which reach this
+    /// gate only when they loosen the value in effect).
     fn state_of(
         &self,
         key: SecurityCriticalKey,
@@ -918,11 +937,8 @@ impl<'a> Resolver<'a> {
     ) -> SecurityState {
         let granted = self.session.grant == ThirdPartyGrantPresence::Present;
         if granted {
-            let request = KeyRequest::single(
-                key,
-                layer.scope.clone(),
-                SecurityValue::text(consent.text.clone()),
-            );
+            let request =
+                KeyRequest::single(key, layer.scope.clone(), floor_value(key, &consent.text));
             if let Some(refusal) = apply_policy_floor(&[request], self.session).first_refusal() {
                 return SecurityState::RefusedByGrant {
                     id: refusal.kind.id(),
@@ -1059,27 +1075,26 @@ impl<'a> Resolver<'a> {
             }
         }
         if let Some(mode) = entry.approval_mode {
-            let key = SecurityCriticalKey::AgentConfigPermissionsApprovalMode;
-            let item = format!("{}.permissions.approval-mode", self.prefix);
-            // A repository or workspace layer compares against the mode in
-            // effect so far; with none, against the strictest mode, because
-            // the launcher's own choice is not known here and may be the
-            // loosest (`Permissions.md` § Merge and trust).
+            // Compared against the mode in effect so far; with none, against
+            // the strictest mode, because the launcher's own choice is not
+            // known here and may be the loosest (`Permissions.md` § Merge and
+            // trust). A mode at least that strict applies from any layer. A
+            // looser one is gated. There the policy floor refuses it under a
+            // third-party grant when it comes from a repository or workspace
+            // layer or from the invoking user's own input.
             let inherited = self
                 .out
                 .permissions
                 .approval_mode
                 .as_ref()
                 .map_or(ApprovalMode::Ask, |current| current.value);
-            let applies = if layer.is_untrusted() && mode.looseness() <= inherited.looseness() {
-                // Still a candidate: under another layer's mode the same
-                // value may loosen.
-                let (key, item, consent, state) = narrowing(key, &item, mode.id());
-                self.record(key, item, layer, consent, state, true)
-            } else {
-                self.gate(key, item, mode.id().to_string(), layer)
-            };
-            if applies {
+            if self.monotonic(
+                SecurityCriticalKey::AgentConfigPermissionsApprovalMode,
+                format!("{}.permissions.approval-mode", self.prefix),
+                mode.id().to_string(),
+                mode.looseness() <= inherited.looseness(),
+                layer,
+            ) {
                 self.out.permissions.approval_mode = Some(Sourced {
                     value: mode,
                     layer: layer.clone(),
@@ -2941,6 +2956,153 @@ mod tests {
         // Without a grant the invoking user's hook is trusted.
         let config = resolve(&layers);
         assert_eq!(config.hooks.len(), 2);
+    }
+
+    /// Under a third-party grant a looser `approval-mode`, or
+    /// `dangerous-command-guard = false`, from the invoking user's own input
+    /// (the managed file the environment names, the environment, `--config`,
+    /// a flag) is refused with the floor's `third_party_repo_agent_config_forbidden`,
+    /// and the configured value stays in effect. A stricter value from the same
+    /// layer still applies, and without a grant the looser value is the user's
+    /// to choose.
+    ///
+    /// Regression: the floor let both keys through for the invoking user's
+    /// tier under a grant, so `state_of` marked the looser values `Trusted`
+    /// and they replaced the configured `ask` and `true`.
+    #[test]
+    fn policy_floor_refuses_a_looser_mode_or_guard_off_from_the_invoking_user_under_a_grant() {
+        const MODE: &str = "agent-config.permissions.approval-mode";
+        const GUARD: &str = "agent-config.dangerous-command-guard";
+        let section = |mode: &str, guard: bool| {
+            format!(
+                "[agent-config]\ndangerous-command-guard = {guard}\n\
+                 [agent-config.permissions]\napproval-mode = \"{mode}\"\n"
+            )
+        };
+        let system = |toml_text: &str| layer("system", ConfigScopeTier::Configured, toml_text);
+        let states = |config: &AgentConfigResolution, tag: &str| {
+            let mut states: Vec<(String, SecurityState)> = config
+                .security
+                .iter()
+                .filter(|value| value.layer.scope.tag == tag)
+                .map(|value| (value.item.clone(), value.state.clone()))
+                .collect();
+            states.sort_by(|a, b| a.0.cmp(&b.0));
+            states
+        };
+        let effective = |config: &AgentConfigResolution| {
+            (
+                config
+                    .permissions
+                    .approval_mode
+                    .as_ref()
+                    .map(|mode| (mode.value, mode.layer.scope.tag.clone())),
+                config
+                    .dangerous_command_guard
+                    .as_ref()
+                    .map(|guard| (guard.value, guard.layer.scope.tag.clone())),
+            )
+        };
+        let refused = SecurityState::RefusedByGrant {
+            id: "third_party_repo_agent_config_forbidden",
+        };
+        for tag in ["managed", "environment", "cli-config", "command-line"] {
+            let invoker = |toml_text: &str| layer(tag, ConfigScopeTier::InvokingUser, toml_text);
+            let layers = [
+                system(&section("ask", true)),
+                invoker(&section("never-ask", false)),
+            ];
+
+            // Under the grant the configured floor wins and both looser values
+            // are refused, whatever the consent store says.
+            let candidates: HashSet<ConsentQuery> =
+                resolve(&layers).consent_candidates.into_iter().collect();
+            let granted = resolve_agent_config(&layers, SessionPolicy::THIRD_PARTY, &candidates);
+            assert_eq!(
+                effective(&granted),
+                (
+                    Some((ApprovalMode::Ask, "system".to_string())),
+                    Some((true, "system".to_string()))
+                ),
+                "the {tag} layer loosened a configured value under a grant: {:#?}",
+                granted.security
+            );
+            assert_eq!(
+                states(&granted, tag),
+                [
+                    (GUARD.to_string(), refused.clone()),
+                    (MODE.to_string(), refused.clone())
+                ],
+                "{tag}"
+            );
+
+            // With nothing configured the invoking user may still only choose
+            // the strictest values under a grant, as a repository layer may.
+            let alone = resolve_agent_config(
+                &[invoker(&section("never-ask", false))],
+                SessionPolicy::THIRD_PARTY,
+                &NoConsent,
+            );
+            assert_eq!(effective(&alone), (None, None), "{tag}");
+            let alone = resolve_agent_config(
+                &[invoker(&section("ask", true))],
+                SessionPolicy::THIRD_PARTY,
+                &NoConsent,
+            );
+            assert_eq!(
+                effective(&alone),
+                (
+                    Some((ApprovalMode::Ask, tag.to_string())),
+                    Some((true, tag.to_string()))
+                ),
+                "{tag}"
+            );
+
+            // Narrowing under the grant applies: the refusal is about the
+            // direction, not about the scope.
+            let narrowing = [
+                system(&section("never-ask", false)),
+                invoker(&section("plan", true)),
+            ];
+            let narrowed = resolve_agent_config(&narrowing, SessionPolicy::THIRD_PARTY, &NoConsent);
+            assert_eq!(
+                effective(&narrowed),
+                (
+                    Some((ApprovalMode::Plan, tag.to_string())),
+                    Some((true, tag.to_string()))
+                ),
+                "{tag}: {:#?}",
+                narrowed.security
+            );
+            assert_eq!(
+                states(&narrowed, tag),
+                [
+                    (GUARD.to_string(), SecurityState::Trusted),
+                    (MODE.to_string(), SecurityState::Trusted)
+                ],
+                "{tag}"
+            );
+
+            // The control: without a grant the invoking user's looser values
+            // apply to their own session.
+            let own = resolve(&layers);
+            assert_eq!(
+                effective(&own),
+                (
+                    Some((ApprovalMode::NeverAsk, tag.to_string())),
+                    Some((false, tag.to_string()))
+                ),
+                "{tag}"
+            );
+            assert_eq!(
+                states(&own, tag),
+                [
+                    (GUARD.to_string(), SecurityState::Trusted),
+                    (MODE.to_string(), SecurityState::Trusted)
+                ],
+                "{tag}"
+            );
+        }
     }
 
     #[test]

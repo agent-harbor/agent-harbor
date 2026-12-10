@@ -1,0 +1,138 @@
+#+TITLE: Under a third-party grant, the invoking user's environment, --config and flags loosen agent-config approval-mode and switch the dangerous-command guard off
+
+* Issue
+  :PROPERTIES:
+  :status: fixed (the floor and the agent-config resolver); the ah-cli paths under "Remaining" are open
+  :recorded: 2026-12-10
+  :resolved: 2026-12-10
+  :observed_in: agent-harbor agents @ 2c65104bc (reproduced by tests, not only by reading)
+  :area: crates/ah-config-types/src/policy_floor.rs (=SecurityCriticalKey::AgentConfigPermissionsApprovalMode=, =AgentConfigDangerousCommandGuard=, =apply_scope_floor=, =apply_grant_floor=); crates/ah-config-types/src/agent_config/resolve.rs (=Resolver::state_of=, =Resolver::apply_permissions=)
+  :spec: specs/Configuration.md § Security-critical keys and the monotonic policy floor; specs/Shared-Agent-Configuration/README.md § Security; specs/Shared-Agent-Configuration/Permissions.md § Merge and trust
+  :kind: differs
+  :severity: high
+  :security: true
+  :source: audit-ah-sac (code reading): ledger row "Permissions l.54-58: looser approval-mode under a third-party grant" in docs/audits/2026-12-10-spec-impl-audit-ah-sac.md, branch audit/collect-1210-3 @ 3711f68002. The row says "filed by part 1"; no such record was on any audit branch, so this is the record.
+  :END:
+
+* Observed
+
+  =policy_floor.rs= puts the invoking user's own input (the environment and the managed file it
+  names, =--config=, flags: =ConfigScopeTier::InvokingUser=) in the tier that "may relax only with
+  no grant". For =agent-config.permissions.approval-mode= and =agent-config.dangerous-command-guard=
+  it relaxed under a grant too:
+
+  - Both keys carried =GrantFloor::LatticeOnly=, so the grant stage added nothing.
+  - Stage 1 (=apply_scope_floor=) honours an invoking-user winner outright
+    (=may_relax_without_grant=), whatever the session.
+  - The resolver's =state_of= asks the floor first. When the floor did not refuse, it marked an
+    invoking-user value =Trusted=, under a grant as without one.
+
+  Three tests reproduce it on =agents= @ 2c65104bc, without the fix (=cargo test -p
+  ah-config-types --no-fail-fast policy_floor=, exit 101). At the floor:
+
+  #+begin_example
+  agent-config.permissions.approval-mode = "never-ask" from the environment scope must be refused
+  under a grant; got Honoured with effective Some(Text("never-ask"))
+  #+end_example
+
+  Through =config-core='s loader: a system file sets =approval-mode = "ask"= and
+  =dangerous-command-guard = true=, and the managed file sets the looser values. With a grant in
+  force, the resolution was:
+
+  #+begin_example
+  assertion `left == right` failed: the managed layer loosened the system file's values under a grant
+    left: (Some((NeverAsk, "managed")), Some((false, "managed")))
+   right: (Some((Ask, "system")), Some((true, "system")))
+  #+end_example
+
+  At launch, the managed file (=AH_MANAGED_CONFIG=, or =<system dir>/users/<account>.toml=) is
+  the invoking user's live route into =[agent-config]=. The launch loads no =--config= or flag layer
+  for the section (=agent_config_launch.rs:610=). =AH_*= variables cannot spell a nested key
+  (=config-core= =env_overlay= splits on no separator). =--config= reaches =ah config --explain=,
+  =--explain-security= and =ah agent-config preview=.
+
+* Expected
+
+  - =Configuration.md=: "The invoking user's own input (=ENV=, =--config=, flags) may relax for
+    their own session but *not* under a third-party grant".
+  - The SAC README, § Security: "Under a third-party grant the floor treats them as it treats
+    =branch.post-create=: a value from a repository or workspace layer, or from the invoking user's
+    own flags, environment or =--config=, is refused (... =third_party_repo_agent_config_forbidden=
+    for the rest), and consent cannot admit it". The table of those values includes "a looser
+    =approval-mode=".
+  - =FloorRefusalKind::ThirdPartyRepoAgentConfigForbidden='s own doc names "a looser approval mode
+    ... from the invoking user's own input, under a grant".
+  - A narrowing (a stricter mode, the guard on) applies from any layer (README, Permissions.md).
+
+* Fix
+
+  - =policy_floor.rs=: a new grant rule, =GrantFloor::RelaxFromConfiguredScopesOnly=, for both
+    keys, with the existing refusal kind =third_party_repo_agent_config_forbidden=.
+    - Under a grant, a request from an untrusted scope or from the invoking user's input must be at
+      least as strict as the strictest value a configured scope set. With none, it must be at least
+      as strict as the key's strictest value (=ask=, =true=), as =Permissions.md= compares a
+      repository layer's mode with =ask=.
+    - A stricter request stands. A looser one is refused, never clamped.
+    - A configured scope may still relax, and without a grant nothing changes.
+    - =ConfiguredScopesOnly= was not used: it refuses the scope outright, so it would refuse a
+      user's own =approval-mode = "ask"= under a grant.
+  - =resolve.rs=:
+    - =approval-mode= goes through =Resolver::monotonic=, as the guard already did, for every
+      layer. A mode at least as strict as the one in effect applies from any layer. A looser one is
+      gated, where the floor refuses it.
+    - The guard reaches the floor as a boolean (=floor_value=). Before, it was the text ="false"=,
+      which the floor cannot order against =true=.
+  - =ah-cli='s launch gate and =--explain-security= read the floor (=security_floor::
+    key_requests_from_provenance= sweeps every key), so they refuse with the same id with no
+    =ah-cli= change.
+
+* Verification
+
+  - The three tests, red without the fix and green with it:
+    - =policy_floor::tests::t_policy_floor_refuses_an_invoking_user_loosening_of_approval_mode_and_the_guard_under_a_grant=
+      covers the environment, managed, cli-config and command-line scopes, the no-configured-value
+      case, the no-grant control, narrowing, an untrusted scope, and a configured scope relaxing
+      under a grant.
+    - =agent_config::resolve::tests::policy_floor_refuses_a_looser_mode_or_guard_off_from_the_invoking_user_under_a_grant=
+    - =tests/agent_config_sac_m1.rs::policy_floor_refuses_the_invoking_users_looser_mode_and_guard_off_under_a_grant=
+      goes through =config-core='s loader, with the managed file, an =Env= layer, a =--config=
+      file and a flag layer.
+  - Falsifying mutation: in =floor_violation='s =RelaxFromConfiguredScopesOnly= arm, let
+    =ConfigScopeTier::InvokingUser= through like =Configured=. All three tests turn red.
+  - =cargo test -p ah-config-types policy_floor= and the whole crate pass with the fix.
+
+* Remaining (ah-cli and ah-agents; not changed here)
+
+  These paths loosen agent approval without reaching the floor, so the fix above cannot see them.
+  They were read at =agents= @ 2c65104bc, not run:
+  - =crates/ah-cli/src/agent/start.rs:15094= sets =config.unrestricted(true)= unconditionally
+    (marked TODO). The launch posture becomes Unattended, and the adapters add their bypass flags
+    (for example Claude's =--dangerously-skip-permissions=) unless a resolved =approval-mode=
+    replaces them. Under a grant with no configured mode, the default is approve-everything.
+  - The native bypass flags of =ah <agent>= (=--yolo=, =--dangerously-skip-permissions=, ...;
+    =crates/ah-cli/src/common_agent_flags.rs:780-817=) are refused under a grant only indirectly:
+    they imply the =disabled= sandbox profile, which the =sandbox.profile= pin refuses. The
+    pass-through parser (=crates/ah-agents/src/passthrough_args.rs=) treats only some spellings
+    after =--= as unattended. Approval spellings it does not list imply no profile, and pass
+    through with no grant check: Claude =--permission-mode acceptEdits=, Codex =-a never= or
+    =-c approval_policy=never=, Gemini =--approval-mode auto_edit=.
+  - =crates/ah-cli/src/server/in_vm_local_services.rs:778,787= hard-codes Codex
+    =--dangerously-bypass-approvals-and-sandbox= and Claude =--permission-mode bypassPermissions=.
+  - =--auto-answer permissions= / =AH_AUTO_ANSWER= (=crates/ah-cli/src/auto_answer.rs=) lets the
+    manager answer permission prompts. That file has no grant check.
+  - The launch reads no =--config= layer for =[agent-config]=, while =--explain= and preview do.
+    The report can show values the launch never applies.
+  - The provenance sweep matches only the dotted top-level keys. The per-agent forms
+    (=agent-config.agents.<agent>.permissions.approval-mode=) are judged by the resolver only.
+
+  Proposed: route each invoking-user approval spelling through the floor as an
+  =agent-config.permissions.approval-mode= request in the command-line scope, so a grant refuses it
+  with =third_party_repo_agent_config_forbidden=. Under a grant, do not default to the Unattended
+  posture.
+
+* Related
+
+  - The queued shielding-floor task (=ahsec-shield-thirdparty-grant-floor=) is the same tier gap
+    for =[secret-shielding]=. That key is not touched here.
+  - =issues/2026-12-10-a-repository-layer-can-switch-off-a-trusted-layers-hook-with-enabled-false-without-consent.org=
+    (audit/collect-1210-3): the same resolver, a different gap.

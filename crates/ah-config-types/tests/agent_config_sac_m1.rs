@@ -615,3 +615,148 @@ command = "./scripts/prime-cache.sh"
     assert_eq!(config.hooks[0].defined_by.scope.tag, "repo");
     assert_eq!(config.hooks[0].replaced[0].scope.tag, "user");
 }
+
+/// Under a third-party grant the invoking user's own input cannot loosen
+/// `agent-config.permissions.approval-mode` or switch
+/// `agent-config.dangerous-command-guard` off, through the real loader. That
+/// input is the managed file beside the system file, the environment,
+/// `--config` and the command line. Each such value is refused with
+/// `third_party_repo_agent_config_forbidden` (README § Security), and the system
+/// file's `ask` and `true` stay in effect. Without a grant each applies (the
+/// control). The system file holds the configured values because it is the one
+/// configured layer below all four: the managed file sits above it and below
+/// the user file.
+///
+/// The environment layer is injected at `Scope::Env`, the scope and tier
+/// `config-core` gives its `AH_*` overlay. The overlay itself cannot spell an
+/// `[agent-config]` key: it does not split variable names on a separator.
+#[test]
+fn policy_floor_refuses_the_invoking_users_looser_mode_and_guard_off_under_a_grant() {
+    let mut log = TestLog::new(
+        "policy_floor_refuses_the_invoking_users_looser_mode_and_guard_off_under_a_grant",
+    );
+    let floor = "[agent-config]\ndangerous-command-guard = true\n\
+                 [agent-config.permissions]\napproval-mode = \"ask\"\n";
+    let looser = "[agent-config]\ndangerous-command-guard = false\n\
+                  [agent-config.permissions]\napproval-mode = \"never-ask\"\n";
+    let looser_json = serde_json::json!({
+        "agent-config": {
+            "dangerous-command-guard": false,
+            "permissions": { "approval-mode": "never-ask" }
+        }
+    });
+
+    let with_floor = |cli_config: Option<&str>| {
+        let layers = Layers::new("", "", cli_config);
+        fs::write(&layers.paths.system, floor).expect("write the system file");
+        layers
+    };
+
+    // The managed file is the per-account file beside the (temporary) system
+    // file. `AH_MANAGED_CONFIG` would name another file, outside this test.
+    let managed = with_floor(None);
+    let (managed_path, source) =
+        config_core::paths::managed_config_path_with_source(&managed.paths.system)
+            .expect("a managed file path beside the system file");
+    assert_eq!(
+        source,
+        config_core::paths::ManagedConfigSource::PerAccountDefault,
+        "this test needs AH_MANAGED_CONFIG unset"
+    );
+    assert!(
+        managed_path.starts_with(managed._temp.path()),
+        "{}",
+        managed_path.display()
+    );
+    fs::create_dir_all(managed_path.parent().expect("parent")).expect("mkdir");
+    fs::write(&managed_path, looser).expect("write the managed file");
+
+    let plain = with_floor(None);
+    let cli_config = with_floor(Some(looser));
+    let cases: [(&str, Resolved); 4] = [
+        ("managed", managed.load()),
+        (
+            "environment",
+            config_core::load_all_with_injected(
+                &plain.paths,
+                None,
+                &[InjectedLayer::new(Scope::Env, looser_json.clone())],
+            )
+            .expect("loads"),
+        ),
+        ("cli-config", cli_config.load()),
+        (
+            "command-line",
+            load_all(&plain.paths, Some(&looser_json)).expect("loads"),
+        ),
+    ];
+
+    let effective = |config: &AgentConfigResolution| {
+        (
+            config
+                .permissions
+                .approval_mode
+                .as_ref()
+                .map(|mode| (mode.value, mode.layer.scope.tag.clone())),
+            config
+                .dangerous_command_guard
+                .as_ref()
+                .map(|guard| (guard.value, guard.layer.scope.tag.clone())),
+        )
+    };
+    let states = |config: &AgentConfigResolution, tag: &str| {
+        let mut states: Vec<(String, SecurityState)> = config
+            .security
+            .iter()
+            .filter(|value| value.layer.scope.tag == tag)
+            .map(|value| (value.item.clone(), value.state.clone()))
+            .collect();
+        states.sort_by(|a, b| a.0.cmp(&b.0));
+        states
+    };
+    let refused = SecurityState::RefusedByGrant {
+        id: "third_party_repo_agent_config_forbidden",
+    };
+    for (tag, resolved) in cases {
+        assert!(
+            resolved.layer_errors.is_empty(),
+            "{tag}: {:?}",
+            resolved.layer_errors
+        );
+        let granted = resolved.agent_config(SessionPolicy::THIRD_PARTY, &NoConsent);
+        log.record(&format!("{tag}: third-party grant"), &granted);
+        assert_eq!(
+            effective(&granted),
+            (
+                Some((ApprovalMode::Ask, "system".to_string())),
+                Some((true, "system".to_string()))
+            ),
+            "the {tag} layer loosened the system file's values under a grant"
+        );
+        assert_eq!(
+            states(&granted, tag),
+            [
+                (
+                    "agent-config.dangerous-command-guard".to_string(),
+                    refused.clone()
+                ),
+                (
+                    "agent-config.permissions.approval-mode".to_string(),
+                    refused.clone()
+                ),
+            ],
+            "{tag}"
+        );
+
+        let own = resolved.agent_config(SessionPolicy::UNRESTRICTED, &NoConsent);
+        log.record(&format!("{tag}: no grant"), &own);
+        assert_eq!(
+            effective(&own),
+            (
+                Some((ApprovalMode::NeverAsk, tag.to_string())),
+                Some((false, tag.to_string()))
+            ),
+            "{tag}: without a grant the invoking user's own values apply"
+        );
+    }
+}
