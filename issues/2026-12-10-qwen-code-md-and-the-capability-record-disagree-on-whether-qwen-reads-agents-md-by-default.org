@@ -1,7 +1,7 @@
 #+TITLE: Qwen-Code.md and the capability record disagree on whether Qwen reads AGENTS.md by default
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved -- qwen 0.23.4 measured reading AGENTS.md by default, so Qwen's instructions.agents-md record is supported with no form (crates/ah-scenario-format/src/agent_question/config_facet_records.rs: QWEN_AGENTS_MD_MEASURED; the Qwen goldens; Qwen-Code.md § Instruction files; Instructions-and-Rules.md § Delivery)
   :recorded: 2026-12-10
   :observed_in: agent-harbor agents 0abed1535a29 (read, not run)
   :area: =specs/3rd-Party-Agents/Qwen-Code.md= (§ Configuration, instructions); Qwen's =instructions.agents-md= facet in =crates/ah-scenario-format/src/agent_question/config_facet_records.rs=; =specs/Shared-Agent-Configuration/Instructions-and-Rules.md=

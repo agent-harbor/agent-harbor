@@ -2948,6 +2948,42 @@ mod tests {
         );
     }
 
+    /// Qwen Code reads the workspace's `AGENTS.md` with no `context.fileName`
+    /// setting: measured on qwen 0.23.4 on 2026-12-10, where a workspace
+    /// holding only `AGENTS.md` put its text in the first model request's
+    /// system prompt (`specs/3rd-Party-Agents/Qwen-Code.md` § Instruction
+    /// files). So its `instructions.agents-md` record is `supported` with no
+    /// native form, which means the agent reads the file itself, as Codex
+    /// and Goose do. Qwen Code's records are `Any`, so a version the
+    /// launcher could not read gets the same answer.
+    #[test]
+    fn qwen_reads_agents_md_by_default() {
+        use super::super::config_facet_records::INSTRUCTIONS_AGENTS_MD;
+
+        for version in [Some("0.23.4"), None] {
+            let facet = config_facet(AgentSoftware::Qwen, version, INSTRUCTIONS_AGENTS_MD);
+            assert_eq!(
+                facet.support,
+                ConfigSupport::Supported,
+                "{version:?}: {facet:?}"
+            );
+            assert_eq!(
+                facet.native_form, None,
+                "the agent reads AGENTS.md itself: {facet:?}"
+            );
+            assert!(
+                matches!(
+                    facet.basis,
+                    Some(Basis::Measured {
+                        version: "0.23.4",
+                        ..
+                    })
+                ),
+                "measured on qwen 0.23.4: {facet:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_key_without_a_record_is_unverified_in_every_agent() {
         for &agent in AgentSoftware::all() {

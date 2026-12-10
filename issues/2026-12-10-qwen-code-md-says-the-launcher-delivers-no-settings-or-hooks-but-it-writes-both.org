@@ -1,7 +1,7 @@
 #+TITLE: Qwen-Code.md says Agent Harbor's Qwen launcher delivers none of its configuration surfaces, but it writes settings and hooks
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved -- Qwen-Code.md § Configuration names what the launcher delivers (settings.json with tools.approvalMode, session settings, turn hooks, the hooks extension) and what it does not (skills, MCP), and § Hooks lists extensions
   :recorded: 2026-12-10
   :observed_in: agent-harbor agents 0abed1535a29 (read, not run)
   :area: =specs/3rd-Party-Agents/Qwen-Code.md= (§ Configuration preamble, § Hooks); =crates/ah-agents/src/qwen.rs=; =crates/ah-agents/src/agent_config/hooks/=

@@ -677,9 +677,13 @@ fn sac_m3_instructions_fall_back_to_the_first_turn() {
 /// of support). A record that does not deliver gets an `unsupported` line
 /// with the record's own reason, for the default `true` as well as an
 /// explicit one; a record that delivers never gets an `unsupported` line.
-/// Qwen Code is the case this guards: its record said `supported` while the
-/// launcher, having no settings document of the session's own, reported it
-/// `unsupported` on every launch.
+/// Qwen Code is the case this was written for: its record once said
+/// `supported` with a `context.fileName` form while the launcher, having no
+/// settings document of the session's own, reported it `unsupported` on every
+/// launch. Qwen Code reads `AGENTS.md` by default (measured on qwen 0.23.4,
+/// `specs/3rd-Party-Agents/Qwen-Code.md` § Instruction files), so its record
+/// is now `supported` with no form. Nothing is delivered for it, the default
+/// gets no line and an explicit `true` is `delivered`.
 #[test]
 fn sac_m3_agents_md_report_agrees_with_the_facet() {
     use ah_scenario_format::agent_question::config_facet::ConfigSupport;
@@ -745,10 +749,23 @@ fn sac_m3_agents_md_report_agrees_with_the_facet() {
         .find(|(agent, _)| *agent == AgentSoftware::Qwen)
         .and_then(|(_, version)| *version)
         .map(str::to_string);
-    let qwen = TargetAgent::new(AgentSoftware::Qwen, qwen_version).facet(INSTRUCTIONS_AGENTS_MD);
+    let qwen =
+        TargetAgent::new(AgentSoftware::Qwen, qwen_version.clone()).facet(INSTRUCTIONS_AGENTS_MD);
     assert!(
-        matches!(qwen.support, ConfigSupport::Unsupported(_)),
-        "Qwen Code's agents-md record matches what the launcher can deliver: {qwen:?}"
+        qwen.support == ConfigSupport::Supported && qwen.native_form.is_none(),
+        "Qwen Code reads AGENTS.md itself, so its record is supported with no form: {qwen:?}"
+    );
+    let explicit = resolve_user(
+        "[agent-config.instructions]\ntext = \"Answer in English.\"\nagents-md = true\n",
+    );
+    let launch = Launch::new(true, &tracked);
+    let planned = launch.plan(&explicit, AgentSoftware::Qwen, qwen_version.as_deref());
+    let agents_md = line(&planned, "setting", "instructions.agents-md");
+    log.record("Qwen Code, explicit agents-md = true", agents_md);
+    assert_eq!(agents_md.result, ReportResult::Delivered, "{agents_md:?}");
+    assert_eq!(
+        agents_md.detail, "the agent reads the workspace's AGENTS.md itself",
+        "{agents_md:?}"
     );
 }
 

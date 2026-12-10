@@ -345,7 +345,7 @@ fn sac_m7_session_settings_golden_per_agent() {
         // The instructions emitter (SAC-M3) runs in the same plan: the
         // default `agents-md = true` gives a line wherever it delivers
         // something or cannot be delivered (Gemini CLI's workspace
-        // settings, Qwen Code's `unsupported`). Every other line is one of
+        // settings). Every other line is one of
         // this layer's values, exactly one each; the golden pins the text.
         let (instructions, session): (Vec<_>, Vec<_>) =
             plan.report.lines.iter().partition(|line| line.name.starts_with("instructions"));

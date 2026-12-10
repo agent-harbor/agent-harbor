@@ -17,7 +17,6 @@ managed-home settings merged key by key:
   -- <root>/home/.qwen/settings.json (Json)
      {"context":{"autoCompactThreshold":0.75,"includeDirectories":["/opt/shared"]},"general":{"checkpointing":{"enabled":false},"cleanupPeriodDays":21,"outputStyle":"Explanatory","vimMode":true},"model":{"maxSessionTurns":8},"tools":{"executionSandbox":{"filesystem":"workspace-write","network":"closed"},"lspEnabled":true,"sandbox":true},"ui":{"hideTips":true}}
 report:
-  instructions.agents-md | unsupported | Qwen Code reads AGENTS.md only when its context.fileName setting lists it, and no settings document of the session's own is verified for it (its launcher owns the home's settings.json)
   disabled-tools web-fetch | unsupported | weakening: the bare `deny` rule web-fetch the removal falls back to: unverified: not measured: the agent is not installed on the measuring host
   subagent-delegation | unsupported | weakening: the bare `deny` rule subagent the removal falls back to: unverified: not measured: the agent is not installed on the measuring host
   checkpointing | delivered | `general.checkpointing.enabled` = false in the managed home's ~/.qwen/settings.json (merged into the Qwen launcher's rewrite; removed at teardown)

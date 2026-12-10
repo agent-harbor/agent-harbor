@@ -150,12 +150,6 @@ const fn documented(source: &'static str) -> Basis {
 
 const INSTRUCTIONS_TABLE: Basis =
     documented("specs/Shared-Agent-Configuration/Instructions-and-Rules.md § Native forms");
-/// The `agents-md` translations of Instructions-and-Rules.md § Delivery, as
-/// SAC-M3 amended them.
-const AGENTS_MD_DELIVERY: Basis = Basis::Documented {
-    source: "specs/Shared-Agent-Configuration/Instructions-and-Rules.md § Delivery (agents-md)",
-    date: "2026-12-06",
-};
 /// SAC-M3's measurements (2026-12-06, nixos-ci-bare-002): each agent ran
 /// with a scratch home, its model endpoint pointed at a local capture server
 /// and a dummy key, and the captured model request was searched for the
@@ -174,6 +168,19 @@ const GOOSE_CONTEXT_FILE_NAMES: Basis = Basis::Documented {
     source: "goose v1.61.1 crates/goose/src/hints/load_hints.rs (CONTEXT_FILE_NAMES defaults \
              to .goosehints and AGENTS.md since v1.14.0)",
     date: "2026-12-06",
+};
+/// Qwen Code 0.23.4, measured on 2026-12-10 the way SAC-M3 measured the
+/// others. The run: `npx --yes @qwen-code/qwen-code@0.23.4 --auth-type
+/// openai` with one prompt, a scratch home with no `settings.json`, and the
+/// model endpoint pointed at a local capture server. A workspace holding only
+/// `AGENTS.md` put its text in the first request's system prompt (`--- Context
+/// from: AGENTS.md ---`), as `QWEN.md` alone did. With both files `QWEN.md`
+/// came first, and `context.fileName: "QWEN.md"` left `AGENTS.md` unread. The
+/// v0.23.4 source agrees: `packages/core/src/utils/memory-constants.ts`
+/// defaults to `QWEN.md` and `AGENTS.md`.
+const QWEN_AGENTS_MD_MEASURED: Basis = Basis::Measured {
+    version: "0.23.4",
+    record: "specs/3rd-Party-Agents/Qwen-Code.md § Instruction files (measured 2026-12-10)",
 };
 // The hooks rows SAC-M5 amended on 2026-12-06 from the agents' bundled
 // documentation and source (Qwen Code 0.23.4, cursor-agent 2026.11.10, the
@@ -304,14 +311,6 @@ const CODEX_INSTRUCTION_FALLBACKS: &[(&str, ConfigSupport)] = &[
     ),
     ("first-turn", Supported),
 ];
-// Qwen Code reads `AGENTS.md` only when its `context.fileName` setting lists
-// it, and no settings document is the session's own to write: the launcher
-// owns the managed home's `settings.json`, and no other layer is verified
-// (Instructions-and-Rules.md § Delivery).
-const QWEN_NO_SESSION_SETTINGS: &str = "Qwen Code reads AGENTS.md only when its context.fileName \
-                                        setting lists it, and no settings document of the \
-                                        session's own is verified for it (its launcher owns the \
-                                        home's settings.json)";
 const FIRST_TURN_ONLY_CURSOR: &str = "the Cursor CLI reads user-level instructions only from its \
                                       settings UI, so they travel in the first user turn, outside \
                                       the cached system prefix";
@@ -605,14 +604,17 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         setting("context.fileName in the workspace's .gemini/settings.json")
             .converted("the user's context file names (or GEMINI.md) and AGENTS.md"),
     ),
+    // Qwen Code reads `AGENTS.md` by default, after its own `QWEN.md`, while
+    // `context.fileName` is unset, so nothing is delivered for it; a
+    // `context.fileName` value replaces both names (QWEN_AGENTS_MD_MEASURED).
+    // The scope is `Any`, like every Qwen record.
     r(
         A::Qwen,
         QWEN,
         INSTRUCTIONS_AGENTS_MD,
-        Unsupported(QWEN_NO_SESSION_SETTINGS),
-        AGENTS_MD_DELIVERY,
-    )
-    .form(setting("context.fileName").converted("the agent's QWEN.md and AGENTS.md")),
+        Supported,
+        QWEN_AGENTS_MD_MEASURED,
+    ),
     r(
         A::Copilot,
         COPILOT,

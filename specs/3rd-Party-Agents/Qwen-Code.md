@@ -60,7 +60,15 @@ a session's history by itself.
 
 ## Configuration
 
-Read from the vendor documentation on 2026-12-04; `qwen` was not installed on the survey host, so nothing in this section is measured on a binary. Agent Harbor's Qwen launcher delivers none of these today (`supports_skills()` is `false`, no MCP delivery); the Extensions translator's skill and MCP facets for Qwen are **unverified**. Shared Agent Configuration ([Shared-Agent-Configuration/README.md](../Shared-Agent-Configuration/README.md)) adds the emitters.
+Read from the vendor documentation on 2026-12-04; `qwen` was not installed on the survey host. Nothing in this section is measured on a binary except the `AGENTS.md` default (§ Instruction files), measured on qwen 0.23.4 on 2026-12-10.
+
+What Agent Harbor's Qwen launcher (`crates/ah-agents/src/qwen.rs`) delivers today:
+
+- **Settings and approval mode.** Every launch rewrites the home's `~/.qwen/settings.json` with `tools.approvalMode: "yolo"` and the automation keys `privacy.usageStatisticsEnabled`, `telemetry.enabled`, `ui.hideTips`, `ide.enabled` and `ide.hasSeenNudge` (`write_automation_settings`). In a managed home, the settings Shared Agent Configuration delivers for the session are merged over them ([Session-Settings.md](../Shared-Agent-Configuration/Session-Settings.md#delivery-of-session-settings)).
+- **Hooks.** When `ah agent start` installs turn hooks for TUI injection (verified on qwen 0.14.5 to 0.23.4), the launcher merges `UserPromptSubmit`, `Stop` and `StopFailure` hooks into that `settings.json` (`crates/ah-agents/src/notification_capability/tui.rs`; [Agent-Notification-Channel.md](../Agent-Notification-Channel.md) § TUI injection). Shared Agent Configuration's hooks go to a session-private extension, `~/.qwen/extensions/agent-harbor-hooks-<session>/`, which holds `qwen-extension.json` and `hooks/hooks.json` (`crates/ah-agents/src/agent_config/hooks/registration.rs`; [Hooks.md](../Shared-Agent-Configuration/Hooks.md#native-registration)).
+- **Instructions, model and environment.** Shared Agent Configuration's instructions go to `QWEN.md` in the session's `~/.qwen/`, with `always` rules folded in ([Instructions-and-Rules.md](../Shared-Agent-Configuration/Instructions-and-Rules.md)). The model goes to `--model`, and `env` to the agent's environment.
+
+It delivers no skills (`supports_skills()` is `false`) and no MCP servers. The Extensions translator's skill and MCP facets for Qwen are **unverified**, and so are Qwen's command, subagent and permission facets, so Shared Agent Configuration reports those values `unsupported` ([Shared-Agent-Configuration/README.md](../Shared-Agent-Configuration/README.md)).
 
 ### Settings scopes
 
@@ -72,7 +80,16 @@ Gemini CLI's scheme under Qwen's names: `~/.qwen/settings.json` (user), `.qwen/s
 
 ### Instruction files
 
-`~/.qwen/QWEN.md`, the project `QWEN.md`, and `.qwen/QWEN.local.md` (personal). **Qwen also reads `AGENTS.md` by default**; `context.fileName` changes the names. `@path` imports resolve relative to the importing file. Source: <https://qwenlm.github.io/qwen-code-docs/en/users/features/memory/>.
+`~/.qwen/QWEN.md`, the project `QWEN.md`, and `.qwen/QWEN.local.md` (personal). **Qwen also reads `AGENTS.md` by default**; `context.fileName` replaces the names. `@path` imports resolve relative to the importing file. Source: <https://qwenlm.github.io/qwen-code-docs/en/users/features/memory/>.
+
+Measured on qwen 0.23.4 on 2026-12-10. The setup: `npx --yes @qwen-code/qwen-code@0.23.4 --auth-type openai` with one prompt, against a local OpenAI-compatible server that saved each request, with a scratch `HOME` and no `settings.json`. The results:
+
+- A workspace holding only `AGENTS.md` put its text in the first request's system prompt, under `--- Context from: AGENTS.md ---`.
+- The control, `QWEN.md` alone, did the same.
+- With both files, `QWEN.md` came first.
+- With `context.fileName: "QWEN.md"` in `~/.qwen/settings.json`, `AGENTS.md` was not read.
+
+The v0.23.4 source agrees: the default names are `QWEN.md` and `AGENTS.md` (`packages/core/src/utils/memory-constants.ts`). So Agent Harbor records Qwen's `instructions.agents-md` as `supported` with nothing to deliver ([Instructions-and-Rules.md](../Shared-Agent-Configuration/Instructions-and-Rules.md) § Delivery).
 
 ### Skills
 
@@ -84,7 +101,7 @@ Markdown with YAML frontmatter; `.qwen/agents/` beats `~/.qwen/agents/` beats ex
 
 ### Hooks
 
-`hooks` in user, workspace or system settings, in skill and subagent frontmatter, and through the SDK. Claude Code's event names and format: `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PostToolBatch`, `PermissionRequest`, `UserPromptSubmit`, `Stop`, `StopFailure`, `SubagentStart`, `SubagentStop`, `PreCompact`, `PostCompact`, `SessionStart`, `SessionEnd`, `Notification`, `FileChanged`. Handler types `command`, `http`, `prompt`; hooks see `QWEN_PROJECT_DIR`, `CLAUDE_PROJECT_DIR` and `GEMINI_PROJECT_DIR`. Project hooks run only after the user approves the exact configuration or trusts the folder. `disableAllHooks` turns them off. Source: <https://qwenlm.github.io/qwen-code-docs/en/users/features/hooks/>.
+`hooks` in user, workspace or system settings, in skill and subagent frontmatter, in an active extension (the `hooks` of its `qwen-extension.json`, or its `hooks/hooks.json`, run after the user's own), and through the SDK. Claude Code's event names and format: `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PostToolBatch`, `PermissionRequest`, `UserPromptSubmit`, `Stop`, `StopFailure`, `SubagentStart`, `SubagentStop`, `PreCompact`, `PostCompact`, `SessionStart`, `SessionEnd`, `Notification`, `FileChanged`. Handler types `command`, `http`, `prompt`; hooks see `QWEN_PROJECT_DIR`, `CLAUDE_PROJECT_DIR` and `GEMINI_PROJECT_DIR`. Project hooks run only after the user approves the exact configuration or trusts the folder. `disableAllHooks` turns them off. Source: <https://qwenlm.github.io/qwen-code-docs/en/users/features/hooks/>; extension hooks: the qwen-code v0.23.4 source (`packages/core/src/extension/extensionManager.ts`).
 
 ### Permissions and approval
 

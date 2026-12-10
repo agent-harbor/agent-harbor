@@ -126,8 +126,8 @@ const GEMINI_SETTINGS_ENV: &str = "GEMINI_CLI_SYSTEM_SETTINGS_PATH";
 /// 2026-12-06: a session-owned `GEMINI_CLI_SYSTEM_DEFAULTS_PATH` file is
 /// skipped with "is not owned by root"), and its user settings in the
 /// managed home are the launcher's, rewritten by every launch of the agent.
-/// Qwen Code has none (its launcher owns the home's `settings.json`), and its
-/// facet record says so, so this is never asked for it.
+/// Qwen Code needs none: it reads `AGENTS.md` by default (measured on qwen
+/// 0.23.4), so its facet record has no form and this is never asked for it.
 pub fn agents_md_setting_site(agent: AgentSoftware) -> Option<(NativeSites, &'static str)> {
     match agent {
         AgentSoftware::Gemini => Some((

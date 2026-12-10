@@ -104,10 +104,6 @@ left out.
   workspace already has a `.gemini/settings.json` without it, the value is
   reported `unsupported` with the file's name instead of written; a layer
   that already lists `AGENTS.md` is reported `delivered`.
-- Qwen Code: the same setting, but no settings document of the session's own
-  is verified for it (its launcher owns the home's `settings.json`), so its
-  facet record is `unsupported` with that reason, and the value is reported
-  `unsupported`, the default `true` included, until one is.
 - Claude Code: an `@`-import of the workspace's `AGENTS.md` in the delivered
   user-level `CLAUDE.md` when the directory the agent starts in has an
   `AGENTS.md` and a `CLAUDE.md` (or `.claude/CLAUDE.md`). Claude Code reads
@@ -117,9 +113,14 @@ left out.
   file can carry an import: when the instructions take step 2 or 3, the
   value is reported `unsupported` with the reason.
 - Nothing for agents that already read it: Codex, Copilot, Cursor,
-  OpenCode, Amp, Grok, agy, ZCode, Kimi, and Goose, whose
+  OpenCode, Amp, Grok, agy, ZCode, Kimi; Goose, whose
   `CONTEXT_FILE_NAMES` defaults to `.goosehints` and `AGENTS.md` since
-  v1.14.0 (goose `crates/goose/src/hints/load_hints.rs`).
+  v1.14.0 (goose `crates/goose/src/hints/load_hints.rs`); and Qwen Code,
+  which reads `AGENTS.md` after its own `QWEN.md` while `context.fileName`
+  is unset (measured on qwen 0.23.4,
+  [Qwen-Code.md](../3rd-Party-Agents/Qwen-Code.md#instruction-files)).
+  Unlike Gemini CLI above, Qwen Code needs no `context.fileName` for it: its
+  default list already holds `AGENTS.md`, so nothing is written.
 
 `agents-md = false` adds nothing; for an agent that reads `AGENTS.md` itself
 it is reported `unsupported` ("Agent Harbor cannot stop it"). A report line
