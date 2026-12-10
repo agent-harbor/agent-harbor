@@ -96,10 +96,12 @@ Users: power users comparing models blind, and anyone reading the rankings.
   "A is better" and "B is better" are the two primary choices, visually equal
   and placed under their own pane's centre or as a symmetric group; Tie and
   Both bad secondary (SET-20). Keyboard shortcuts 1 / 2 / 3 / 4 shown as key
-  caps in the buttons' tooltips. 36 px tall. When a side fails, times out or
-  the battle is cancelled, the vote row does not appear: that side's pane
-  shows the reason in `--status-error` in place of its answer, and the row
-  under the panes offers New battle and, unless cancelled, Retry
+  caps in the buttons' tooltips. 36 px tall. While the answers stream, the
+  row also offers Cancel beside the disabled votes; Cancel ends the battle as
+  cancelled. When a side fails, times out or the battle is cancelled, the vote
+  row does not appear: that side's pane shows the reason in `--status-error`
+  in place of its answer, and the row under the panes offers New battle and,
+  unless cancelled, Retry
   ([ArenaMode.md → When an answer does not complete](../../ArenaMode.md#when-an-answer-does-not-complete)).
 - **ARENA-8 Reveal.** After the vote, each pane header shows the model name
   (a model mark + friendly name, the same avatar-like mark the feed uses), the
