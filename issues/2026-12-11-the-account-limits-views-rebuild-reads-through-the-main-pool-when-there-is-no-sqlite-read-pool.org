@@ -1,0 +1,55 @@
+#+TITLE: The account limits view's rebuild reads through the main pool when there is no SQLite read pool, so a saturated main pool makes every read a stale serve
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: roster/al-view-c2 (HF-al-view2 merge-back onto agents), by reading the code: =crates/ah-local-db/src/connection.rs= =read_pool()= and =crates/ah-rest-server/src/account_limits/view.rs= =rebuild()=
+  :area: =crates/ah-rest-server/src/account_limits/view.rs= (the reads' detached rebuild), =crates/ah-local-db/src/connection.rs= (=Database::read_pool=)
+  :END:
+
+* Observed
+
+  HF-al-view2 moves the reads' rebuild of the account limits' view off the
+  main pool so that a main pool the writes saturate can't stall it:
+
+  #+begin_example
+  // The read pool, never the main pool (HF-al-view2): a main pool the
+  // writes saturate must not stall the view.
+  let read = crate::handlers::account_limits::read_stored_accounts(
+      state.db.read_pool(),
+  #+end_example
+
+  =read_pool()= only returns a separate pool for a file-backed SQLite
+  database:
+
+  #+begin_example
+  pub fn read_pool(&self) -> &AnyPool {
+      self.sqlite_read_pool.as_ref().unwrap_or(&self.pool)
+  }
+  #+end_example
+
+  =sqlite_read_pool= is =None= for an in-memory SQLite database and on
+  PostgreSQL, which has no main/read split. There, the rebuild reads
+  through the main pool. When the main pool is saturated, the rebuild
+  waits for it, every read waits =VIEW_WAIT_BOUND= (2 s) and is then served
+  the view without this process's writes
+  (=ah_hub_account_limits_view_stale_serves_total=), for as long as the
+  saturation lasts. This is the HF-al-view2 defect's stale face again, on
+  those backends.
+
+  The test =a_saturated_main_pool_and_a_dropped_reader_stall_no_view_read=
+  uses a file database, which has a read pool, so it does not cover this.
+
+* Expected
+
+  On every backend, the reads' rebuild reads through a pool the writes
+  can't saturate, or the spec states the backends where a saturated main
+  pool delays the view and by how much. The test covers the backend
+  without a separate read pool (PostgreSQL in particular, for the hub-ha
+  work).
+
+* Notes
+
+  Found while explaining a failure of that test in the HF-al-view2 merge-back
+  (C2). hub-perf-lead is telling hub-ha, since the PostgreSQL path is
+  theirs.
