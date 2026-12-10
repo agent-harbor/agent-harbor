@@ -11,8 +11,8 @@
 //! `specs/CLI/direct-launchers.md`), while `ah agent record … -- CMD…` runs
 //! the recorded command with its own environment inherited. A task's
 //! environment variables therefore have to reach the agent through the child
-//! process's environment, never through argv
-//! (`issues/2026-10-16-executor-passes-agent-flags-to-direct-launchers-that-reject-it.org`).
+//! process's environment, never through argv (HL2; an argv value would also
+//! show a credential in a process listing).
 //!
 //! Each run writes the generated argv, the command's stderr and the stub's
 //! report to its own log file under the system temporary directory
@@ -25,10 +25,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use ah_core::WorkingCopyMode;
 use ah_core::agent_executor::{AgentCommandContext, AgentExecutionConfig, AgentExecutor};
 use ah_core::task_manager::{StartingPoint, TaskLaunchParams};
-use ah_core::WorkingCopyMode;
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+use ah_process_output::ReliableOutput;
 
 /// A value that `--agent-flags`' whitespace splitting would have broken.
 const SPACED_VALUE: &str = "two words = and an equals sign";
@@ -197,7 +198,7 @@ fn run_generated_command(test_name: &str, record: bool) -> Run {
         .args(&argv[1..])
         .envs(AgentExecutor::agent_command_env(&params))
         .current_dir(temp)
-        .output()
+        .reliable_output()
         .expect("run generated command against the stub");
     let report_text = std::fs::read_to_string(&report).unwrap_or_default();
     std::fs::write(
@@ -238,7 +239,9 @@ fn assert_task_env_reached_the_launcher(run: &Run) {
         );
     }
     assert!(
-        !run.argv.iter().any(|arg| arg == "--agent-flags" || arg.starts_with("--agent-flags=")),
+        !run.argv
+            .iter()
+            .any(|arg| arg == "--agent-flags" || arg.starts_with("--agent-flags=")),
         "no --agent-flags on a direct launcher's command; log {log}"
     );
     for (_, value) in task_env() {
@@ -257,7 +260,12 @@ fn assert_task_env_reached_the_launcher(run: &Run) {
 #[serial_test::serial(env)]
 fn agent_executor_unrecorded_launcher_gets_task_env_through_child_environment() {
     let run = run_generated_command("unrecorded_launcher_task_env", false);
-    assert_eq!(run.lines("recorder=").count(), 0, "log {}", run.log.display());
+    assert_eq!(
+        run.lines("recorder=").count(),
+        0,
+        "log {}",
+        run.log.display()
+    );
     assert_task_env_reached_the_launcher(&run);
 }
 

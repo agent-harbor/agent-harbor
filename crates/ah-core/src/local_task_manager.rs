@@ -3564,6 +3564,18 @@ impl TaskManager for GenericLocalTaskManager {
 
         let workspace_path = workspace_prepare_output.as_ref().map(|w| w.exec_path.clone());
 
+        // The task's own environment variables are not on `agent_argv` (a
+        // direct launcher refuses `--agent-flags`, HL2): they reach the agent
+        // through the pane's environment, which the recorder and the launcher
+        // pass on. A task value replaces the pane's value of the same name.
+        let mut env = env;
+        for (key, value) in crate::agent_executor::AgentExecutor::agent_command_env(&params) {
+            match env.iter_mut().find(|(existing, _)| *existing == key) {
+                Some(slot) => slot.1 = value,
+                None => env.push((key, value)),
+            }
+        }
+
         Ok(PreparedSession {
             session_id,
             recorder_socket_path: self.task_manager_socket_path.clone(),
@@ -9024,6 +9036,86 @@ esac
         // do not produce a workspace_path.
         assert_eq!(prepared.working_dir, cwd);
         assert!(prepared.workspace_path.is_none());
+    }
+
+    /// A task's environment variables reach a prepared session through its
+    /// `env`, never its `agent_argv`: the direct launcher the argv starts
+    /// refuses `--agent-flags` (HL2), and argv would show a credential in a
+    /// process listing. A task value replaces the pane's value of the same
+    /// name rather than adding a second entry.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn prepare_session_passes_task_environment_in_env_not_argv() {
+        use crate::task_manager::StartingPoint;
+        use ah_domain_types::AgentSoftwareBuild;
+
+        let (_ah_home, manager) =
+            isolated_local_task_manager("prepare_session_passes_task_environment_in_env_not_argv")
+                .await;
+
+        let cwd = std::env::current_dir().expect("current_dir");
+        let task_env = vec![
+            ("AH_TASK_ONLY_VAR".to_string(), "two words".to_string()),
+            (
+                "AH_TASK_SECRET".to_string(),
+                "sk-task-secret-not-argv".to_string(),
+            ),
+            ("PATH".to_string(), "/task/override/bin".to_string()),
+        ];
+        let params = crate::task_manager::TaskLaunchParams::builder()
+            .starting_point(StartingPoint::RepositoryBranch {
+                repository: cwd.to_string_lossy().to_string(),
+                branch: "main".to_string(),
+            })
+            .working_copy_mode(crate::WorkingCopyMode::InPlace)
+            .description("prepare_session task env".to_string())
+            .agents(vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Codex,
+                    version: "latest".to_string(),
+                },
+                model: "gpt-test".to_string(),
+                count: 1,
+                settings: std::collections::HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+                tier: None,
+            }])
+            .agent_type(AgentSoftware::Codex)
+            .split_mode(ah_domain_types::SplitMode::None)
+            .focus(false)
+            .record(true)
+            .task_id("prepare-session-task-env".to_string())
+            .environment_variables(task_env.clone())
+            .build()
+            .expect("build params");
+
+        let prepared = manager
+            .prepare_session(params)
+            .await
+            .expect("prepare_session should succeed for single-session InPlace launch");
+
+        for (key, value) in &task_env {
+            let values: Vec<&str> =
+                prepared.env.iter().filter(|(k, _)| k == key).map(|(_, v)| v.as_str()).collect();
+            assert_eq!(
+                values,
+                [value.as_str()],
+                "{key} must be in the prepared env exactly once, with the task's value"
+            );
+        }
+        let argv: Vec<String> =
+            prepared.agent_argv.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(
+            !argv.iter().any(|a| a == "--agent-flags"),
+            "the launch argv must not carry --agent-flags; argv={argv:?}"
+        );
+        assert!(
+            !argv
+                .iter()
+                .any(|a| a.contains("sk-task-secret-not-argv") || a.contains("two words")),
+            "task environment values must not be on the launch argv; argv={argv:?}"
+        );
     }
 
     /// M13c N3a: `prepare_session` rejects multi-session params in Pass A.

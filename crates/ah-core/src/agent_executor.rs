@@ -1170,21 +1170,16 @@ impl AgentExecutor {
             insert_outer_recorder_args(&mut agent_args, vec!["--unattended-launch".to_string()]);
         }
 
-        // Environment variables (passed via --agent-flags as KEY=VALUE)
+        // Environment variables. The values themselves reach the agent through
+        // the child's environment (`Self::agent_command_env`), never argv: a
+        // direct launcher refuses `--agent-flags` (HL2), and argv would put
+        // every value, credentials included, in a process listing. Only the
+        // outer recorder's metadata and the non-secret native-home paths it
+        // must see are derived from them as recorder flags.
         if let Some(env_vars) = params.environment_variables() {
-            if !env_vars.is_empty() {
-                if params.record() {
-                    insert_outer_recorder_metadata_args(&mut agent_args, env_vars);
-                    insert_outer_recorder_native_home_args(&mut agent_args, env_vars);
-                }
-
-                // Add environment variables as agent flags
-                for (key, value) in env_vars {
-                    // Use --agent-flags to pass environment variables
-                    // This is a bit of a hack, but it's how the CLI currently handles env vars
-                    agent_args.push("--agent-flags".to_string());
-                    agent_args.push(format!("{}={}", key, value));
-                }
+            if !env_vars.is_empty() && params.record() {
+                insert_outer_recorder_metadata_args(&mut agent_args, env_vars);
+                insert_outer_recorder_native_home_args(&mut agent_args, env_vars);
             }
         }
 
@@ -3176,14 +3171,28 @@ else:
             !outer.iter().any(|arg| arg.contains("must-not-enter-argv")),
             "credential values must not be copied into outer recorder argv; args={args:?}"
         );
+        // The direct launcher refuses `--agent-flags` (HL2): the task's
+        // variables reach it through the child's environment instead.
         assert!(
-            inner.windows(2).any(|w| w[0] == "--agent-flags"
-                && w[1] == format!("AH_RECORD_REMOTE_STARTING_POINT={remote_starting_point}")),
-            "existing inner agent env forwarding should remain intact; args={args:?}"
+            !inner.iter().any(|arg| arg == "--agent-flags"),
+            "a direct launcher's command must not carry --agent-flags; args={args:?}"
         );
         assert!(
-            inner.windows(2).any(|w| w == ["--agent-flags", "AGENT_ONLY_ENV=agent-value"]),
-            "non-recorder env vars must still be forwarded as inner agent flags; args={args:?}"
+            !args
+                .iter()
+                .any(|arg| arg.contains("must-not-enter-argv") || arg.contains("AGENT_ONLY_ENV")),
+            "task environment values must not be on any argv; args={args:?}"
+        );
+        let env = AgentExecutor::agent_command_env(&params);
+        assert!(
+            env.iter().any(|(k, v)| k == "AGENT_ONLY_ENV" && v == "agent-value")
+                && env.iter().any(|(k, v)| k == "OPENAI_API_KEY" && v == "must-not-enter-argv")
+                && env
+                    .iter()
+                    .any(|(k, v)| k == "AH_RECORD_REMOTE_STARTING_POINT"
+                        && v == remote_starting_point),
+            "every task variable must be in the launch environment; env names={:?}",
+            env.iter().map(|(k, _)| k).collect::<Vec<_>>()
         );
     }
 
