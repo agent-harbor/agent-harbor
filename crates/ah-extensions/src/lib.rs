@@ -70,6 +70,7 @@ pub mod site_pack_promotion;
 pub mod slots;
 pub mod status_bar_widgets;
 pub mod store;
+pub mod tenant_store;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 pub mod update;
@@ -134,6 +135,10 @@ pub use schema::{
     load_extension, load_extension_payload, validate_egress_host,
 };
 pub use store::{DirExtensionStore, ExtensionStore, extensions_store_root, extensions_store_roots};
+pub use tenant_store::{
+    ServerExtensionStores, ServerTenancy, StoreCaller, StoreScope, TenantId, TenantInstallRequest,
+    TenantStoreError, TenantWriteError,
+};
 pub use update::{
     InstalledRecordError, PlannedUpdate, UpdateError, apply_update, installed_revision, plan_update,
 };
