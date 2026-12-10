@@ -504,6 +504,9 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
     !props.expanded &&
     sidebarPresentation(width()) === 'side-by-side' &&
     rightSidebarOverlaysCentre(width(), leftShown());
+  // The shell's width when it opened the right sidebar collapsed; unset once
+  // a wider window showed it again (or when it never did).
+  let collapsedAt: number | undefined;
   onMount(() => {
     if (!root) return;
     // A dragged quiet scrollbar stays shown when the pointer leaves its area.
@@ -511,8 +514,12 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
     setRootWidth(root.clientWidth || 1440);
     // Where the even split would leave the centre under its minimum, the
     // right sidebar opens collapsed, for the width: the user's choice stays
-    // and its toggle shows it (task-details.md § 3.1, TDP-18).
-    if (props.layout.isFilesVisible && rightCramped()) props.onSidebarHide?.('right', 'layout');
+    // and its toggle shows it (task-details.md § 3.1, TDP-18). A sidebar
+    // opened at the full width is not beside the centre, so it stays.
+    if (props.layout.isFilesVisible && !props.expanded && rightCramped()) {
+      collapsedAt = width();
+      props.onSidebarHide?.('right', 'layout');
+    }
     if (typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(() => setRootWidth(root?.clientWidth || 1440));
     observer.observe(root);
@@ -540,7 +547,10 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
   // The other sidebar's width as drawn (fitted to the shell), not as dragged:
   // below the widths that fit both, the drawn one is narrower, and measuring
   // against the dragged one would stop (and widen) a sidebar too early.
-  const otherWidth = (side: 'left' | 'right') => fitted()[side === 'left' ? 'right' : 'left'];
+  // Over the centre, the right sidebar takes none of the row: the left one
+  // measures against nothing on that side.
+  const otherWidth = (side: 'left' | 'right') =>
+    side === 'left' ? (rightOverCentre() ? 0 : fitted().right) : fitted().left;
   const toggleFull = (side: 'left' | 'right') =>
     props.onExpandedChange?.(props.expanded === side ? null : side);
   // Where the pointer would have put the edge, unclamped, since the drag began:
@@ -553,8 +563,9 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
     // animation running (a drag turns transitions off).
     if (props.expanded) return;
     // A drag of either sidebar ends the even split: the right one keeps the
-    // width it is drawn at from then on.
-    if (rightDragged() === null) setRight(fitted().right);
+    // width it is drawn at from then on. Over the centre it is drawn at its
+    // minimum for the overlay, not for the row, so the split stays.
+    if (rightDragged() === null && !rightOverCentre()) setRight(fitted().right);
     setDragging(true);
     // From the width as drawn, which a narrow shell fits below the dragged one.
     raw = (raw ?? fitted()[side]) + (side === 'left' ? dx : -dx);
@@ -602,17 +613,17 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
       },
     ),
   );
-  // Widened past where the even split fits, the right sidebar the width
-  // collapsed shows again as the user left it.
-  createEffect(
-    on(
-      rightCramped,
-      (cramped, wasCramped) => {
-        if (wasCramped && !cramped) props.onSidebarsFit?.();
-      },
-      { defer: true },
-    ),
-  );
+  // The window widened past where the even split fits: the right sidebar the
+  // width collapsed shows again as the user left it. Only a wider shell does
+  // it; a narrower or hidden left sidebar also leaves the split room, but the
+  // user's drag or toggle there does not open the other sidebar.
+  createEffect(() => {
+    const cramped = rightCramped();
+    const now = width();
+    if (collapsedAt === undefined || cramped || now <= collapsedAt) return;
+    collapsedAt = undefined;
+    props.onSidebarsFit?.();
+  });
   /** The sidebar shown as the full-screen overlay, if any. */
   const overlaySide = (): 'left' | 'right' | null => {
     if (!overlayMode()) return null;
