@@ -112,7 +112,9 @@ describe('SubAgentActivityCard', () => {
     ));
 
     const card = screen.getByTestId('activity-card');
-    expect(card.classList.contains('opacity-50')).toBe(true);
+    // FEED-40: dimmed by its text colour and faded fills, never by an opacity on the card.
+    expect(card.hasAttribute('data-dimmed')).toBe(true);
+    expect(card.className).not.toMatch(/(^|\s)opacity-/);
   });
 
   it('renders timestamp', () => {
@@ -229,7 +231,9 @@ describe('DelegationActivityCard', () => {
     ));
 
     const card = screen.getByTestId('activity-card');
-    expect(card.classList.contains('opacity-50')).toBe(true);
+    // FEED-40: dimmed by its text colour and faded fills, never by an opacity on the card.
+    expect(card.hasAttribute('data-dimmed')).toBe(true);
+    expect(card.className).not.toMatch(/(^|\s)opacity-/);
   });
 
   it('renders timestamp', () => {
@@ -448,7 +452,9 @@ describe('OrchestrationActivityCard', () => {
     ));
 
     const card = screen.getByTestId('activity-card');
-    expect(card.classList.contains('opacity-50')).toBe(true);
+    // FEED-40: dimmed by its text colour and faded fills, never by an opacity on the card.
+    expect(card.hasAttribute('data-dimmed')).toBe(true);
+    expect(card.className).not.toMatch(/(^|\s)opacity-/);
   });
 
   it('renders timestamp', () => {

@@ -233,15 +233,22 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
   const accentColor = () => getCardAccentColor(props.type);
   // A kind card (no sender) is one framed box, its edge >= 3:1 (WUI-HF-5);
   // a speaker's row (a turn, Harbor's note) is a feed row: no frame, the
-  // alternating tint for rhythm.
+  // alternating tint for rhythm. Dimmed (after a pending fork point, FEED-40)
+  // the tint and the edge are at 45 % of their strength; the card's text is
+  // drawn in --text-muted by `[data-card-type][data-dimmed]`
+  // (activity-feed.css), never faded with the card.
   const frameClass = () =>
     props.senderName
       ? (props.index ?? 0) % 2 === 0
-        ? 'bg-surface-hover/20'
+        ? props.isDimmed
+          ? 'bg-surface-hover/9'
+          : 'bg-surface-hover/20'
         : ''
       : props.frameless
         ? ''
-        : 'rounded-lg border border-bdr-interactive';
+        : props.isDimmed
+          ? 'rounded-lg border border-bdr-interactive/45'
+          : 'rounded-lg border border-bdr-interactive';
 
   return (
     <article
@@ -249,10 +256,10 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
         relative group/card
         ${frameClass()}
         transition-colors duration-fast
-        ${props.isDimmed ? 'opacity-50 grayscale-[30%]' : ''}
       `}
       data-testid="activity-card"
       data-card-type={props.type}
+      data-dimmed={props.isDimmed ? '' : undefined}
       aria-label={`${props.type} activity card: ${props.title}`}
     >
       {/* Chat-style header: avatar + sender name + action label left, controls right */}
@@ -268,6 +275,7 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
                 props.type === 'user' ? 'var(--lane-8)' : 'var(--brand-primary)',
                 'xs',
               )}
+              data-avatar
               aria-hidden="true"
             >
               {props.senderName!.charAt(0).toUpperCase()}

@@ -1518,61 +1518,91 @@ button.af-divider-label:hover {
 }
 
 /*
- * Rows after a chosen fork point (FEED-40). The row is never faded as a whole:
- * an `opacity` on it would take its text under 3:1. Its text is drawn in
- * --text-muted, at least 4.5:1 on the page in every theme (THM-6), and only
- * its marks, avatars, rails (the guides) and card fills fade to 45 %.
- *
- * The faded fills are mixed here, on the outermost dimmed row, from the
- * feed's tokens as the row inherits them (a custom property cannot read its
- * own inherited value); the row's children then take them under the feed's
- * names. A dimmed row nested in another inherits the outer row's mixes, so
- * nothing fades twice.
+ * Rows after a chosen fork point (FEED-40), and a production card drawn as
+ * one of them (`[data-card-type][data-dimmed]`, ActivityCard). Neither is
+ * faded as a whole: an `opacity` on it would take its text under 3:1. All of
+ * its text is drawn in --text-muted, at least 4.5:1 on the page in every
+ * theme (THM-6), whatever colours it otherwise (a feed token, a Tailwind
+ * class, a syntax or status colour); only its marks, avatars and status dots,
+ * its rails (the guides) and its card fills fade to 45 %.
  */
 .af[data-dimmed] {
   color: var(--text-muted);
 }
 
+/*
+ * `!important`: the dimmed state overrides every colour rule inside the row,
+ * Tailwind's utilities and inline styles included. Marks and avatars keep
+ * their own colours and fade instead.
+ */
+.af[data-dimmed] :not(.af-mark, .af-mark *, [data-avatar], [data-avatar] *),
+[data-card-type][data-dimmed],
+[data-card-type][data-dimmed] :not([data-avatar], [data-avatar] *) {
+  color: var(--text-muted) !important;
+}
+
+.af[data-dimmed] :is(.af-mark, [data-avatar], .af-dot),
+[data-card-type][data-dimmed] [data-avatar] {
+  opacity: 0.45;
+}
+
+/*
+ * The fills, edges and guides fade to 45 % of their strength. The mixes are
+ * made on the outermost dimmed row, from the feed's tokens as the row
+ * inherits them (a custom property cannot read its own inherited value), and
+ * the row's children take them under the feed's names. A dimmed row nested in
+ * another inherits the outer row's mixes, so nothing fades twice.
+ */
 .af[data-dimmed]:not(.af[data-dimmed] .af) {
   --af-dim-surface: color-mix(in oklch, var(--af-surface) 45%, transparent);
   --af-dim-surface-2: color-mix(in oklch, var(--af-surface-2) 45%, transparent);
   --af-dim-edge: color-mix(in oklch, var(--af-edge) 45%, transparent);
+  --af-dim-hover: color-mix(in oklch, var(--af-hover) 45%, transparent);
   --af-dim-guide: color-mix(in oklch, var(--af-guide) 45%, transparent);
+  --af-dim-pipe-panel-bg: color-mix(in oklch, var(--af-pipe-panel-bg) 45%, transparent);
+  --af-dim-pipe-panel-edge: color-mix(in oklch, var(--af-pipe-panel-edge) 45%, transparent);
+  --af-dim-pipe-hover: color-mix(in oklch, var(--af-pipe-hover) 45%, transparent);
   --af-dim-question-bg: color-mix(in oklch, var(--question-bg) 45%, transparent);
   --af-dim-question-edge: color-mix(in oklch, var(--question-edge) 45%, transparent);
+  --af-dim-question-border: color-mix(in oklch, var(--question-border) 45%, transparent);
 }
 
-/* Every text token, and the feed's tokens mixed from them, is --text-muted inside the row. */
 .af[data-dimmed] > * {
-  --text-primary: var(--text-muted);
-  --text-secondary: var(--text-muted);
-  --text-heading: var(--text-muted);
-  --af-work-fg: var(--text-muted);
-  --af-output: var(--text-muted);
-  --af-d-label-fg: var(--text-muted);
-  --af-d-muted-fg: var(--text-muted);
-  --question-fg: var(--text-muted);
   --af-surface: var(--af-dim-surface);
   --af-surface-2: var(--af-dim-surface-2);
   --af-edge: var(--af-dim-edge);
+  --af-hover: var(--af-dim-hover);
   --af-guide: var(--af-dim-guide);
   --af-d-surface: var(--af-dim-surface);
   --af-d-surface-raised: var(--af-dim-surface-2);
   --af-d-border: var(--af-dim-edge);
   --af-d-rule: var(--af-dim-edge);
+  --af-pipe-panel-bg: var(--af-dim-pipe-panel-bg);
+  --af-pipe-panel-edge: var(--af-dim-pipe-panel-edge);
+  --af-pipe-hover: var(--af-dim-pipe-hover);
   --question-bg: var(--af-dim-question-bg);
   --question-edge: var(--af-dim-question-edge);
+  --question-border: var(--af-dim-question-border);
 }
 
-/* Marks, avatars and status dots are graphics: they fade. */
-.af[data-dimmed] :is(.af-mark, [data-avatar], .af-dot) {
-  opacity: 0.45;
+/* The completion's hairline is drawn on the row itself. */
+.af[data-dimmed][data-row-kind='completed'] {
+  background-image: linear-gradient(var(--af-dim-edge), var(--af-dim-edge));
 }
 
-/* A bubble's fill and edge are mixed from its author's colour, at 45 % of their strength. */
-.af[data-dimmed] .af-bubble {
+/*
+ * A bubble's fill and edge are mixed from its author's colour: here at 45 %
+ * of their strength (3.6 % and 14.4 % for 8 % and 32 %; a reply's edge 12.6 %
+ * for 28 %). A question's bubble takes the question's faded tokens above.
+ */
+.af[data-dimmed] .af-bubble:not(.af-question) {
   background: color-mix(in oklch, var(--af-author) 3.6%, transparent);
   border-color: color-mix(in oklch, var(--af-author) 14.4%, transparent);
+}
+
+.af[data-dimmed] .af-reply-bubble {
+  background: color-mix(in oklch, var(--af-author) 3.6%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--af-author) 12.6%, transparent);
 }
 
 /* The inline fork composer (TDP-AREQ7, FST-B-57): while a fork is pending

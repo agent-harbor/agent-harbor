@@ -103,7 +103,9 @@ describe('M0.6: ActivityCard Component Tests', () => {
       ));
 
       const card = screen.getByTestId('activity-card');
-      expect(card.classList.contains('opacity-50')).toBe(true);
+      // FEED-40: dimmed by its text colour and faded fills, never by an opacity on the card.
+      expect(card.hasAttribute('data-dimmed')).toBe(true);
+      expect(card.className).not.toMatch(/(^|\s)opacity-/);
 
       // Should show dimmed indicator
       const indicator = screen.getByTestId('dimmed-indicator');
@@ -121,7 +123,7 @@ describe('M0.6: ActivityCard Component Tests', () => {
       ));
 
       const card = screen.getByTestId('activity-card');
-      expect(card.classList.contains('opacity-50')).toBe(false);
+      expect(card.hasAttribute('data-dimmed')).toBe(false);
 
       // Should not show dimmed indicator
       const indicator = screen.queryByTestId('dimmed-indicator');
