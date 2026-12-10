@@ -1,0 +1,112 @@
+#+TITLE: A key that answers an agent's startup dialog holds the typed launch prompt
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-12-09
+  :resolved: 2026-12-10
+  :observed_in: agent-harbor =sac= at =80e0771b5bb2= (SAC-M8 stand-in matrix on arch, Grok Build 1.0.77)
+  :area: =crates/ah-tui/src/notification_inject.rs= (=ComposerModel=, =PromptGate::check_input=)
+  :END:
+
+* Observed
+
+  =ah grok "/review src/lib.rs"=, interactive, in a folder Grok Build 1.0.77
+  had not been told to trust, with Grok's TUI-injection row temporarily
+  extended to 1.0.77 (SAC-M8 run of 2026-12-09 15:39Z, evidence
+  =target/tmp/sac-m8/56264756-b0e6-42ce-ba1c-038a5e60e21c/grok-launch-prompt/=).
+  Grok opened its folder-trust dialog ("Do you trust the contents of this
+  directory?") before its first turn, and the dialog was answered with =y=,
+  as Grok offers (=Yes, proceed  y=). The recorder wrote the =y= to the
+  agent's PTY as operator input (=ah.log= 15:40:02.105, "Collecting key input
+  for the PTY key_bytes=[121]"). The session preamble's turn then ran and
+  ended, and the recorder saw it end through the installed hooks (the
+  held launch prompt's gate went =NoBoundary= → =Settling= at 15:40:03.12),
+  but from 15:40:03.62 the gate stayed closed with =hold=Composing= until
+  the recording ended: the launch prompt was never typed ("the recording
+  ended before it was typed").
+
+* Expected
+
+  =specs/Configuration.md= § "The launch prompt of an =assembly= launch":
+  the recorder types the launch prompt once the agent's turn has ended and
+  "its composer holds nothing unsent". After the dialog was answered, Grok's
+  composer held nothing: the =y= was the dialog's answer, consumed by the
+  dialog, and never reached the composer.
+
+* Notes
+
+  - The recorder's composer model (=ComposerModel=) counts every printable
+    key written to the agent since the last submit as unsent composer text.
+    A single-key dialog answer (Grok Build's =y=, Cursor CLI's =a= "Trust
+    this workspace") is not followed by a submit key, so the model keeps
+    counting one unsent character for the rest of the session. A dialog
+    answered with Enter (Gemini CLI's folder trust) resets the model and is
+    not affected.
+  - It holds every prompt the recorder types at a boundary, not only the
+    launch prompt: a message delivered over the terminal
+    (=Session-Lifecycle.md= § Unified Delivery) and a TUI-injection notice
+    wait on the same gate.
+  - The question pipe recognises Claude Code's and Copilot CLI's
+    folder-trust dialogs (=question_on_screen=), but that only closes the
+    gate while the dialog is shown; a key typed while a recognised question
+    is on screen still counts as composer text. Grok Build's and Cursor
+    CLI's trust dialogs are not recognised.
+  - Since the 2026-12-09 operator decision, a launch prompt that is not
+    typed is no longer lost silently: the session's status row says so and
+    names it, and the user types it again.
+  - The SAC-M8 harness now seeds Grok Build's folder trust in the private
+    home (=seed_workspace_trust=), as it does for Gemini CLI and Cursor CLI,
+    so its matrix run answers no dialog; this issue is the product defect
+    that remains for a user who answers the dialog by hand.
+  - A fix belongs to the composer model: input typed while a recognised
+    dialog is on screen, or before the agent's first turn has started, is
+    not composition. Both need the dialog recognisers (or the first-turn
+    signal) to reach the gate, a change to the shared gate that the launch
+    prompt work of SAC-M8 did not make.
+
+* Resolution (2026-12-10, SAC-M8)
+
+  Two defects held the prompt, and both are fixed where they live.
+
+  1. The gate trusted the composer model alone for input typed before the
+     agent's first turn. =PromptGate= now records whether the model's text
+     was all typed before the agent reported its first turn boundary
+     (=startup_input=, =turn_reported=). Once that boundary is reported, such
+     text closes the gate only while the screen does not read the composer
+     empty (=PromptGate::composer_unconfirmed=, checked in =check_input= and
+     =check=). It never types after text the person left there: a screen that
+     shows text, cannot be read, or belongs to an agent with no declaration
+     (Cursor CLI) keeps the text counted until the next submit, and any input
+     after the first boundary makes the model's count authoritative again,
+     the earlier input included.
+  2. The screen could not say "empty" for Grok Build at all: the draft reader
+     (=ah_agent_activity::draft::read_input_row=) matched the prompt glyph only
+     at the start of a row, so Grok's boxed composer (=│ ❯ …│=,
+     =PromptFrame::Boxed=) always read as not readable. It now finds the
+     input row inside the box and requires the box's walls down to its
+     closing =╰= row (=boxed_composer_end=, as the idle-prompt classifier
+     does); a box of several rows stays not readable. The first real run
+     with fix 1 alone still held the prompt (=hold=Composing=), which is how
+     this was found.
+
+  =specs/Agent-Notification-Channel.md= § TUI injection, "The operator is not
+  composing", states the rule (pending approval). Cursor CLI, which has no
+  live-upgrade declaration, still holds a launch prompt after a dialog
+  answered by hand; the status-row notice names it, and a declaration for it
+  is what would lift that.
+
+  Addendum (2026-12-10, SAC-M8): Cursor CLI now has a declaration of its
+  composer, measured on 2026.11.10-731fb78 (=cursor-cli= in
+  =crates/ah-agent-activity/src/declaration.rs=, =PromptFrame::Padded=, the
+  placeholder =Add a follow-up= read as empty), so a key that answered its
+  workspace-trust dialog no longer holds the launch prompt once the composer
+  reads empty (milestone SAC-M8, Implementation Details and Supplementary
+  verification).
+
+  Tests: =notification_inject::tests::a_key_that_answered_a_startup_dialog_does_not_hold_the_launch_prompt=,
+  =notification_inject::tests::genuine_unsent_text_still_holds_the_launch_prompt=,
+  =record::composer_on_screen_tests::grok_s_boxed_composer_reads_empty_after_the_first_turn=
+  and =ah-agent-activity= =draft::grok_reads_its_draft_inside_the_box=, each
+  mutation-proved (milestone SAC-M8, Verification). The real Grok Build
+  1.0.77 run with its trust dialog answered by =y= is recorded there too.
