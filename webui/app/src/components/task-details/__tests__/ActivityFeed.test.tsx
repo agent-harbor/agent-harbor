@@ -636,6 +636,45 @@ describe('ActivityFeed WebUI wrapper', () => {
     });
   });
 
+  it("passes the session's owner to the feed: an unattributed input is not the viewer's (FST-1)", async () => {
+    const logPath = writeTestLog(
+      'activity-feed-owner-is-a-participant',
+      [
+        'initial_event=one user_input with no user_id and no user_name',
+        'expected=owned by another account: an operator row (Unknown); owned by the viewer: self',
+      ].join('\n'),
+    );
+    const authorOf = async (owner: string) => {
+      render(() => (
+        <ActivityFeed
+          sessionId="session-owner-1"
+          initialEvents={[
+            {
+              type: 'user_input',
+              content: 'Skip the slow suite',
+              input_type: 'text',
+              timestamp: 1783347648742,
+            } as unknown as SessionEvent,
+          ]}
+          initialEventsOwnerSessionId="session-owner-1"
+          subscribeToSessionEvents={() => () => undefined}
+          self={{ id: 'acct-viewer-01', name: 'Sam Rivera' }}
+          owner={owner}
+        />
+      ));
+      const row = await waitFor(() => {
+        const found = document.querySelector('[data-feed-row][data-author]');
+        expect(found, `log: ${logPath}`).not.toBeNull();
+        return found!;
+      });
+      const author = row.getAttribute('data-author');
+      cleanup();
+      return author;
+    };
+    expect(await authorOf('acct-alice-7f3a'), `log: ${logPath}`).toBe('operator');
+    expect(await authorOf('acct-viewer-01'), `log: ${logPath}`).toBe('self');
+  });
+
   it('renders hero stop controls for route-hydrated running tool activity', async () => {
     const logPath = writeTestLog(
       'activity-timeline-wrapper-hero-stop-running-tool',
