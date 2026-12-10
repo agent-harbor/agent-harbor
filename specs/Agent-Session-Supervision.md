@@ -947,8 +947,9 @@ working copy on the host where that confirmation was made. Recovery then
 resumes on the workspace as it is, with the durable session history.
 Rationale: after that confirmation no process of the old execution exists to
 write to the workspace, so there is no stale write after the fence to
-discard. Any other confirmation tier, and any workspace that is not local
-(remote, VM or container), still restores as step 8 states. Satisfaction is
+discard. Any other confirmation tier, and any workspace that is not such a
+local working copy (on another host or inside a VM, for example), still
+restores as step 8 states. Satisfaction is
 observed in a recovery after a session-cgroup confirmation, whose relaunch
 runs on the unchanged workspace with no snapshot selected or restored.
 
