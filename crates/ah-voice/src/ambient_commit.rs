@@ -183,6 +183,10 @@ pub enum AmbientConfirmation {
     /// A deliberate UI or physical action on the device that presented the
     /// read-back: the Confirm control shown beside the read-back text, a tray
     /// menu item, a hardware key. Nothing heard is one.
+    ///
+    /// Build one only in the handler of that action. The gate cannot see
+    /// where a confirmation came from: one built anywhere else confirms
+    /// without the user.
     OnDevice {
         /// The nonce of the read-back that the control was shown with.
         nonce: ReadBackNonce,
@@ -191,9 +195,10 @@ pub enum AmbientConfirmation {
     },
     /// A spoken answer to the read-back, as the always-on listener heard it.
     ///
-    /// Report one only for a read-back that was spoken and whose playback
-    /// was reported with [`PendingAmbientCommit::read_back_played`]: an OK
-    /// that started before that is refused and closes the read-back.
+    /// Build one only from speech the listener captured while this read-back
+    /// was pending, and only for a read-back that was spoken and whose
+    /// playback was reported with [`PendingAmbientCommit::read_back_played`]:
+    /// an OK that started before that is refused and closes the read-back.
     SpokenOk {
         /// The nonce of the read-back that was pending when the answer was
         /// heard.
