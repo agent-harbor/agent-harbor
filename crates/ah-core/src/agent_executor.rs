@@ -985,7 +985,29 @@ impl AgentExecutor {
             .join(" "))
     }
 
-    /// Get the full agent command with advanced launch options
+    /// The environment a command from [`Self::get_agent_command_with_options`]
+    /// must be spawned with: the task's environment variables, in the order
+    /// the task gives them (a later duplicate wins, as with
+    /// [`std::process::Command::envs`]).
+    ///
+    /// They travel in the child's environment, never on its argv. The direct
+    /// launchers (`ah <agent> …`) have no `--agent-flags` option and refuse
+    /// one, and after `--` they forward `KEY=VALUE` tokens to the agent CLI
+    /// verbatim rather than reading them as variables
+    /// (`specs/CLI/direct-launchers.md` § "Arguments after `--`"). The
+    /// recorder and the launchers both pass their own environment on to the
+    /// agent they start, so a variable set here reaches the agent; and a
+    /// credential among them never appears in a process listing.
+    pub fn agent_command_env(
+        params: &crate::task_manager::TaskLaunchParams,
+    ) -> Vec<(String, String)> {
+        params.environment_variables().map(<[_]>::to_vec).unwrap_or_default()
+    }
+
+    /// Get the full agent command with advanced launch options.
+    ///
+    /// The task's environment variables are not on the returned argv: spawn
+    /// it with [`Self::agent_command_env`].
     #[allow(clippy::too_many_arguments)]
     pub fn get_agent_command_with_options(
         &self,
