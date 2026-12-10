@@ -1,0 +1,53 @@
+#+TITLE: A reassigned level-triggered notification of an ordinary kind completes and is recreated
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 091cd9603 (claude/level-triggered-one-item)
+  :area: crates/ah-notification-routing/src/router.rs (reassign_deliveries, mirrors_condition_row)
+  :owner: notification routing (notif-routing, voice-mgr's lane); affects =balance:deficit= (FBAL-M11)
+  :END:
+
+* Observed
+
+  =BasicNotificationRouter::publish_level_triggered= keeps the item it
+  publishes live after delivery, whatever its kind: a call through it is
+  level-triggered by definition. A stored row does not record that it was
+  published that way, so =reassign_deliveries= (=POST
+  /notifications/{id}/reassign=) decides from the row alone:
+  =mirrors_condition_row= is true only for a kind whose
+  =NotificationKind::is_level_triggered= is true and that has a
+  =correlation_id=.
+
+  An item published through =publish_level_triggered= under any other
+  kind (today every kind but =ResourceCleanupSuggested=), that expects no
+  response, is therefore =Completed= by a reassign. The next evaluation
+  pass finds no live item, publishes a second one and alerts again, and
+  =retract_by_correlation= no longer finds the first: the defect of the
+  2026-12-08 issue, through the reassign path.
+
+* Expected
+
+  =specs/Notification-Routing.md= § "Level-triggered (condition-mirrored)
+  notifications": one item that mirrors the condition until it clears,
+  whichever path last delivered it.
+
+* Options (not decided)
+
+  1. Every level-triggered source publishes a level-triggered kind (the
+     spec marks them on the enum, as =ResourceCleanupSuggested= is). For
+     Fleet Balance's deficits this means a new kind, for example
+     =BalanceDeficit=, with =is_level_triggered= true. Recommended: the
+     kind is what the inbox, the response handler
+     (=handlers.rs=, =record_level_triggered_response=) and the reassign
+     path already read.
+  2. =publish_level_triggered= refuses, or warns on, a kind that is not
+     level-triggered, so option 1 is enforced.
+  3. Store that a notification mirrors a condition (a column) and read it
+     in =reassign_deliveries=.
+
+* Decision
+
+  None yet. cloud-mgr, 2026-12-10: record it, recommend a level-triggered
+  kind for the deficit; do not fix it on the branch that found it.
