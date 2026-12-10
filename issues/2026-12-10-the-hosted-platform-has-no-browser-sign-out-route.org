@@ -3,7 +3,7 @@
   :PROPERTIES:
   :status: open
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents 0bd84ae1f, platform 863cec96bb (2026-12-07), branch =claude/wbg-m8-invite-another-account-a651zq= (685cd79c4)
+  :observed_in: agent-harbor agents 0bd84ae1f, platform 863cec96bb (2026-12-07), WBG-M8 as landed (d0fa4d47d6)
   :area: =platform/crates/ah-platform-api/src/lib.rs= (=auth_router=), =js-libs/rest-client/src/client.ts= (=signOutBrowser=), =crates/ah-cli/src/logout.rs= (=best_effort_remote_signout=)
   :severity: medium (on a hosted deployment the invitation page's account switch, auth.md AUTH-46, always stops at "Could not sign out of <address>")
   :END:

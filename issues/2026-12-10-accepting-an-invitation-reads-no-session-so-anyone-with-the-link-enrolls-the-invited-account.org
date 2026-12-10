@@ -3,7 +3,7 @@
   :PROPERTIES:
   :status: open
   :recorded: 2026-12-10
-  :observed_in: platform 863cec96bb (2026-12-07), =crates/ah-platform-api/src/invitation_handlers.rs=, =accept_invitation=; read while driving WBG-M8 on agent-harbor =claude/wbg-m8-invite-another-account-a651zq= (685cd79c4)
+  :observed_in: platform 863cec96bb (2026-12-07), =crates/ah-platform-api/src/invitation_handlers.rs=, =accept_invitation=; read while driving WBG-M8 on agent-harbor (WBG-M8 as landed, d0fa4d47d6)
   :area: =platform/crates/ah-platform-api/src/invitation_handlers.rs= (=accept_invitation=), =platform/crates/ah-platform-api/src/lib.rs= (=auth_router=)
   :severity: high (security: an organization membership is granted without the invited account's session, so the invited person never has to act for it)
   :END:
