@@ -206,8 +206,13 @@ most 32 parameters of one sequence, the limit of `vte`, `vt100`'s parser: past
 it, the separators and digits of further parameters are read past, the final
 byte still ends the sequence, and a 1004 among the first 32 still sets or
 resets the mode, as `vte` keeps the first 32 parameters and `vt100` applies
-them. So the scan and the modelled terminal agree on every sequence, however
-long; the sequences after an overlong one are read as before.
+them. So on a sequence of parameter digits and `;`, however long, the scan
+and the modelled terminal agree; the sequences after an overlong one are read
+as before. A sequence with any other byte before its final byte (a C0 control,
+which `vte` executes without leaving the sequence; DEL or a byte from 0x80,
+which it ignores; a `:`, which starts a sub-parameter) the scan gives up on, so
+a 1004 written that way can be missed where `vt100` applies it
+(`ESC [ ? 1 0 0 4 LF h`): a limit of the snapshot's fidelity, not of its memory.
 
 ### The terminal link scanner's line
 
@@ -619,7 +624,7 @@ there, so the daemon's limit never covers an agent's processes:
 - `crates/ah-recorder/src/screen_snapshot.rs` tests: the focus scan takes in
   at most 32 parameters of a 4 MiB parameter list and reads the sequences
   after it; it reads the parameters of a `CSI ?` sequence that `vt100`'s
-  parser applies, and no others.
+  parser applies, and no others, read whole or a byte at a time.
 - `crates/ah-recorder/tests/link_scanner_memory_budget.rs`: a terminal link
   scanner fed `ESC [ ?` and 16 MiB of `;` on one line keeps its heap within
   1 MiB, then finds the link on the next line at its line index and byte

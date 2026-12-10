@@ -48,8 +48,9 @@ const FOCUS_REPORTING_MODE: u16 = 1004;
 /// [`vt100`] runs. Past it `vte` reads no more parameters of the sequence (its
 /// `ignoring` flag: neither the separators nor the digits of those that
 /// follow) and at the final byte dispatches the parameters it kept, which
-/// `vt100` applies; the scan does the same, so the modes it sees set are the
-/// ones the modelled terminal applied.
+/// `vt100` applies; the scan does the same, so on a sequence of parameter
+/// digits and `;`, however long, the modes it sees set are the ones the
+/// modelled terminal applied ([`FocusReporting`] says where they differ).
 const MAX_PARAMS: usize = 32;
 
 /// The text of a modelled screen read at one look: as
@@ -253,6 +254,14 @@ impl ScreenModel {
 /// [`MAX_PARAMS`] of them. Every [`ScreenModel`] runs this scan: the
 /// recorder's session backlog, and the daemon's model of each session's
 /// terminal and its screen snapshots, all outside the sandbox's memory limit.
+///
+/// The scan agrees with `vt100` on `CSI ?` sequences of parameter digits and
+/// `;`, however long. It gives up on a sequence with any other byte before its
+/// final byte, where `vte` may still dispatch it: a C0 control, which `vte`
+/// executes without leaving the sequence; DEL or a byte from 0x80, which it
+/// ignores; a `:`, which starts a sub-parameter. So a 1004 written that way
+/// can be missed (`ESC [ ? 1 0 0 4 LF h` turns focus reporting on in `vt100`,
+/// not here): a limit of the snapshot's fidelity, not of the scan's memory.
 #[derive(Debug, Default)]
 struct FocusReporting {
     enabled: bool,
@@ -743,7 +752,8 @@ mod tests {
     /// reporting, a 1004 past them does not, as for `vt100`. Fails with a scan
     /// that reads every parameter (a 1004 past the 32nd toggles it), and with
     /// one that drops a sequence longer than the limit (a 1004 within it does
-    /// not).
+    /// not). Each sequence is fed whole and a byte at a time, so the scan's
+    /// state carries across chunk boundaries as `vte`'s does.
     #[test]
     fn the_focus_scan_reads_the_parameters_vt100_applies() {
         let mut sequences = Vec::new();
@@ -758,21 +768,44 @@ mod tests {
         for sequence in &sequences {
             for (before, final_byte) in [(false, 'h'), (true, 'l')] {
                 let bytes = format!("{sequence}{final_byte}");
-                let mut scan = FocusReporting {
-                    enabled: before,
-                    ..FocusReporting::default()
-                };
-                scan.scan(bytes.as_bytes());
-                let mut parser =
-                    vt100::Parser::new_with_callbacks(4, 20, 0, Vt100Focus { enabled: before });
-                parser.process(bytes.as_bytes());
-                assert_eq!(
-                    scan.enabled,
-                    parser.callbacks().enabled,
-                    "focus reporting after {bytes:?}, from {before}: the scan, then vt100"
-                );
+                for chunk_len in [bytes.len(), 1] {
+                    let mut scan = FocusReporting {
+                        enabled: before,
+                        ..FocusReporting::default()
+                    };
+                    let mut parser =
+                        vt100::Parser::new_with_callbacks(4, 20, 0, Vt100Focus { enabled: before });
+                    for chunk in bytes.as_bytes().chunks(chunk_len) {
+                        scan.scan(chunk);
+                        parser.process(chunk);
+                    }
+                    assert_eq!(
+                        scan.enabled,
+                        parser.callbacks().enabled,
+                        "focus reporting after {bytes:?} in {chunk_len}-byte chunks, from \
+                         {before}: the scan, then vt100"
+                    );
+                }
             }
         }
+    }
+
+    /// Where the scan and `vt100` part, as [`FocusReporting`] documents: a C0
+    /// control inside a `CSI ?` sequence, which `vte` executes without leaving
+    /// the sequence, makes the scan give the sequence up, so it misses the
+    /// 1004 that `vt100` applies.
+    #[test]
+    fn the_focus_scan_gives_up_on_a_sequence_with_a_control_inside() {
+        let bytes = b"\x1b[?1004\nh";
+        let mut scan = FocusReporting::default();
+        scan.scan(bytes);
+        let mut parser = vt100::Parser::new_with_callbacks(4, 20, 0, Vt100Focus { enabled: false });
+        parser.process(bytes);
+        assert_eq!(
+            (scan.enabled, parser.callbacks().enabled),
+            (false, true),
+            "focus reporting after {bytes:?}: the scan, then vt100"
+        );
     }
 
     /// A resize takes effect, and a zero dimension is ignored.
