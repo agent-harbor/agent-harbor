@@ -28,15 +28,17 @@ const FEED_CSS = readFileSync(
 );
 
 /**
- * Tailwind's `opacity-75` utility, which PlanCard gives a low-priority entry.
- * The app's compiled Tailwind is not available under jsdom, so the one
- * utility the test depends on is declared here. Tailwind v4 emits it in its
- * `utilities` layer, which loses to the feed's rules (they are in no layer).
+ * Tailwind's unprefixed opacity utilities the rendered parts use: `opacity-75`
+ * (PlanCard's low-priority entry) and `opacity-70` (a page card's controls on
+ * a phone, ActivityCard). The app's compiled Tailwind is not available under
+ * jsdom, so they are declared here; utilities behind a breakpoint (`sm:`,
+ * `max-sm:`) are media queries jsdom does not evaluate. Tailwind v4 emits them
+ * in its `utilities` layer, which loses to the feed's rules (in no layer).
  * jsdom's CSSOM drops `@layer` blocks and its cascade applies matching rules
  * in source order, so the stub is in no layer and comes before the feed's
  * stylesheet, which gives the same order of precedence.
  */
-const TAILWIND_STUB = '.opacity-75 { opacity: 0.75; }';
+const TAILWIND_STUB = '.opacity-70 { opacity: 0.7; } .opacity-75 { opacity: 0.75; }';
 
 /** The marks a dimmed row fades on purpose (activity-feed.css, FEED-40). */
 const MARK = '.af-mark, .af-lead, .af-pipe-note-dot, [data-mark]';

@@ -196,6 +196,9 @@ function PlanEntryItem(props: { entry: PlanEntry; index: number }): JSX.Element 
           ${props.entry.status === 'in_progress' ? 'animate-pulse font-bold' : ''}
         `}
         aria-hidden="true"
+        // A mark: in a row after a pending fork it keeps its colour and fades
+        // as a whole, its pulse included (FEED-40).
+        data-mark
         data-testid={`plan-entry-icon-${props.index}`}
       >
         {statusIcon()}

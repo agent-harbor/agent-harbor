@@ -191,6 +191,36 @@
     transparent
   );
   --af-dimmed-hover: color-mix(in oklab, var(--af-hover) var(--af-dimmed-pct), transparent);
+  --af-dimmed-color-surface-page: color-mix(
+    in oklab,
+    var(--color-surface-page) var(--af-dimmed-pct),
+    transparent
+  );
+  --af-dimmed-color-status-active-bg: color-mix(
+    in oklab,
+    var(--color-status-active-bg) var(--af-dimmed-pct),
+    transparent
+  );
+  --af-dimmed-color-status-queued-bg: color-mix(
+    in oklab,
+    var(--color-status-queued-bg) var(--af-dimmed-pct),
+    transparent
+  );
+  --af-dimmed-color-status-paused-bg: color-mix(
+    in oklab,
+    var(--color-status-paused-bg) var(--af-dimmed-pct),
+    transparent
+  );
+  --af-dimmed-color-status-skipped-bg: color-mix(
+    in oklab,
+    var(--color-status-skipped-bg) var(--af-dimmed-pct),
+    transparent
+  );
+  --af-dimmed-color-status-neutral-bg: color-mix(
+    in oklab,
+    var(--color-status-neutral-bg) var(--af-dimmed-pct),
+    transparent
+  );
   --af-dimmed-question-bg-open: color-mix(
     in oklab,
     var(--question-bg-open) var(--af-dimmed-pct),
@@ -1771,9 +1801,17 @@ button.af-divider-label:hover {
   --color-status-success-bg: var(--af-dimmed-color-status-success-bg);
   --color-status-waiting-bg: var(--af-dimmed-color-status-waiting-bg);
   --color-status-warning-bg: var(--af-dimmed-color-status-warning-bg);
+  --color-status-active-bg: var(--af-dimmed-color-status-active-bg);
+  --color-status-queued-bg: var(--af-dimmed-color-status-queued-bg);
+  --color-status-paused-bg: var(--af-dimmed-color-status-paused-bg);
+  --color-status-skipped-bg: var(--af-dimmed-color-status-skipped-bg);
+  --color-status-neutral-bg: var(--af-dimmed-color-status-neutral-bg);
+  --color-surface-page: var(--af-dimmed-color-surface-page);
+  --color-surface-overlay: var(--surface-overlay);
+  --color-brand-light: var(--brand-light);
   /* A hover fill, a code gutter, a command line's tints. */
   --af-hover: var(--af-dimmed-hover);
-  --af-code-rule: color-mix(in oklch, var(--text-primary) calc(13% * var(--af-fill)), transparent);
+  --af-code-rule: color-mix(in oklab, var(--text-primary) calc(13% * var(--af-fill)), transparent);
   --question-bg-open: var(--af-dimmed-question-bg-open);
   --cmd-inlay-bg: var(--af-dimmed-cmd-inlay-bg);
   --cmd-stop-bg: var(--af-dimmed-cmd-stop-bg);
@@ -1823,6 +1861,7 @@ button.af-divider-label:hover {
 /* A mark draws in the full-strength colours; its opacity fades it once. */
 .af[data-dimmed] :is(.af-mark, .af-lead, .af-pipe-note-dot, [data-mark]) {
   --color-bdr-interactive: var(--af-raw-border-interactive);
+  --color-surface-page: var(--surface-page);
   --color-brand-primary: var(--brand-primary);
   --color-status-active: var(--status-active);
   --color-status-queued: var(--status-queued);
@@ -1840,16 +1879,11 @@ button.af-divider-label:hover {
 /*
  * Nothing else in the row fades by an opacity of its own: it would multiply
  * into --text-muted and take it under 4.5:1 (an answered question's other
- * choices, a low-priority plan entry). A sub-agent's drill-down tint is
- * mixed from a lane colour, which marks use too, so it fades here.
+ * choices, a low-priority plan entry).
  */
 .af[data-dimmed] .af-choice:disabled,
 .af[data-dimmed] [data-testid^='plan-entry-'][data-priority='low'] {
   opacity: 1;
-}
-
-.af[data-dimmed] [data-testid='sub-agent-drill-down'] {
-  background-color: color-mix(in oklab, var(--lane-10) calc(10% * var(--af-fill)), transparent);
 }
 
 /* A choice's edge in its own colour (chosen, recommended) fades like the other edges. */
