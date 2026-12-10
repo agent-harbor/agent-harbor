@@ -1,0 +1,34 @@
+#+TITLE: An agent that hands a command to a person has no way to wait for its return, so it can read notifications too early and report no exit status
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 84784f626da0 (ICH1, ask-user lane)
+  :area: =ah agent ask-user= / =ah agent notifications= (=crates/ah-cli/src/agent/background.rs=); =specs/Agent-Anti-Halting.md= (AAH-AREQ5, AAH-AREQ2); =specs/CLI/server.md=
+  :END:
+
+* Observed
+
+  In ICH1 D7's run-5 (=docs/evidence/ich1-d7-real-codex-handover/run-5/=), real
+  Codex called =ah agent ask-user … --reason …=, then ran =ah agent notifications=
+  before the person had typed. It saw no =command.returned= and ended its turn
+  saying Agent Harbor "didn't provide the exit code or final output". The session's
+  monitor did report =command.returned= with exit status 0 afterwards, but by then
+  the agent's turn was over.
+
+* Expected
+
+  An agent has a supported way to learn the outcome. Options:
+  - a blocking or long-polling form (for example =ah agent notifications --wait
+    <command-id> [--timeout]=, or =ah agent ask-user --wait=);
+  - the =command.returned= notification delivered into the agent's next turn
+    (the harness's notification injection);
+  - ASK THE USER text that tells the agent the result arrives later, so it
+    doesn't poll once and conclude.
+  The spec should say which.
+
+* Evidence
+
+  - =docs/evidence/ich1-d7-real-codex-handover/run-5/transcript-excerpt.txt=
+    (the agent's notifications call and its last message) and =monitor.jsonl=
+    (the later =command.returned=).

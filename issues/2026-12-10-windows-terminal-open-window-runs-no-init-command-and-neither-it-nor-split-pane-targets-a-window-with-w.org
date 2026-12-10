@@ -1,0 +1,74 @@
+#+TITLE: Windows Terminal =open_window= runs no init command behind an undocumented =--command= flag, and neither it nor =split_pane= targets a window with =-w=
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726
+  :area: crates/ah-mux/src/windows_terminal.rs (=open_window=, =split_pane=)
+  :spec: =specs/Terminal-Multiplexers/Windows-Terminal.md= § Capabilities Summary, § Launching Commands in Each Pane, § Focusing an Existing Task's Pane/Window
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-tmux, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  =open_window= (=crates/ah-mux/src/windows_terminal.rs:107-150@6f500b6726=) runs
+  =wt new-tab [--title T] [--startingDirectory D] --command <profile | powershell>=:
+  - =--command= is not an option of =new-tab= in the command-line reference the page cites ([1]):
+    a profile is chosen with =--profile=/=-p=, and the command line is positional, after the options.
+  - =init_command= and =env= are never read. The launcher passes the agent's command as
+    =init_command= (=crates/ah-tui-multiplexer/src/lib.rs:547-564@6f500b6726=), and detection picks
+    this backend inside Windows Terminal (=crates/ah-tui-multiplexer/src/task_manager_init.rs:121-124,218-221@6f500b6726=),
+    so the session is registered and logged as launched with no agent running
+    (=crates/ah-tui-multiplexer/src/session_launcher.rs:565-592@6f500b6726=).
+  - It returns =wt:<title>= or =wt:<pid of ah>= (:140-145), which is not a Windows Terminal window id.
+  =split_pane= (:152-203):
+  - ignores =window= and =target= (:155-156) and passes no =-w=;
+  - passes =percent= as =-s <percent>= (=-s 50=, :173-177) where the reference takes a fraction
+    of the pane (=-s .4=);
+  - passes =initial_cmd= as a single argument (:185-192);
+  - returns the constant ="wt:pane:1"= for every pane (:199-202).
+  Without =-w=, =wt= places =new-tab= and =split-pane= according to its =windowingBehavior=
+  setting, whose default opens a new window: the "split" becomes a new window with its own first
+  pane, and the "tab" a new window. Since no real window id is kept, =focus_window= and =focus_pane=
+  return =NotAvailable= (:232-249) although the page lists =focus-tab= and =-w <id>=.
+
+  Impact: Inside Windows Terminal =ah task= with the default split mode =none= registers a session
+  whose agent never starts, and a split meant for the caller's tab opens in a new window.
+
+* Expected
+  - =specs/Terminal-Multiplexers/Windows-Terminal.md:16@6f500b6726=: "Start commands per pane:
+    specify command after the subcommand, e.g., =powershell -NoExit -Command "..."="; :51 "Pass the
+    shell and command after each =new-tab=/=split-pane=."
+  - WT.md:15 "target a window by ID with =-w <id>="; the recipe starts with =wt -w 0 new-tab= and chains
+    its =split-pane= in the same window (:35-41); :47, :60, :76 reuse a window with =-w <window-id>=;
+    :17 "Focus/activate: =focus-tab -t <index>=, =move-focus=".
+  - =crates/ah-mux-core/src/lib.rs:135-139@6f500b6726= (=init_command=, =env=) and :227-232
+    (=split_pane= splits the target pane and returns an id that names it, or an error).
+  - =specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md:301-302@6f500b6726=: the task window is
+    placed by =open_window= or =split_pane=.
+
+* Evidence
+  Nothing was run: the finding is inferred from reading the code and the specifications at
+  agent-harbor 6f500b6726.
+  Inferred from code reading and the Windows Terminal command-line reference ([1] of the page), not
+  executed (no Windows host).
+  - =sed -n 107,203p crates/ah-mux/src/windows_terminal.rs=
+
+* Related
+  - =issues/2026-12-10-windows-terminal-md-swaps-split-pane-h-and-v-and-the-backend-follows-it-so-its-splits-are-the-reverse-of-every-other-backends.org=
+  - =issues/2026-12-10-under-kitty-iterm2-windows-terminal-and-tilix-the-split-routine-splits-the-sessions-pane-again-for-every-view.org=
+  - =issues/2026-12-10-wezterm-tilix-windows-terminal-ghostty-and-the-editor-backends-run-their-commands-with-no-timeout.org=
+  - =issues/2026-12-10-kitty-open-window-runs-no-init-command-and-drops-env-and-focus-false-so-a-new-kitty-tab-gets-only-a-shell.org=
+    (the same "new tab runs nothing" defect in kitty)
+
+* Confirmation
+  Not yet confirmed.
+
+  Put a fake =wt= on =PATH= that logs its argv. =open_window(title "t", cwd D, init_command "echo
+  hi")= logs =new-tab --title t --startingDirectory D --command powershell= today. Expected
+  something like =-w 0 new-tab --title t -d D <shell> <args running "echo hi">= with the environment
+  applied. =split_pane(.., Some(50), .., Some("x"))= logs =split-pane -V -s 50 x= today; expected
+  =-w 0=, a fraction (=-s 0.5=), and an error instead of ="wt:pane:1"= while the pane cannot be
+  identified.

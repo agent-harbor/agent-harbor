@@ -1,0 +1,44 @@
+#+TITLE: The feed's empty, loading, load-error and reconnecting states do not follow FEED-52 and FEED-55..57: no skeleton rows, no Retry, no reconnecting badge
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/components/task-details/ActivityFeed.tsx= (=ActivityFeed= render)
+  :spec: =specs/Design-System/WebUI/activity-feed.md= FEED-52, FEED-55, FEED-56, FEED-57, § 2.6 and § 2.8
+  :severity: medium -- a failed load has no recovery action and a dropped stream is not announced as such
+  :END:
+
+* Observed
+
+  =ActivityFeed.tsx:994-995@0abed1535a=: empty is =<p …>No activity yet.</p>= (no session state).
+  =:1043-1050=: loading is a centred overlay =<span>Loading activity…</span>= (no skeleton rows).
+  =:1052-1061=: any error is an absolutely placed top-right badge
+  "Connection error: {err().message}" (=bg-status-error-bg=), no Retry.
+  =connectionState= (='connecting' | 'connected' | 'disconnected' | 'error'=,
+  =:194, 452, 478=) is only exposed as =data-connection-state= (=:957=); nothing
+  shows "Reconnecting…" or "Disconnected — Retry".
+
+* Expected
+
+  =activity-feed.md:457-459@0abed1535a= (FEED-52): "Reconnecting and stream
+  errors show a small connection badge ("Reconnecting…", "Disconnected —
+  Retry") …". =:475-478= (FEED-55): "one quiet line in the centre of the column
+  ("Waiting for the agent's first step…") with the session's state". =:479-481=
+  (FEED-56): "4–6 skeleton rows in the style's own row grammar (mark, one or two
+  text bars) …". =:482-484= (FEED-57): "an inline banner at the top of the column
+  using =--status-error= tokens …, the message in plain words and a Retry button."
+
+* Evidence
+
+  Inferred from code reading; =grep -n "Reconnecting\|Retry\|skeleton" webui/app/src/components/task-details/ActivityFeed.tsx= finds nothing.
+
+* Reproduction / test idea
+
+  The §9 "Missing stories" =components-taskdetails-activityfeed--{empty,loading,load-error,reconnecting}=
+  with plays asserting the copy, 4–6 skeleton rows, a Retry button that refetches, and the reconnecting badge.
+
+* Related
+
+  spec-audit.md:512-516 (FEED-55..57 proposal).

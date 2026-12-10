@@ -1,0 +1,42 @@
+#+TITLE: Cursor-Recording-Notes.md says cursor-agent exposes no ACP server, but Agent Harbor drives "cursor-agent acp" in its remote matrix and ACP bridge
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading in a spec-vs-implementation audit; not measured)
+  :area: specs/3rd-Party-Agents/Cursor-Recording-Notes.md; crates/ah-cli/src/agent/remote_llm_proxy/acp_bridge.rs; crates/ah-cli/tests/remote_agent_matrix.rs (`e2e_cursor_consent_round_trip`)
+  :spec: specs/3rd-Party-Agents/Cursor-Recording-Notes.md § Known Limitations ("No ACP path")
+  :severity: low -- spec text contradicts code and another spec; no behavioural effect
+  :END:
+
+* Observed
+
+  - The remote-mode ACP bridge table lists `("cursor-agent acp", AgentSoftware::CursorCli)`
+    (crates/ah-cli/src/agent/remote_llm_proxy/acp_bridge.rs:490@0abed1535a).
+  - `e2e_cursor_consent_round_trip` runs "the REAL cursor-cli (`cursor-agent`)
+    ... over its NATIVE ACP transport (`cursor-agent acp`)"
+    (crates/ah-cli/tests/remote_agent_matrix.rs:4711-4714@0abed1535a).
+  - `CursorAgent::prepare_launch` comments that "`cursor-agent acp` is launched
+    directly by `ah tui acp-client`" (crates/ah-agents/src/cursor.rs:926-927@0abed1535a).
+  - The proxy has ACP-mode bootstrap handling for `cursor-agent acp`
+    (crates/llm-api-proxy/src/mitm.rs:5949@0abed1535a).
+
+* Expected
+
+  specs/3rd-Party-Agents/Cursor-Recording-Notes.md:118-121@0abed1535a: "**No ACP
+  path:** `cursor-agent` exposes **no ACP server** — it is a native-TUI agent
+  only. This is a protocol fact, not a defect ... there is no ACP fallback".
+
+  specs/SSH-Remote-Sessions.md:69-70@0abed1535a says the opposite: "the gate is
+  open for the cursor, goose, codex and claude ACP launches".
+
+* Evidence
+
+  Code reading and grep for `cursor-agent acp`. The Recording-Notes paragraph
+  should be replaced by the ACP path's status. Cursor-CLI.md does not mention
+  `cursor-agent acp` at all.
+
+* Related
+
+  - specs/SSH-Remote-Sessions.md; specs/Remote-LLM-Proxy-Coverage.md:503 (cursor-agent among bridged agents that need their own adapter)

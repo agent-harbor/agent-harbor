@@ -1,0 +1,73 @@
+#+TITLE: =GET /api/onboard/status= reports placeholders: =daemon.running= always false, multiplexer paths =/usr/bin/<id>=, no agent =config_path= or symlink =target=, and a FSKit =bundle_id= that is not the extension's
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f0
+  :area: crates/ah-rest-server/src/handlers/onboard.rs (=get_status=), crates/ah-core/src/onboard/types.rs (=DetectedMultiplexer=, =DetectedAgent=)
+  :spec: specs/User-Onboarding.md § REST API Endpoints → Initialization Endpoint; § Data Structures (=MultiplexerInfo=, =AgentInfo=, =DaemonStatus=, =FskitStatus=); § Install Script Automation → Integration with GUI
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =get_status= (=crates/ah-rest-server/src/handlers/onboard.rs:520-624@3ea0520f0=)
+  fills five fields with fixed values, each marked as such in the code:
+
+  - =multiplexers[].path=: =format!("/usr/bin/{}", m.id)= ("Placeholder - TODO:
+    store actual path", =:556=). A Homebrew tmux at =/opt/homebrew/bin/tmux= is
+    reported at =/usr/bin/tmux=. =DetectedMultiplexer= keeps no path.
+  - =agents[].config_path=: always absent ("TODO: Add config_path to
+    DetectedAgent", =:571=).
+  - =daemon.running=: always =false= ("TODO: Check if daemon is running",
+    =:590=).
+  - =cli_symlink.target=: always absent ("TODO: Read symlink target", =:597=).
+  - =fskit_extension.bundle_id=: ="com.agentharbor.AgentHarborFSKitExtension"=
+    (=:601=). The extension's identifier, the one detection itself looks for, is
+    =com.agentharbor.AgentHarbor.AgentHarborFS=
+    (=crates/agentharborfs/src/modes/fskit_enablement.rs:45=,
+    =crates/ah-core/src/onboard/types.rs:195=, and the extension's =Info.plist=).
+
+  The GUI's step plan does not read =running= or the paths, so no wizard
+  step misbehaves today. A client following the spec's GUI integration rule
+  (skip the daemon step only when =installed && running=) would never skip it.
+
+* Expected
+
+  =specs/User-Onboarding.md:403-471@3ea0520f0= (the status example) reports real
+  values: ="path": "/opt/homebrew/bin/zellij"=, ="config_path":
+  "/Users/alice/.claude/.credentials.json"=, ="running": false= meaning the
+  socket is not responsive, ="target": null= only when there is no symlink.
+
+  =specs/User-Onboarding.md:279-283@3ea0520f0=: =running: bool, // Socket exists
+  and responsive=; =:247-250=: =path: PathBuf, // /usr/bin/tmux=;
+  =:276=: =config_path: Option<PathBuf>, // Where system/registry credentials are stored=.
+
+  =specs/User-Onboarding.md:2448-2459@3ea0520f0= (Integration with GUI):
+  =if (status.daemon?.installed && status.daemon?.running) { // Skip daemon installation step }=.
+
+  The FSKit identifier in the spec (=:287=, =:439=) is the same wrong string as
+  the code's, so the spec needs the fix too.
+
+* Evidence
+
+  Found by reading code at 3ea0520f0; nothing was run.
+
+  - Code read: =get_status=, =DetectedMultiplexer= / =DetectedAgent=
+    (=crates/ah-core/src/onboard/types.rs:10-58=), =fskit_enablement.rs:45=.
+
+* Related
+
+  - issues/2026-12-10-the-desktop-wizards-system-setup-step-cannot-install-the-snapshot-daemon-or-the-cli-symlink.org (=daemon.running= is the one placeholder that step would need)
+  - issues/2026-11-07-onboard-import-credentials-never-reports-imported-from.org (another always-absent field)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: an =onboard_api_test= case with a multiplexer shim in a temporary
+  =PATH= directory, asserting =multiplexers[0].path= is that shim's path; and
+  a unit check that =fskit_extension.bundle_id= equals =FSKIT_EXTENSION_ID=.

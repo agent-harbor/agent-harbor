@@ -141,7 +141,7 @@ sudo apt install agent-harbor</code></pre>
   <p><code>agent-harbor-ai-tools</code> &mdash; the bundled AI coding agents, installed with agent-harbor</p>
 
   <h2>Supported Distributions</h2>
-  <p>Ubuntu 22.04+, Debian 11+, Pop!_OS, Linux Mint, and other Debian-based distributions.</p>
+  <p>Ubuntu 22.04+, Debian 12+, Pop!_OS, Linux Mint, and other Debian-based distributions.</p>
 
   <h2>GPG Key</h2>
   <p>Repository packages are signed. The public key is available at <a href="/gpg-key.asc">/gpg-key.asc</a>.</p>

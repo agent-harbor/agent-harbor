@@ -50,6 +50,14 @@
 //! tier's `as-of` date, and every refused world-data copy the resolver read
 //! one line ([`ModelTiers::record_refusals`]). A world-data tier no item used
 //! is not reported.
+//!
+//! The capability-model upkeep's tier-coverage check ([`tier_coverage`] for
+//! one agent version, [`recorded_tier_coverage`] over every recorded
+//! catalog; `specs/Agent-Capability-Model.md` § Configuration Facet, "The
+//! upkeep check") reports a version whose built-in catalog offers none of a
+//! tier's world-data models. It matches through the resolver's own
+//! [`first_offered_tier_model`], so the check and the resolver cannot
+//! disagree about what a version offers.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -58,10 +66,13 @@ use ah_config_types::agent_config::agents::config_agent_name;
 use ah_config_types::agent_config::{AgentConfigResolution, LayerRef};
 use ah_domain_types::AgentSoftware;
 use ah_lib_loader::AhLib;
+use ah_scenario_format::agent_question::capabilities::VersionScope;
 use ah_scenario_format::agent_question::config_facet::model_catalog::{
-    CatalogOffer, ModelCatalog, ModelProvider, model_catalog,
+    CatalogOffer, MODEL_CATALOGS, ModelCatalog, ModelProvider, model_catalog,
 };
-use ah_world_data::{ModelTier, provider_catalog_asset};
+use ah_world_data::{
+    ModelTier, ProviderCatalog, TierModels, load_provider_catalog, provider_catalog_asset,
+};
 
 use super::report::{LaunchReport, ReportLine, ReportResult};
 use super::{LaunchFacts, TargetAgent, applies_to};
@@ -242,27 +253,7 @@ impl<'a> ModelTiers<'a> {
                 self.agent_label()
             )
         })?;
-        let provider = match catalog.provider {
-            ModelProvider::Fixed(provider) => provider.to_string(),
-            ModelProvider::ConfiguredModelPrefix => {
-                let model = self.session_model.as_deref().ok_or_else(|| {
-                    format!(
-                        "{}'s provider is the `<provider>/` prefix of its model, and the launch \
-                         names no model (`--model` or agent-config.agents.{}.model)",
-                        config_agent_name(self.agent),
-                        config_agent_name(self.agent)
-                    )
-                })?;
-                match model.split_once('/') {
-                    Some((provider, _)) if !provider.is_empty() => provider.to_string(),
-                    _ => {
-                        return Err(format!(
-                            "the model `{model}` names no provider (`<provider>/<model>`)"
-                        ));
-                    }
-                }
-            }
-        };
+        let provider = catalog_provider(catalog, self.session_model.as_deref())?;
         let asset = provider_catalog_asset(&provider)
             .ok_or_else(|| format!("the provider `{provider}` is not a world-data catalog name"))?;
         let load =
@@ -288,34 +279,20 @@ impl<'a> ModelTiers<'a> {
         let assigned = world.tier(tier).ok_or_else(|| {
             format!("the world data assigns no `{tier}` model for the provider `{provider}`")
         })?;
-        for entry in &assigned.models {
-            let Some(model) = world.model(entry) else {
-                continue;
-            };
-            let offered = match (catalog.offer, catalog.provider) {
-                (CatalogOffer::AnyProviderModel, ModelProvider::ConfiguredModelPrefix) => {
-                    Some(format!("{provider}/{}", model.id))
-                }
-                (CatalogOffer::AnyProviderModel, ModelProvider::Fixed(_)) => Some(model.id.clone()),
-                (CatalogOffer::Listed(_), _) => {
-                    let mut names: Vec<&str> = vec![entry.as_str(), model.id.as_str()];
-                    names.extend(model.aliases.iter().map(String::as_str));
-                    names.into_iter().find(|name| catalog.offers(name)).map(str::to_string)
-                }
-            };
-            if let Some(offered) = offered {
-                return Ok(TierUse {
-                    tier,
-                    model: offered,
-                    origin: TierOrigin::WorldData(WorldDataTier {
-                        provider: provider.clone(),
-                        asset: asset.clone(),
-                        copy: format!("{} copy, {}", file.tier.label(), file.location),
-                        entry: entry.clone(),
-                        as_of: assigned.fact.as_of.to_string(),
-                    }),
-                });
-            }
+        if let Some((entry, offered)) =
+            first_offered_tier_model(catalog, &provider, world, assigned)
+        {
+            return Ok(TierUse {
+                tier,
+                model: offered,
+                origin: TierOrigin::WorldData(WorldDataTier {
+                    provider: provider.clone(),
+                    asset: asset.clone(),
+                    copy: format!("{} copy, {}", file.tier.label(), file.location),
+                    entry: entry.to_string(),
+                    as_of: assigned.fact.as_of.to_string(),
+                }),
+            });
         }
         Err(format!(
             "the built-in model catalog of {} offers none of the world data's `{tier}` models \
@@ -338,6 +315,201 @@ fn configured_agent_model(
         .find(|(spelling, _)| applies_to(Some(std::slice::from_ref(*spelling)), agent))
         .and_then(|(_, settings)| settings.model.as_ref())
         .map(|model| model.value.clone())
+}
+
+/// The model provider of the agent version whose built-in catalog is
+/// `catalog`: the one its code fixes, or, for an agent whose provider is the
+/// `<provider>/` prefix of its model (OpenCode), that prefix of
+/// `configured_model`. `Err` says why there is none.
+pub fn catalog_provider(
+    catalog: &ModelCatalog,
+    configured_model: Option<&str>,
+) -> Result<String, String> {
+    match catalog.provider {
+        ModelProvider::Fixed(provider) => Ok(provider.to_string()),
+        ModelProvider::ConfiguredModelPrefix => {
+            let agent = config_agent_name(catalog.agent);
+            let model = configured_model.ok_or_else(|| {
+                format!(
+                    "{agent}'s provider is the `<provider>/` prefix of its model, and the launch \
+                     names no model (`--model` or agent-config.agents.{agent}.model)"
+                )
+            })?;
+            match model.split_once('/') {
+                Some((provider, _)) if !provider.is_empty() => Ok(provider.to_string()),
+                _ => Err(format!(
+                    "the model `{model}` names no provider (`<provider>/<model>`)"
+                )),
+            }
+        }
+    }
+}
+
+/// The first of a tier's world-data models (`assigned`, in its order of
+/// preference, from `provider`'s catalog `world`) that the built-in catalog
+/// `catalog` offers: the world-data entry and the name the agent is given.
+/// A listed catalog is matched under the entry's world-data name, then the
+/// model's id, then its aliases, and the agent gets the name its catalog
+/// lists; an agent that takes any model of its provider gets the id
+/// (`<provider>/<id>` when the provider is its model's prefix). The tier
+/// resolver and the upkeep's tier-coverage check both match through this.
+pub fn first_offered_tier_model<'w>(
+    catalog: &ModelCatalog,
+    provider: &str,
+    world: &ProviderCatalog,
+    assigned: &'w TierModels,
+) -> Option<(&'w str, String)> {
+    assigned.models.iter().find_map(|entry| {
+        let model = world.model(entry)?;
+        let offered = match (catalog.offer, catalog.provider) {
+            (CatalogOffer::AnyProviderModel, ModelProvider::ConfiguredModelPrefix) => {
+                Some(format!("{provider}/{}", model.id))
+            }
+            (CatalogOffer::AnyProviderModel, ModelProvider::Fixed(_)) => Some(model.id.clone()),
+            (CatalogOffer::Listed(_), _) => {
+                let mut names: Vec<&str> = vec![entry.as_str(), model.id.as_str()];
+                names.extend(model.aliases.iter().map(String::as_str));
+                names.into_iter().find(|name| catalog.offers(name)).map(str::to_string)
+            }
+        }?;
+        Some((entry.as_str(), offered))
+    })
+}
+
+/// What the tier-coverage check found for one agent version.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TierCoverageFinding {
+    /// The world data names models for `tier` and the version's built-in
+    /// catalog offers none of them.
+    MissingTierModel {
+        /// The tier.
+        tier: ModelTier,
+        /// The world data's models for the tier, in its order of preference.
+        world_models: Vec<String>,
+    },
+    /// The version could not be checked: its provider is unknown or its
+    /// provider's world data has no copy in effect.
+    Unchecked {
+        /// Why.
+        reason: String,
+    },
+}
+
+/// One line of the tier-coverage check of the capability-model upkeep
+/// (`specs/Agent-Capability-Model.md` § Configuration Facet, "The upkeep
+/// check"; ACM-AREQ1): a facet-diff line ([`std::fmt::Display`]), such as
+/// `codex 0.150.0: model tier strongest, world data: gpt-6-astra, not in the
+/// release's catalog`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TierCoverageLine {
+    /// The agent.
+    pub agent: AgentSoftware,
+    /// The version checked (a recorded catalog's first version).
+    pub version: String,
+    /// What was found.
+    pub finding: TierCoverageFinding,
+}
+
+impl std::fmt::Display for TierCoverageLine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let agent = config_agent_name(self.agent);
+        match &self.finding {
+            TierCoverageFinding::MissingTierModel { tier, world_models } => write!(
+                f,
+                "{agent} {}: model tier {tier}, world data: {}, not in the release's catalog",
+                self.version,
+                world_models.join(", ")
+            ),
+            TierCoverageFinding::Unchecked { reason } => {
+                write!(
+                    f,
+                    "{agent} {}: model tiers not checked: {reason}",
+                    self.version
+                )
+            }
+        }
+    }
+}
+
+/// The tier-coverage check of one agent version: one line per tier (`fast`,
+/// `balanced`, `strongest`) whose world-data models for the version's
+/// provider the version's built-in catalog `catalog` offers none of, matched
+/// as the tier resolver matches them ([`first_offered_tier_model`]). The
+/// world data is read through `world`'s overlay chain; a tier the world data
+/// does not assign gets no line. `configured_model` gives the provider of an
+/// agent that takes it from its model (OpenCode follows its provider); a
+/// version whose provider or provider catalog is unavailable gets one
+/// [`TierCoverageFinding::Unchecked`] line. The check only reports.
+pub fn tier_coverage(
+    catalog: &ModelCatalog,
+    version: &str,
+    configured_model: Option<&str>,
+    world: &AhLib,
+) -> Vec<TierCoverageLine> {
+    let line = |finding| TierCoverageLine {
+        agent: catalog.agent,
+        version: version.to_string(),
+        finding,
+    };
+    let unchecked = |reason| vec![line(TierCoverageFinding::Unchecked { reason })];
+    let provider = match catalog_provider(catalog, configured_model) {
+        Ok(provider) => provider,
+        Err(reason) => return unchecked(reason),
+    };
+    let Some(load) = load_provider_catalog(world, &provider) else {
+        return unchecked(format!(
+            "the provider `{provider}` is not a world-data catalog name"
+        ));
+    };
+    let Some(file) = &load.loaded else {
+        return unchecked(format!(
+            "no copy of ah-lib://{} is in effect ({})",
+            load.asset,
+            if load.is_missing() {
+                "there is none"
+            } else {
+                "every copy is refused"
+            }
+        ));
+    };
+    ModelTier::ALL
+        .into_iter()
+        .filter_map(|tier| {
+            let assigned = file.data.tier(tier)?;
+            first_offered_tier_model(catalog, &provider, &file.data, assigned)
+                .is_none()
+                .then(|| {
+                    line(TierCoverageFinding::MissingTierModel {
+                        tier,
+                        world_models: assigned.models.clone(),
+                    })
+                })
+        })
+        .collect()
+}
+
+/// [`tier_coverage`] over every recorded built-in catalog
+/// ([`MODEL_CATALOGS`]) whose provider the agent's code fixes, each checked
+/// at the first version it holds for (an `Any` record as `any version`): the
+/// upkeep workflow's sweep. A catalog whose provider is the configured
+/// model's (OpenCode) offers every model of that provider, so it has nothing
+/// to lack and is not swept.
+pub fn recorded_tier_coverage(world: &AhLib) -> Vec<TierCoverageLine> {
+    MODEL_CATALOGS
+        .iter()
+        .filter(|catalog| matches!(catalog.provider, ModelProvider::Fixed(_)))
+        .flat_map(|catalog| {
+            let versions: Vec<&str> = match catalog.versions {
+                VersionScope::From(first) => vec![first],
+                VersionScope::Exact(versions) => versions.to_vec(),
+                VersionScope::Any | VersionScope::Except(_) => vec!["any version"],
+            };
+            versions
+                .into_iter()
+                .flat_map(|version| tier_coverage(catalog, version, None, world))
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 /// The `partial` loss of a tier with no model for `agent`; `runs` names what

@@ -1,0 +1,36 @@
+#+TITLE: The Arena pane header shows "Writing…" only before the first token, never "Done", and the streaming text has no end caret or dot
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/pages/arena/ArenaPageView.tsx= (=AnswerPane=)
+  :spec: =specs/Design-System/WebUI/arena-leaderboard.md= ARENA-4, ARENA-6, § 2.1
+  :severity: low -- the user cannot tell a finished answer from one still streaming
+  :END:
+
+* Observed
+
+  =AnswerPane= (webui/app/src/pages/arena/ArenaPageView.tsx:111-115@0abed1535a) shows "Writing…" when
+  =!props.response=; once any text exists the status disappears. There is no "Done", no streaming dot, no thinking
+  indicator, and the =Markdown= body (line 127) has no trailing caret/dot.
+
+* Expected
+
+  arena-leaderboard.md:80-82@0abed1535a (ARENA-4): "header "Model A" / "Model B" (14 px 600) with a status at the
+  right (streaming dot + "Writing…", "Done", thinking indicator for Think levels)"; arena-leaderboard.md:91-92
+  (ARENA-6): "A 3-line skeleton until the first token, then text with a blinking-free caret or a pulsing dot at the end".
+  The skeleton is met.
+
+* Evidence
+
+  Read of =AnswerPane=. The VM has no per-side "complete" flag (arena-page-vm.ts: phases idle/streaming/voting/revealed), so the View cannot know. Inferred from code reading.
+
+* Reproduction / test idea
+
+  Story =pages-arena--streaming-partial=: the pane with partial text shows "Writing…" and a dot; =--battle-complete= shows "Done" in both headers.
+
+* Related
+
+  milestones/2026-11-30-WebUI-Brief-Gaps.milestones.org:33 (per-side end states for failure).

@@ -1,0 +1,188 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# The YUM repository signs every .rpm it serves with the release key, and the
+# release refuses a package that is not signed with it (specs/Packaging.md,
+# § "RPM package signatures"; issues/2026-11-19-the-installers-dnf-and-yum-
+# path-requires-package-signatures-that-the-published-rpms-do-not-carry.org).
+#
+# What this proves, with the real scripts, a real nFPM package and the real
+# rpm, rpmsign and createrepo_c:
+#   1. scripts/check-rpm-signatures.sh refuses an unsigned package (which
+#      `rpmkeys -K` alone reports as "digests OK", exit 0) and a package signed
+#      with another key, and accepts one signed with the given key;
+#   2. scripts/build-yum-repo.sh signs each package it publishes, with
+#      SHA-256, so the published packages pass that check against the
+#      repository's own gpg-key.asc;
+#   3. the published agent-harbor.repo sets gpgcheck=1 and repo_gpgcheck=1 for
+#      a signed repository, and 0 for an unsigned local one (--skip-signing).
+#
+# No mocks: the signing keys are throwaway keys generated in a temporary
+# GNUPGHOME, because the release key is a secret only the release job holds.
+# The release job runs the same scripts with that key.
+
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+work="$(mktemp -d)"
+for tool in nfpm rpm rpmsign rpmkeys createrepo_c zstd; do
+  command -v "${tool}" >/dev/null 2>&1 || {
+    echo "yum-repo-rpm-signing-test: ${tool} not found (enter the Nix dev shell)" >&2
+    exit 2
+  }
+done
+
+# The gpg rpmsign itself runs (rpm's %__gpg), so the keys are made and used by
+# the same GnuPG whatever the host has on PATH; the release job's
+# build-yum-repo.sh calls `gpg` for the metadata and rpmsign for the packages.
+gpg_bin="$(rpm --eval '%__gpg')"
+[[ -x "${gpg_bin}" ]] || {
+  echo "yum-repo-rpm-signing-test: rpm's gpg (${gpg_bin}) is not executable" >&2
+  exit 2
+}
+gpg() { "${gpg_bin}" "$@"; }
+mkdir -p "${work}/bin"
+ln -s "${gpg_bin}" "${work}/bin/gpg"
+export PATH="${work}/bin:${PATH}"
+trap '"$(dirname "${gpg_bin}")/gpgconf" --homedir "${work}/gnupg" --kill gpg-agent >/dev/null 2>&1 || true; rm -rf "${work:?}"' EXIT
+
+failures=0
+pass() { echo "ok: $*"; }
+fail() {
+  echo "FAIL: $*" >&2
+  failures=$((failures + 1))
+}
+
+export GNUPGHOME="${work}/gnupg"
+mkdir -m 700 "${GNUPGHOME}"
+
+# new_key NAME: generate a throwaway signing key and print its fingerprint.
+new_key() {
+  gpg --batch --quiet --passphrase '' \
+    --quick-gen-key "$1 <$1@test.invalid>" rsa3072 sign 1d >/dev/null 2>&1
+  gpg --list-keys --with-colons "$1@test.invalid" | awk -F: '/^fpr/ { print $10; exit }'
+}
+
+release_key="$(new_key release)"
+other_key="$(new_key other)"
+gpg --armor --export "${release_key}" >"${work}/release.asc"
+gpg --armor --export "${other_key}" >"${work}/other.asc"
+
+# A real package, built the way the release builds its .rpm files.
+mkdir -p "${work}/src" "${work}/packages"
+echo fixture >"${work}/src/fixture"
+cat >"${work}/nfpm.yaml" <<EOF
+name: agent-harbor-signing-fixture
+arch: amd64
+version: 1.0.0
+release: 1
+maintainer: 'Test <test@test.invalid>'
+description: signing fixture
+contents:
+  - src: ${work}/src/fixture
+    dst: /usr/share/agent-harbor-signing-fixture/fixture
+EOF
+nfpm pkg -f "${work}/nfpm.yaml" -p rpm -t "${work}/packages/" >/dev/null
+unsigned="$(find "${work}/packages" -name '*.rpm' -print -quit)"
+
+# sign_copy KEY OUT: a copy of the fixture signed with KEY.
+sign_copy() {
+  cp "${unsigned}" "$2"
+  rpmsign --addsign --define "_gpg_name $1" --define "_gpg_digest_algo sha256" "$2" >/dev/null
+}
+sign_copy "${release_key}" "${work}/signed-release.rpm"
+sign_copy "${other_key}" "${work}/signed-other.rpm"
+
+check="${root}/scripts/check-rpm-signatures.sh"
+
+# 1. The gate.
+if out="$("${check}" "${work}/release.asc" "${unsigned}" 2>&1)"; then
+  fail "the gate accepted an unsigned package: ${out}"
+elif [[ "${out}" == *"REFUSED"*"digests OK"* ]]; then
+  pass "the gate refuses an unsigned package that rpmkeys -K calls 'digests OK'"
+else
+  fail "the gate refused an unsigned package without naming it: ${out}"
+fi
+
+if "${check}" "${work}/release.asc" "${work}/signed-other.rpm" >/dev/null 2>&1; then
+  fail "the gate accepted a package signed with another key"
+else
+  pass "the gate refuses a package signed with another key"
+fi
+
+if out="$("${check}" "${work}/release.asc" "${work}/signed-release.rpm" 2>&1)"; then
+  pass "the gate accepts a package signed with the given key"
+else
+  fail "the gate refused a package signed with the given key: ${out}"
+fi
+
+if "${check}" "${work}/release.asc" "${work}/signed-release.rpm" "${unsigned}" >/dev/null 2>&1; then
+  fail "the gate accepted a set with one unsigned package"
+else
+  pass "one unsigned package fails the whole set"
+fi
+
+# 2. and 3. The repository build signs what it publishes.
+if ! GPG_KEY_ID="${release_key}" "${root}/scripts/build-yum-repo.sh" \
+  -i "${work}/packages" -o "${work}/repo" >"${work}/build.log" 2>&1; then
+  fail "build-yum-repo.sh failed:"
+  cat "${work}/build.log" >&2
+else
+  published=("${work}"/repo/packages/*.rpm)
+  if "${check}" "${work}/repo/gpg-key.asc" "${published[@]}" >"${work}/check.log" 2>&1; then
+    pass "every published package verifies against the repository's gpg-key.asc"
+  else
+    fail "a published package does not verify against gpg-key.asc: $(cat "${work}/check.log")"
+  fi
+
+  sig="$(rpm -qp --qf '%{RSAHEADER:pgpsig}' "${published[0]}" 2>/dev/null || true)"
+  if [[ "${sig}" == *SHA256* ]]; then
+    pass "the package signature uses SHA-256 (${sig%%,*})"
+  else
+    fail "the package signature is not SHA-256: '${sig}'"
+  fi
+
+  # The metadata was built from the signed files: primary.xml's checksum is
+  # that of the published (signed) package.
+  # createrepo_c compresses primary.xml with zstd from 1.0 on, gzip before.
+  sum="$(sha256sum "${published[0]}" | cut -d' ' -f1)"
+  primary="$(find "${work}/repo/repodata" -name '*-primary.xml*' -print -quit)"
+  case "${primary}" in
+  *.zst) read_primary=(zstd -dcq) ;;
+  *.gz) read_primary=(gzip -dc) ;;
+  *.xz) read_primary=(xz -dc) ;;
+  *) read_primary=(cat) ;;
+  esac
+  if "${read_primary[@]}" "${primary}" | grep -q "${sum}"; then
+    pass "the repository metadata names the signed package's checksum"
+  else
+    fail "the repository metadata does not name the signed package's checksum"
+  fi
+
+  repo_file="${work}/repo/agent-harbor.repo"
+  if grep -qx 'gpgcheck=1' "${repo_file}" && grep -qx 'repo_gpgcheck=1' "${repo_file}"; then
+    pass "the published agent-harbor.repo checks packages and metadata"
+  else
+    fail "agent-harbor.repo does not set gpgcheck=1 and repo_gpgcheck=1: $(grep gpgcheck "${repo_file}")"
+  fi
+fi
+
+if ! "${root}/scripts/build-yum-repo.sh" --skip-signing \
+  -i "${work}/packages" -o "${work}/repo-unsigned" >"${work}/build-unsigned.log" 2>&1; then
+  fail "build-yum-repo.sh --skip-signing failed:"
+  cat "${work}/build-unsigned.log" >&2
+else
+  repo_file="${work}/repo-unsigned/agent-harbor.repo"
+  if grep -qx 'gpgcheck=0' "${repo_file}" && grep -qx 'repo_gpgcheck=0' "${repo_file}"; then
+    pass "an unsigned local repository's agent-harbor.repo checks nothing it cannot pass"
+  else
+    fail "an unsigned repository's agent-harbor.repo: $(grep gpgcheck "${repo_file}")"
+  fi
+fi
+
+if [[ "${failures}" -ne 0 ]]; then
+  echo "yum-repo-rpm-signing-test: ${failures} failure(s)" >&2
+  exit 1
+fi
+echo "yum-repo-rpm-signing-test: all checks passed"

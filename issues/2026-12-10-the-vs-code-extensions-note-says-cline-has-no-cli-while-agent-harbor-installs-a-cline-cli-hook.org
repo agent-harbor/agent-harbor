@@ -1,10 +1,13 @@
-#+TITLE: The VS Code extensions note says Cline has no standalone CLI and cannot be integrated, while Agent Harbor installs a hook for the Cline CLI
+#+TITLE: The VS Code extensions note says Cline has no standalone CLI and cannot be integrated, while Agent Harbor has a verified Cline CLI hook contract
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents 0abed1535a29 (read, not run)
+  :observed_in: agent-harbor agents @ 0abed1535a29 (spec-vs-implementation audit, code reading; not run)
   :area: =specs/3rd-Party-Agents/VS-Code-Extensions-Note.md= (§ "Cline"); =crates/ah-agents/src/notification_capability/=
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-3p-c, spec-vs-implementation audit, 2026-12-10
   :END:
 
 * Observed
@@ -23,8 +26,7 @@
     =crates/ah-agents/src/notification_capability/capability.rs= records a
     =HookFormat::Cline= contract verified against "@cline/cli 3.0.71
     (commit 23791b9323)".
-  - =install_cline_hook()= in =notification_capability/hook.rs= installs a
-    =PostToolUse= hook under =$CLINE_DIR/hooks= / =~/.cline/hooks=.
+  - =install_cline_hook()= in =notification_capability/hook.rs= writes a =PostToolUse= hook under =$CLINE_DIR/hooks= / =~/.cline/hooks= (called only from tests at 0abed1535a29), and =ah agent notification-hook --format cline= emits Cline's hook output.
   - =specs/Agent-Notification-Channel.md= specifies
     =ah agent notification-hook --format codex|gemini|cline=, and
     =3rd-Party-Agent-Description-Template.md= lists "Cline CLI" separately
@@ -42,6 +44,8 @@
 
 * Evidence
 
+  Inferred from reading at 0abed1535a29 (re-checked at 70a2eb2caeb7); nothing was run.
+
   - =grep -n 'CLI availability\|Not feasible\|CAN be automated' specs/3rd-Party-Agents/VS-Code-Extensions-Note.md=
   - =grep -n -B2 -A8 'CLINE_AGENT_KEY' crates/ah-agents/src/notification_capability/capability.rs=
   - =crates/ah-agents/tests/notification_tier.rs= already exercises the
@@ -52,4 +56,12 @@
 * Related
 
   - =2026-12-10-the-vs-code-extensions-note-counts-windsurf-crush-and-groq-among-twelve-integrated-cli-agents.org=
-  - Audit ledger =Measurements/2026-12-10-spec-impl-audit-ah-3p-c.md=.
+  - Audit ledger =docs/audits/2026-12-10-spec-impl-audit-ah-3p-c.md=.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Two documents disagree and no program checks either statement. It is
+  confirmed by an independent reader re-checking both quotes at the current
+  tip, and resolved by the owner choosing which statement governs.

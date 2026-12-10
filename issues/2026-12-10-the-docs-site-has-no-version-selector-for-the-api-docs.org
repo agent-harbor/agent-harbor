@@ -1,0 +1,44 @@
+#+TITLE: The docs site has no version selector for the API docs that its design brief lists
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =apps/docs.agent-harbor.com/app/layout.tsx= (=RootLayout=, =navbar=)
+  :spec: =specs/Design-System/Docs-Site-Design-Brief.md= (no id), § Product-Specific Patterns
+  :severity: low -- the brief lists a pattern the site does not have; either the brief is aspirational or the feature is missing
+  :END:
+
+* Observed
+
+  apps/docs.agent-harbor.com/app/layout.tsx:52@0abed1535a:
+  =const navbar = <Navbar logo={<Logo />} projectLink={projectLink} />;= and =<Layout navbar=... pageMap=...>=
+  (layout.tsx:61-72) — Nextra's default docs theme, with no version switcher in the navbar,
+  sidebar or =_meta.ts=. The other listed patterns are present: light/dark (nextra-theme-docs),
+  code-block copy (Nextra default), collapsible sidebar (=pageMap=), search (Pagefind,
+  package.json =build:pagefind=), logo (=components/Logo=).
+
+* Expected
+
+  specs/Design-System/Docs-Site-Design-Brief.md:15@0abed1535a: "- Version selector for API docs".
+  specs/Docs-Site-PRD.md does not mention a version selector or versioned docs
+  (=grep -n -i 'version selector\|versioned' specs/Docs-Site-PRD.md= → no hits).
+
+  Proposed: remove the line from the brief (the PRD does not ask for it), or add the selector
+  to the PRD and the site.
+
+* Evidence
+
+  =grep -rn -i 'version' apps/docs.agent-harbor.com/app/_meta.ts apps/docs.agent-harbor.com/components= → none;
+  =grep -rli 'version selector' issues/ milestones/ specs/= → only the brief and an unrelated
+  milestone (Active-Proxy). Inferred from code reading.
+
+* Reproduction / test idea
+
+  Open docs.agent-harbor.com and look for a version control in the navbar of an API page;
+  or a Playwright check for a =[aria-label*=version i]= control.
+
+* Related
+
+  specs/Docs-Site-PRD.md; specs/Design-System/Website-Design-Brief.md.

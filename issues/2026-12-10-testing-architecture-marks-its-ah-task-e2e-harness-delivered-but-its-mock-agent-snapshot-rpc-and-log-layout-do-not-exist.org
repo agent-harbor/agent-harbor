@@ -1,0 +1,74 @@
+#+TITLE: Testing-Architecture marks its ah task E2E harness delivered, but its mock agent, snapshot RPC and log layout do not exist
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f0
+  :area: specs/Testing-Architecture.md; crates/ah-domain-types/src/agent.rs (AgentSoftware); crates/ah-cli/tests; Justfile
+  :spec: specs/Testing-Architecture.md
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The pieces the spec names as the harness are not in the tree:
+  - *Hidden =--agent mock=.* =AgentSoftware=
+    (=crates/ah-domain-types/src/agent.rs:32-84@3ea0520f0=) has no mock
+    variant. No =ah-cli= code special-cases ="mock"=. The mock agent is
+    reached through ACP instead (=mock-agent --scenario ...=, for example
+    =agent.rs:2624=).
+  - *Test-executor RPC.* No =POST /snapshot { label }= endpoint exists.
+    =rg -n '"/snapshot"' .= finds nothing.
+  - *Log layout.* No code writes
+    =target/tmp/ah-cli-e2e/<scenario>/<terminalProfileId>/...=.
+    =rg -n 'ah-cli-e2e'= over =crates/=, =tests/= and the =Justfile= finds
+    nothing, and there is no =ah-cli-e2e <scenario>= Just target. The nearest
+    layout is the agent-activity harness's
+    =target/tmp/<scenario>/<profile>/screenshots/<label>.golden=
+    (=tests/e2e-tests/agent-activity-integration/src/screenshot.rs:320=), which
+    is for a different surface.
+  - The =ah task= scenario tests that exist
+    (=crates/ah-cli/tests/task_scenario_tests.rs=) drive =userCommand= steps from
+    YAML. They have no vt100 capture or labeled snapshot RPC.
+
+* Expected
+
+  =specs/Testing-Architecture.md@3ea0520f0=:
+  - =:31-32=, =:93=: "=--agent=mock= (hidden): reserved for tests; launches the
+    mock agent instead of a real agent."
+  - =:38-40=: "Minimal shape (local test runner): =POST /snapshot { label: string }=
+    → stores a labeled vt100 snapshot and returns ={ path }=."
+  - =:86-88=: the per-run directory
+    =target/tmp/ah-cli-e2e/<scenario>/<terminalProfileId>/<timestamp>-<pid>/=,
+    goldens under =.../snapshots/<label>.golden=, and a summary JSON.
+  - =:98-123=: TA-1, TA-2 and TA-3 have every verification box checked
+    (=[x]=), including "Golden snapshots captured at labeled points".
+  - =:127=: "Add Just targets for local runs, e.g., =ah-cli-e2e <scenario>=".
+
+* Evidence
+
+  Found by reading code at 3ea0520f0; nothing was run.
+
+  - Searches as listed above. This is read from the code and the spec. Nothing
+    was run.
+  - The spec reads as the record of a delivered harness. Either the harness
+    was replaced (by ACP mock-agent scenarios and =task_scenario_tests.rs=)
+    and the spec should describe what replaced it, or the harness is still to
+    be built and the checked boxes are wrong.
+
+* Related
+
+  - specs/Terminal-Config.md, specs/Scenario-Format.md (=terminalProfileId=, =terminalRef=)
+  - issues/2026-12-10-a-scenarios-terminalref-is-parsed-but-no-runner-loads-a-terminal-profile.org
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate this: it is documentation text the code has
+  moved past. It is confirmed by an independent reader re-checking the quotes
+  in * Observed against the cited code at the current tip, and closed by the
+  edit to the document.

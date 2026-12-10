@@ -1,0 +1,100 @@
+#+TITLE: A repository's [network] allow-dynamic-domains arms the egress broker although the policy floor reports it clamped
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-cli/src/main.rs (the =AgentCommands::Start= dispatch, =AH_NET_CONFIG_JSON=); crates/ah-cli/src/config.rs (=load_config_in_workspace=, the TPWI M19 substitution); crates/ah-cli/src/security_floor.rs (=ClampedConsumerKeys::apply_to_sandbox=); crates/ah-cli/src/agent/start.rs (=resolve_domain_settings=); crates/ah-cli/src/agent/network.rs (=DomainSettings::resolve=)
+  :spec: specs/Sandboxing/Egress-Broker.md § Security-critical: the monotonic policy floor, § Security considerations
+  :kind: divergence
+  :severity: medium
+  :class: security
+  :source: audit-ah-sandboxing, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The policy floor declares =network.allow-dynamic-domains= as
+  =Monotonicity::BoolSafe(false)= with =AbsentFloor::SafeValueIsTheDefault=.
+  So when only an untrusted scope (a repository's =.agents/config.toml= or
+  =.agents/config.user.toml=, or a workspace file) sets it to =true=, the floor
+  computes =false= (=ClampedToScopeFloor=), and =ah config --explain-security=
+  reports it so.
+
+  Nothing applies that result. The loader substitutes the floor's clamped
+  values back into the typed configuration only for the sandbox keys
+  (=ClampedConsumerKeys::apply_to_sandbox=); the =[network]= section stays the
+  raw merge of every layer. The =ah agent start= dispatch then serializes that
+  raw section into =AH_NET_CONFIG_JSON= (its comment says "the config is
+  already clamped by the monotonic policy floor at load time, so the launch
+  path may honor it directly"), and =resolve_domain_settings= arms the broker
+  from it through =DomainSettings::resolve=, which does no clamping. The launch
+  gate =enforce_third_party_policy_floor= refuses only refusals; a clamp
+  without a third-party grant is not one.
+
+  =network= is a =task= key (=key_scopes=), so repository layers are merged
+  into it. A repository layer reaches the dispatch's configuration when the
+  launch names its repository (=ah --repo <dir> agent start=) and when the
+  daemon launches a task, whose configuration is resolved with the
+  repository's files (=load_task_config=).
+
+  With the knob on, the session gets =AH_SUDO_SOCKET=,
+  =AH_NET_ALLOW_DYNAMIC_DOMAINS=1=, the "Network access:" preamble telling the
+  agent to request domains, and a resolver control channel through which an
+  approval widens egress. A cloned repository can thus give its agent the
+  capability the user's configuration did not grant, while the security
+  report says it was refused.
+
+* Expected
+
+  specs/Sandboxing/Egress-Broker.md § Security-critical: the monotonic policy
+  floor: "a lower-trust scope (repo / repo-user) may /narrow/ the permission
+  (turn it off) but must *not* self-grant a broader dynamic-domain capability
+  than the user/org floor allows." § Security considerations: "Monotonic
+  floor: a lower-trust scope may only /narrow/ the =allow-dynamic-domains=
+  capability, never raise it above the user/org floor."
+
+  The effective value must be the floor's: an untrusted =true= with no trusted
+  scope setting the key arms nothing.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - crates/ah-config-types/src/policy_floor.rs:881-886
+    (=NetworkAllowDynamicDomains=), 2963-3038 (=apply_scope_floor=: an
+    untrusted winner falls back to the key's safe value).
+  - crates/ah-cli/src/config.rs:974 (=config= from the merged document),
+    1002-1022 (the substitution, sandbox keys only).
+  - crates/ah-cli/src/security_floor.rs:772 (=apply_to_sandbox=, "the five
+    sandbox keys").
+  - crates/ah-cli/src/main.rs:1053-1061 (=AH_NET_CONFIG_JSON= from
+    =config_result.config.network_access()=).
+  - crates/ah-cli/src/agent/start.rs:14359-14373 (=resolve_domain_settings=),
+    9691-9845 (=enforce_third_party_policy_floor=);
+    crates/ah-cli/src/agent/network.rs:84-95 (=DomainSettings::resolve=).
+  - config-core =Scope::trust_tier= (crates/config-core/src/provenance.rs:157):
+    =Repo=, =RepoUser= and =WorkspaceFile= are =Untrusted=;
+    crates/ah-config-types/src/key_scopes.rs:356 (=network= is =task=).
+  - No test arms the broker from a repository layer.
+
+* Related
+
+  - issues/2026-11-18-ah-sets-environment-variables-after-its-runtime-started-its-worker-threads.org
+    (the same =AH_NET_CONFIG_JSON= hand-off).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  In a git repository with =.agents/config.toml= holding
+  =[network] allow-dynamic-domains = true=, and no =[network]= key in the user
+  or system configuration, run =ah --repo . config --explain-security= (it
+  shows the key clamped to =false=), then
+  =ah --repo . agent start --agent <mock> --sandbox -- env= with a mock agent
+  that prints its environment. Check: neither =AH_NET_ALLOW_DYNAMIC_DOMAINS=
+  nor the "Network access:" preamble is present. By the reading above both
+  are. Negative control: the same key in the user configuration arms the
+  broker (the variable and the preamble are present).

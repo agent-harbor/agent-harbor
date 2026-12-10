@@ -261,7 +261,7 @@ docker run --rm -it -e EXPECTED=49A05F0A96A838FA15CA27831E1251FF0C8CD19D ubuntu:
   ah --version
 '
 
-# Test YUM installation (the served .repo file sets repo_gpgcheck=1)
+# Test YUM installation (the served .repo file sets repo_gpgcheck=1 and gpgcheck=1)
 docker run --rm -it -e EXPECTED=49A05F0A96A838FA15CA27831E1251FF0C8CD19D fedora:40 bash -c '
   set -e
   curl -fsSL https://yum.agent-harbor.com/gpg-key.asc -o /tmp/gpg-key.asc

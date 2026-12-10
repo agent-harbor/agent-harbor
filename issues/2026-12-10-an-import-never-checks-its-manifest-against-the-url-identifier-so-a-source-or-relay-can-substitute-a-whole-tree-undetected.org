@@ -1,0 +1,83 @@
+#+TITLE: An AgentHarborFS import never checks the manifest it receives against the URL's identifier, or even recomputes its =manifestHash=, so a source host or relay can substitute a whole tree undetected
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/ah-rest-server/src/agentharborfs_snapshots.rs= (=create_lazy_import=, =fetch_source_manifest=, =create_full_ahr_import=, =prepare_ahr_import=, =ImportedBranchRuntime::new=, =canonical_manifest_hash=)
+  :spec: =specs/AgentHarborFS/Cross-Machine-Branch-Sharing.md= (§Sync Protocol, Initial import step 2; §Trust, Authentication, and Authorization, Integrity)
+  :kind: gap
+  :severity: medium
+  :class: security
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - Lazy import: =create_lazy_import= fetches the manifest and builds the runtime
+    from it directly (=agentharborfs_snapshots.rs:2528-2556@3ea0520f05=).
+    =fetch_source_manifest= only JSON-decodes the response (=3235-3239=).
+    =ImportedBranchRuntime::new= runs =validate_import_manifest_shape= and builds the
+    inode tree (=3626-3628=). Nothing compares =manifest.manifestHash=,
+    =snapshotId=, =sourceKind= or =sourceId= with the URL, and nothing recomputes the
+    hash from the entries.
+  - =fullAhr= import: =create_full_ahr_import= checks only that every entry's blob is
+    present (=2590-2591=; =validate_full_ahr_payload= =2876-2894=). The AHR's manifest
+    may describe any source.
+  - AHR upload: the import's identity is the payload's claimed hash, not a computed
+    one. =create_import_from_ahr_payload= builds
+    =source_url = agent-harbor://fs/ahr/{manifest_hash}= from the unverified value
+    (=2254=) and returns it to the caller.
+  - The check cannot be written against today's data in any case:
+    - The manifest hash includes the source's local snapshot id
+      (=canonical_manifest_hash= hashes ={version, snapshotId, algorithm, entries}=,
+      =5009-5023=, called with the resolved local id at =928-929=). It is therefore
+      not a content commitment.
+    - Share and import URLs carry local ids (=agent-harbor://fs/{scope}/{identifier}=
+      with a 16-hex branch id or a local snapshot id, =5241-5257=), not an =ah1s= root
+      or a delta hash.
+  - Only individual blobs are verified (=fetch_verified_blob=, =4008-4022=).
+
+  Severity: security-relevant integrity gap: the per-blob check holds, but the
+  tree, names, modes and which hashes belong where come from an unverified
+  manifest. A compromised source, or the rendezvous proxy in NAT mode, can serve
+  different content without detection, which is exactly what the spec says
+  cannot happen.
+
+* Expected
+
+  - =specs/AgentHarborFS/Cross-Machine-Branch-Sharing.md:189@3ea0520f05=: "The
+    manifest is itself content-hashed and the manifest hash is cross-checked against
+    the URL's =<delta-root-hash>= (for branches) or =<root-hash>= (for snapshots)."
+  - Lines 320-322: "The manifest's hash is independently verified against the URL's
+    identifier. A compromised host can DoS (refuse to serve) but cannot serve
+    corrupted content without immediate detection."
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  - The milestone M30 tamper test covers blob corruption only.
+
+* Related
+
+  - Depends on the identifier issue filed alongside
+    (=2026-12-10-shared-identifiers-are-not-the-specs-ah1b-is-never-issued-and-ah1s-b3-is-computed-two-incompatible-ways.org=).
+    A fix needs a manifest hash that is a function of content only, and URLs that
+    carry it (=ah1s= root, or =ah1b= with the delta root).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Start two daemons and a man-in-the-middle proxy in front of the source, the way
+  the M30 tamper test does (=e2e_agentharborfs_import_tamper_detection=). Have the
+  proxy rewrite the manifest response: swap two entries' paths, or replace an
+  entry's hash with the hash of attacker bytes that it also serves from the blob
+  route. Import through the proxy.
+
+  - Today: the import succeeds and reads the substituted content with no error
+    evidence.
+  - Expected: the import is refused because the manifest does not match the URL
+    identifier.

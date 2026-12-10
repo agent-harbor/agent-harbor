@@ -192,6 +192,11 @@ for fixture in "fedora ID=fedora" "rocky ID=rocky ID_LIKE=rhel centos fedora" \
   expect_rc "rpm ${name}" 0
   expect_contains "rpm ${name}" "$out" "sudo tee /etc/yum.repos.d/agent-harbor.repo"
   expect_contains "rpm ${name}" "$out" "baseurl=https://yum.agent-harbor.com"
+  # Packaging.md § "RPM package signatures": the metadata and each package are
+  # signed, so both checks are on. The newline anchors each to its own line
+  # ("gpgcheck=1" alone also matches inside "repo_gpgcheck=1").
+  expect_contains "rpm ${name}" "$out" "$(printf '\ngpgcheck=1')"
+  expect_contains "rpm ${name}" "$out" "$(printf '\nrepo_gpgcheck=1')"
   expect_contains "rpm ${name}" "$out" "sudo rpm --import https://yum.agent-harbor.com/gpg-key.asc"
   expect_contains "rpm ${name}" "$out" "sudo dnf install -y agent-harbor tmux"
   # Install, then upgrade: an installed package is brought to the current

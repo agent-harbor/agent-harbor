@@ -1,0 +1,50 @@
+#+TITLE: The long-horizon testing design lists a session-id-to-role map the mock proxy does not have
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: specs/E2E-Long-Horizon-Testing-Design.md, crates/llm-api-proxy/src/scenario/mod.rs
+  :kind: stale
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =identify_role=
+  (=crates/llm-api-proxy/src/scenario/mod.rs:2975-3020@3f2dea326c=) tries
+  the header, remote compaction, prompt-contains, the =test-key-<role>=
+  key and the initial prompt; there is no session-ID map.
+
+  Severity: low. The spec is stale.
+
+* Expected
+
+  =specs/E2E-Long-Horizon-Testing-Design.md:267-271@3f2dea326c= mechanism
+  3: "Mock server maintains a map of session IDs to roles". The code's
+  content-keyed routing is the design
+  =specs/E2E-Orchestration-SDK-Testing-Design.md= adopts; the list should
+  say so.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only. Audit item E2E-2 in
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  - =issues/2026-12-10-the-long-horizon-e2e-harness-is-a-placeholder-though-task-executor-integration-m7-is-completed.org=
+    (the harness the same design describes).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate this: it is documentation text the code
+  has moved past. It is confirmed by an independent reader re-checking the
+  quotes in * Observed against the cited code at the current tip, and
+  closed by the edit to the document.

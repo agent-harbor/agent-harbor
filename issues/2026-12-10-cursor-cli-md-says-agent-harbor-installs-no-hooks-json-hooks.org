@@ -1,0 +1,44 @@
+#+TITLE: Cursor-CLI.md says Agent Harbor installs no hooks.json hooks for Cursor CLI, but the launcher merges turn hooks into ~/.cursor/hooks.json
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading in a spec-vs-implementation audit; not measured)
+  :area: specs/3rd-Party-Agents/Cursor-CLI.md; crates/ah-agents/src/notification_capability/tui.rs (`TurnHookFormat::Cursor`); crates/ah-agents/src/cursor.rs (`CursorAgent::prepare_launch`)
+  :spec: specs/3rd-Party-Agents/Cursor-CLI.md § Support for custom hooks, § Integration with Agent Harbor, § Live-upgrade declaration
+  :severity: low -- spec text contradiction; a reader would miss that AH writes the user's ~/.cursor/hooks.json
+  :END:
+
+* Observed
+
+  `CursorAgent::prepare_launch` ends with
+  `config.apply_turn_hooks(TurnHookFormat::Cursor, &mut cmd)`
+  (crates/ah-agents/src/cursor.rs:998-1004@0abed1535a). For that format
+  `merge_json_file` writes `<home>/.cursor/hooks.json` with
+  `beforeSubmitPrompt` and `stop` commands
+  (crates/ah-agents/src/notification_capability/tui.rs:236-247@0abed1535a). The
+  capability table installs it for Cursor CLI
+  (notification_capability/capability.rs:618@0abed1535a).
+
+* Expected
+
+  specs/3rd-Party-Agents/Cursor-CLI.md contradicts itself:
+  - :134-135@0abed1535a "Agent Harbor's Time Travel integration for Cursor CLI
+    does not use these hooks yet";
+  - :596 "Agent Harbor does not install `hooks.json` hooks for Cursor CLI yet";
+  - :600 "Agent Harbor does not yet register `hooks.json` hooks";
+  - :616 (live-upgrade `turn_end_report`): "the `stop` hook in
+    `~/.cursor/hooks.json` → `ah agent turn-boundary ended`".
+
+  Lines 134, 596 and 600 should say that the turn-boundary hooks are installed
+  (when the launch arms TUI injection), and where.
+
+* Evidence
+
+  Code reading. Check: an `ah cursor` launch that arms TUI injection leaves
+  `beforeSubmitPrompt`/`stop` entries in `<launch home>/.cursor/hooks.json`.
+
+* Related
+
+  - specs/Agent-Notification-Channel.md § TUI injection

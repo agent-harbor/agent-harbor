@@ -1,0 +1,106 @@
+#+TITLE: The =ah research= / =ah spec= / =ah plan= lifecycle OPTIONS blocks document flags the binary rejects (=--sandbox=, =--task-executor=, =--attach-bundle= on refine, =research new --deep-research=, the consolidate knobs) or accepts and ignores (=plan refine --sandbox=)
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/research_cmd.rs= (=DiscoverArgs=, =ResearchRefineArgs=, =ResearchConsolidateArgs=), =crates/ah-cli/src/spec.rs= (=SpecRefineArgs=, =SpecConsolidateArgs=), =crates/ah-cli/src/plan.rs= (=PlanNewArgs=, =PlanRefineArgs=)
+  :spec: =specs/CLI/ai-workflow.md= "ah research", "ah spec", "ah plan" OPTIONS / SHARED blocks
+  :kind: gap
+  :severity: medium
+  :source: audit-ah-cli-a, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Each item below is documented in the spec; the clap struct named has no
+  such field (so clap answers =unexpected argument=), unless noted.
+
+  1. =--sandbox= on refine. =SpecRefineArgs= (crates/ah-cli/src/spec.rs:274@0abed1535a)
+     and =ResearchRefineArgs= (crates/ah-cli/src/research_cmd.rs:110@0abed1535a)
+     have no =sandbox= field: =grep -c sandbox= is 0 for both files.
+     =PlanRefineArgs= accepts it but never reads it (crates/ah-cli/src/plan.rs:933-936@0abed1535a):
+     #+begin_src rust
+     /// Run under a filesystem sandbox (reserved; forwarded to the supervisor's
+     /// isolation selection alongside `--working-copy`).
+     #[arg(long)]
+     pub sandbox: bool,
+     #+end_src
+     Those are the only two =sandbox= hits in plan.rs; nothing forwards it.
+  2. =--task-executor <ENGINE>= (SHARED for =ah research= and =ah plan=): no
+     =task_executor= field in research_cmd.rs or plan.rs (=grep -c
+     "task_executor\|task-executor"= is 0 for both). Both commands hard-wire the
+     engine (=ResearchArgs::effective_engine=, =PlanArgs::effective_engine=,
+     "always =agent-harbor=").
+  3. =--attach-bundle= on =ah research refine= / =consolidate=: only
+     =DiscoverArgs= (the =new= form) has it (research_cmd.rs:545);
+     =ResearchRefineArgs= and =ResearchConsolidateArgs= (research_cmd.rs:277)
+     do not.
+  4. =ah research new --deep-research=: =DiscoverArgs= (research_cmd.rs:398)
+     has no =deep_research= field; the modality defaults to deep research in
+     =askOptionsFromFlags= (ah-lib/loops/ask.ts:254-258), so the default holds,
+     but naming it is refused. (=ResearchArgs= sets
+     =args_conflicts_with_subcommands=, research_cmd.rs:44-48.)
+  5. =consolidate= takes almost none of the "OPTIONS (refine / consolidate)"
+     knobs. =SpecConsolidateArgs= (spec.rs:692-720@0abed1535a) and
+     =ResearchConsolidateArgs= (research_cmd.rs:277-307) accept only the glob,
+     =--loop=, =--output-dir=, =--project-name=, =--reviewers=/=--facets=,
+     =--with-agents=, =--only-agents=. The modality flags, =--browser-profile=,
+     =--timeout=, =--until-converged=, =--rounds=, =--working-copy=,
+     =--delivery=, =--delivery-branch-suffix= and =--attach-bundle= are refused.
+  6. The note that excuses the =ah plan= block is stale: it says the clap
+     surface "currently exposes the single-command form", but =PlanCommand=
+     has =New=, =Refine= and =Status= (plan.rs:59-66@0abed1535a).
+
+* Expected
+
+  - specs/CLI/ai-workflow.md:463@0abed1535a ("ah spec" OPTIONS (refine /
+    consolidate)): "=--sandbox / --working-copy= Standard workspace isolation
+    (see =ah implement=)"; the same at :301 (research) and :587 (plan refine).
+    (=ah implement= itself has =--no-sandbox=, not =--sandbox=, ai-workflow.md:736.)
+  - :306-309 and :599-602 (SHARED): "=--task-executor <ENGINE>= native |
+    agent-harbor (ah) | manager-harness (mh). Default: agent-harbor". The
+    =ah implement= block records the same flag as "NOT IMPLEMENTED" (:799-809);
+    these two blocks do not.
+  - :288-297 ("ah research" OPTIONS (refine / consolidate)): "...
+    =--attach-bundle <NAMES>= Attach named context bundles as query context".
+  - :275 (OPTIONS (new)): "=--deep-research= Deep-research modality (default
+    for new)".
+  - :435-480 ("ah spec" OPTIONS (refine / consolidate)) lists every knob in
+    item 5 for both subcommands; :11-19 ("Uniform command shape"): "All expose
+    the same knobs".
+  - :631-632: "Implementation note: the =ah plan= clap surface currently
+    exposes the single-command form; the =new=/=refine= split above is the
+    target shape".
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading, not measured. The =--detach= / =--no-detach=
+  gap on =refine= / =consolidate= is NOT included: it is already recorded in
+  specs/Auto-Daemonization.md § "Implementation gap" ("the lifecycle
+  subcommands =ah spec|plan|research refine|consolidate= ... do not yet
+  carry the flags"). The M32 survey in
+  milestones/ah-workflow-commands.milestones.org (≈line 6139-6152) counted
+  these blocks among 45 drifting ones but excused them as "DELIBERATELY
+  describe a target =new=/=refine= shape the clap surface has not been split
+  into yet"; the split has since landed, so that excuse no longer holds.
+
+* Related
+
+  - specs/Auto-Daemonization.md § "Implementation gap" (detach on refine/consolidate).
+  - 2026-12-10-the-uniform-command-shape-paragraph-promises-loop-modes-no-lifecycle-command-offers.org
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Add rows for =ah spec refine=, =ah spec consolidate=, =ah research new=,
+  =ah research refine=, =ah research consolidate=, =ah plan new= and
+  =ah plan refine= to =COMMANDS= in crates/ah-cli/tests/cli_doc_flag_parity.rs.
+  Each fails today naming the flags above (e.g. "CLI.md documents
+  ["--sandbox"] but the binary rejects them" for =ah spec refine=). Then fix
+  each in one direction: implement, or mark NOT IMPLEMENTED as M32 did for
+  =ah implement --task-executor=.

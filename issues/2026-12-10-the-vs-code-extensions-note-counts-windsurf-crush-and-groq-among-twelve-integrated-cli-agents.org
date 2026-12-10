@@ -1,10 +1,13 @@
 #+TITLE: The VS Code extensions note counts Windsurf, Crush and Groq among "12 CLI agents already integrated", which Agent Harbor cannot launch
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents 0abed1535a29 (read, not run)
+  :observed_in: agent-harbor agents @ 0abed1535a29 (spec-vs-implementation audit, code reading; not run)
   :area: =specs/3rd-Party-Agents/VS-Code-Extensions-Note.md= (§ "Recommendation for Agent Harbor", § "Summary"); =AgentSoftware::has_direct_launcher()= in =crates/ah-domain-types/src/agent.rs=
+  :kind: contradiction
+  :severity: medium
+  :source: audit-ah-3p-c, spec-vs-implementation audit, 2026-12-10
   :END:
 
 * Observed
@@ -50,12 +53,11 @@
 
 * Evidence
 
+  Inferred from reading at 0abed1535a29 (re-checked at 70a2eb2caeb7); nothing was run.
+
   - =grep -n 'Immediate use\|12\*\* have\|already integrated' specs/3rd-Party-Agents/VS-Code-Extensions-Note.md=
   - =grep -n -A25 'fn has_direct_launcher' crates/ah-domain-types/src/agent.rs=
   - =grep -rni groq flake.nix nix/= (only an npm lockfile hash matches)
-  - Test idea: a doc-consistency check that every agent the note ticks ✅
-    resolves through the =AgentSoftware= alias registry to a
-    =has_direct_launcher()= variant; =ah crush --help= fails today.
 
   Severity: medium. A contributor or agent reading the note as status
   would add Crush/Groq/Windsurf work against the template's explicit rule.
@@ -63,9 +65,17 @@
 * Related
 
   - Found by the 2026-12-10 spec-vs-implementation audit (area 3p-c,
-    ledger =Measurements/2026-12-10-spec-impl-audit-ah-3p-c.md=).
+    ledger =docs/audits/2026-12-10-spec-impl-audit-ah-3p-c.md=).
   - The 3p-a audit separately claimed the "nix-ai-tools" sourcing claims in
     =Amp.md= and =Crush.md=; this issue is about the note's integration
     status, not where the packages come from.
   - =specs/3rd-Party-Agents/Groq-Code-CLI.md= makes the same "added to
     flake.nix via nix-ai-tools" claim (outside this audit's P-Z range).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: a doc-consistency check that every agent the note ticks ✅
+  resolves through the =AgentSoftware= alias registry to a
+  =has_direct_launcher()= variant; =ah crush --help= fails today.

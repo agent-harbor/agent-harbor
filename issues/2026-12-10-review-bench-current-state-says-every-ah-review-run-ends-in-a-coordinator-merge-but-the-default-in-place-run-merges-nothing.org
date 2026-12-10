@@ -1,0 +1,64 @@
+#+TITLE: Review-bench's current-state page says every ah review run ends in a coordinator merge, but the default in-place run merges nothing
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: ah-lib/loops/review-fan-out.ts (=planShape=, =runDirect=); crates/ah-cli/src/review/mod.rs (=--working-copy= default)
+  :spec: specs/Review-Bench/Current-State.md § Reviewer branches are merged; specs/Review-Bench/Data-Sources.md; specs/Review-Bench/Contestants.md; specs/CLI/review-bench.md (=--contestants=)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-rb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =ah review= defaults to =--working-copy in-place= with concurrency 1, so
+  =planShape= returns =direct=. =runDirect= runs the reviewers one after
+  another in the caller's checkout. Its own comment says "Nothing is prepared,
+  so nothing is collected, merged or torn down". It writes no
+  =parallel-reviewers.json= manifest and no coordinator branch, and
+  =ah review merge= is never called. Reviewers commit straight onto the invoking
+  branch. Where a merge does run (the =prepared= shape), the completion policies
+  are applied only if every reviewer passed (=runMerge(…, runError === undefined …)=).
+
+* Expected
+
+  Current-State.md:33-38 states as today's behaviour: "After collection, the
+  loop always runs the coordinator merge (=ah review merge <run> --json=, unless
+  interrupted) … Only =--merge-policy= and =--push-policy= decide whether its
+  result lands." The design pages build on this. Data-Sources.md records
+  findings "when the run's collection phase ends", Contestants.md relies on the
+  run manifest, and review-bench.md says a contestant run "merges and lands as it
+  would otherwise". In the default shape there is no collection phase, manifest
+  or merge for these to attach to.
+
+  Either the page states that only isolated or multi-job runs are collected and
+  merged, and the design pages say what the default direct shape records, or the
+  design requires the prepared shape for measured runs.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - ah-lib/loops/review-fan-out.ts:981-983 (=planShape=), :1166-1170 (the dispatch), :1183-1223 (=runDirect=), :1458 (merge policies only when no reviewer failed).
+  - ah-lib/loops/review-isolation.ts:216-218 (concurrency 1 for in-place without =--jobs=).
+  - crates/ah-cli/src/review/mod.rs:550-554 (=--working-copy= defaults to in-place).
+  - crates/ah-cli/src/review/invocation.rs:205-215 (=--merge-policy on-pass= refused for in-place).
+  - specs/Review-Bench/Current-State.md:33-38; specs/Review-Bench/Data-Sources.md:11-12; specs/CLI/review-bench.md:16-17.
+
+* Related
+
+  - issues/2026-12-10-reviewer-coordination-promises-every-reviewer-its-own-cow-workspace-but-ah-review-defaults-to-a-shared-in-place-checkout.org (the same default, as seen from Reviewer-Coordination.md).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  In a scratch repository with one change, run =ah review changes --reviewers idioms=.
+  Afterwards no =ah-review/<run-id>= branch exists and the run directory has no
+  =parallel-reviewers.json=. Negative control: the same run with
+  =--working-copy isolated= (or =--jobs 2=) writes the manifest and creates the
+  coordinator branch. Unit-level: =planShape(resolveReviewExecution('in-place', 3))= returns ='direct'=.

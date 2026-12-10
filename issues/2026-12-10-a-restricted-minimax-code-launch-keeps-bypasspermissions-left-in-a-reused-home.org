@@ -1,0 +1,54 @@
+#+TITLE: A restricted MiniMax Code launch keeps the =permissionMode: bypassPermissions= an earlier unrestricted launch wrote into the same home
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (spec-vs-implementation audit ah-3p-b, code reading)
+  :area: =crates/ah-agents/src/minimax_code.rs= (=MinimaxCodeAgent::config_yaml=, =prepare_home=)
+  :spec: =specs/3rd-Party-Agents/MiniMax-Code.md= § Agent Harbor Output Options Mapping (permission paragraph); § How to skip the initial onboarding screens
+  :severity: medium -- a restricted TUI or ACP launch can run with every approval skipped; needs a home reused after an unrestricted launch
+  :classification: DIFFERS
+  :END:
+
+* Observed
+  =config_yaml= (=crates/ah-agents/src/minimax_code.rs:286-298@0abed1535a=) merges into the home's existing
+  =config.yaml= and only ever adds the bypass:
+  #+begin_example
+  if unrestricted {
+      root.insert("permissionMode".into(), "bypassPermissions".into());
+  }
+  #+end_example
+  A restricted launch leaves whatever =permissionMode= the file already holds, and a unit test pins that
+  ("a restricted launch leaves permissionMode alone", =:1445-1447=). Homes are reused: the Agent Harbor-managed
+  home (=HomeIsolationMode::Isolated=, "an Agent Harbor managed HOME under AH_HOME", =crates/ah-cli/src/agent/start.rs:3671=)
+  persists across launches, and =write_hook_plugin= already handles this case for hooks ("a reused home would
+  otherwise keep firing the hooks of an earlier launch", =:496-498=). So after one unrestricted launch, every later
+  restricted TUI or ACP launch in that home starts with =bypassPermissions=. A headless =exec= turn is not affected,
+  because it passes =--permission smart= on argv (=:710-711=). No SAC approval-mode translation covers MiniMax Code
+  (=agent_config/permissions.rs= =render_mode= has no =MinimaxCode= arm), so nothing else resets it.
+
+* Expected
+  =specs/3rd-Party-Agents/MiniMax-Code.md:521-525@0abed1535a=: "The permission level follows the launch's
+  restriction, never its output format or interactivity: =--permission full= and =permissionMode:
+  bypassPermissions= only for an unrestricted launch ...; every other launch keeps =smart=, which refuses risky
+  calls headless instead of approving them." The pre-seed example (=:280=) annotates the same key "unrestricted
+  launches only". A restricted launch should therefore remove an Agent Harbor-written =bypassPermissions= (or set
+  =default=) rather than inherit it.
+
+* Evidence
+  Inferred from code reading, not executed.
+  #+begin_example
+  rg -n "bypassPermissions|leaves permissionMode alone" crates/ah-agents/src/minimax_code.rs
+  rg -n "MinimaxCode" crates/ah-agents/src/agent_config/permissions.rs
+  #+end_example
+
+* Reproduction / test idea
+  In =crates/ah-agents/src/minimax_code.rs= tests: call =prepare_launch_mode= with =unrestricted(true)= and
+  =MinimaxCodeLaunchMode::Tui=, then again on the same home with =unrestricted(false)=; assert the second
+  =config.yaml= has no =permissionMode: bypassPermissions=. Today it fails.
+
+* Related
+  The same merge keeps the =agent-harbor= =custom_provider= and its =defaultModel= from an endpoint launch for a
+  later launch without an endpoint (=:298-304=); the spec does not cover that case.
+  =specs/Shared-Agent-Configuration/README.md= § Delivery (shared managed homes).
