@@ -73,19 +73,28 @@
    :END:
 
 *** Deliverables
-    - [ ] An expired key is dimmed like a revoked one and has no Revoke action ([[file:../specs/Design-System/WebUI/portal-and-admin.md][portal-and-admin.md]] PORT-11; today =PortalApiKeyManager= shows an =Expired= chip but keeps the row's Revoke while =is_active=).
-    - [ ] When =createApiKey= fails with no answer from the server (network error or timeout), the create modal closes, the key list reloads, and the banner says the key may have been created (PORT-14).
+    - [x] An expired key is dimmed like a revoked one and has no Revoke action ([[file:../specs/Design-System/WebUI/portal-and-admin.md][portal-and-admin.md]] PORT-11; today =PortalApiKeyManager= shows an =Expired= chip but keeps the row's Revoke while =is_active=).
+    - [x] When =createApiKey= fails with no answer from the server (network error or timeout), the create modal closes, the key list reloads, and the banner says the key may have been created (PORT-14).
 
 *** Verification
     - test_name: a_create_with_no_answer_reloads_the_list_and_warns
       description: An API stub that creates the key and then fails the request with a network error; the list is fetched again, the new key's row is shown, and the banner carries the may-have-been-created text. Control: a create that answers shows the key-created modal.
-      status: pending
+      file: webui/app/src/components/portal/__tests__/PortalApiKeyManager.test.tsx
+      status: passing 2026-12-10 b77c7b059c (failed first on 4cc66aa68a: "expected 1 to be 2", the list was not fetched again)
+    - test_name: an expired key is dimmed like a revoked one and keeps no Revoke (PORT-11)
+      file: webui/app/src/components/portal/__tests__/PortalApiKeyManager.test.tsx
+      description: Active, expired and revoked keys: only the active row has Revoke; the expired row shows Expired and has the revoked row's treatment (its class and =data-dimmed=). Beside it, "a create the server refuses keeps the modal open with the server's message".
+      status: passing 2026-12-10 b77c7b059c (failed first on 4cc66aa68a: the expired row kept its Revoke)
+
+*** Implementation Details
+    A key is revocable only while it can still authenticate (=is_active= and not expired); any other row gets the revoked row's treatment and =data-dimmed=. =handleCreateKey= tells a refusal the server answered (=PortalApiError=: the modal stays, with its message) from no answer (any other error: a network error, a timeout, an unreadable answer): then it clears and closes the form, fetches the list again and sets the banner =KEY_MAY_HAVE_BEEN_CREATED= after the reload.
 
 *** Key Source Files
     - webui/app/src/components/portal/PortalApiKeyManager.tsx - =handleCreateKey=, the status cell.
 
 *** Outstanding Tasks
-    - [ ] Write the test above first; it fails on today's code, which shows the error message and does not reload the list.
+    - [x] Write the test above first; it fails on today's code, which shows the error message and does not reload the list.
+    - [ ] Not done here (outside this milestone's deliverables): the rest of PORT-11's table (SET-31 padding, =--text-secondary= headers, dot-and-word statuses) and PORT-12's dimming by =--text-secondary= rather than a row background; the expired row shares whatever the revoked row has.
 
 ** WBG-M4: An answered question's row names the person who answered
    :PROPERTIES:
