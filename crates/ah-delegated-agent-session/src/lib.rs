@@ -47,7 +47,6 @@
 #![deny(missing_docs)]
 
 pub mod audit_log_reaper;
-mod delimiter_lookalikes;
 pub mod draft_enqueuer;
 pub mod engagement;
 pub mod error;
