@@ -550,8 +550,9 @@ deployment, not a principal, so two principals that share an entry can still
 tear down each other's owned resources in it. Principals with disjoint scopes
 cannot reach each other's resources at all.
 
-**Unrestricted mode.** `--unrestricted` still applies only when no ZFS entry of
-either kind is configured.
+**Unrestricted mode.** `--unrestricted`, which only a daemon built with the
+`dev-test-daemon` cargo feature accepts (a production build refuses to start
+with it), still applies only when no ZFS entry of either kind is configured.
 
 #### Discard branches of writable datasets
 

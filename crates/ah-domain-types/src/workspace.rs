@@ -54,10 +54,11 @@ use sha2::{Digest, Sha256};
 ///
 /// This is the raw variable, whatever the build channel. Path resolution
 /// asks [`dev_mode_applies`] instead, which a `release` build answers `false`.
-/// The one reader of the raw value is the `ah-fs-snapshots-daemon`
-/// `--unrestricted` default, a separate meaning that stays in both channels
-/// but never applies on a system-wide socket
-/// ([`is_system_wide_snapshots_socket`]).
+/// The one other reader of the raw value is the `ah-fs-snapshots-daemon`
+/// `--unrestricted` default, which only a daemon built with its
+/// `dev-test-daemon` cargo feature (the checkout's test daemon) has, and which
+/// never applies on a system-wide socket ([`is_system_wide_snapshots_socket`]).
+/// A production build of the daemon, in either channel, ignores the variable.
 pub fn is_dev_mode() -> bool {
     std::env::var("AH_DEV_MODE")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))

@@ -752,10 +752,17 @@ test dataset.
 
 A `release` build resolves these paths as if `AH_DEV_MODE` were unset
 ([Local-State-Channels.md § Build channels](../Local-State-Channels.md#build-channels)):
-no workspace identifier, and the production socket above. `AH_DEV_MODE` still
-sets the daemon's `--unrestricted` default in both channels, but only for a
-daemon serving a per-user socket: on the Linux or macOS system-wide socket it
-opens nothing, and only an explicit `--unrestricted` does.
+no workspace identifier, and the production socket above. The daemon's two
+default-open switches, `--unrestricted` and the `AH_DEV_MODE` default, exist
+only in a daemon built with the `dev-test-daemon` cargo feature, which the
+checkout's test daemon scripts (`scripts/start-ah-fs-snapshots-daemon.sh`,
+`scripts/build-fuse-test-binaries.sh`) use and nothing shipped enables. A
+production build, the default in either channel, refuses to start with
+`--unrestricted`, reads `AH_DEV_MODE` as unset, and logs once at startup that
+it is a production build; a `release`-channel build that enables the feature
+does not compile. In a dev-test build `AH_DEV_MODE` opens the validators only
+for a daemon serving a per-user socket: on the Linux or macOS system-wide
+socket it opens nothing, and only an explicit `--unrestricted` does.
 
 #### Tests never reach a real dataset
 

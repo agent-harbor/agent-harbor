@@ -99,9 +99,13 @@ from a shell that loaded a dev environment uses the user's primary daemon and
 state; the suffix is for dev builds and explicit dev-build tests only.
 For the same reason a `release` build resolves the FS-snapshots daemon socket
 as if `AH_DEV_MODE` were unset, in the client and in every daemon it starts.
-`AH_DEV_MODE` keeps one other meaning in both channels: the FS-snapshots
-daemon's `--unrestricted` default, which applies only behind a per-user
-socket, never on the system-wide one a `release` build may now serve.
+`AH_DEV_MODE` has one other meaning, and only in an FS-snapshots daemon built
+with the `dev-test-daemon` cargo feature (the checkout's test daemon): the
+daemon's `--unrestricted` default, which applies only behind a per-user socket,
+never on the system-wide one. A production build of the daemon, in either
+channel, reads `AH_DEV_MODE` as unset and refuses `--unrestricted`, and a
+`release` build cannot enable the feature
+([FS-Snapshots-Overview.md § Development Mode](FS-Snapshots/FS-Snapshots-Overview.md#development-mode-worktree-isolation)).
 
 Decisions of 2026-11-04
 ([issue](../issues/2026-11-04-a-session-launched-inside-an-agent-harbor-dev-shell-is-recorded-by-a-stale-worktree-daemon.org)):
