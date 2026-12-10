@@ -1,0 +1,234 @@
+#+TITLE: The root snapshot daemon chowns and writes a caller-named interpose runtime directory by path, so a local user can take any directory
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: static reading of agent-harbor agents 03a320114c / branch head 0623591abc; not exercised
+  :area: crates/ah-fs-snapshots-daemon/src/server.rs (dispatch of MountAgentHarborFsInterpose[WithHints] 2387-2426, authorize_requested_identity 463), crates/ah-fs-snapshots-daemon/src/interpose_manager.rs (AgentHarborFsInterposeManager::mount 134, MountHintPaths::from_option 833, InterposeRuntimeLayout::resolve 628, InterposeRuntimePaths::prepare 650 with persist_repo_root, persist_status, persist_pid, ensure_runtime_perms and reclaim_root, wait_for_socket 1472, set_owner_mode 1505, detach_branch_view 1244)
+  :severity: high (root on the host for any non-root peer that can open the privileged daemon's socket)
+  :owner: fsdaemon task A, ahsec-fsdaemon-path-containment (#349 scope), which carries an explicit follow-up for this record
+  :visibility: private, held: live and unfixed; do not copy into a public repository or a public issue tracker
+  :END:
+
+* Observed
+
+  This comes from reading the source. No request was sent and nothing was
+  run; the consequences at the end are inferred from the code, not seen.
+  Every line number in this record, in code, spec and issue files alike,
+  is that of 0623591abc. ~server.rs~, ~fuse_manager.rs~ and
+  ~specs/Sandboxing/Privileged-Daemon.md~ are identical on agents
+  03a320114c; ~interpose_manager.rs~ is identical there up to line 1263
+  and 32 lines lower after it (~set_owner_mode~ is at 1473 there).
+
+  The request is checked for its identity, not for its paths. The
+  dispatcher refuses ~MountAgentHarborFsInterpose~ and
+  ~MountAgentHarborFsInterposeWithHints~ only when
+  ~authorize_requested_identity~ (~server.rs~ 463-502) rejects the ~uid~
+  and ~gid~ they name (2387-2426); a non-root peer passes by naming its own
+  uid and a gid it holds (470-480). The hints reach
+  ~AgentHarborFsInterposeManager::mount~ unchanged
+  (~do_mount_agentharborfs_interpose~, 2605-2635). There
+  ~MountHintPaths::from_option~ (~interpose_manager.rs~ 833-852) only
+  decodes ~runtime_dir~ and ~socket_path~ as UTF-8 (~path_from_bytes~,
+  1422-1426), and ~InterposeRuntimeLayout::resolve~ (628-646) makes
+  ~runtime_dir~ the session's runtime root or, when only ~socket_path~ is
+  given, the socket's parent directory (634-640). Nothing checks that
+  either path is absolute, owned by the peer, free of symbolic links or
+  inside any particular directory; the one comparison made is the alias
+  test against live sessions (196-210). Before it prepares the runtime,
+  ~mount~ requires only that ~repo_root~ is an existing directory
+  (149-162) and that the ~agentharborfs-daemon~ helper resolves (219-223),
+  as it does where the daemon is installed.
+
+  Root then works on that path by name. ~InterposeRuntimePaths::prepare~
+  (650-679):
+  - creates the runtime root, the socket's parent and a ~backstore-*~
+    directory inside the root with ~std::fs::create_dir_all~ (657, 659,
+    662), which accepts an existing directory, or a symbolic link to one,
+    as it is;
+  - unlinks whatever non-directory entry is at ~socket_path~ (675, through
+    ~clear_socket~, 735-737);
+  - writes ~<root>/repo.json~ with ~std::fs::write~ (676; 693-700), which
+    follows a symbolic link at that name and creates or truncates its
+    target, and passes it to ~fix_path_perms~ (699);
+  - calls ~ensure_runtime_perms~ (677; 771-774), which passes the root and
+    the backstore to ~fix_path_perms~ (776-780).
+  ~fix_path_perms~ calls ~set_owner_mode~ (1505-1519). That calls
+  ~libc::chown~ on the path (1512), which follows symbolic links and whose
+  result is discarded, then sets mode 0770 on a directory and 0660 on
+  anything else with ~std::fs::metadata~ and ~std::fs::set_permissions~
+  (1514-1516), which follow them too.
+
+  The supervisor keeps working in the root by name while the session runs:
+  - ~persist_pid~ (724-729) writes ~agentharborfs-daemon.pid~ with
+    ~std::fs::write~ and passes it to ~set_owner_mode~ after each spawn
+    (917);
+  - ~wait_for_socket~ (1472-1496) takes "the socket path exists"
+    (~Path::exists~, which follows a link, 1481) as ready and calls
+    ~set_owner_mode~ on that path (1482): ~chown~, not ~lchown~, and no
+    check that the path is a socket;
+  - ~update_status~ (1398-1414) calls ~persist_status~ (702-722) on every
+    state change; it writes ~status.json~ with ~std::fs::write~ (718) and
+    passes it to ~set_owner_mode~ (721);
+  - on Linux, ~detach_branch_view~ (1244-1254) calls ~umount2~ with
+    ~MNT_DETACH~ and without ~UMOUNT_NOFOLLOW~ on ~<backstore>/branch-view~,
+    before each spawn (1275) and when the backstore is removed (1232);
+  - at the end, ~cleanup_transient_paths_until_done~ (1124-1160) unlinks
+    the PID file and ~socket_path~ again, and ~reclaim_root~ (748-769,
+    called at 1073) unlinks ~status.json~, ~repo.json~ and
+    ~agentharborfs-daemon.log~ in the root by name and removes the root
+    when it is empty. Nothing restores the owner or mode ~prepare~ set.
+
+  Consequences, by reading. The manager's ~platform~ module is built for
+  Linux and macOS (~interpose_manager.rs~ line 4), and the dispatch arms
+  are not platform-gated. A non-root peer that can open the daemon's
+  socket (a member of its access group, ~snapshotDaemon.accessGroup~,
+  ~Privileged-Daemon.md~ line 317; or the user a per-user daemon hands its
+  socket to, ~server.rs~ 1006-1036) can:
+  - name ~runtime_dir=/etc~, any other root-owned directory on a writable
+    file system, or a path that resolves to one through a symbolic link
+    the peer controls, and have root write ~repo.json~ and a
+    ~backstore-*~ directory into it and then chown it to the peer's uid
+    and gid with mode 0770 (677). The owner of a directory can replace any
+    entry in it. Naming only ~socket_path=<that directory>/<name>~ does
+    the same, because the socket's parent becomes the root (634-640);
+  - name a ~runtime_dir~ it owns in which ~repo.json~, ~status.json~,
+    ~agentharborfs-daemon.pid~ or the socket path is a symbolic link to a
+    root-owned file, and have root write through the link and chown the
+    target to the peer with mode 0660 (699, 721, 728, 1482). The root is
+    the peer's after ~prepare~ in every case, so the peer can also plant
+    these links while the session runs;
+  - name as ~socket_path~ any existing file that is not a directory, and
+    have root unlink it (675);
+  - replace ~<backstore>/branch-view~ (the backstore is the peer's after
+    ~prepare~, 773) with a symbolic link to a mount point, and have root
+    detach that mount (1275, 1232).
+  Each of the first two gives the peer root on the host.
+
+  This predates this branch. Its privilege drop (5da6612565) starts the
+  session's ~agentharborfs-daemon~ as the session user; the supervisor's
+  writes above still run in the root daemon.
+
+* Expected
+
+  ~specs/Sandboxing/Privileged-Daemon.md~ line 74: "Because the daemon
+  runs as root, the identity must never be chosen by the caller beyond
+  what the caller already is." Handing the caller a directory or file it
+  does not own, at a path it picked, gives it more than it already is, as
+  naming another uid would. Line 80 has a refused request create no
+  runtime directory and chown nothing; a request whose identity is
+  accepted can still have the daemon create, write and chown any path it
+  names, so the paths need a check of the same strength as the identity.
+  The same file lists unvalidated client paths as a known gap (line 291)
+  and recommends canonicalising them and rejecting ~..~ components and
+  dangling symbolic links before privileged operations (line 298). That
+  is not enough here: ~/etc~ is canonical, and a name checked and then
+  used by name can be swapped in between. The check has to be made on a
+  descriptor.
+
+  The daemon already holds itself to this for its own socket. ~server.rs~
+  1023-1027: "The privileged daemon must never follow a symlink planted
+  at `socket_path` and chown an attacker-chosen file to the runtime-dir
+  owner"; ~lchown_socket_path~ (65-92) checks that the path is a socket
+  and uses ~lchown~ (86). At 0623591abc the interpose manager does the
+  same for the branch view mount point (~give_mount_point_to~, 1693-1724:
+  opened with ~O_NOFOLLOW~ and changed through the descriptor), but not
+  for the runtime root or the files in it. The branch's rework, the commit
+  that adds this record, replaces ~give_mount_point_to~
+  with ~prepare_branch_view_mount_point~: it opens the backstore with
+  ~O_DIRECTORY|O_NOFOLLOW~ and refuses it unless the session's uid owns
+  it, makes the mount point with ~mkdirat~ and opens it with
+  ~openat(..., O_NOFOLLOW)~ relative to that descriptor (refusing one owned
+  by anyone but root or the session's uid), then changes it with ~fchown~
+  and ~fchmod~ through the descriptor. That is the pattern the runtime
+  root and its files need; the rework does not apply it to them.
+
+* Fix and test
+
+  Owner: fsdaemon task A, ~ahsec-fsdaemon-path-containment~ (#349 scope),
+  which carries an explicit follow-up for this record. The fix must:
+  - Not use a caller-named runtime root as given. Either the daemon
+    creates the session's runtime root itself, under a parent it owns, or
+    it opens the named directory with ~O_DIRECTORY|O_NOFOLLOW~ and refuses
+    it unless ~fstat~ of that descriptor shows a directory owned by the
+    requesting uid. The check runs before ~prepare~ creates, unlinks,
+    writes or chowns anything (in the dispatcher beside the identity
+    check, or at the start of ~mount~), and a refusal leaves the named
+    path untouched.
+  - Keep that descriptor for the session and make every later operation
+    relative to it: files with ~openat(fd, name, O_NOFOLLOW|O_CREAT|...)~
+    and their owner and mode with ~fchown~ and ~fchmod~ on the new
+    descriptor; the backstore with ~mkdirat~ and then
+    ~openat(..., O_DIRECTORY|O_NOFOLLOW)~; removals with ~unlinkat~; the
+    root's own owner and mode with ~fchown~ and ~fchmod~ on its
+    descriptor. That covers ~persist_repo_root~, ~persist_status~,
+    ~persist_pid~, ~clear_pid~, ~clear_socket~, ~ensure_runtime_perms~ and
+    ~reclaim_root~, and leaves ~set_owner_mode~ with no by-path caller.
+  - Keep the socket in the runtime root, or validate ~socket_path~'s
+    directory the same way. Set the socket's owner with
+    ~fchownat(fd, name, uid, gid, AT_SYMLINK_NOFOLLOW)~ once
+    ~fstatat(..., AT_SYMLINK_NOFOLLOW)~ shows a socket, as
+    ~lchown_socket_path~ does for the daemon's own socket, or not at all:
+    a session daemon started as the session user (5da6612565) binds a
+    socket that is already the user's. A path that merely exists is not
+    readiness.
+  - Detach a stale branch view with ~UMOUNT_NOFOLLOW~, or relative to the
+    backstore's descriptor.
+  - State the rule in ~specs/Sandboxing/Privileged-Daemon.md~ § "Requested
+    identities are authorised against the peer" and its table row for the
+    interpose mounts (line 89): the daemon chowns to the caller only a
+    directory it created for the caller or one the caller already owns,
+    and follows no symbolic link inside it.
+
+  Regression tests, red today and green with the fix (no exploit is
+  needed; each checks only whether the daemon touched a target it should
+  not):
+  - Dispatch level, beside
+    ~server::security_regression_tests::interpose_mount_refuses_identity_the_peer_does_not_hold~
+    (~server.rs~ 6247), with the fabricated ~attacker_peer()~ (6153)
+    naming its own uid and gid: a ~runtime_dir~ the peer does not own (a
+    directory the test creates; the peer's uid is neither 0 nor the test
+    process's), a ~runtime_dir~ that is a symbolic link to such a
+    directory, and a ~socket_path~ naming an existing file in such a
+    directory are each refused with an error; the directory keeps its
+    owner, mode and entries (no ~repo.json~, ~status.json~, PID file or
+    ~backstore-*~), and the file still exists. The request must get past
+    helper resolution to be red today: give it a stub helper, as
+    ~an_unmounted_sessions_runtime_directory_is_reclaimed~ does
+    (~interpose_manager.rs~ 2263-2264, ~AGENTHARBORFS_INTERPOSE_DAEMON_BIN~,
+    ~helper_bin.rs~ 42); otherwise the request fails before ~prepare~
+    with or without the fix.
+  - Manager level, in a runtime directory owned by the session's uid with
+    ~repo.json~, ~status.json~, ~agentharborfs-daemon.pid~ and the socket
+    path planted as symbolic links to files outside it: after a mount and
+    an unmount, each link target keeps its owner, mode and content.
+  - Both run unprivileged. A root run, written like the reworked
+    ~session_user_identity~ tests (~#[ignore = "..."]~ in the ordinary
+    suite, and ~require_root(test)~, which fails rather than passes when
+    not run as root; run by ~just test-session-daemon-privilege-drop-root~),
+    also shows the targets' owners unchanged.
+  - Legitimate mounts still work: ~mount_and_unmount_stub_daemon~ (2082),
+    ~mount_respects_socket_hint~ (2122) and
+    ~an_unmounted_sessions_runtime_directory_is_reclaimed~ (2258) stay
+    green.
+
+* Related
+
+  - ~issues/2026-12-10-the-per-session-agentharborfs-daemon-runs-as-root-so-an-interposed-process-opens-host-files-with-roots-rights.org~
+    (resolved on this branch): its open questions name this problem as
+    pre-existing and cite this record. Its fix changes the identity of the
+    session daemon, not the supervisor's writes.
+  - ~issues/2026-12-01-the-snapshot-daemon-runs-fuse-and-interpose-hosts-as-whatever-uid-the-request-names.org~
+    (resolved): added ~authorize_requested_identity~, which checks the
+    identity these requests name. This record is about the paths they
+    name, which nothing checks.
+  - The FUSE manager chowns by path in the same way.
+    ~FuseRuntimePaths::prepare~ (~fuse_manager.rs~ 629-666) chowns its
+    runtime directory to the requested identity with ~libc::chown~ (645),
+    and ~ensure_mountpoint~ (1574-1592, called at 923) creates the
+    request's mount point (494) and chowns it by path. Its runtime
+    directory comes from the daemon's environment or default
+    (~runtime_dir_from_env~, 732-736), not from the request. A reviewer
+    recorded this as finding 4 of ~reviews/review-ahsec-fsdaemon-leads.md~
+    (not in this repository); this record does not cover it.

@@ -1,4 +1,4 @@
-<!-- cspell:words gids getpwnam getgrnam overflowuid overflowgid PEERGROUPS peergroups PEERPIDFD getgrouplist xucred reuid regid usedbysnapshots -->
+<!-- cspell:words gids getpwnam getgrnam overflowuid overflowgid PEERGROUPS peergroups PEERPIDFD getgrouplist initgroups NOFOLLOW xucred reuid regid usedbysnapshots -->
 
 # Privileged Daemon (`ah-fs-snapshots-daemon`)
 
@@ -86,7 +86,7 @@ The rule applies to these requests, which are every `Request` variant whose payl
 | `LaunchAgentHarborFsSandbox`           | `uid`, `gid`               | Executes the sandboxed child after `setgid`/`setuid` (macOS).                                                               |
 | `RegisterDecisionToken`                | `run_as_uid`, `run_as_gid` | Binds a single-use elevation capability to the identity.                                                                    |
 | `MountAgentHarborFsFuse`               | `uid`, `gid`               | Chowns the runtime directory, tmpfs backstore and mount point, and runs the FUSE host (privileges dropped to the identity). |
-| `MountAgentHarborFsInterpose`          | `uid`, `gid`               | Chowns the runtime directory and runs `agentharborfs-daemon` as the identity.                                               |
+| `MountAgentHarborFsInterpose`          | `uid`, `gid`               | Chowns the runtime directory and the branch-view mount point (Linux), and runs `agentharborfs-daemon` as the identity.      |
 | `MountAgentHarborFsInterposeWithHints` | `uid`, `gid`               | As `MountAgentHarborFsInterpose`.                                                                                           |
 
 `RunElevated` also carries `run_as_uid`/`run_as_gid`. It is authorised by its single-use decision token, which must bind exactly that identity; the token's registration is the request that passes the rule above, so `RunElevated` cannot reach an identity its registrant could not name. The other requests carry no caller-chosen identity: the owned ZFS requests (`CreateZfsOwned`, `SnapshotZfsOwned`, `CloneZfsOwned`, …) carry a `ZfsResourceIdentity` of ownership labels, not a uid or gid, and the requests that chown a result back to the caller (`CreateZfsOwned`, `CloneBtrfs`, `SnapshotBtrfs`) use the peer credentials themselves.
@@ -130,10 +130,10 @@ File descriptors (for PTY forwarding) are passed out‑of‑band via `SCM_RIGHTS
 | `MountAgentHarborFsFuse`               | Mount an AgentHarborFS FUSE filesystem         | Linux       |
 | `UnmountAgentHarborFsFuse`             | Unmount an AgentHarborFS FUSE mount            | Linux       |
 | `StatusAgentHarborFsFuse`              | Query status of a FUSE mount                   | Linux       |
-| `MountAgentHarborFsInterpose`          | Mount AgentHarborFS via interpose daemon       | macOS       |
-| `UnmountAgentHarborFsInterpose`        | Stop an interpose daemon                       | macOS       |
-| `StatusAgentHarborFsInterpose`         | Query interpose daemon status                  | macOS       |
-| `MountAgentHarborFsInterposeWithHints` | Mount interpose with socket/runtime hints      | macOS       |
+| `MountAgentHarborFsInterpose`          | Mount AgentHarborFS via interpose daemon       | Linux/macOS |
+| `UnmountAgentHarborFsInterpose`        | Stop an interpose daemon                       | Linux/macOS |
+| `StatusAgentHarborFsInterpose`         | Query interpose daemon status                  | Linux/macOS |
+| `MountAgentHarborFsInterposeWithHints` | Mount interpose with socket/runtime hints      | Linux/macOS |
 | `LaunchAgentHarborFsSandbox`           | Launch a sandboxed process (chroot + Seatbelt) | macOS       |
 
 ### Response types
@@ -164,7 +164,12 @@ All filesystem operations run as root (or via `sudo -n` fallback):
 ### AgentHarborFS mount operations
 
 - **FUSE** (Linux): Spawns `agentharborfs-fuse-host` as a child process with the target user's UID/GID. Creates tmpfs backstore mounts (`mount -t tmpfs`).
-- **Interpose** (macOS): Spawns `agentharborfs-daemon` as a child process with the target user's UID/GID.
+- **Interpose** (Linux, macOS): Spawns `agentharborfs-daemon`, the session's interpose daemon, as a child process. When this daemon is root, the child runs as the target user's UID and GID, with that GID as its only supplementary group: before `exec` it calls `setgroups([gid])`, then `setgid(gid)`, then `setuid(uid)`, each checked, then checks that `setuid(0)` fails. Any failure fails the spawn. When this daemon is not root, the child runs as this daemon's own user.
+  - **Reason.** The interpose daemon opens host files outside the workspace for the interposed process and passes the descriptor over `SCM_RIGHTS`, so the kernel must check the session's rights, not root's. Until 2026-12-10 it ran as root (`issues/2026-12-10-the-per-session-agentharborfs-daemon-runs-as-root-so-an-interposed-process-opens-host-files-with-roots-rights.org`).
+  - **Groups.** It does not use `initgroups`/`getgrouplist`: the Linux sandbox calls `setgroups([gid])` for the workload the interpose daemon serves, and the user database's other groups would hand back groups the sandbox dropped (the reasoning of [Identifying the principal](#identifying-the-principal)).
+  - **Branch view (Linux).** The interpose daemon mounts its FUSE branch view itself, now as the session user rather than as root. The host therefore needs a setuid-root `fusermount3`, either on the `PATH` the interpose daemon inherits from this daemon (for example from its systemd unit) or in one of the standard locations the mount falls back to, which include NixOS's `/run/wrappers/bin` ([FS-Snapshots-Overview.md](../FS-Snapshots/FS-Snapshots-Overview.md#how-the-daemon-resolves-its-helper-binaries) has the lookup), and a `/dev/fuse` the session user can open. Without them the session fails to start. This daemon creates the mount point `<backstore>/branch-view` and gives it to the session user through descriptors: it opens the backstore with `O_DIRECTORY|O_NOFOLLOW` and refuses one the session user does not own, then makes and opens the mount point relative to that descriptor, again with `O_NOFOLLOW`, so no symbolic link redirects that chown.
+  - **Known limitation (Linux).** The branch view gets `allow_other` only when root mounts it, so the branch view of an interpose daemon started as the session user is reachable only by processes whose uid and gid match the session's: a root launcher, or a process whose primary gid differs, cannot enter it.
+  - **Log.** When it logs to a file, an interpose daemon started as the session user writes `agentharborfs-daemon.log` in the session's runtime directory, the path `StatusAgentHarborFsInterpose` reports.
 
 ### macOS sandbox launch
 

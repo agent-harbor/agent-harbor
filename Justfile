@@ -726,6 +726,19 @@ test-server-container-form-docker:
     @docker image inspect debian:bookworm >/dev/null 2>&1 || { echo "test-server-container-form-docker: debian:bookworm is not present locally (docker pull debian:bookworm)" >&2; exit 1; }
     "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --locked -p ah-cli --test server_container_form --run-ignored only
 
+# The interpose session daemon's privilege drop
+# (issues/2026-12-10-the-per-session-agentharborfs-daemon-runs-as-root-so-an-interposed-process-opens-host-files-with-roots-rights.org).
+# Its regression tests that need a root test process are `#[ignore]`d in the
+# ordinary suite; this recipe runs only them (`--run-ignored only`) and FAILS,
+# never passes, when it is not run as root. They also need a non-root user
+# with a supplementary group in /etc/group, and the branch-view mount test
+# needs a setuid-root `fusermount3` on PATH and a /dev/fuse that user can open.
+test-session-daemon-privilege-drop-root:
+    @[ "$(id -u)" = 0 ] || { echo "test-session-daemon-privilege-drop-root: must run as root; these tests cannot be skipped" >&2; exit 1; }
+    cargo build --locked -p agentharborfs-daemon
+    "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --locked -p ah-fs-snapshots-daemon -E 'test(session_user_identity)' --run-ignored only
+    "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --locked -p agentharborfs-core -E 'test(host_open_credentials)' --run-ignored only
+
 # Run the nix-darwin N -> N+1 switch-flow integration test on a prepared
 # macOS guest over SSH, or on an explicitly approved dedicated local Darwin host.
 test-nix-darwin-switch:

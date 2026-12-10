@@ -48,18 +48,26 @@
 * Fix and test
 
   - ~interpose_manager.rs~: a root supervisor starts the session daemon as
-    the session user (~SessionIdentity~). The supplementary groups
-    (~getgrouplist~ of the user, none for a uid with no user entry) are
-    resolved in the parent; a ~pre_exec~ closure calls ~setgroups~,
+    the session's uid and gid with that gid as its only group
+    (~SessionIdentity~): a ~pre_exec~ closure calls ~setgroups([gid])~,
     ~setgid~, ~setuid~, each checked, and checks that ~setuid(0)~ then
-    fails. Any failure fails the spawn. The branch view mount point is
-    given to the user through an ~O_NOFOLLOW~ descriptor (~fusermount3~
-    needs write access to it), and a file log goes to the session's runtime
-    directory, which the user owns and where the status reports it. A
-    supervisor that is not root starts the daemon as itself, as before.
-    The sequence is the one task ~ahsec-fsdaemon-drop-supplementary-groups~
-    adds as ~privilege_drop::ChildIdentity~ (not on ~agents~ yet); fold one
-    into the other when both have landed.
+    fails. Any failure fails the spawn. The groups are the sandboxed
+    workload's (the sandbox drops it to ~setgroups([gid])~), never the user
+    database's (~initgroups~/~getgrouplist~ would hand back, through the
+    daemon, groups the sandbox dropped, such as ~disk~ or ~adm~; the first
+    version of this fix did that, and a review caught it). The supervisor
+    makes the branch view's mount point by descriptor in the session user's
+    backstore (~prepare_branch_view_mount_point~: the backstore opened with
+    ~O_NOFOLLOW|O_DIRECTORY~ and owned by the session uid, the mount point
+    made with ~mkdirat~ and opened with ~openat(O_NOFOLLOW)~, owned by root
+    or the session uid, before ~fchown~), because ~fusermount3~ needs write
+    access to it; no root ~chown~ goes by path. A file log goes to the
+    session's runtime directory, which the user owns and where the status
+    reports it. A supervisor that is not root starts the daemon as itself,
+    as before. The sequence is the one task
+    ~ahsec-fsdaemon-drop-supplementary-groups~ adds as
+    ~privilege_drop::ChildIdentity~ (not on ~agents~ yet); fold one into the
+    other, with this group rule, when both have landed.
   - ~agentharborfs-core~ (defence in depth): ~fd_open~ makes its host opens
     outside the workspace (passthrough, carve-out exists-check and open,
     overlay-backed cache host reads) with the caller's identity
@@ -71,11 +79,22 @@
     restore that fails aborts the process. macOS keeps no per-thread
     filesystem identity; there the daemon's own identity is the control.
   - Tests, red at b52caa772 and green with the fix:
-    - ~interpose_manager::platform::tests::session_user_identity~ (Linux,
-      root): the daemon runs with the session user's uid, gid and groups
-      (~/proc/<pid>/status~); it cannot open a root-only file or
-      ~/etc/shadow~ ("Permission denied"); it still opens the user's own
-      workspace file and a world-readable host file.
+    - ~interpose_manager::platform::tests::session_user_identity~ (Linux):
+      as root, for a user with a supplementary group G in the user database,
+      the daemon runs with the session's uid and gid and ~Groups:~ exactly
+      the gid, without G (~/proc/<pid>/status~); it cannot open a root-only
+      file, ~/etc/shadow~, or a file only G may read ("Permission denied");
+      it still opens the user's own workspace file and a world-readable
+      host file; and the real ~agentharborfs-daemon~ mounts its branch view
+      as the session user (~user_id~/~group_id~ in ~/proc/self/mounts~),
+      who can enter it. As any user: the identity holds only the gid, and
+      the mount point is made in the backstore and given to the user, while
+      a symbolic link in place of the backstore or of the mount point, or a
+      backstore the user does not own, is refused with nothing changed.
+    - The root tests are ~#[ignore]~d in the ordinary suite and run by
+      ~just test-session-daemon-privilege-drop-root~, which fails when it is
+      not root; run without root, each test fails rather than pass
+      unchecked.
     - ~agentharborfs-core~ ~tests::host_open_credentials~ (Linux): ~fd_open~
       for uid 65534 fails with ~EACCES~ on a root-only file and
       ~/etc/shadow~ and on a create in a root-owned carve-out (no file
@@ -111,14 +130,17 @@
     daemon's branch view is reachable only by processes whose uid and gid
     match the session's: an agent run with the workspace's group as its
     primary group, or a root launcher, cannot traverse it.
-  - The spec takes a principal's groups from ~SO_PEERGROUPS~ (Privileged
-    Daemon § per-principal datasets); this uses ~getgrouplist~ of the
-    requested uid, as the FUSE host and the groups task do.
-  - Pre-existing, not fixed here: the root supervisor chowns a
-    caller-supplied ~runtime_dir~ hint to the caller and then writes and
-    chowns files inside it by path, following symbolic links
-    (~persist_status~, ~set_owner_mode~ on the socket). That looks like a
-    root escalation of its own and needs a record.
+  - Groups are the session's gid only. The spec's other source, the
+    requesting peer's ~SO_PEERGROUPS~ intersected with the user database,
+    would let a session keep groups its caller really holds; not done here.
+  - Pre-existing, not fixed here, recorded (held) in
+    ~issues/2026-12-10-the-root-snapshot-daemon-chowns-and-writes-a-caller-named-interpose-runtime-directory-by-path-so-a-local-user-can-take-any-directory.org~:
+    the root supervisor chowns a caller-supplied ~runtime_dir~ hint to the
+    caller and then writes and chowns files inside it by path, following
+    symbolic links. Task ~ahsec-fsdaemon-path-containment~ owns the fix.
+  - ~detach_branch_view~ still detaches by path, following a symbolic
+    link (pre-existing; branch ~claude/ah-fs-snapshots-unconfirmed-leads-isro66~
+    adds ~UMOUNT_NOFOLLOW~).
   - ~fd_open~'s registered caller groups are ~[gid]~ from ~SO_PEERCRED~;
     a root daemon's per-thread switch therefore drops the caller's other
     supplementary groups (stricter, not looser). Other host-path

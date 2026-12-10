@@ -269,6 +269,8 @@ On copy-up, initial **mode/owner/ACLs** are cloned from the lower entry. Policy 
 - `copyup.acl_strategy={clone|drop|map-basic}`
   Interpose mode inherits kernel enforcement for the returned OS handle; AgentHarborFS still validates path-level ops in the control plane.
 
+In interpose mode the daemon opens host files outside the workspace for the process and hands it the descriptor, so those opens must be checked against the session's rights, not root's: a root snapshots daemon starts the interpose daemon as the session user ([Privileged-Daemon.md § AgentHarborFS mount operations](../Sandboxing/Privileged-Daemon.md#agentharborfs-mount-operations)), and on Linux `fd_open` also makes them with the calling process's registered identity ([AgentHarborFS-Core.md § FD Forwarding and Path Categories](AgentHarborFS-Core.md#fd-forwarding-and-path-categories)).
+
 ### Metadata Initialization in Overlay Mode
 
 - When an upper entry is created by **copy-up**, AgentHarborFS initializes:
