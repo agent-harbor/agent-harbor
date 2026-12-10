@@ -1,0 +1,120 @@
+#+TITLE: Every AMPA manifest example is written in a form the in-tree manifest parser rejects
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 85225edc19 (spec deep review, reading; not run)
+  :area: crates/ah-ampa-manifest/src/lib.rs (=AttentionCapability=, =SecurityProfile=, =AdapterManifest::parse_json_str=), crates/ah-domain-types/src/executor_features.rs (=AttributeConstraint=, =FeatureScope=), crates/ah-ampa-placement/src/lib.rs (manifest loading)
+  :spec: specs/Agent-Messaging-and-Presence-Adapters.md § 7 "Capability Descriptors", § 7.1, § 8.1, § 8.5 "UI-automation manifest example (v1.1)", § 11.2; specs/UI-Automation-Adapter-Authoring.md § "Worked example: Mastodon UI-automation adapter" → "Manifest" and § "Worked example: iMessage UI-automation adapter (macOS desktop)" → "Manifest"; specs/Executor-Enrollment.md § 6.8
+  :kind: divergence
+  :severity: medium
+  :source: review-ah-p5, spec deep review, 2026-12-10
+  :END:
+
+* Observed
+
+  The specs write three manifest fields in forms the parser does not accept:
+
+  1. =attention_capability= is a bare string in every example:
+     ="attention_capability": "full_read_act_on_mention",=
+     (Agent-Messaging-and-Presence-Adapters.md lines 569 and 661, and
+     UI-Automation-Adapter-Authoring.md line 517). The parser reads it as an
+     internally tagged enum (=#[serde(tag = "kind", rename_all = "snake_case")]=
+     on =AttentionCapability=, crates/ah-ampa-manifest/src/lib.rs line 496),
+     and the field is required (line 243). A bare string does not parse.
+     (§ 11.2, lines 870-880, calls the field a discriminated union, but no
+     example uses that form, including the one at line 1171.)
+  2. Attribute constraints are written
+     =[{ "kind": "Contains", "key": "engines", "value": "chromium" }]=
+     (Agent-Messaging-and-Presence-Adapters.md lines 501 and 670;
+     UI-Automation-Adapter-Authoring.md line 525, and line 662 with
+     ="kind": "Equals"=). =AttributeConstraint= is externally tagged snake_case
+     (=crates/ah-domain-types/src/executor_features.rs= lines 487-488), so it
+     expects ={ "contains": { "key": ..., "value": ... } }= and reads ="kind"=
+     as an unknown variant.
+  3. =scope_required= is the bare string ="PerSessionAccount"=
+     (Agent-Messaging-and-Presence-Adapters.md line 486,
+     UI-Automation-Adapter-Authoring.md line 667). Executor-Enrollment.md
+     line 2588 defines it as =PerSessionAccount { max_concurrent: u16 }=,
+     and the code has the same struct variant (executor_features.rs
+     lines 159-173).
+
+  The UI-Automation example's =security= block,
+  ="security": { "sandbox": "vm_required", "network_access": "outbound_only" },=
+  (line 553), also lacks fields the parser requires (lib.rs lines 613 and
+  691).
+
+  The test fixtures use the code's forms, not the spec's.
+  =crates/ah-ampa-manifest/tests/fixtures/mastodon_ui_v1_1.json= has
+  ="attention_capability": { "kind": "full_read_act_on_mention" }= (line 17)
+  and ={ "contains": { "key": "engines", "value": "chromium" } }= (line 27).
+  =slack_v1.json= line 30 is the same. Yet milestones/AMPA-v1.1.milestones.org
+  says "The wire schema mirrors the spec text verbatim" (lines 34-35), and
+  that its test parses "the v1.1 UI-automation Mastodon manifest from spec
+  section 8.5" (line 142). =executor_features.rs= lines 424-427 say the long
+  form "is what the AMPA adapter manifests ... already send". That holds only
+  for the fixtures.
+
+  This path is in use. =ah-rest-server= loads every manifest in
+  =$AH_AMPA_MANIFEST_DIR= at boot (crates/ah-rest-server/src/dependencies.rs
+  line 6817). A manifest that does not parse is skipped with a warning
+  (="skip malformed manifest"=, crates/ah-ampa-placement/src/lib.rs lines
+  228-231). Its channel then gets the unregistered-channel answer:
+  =placement-info= returns 200 with every executor as a candidate
+  (milestones/AMPA-v1.1.milestones.org lines 375-377), even for an adapter
+  that needs =browser.automation=.
+
+* Expected
+
+  Agent-Messaging-and-Presence-Adapters.md § 7 is the normative manifest
+  format, and the milestone says the parser mirrors it. Proposed: settle one
+  JSON form for each of the three fields in § 7 / § 11.2 and
+  Executor-Enrollment.md § 6.8. Correct every example in both specs to that
+  form, including the missing =security= fields. Add a test that extracts
+  the =json= manifest blocks from the two spec files and parses them, so the
+  examples and the parser cannot drift apart again.
+
+* Evidence
+
+  Inferred from reading at agents 85225edc19. Nothing was built or run, so
+  the rejection follows from the serde attributes, the required fields and
+  the fixtures. Files read: the two specs above, specs/Executor-Enrollment.md,
+  milestones/AMPA-v1.1.milestones.org, crates/ah-ampa-manifest/src/lib.rs, its
+  tests/fixtures, crates/ah-domain-types/src/executor_features.rs,
+  crates/ah-ampa-placement/src/lib.rs, crates/ah-rest-server/src/dependencies.rs.
+
+  An independent reader (a separate sub-agent, given only the claim and its
+  citations) re-read every cite at 85225edc and upheld the finding. It made
+  three corrections, all applied above: UI-Automation line 662 is =Equals=,
+  not =Contains=; the rejection comes from the externally tagged
+  =AttributeConstraint=, not from =deny_unknown_fields= on the wrapper
+  (executor_features.rs line 450); and the =PerSessionAccount= mismatch is
+  against the code's struct variant. It rated the finding medium, on a
+  shipped path.
+
+* Related
+
+  - issues/2026-11-30-no-ampa-host-process-manager-exists-or-is-planned-so-nothing-keeps-a-third-party-adapter-to-one-tenant-or-off-the-none-sandbox.org
+    (the missing host that would run these adapters).
+  - docs/audits/2026-12-10-spec-deep-review-review-ah-p5.md
+
+* Confirmation
+
+  Not yet confirmed. Owner: agent-harbor, crate =ah-ampa-manifest= (integration
+  tests under =crates/ah-ampa-manifest/tests/=).
+
+  Test: copy the =json= block of Agent-Messaging-and-Presence-Adapters.md
+  § 8.5 (the Mastodon UI manifest) verbatim from the spec file and pass it to
+  =AdapterManifest::parse_json_str=. Assert
+  that it parses, which fails today. Make one assertion per field (1-3
+  above): change only that field to the code's form and show the parse error
+  names that field. Do the same with the UI-Automation iMessage manifest for
+  =scope_required=.
+
+  Placement check: put the verbatim spec manifest in a temporary
+  =AH_AMPA_MANIFEST_DIR=, build the registry the way =ah-rest-server= does,
+  and assert the channel is registered. Today it is skipped and placement-info
+  answers =manifest_registered=false=.
+
+  Control: the existing fixture =mastodon_ui_v1_1.json= parses (passes today).
