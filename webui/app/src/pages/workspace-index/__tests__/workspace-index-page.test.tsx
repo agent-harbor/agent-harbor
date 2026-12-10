@@ -20,13 +20,21 @@ import { MetaProvider } from '@solidjs/meta';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/testing-library';
 import { createSignal } from 'solid-js';
 import { afterEach, describe, expect, it } from 'vitest';
+import type { Workspace } from '@agent-harbor/rest-client';
 
 import { createStandInWorkspaceSidebarServices } from '../../../stand-ins/sidebar';
 import { createFixtureHomeApi } from '../../../stand-ins/home';
 import { WorkspaceIndexPageView } from '../WorkspaceIndexPageView';
 import { createWorkspaceIndexPageVM } from '../workspace-index-page-vm';
 import type { WorkspaceIndexApi } from '../services';
-import { AGENT_HARBOR_INDEX, standInWorkspaceIndexApi } from '../../../stand-ins/workspace-index';
+import {
+  AGENT_HARBOR_INDEX,
+  PLATFORM_INDEX,
+  standInIndexSummary,
+  standInWorkspaceIndexApi,
+} from '../../../stand-ins/workspace-index';
+import { STORY_WORKSPACES, createFakeWorkspaceSwitcher } from '../../../stand-ins/workspaces';
+import type { WorkspaceSwitcherServices } from '../../../viewmodel/workspace-switcher-services';
 import { isWorkspaceIndexTab, type WorkspaceIndexTab } from '../../../viewmodel/workspace-index-vm';
 
 function renderPage(
@@ -302,5 +310,141 @@ describe('workspace index page', () => {
     expect(await screen.findByTestId('workspace-index-loading')).toBeTruthy();
     expect(screen.getByTestId('workspace-index-count').textContent).toBe('');
     expect(screen.queryByText(/or move with j and k/)).toBeNull();
+  });
+});
+
+// WSIX-AREQ8, WSI-47: on a workspace's own index pages the breadcrumb's
+// workspace item is that workspace's, with its counters, though it is not the
+// selected one; nothing on the page changes the selection.
+describe('the crumb names the page workspace (WSIX-AREQ8)', () => {
+  const HARBOR = STORY_WORKSPACES.find(w => w.id === 'ws-agent-harbor')!;
+  const PLATFORM: Workspace = {
+    id: 'ws-platform',
+    name: 'platform',
+    slug: 'platform',
+    repoCount: 1,
+    createdAt: '2026-01-15T09:00:00Z',
+    isDefault: false,
+  };
+  const notFound = (what: string) => Object.assign(new Error(`${what} not found`), { status: 404 });
+
+  /** The issues page of `pageId` (a signal: Back changes it) beside `switcher`. */
+  function renderCrumbPage(
+    pageId: string,
+    switcher: WorkspaceSwitcherServices,
+    api: WorkspaceIndexApi = standInWorkspaceIndexApi(),
+  ) {
+    const [workspaceId, setWorkspaceId] = createSignal(pageId);
+    render(() => {
+      const navigate = () => {};
+      const vm = createWorkspaceIndexPageVM(
+        {
+          api,
+          navigate,
+          workspaceSwitcher: switcher,
+          sidebar: createStandInWorkspaceSidebarServices({
+            tree: createFixtureHomeApi(),
+            navigate,
+            pollMs: 0,
+          }),
+        },
+        { workspaceId, tab: () => 'issues', item: () => undefined },
+      );
+      return (
+        <MetaProvider>
+          <WorkspaceIndexPageView vm={vm} />
+        </MetaProvider>
+      );
+    });
+    return { setWorkspaceId };
+  }
+
+  const crumbName = () =>
+    within(screen.getByTestId('workspace-index-top-bar')).getByTestId('workspace-switcher-name')
+      .textContent;
+  const counters = () => screen.getByTestId('workspace-crumb-counters');
+  /** The crumb's issue counter, once loaded: its accessible name and its link. */
+  async function issueCounter(live: number) {
+    const link = await within(counters()).findByRole('link', {
+      name: `${live} ${live === 1 ? 'live issue' : 'live issues'}`,
+    });
+    return link.getAttribute('href');
+  }
+  /** The row the switcher's popup marks as the selected workspace. */
+  function popupCurrent() {
+    fireEvent.click(screen.getByTestId('workspace-switcher-trigger'));
+    const current = within(screen.getByTestId('workspace-switcher-popup'))
+      .getAllByRole('button')
+      .filter(b => b.getAttribute('aria-current') === 'true');
+    fireEvent.click(screen.getByTestId('workspace-switcher-trigger'));
+    return current.map(b => b.textContent);
+  }
+
+  it.fails('a_workspace_index_page_names_its_own_workspace_in_the_crumb', async () => {
+    const live = PLATFORM_INDEX!.summary.issues.live;
+
+    // Selected A (agent-harbor); the page of B (platform).
+    const switcher = createFakeWorkspaceSwitcher({
+      workspaces: [HARBOR, PLATFORM],
+      current: HARBOR,
+    });
+    const page = renderCrumbPage(PLATFORM.id, switcher);
+    await waitFor(() => expect(crumbName()).toBe(PLATFORM.name));
+    expect(await issueCounter(live)).toBe('/workspaces/ws-platform/issues');
+    expect(
+      within(counters())
+        .getByRole('link', { name: /outstanding AREQ/ })
+        .getAttribute('href'),
+    ).toBe('/workspaces/ws-platform/areqs');
+    expect(switcher.current!()?.id).toBe(HARBOR.id);
+    // The ▾ still opens the popup with the selected workspace as its current row.
+    expect(popupCurrent()).toHaveLength(1);
+    expect(popupCurrent()[0]).toContain(HARBOR.name);
+
+    // Back from B to A's page: the crumb names A again, with A's counters.
+    page.setWorkspaceId(HARBOR.id);
+    await waitFor(() => expect(crumbName()).toBe(HARBOR.name));
+    expect(await issueCounter(AGENT_HARBOR_INDEX.summary.issues.live)).toBe(
+      '/workspaces/ws-agent-harbor/issues',
+    );
+    expect(switcher.current!()?.id).toBe(HARBOR.id);
+    cleanup();
+
+    // A fresh tab: the live switcher lists no workspaces and selects none; the
+    // crumb still names B (by its id) with B's counters.
+    renderCrumbPage(PLATFORM.id, { loadIndexSummary: w => standInIndexSummary(w.id) });
+    await waitFor(() => expect(crumbName()).toBe(PLATFORM.id));
+    expect(await issueCounter(live)).toBe('/workspaces/ws-platform/issues');
+    cleanup();
+
+    // B's index answers 404: the page's unavailable state, the crumb names B
+    // with no counters, and the selection is as it was.
+    const gone = createFakeWorkspaceSwitcher({
+      workspaces: [HARBOR, PLATFORM],
+      current: HARBOR,
+      loadIndexSummary: async w => {
+        if (w.id === PLATFORM.id) throw notFound(w.id);
+        return standInIndexSummary(w.id);
+      },
+    });
+    renderCrumbPage(PLATFORM.id, gone, {
+      ...standInWorkspaceIndexApi(),
+      listIssues: async id => {
+        throw notFound(id);
+      },
+    });
+    expect(await screen.findByTestId('workspace-index-unavailable')).toBeTruthy();
+    expect(crumbName()).toBe(PLATFORM.name);
+    await waitFor(() => expect(counters().getAttribute('data-state')).toBe('unavailable'));
+    expect(within(counters()).queryByRole('link')).toBeNull();
+    expect(gone.current!()?.id).toBe(HARBOR.id);
+    cleanup();
+
+    // Control: the page of the selected workspace A names A.
+    renderCrumbPage(HARBOR.id, createFakeWorkspaceSwitcher({ workspaces: [HARBOR, PLATFORM] }));
+    await waitFor(() => expect(crumbName()).toBe(HARBOR.name));
+    expect(await issueCounter(AGENT_HARBOR_INDEX.summary.issues.live)).toBe(
+      '/workspaces/ws-agent-harbor/issues',
+    );
   });
 });
