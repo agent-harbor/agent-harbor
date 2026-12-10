@@ -2,12 +2,13 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-12-08
-  :observed_in: agent-harbor origin/agents 2eaeb76eff and 2b358afb31; mgr-substrate 1f679f1a33 with and without the Manager-claim change
+  :resolved: 2026-12-10
+  :observed_in: agent-harbor origin/agents 2eaeb76eff, 2b358afb31 and 52890d3946; mgr-substrate 1f679f1a33 with and without the Manager-claim change
   :area: crates/ah-rest-server/tests/manager_consent_routes.rs (the_inbox_answer_and_approve_routes_need_the_matching_consent, a_manager_jwt_acts_only_within_the_targets_consent, the_installers_ordinary_jwt_is_unchanged)
   :spec: specs/REST-Service/API.md § A Manager's credential and the session's consent
-  :owner: unassigned
+  :owner: mgr-consent@fm-mgr (high-mem-server), assigned by fm-mgr 2026-12-10
   :END:
 
 * Observed
@@ -27,14 +28,52 @@
   passed on mgr-substrate before it merged origin/agents (base b89cefb875), so a change landed on agents since then grew the stack
   their requests need.
 
-* Not yet known
+* Cause
 
-  Which future overflows: a deep async state machine on the answer/approve
-  path (the feedback respond route with the consent check) built on the
-  default 2 MiB worker stack is the first suspect. No bisection done.
+  Not recursion: the frames of one ordinary request on the answer route.
+  Under gdb on origin/agents 52890d3946, =the_installers_ordinary_jwt_is_unchanged=
+  stopped on the guard page of a =tokio-rt-worker= serving
+  =POST /sessions/{id}/feedback/{request}/respond=, 458 frames spanning
+  2 092 872 bytes. The widest poll frames (debug build):
 
-* Work
+  | frame                                                              |   bytes |
+  |--------------------------------------------------------------------+---------|
+  | manager_consent::guarded::respond_to_session_question              | 335 168 |
+  | axum Handler::call of that handler                                 | 274 976 |
+  | session_delivery::RestSessionInbox::send_via                       | 164 448 |
+  | manager_consent::guarded::sent                                     | 152 624 |
+  | handlers::feedback::respond_to_feedback                            | 128 624 |
+  | DatabaseSessionStore::get_session                                  | 127 904 |
+  | handlers::session_question_answer::respond_to_session_question     | 104 480 |
 
-  Find the overflowing frame (=RUST_MIN_STACK= raised as a probe only, then
-  a backtrace under a debugger), fix it at the cause (box the large future),
-  not by raising the stack size for the test.
+  plus about 250 KB of middleware. Each Manager-consent guard
+  (=crate::manager_consent::guarded=) built the handler it wraps and awaited
+  it inline through =sent=, so the wrapped handler's whole state machine
+  sat in the guard's future, in =sent='s, and in axum's handler future, and
+  each layer's unoptimized poll frame reserved room for it. Every route a
+  guard wraps carried that cost; the answer route's chain (the respond
+  handler, delivery to the live agent, the session reload) was the first to
+  cross 2 MiB. The two later tests also drive the prompt and input routes;
+  which change since b89cefb875 grew their chains past it was not bisected,
+  since the fix covers every guarded route.
+
+  Production runs the same chain on 2 MiB workers
+  (=ah_hub_metrics::runtime::multi_thread_builder= sets no stack size), but
+  in the release profile (=opt-level= 3, thin LTO), whose frames do not hold
+  these copies. The fleet hub's journal (=ah-fleet-hub.service=,
+  macbook-2012) has no "overflowed its stack" line and no abnormal exit since
+  2026-11-20.
+
+* Resolution
+
+  =sent= takes the wrapped handler's future as =Pin<Box<_>>=, and every
+  guarded route boxes the handler it wraps (and the two it awaits directly,
+  =post_interrupt= and =create_feedback_for_task=), so each layer holds a
+  pointer. The signature is the guard against a recurrence: a guarded route
+  that wraps a handler inline does not compile.
+
+  Proof, =just test-rust-package-focused ah-rest-server --test manager_consent_routes=
+  through heavy-slot on high-mem-server:
+  - origin/agents 52890d3946 (the fix reverted): 14 passed, 3 aborted with
+    the overflow after 235–246 s each;
+  - with the fix: 17 of 17 passed; the three in 9.4–10.1 s each.
