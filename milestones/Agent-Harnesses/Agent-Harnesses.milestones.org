@@ -203,16 +203,74 @@
    :END:
 
 *** Deliverables
-    - [ ] Add =includeFileApis= config flag to delegating and workspace-manager harnesses
-    - [ ] When enabled, inject read/write/ls methods into the harness global
-    - [ ] Update system prompts to include file API declarations when enabled
-    - [ ] Unit tests
+    - [X] Add =includeFileApis= config flag to delegating and workspace-manager harnesses
+    - [X] When enabled, inject read/write/ls methods into the harness global
+    - [X] Update system prompts to include file API declarations when enabled
+    - [X] Unit tests
+
+*** Spec Changes
+    - spec: specs/Agent-Harnesses/Delegating-Agent-Harness.md
+      sections: Integration
+      summary: The delegating agent loop's configuration carries includeFileApis (default false), which the loop hands to both the per-turn d instance and the system prompt, so the prompt declares d.read/d.write/d.ls exactly when the snippet can call them.
+      commits: 2c3c0181c0
+      approval: pending
+    - spec: specs/Agent-Harnesses/Workspace-Manager-Harness.md
+      sections: Integration
+      summary: The manager agent loop's configuration carries includeFileApis (default false), which the loop hands to both the per-turn m instance and the system prompt, so the prompt declares m.read/m.write/m.ls exactly when the snippet can call them.
+      commits: 2c3c0181c0
+      approval: pending
 
 *** Verification
     - test_name: test_delegating_harness_with_file_apis
+      file: packages/delegating-agent-harness/src/__tests__/file-apis.test.ts
       description: Create delegating harness with includeFileApis=true, verify read/write/ls available
-      status: pending
+      status: passing 2026-12-10 on d9b92471fc
+      negative_control: "exposes no file APIs unless includeFileApis is set" in the same file
+      allowed_mocks: host session callbacks (createSession/subscribeToSession/cancelSession/onSay/onAsk), which the spec makes the host's to provide; the file APIs run against a real temporary directory
+
+    - test_name: test_workspace_manager_harness_with_file_apis
+      file: packages/workspace-manager-harness/src/__tests__/file-apis.test.ts
+      description: Create workspace-manager harness with includeFileApis=true, verify read/write/ls available with AGENTS.md enrichment
+      status: passing 2026-12-10 on d9b92471fc
+      negative_control: "exposes no file APIs unless includeFileApis is set" in the same file
+      allowed_mocks: host callbacks (onSay/onAsk); the file APIs run against a real temporary directory
+
+    - test_name: runDelegatingAgentLoop
+      file: packages/delegating-agent-harness/src/__tests__/file-apis.test.ts
+      description: The delegating loop runs a model snippet against the global d; with includeFileApis it exposes d.read/d.write/d.ls and declares them in the system prompt, without it neither
+      status: passing 2026-12-10 on d9b92471fc
+      falsifying_mutation: all three tests failed on c8c26f326c, before the loop bound d and passed includeFileApis on
+
+    - test_name: runManagerAgentLoop file APIs
+      file: packages/workspace-manager-harness/src/__tests__/file-apis.test.ts
+      description: With includeFileApis the manager loop exposes m.read/m.write/m.ls and declares them in the system prompt; without it neither
+      status: passing 2026-12-10 on d9b92471fc
+      falsifying_mutation: the includeFileApis test failed on ee2906f5c5, before the loop passed includeFileApis on
 
 *** Implementation Details
+    - =DelegatingHarnessImpl= and =ManagerHarnessImpl= take =includeFileApis= (and =allowedRoots=, default =[root]=). When it is set the constructor assigns =read= (the shared =enrichedRead= from =@agent-harbor/coding-agent-harness=, with AGENTS.md and =@ah-guides= enrichment and a per-harness =ContextTracker=), =write= (creates parent directories, =append= option) and =ls= (=recursive= option) as own properties, so they exist on the global only when enabled. Both =buildSystemPrompt= functions append a =FILE_API_DECLARATION= interface to the API section only when =includeFileApis= is set. This much predated the milestone's driver session.
+    - The agent loops were the gap: =runDelegatingAgentLoop= and =runManagerAgentLoop= passed =includeFileApis= neither to the harness nor to the prompt, so no host could enable the file APIs. Both loop configs now carry =includeFileApis= and hand it to both (commits ee2906f5c5 906c6e4aea).
+    - The delegating loop ran snippets with the harness bound to the executor's default global =h=, while its prompt teaches =d=: every snippet failed with "d is not defined". It now passes =harnessGlobal: 'd'=, as the manager loop passes ='m'=. Regression test: "runs a snippet written against the prompt global `d`".
+    - A loop builds a fresh harness, hence a fresh =ContextTracker=, for each turn, as the coding harness's loop does: AGENTS.md deduplication holds within a turn.
+    - =tsc --noEmit -p= failed in both packages with TS6059, because =rootDir: src= cannot hold the coding-agent-harness sources that the =paths= alias reaches. =tsconfig.json= now type-checks without =rootDir= (=noEmit: true=); =tsconfig.build.json= extends it with =rootDir: src= for the =build= and =watch= scripts, so the emit is unchanged and leaves the tests out of =dist/=.
+    - The delegating package gained a =vitest.config.ts= that aliases =@agent-harbor/coding-agent-harness= to the sibling's sources, mirroring the workspace-manager package; neither harness package is a yarn workspace.
+
 *** Key Source Files
+    - [[file:../../packages/delegating-agent-harness/src/agent-loop.ts][delegating agent-loop.ts]] — loop config =includeFileApis=, binds the =d= global
+    - [[file:../../packages/delegating-agent-harness/src/harness-impl.ts][delegating harness-impl.ts]] — =d.read/d.write/d.ls= when =includeFileApis=
+    - [[file:../../packages/delegating-agent-harness/src/system-prompt.ts][delegating system-prompt.ts]] — file API declarations when enabled
+    - [[file:../../packages/delegating-agent-harness/src/__tests__/file-apis.test.ts][delegating file-apis.test.ts]] — unit tests
+    - [[file:../../packages/delegating-agent-harness/vitest.config.ts][delegating vitest.config.ts]] — alias for =@agent-harbor/coding-agent-harness=
+    - [[file:../../packages/delegating-agent-harness/tsconfig.build.json][delegating tsconfig.build.json]] — emit config (=rootDir: src=)
+    - [[file:../../packages/workspace-manager-harness/src/agent-loop.ts][manager agent-loop.ts]] — loop config =includeFileApis=
+    - [[file:../../packages/workspace-manager-harness/src/harness-impl.ts][manager harness-impl.ts]] — =m.read/m.write/m.ls= when =includeFileApis=
+    - [[file:../../packages/workspace-manager-harness/src/system-prompt.ts][manager system-prompt.ts]] — file API declarations when enabled
+    - [[file:../../packages/workspace-manager-harness/src/__tests__/file-apis.test.ts][manager file-apis.test.ts]] — unit tests
+    - [[file:../../packages/workspace-manager-harness/tsconfig.build.json][manager tsconfig.build.json]] — emit config (=rootDir: src=)
+
 *** Outstanding Tasks
+    - [ ] Operator approval of the two Spec Changes entries (Integration sections of Delegating-Agent-Harness.md and Workspace-Manager-Harness.md)
+    - [ ] Decision: should an agent loop keep one =ContextTracker= across turns? The specs do not say whether AGENTS.md deduplication spans the conversation or one turn; all three loops (coding included) build a fresh tracker per turn.
+    - [ ] Decision: should the loops take =allowedRoots= as well? The harness constructors accept it, the loop configs and the specs do not name it, so a loop's file APIs are confined to =workspaceRoot=.
+    - [ ] Security, open: the enriched read follows =@dev-guide= / =@spec= references outside the allowed roots, so =d.read()= and =m.read()= (and the coding harness's =h.read()=) can return files outside them. Shared code that this milestone did not change; recorded in [[file:../../issues/2026-12-10-harness-enriched-read-follows-guide-references-outside-the-allowed-roots.org][the issue]] for the owner to decide the fix.
+    - [ ] The =build= script of both packages still exits non-zero with TS6059 and writes =.js=/=.d.ts= next to the coding-agent-harness sources: the =paths= alias makes tsc compile them. A working build needs the harness packages to become yarn workspaces (or project references), which this milestone left out.
