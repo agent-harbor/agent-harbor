@@ -1,0 +1,34 @@
+#+TITLE: The CLI spec still marks =--allow-nested-sandbox= =[status:proposed]= though it has shipped
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 77812d49bf
+  :area: =specs/CLI/sandbox.md= (the =--allow-nested-sandbox= entry)
+  :severity: low (a stale status marker)
+  :END:
+
+* Observed
+
+  - =specs/CLI/sandbox.md:266= lists
+    =--allow-nested-sandbox <BOOL>= with =[status:proposed]=.
+  - =specs/Sandboxing/Local-Sandboxing-on-Linux.md:18= marks its §31 (nested
+    sandboxes) =✓= with links to the code.
+  - =ah sandbox= takes the flag, and the refusal a nested =ah sandbox= gives
+    without it names the flag (=NOT_OPTED_IN_MESSAGE= in
+    =crates/sandbox-cgroups/src/nested.rs:88-91=).
+
+* Expected
+
+  The CLI spec's status marker matches the shipped flag. The public docs
+  document it as shipped (Linux). The spec is not changed in the docs branch
+  =claude/overhaul-public-content-m3=.
+* Evidence
+
+  Found by reading the code at that commit. No sandbox was run. The code and spec locations quoted under
+  Observed are at =agents= @ 77812d49bf; each claim is read, not measured.
+
+* Related
+
+  - The public sandboxing docs, =apps/docs.agent-harbor.com/app/features/sandboxing/=, which describe the shipped behaviour (branch =claude/overhaul-public-content-m3=, M3 of =milestones/2026-10-01-Overhaul-Public-Content.milestones.org=).

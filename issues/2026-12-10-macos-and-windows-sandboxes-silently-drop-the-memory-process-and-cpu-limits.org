@@ -1,0 +1,45 @@
+#+TITLE: The macOS and Windows sandboxes silently drop the memory, process and CPU limits instead of refusing them
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 77812d49bf
+  :area: =crates/ah-cli/src/sandbox_selection.rs= (=admit_on_this_host= for non-Linux hosts), =crates/ah-sandbox-windows/src/lib.rs= (=JobObjectConfig=), the macOS sandbox
+  :severity: medium (fails open: a limit the user set is not applied, and nothing says so)
+  :END:
+
+* Observed
+
+  - The non-Linux admission (=admit_on_this_host=,
+    =crates/ah-cli/src/sandbox_selection.rs:1060-1080=,
+    =#[cfg(not(target_os = "linux"))]=) refuses an unenforced network,
+    =host_view=, confinement and =io_max=, but does not look at
+    =limits.memory_max=, =limits.memory_high=, =limits.pids_max= or
+    =limits.cpu_max=.
+  - Windows builds its Job Object from =JobObjectConfig::default()=
+    (=crates/ah-sandbox-windows/src/lib.rs:645= and =:1155=); nothing in
+    =ah-cli= sets its process, memory or CPU-rate limits from the spec.
+  - The macOS sandbox (=ah-sandbox-macos=, =ah-macos-launcher=) applies no
+    resource limit.
+  - So =--memory-max 2G= (or a profile's =limits=) is accepted on both and
+    has no effect, while =--print-sandbox-spec= shows the limit as set.
+
+* Expected
+
+  Fail closed, as the sandbox does for every other field a platform cannot
+  enforce: on macOS and Windows a limit other than the host-relative default
+  is refused with =sandbox_field_not_enforced= and exit =2=, until the
+  backend applies it (a Job Object's limits on Windows).
+
+* Evidence
+
+  Found by reading the code. No macOS or Windows launch was run. The code and spec locations quoted under
+  Observed are at =agents= @ 77812d49bf; each claim is read, not measured.
+
+* Related
+
+  - The public docs say the limits are Linux-only and that macOS and Windows
+    do not apply them. The code is not changed in the docs branch
+    =claude/overhaul-public-content-m3=.
+  - The public sandboxing docs, =apps/docs.agent-harbor.com/app/features/sandboxing/=, which describe the shipped behaviour (branch =claude/overhaul-public-content-m3=, M3 of =milestones/2026-10-01-Overhaul-Public-Content.milestones.org=).

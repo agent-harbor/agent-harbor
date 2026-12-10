@@ -1,0 +1,32 @@
+#+TITLE: The CLI spec names =--mmap-exec-policy= values (=deny-all=, =allow-all=) the code does not accept
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 77812d49bf
+  :area: =specs/CLI/sandbox.md= § Memory & Executable Protection, =crates/ah-cli/src/sandbox_selection.rs= (=SandboxOverrideArgs::mmap_exec_policy=)
+  :severity: low (a user following the spec gets a parse error; on Linux =local= any value other than =allow= is refused anyway)
+  :END:
+
+* Observed
+
+  - =specs/CLI/sandbox.md:282= documents
+    =--mmap-exec-policy <deny-all|deny-with-allowlist|allow-all>=.
+  - The flag's value enum accepts =allow=, =deny-with-allowlist= and =deny=,
+    as =ah sandbox --help= lists them, and the =[sandbox]= key
+    =mmap-exec-policy= takes the same three.
+
+* Expected
+
+  The spec and the code name the same values. The public docs document what
+  the code accepts (=allow|deny-with-allowlist|deny=). Neither the spec nor
+  the code is changed in the docs branch =claude/overhaul-public-content-m3=.
+* Evidence
+
+  Found by reading the code at that commit. No sandbox was run. The code and spec locations quoted under
+  Observed are at =agents= @ 77812d49bf; each claim is read, not measured.
+
+* Related
+
+  - The public sandboxing docs, =apps/docs.agent-harbor.com/app/features/sandboxing/=, which describe the shipped behaviour (branch =claude/overhaul-public-content-m3=, M3 of =milestones/2026-10-01-Overhaul-Public-Content.milestones.org=).

@@ -1,0 +1,46 @@
+#+TITLE: On macOS =--allow-dynamic-domains= arms a request broker whose every domain grant fails, instead of being refused
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 77812d49bf
+  :area: =crates/ah-cli/src/agent/start.rs= (=arm_sudo_broker=, the macOS launch path), =crates/ah-cli/src/agent/network.rs= (=LateBoundGrantSink=), sandbox admission for macOS
+  :severity: medium (the user is told domain approvals are available; each approval then fails closed, so the session cannot reach the host the user approved)
+  :END:
+
+* Observed
+
+  - The request broker is armed under =#[cfg(unix)]=
+    (=crates/ah-cli/src/agent/start.rs=, =let _sudo_broker_guard =
+    self.arm_sudo_broker(...)=), so =--allow-dynamic-domains= is accepted on
+    macOS and =ah agent request-domain= reaches the broker there.
+  - A domain grant is applied through =LateBoundGrantSink=, which starts
+    unwired and fails every =grant()= until a resolver control channel is
+    bound (=crates/ah-cli/src/agent/network.rs:115-190=). The channel is
+    bound by =ArmedBroker= handing out the resolver end
+    (=crates/ah-cli/src/agent/sudo.rs:675-684=), which only the Linux launch
+    path passes to the in-netns filtering resolver
+    (=resolver_control_fd=, =crates/ah-cli/src/agent/start.rs:12567-12618=).
+    macOS has no such resolver, so the sink stays unwired.
+  - The user approves a request in the approval queue; the grant fails
+    closed and the agent's retry still cannot reach the host.
+
+* Expected
+
+  A launch that asks for something the platform cannot provide is refused up
+  front, as the sandbox admission does for an egress allowlist on macOS:
+  =--allow-dynamic-domains= (and =network.allow-dynamic-domains=) on macOS
+  and Windows exits =2= with an error naming it, until macOS has a grant path.
+
+* Evidence
+
+  Found by reading the code. No macOS launch was run. The code and spec locations quoted under
+  Observed are at =agents= @ 77812d49bf; each claim is read, not measured.
+
+* Related
+
+  - The public docs say domain approvals are Linux-only and that the flag
+    does not work on macOS today. The code is not changed in the docs branch
+    =claude/overhaul-public-content-m3=.
+  - The public sandboxing docs, =apps/docs.agent-harbor.com/app/features/sandboxing/=, which describe the shipped behaviour (branch =claude/overhaul-public-content-m3=, M3 of =milestones/2026-10-01-Overhaul-Public-Content.milestones.org=).

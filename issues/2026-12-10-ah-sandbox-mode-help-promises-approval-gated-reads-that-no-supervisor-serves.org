@@ -1,0 +1,47 @@
+#+TITLE: =ah sandbox --mode= help promises "approval-gated reads" that no supervisor serves
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 77812d49bf
+  :area: =crates/ah-cli/src/sandbox_selection.rs= (=SandboxOverrideArgs::mode= help), =crates/ah-cli/src/sandbox.rs= (=supervisor_tx=)
+  :severity: medium (the help text tells a user that reads are approved one by one; under the shipped dynamic mode they are not gated at all)
+  :END:
+
+* Observed
+
+  - The =--mode= flag's help, shown by =ah sandbox --help= and every launcher
+    that flattens =SandboxOverrideArgs=, reads "Filesystem access mode:
+    dynamic (approval-gated reads) or static (read-only host view with hidden
+    paths)" (=crates/ah-cli/src/sandbox_selection.rs:155=).
+  - =ah sandbox= builds its process configuration with =supervisor_tx: None=
+    (=crates/ah-cli/src/sandbox.rs:5580=), so no filesystem-approval
+    supervisor runs and nothing asks for approval of a read.
+  - In =dynamic= mode the host tree keeps the user's ordinary permissions:
+    =plan_write_policy= returns before any overlay or hidden path when the
+    mode is not static (=crates/sandbox-fs/src/policy.rs:326-336=), and
+    =static_mode_filesystem_default_deny= in
+    =crates/ah-cli/tests/sandbox_isolation_linux.rs= relies on dynamic mode
+    leaving the host writable.
+
+  The public docs (=apps/docs.agent-harbor.com=, the sandboxing pages)
+  describe what ships: =dynamic= mode is the user's file permissions.
+
+* Expected
+
+  The help text describes the shipped behaviour until the supervisor is wired,
+  for example "Filesystem access mode: dynamic (the host tree keeps your file
+  permissions) or static (read-only host view with hidden paths)", and is
+  changed back when =ah sandbox= and the agent launchers pass a supervisor.
+
+* Evidence
+
+  Found by reading the code. No sandbox was run. The code and spec locations quoted under
+  Observed are at =agents= @ 77812d49bf; each claim is read, not measured.
+
+* Related
+
+  - Not changed in the docs branch =claude/overhaul-public-content-m3=, by
+    the manager's decision: that branch changes documentation only.
+  - The public sandboxing docs, =apps/docs.agent-harbor.com/app/features/sandboxing/=, which describe the shipped behaviour (branch =claude/overhaul-public-content-m3=, M3 of =milestones/2026-10-01-Overhaul-Public-Content.milestones.org=).

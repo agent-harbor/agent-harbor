@@ -1,0 +1,43 @@
+#+TITLE: The =[sandbox]= =debug=, =containers= and =vm= keys default to =true= in the code and the CLI spec, =false= in the configuration spec
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 77812d49bf
+  :area: =crates/ah-config-types/src/sandbox.rs= (=SandboxConfig::effective_debug=, =effective_containers=, =effective_vm=), =specs/Configuration.md= =[sandbox]= keys, =specs/CLI/sandbox.md= override flags
+  :severity: medium (a security-relevant default: the permissive value ships while the configuration spec promises the conservative one)
+  :END:
+
+* Observed
+
+  - =specs/Configuration.md:5569-5572= (the =[sandbox]= TOML keys) gives
+    =debug = false= ("default: false — see security note"),
+    =containers = false= and =vm = false=.
+  - =specs/CLI/sandbox.md:258-261= and =:275= give the =local= profile's
+    =containers=, =vm= and =debug= as =true=.
+  - The code agrees with the CLI spec: =SandboxConfig::effective_debug=,
+    =effective_containers= and =effective_vm= return =unwrap_or(true)=
+    (=crates/ah-config-types/src/sandbox.rs:437-454=). On Linux =local=,
+    =--debug no=, =--allow-containers no= and =--allow-vms no= are refused
+    (=sandbox_field_not_enforced=), so the =false= values cannot be chosen
+    there today.
+
+* Expected
+
+  One default, chosen as a security decision and stated the same way in both
+  specs and the code. Recommended: the conservative =false= the configuration
+  spec and its security note give for =debug=, and for =containers= and =vm=
+  once Linux =local= can enforce =false= (today it refuses it).
+
+* Evidence
+
+  Found by reading the code at that commit. No sandbox was run. The code and spec locations quoted under
+  Observed are at =agents= @ 77812d49bf; each claim is read, not measured.
+
+* Related
+
+  - The public docs document the code's defaults (=true=) and say that Linux
+    refuses =no=. Neither spec is changed in the docs branch
+    =claude/overhaul-public-content-m3=.
+  - The public sandboxing docs, =apps/docs.agent-harbor.com/app/features/sandboxing/=, which describe the shipped behaviour (branch =claude/overhaul-public-content-m3=, M3 of =milestones/2026-10-01-Overhaul-Public-Content.milestones.org=).
