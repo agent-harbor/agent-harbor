@@ -16,39 +16,39 @@
 # and copy target/tmp/adapter-thinness/current-baseline.toml over this file.
 
 measured_on = "2026-12-10"
-measured_at_commit = "c8c26f326c95a8bf98e07726378f4066d41e2ba1"
+measured_at_commit = "a18af23364e32582cea15e0e73e57bd5ab608a7c"
 
 [adapters.fuse]
 files = 5
 non_test_lines = 5750
 non_test_code_lines = 4463
 core_call_sites = 119
-decision_sites = 180
-swallow_sites = 23
+decision_sites = 174
+swallow_sites = 24
 
 [adapters.fuse.parts.fuse-host]
 files = 5
 non_test_lines = 5750
 non_test_code_lines = 4463
 core_call_sites = 119
-decision_sites = 180
-swallow_sites = 23
+decision_sites = 174
+swallow_sites = 24
 
 [adapters.winfsp]
 files = 3
 non_test_lines = 8052
 non_test_code_lines = 4654
 core_call_sites = 82
-decision_sites = 104
-swallow_sites = 6
+decision_sites = 102
+swallow_sites = 7
 
 [adapters.winfsp.parts.winfsp-host]
 files = 3
 non_test_lines = 8052
 non_test_code_lines = 4654
 core_call_sites = 82
-decision_sites = 104
-swallow_sites = 6
+decision_sites = 102
+swallow_sites = 7
 
 [adapters.fskit]
 files = 17

@@ -23,8 +23,8 @@
 mod measure;
 
 use measure::{
-    ADAPTERS, AdapterReport, Baseline, Lang, analyze_source, core_methods, measure_all,
-    render_report,
+    ADAPTERS, AdapterReport, Baseline, FileAnalysis, Lang, analyze_source, core_methods,
+    measure_all, render_report,
 };
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -75,6 +75,29 @@ impl TestLog {
         std::fs::write(&self.path, &self.text).expect("write the test log");
         format!("see {} ({} bytes)", self.path.display(), self.text.len())
     }
+
+    /// Records `what` failed with `error`, writes the log, then panics with
+    /// the log reference, so a setup failure still leaves its log behind.
+    fn fail(&mut self, what: &str, error: impl std::fmt::Display) -> ! {
+        self.line(format!("{what}: {error}"));
+        panic!("{what}: {error}; {}", self.flush())
+    }
+
+    /// Measures every adapter under `root`, failing through the log.
+    fn measure(&mut self, root: &Path) -> Vec<AdapterReport> {
+        match measure_all(root) {
+            Ok(reports) => reports,
+            Err(e) => self.fail(&format!("measure the adapters under {}", root.display()), e),
+        }
+    }
+
+    /// Loads the checked-in baseline, failing through the log.
+    fn baseline(&mut self) -> Baseline {
+        match Baseline::load(&baseline_path()) {
+            Ok(baseline) => baseline,
+            Err(e) => self.fail("load baseline.toml", e),
+        }
+    }
 }
 
 fn methods() -> BTreeSet<String> {
@@ -91,15 +114,39 @@ fn methods() -> BTreeSet<String> {
     .collect()
 }
 
-fn swallow_lines(src: &str, lang: Lang) -> Vec<usize> {
-    analyze_source(src, lang, &methods()).swallows.iter().map(|s| s.line).collect()
+/// Analyzes a fixture and appends the source and the analysis to the log of
+/// the running test (named after the test's thread); returns the analysis and
+/// the log reference for assertion messages.
+fn analyze(src: &str, lang: Lang) -> (FileAnalysis, String) {
+    let thread = std::thread::current();
+    let test = thread.name().unwrap_or("fixture").rsplit("::").next().unwrap_or("fixture");
+    let mut log = TestLog::new(test);
+    if let Ok(earlier) = std::fs::read_to_string(&log.path) {
+        log.text = earlier;
+    }
+    let analysis = analyze_source(src, lang, &methods());
+    log.line(format!("--- {lang:?} fixture ---{src}"));
+    log.line(format!("{analysis:#?}"));
+    let where_ = log.flush();
+    (analysis, where_)
+}
+
+fn swallow_lines(src: &str, lang: Lang) -> (Vec<usize>, String) {
+    let (analysis, log) = analyze(src, lang);
+    (analysis.swallows.iter().map(|s| s.line).collect(), log)
 }
 
 /// Writes the current measurement in `baseline.toml`'s format, so a deliberate
-/// baseline update is a copy of this file.
+/// baseline update is a copy of this file. Written to a temporary name and
+/// renamed, so tests running in parallel never read a half-written file.
 fn write_current_report(reports: &[AdapterReport], log: &mut TestLog) -> PathBuf {
     let current = log.path.with_file_name("current-baseline.toml");
-    std::fs::write(&current, render_report(reports, &repo_root())).expect("write the report");
+    let partial = log.path.with_extension("current-baseline.toml.partial");
+    let written = std::fs::write(&partial, render_report(reports, &repo_root()))
+        .and_then(|()| std::fs::rename(&partial, &current));
+    if let Err(e) = written {
+        log.fail(&format!("write {}", current.display()), e);
+    }
     log.line(format!(
         "current measurement written to {}",
         current.display()
@@ -128,16 +175,19 @@ fn swallow_listing(report: &AdapterReport) -> String {
 #[test]
 fn adapter_swallow_count_does_not_regress() {
     let mut log = TestLog::new("adapter_swallow_count_does_not_regress");
-    let reports = measure_all(&repo_root()).expect("measure the adapters");
+    let reports = log.measure(&repo_root());
     write_current_report(&reports, &mut log);
-    let baseline = Baseline::load(&baseline_path())
-        .unwrap_or_else(|e| panic!("load baseline.toml: {e}; {}", log.flush()));
+    let baseline = log.baseline();
 
     let mut regressions = Vec::new();
     for report in &reports {
-        let recorded = baseline
-            .swallow_sites(report.name)
-            .unwrap_or_else(|| panic!("baseline.toml has no swallow_sites for `{}`", report.name));
+        let Some(recorded) = baseline.swallow_sites(report.name) else {
+            regressions.push(format!(
+                "{}: no swallow_sites in baseline.toml",
+                report.name
+            ));
+            continue;
+        };
         log.line(format!(
             "{}: {} swallow sites (baseline {recorded})",
             report.name, report.total.swallow_sites
@@ -165,10 +215,9 @@ fn adapter_swallow_count_does_not_regress() {
 #[test]
 fn adapter_swallow_baseline_is_current() {
     let mut log = TestLog::new("adapter_swallow_baseline_is_current");
-    let reports = measure_all(&repo_root()).expect("measure the adapters");
+    let reports = log.measure(&repo_root());
     let current = write_current_report(&reports, &mut log);
-    let baseline = Baseline::load(&baseline_path())
-        .unwrap_or_else(|e| panic!("load baseline.toml: {e}; {}", log.flush()));
+    let baseline = log.baseline();
 
     let mut stale = Vec::new();
     for report in &reports {
@@ -195,11 +244,16 @@ fn adapter_swallow_baseline_is_current() {
 #[test]
 fn every_adapter_part_is_found_and_measured() {
     let mut log = TestLog::new("every_adapter_part_is_found_and_measured");
-    let reports = measure_all(&repo_root()).expect("measure the adapters");
-    let baseline = Baseline::load(&baseline_path())
-        .unwrap_or_else(|e| panic!("load baseline.toml: {e}; {}", log.flush()));
+    let reports = log.measure(&repo_root());
+    let baseline = log.baseline();
     let mut problems = Vec::new();
-    assert_eq!(reports.len(), ADAPTERS.len());
+    if reports.len() != ADAPTERS.len() {
+        problems.push(format!(
+            "{} adapters measured, {} declared",
+            reports.len(),
+            ADAPTERS.len()
+        ));
+    }
     for report in &reports {
         for (part, metrics) in &report.parts {
             log.line(format!("{}/{part}: {metrics:?}", report.name));
@@ -225,7 +279,7 @@ fn every_adapter_part_is_found_and_measured() {
 fn planted_swallow_is_caught_in_a_copy_of_the_adapter() {
     let mut log = TestLog::new("planted_swallow_is_caught_in_a_copy_of_the_adapter");
     let root = repo_root();
-    let copy = tempfile::tempdir().expect("tempdir");
+    let copy = tempfile::tempdir().unwrap_or_else(|e| log.fail("create a temporary directory", e));
     // The analyzer reads FsCore's method list from the core crate, and each
     // adapter's parts from their directories: copy exactly those.
     let mut dirs: Vec<&str> = vec!["crates/agentharborfs-core/src"];
@@ -233,22 +287,27 @@ fn planted_swallow_is_caught_in_a_copy_of_the_adapter() {
         dirs.extend(adapter.parts.iter().map(|p| p.dir));
     }
     for dir in &dirs {
-        copy_tree(&root.join(dir), &copy.path().join(dir));
+        if let Err(e) = copy_tree(&root.join(dir), &copy.path().join(dir)) {
+            log.fail(&format!("copy {dir}"), e);
+        }
     }
-    let before = measure_all(copy.path()).expect("measure the copy");
+    let before = log.measure(copy.path());
 
     let target = copy
         .path()
         .join("adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension/AgentHarborFsVolume.swift");
-    let original = std::fs::read_to_string(&target).expect("read the Swift volume");
+    let original = std::fs::read_to_string(&target)
+        .unwrap_or_else(|e| log.fail(&format!("read {}", target.display()), e));
     // Plant a discarded core result in a function of its own at the end of
     // the file, so the plant does not depend on any existing site.
     let planted = format!(
         "{original}\nfunc plantedSwallow(fsHandle: UInt64, pid: UInt32, handle: UInt64) {{\n    \
          let _ = af_close(fsHandle, pid, handle)\n}}\n"
     );
-    std::fs::write(&target, planted).expect("plant the swallow");
-    let after = measure_all(copy.path()).expect("measure the planted copy");
+    if let Err(e) = std::fs::write(&target, planted) {
+        log.fail("plant the swallow", e);
+    }
+    let after = log.measure(copy.path());
 
     let count = |reports: &[AdapterReport], name: &str| {
         reports
@@ -265,7 +324,9 @@ fn planted_swallow_is_caught_in_a_copy_of_the_adapter() {
             count(&after, adapter.name)
         ));
     }
-    let fskit_after = after.iter().find(|r| r.name == "fskit").expect("fskit report");
+    let Some(fskit_after) = after.iter().find(|r| r.name == "fskit") else {
+        log.fail("find the fskit report", "measure_all returned none");
+    };
     log.line(swallow_listing(fskit_after));
     let where_ = log.flush();
     assert_eq!(
@@ -293,18 +354,19 @@ fn planted_swallow_is_caught_in_a_copy_of_the_adapter() {
     );
 }
 
-fn copy_tree(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).expect("create directory in the copy");
-    for entry in std::fs::read_dir(from).expect("read_dir") {
-        let entry = entry.expect("dir entry");
-        let kind = entry.file_type().expect("file type");
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
         let dest = to.join(entry.file_name());
         if kind.is_dir() {
-            copy_tree(&entry.path(), &dest);
+            copy_tree(&entry.path(), &dest)?;
         } else if kind.is_file() {
-            std::fs::copy(entry.path(), &dest).expect("copy file");
+            std::fs::copy(entry.path(), &dest)?;
         }
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -322,10 +384,13 @@ fn f(core: &FsCore, fs: u64) -> Result<(), FsError> {
     let _ = core.unlink(pid, p)?;
     let _ = core.unlink(pid, p).expect("must work");
     let _ = tx.send(core.getattr(pid, p)?);
+    drop(core.unlink(pid, p));
+    let _ = (core.unlink(pid, p));
     Ok(())
 }
 "#;
-    assert_eq!(swallow_lines(src, Lang::Rust), vec![3, 4, 5, 6]);
+    let (lines, log) = swallow_lines(src, Lang::Rust);
+    assert_eq!(lines, vec![3, 4, 5, 6, 10, 11], "{log}");
 }
 
 #[test]
@@ -344,7 +409,8 @@ fn f(&self) {
     let not_core = self.score.getattr(pid, p).ok();
 }
 "#;
-    assert_eq!(swallow_lines(src, Lang::Rust), vec![3, 7, 8, 9]);
+    let (lines, log) = swallow_lines(src, Lang::Rust);
+    assert_eq!(lines, vec![3, 7, 8, 9], "{log}");
 }
 
 #[test]
@@ -385,7 +451,8 @@ fn f(&self) -> Result<(), FsError> {
     Ok(())
 }
 "#;
-    assert_eq!(swallow_lines(src, Lang::Rust), vec![3, 11, 17, 25]);
+    let (lines, log) = swallow_lines(src, Lang::Rust);
+    assert_eq!(lines, vec![3, 11, 17, 25], "{log}");
 }
 
 #[test]
@@ -397,16 +464,44 @@ extern "C" {
 pub extern "C" fn af_unlink(fs: u64) -> i32 {
     unsafe { af_close(fs, 0, 1); }
     let rc = unsafe { af_close(fs, 0, 1) };
+    unsafe { af_close(fs, 0, 1) };
+    ffi::af_close(fs, 0, 1);
+    unsafe { ffi::af_close(fs, 0, 1) };
     rc
 }
 "#;
-    let analysis = analyze_source(src, Lang::Rust, &methods());
+    let (analysis, log) = analyze(src, Lang::Rust);
     assert_eq!(
         analysis.swallows.iter().map(|s| s.line).collect::<Vec<_>>(),
-        vec![6]
+        vec![6, 8, 9, 10],
+        "{log}"
     );
     // Declarations and definitions are not calls.
-    assert_eq!(analysis.metrics.core_call_sites, 2);
+    assert_eq!(analysis.metrics.core_call_sites, 5, "{log}");
+}
+
+#[test]
+fn rust_results_tested_in_place_must_hand_the_failure_on() {
+    let src = r#"
+fn f(&self) -> Result<(), FsError> {
+    if self.core.close(pid, h).is_err() { warn!("close failed"); }
+    if self.core.close(pid, h).is_err() { return Err(FsError::Io); }
+    if self.core.getattr(pid, p).is_ok() { cache.insert(p); }
+    let exists = self.core.getattr(pid, p).is_ok();
+    if unsafe { af_close(fs, 0, 1) } != 0 { warn!("x"); }
+    if unsafe { af_close(fs, 0, 1) } != 0 { return Err(FsError::Io); }
+    if let Err(ref e) = self.core.unlink(pid, p) { warn!("{e}"); }
+    let guard = matches!(x, Err(e) if e.kind() == ErrorKind::NotFound);
+    let _ = core.close(pid, h);
+    let quote = matches!(c, '\''|'"');
+    let _ = core.close(pid, h);
+    if self.core.getattr(pid, p).is_ok() { use_it(); } else { return Err(FsError::Io); }
+    if self.core.getattr(pid, p).is_ok() { return Ok(()); }
+    Ok(())
+}
+"#;
+    let (lines, log) = swallow_lines(src, Lang::Rust);
+    assert_eq!(lines, vec![3, 5, 6, 7, 9, 11, 13], "{log}");
 }
 
 #[test]
@@ -428,16 +523,22 @@ mod tests {
 mod windows_tests {
     fn t() { let _ = core.unlink(pid, p); }
 }
+#[tokio::test]
+async fn t2() { let _ = core.unlink(pid, p); }
 
 #[cfg(test)]
 mod out_of_line;
 "#;
-    let analysis = analyze_source(src, Lang::Rust, &methods());
-    assert!(analysis.swallows.is_empty(), "{:?}", analysis.swallows);
-    assert_eq!(analysis.metrics.core_call_sites, 1);
-    assert_eq!(analysis.metrics.non_test_code_lines, 3);
-    assert_eq!(analysis.metrics.non_test_lines, 7);
-    assert_eq!(analysis.test_modules, vec!["out_of_line".to_string()]);
+    let (analysis, log) = analyze(src, Lang::Rust);
+    assert!(analysis.swallows.is_empty(), "{log}");
+    assert_eq!(analysis.metrics.core_call_sites, 1, "{log}");
+    assert_eq!(analysis.metrics.non_test_code_lines, 3, "{log}");
+    assert_eq!(analysis.metrics.non_test_lines, 7, "{log}");
+    assert_eq!(
+        analysis.test_modules,
+        vec!["out_of_line".to_string()],
+        "{log}"
+    );
 }
 
 #[test]
@@ -453,10 +554,10 @@ fn f() {
     let l: &'static str = "x";
 }
 "##;
-    let analysis = analyze_source(src, Lang::Rust, &methods());
-    assert!(analysis.swallows.is_empty(), "{:?}", analysis.swallows);
-    assert_eq!(analysis.metrics.core_call_sites, 0);
-    assert_eq!(analysis.metrics.non_test_code_lines, 6);
+    let (analysis, log) = analyze(src, Lang::Rust);
+    assert!(analysis.swallows.is_empty(), "{log}");
+    assert_eq!(analysis.metrics.core_call_sites, 0, "{log}");
+    assert_eq!(analysis.metrics.non_test_code_lines, 6, "{log}");
 }
 
 #[test]
@@ -472,7 +573,37 @@ func f() throws {
     // _ = af_close(fsHandle, pid, handle)
 }
 "#;
-    assert_eq!(swallow_lines(src, Lang::Swift), vec![3, 4, 5]);
+    let (lines, log) = swallow_lines(src, Lang::Swift);
+    assert_eq!(lines, vec![3, 4, 5], "{log}");
+}
+
+#[test]
+fn swift_single_statement_blocks_are_statements() {
+    let src = r#"
+func f() throws {
+    if handle != 0 { af_close(fsHandle, pid, handle) }
+    if handle != 0 {
+        af_close(fsHandle, pid, handle)
+    }
+    defer { af_close(fsHandle, pid, handle) }
+    for h in handles {
+        af_close(fsHandle, pid, h)
+    }
+    let s = 1; _ = af_close(fsHandle, pid, handle)
+    let rc = withCString(path) { cPath in
+        if isDir {
+            af_rmdir(fsHandle, pid, cPath)
+        } else {
+            af_unlink(fsHandle, pid, cPath)
+        }
+    }
+    guard rc == 0 else { throw err }
+    let v = if isDir { af_rmdir(fsHandle, pid, p) } else { af_unlink(fsHandle, pid, p) }
+    guard v == 0 else { throw err }
+}
+"#;
+    let (lines, log) = swallow_lines(src, Lang::Swift);
+    assert_eq!(lines, vec![3, 5, 7, 9, 11], "{log}");
 }
 
 #[test]
@@ -490,11 +621,10 @@ func f() throws {
     guard result == 0, other == 0 else { throw err }
 }
 "#;
-    assert_eq!(swallow_lines(src, Lang::Swift), Vec::<usize>::new());
-    assert_eq!(
-        analyze_source(src, Lang::Swift, &methods()).metrics.core_call_sites,
-        2
-    );
+    let (lines, log) = swallow_lines(src, Lang::Swift);
+    assert_eq!(lines, Vec::<usize>::new(), "{log}");
+    let (analysis, log) = analyze(src, Lang::Swift);
+    assert_eq!(analysis.metrics.core_call_sites, 2, "{log}");
 }
 
 #[test]
@@ -523,13 +653,22 @@ func f() throws {
         retry()
     }
     if x != 0, let err = afResultToFSKitError(x) { throw err }
+    let rc2 = af_close(fsHandle, pid, handle)
+    if rc2 != 0 { Self.log.error("close failed \(rc2)") }
+    let rc3 = af_close(fsHandle, pid, handle)
+    if rc3 != 0 { os_log("%d", rc3) }
+    if af_close(fsHandle, pid, handle) != 0 {
+        logger.error("close failed")
+    }
+    if af_close(fsHandle, pid, handle) != 0 { throw err }
     if let value = value {
         let y = af_xattr_set(fsHandle, pid, cPath, name, value, 1)
         guard y == 0 else { throw err }
     }
 }
 "#;
-    assert_eq!(swallow_lines(src, Lang::Swift), vec![5, 16]);
+    let (lines, log) = swallow_lines(src, Lang::Swift);
+    assert_eq!(lines, vec![5, 16, 25, 27, 29], "{log}");
 }
 
 #[test]
@@ -541,16 +680,18 @@ void destroy(void* core) {
         af_fs_destroy((uint64_t)core);
         (void)af_fs_destroy(1);
     }
-    if (af_fs_destroy(2) == 0) { return; }
+    if (af_fs_destroy(2) != 0) { return -1; }
+    if (af_fs_destroy(4) != 0) { fprintf(stderr, "destroy failed"); }
     return af_fs_destroy(3);
 }
 "#;
-    let analysis = analyze_source(src, Lang::C, &methods());
+    let (analysis, log) = analyze(src, Lang::C);
     assert_eq!(
         analysis.swallows.iter().map(|s| s.line).collect::<Vec<_>>(),
-        vec![5, 6]
+        vec![5, 6, 9],
+        "{log}"
     );
-    assert_eq!(analysis.metrics.core_call_sites, 4);
+    assert_eq!(analysis.metrics.core_call_sites, 5, "{log}");
 }
 
 #[test]
@@ -574,10 +715,8 @@ fn f(&self) {
     if host_path.exists() { return; }
 }
 "#;
-    assert_eq!(
-        analyze_source(rust, Lang::Rust, &methods()).decisions,
-        vec![3, 4, 5, 8, 9, 14, 17]
-    );
+    let (analysis, log) = analyze(rust, Lang::Rust);
+    assert_eq!(analysis.decisions, vec![3, 4, 5, 8, 9, 14, 17], "{log}");
     let swift = r#"
 func f() {
     if path.hasPrefix("/.agentharborfs") { return }
@@ -590,24 +729,28 @@ func f() {
     }
 }
 "#;
-    assert_eq!(
-        analyze_source(swift, Lang::Swift, &methods()).decisions,
-        vec![3, 4, 5, 8]
-    );
+    let (analysis, log) = analyze(swift, Lang::Swift);
+    assert_eq!(analysis.decisions, vec![3, 4, 5, 8], "{log}");
 }
 
 /// The method list the Rust rules match against is FsCore's own, read from
 /// the core crate, not a hand-kept list.
 #[test]
 fn core_methods_are_read_from_fscore() {
+    let mut log = TestLog::new("core_methods_are_read_from_fscore");
     let methods = core_methods(&repo_root()).expect("read FsCore's methods");
+    log.line(format!("{} methods: {methods:?}", methods.len()));
+    let where_ = log.flush();
     for expected in [
         "getattr",
         "open_in_branch",
         "resolve_path_in_branch_public",
         "close",
     ] {
-        assert!(methods.contains(expected), "FsCore::{expected} not found");
+        assert!(
+            methods.contains(expected),
+            "FsCore::{expected} not found; {where_}"
+        );
     }
-    assert!(!methods.contains("is_null"));
+    assert!(!methods.contains("is_null"), "{where_}");
 }

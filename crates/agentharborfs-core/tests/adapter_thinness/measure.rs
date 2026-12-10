@@ -107,8 +107,9 @@ pub const ADAPTERS: &[Adapter] = &[
     },
 ];
 
-/// The file whose `impl FsCore` block lists the methods a Rust core call names.
-const FSCORE_SOURCE: &str = "crates/agentharborfs-core/src/vfs.rs";
+/// The core crate's sources, whose `impl FsCore` blocks list the methods a
+/// Rust core call names.
+const FSCORE_SOURCES: &str = "crates/agentharborfs-core/src";
 
 /// The per-file (and summed) metric.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -423,7 +424,9 @@ impl Lexer<'_> {
     /// `'x'`, `'\n'`, `'\u{1F600}'`; false (nothing consumed) for a lifetime.
     fn char_literal(&mut self) -> bool {
         if self.peek(1) == Some('\\') {
-            self.i += 2;
+            // The quote, the backslash and the escaped character (which may
+            // itself be a quote: `'\''`), then up to the closing quote.
+            self.i += 3;
             while self.peek(0).is_some_and(|c| c != '\'' && c != '\n') {
                 self.i += 1;
             }
@@ -494,6 +497,8 @@ struct Structure {
     pdepth: Vec<usize>,
     /// Open `{` around each token.
     bdepth: Vec<usize>,
+    /// The language lexed (`?` propagates in Rust, chains optionals in Swift).
+    lang: Lang,
 }
 
 impl Structure {
@@ -540,6 +545,7 @@ impl Structure {
             partner,
             pdepth,
             bdepth,
+            lang: Lang::Rust,
         }
     }
 
@@ -577,11 +583,17 @@ impl Structure {
         level: usize,
         pred: impl Fn(&str) -> bool,
     ) -> Option<usize> {
-        (from..to.min(self.len())).find(|&k| {
-            self.pdepth[k] == self.pdepth[level]
-                && self.bdepth[k] == self.bdepth[level]
-                && pred(self.text(k))
-        })
+        // The search ends where the scope of `level` ends: a match-guard `if`
+        // inside `matches!(..)` has no body of its own to find.
+        (from..to.min(self.len()))
+            .take_while(|&k| {
+                self.pdepth[k] >= self.pdepth[level] && self.bdepth[k] >= self.bdepth[level]
+            })
+            .find(|&k| {
+                self.pdepth[k] == self.pdepth[level]
+                    && self.bdepth[k] == self.bdepth[level]
+                    && pred(self.text(k))
+            })
     }
 }
 
@@ -593,9 +605,22 @@ impl Structure {
 /// test-only: `#[test]`, `#[cfg(test)]`, `#[cfg(all(test, ...))]`.
 fn is_test_attribute(toks: &[Tok], open: usize, close: usize) -> bool {
     let words: Vec<&str> = toks[open + 1..close].iter().map(|t| t.text.as_str()).collect();
-    matches!(words.as_slice(), ["test"])
-        || matches!(words.as_slice(), ["cfg", "(", "test", ")"])
-        || (words.len() > 4 && words[..4] == ["cfg", "(", "all", "("] && words[4] == "test")
+    // `#[test]`, `#[tokio::test]` and other `path::test` attributes.
+    let test_fn = words.last() == Some(&"test") && words.iter().all(|w| *w == "::" || is_word(w));
+    // `test` as a direct argument of `all(..)` (not inside `not(..)`).
+    let all_test = words.len() > 4
+        && words[..4] == ["cfg", "(", "all", "("]
+        && (4..words.len()).any(|j| {
+            words[j] == "test"
+                && matches!(words[j - 1], "(" | ",")
+                && matches!(words.get(j + 1), Some(&",") | Some(&")"))
+                && !(j >= 2 && words[j - 2] == "not")
+        });
+    test_fn || matches!(words.as_slice(), ["cfg", "(", "test", ")"]) || all_test
+}
+
+fn is_word(w: &str) -> bool {
+    w.chars().all(|c| c.is_alphanumeric() || c == '_')
 }
 
 /// Removes test-only items from a Rust token stream. Returns the remaining
@@ -702,8 +727,13 @@ fn find_calls(st: &Structure, lang: Lang, methods: &BTreeSet<String>) -> Vec<Cal
                 Lang::C => st.bdepth[i] == 0,
             };
             if !declared && prev != "." {
+                // `ffi::af_x(..)`: the call starts at its path.
+                let mut first = i;
+                while first >= 2 && st.is(first - 1, "::") && st.is_ident(first - 2) {
+                    first -= 2;
+                }
                 calls.push(Call {
-                    first: i,
+                    first,
                     name: i,
                     close: st.close(i + 1),
                 });
@@ -775,6 +805,9 @@ enum Fate {
     Panics,
     /// Converted to a default (`.ok()`, `.unwrap_or*`): the error is gone.
     Defaulted(&'static str),
+    /// `.is_err()` (true) / `.is_ok()` (false): the result is tested, and
+    /// the branch it decides must hand the failure on.
+    Tested(bool),
     /// The value flows on to whatever surrounds the call.
     Open,
 }
@@ -794,6 +827,8 @@ fn rust_fate(st: &Structure, call: &Call) -> Fate {
                 return Fate::Defaulted("rust.unwrap-or");
             }
             "unwrap" | "expect" => return Fate::Panics,
+            "is_err" => return Fate::Tested(true),
+            "is_ok" => return Fate::Tested(false),
             _ => {}
         }
         let mut next = k + 2;
@@ -846,16 +881,14 @@ fn propagates(st: &Structure, from: usize, to: usize, bound: Option<&str>) -> bo
     while k < to {
         let t = st.text(k);
         // Skip logging calls: `warn!(..)`, `logger.debug(..)`, `print(..)`.
-        let log_macro = st.is_ident(k) && LOG_NAMES.contains(&t) && st.is(k + 1, "!");
-        let log_call =
-            st.is_ident(k) && st.is(k + 1, "(") && (t == "print" || t == "NSLog" || t == "dbg");
-        let logger = t == "logger" && st.is(k + 1, ".") && st.is(k + 3, "(");
-        if log_macro || log_call || logger {
-            let open = (k..to).find(|&j| st.is(j, "(")).unwrap_or(to);
+        if let Some(open) = log_call_open(st, k) {
             k = st.close(open).max(k) + 1;
             continue;
         }
-        if is_exit_token(t) || (t == "." && st.is(k + 1, "error") && st.is(k + 2, "(")) {
+        // An error reply hands the failure to the kernel: `reply.error(..)`.
+        let reply = t == "reply" && st.is(k + 1, ".") && st.is(k + 2, "error") && st.is(k + 3, "(");
+        let swift_optional_chain = t == "?" && st.lang != Lang::Rust;
+        if (is_exit_token(t) && !swift_optional_chain) || reply {
             return true;
         }
         if bound.is_some_and(|name| st.is_ident(k) && t == name) {
@@ -868,7 +901,10 @@ fn propagates(st: &Structure, from: usize, to: usize, bound: Option<&str>) -> bo
 
 /// `Err(_)` / `Err(e)`: an arm or `if let` that catches every error.
 fn catch_all_err(st: &Structure, from: usize, to: usize) -> Option<Option<String>> {
-    let words: Vec<&str> = (from..to).map(|k| st.text(k)).collect();
+    let words: Vec<&str> = (from..to)
+        .map(|k| st.text(k))
+        .filter(|w| !matches!(*w, "ref" | "mut"))
+        .collect();
     match words.as_slice() {
         ["Err", "(", name, ")"] if *name == "_" => Some(None),
         ["Err", "(", name, ")"] if name.starts_with(|c: char| c.is_lowercase() || c == '_') => {
@@ -876,6 +912,99 @@ fn catch_all_err(st: &Structure, from: usize, to: usize) -> Option<Option<String
         }
         _ => None,
     }
+}
+
+/// The body `{` of the Rust `if`/`while` at `i`, past any `unsafe { .. }`
+/// block inside the condition.
+fn rust_condition_body(st: &Structure, i: usize) -> Option<usize> {
+    let mut from = i + 1;
+    loop {
+        let brace = st.find_at_level(from, st.len(), i, |t| t == "{")?;
+        if brace > 0 && st.is(brace - 1, "unsafe") {
+            from = st.close(brace) + 1;
+        } else {
+            return Some(brace);
+        }
+    }
+}
+
+/// For a status compared with zero right after the call (`af_x(..) != 0`,
+/// `unsafe { af_x(..) } < 0`, `af_x(..) == 0`): whether the failure runs the
+/// `if` body (true) or the `else` branch (false). `None` for any other use.
+fn inline_status_polarity(st: &Structure, call: &Call) -> Option<bool> {
+    let mut k = call.close + 1;
+    if st.is(k, "}") && st.close(k) > 0 && st.is(st.close(k) - 1, "unsafe") {
+        k += 1;
+    }
+    match (st.text(k), st.text(k + 1)) {
+        ("!=" | "<", "0") => Some(true),
+        ("==", "0") => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether the failure branch of the `if` whose body opens at `body` hands
+/// the failure on: the body itself (`in_body`) or its `else` branch. With no
+/// `else`, the failure is dropped unless the success body exits: then the
+/// code after the `if` is the failure path, which a syntactic rule cannot
+/// judge, and the site is not counted. A C body may be one statement without
+/// braces.
+fn failure_branch_propagates(
+    st: &Structure,
+    body: usize,
+    in_body: bool,
+    bound: Option<&str>,
+) -> bool {
+    let block_end = |open: usize| -> (usize, usize) {
+        if st.is(open, "{") {
+            (open + 1, st.close(open))
+        } else {
+            let end = (open..st.len()).find(|&k| st.is(k, ";")).unwrap_or(st.len());
+            (open, end)
+        }
+    };
+    let (from, to) = block_end(body);
+    if in_body {
+        return propagates(st, from, to, bound);
+    }
+    let after = to + 1;
+    if !st.is(after, "else") {
+        return propagates(st, from, to, None);
+    }
+    let (from, to) = block_end(after + 1);
+    propagates(st, from, to, bound)
+}
+
+/// A logging call at `k`: `warn!(..)` and the other log macros, `print(..)`,
+/// `NSLog(..)`, `os_log(..)`, `dbg(..)`, `fprintf(..)`, and a method call
+/// `x.debug(..)`/`x.error(..)`/... on a receiver whose name contains "log"
+/// (`logger`, `Self.log`). Returns its argument list's `(`.
+fn log_call_open(st: &Structure, k: usize) -> Option<usize> {
+    let t = st.text(k);
+    if !st.is_ident(k) {
+        return None;
+    }
+    if LOG_NAMES.contains(&t) && st.is(k + 1, "!") {
+        return (k + 2..st.len().min(k + 4)).find(|&j| st.is(j, "(") || st.is(j, "["));
+    }
+    if matches!(
+        t,
+        "print" | "NSLog" | "os_log" | "dbg" | "fprintf" | "printf" | "syslog"
+    ) && st.is(k + 1, "(")
+    {
+        return Some(k + 1);
+    }
+    const LEVELS: &[&str] = &[
+        "trace", "debug", "info", "notice", "warning", "warn", "error", "fault", "critical", "log",
+    ];
+    if t.to_ascii_lowercase().contains("log")
+        && st.is(k + 1, ".")
+        && LEVELS.contains(&st.text(k + 2))
+        && st.is(k + 3, "(")
+    {
+        return Some(k + 3);
+    }
+    None
 }
 
 /// Swallowed calls in Rust: index into `calls` -> rule.
@@ -894,11 +1023,16 @@ fn rust_swallows(st: &Structure, calls: &[Call]) -> BTreeMap<usize, &'static str
         } else {
             ";"
         };
-        if st.text(call.name).starts_with("af_")
-            && open_fate(ci)
-            && matches!(prev, ";" | "{" | "}")
-            && st.is(call.close + 1, ";")
-        {
+        let statement_start = |k: usize| k == 0 || matches!(st.text(k - 1), ";" | "{" | "}");
+        let bare = matches!(prev, ";" | "{" | "}") && st.is(call.close + 1, ";");
+        // `unsafe { af_x(..) };` as a statement.
+        let in_unsafe = prev == "{"
+            && call.first >= 2
+            && st.is(call.first - 2, "unsafe")
+            && statement_start(call.first - 2)
+            && st.is(call.close + 1, "}")
+            && st.is(call.close + 2, ";");
+        if st.text(call.name).starts_with("af_") && open_fate(ci) && (bare || in_unsafe) {
             out.entry(ci).or_insert("rust.unused-result");
         }
     }
@@ -915,6 +1049,7 @@ fn rust_swallows(st: &Structure, calls: &[Call]) -> BTreeMap<usize, &'static str
             .collect()
     };
 
+    let mut tested_in_if = BTreeSet::new();
     for i in 0..st.len() {
         // `let _ = ..;`, `let _x = ..;`, `_ = ..;`
         let let_discard = st.is(i, "let") && st.is_ident(i + 1) && st.text(i + 1).starts_with('_');
@@ -929,7 +1064,49 @@ fn rust_swallows(st: &Structure, calls: &[Call]) -> BTreeMap<usize, &'static str
                 continue;
             }
             let end = st.find_at_level(eq + 1, st.len(), i, |t| t == ";").unwrap_or(st.len());
-            for ci in top_calls(eq + 1, end) {
+            // `let _ = (core..);`: the parentheses do not nest the call.
+            let mut start = eq + 1;
+            while st.is(start, "(") {
+                start += 1;
+            }
+            for ci in top_calls(start, end) {
+                if !matches!(fates[ci], Fate::Propagated | Fate::Panics) {
+                    out.entry(ci).or_insert("rust.let-underscore");
+                }
+            }
+        }
+
+        // `if core..is_err() { .. }`, `if unsafe { af_x(..) } != 0 { .. }`:
+        // a result tested in place, whose failure branch must hand it on.
+        if st.is(i, "if") && !st.is(i + 1, "let") {
+            if let Some(brace) = rust_condition_body(st, i) {
+                for ci in calls
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.first > i && c.first < brace)
+                    .map(|(ci, _)| ci)
+                {
+                    let call = &calls[ci];
+                    let negated = st.is(call.first - 1, "!");
+                    tested_in_if.insert(ci);
+                    let failure_in_body = match fates[ci] {
+                        Fate::Tested(is_err) => Some(is_err != negated),
+                        Fate::Open => inline_status_polarity(st, call),
+                        _ => None,
+                    };
+                    if let Some(in_body) = failure_in_body {
+                        if !failure_branch_propagates(st, brace, in_body, None) {
+                            out.entry(ci).or_insert("rust.status-ignored");
+                        }
+                    }
+                }
+            }
+        }
+
+        // `drop(core..)`: the result discarded by name.
+        if st.is(i, "drop") && st.is(i + 1, "(") && (i == 0 || !st.is(i - 1, ".")) {
+            let close = st.close(i + 1);
+            for ci in top_calls(i + 2, close) {
                 if !matches!(fates[ci], Fate::Propagated | Fate::Panics) {
                     out.entry(ci).or_insert("rust.let-underscore");
                 }
@@ -996,6 +1173,13 @@ fn rust_swallows(st: &Structure, calls: &[Call]) -> BTreeMap<usize, &'static str
                     out.entry(ci).or_insert("rust.err-not-propagated");
                 }
             }
+        }
+    }
+    // `.is_ok()` / `.is_err()` anywhere but an `if` condition collapses the
+    // error into a bool, as `.ok()` collapses it into `None`.
+    for (ci, fate) in fates.iter().enumerate() {
+        if matches!(fate, Fate::Tested(_)) && !tested_in_if.contains(&ci) {
+            out.entry(ci).or_insert("rust.result-to-bool");
         }
     }
     out
@@ -1100,7 +1284,7 @@ fn swift_swallows(st: &Structure, calls: &[Call]) -> BTreeMap<usize, &'static st
     for i in 0..st.len() {
         let bare = st.is(i, "_")
             && st.is(i + 1, "=")
-            && (i == 0 || st.line(i - 1) < st.line(i) || st.is(i - 1, "{"));
+            && (i == 0 || st.line(i - 1) < st.line(i) || st.is(i - 1, "{") || st.is(i - 1, ";"));
         let bound = matches!(st.text(i), "let" | "var") && st.is(i + 1, "_") && st.is(i + 2, "=");
         if bare || bound {
             let eq = if bare { i + 1 } else { i + 2 };
@@ -1114,11 +1298,14 @@ fn swift_swallows(st: &Structure, calls: &[Call]) -> BTreeMap<usize, &'static st
 
     // `af_x(..)` as a statement of its own, other than a closure's single
     // expression (which is that closure's return value).
+    let blocks = swift_statement_blocks(st);
     for (ci, call) in calls.iter().enumerate() {
         let f = call.first;
         let starts_line = f == 0 || st.line(f - 1) < st.line(f);
         let prev = if f > 0 { st.text(f - 1) } else { "{" };
-        if !starts_line || SWIFT_CONTINUATION.contains(&prev) {
+        let starts_statement = (starts_line && !SWIFT_CONTINUATION.contains(&prev))
+            || matches!(prev, "{" | ";" | "in");
+        if !starts_statement {
             continue;
         }
         let next = call.close + 1;
@@ -1128,9 +1315,11 @@ fn swift_swallows(st: &Structure, calls: &[Call]) -> BTreeMap<usize, &'static st
         if !ends_statement {
             continue;
         }
-        let sole_closure_expr = matches!(prev, "{" | "in") && st.is(next, "}");
-        let in_defer = prev == "{" && f >= 2 && st.is(f - 2, "defer");
-        if !sole_closure_expr || in_defer {
+        // A closure's only expression is its return value; the only statement
+        // of an `if`/`else`/loop/`defer` body is just a statement.
+        let statement_block = prev == "{" && blocks.contains(&(f - 1));
+        let sole_closure_expr = matches!(prev, "{" | "in") && st.is(next, "}") && !statement_block;
+        if !sole_closure_expr {
             out.entry(ci).or_insert("swift.unused-result");
         }
     }
@@ -1169,24 +1358,95 @@ fn swift_swallows(st: &Structure, calls: &[Call]) -> BTreeMap<usize, &'static st
             out.entry(first_call).or_insert("swift.failure-ignored");
         }
     }
+    inline_status_swallows(st, calls, Lang::Swift, "swift.failure-ignored", &mut out);
+    out
+}
+
+/// `if af_x(..) != 0 { log }` (Swift) and `if (af_x(..) != 0) { log }` (C):
+/// a status tested in place whose failure branch does not hand it on.
+fn inline_status_swallows(
+    st: &Structure,
+    calls: &[Call],
+    lang: Lang,
+    rule: &'static str,
+    out: &mut BTreeMap<usize, &'static str>,
+) {
+    for i in 0..st.len() {
+        if !(st.is_ident(i) && st.is(i, "if")) {
+            continue;
+        }
+        let (cond_from, cond_to, body) = match lang {
+            Lang::C if st.is(i + 1, "(") => (i + 2, st.close(i + 1), st.close(i + 1) + 1),
+            Lang::Swift => match st.find_at_level(i + 1, st.len(), i, |t| t == "{") {
+                Some(brace) => (i + 1, brace, brace),
+                None => continue,
+            },
+            _ => continue,
+        };
+        for (ci, call) in calls.iter().enumerate() {
+            if call.first < cond_from || call.first >= cond_to {
+                continue;
+            }
+            if let Some(in_body) = inline_status_polarity(st, call) {
+                if !failure_branch_propagates(st, body, in_body, None) {
+                    out.entry(ci).or_insert(rule);
+                }
+            }
+        }
+    }
+}
+
+/// The `{` of each Swift statement block: the body of an `if`, `while`,
+/// `for` or `switch` (after its condition), and the `{` after `else`, `do`,
+/// `repeat` or `defer`. Any other `{` that holds an expression opens a
+/// closure.
+fn swift_statement_blocks(st: &Structure) -> BTreeSet<usize> {
+    let mut out = BTreeSet::new();
+    // Braces of `if`/`switch` *expressions* (`let x = if c { a } else { b }`),
+    // whose single expressions are values, not statements.
+    let mut expression = BTreeSet::new();
+    // Whether the `else` at `k` continues an `if` expression.
+    let continues_expression = |k: usize, expression: &BTreeSet<usize>| {
+        k > 0 && st.is(k - 1, "}") && expression.contains(&st.close(k - 1))
+    };
+    for i in 0..st.len() {
+        match st.text(i) {
+            "if" | "while" | "for" | "switch" if st.is_ident(i) => {
+                let prev = if i > 0 { st.text(i - 1) } else { "" };
+                // After a closure's `in`, an `if` is that closure's value.
+                let is_expression = matches!(prev, "=" | "return" | "(" | "," | "in")
+                    || (prev == "else" && continues_expression(i - 1, &expression));
+                if let Some(brace) = st.find_at_level(i + 1, st.len(), i, |t| t == "{") {
+                    if is_expression {
+                        expression.insert(brace);
+                    } else {
+                        out.insert(brace);
+                    }
+                }
+            }
+            "else" if st.is(i + 1, "{") => {
+                if continues_expression(i, &expression) {
+                    expression.insert(i + 1);
+                } else {
+                    out.insert(i + 1);
+                }
+            }
+            "do" | "repeat" | "defer" if st.is(i + 1, "{") => {
+                out.insert(i + 1);
+            }
+            _ => {}
+        }
+    }
     out
 }
 
 /// Swift logging calls: `logger.x(..)`, `print(..)`, `NSLog(..)`,
 /// `os_log(..)`, `dbg(..)` (token ranges of their argument lists).
 fn swift_log_ranges(st: &Structure) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    for k in 0..st.len() {
-        let open = if st.is(k, "logger") && st.is(k + 1, ".") && st.is(k + 3, "(") {
-            k + 3
-        } else if matches!(st.text(k), "print" | "NSLog" | "os_log" | "dbg") && st.is(k + 1, "(") {
-            k + 1
-        } else {
-            continue;
-        };
-        out.push((open, st.close(open)));
-    }
-    out
+    (0..st.len())
+        .filter_map(|k| log_call_open(st, k))
+        .map(|open| (open, st.close(open)))
+        .collect()
 }
 
 /// Whether the status bound to `name` (by the statement `bind..end`) is
@@ -1234,6 +1494,11 @@ fn swift_result_handled(
             ("==", "0") => {
                 let close = st.close(cond_end);
                 if !st.is(close + 1, "else") {
+                    // The success body exits: what follows the `if` is the
+                    // failure path, which this rule cannot judge.
+                    if propagates(st, cond_end + 1, close, None) {
+                        return true;
+                    }
                     continue; // nothing runs on failure: dropped here
                 }
                 let open = if st.is(close + 2, "{") {
@@ -1274,6 +1539,7 @@ fn c_swallows(st: &Structure, calls: &[Call]) -> BTreeMap<usize, &'static str> {
             out.insert(ci, "c.unused-result");
         }
     }
+    inline_status_swallows(st, calls, Lang::C, "c.failure-ignored", &mut out);
     out
 }
 
@@ -1365,9 +1631,7 @@ fn decision_sites(st: &Structure, lang: Lang) -> Vec<usize> {
         }
         let t = st.text(i);
         let range = match (lang, t) {
-            (Lang::Rust, "if" | "while") => {
-                st.find_at_level(i + 1, st.len(), i, |t| t == "{").map(|e| (i + 1, e))
-            }
+            (Lang::Rust, "if" | "while") => rust_condition_body(st, i).map(|e| (i + 1, e)),
             (Lang::Swift, "if" | "while") => {
                 st.find_at_level(i + 1, st.len(), i, |t| t == "{").map(|e| (i + 1, e))
             }
@@ -1433,7 +1697,8 @@ pub fn analyze_source(src: &str, lang: Lang, methods: &BTreeSet<String>) -> File
             ..FileAnalysis::default()
         };
     }
-    let st = Structure::new(toks);
+    let mut st = Structure::new(toks);
+    st.lang = lang;
     let calls = find_calls(&st, lang, methods);
     let swallowed = match lang {
         Lang::Rust => rust_swallows(&st, &calls),
@@ -1475,17 +1740,21 @@ pub fn analyze_source(src: &str, lang: Lang, methods: &BTreeSet<String>) -> File
 
 /// FsCore's method names, from its `impl FsCore` block in the core crate.
 pub fn core_methods(root: &Path) -> io::Result<BTreeSet<String>> {
-    let path = root.join(FSCORE_SOURCE);
-    let src = std::fs::read_to_string(&path)?;
-    let (toks, _) = lex(&src, Lang::Rust);
-    let st = Structure::new(toks);
+    let path = root.join(FSCORE_SOURCES);
+    let mut files = Vec::new();
+    source_files(&path, &mut files)?;
     let mut methods = BTreeSet::new();
-    for i in 0..st.len() {
-        if st.is(i, "impl") && st.is(i + 1, "FsCore") && st.is(i + 2, "{") {
-            let body = st.bdepth[i] + 1;
-            for k in i + 3..st.close(i + 2) {
-                if st.is(k, "fn") && st.bdepth[k] == body && st.is_ident(k + 1) {
-                    methods.insert(st.text(k + 1).to_string());
+    for file in files.iter().filter(|f| Lang::of(f) == Some(Lang::Rust)) {
+        let src = std::fs::read_to_string(file)?;
+        let (toks, _) = lex(&src, Lang::Rust);
+        let st = Structure::new(toks);
+        for i in 0..st.len() {
+            if st.is(i, "impl") && st.is(i + 1, "FsCore") && st.is(i + 2, "{") {
+                let body = st.bdepth[i] + 1;
+                for k in i + 3..st.close(i + 2) {
+                    if st.is(k, "fn") && st.bdepth[k] == body && st.is_ident(k + 1) {
+                        methods.insert(st.text(k + 1).to_string());
+                    }
                 }
             }
         }
