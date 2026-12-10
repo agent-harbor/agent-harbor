@@ -1,4 +1,4 @@
-<!-- cspell:ignore RFB framebuffer VNC keysym keysyms VNRecognizeText csrutil OOBE recoveryOS Tart Tahoe systemextensionsctl nvram amfi ZRLE keycode keycodes -->
+<!-- cspell:ignore RFB framebuffer VNC keysym keysyms VNRecognizeText csrutil OOBE recoveryOS Tart Tahoe systemextensionsctl nvram amfi ZRLE keycode keycodes zlib SetColourMapEntries ServerCutText -->
 
 # VM-Powered Computer Use
 
@@ -48,6 +48,25 @@ already exposes:
   (screenshots); `PointerEvent` / `KeyEvent` → mouse + keyboard input.
 - The same client generalizes to any RFB server (QEMU's `-vnc`, wayvnc, …), so
   other hypervisors slot in later without changing the primitive surface.
+
+**Framebuffer encodings and limits.** The client's `SetEncodings` lists
+**ZRLE** (encoding 16, RFC 6143 §7.7.6) first and **Raw** (encoding 0, which
+every RFB server implements) second, so a server that does not offer ZRLE
+falls back to Raw. The client decodes exactly these two; a rectangle in any
+other encoding is a protocol error. ZRLE's zlib stream spans the whole
+connection, so the client keeps one decoder per connection for every update
+it reads. While waiting for a `FramebufferUpdate`, the client reads and
+discards the other server messages RFC 6143 §7.6 allows at any time
+(`SetColourMapEntries`, `Bell`, `ServerCutText`, which a server sends when the
+guest's clipboard changes); any other message type is a protocol error. Two
+limits bound the work one update can cause: every rectangle lies inside the
+framebuffer, and the rectangles of one update cover at most **four times** the
+framebuffer's area in total; an update that breaks either is a protocol
+error. After any failure of a capture, from writing its
+`FramebufferUpdateRequest` onward, the connection's stream is at an unknown
+point: the client refuses further captures on it, and the caller reconnects.
+The client reports, per update, how many rectangles the server sent in each
+encoding, so a live run shows whether a server chose ZRLE or fell back to Raw.
 
 ### OCR — host-side, pluggable
 
