@@ -1568,4 +1568,169 @@ mod tests {
         let err = router.publish_and_await(body).await.expect_err("timeout");
         assert!(matches!(err, RouterError::Timeout(_)), "got {err:?}");
     }
+
+    // ---- Level-triggered (condition-mirrored) notifications ----------------
+    //
+    // `specs/Notification-Routing.md` § "Level-triggered (condition-mirrored)
+    // notifications": the item mirrors a standing condition, "update[s] as it
+    // changes, and disappear[s] when it clears — never accumulate one stale
+    // item per evaluation pass". The issue record
+    // `issues/2026-12-08-a-level-triggered-notification-that-expects-no-response-is-recreated-on-every-pass.org`
+    // decided that such an item stays live after delivery until it is
+    // retracted or expires, whether or not it expects a response.
+
+    /// A non-actionable level-triggered condition (the shape of
+    /// `balance:deficit:<pool>:<resource>` in
+    /// `specs/Fleet-Balance/Balance-Model.md` § Deficits): no response, a
+    /// stable correlation id, a title that changes as the condition does.
+    fn condition_body(title: &str) -> NewNotification {
+        let mut body = sample_body();
+        body.kind = NotificationKind::ResourceCleanupSuggested;
+        body.expect_response = false;
+        body.correlation_id = Some("balance:deficit:pool-a:cpu".to_string());
+        body.payload.title = title.to_string();
+        body
+    }
+
+    /// Every notification the test recipient has, in any state.
+    async fn all_for_recipient(store: &NotificationStore) -> Vec<Notification> {
+        store
+            .list_notifications(
+                "tenant-A",
+                &NotificationRecipient::User("user-1".to_string()),
+                &crate::store::ListNotificationsFilters::default(),
+            )
+            .await
+            .expect("list")
+    }
+
+    #[tokio::test]
+    async fn router_level_triggered_without_response_stays_one_item_across_passes() {
+        let (router, store, _tmp) = fresh_router().await;
+
+        let first = router.publish_level_triggered(condition_body("pass 1")).await.expect("pass 1");
+        assert!(first.created, "the first pass creates the item");
+        assert!(
+            !first.notification.state.is_terminal(),
+            "a delivered level-triggered item stays live, got {:?}",
+            first.notification.state,
+        );
+
+        for pass in 2..=4 {
+            let title = format!("pass {pass}");
+            let out = router.publish_level_triggered(condition_body(&title)).await.expect("pass");
+            assert!(!out.created, "pass {pass} must update the item, not create one");
+            assert_eq!(out.notification.id, first.notification.id);
+            assert_eq!(out.notification.payload.title, title, "pass {pass} mirrors the condition");
+        }
+
+        let items = all_for_recipient(&store).await;
+        assert_eq!(items.len(), 1, "several passes leave one item: {items:?}");
+        // One delivery: the later passes do not alert again.
+        let deliveries = store.list_deliveries(first.notification.id).await.expect("deliveries");
+        assert_eq!(deliveries.len(), 1, "no re-alert: {deliveries:?}");
+
+        // The condition clears: the source retracts the item it published.
+        let retracted =
+            router.retract_by_correlation("balance:deficit:pool-a:cpu").await.expect("retract");
+        assert_eq!(retracted, Some(first.notification.id));
+        let after = store
+            .get_notification("tenant-A", first.notification.id)
+            .await
+            .expect("get")
+            .expect("row");
+        assert_eq!(after.state, NotificationState::Retracted);
+        let deliveries = store.list_deliveries(first.notification.id).await.expect("deliveries");
+        assert_eq!(deliveries[0].state, DeliveryState::Superseded);
+
+        // The condition holds again: a new item mirrors it.
+        let again = router.publish_level_triggered(condition_body("again")).await.expect("again");
+        assert!(again.created);
+        assert_ne!(again.notification.id, first.notification.id);
+    }
+
+    /// An inbox that refuses every delivery while `failing` is set.
+    struct FlakyInbox {
+        inner: WebUiInboxSink,
+        failing: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl Sink for FlakyInbox {
+        fn sink_id(&self) -> &str {
+            self.inner.sink_id()
+        }
+        fn sink_kind(&self) -> SinkKind {
+            self.inner.sink_kind()
+        }
+        fn capabilities(&self) -> crate::model::SinkCapabilities {
+            self.inner.capabilities()
+        }
+        async fn deliver(
+            &self,
+            notif: &Notification,
+            delivery: &Delivery,
+            sink_config: &serde_json::Value,
+        ) -> Result<crate::model::DeliveryReceipt, SinkError> {
+            if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(SinkError::Unavailable("inbox down for the test".to_string()));
+            }
+            self.inner.deliver(notif, delivery, sink_config).await
+        }
+        async fn retract(&self, delivery: &Delivery) -> Result<(), SinkError> {
+            self.inner.retract(delivery).await
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn router_level_triggered_whose_sinks_all_fail_is_retried_on_the_same_item() {
+        let (router, store, _tmp) = fresh_router().await;
+        let flaky = Arc::new(FlakyInbox {
+            inner: WebUiInboxSink::new(store.clone()),
+            failing: std::sync::atomic::AtomicBool::new(true),
+        });
+        // Replaces the inbox `fresh_router` registered (same sink id).
+        router.registry.register(flaky.clone());
+
+        let err = router
+            .publish_level_triggered(condition_body("pass 1"))
+            .await
+            .expect_err("every sink fails on the first pass");
+        assert!(matches!(err, RouterError::AllSinksFailed(_)), "got {err:?}");
+
+        // The source keeps publishing while the condition holds; the sinks
+        // still fail. No pass leaves a second item.
+        let _ = router
+            .publish_level_triggered(condition_body("pass 2"))
+            .await
+            .expect_err("still failing");
+        assert_eq!(all_for_recipient(&store).await.len(), 1);
+
+        // The sink recovers: the next pass delivers the same item.
+        flaky.failing.store(false, std::sync::atomic::Ordering::SeqCst);
+        let out = router.publish_level_triggered(condition_body("pass 3")).await.expect("pass 3");
+        assert!(!out.created, "the item failed before must be delivered, not recreated");
+        assert_eq!(out.notification.payload.title, "pass 3");
+        assert!(!out.notification.state.is_terminal(), "got {:?}", out.notification.state);
+        let delivered = |ds: &[Delivery]| {
+            ds.iter().filter(|d| d.state == DeliveryState::Delivered).count()
+        };
+        let deliveries = store.list_deliveries(out.notification.id).await.expect("deliveries");
+        assert_eq!(delivered(&deliveries), 1, "{deliveries:?}");
+
+        // Once delivered, a later pass updates it without alerting again.
+        let out4 = router.publish_level_triggered(condition_body("pass 4")).await.expect("pass 4");
+        assert!(!out4.created);
+        let after = store.list_deliveries(out.notification.id).await.expect("deliveries");
+        assert_eq!(after.len(), deliveries.len(), "no re-alert after delivery: {after:?}");
+        assert_eq!(all_for_recipient(&store).await.len(), 1);
+
+        // And the item can be retracted when the condition clears.
+        let retracted =
+            router.retract_by_correlation("balance:deficit:pool-a:cpu").await.expect("retract");
+        assert_eq!(retracted, Some(out.notification.id));
+    }
 }
