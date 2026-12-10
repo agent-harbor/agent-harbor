@@ -1,0 +1,109 @@
+#+TITLE: API.md says deleting a task deletes its sessions, but the task route cancels them and keeps them
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 85225edc19 (cross-repo consistency review, reading; not run)
+  :area: specs/REST-Service/API.md (§ Task-level Pause / Resume / Stop), specs/Executor-Enrollment.md, crates/ah-rest-server/src/handlers/tasks.rs (=cancel_task=, =task_lifecycle_fanout=)
+  :spec: specs/REST-Service/API.md § Stop / Cancel, § Task-level Pause / Resume / Stop
+  :kind: contradiction
+  :severity: medium
+  :source: review-xc-ah-ct, cross-repo consistency review Agent Harbor <-> CodeTracer, 2026-12-10
+  :END:
+
+* Observed
+
+  API.md § Task-level Pause / Resume / Stop maps the task's cancel onto the
+  session's delete:
+
+  #+begin_quote
+  - =DELETE /api/v1/tasks/{id}= → =DELETE /api/v1/sessions/{sessionId}= (immediate cancel) for every active session.
+  #+end_quote
+  (=specs/REST-Service/API.md:2997@85225edc=)
+
+  In § Stop / Cancel, the session's =DELETE= deletes the session: "a deleted
+  session leaves every channel (the session list and detail, the inbox, session
+  search and the chat history) … and is not created again"
+  (=API.md:2116@85225edc=). Read together, a task cancel deletes every
+  active session of the task and its history.
+
+  =specs/Executor-Enrollment.md:2187-2189@85225edc= repeats the mapping and
+  builds on it: "a session ends when it is deleted: =DELETE /api/v1/sessions/{id}=,
+  which =DELETE /api/v1/tasks/{id}= fans out to". In the same sentence it also
+  says "deleting a task leaves its sessions".
+
+  The code does not delete. =DELETE /api/v1/tasks/{id}= is =cancel_task=
+  (=crates/ah-rest-server/src/handlers/tasks.rs:4888-4894=), which runs
+  =task_lifecycle_fanout= with =TaskLifecycleOperation::Cancel=. That sets
+  each session =stopping=, calls the controller's =cancel_task(session_id)=
+  (=:4662-4677=), and writes the final status =cancelled= (=final_status=,
+  =:4421-4428=). Only =delete_session= (=handlers/sessions.rs:11549=) removes
+  a session, and the task path never calls it.
+
+  Two passages of API.md agree with the code: the same section's "one stopped
+  or cancelled … ends =stopped= or =cancelled=" (=:2999=) and its
+  idempotency rule (a repeated cancel returns =unchanged=). Agent Harbor's
+  own test =crates/ah-rest-server/tests/complete_rest_m2_task_lifecycle.rs= (=e2e_complete_rest_m2_cancel_kills_running_processes=, from line 1149)
+  reads the history back as =cancelled= after a task =DELETE=.
+
+* Expected
+
+  The task route keeps its sessions, as the code, the rest of the section and
+  the test do. Line 2997 should map the task's =DELETE= onto the session's
+  cancel (the controller's cancel, ending =cancelled=), not onto
+  =DELETE /api/v1/sessions/{sessionId}=. Executor-Enrollment.md:2187-2189
+  should name what actually ends a hosted session's placement after a task
+  cancel.
+
+* Evidence
+
+  Found by reading. Nothing was run. Read at agent-harbor =85225edc=:
+  - =specs/REST-Service/API.md:2113-2116=, =:2986-2999=, and the idempotency
+    paragraph after the response example;
+  - =specs/Executor-Enrollment.md:2183-2192=;
+  - =crates/ah-rest-server/src/handlers/tasks.rs:4421-4428=, =:4662-4677=, =:4888-4894=;
+    =crates/ah-rest-server/src/handlers/sessions.rs:11549=; the route at
+    =crates/ah-rest-server/src/server.rs:1937=; the stated intent, "leave durable
+    session history in a cancelled state" (=crates/ah-rest-server/src/dependencies.rs:746=);
+  - =specs/Session-Activity-States.md:428= (after a session =DELETE=, "the session is in no
+    channel"), which line 2997 would extend to every task cancel.
+
+  The client side, read at codetracer-pm =6ff9afac= and codetracer =67e14451=:
+  CodeTracer's spec uses this route for Stop and expects the session to
+  survive it. "*Stop* on a running worktree session cancels its Harbor task
+  (=DELETE /api/v1/tasks/<id>=). The session then reads as cancelled"
+  (codetracer-pm =spec/DeepReview/Agentic-Coding-Integration.md:1102-1104=).
+  Its GUI test bridge polls =/api/v1/sessions/<id>/info= for =cancelled=
+  after the =DELETE= (codetracer
+  =src/tests/gui/tests/agentic-coding/agentic_worktree_m7_bridge.nim:217-233=).
+
+  A second reader re-read every citation at these commits. It agreed. It added
+  the Executor-Enrollment passage and Agent Harbor's own lifecycle test, and it
+  found nothing that reconciles line 2997 with the code.
+
+* Trigger
+
+  An implementer who builds or refactors task cancel from line 2997 routes
+  it through =delete_session=. CodeTracer's Stop button then erases the
+  session from the list, the inbox, search and chat history, instead of
+  leaving it =cancelled=. CodeTracer's bridge polls =/info= for
+  =cancelled= and gets =404=. Separately, Executor-Enrollment's statement that a
+  task cancel ends the hosted placement does not hold today, because the task
+  route deletes no session row.
+
+* Related
+
+  - Cross-repo consistency ledger: =docs/audits/2026-12-10-consistency-review-xc-ah-ct.md=.
+  - CodeTracer needs no change: its spec and code match Agent Harbor's code.
+
+* Confirmation
+
+  Not yet confirmed as a behaviour defect, because the code is right and the text
+  is wrong. The test that pins the code's reading already exists: in
+  =crates/ah-rest-server/tests/complete_rest_m2_task_lifecycle.rs=, after =DELETE /api/v1/tasks/{id}=,
+  =GET /api/v1/sessions/{id}= answers =200= with =status: cancelled=, and
+  the session still appears in =GET /api/v1/sessions=. Add that second
+  assertion if it is missing. The fix is to line 2997 and to
+  Executor-Enrollment.md:2187-2189. A reviewer confirms it by checking that
+  no passage of API.md still maps the task's cancel onto the session's delete.
