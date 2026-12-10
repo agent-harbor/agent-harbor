@@ -1,0 +1,41 @@
+#+TITLE: The full-login mint's ACTION NEEDED notice reaches only stderr, not fleet-attention
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor cld-live-login (landed on agents as 0abed1535a29)
+  :area: crates/ah-cli/src/credentials/cdp_consent.rs (full_login_approver), crates/ah-credentials/src/claude_full_login.rs (ConsentApprover::Person)
+  :END:
+
+* Observed
+
+  claude.ai's Authorize requires an hCaptcha-backed attestation that
+  automation does not get (live, 2026-12-10), so =ah credentials mint
+  --full-login= defaults to =--consent-by person=. It opens the profile's
+  browser window, hands the person the claude.ai sign-in (when reauth is
+  asked for) and then the consent page, and waits up to
+  =--consent-wait-minutes= (default 10) for their click. It tells the person
+  only by an =ACTION NEEDED= line on its own stderr. An unattended run, a
+  re-login started by a launcher, or a mint run over ssh therefore waits
+  for a person nobody told, and ends in =consent-not-given=.
+
+* Expected
+
+  Credential-Minting-and-Sync.md § "Full-Login Consent Mint and Custody
+  (CLD-M1)", step 2 ("routing the notice as a fleet-attention item is
+  *open*"), and CLD-AREQ21 (level-triggered attention): the handoff should
+  raise a fleet-attention item naming the host, the browser profile and the
+  step (sign in, or approve), and clear it when the consent completes or
+  the wait ends. The notice must never carry the address, a link or a
+  token. =ah_notification_routing::request_attention::request_human_attention=
+  is the existing route.
+
+* Notes
+
+  - The hook point is =ConsentApprover::Person.notify=, called once per
+    handed-over step (=HandoffStep::SignIn=, =HandoffStep::Consent=); the CLI
+    builds it in =full_login_approver=.
+  - A test should drive =--consent-by person= against the simulated
+    provider (see =full_login_consent_is_handed_to_a_person=) and assert one
+    attention item per step, and none after the click.

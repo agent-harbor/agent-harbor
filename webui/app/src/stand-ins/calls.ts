@@ -20,6 +20,7 @@ import type {
   Surface,
 } from '~/lib/voice/calls/rings';
 import type { CallEvent, CallServices, CallVerdict } from '~/lib/voice/calls/call';
+import type { VoiceCallRecord } from '@agent-harbor/rest-client';
 
 /** An urgent call, as the hub lists it. */
 export const STORY_URGENT_RING: Ring = {
@@ -254,3 +255,90 @@ export function createStandInCall(options: StandInCallOptions = {}): StandInCall
     },
   };
 }
+
+/**
+ * The call history's records (WCALL-AREQ7), as `GET /api/v1/voice/call-records`
+ * lists them: an answered urgent call to mark, an urgent call marked not
+ * urgent, a declined urgent call, an answered call request with its verdict
+ * to confirm, and an unanswered one.
+ */
+export const STORY_CALL_RECORDS: VoiceCallRecord[] = [
+  {
+    recordId: 'urgent-answered',
+    kind: 'urgent_call',
+    title: 'A force-push to dev',
+    callId: 'call-1',
+    outcome: 'answered',
+    answeredOn: 'Firefox on Linux',
+    endReason: 'user_requested',
+    decisions: [{ option: 'stop' }],
+    verdicts: [{ n: 1, state: 'confirmed' }],
+    rangAt: '2026-12-10T09:40:00Z',
+    answeredAt: '2026-12-10T09:40:12Z',
+    endedAt: '2026-12-10T09:44:42Z',
+    situation: 'A session is about to force-push dev.',
+    reason: 'irreversible_soon',
+    urgency: 'critical',
+    whyNow: 'It starts in ten minutes.',
+  },
+  {
+    recordId: 'urgent-marked',
+    kind: 'urgent_call',
+    title: 'The release build failed',
+    callId: 'call-2',
+    outcome: 'answered',
+    answeredOn: 'Phone',
+    endReason: 'user_requested',
+    decisions: [],
+    verdicts: [{ n: 1, state: 'discarded' }],
+    rangAt: '2026-12-09T17:05:00Z',
+    answeredAt: '2026-12-09T17:05:20Z',
+    endedAt: '2026-12-09T17:07:00Z',
+    situation: 'The release build failed on the signing step.',
+    reason: 'blocked_release',
+    urgency: 'high',
+    whyNow: 'The release window closes at six.',
+    urgentMark: 'no',
+  },
+  {
+    recordId: 'urgent-declined',
+    kind: 'urgent_call',
+    title: 'A cost spike on the GPU fleet',
+    outcome: 'declined',
+    answeredOn: 'Phone',
+    decisions: [],
+    verdicts: [],
+    rangAt: '2026-12-09T08:10:00Z',
+    endedAt: '2026-12-09T08:10:09Z',
+    situation: 'Spend is three times the daily budget.',
+    reason: 'cost_runaway',
+    urgency: 'high',
+    whyNow: 'It doubles every hour.',
+  },
+  {
+    recordId: 'request-answered',
+    kind: 'call_request',
+    title: 'Which branch to promote',
+    callId: 'call-3',
+    outcome: 'answered',
+    answeredOn: 'Firefox on Linux',
+    endReason: 'user_requested',
+    decisions: [{ option: 'promote agents' }, { option: 'hold stable' }],
+    verdicts: [{ n: 1, state: 'to_confirm' }],
+    rangAt: '2026-12-10T07:30:00Z',
+    answeredAt: '2026-12-10T07:31:00Z',
+    endedAt: '2026-12-10T07:43:20Z',
+    situation: 'Two branches are ready to promote.',
+  },
+  {
+    recordId: 'request-unanswered',
+    kind: 'call_request',
+    title: 'The weekly review',
+    outcome: 'unanswered',
+    decisions: [],
+    verdicts: [],
+    rangAt: '2026-12-08T15:00:00Z',
+    endedAt: '2026-12-08T15:00:45Z',
+    situation: 'Five items wait for a decision.',
+  },
+];
