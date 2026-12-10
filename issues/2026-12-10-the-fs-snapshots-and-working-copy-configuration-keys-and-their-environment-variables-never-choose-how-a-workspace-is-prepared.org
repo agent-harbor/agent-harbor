@@ -1,0 +1,91 @@
+#+TITLE: The fs-snapshots and working-copy configuration keys (and AH_FS_SNAPSHOTS / AH_WORKING_COPY) never choose how a workspace is prepared
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, code reading; not run)
+  :area: crates/ah-cli/src/config.rs (=Config::fs_snapshots=), crates/ah-fs-snapshots/src/fs_snapshots_config.rs (=FsSnapshotsConfig=), crates/ah-cli/src/main.rs (configured-value plumbing), crates/ah-cli/src/rest_branch_cmd.rs (=ah branch create= defaults)
+  :spec: specs/FS-Snapshots/FS-Snapshots-Overview.md § Configuration, § Continuous snapshots are opt-in
+  :kind: differs
+  :severity: medium (a user's pinned strategy is silently ignored; the preparing provider and the snapshot hook's provider can disagree)
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p2
+  :END:
+
+* Expected
+
+  =specs/FS-Snapshots/FS-Snapshots-Overview.md:262-275@e6e2e741a2= (§ Configuration):
+
+  #+begin_quote
+  Two top‑level options select snapshotting and working‑copy strategies. Both default to `auto`.
+
+  - fs-snapshots: `auto|zfs|btrfs|agentharborfs|git|disable`
+  - working-copy: `auto|cow-overlay|worktree|in-place`
+
+  Mapping:
+
+  - CLI flags: `--fs-snapshots` and `--working-copy`
+  - Env: `AH_FS_SNAPSHOTS`, `AH_WORKING_COPY`
+  ...
+  Rationale: Users may prefer a Git worktree–based flow even when a more efficient CoW setup is available, or enforce `worktree` mounting to avoid per‑process mounts.
+  #+end_quote
+
+  and =FS-Snapshots-Overview.md:279-283@e6e2e741a2= (§ Continuous snapshots are
+  opt-in): "=fs-snapshots= answers two questions ... 1. **Which provider
+  prepares an isolated working copy** (a CoW overlay, a worktree). =auto=, the
+  default, selects one as described below".
+
+* Observed
+
+  - The keys deserialize into =Config.fs_snapshots=
+    (=FsSnapshotsConfig { provider, working_copy }=,
+    =crates/ah-fs-snapshots/src/fs_snapshots_config.rs:9-17@e6e2e741a2=, flattened
+    at =crates/ah-cli/src/config.rs:60-61@e6e2e741a2=). Outside tests nothing reads
+    =provider= or =working_copy=: the getter =Config::fs_snapshots()=
+    (=config.rs:1157=) and the field are referenced only by tests
+    (=config.rs:1364, 1469, 2006, 2060, 2190, 2328=).
+  - The one production read of the configured =fs-snapshots= value is the
+    continuous-snapshot opt-in (=crates/ah-cli/src/main.rs:625-640@e6e2e741a2=,
+    =continuous_snapshots::set_configured_fs_snapshots(opt_in_selector_from_layers(..))=),
+    i.e. the second of the two questions only.
+  - Preparation uses the command's own flag with a hard default:
+    =ah branch create= takes =self.working_copy.unwrap_or(WorkingCopyMode::Isolated)=
+    and =self.fs_snapshots.unwrap_or(FsSnapshotsType::Auto)=
+    (=crates/ah-cli/src/rest_branch_cmd.rs:1463-1464@e6e2e741a2=); =ah task=
+    takes =cli.fs_snapshots.unwrap_or_default()= (=main.rs:979@e6e2e741a2=), and
+    the global =--fs-snapshots= flag has no =env= binding
+    (=crates/ah-cli/src/lib.rs:379-380@e6e2e741a2=).
+  - Nothing reads =working-copy= or =AH_WORKING_COPY= at all
+    (=AH_WORKING_COPY= appears only in a test's environment list,
+    =crates/ah-cli/tests/fs_snapshot_leak_zfs.rs:85=).
+
+  Result: with =fs-snapshots = "git"= in the user config on a ZFS host, the
+  workspace is still a ZFS clone (=auto=), while the opted-in snapshot hook
+  runs =ah agent fs snapshot --fs-snapshots git= against it; with
+  =working-copy = "worktree"= or =AH_WORKING_COPY=in-place= nothing changes.
+  The rationale the spec gives (prefer a Git worktree even where CoW is
+  available) cannot be met through configuration.
+
+* Reproduction / test idea
+
+  - Repository: agent-harbor. Entry point: =ah branch create --json= (the path
+    every launcher and =ah task= prepare through).
+  - Provocation 1: in a temporary Git repository on a non-CoW filesystem run
+    =AH_FS_SNAPSHOTS=disable ah branch create --json --working-copy auto=.
+    Expected per spec: refused, "Filesystem snapshots are disabled"
+    (=crates/ah-cli/src/agent/workspace.rs:1353=). Observed: a Git worktree is
+    created.
+  - Provocation 2: =AH_WORKING_COPY=in-place ah branch create --json=. Expected:
+    ="working_copy":"in-place"=. Observed: an isolated worktree.
+  - Provocation 3: repeat both with the keys in a user =config.toml= (top-level
+    =fs-snapshots= / =working-copy=).
+  - Test home: =crates/ah-cli/tests/= (integration). Platform: Linux, macOS.
+
+* Notes
+
+  The same section's other inaccuracies (the keys are top-level, not under
+  =[fs]= as line 273 says; the value list on line 266 omits the
+  =agentharborfs-fuse|-interpose|-fskit= spellings lines 133 and 137 require;
+  "both default to =auto=" while the direct launchers default to =in-place=
+  per =specs/CLI/direct-launchers.md=) are recorded in the audit ledger
+  =docs/audits/Spec-Impl-Audit-ah-misc-p2-2026-12-10.md=, not here.

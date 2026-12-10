@@ -1,0 +1,77 @@
+#+TITLE: Native Linux packages and the portable tarball ship the snapshots daemon without the agentharborfs-fuse-host it spawns
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, packaging reading; nothing built)
+  :area: scripts/build-lightweight-packages.sh (=PAYLOADS=, staging), packaging/nfpm/agent-harbor.yaml and agent-harbor-fs.yaml (contents), scripts/verify-portable-linux-tarball-contents.sh (expected file list)
+  :spec: specs/FS-Snapshots/FS-Snapshots-Overview.md § Daemon Architecture and Runtime Paths, "How the daemon resolves its helper binaries"
+  :kind: differs
+  :severity: medium (the =agentharborfs-fuse= provider cannot start on any native-package or tarball install)
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p2
+  :END:
+
+* Expected
+
+  =specs/FS-Snapshots/FS-Snapshots-Overview.md:651-657@e6e2e741a2= (§ How the
+  daemon resolves its helper binaries):
+
+  #+begin_quote
+  **Packaging rule.** The packaged daemon MUST ship every helper it spawns on
+  that platform **in the same directory as `ah-fs-snapshots-daemon`**: on Linux
+  the Nix derivation installs both `agentharborfs-fuse-host` and
+  `agentharborfs-daemon` into the daemon derivation's own `bin/`, so they are
+  true siblings in every bundle that carries the daemon
+  #+end_quote
+
+  and the table above it (=:627-630=): =agentharborfs-fuse-host= is spawned
+  for an =agentharborfs-fuse= mount on Linux; =:632=: "Both helpers are **part
+  of the installed daemon tooling**".
+
+* Observed
+
+  Only the Nix derivation follows the rule
+  (=nix/packages.nix:1338-1339@e6e2e741a2= installs
+  =agentharborfs-fuse-host= beside the daemon). The other Linux deliverables
+  carry =ah-fs-snapshots-daemon= and =agentharborfs-daemon= but no
+  =agentharborfs-fuse-host=:
+
+  - =scripts/build-lightweight-packages.sh:173@e6e2e741a2=:
+    =PAYLOADS="ah ah-fs-snapshots-daemon llm-api-proxy agentharborfs-fuse agentharborfs-daemon agentharborfs-interpose-shim oq ah-mcp-connector ai-coding-agents"=;
+    the staging at =:257-269= copies =ah-fs-snapshots-daemon=,
+    =agentharborfs-fuse=, =agentharborfs-daemon= and the shim, never the FUSE
+    host.
+  - =packaging/nfpm/agent-harbor.yaml:323-324@e6e2e741a2= installs the daemon at
+    =/usr/lib/agent-harbor/pkg/${VERSION}/bin/ah-fs-snapshots-daemon=;
+    =packaging/nfpm/agent-harbor-fs.yaml:81-92@e6e2e741a2= installs
+    =agentharborfs-fuse=, =agentharborfs-daemon= and the shim into the same
+    =bin/=, and nothing installs =agentharborfs-fuse-host= (=rg
+    agentharborfs-fuse-host packaging scripts= finds no match).
+  - =scripts/verify-portable-linux-tarball-contents.sh:34-44@e6e2e741a2= lists
+    the tarball's required files without it, so the check passes on a tarball
+    that lacks it.
+
+  On such an install the daemon's up-front helper resolution (override
+  variable, beside =current_exe()=, =../libexec=) finds no FUSE host, and every
+  =agentharborfs-fuse= mount fails with the "cannot resolve helper" error the
+  same section requires. The two earlier FUSE-host issues
+  (=issues/2026-11-17-ah-branch-create-agentharborfs-fuse-on-linux-never-launches-the-host-because-the-packaged-daemon-cannot-find-the-fuse-host-binary.org=,
+  =issues/2026-12-01-the-fleet-snapshot-daemon-cannot-start-an-interpose-branch-or-mount-the-fuse-host.org=,
+  both resolved) fixed the Nix bundle and the fleet daemon; neither mentions
+  the nfpm packages or the tarball.
+
+* Reproduction / test idea
+
+  - Repository: agent-harbor. Entry point: =scripts/build-lightweight-packages.sh=
+    and =scripts/verify-portable-linux-tarball-contents.sh=.
+  - Provocation: build the portable tarball and a =.deb= (CI's package job),
+    then =tar tf ... | grep agentharborfs-fuse-host= and
+    =dpkg -c agent-harbor*.deb | grep agentharborfs-fuse-host=.
+  - Expected per spec: the FUSE host sits next to =ah-fs-snapshots-daemon=.
+    Observed (from the scripts): no match. On an installed host,
+    =ah branch create --fs-snapshots agentharborfs-fuse --json= fails with the
+    daemon's helper-resolution error naming =agentharborfs-fuse-host=.
+  - Test home: add =bin/agentharborfs-fuse-host= to the expected list in
+    =scripts/verify-portable-linux-tarball-contents.sh= and an equivalent
+    contents check for the nfpm packages. Platform: Linux.

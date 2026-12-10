@@ -1,0 +1,84 @@
+#+TITLE: The systemd socket unit creates /run/agentharborfsd root:root 0750, so agent-harbor group members cannot reach the snapshots daemon
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, unit reading; not run -- rests on systemd's documented DirectoryMode= behaviour)
+  :area: packaging/systemd/ah-fs-snapshots-daemon.socket, packaging/nfpm/scripts/postinstall.sh, packaging/openrc/ah-fs-snapshots-daemon (for contrast)
+  :spec: specs/FS-Snapshots/FS-Snapshots-Overview.md § Daemon Architecture and Runtime Paths, Platform-Specific Socket and Mount Paths (Linux)
+  :kind: differs (security-relevant access control; fails closed)
+  :severity: medium (the group the spec names cannot use the installed daemon on systemd hosts; invites a world-readable "fix")
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p2
+  :END:
+
+* Expected
+
+  =specs/FS-Snapshots/FS-Snapshots-Overview.md:600-605@e6e2e741a2= (§ Platform-Specific
+  Socket and Mount Paths, Linux):
+
+  #+begin_quote
+  - Daemon socket (system service): `/run/agentharborfsd/ah-fs-snapshots-daemon`
+    - Listened on by the installed service: the `ah-fs-snapshots-daemon.socket` unit of
+      the native packages and installers, or the NixOS `services.agent-harbor` module.
+      The socket is `root:agent-harbor` mode `0660` in a `root`-owned `0750` directory:
+      connecting grants root-level snapshot, clone and mount operations on the daemon's
+      allowlisted datasets, so only members of the dedicated `agent-harbor` group may.
+  #+end_quote
+
+  A =0750= directory admits the =agent-harbor= members only if its group is
+  =agent-harbor=.
+
+* Observed
+
+  =packaging/systemd/ah-fs-snapshots-daemon.socket:26-34@e6e2e741a2=:
+
+  #+begin_example
+  ListenStream=/run/agentharborfsd/ah-fs-snapshots-daemon
+  SocketUser=root
+  SocketGroup=agent-harbor
+  SocketMode=0660
+  DirectoryMode=0750
+  #+end_example
+
+  systemd creates the missing parent directories of a =ListenStream= path with
+  =DirectoryMode= and root ownership; =SocketUser=/=SocketGroup= apply to the
+  socket node only (systemd.socket(5), "DirectoryMode=", "SocketUser=,
+  SocketGroup="). So =/run/agentharborfsd= is =root:root 0750=, and a
+  non-root member of =agent-harbor= cannot traverse it: =connect()= fails
+  with =EACCES= although the socket itself is =root:agent-harbor 0660=.
+  Nothing else sets the directory's group on systemd hosts: the nfpm
+  post-install script creates the group (=packaging/nfpm/scripts/postinstall.sh:159-165@e6e2e741a2=)
+  but ships no =tmpfiles.d= entry or =chgrp=, and the daemon's own socket
+  chown (=chown_socket_path_to_parent_owner=,
+  =crates/ah-fs-snapshots-daemon/src/server.rs:174-187@e6e2e741a2=) runs only
+  when it binds the path itself (=DaemonServer::new=), not under socket
+  activation.
+
+  The OpenRC service does it right:
+  =checkpath --directory --mode 0750 --owner root:agent-harbor "${socket_dir}"=
+  (=packaging/openrc/ah-fs-snapshots-daemon:99@e6e2e741a2=).
+
+* Reproduction / test idea
+
+  - Repository: agent-harbor. Entry point: the packaged units in a Linux VM
+    with systemd (=just test-in-vm= or the package-install tests).
+  - Provocation: install the =.deb= (or copy both units), create a non-root
+    user in =agent-harbor=, =systemctl enable --now ah-fs-snapshots-daemon.socket=,
+    then as that user run =stat -c '%U:%G %a' /run/agentharborfsd= and
+    =ah agent fs status= (or any client call to the system socket).
+  - Expected per spec: =root:agent-harbor 750=, and the client connects.
+    Expected today: =root:root 750= and a permission-denied error reaching
+    =/run/agentharborfsd/ah-fs-snapshots-daemon=.
+  - Fix direction to confirm: a =tmpfiles.d= line
+    (=d /run/agentharborfsd 0750 root agent-harbor -=) installed with the
+    units, ordered before the socket.
+  - Test home: the Linux package-install VM tests; platform: Linux with
+    systemd.
+
+* Notes
+
+  Fails closed, so it is not an exposure today; it becomes one when a user
+  "fixes" it with =chmod 0755=, which the client's directory check
+  (=validate_trusted_unix_socket=) accepts because it only refuses a
+  directory writable by others.

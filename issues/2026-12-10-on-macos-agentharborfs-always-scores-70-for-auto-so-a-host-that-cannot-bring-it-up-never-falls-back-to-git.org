@@ -1,0 +1,61 @@
+#+TITLE: On macOS AgentHarborFS always scores 70 for auto, so a host that cannot bring it up never falls back to Git
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, code reading; not run)
+  :area: crates/ah-fs-snapshots/src/agentharborfs.rs (=AgentHarborFsProvider::detect_capabilities=, macOS arm; =experimental_flag_enabled=)
+  :spec: specs/FS-Snapshots/FS-Snapshots-Overview.md § Provider Selection (Auto), item 3
+  :kind: differs
+  :severity: medium (=auto= launches on such macOS hosts fail instead of falling back to Git)
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p2
+  :END:
+
+* Expected
+
+  =specs/FS-Snapshots/FS-Snapshots-Overview.md:390-392@e6e2e741a2= (§ Provider
+  Selection (Auto), item 3):
+
+  #+begin_quote
+  3. AgentHarborFS: cow-overlay on Linux (FUSE), macOS (FSKit) and Windows
+     (WinFsp). It scores as preferred when its host can
+     be brought up for the path, and below Git otherwise.
+  #+end_quote
+
+* Observed
+
+  =AgentHarborFsProvider::detect_capabilities=, the
+  =#[cfg(not(any(target_os = "linux", target_os = "windows")))]= arm
+  (=crates/ah-fs-snapshots/src/agentharborfs.rs:1700-1723@e6e2e741a2=), sets
+  =score = 70;= unconditionally. FSKit being unavailable only adds a note
+  ("FSKit unavailable: ... AgentHarborFS Auto resolves to interpose on this
+  host"); nothing probes whether the interpose daemon or the privileged
+  snapshots daemon can be reached. The arm is always taken because
+  =experimental_flag_enabled()= returns =true=
+  (=agentharborfs.rs:1306-1308@e6e2e741a2=).
+
+  Linux and Windows were changed to score 0 when nothing can bring a host up
+  (=agentharborfs.rs:1615-1636=, =1684-1696=; commit c02416de60 for
+  =issues/2026-12-02-auto-snapshot-selection-picks-agentharborfs-whose-probe-says-its-host-cannot-start-and-fails-the-launch.org=,
+  resolved; that issue does not mention macOS). macOS kept 70, above Git's 10,
+  so =auto= on a macOS host without FSKit and without a reachable daemon
+  selects AgentHarborFS interpose and the preparation fails (the symptom with
+  "Provider: AgentHarborFs (score: 70)" recorded in
+  =issues/2026-11-06-ah-branch-create-agentharborfs-fails-on-macos-because-the-fs-snapshots-daemon-is-not-running-and-cannot-be-spawned-on-demand.org=,
+  open, whose Expected covers the daemon service only, not the scoring rule).
+
+* Reproduction / test idea
+
+  - Repository: agent-harbor. Entry point:
+    =AgentHarborFsProvider::new().detect_capabilities(repo)=, and
+    =ah_fs_snapshots::provider_for(repo)=.
+  - Provocation: macOS; point =DaemonClient::SOCKET_ENV_VAR= at a missing path,
+    make FSKit unavailable (the test seam the Linux sibling uses), call
+    =detect_capabilities= on a temporary Git repository.
+  - Expected per spec: score below Git's (0 or < 10) with a note naming the
+    reason; =provider_for= returns Git. Observed: score 70, =provider_for=
+    returns AgentHarborFS.
+  - Test home: a =#[cfg(target_os = "macos")]= sibling of
+    =agentharborfs::tests::an_unstartable_host_scores_zero_so_auto_never_selects_it=
+    (=agentharborfs.rs:534-562=). Platform: macOS.

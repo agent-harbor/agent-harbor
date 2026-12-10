@@ -1,0 +1,57 @@
+#+TITLE: check-snapshot-daemon-units.sh always fails since the installer stopped restating the units, so `just check` is red and the mount-namespace guard is hidden
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, script reading; not run)
+  :area: scripts/check-snapshot-daemon-units.sh (=installer_unit=), install/lib/common.sh, Justfile (=check=, =check-snapshot-daemon-units=)
+  :spec: specs/FS-Snapshots/FS-Snapshots-Overview.md § Mount Visibility
+  :kind: differs
+  :severity: low-medium (a named enforcement check cannot pass, so a real violation is indistinguishable from the standing failure)
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p2
+  :END:
+
+* Expected
+
+  =specs/FS-Snapshots/FS-Snapshots-Overview.md:820-829@e6e2e741a2= (§ Mount
+  Visibility):
+
+  #+begin_quote
+  A service manager configuration for the daemon therefore MUST NOT give it a private
+  mount namespace. Under systemd that rules out every filesystem-namespacing directive —
+  ... `scripts/check-snapshot-daemon-units.sh` enforces this for the packaged
+  units.
+  #+end_quote
+
+* Observed
+
+  The script's first check extracts the heredoc that =install/lib/common.sh=
+  used to write each unit with (=installer_unit=,
+  =scripts/check-snapshot-daemon-units.sh:42-50@e6e2e741a2=, matching
+  ="$tmp_dir/<unit>" <<=). Those heredocs were removed when the installer's
+  Nix route was retired (172e79376f, 2026-11-19, "feat(install): retire the
+  installer's Nix route (IS-M2)"); =install/lib/common.sh@e6e2e741a2= has no
+  =$tmp_dir/= heredoc at all. So for both units the extraction is empty and
+  =fail "install/lib/common.sh no longer writes $unit"=
+  (=check-snapshot-daemon-units.sh:71-72=) fires, and the script exits 1
+  (=:105-108=) on every tree.
+
+  =just check= depends on it (=Justfile:926@e6e2e741a2=,
+  =check: ... check-snapshot-daemon-units ...=; recipe at =:990-991=), so
+  =just check= cannot pass, and the namespacing guard the spec relies on
+  (=:78-87= of the script) only ever runs as part of a red result nobody can
+  act on.
+
+* Reproduction / test idea
+
+  - Repository: agent-harbor. Entry point: =just check-snapshot-daemon-units=
+    (or =bash scripts/check-snapshot-daemon-units.sh=).
+  - Provocation: run it on =e6e2e741a2= unchanged.
+  - Expected per spec: =snapshot daemon units: OK (socket /run/agentharborfsd/ah-fs-snapshots-daemon)=,
+    exit 0. Expected today: =FAIL: install/lib/common.sh no longer writes ah-fs-snapshots-daemon.socket=
+    and the same for the =.service=, ="2 snapshot daemon unit check(s) failed"=, exit 1.
+  - Then add =ProtectSystem=strict= to =packaging/systemd/ah-fs-snapshots-daemon.service=
+    and confirm the fixed script fails only on that.
+  - Test home: the script itself (drop or re-point the installer comparison at
+    whatever installs the units now); platform: Linux (any).

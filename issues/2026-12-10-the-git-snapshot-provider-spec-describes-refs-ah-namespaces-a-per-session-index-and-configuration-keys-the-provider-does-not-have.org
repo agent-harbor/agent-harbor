@@ -1,0 +1,95 @@
+#+TITLE: The Git snapshot provider spec describes refs/ah namespaces, a per-session index and configuration keys the provider does not have
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, code reading; not run)
+  :area: crates/ah-fs-snapshots/src/git.rs (=GitProvider=: =new=, =shadow_repo_path=, =ensure_shadow_repo_locked=, =create_snapshot_commit=, =stage_snapshot_tree_once=, =branch_from_snapshot=)
+  :spec: specs/FS-Snapshots/Git-Based-Snapshots.md § Terminology, § Shadow Repository, § Capturing a Snapshot, § Writable Workspaces, § Cleanup, § Configuration Keys, § Mapping to FsSnapshotProvider Trait, § CLI Diagnostics, § Security Considerations
+  :kind: differs
+  :severity: low-medium (a reader, a recovery tool or a user configuring the provider acts on refs, paths and keys that do not exist)
+  :owner_decision: yes -- adopt the shipped design in the spec, or implement the specified one (per-session ref chain, configurable shadow/worktree locations, untracked opt-in)
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p2
+  :END:
+
+* Expected
+
+  =specs/FS-Snapshots/Git-Based-Snapshots.md@e6e2e741a2=:
+
+  - § Terminology, =:22-24=: "Provider ref namespace: Snapshots:
+    =refs/ah/sessions/<sid>/snapshots/<n>= / Branches: =refs/ah/branches/<sid>/<name>=".
+  - § Shadow Repository, =:28-30=: "the provider maintains a persistent bare
+    “shadow repo” per project ... Location: =git.shadowRepoDir/<repo-id>.git=
+    (configurable); if unset, default to the main repo’s =.git= directory."
+    =:35=: "Set knobs: =gc.auto=0=, =receive.denyCurrentBranch=ignore=,
+    =core.logAllRefUpdates=true=." =:36=: "Index per session: maintain a
+    persistent index file at =<shadow>/index-<sid>=".
+  - § Capturing a Snapshot, =:61=: "Atomically set the session ref:
+    =git -C <shadow> update-ref --create-reflog refs/ah/sessions/<sid>/snapshots/<n> COMMIT_OID=";
+    =:74-80=: subsequent snapshots seed from the previous session snapshot and
+    "commit (parent to PREV)".
+  - § Configuration Keys, =:195-201=: =git.includeUntracked= (default false),
+    =git.worktreesDir= (default =.git/worktrees-ah/=), =git.shadowRepoDir=;
+    "Keys live under the =[fs]= section".
+  - § Security Considerations, =:219=: "all refs live under =refs/ah/...=".
+  - § CLI Diagnostics, =:214-215=: "=ah doctor= prints detection results and
+    the selected provider. =ah session info= shows ={ provider, workingCopy, execPath }=
+    and latest snapshot ref."
+
+* Observed
+
+  - No =refs/ah/= ref is ever written. An ordinary snapshot gets no ref at
+    all; a retained one gets =refs/agent-harbor/snapshots/<id>=
+    (=crates/ah-fs-snapshots/src/git.rs:593, 662, 1852@e6e2e741a2=). Branches from
+    a snapshot are named =ah-branch-<id>= (=git.rs:1998@e6e2e741a2=).
+  - The shadow repository is one per *workspace path* (a =DefaultHasher= of the
+    canonical path, =shadow_repo_path=, =git.rs:381-393@e6e2e741a2=) under
+    =~/.cache/ah/git-shadows/= (=GitProvider::new=, =git.rs:309-318=), never
+    the main repository's =.git=; worktrees go to =~/.cache/ah/git-worktrees/<sid>_<branch>=
+    (=git.rs:396-398=). The shadow is created with =git init --bare --quiet=
+    and =gc.auto=0=, =receive.denyCurrentBranch=ignore= (=git.rs:1063, 1081-1082=);
+    no =--shared=group=, no =core.logAllRefUpdates=.
+  - There is no =index-<sid>= and no incremental chain: each capture uses a
+    fresh temporary index seeded from the primary =HEAD= and =git add=
+    (=stage_snapshot_tree_once=, =git.rs:1344-1374@e6e2e741a2=), and each snapshot
+    commit's parent is =HEAD= (=create_snapshot_commit=, =git.rs:1230-1262=).
+  - The configuration keys do not exist anywhere in the configuration types or
+    schema (=rg -i 'includeUntracked|worktreesDir|shadowRepoDir' crates= finds
+    only test code). Production always constructs =GitProvider::new()=
+    (=include_untracked: false=, cache-dir locations); =GitProvider::with_config=
+    is called only from tests (=crates/ah-cli/tests/starting_points_capture.rs:103,120=,
+    =crates/ah-rest-server/tests/*=, =crates/ah-starting-point/tests/*=), so the
+    untracked opt-in is unreachable for users.
+  - =ah doctor= and =ah session info= do not exist; the diagnostics live in
+    =ah health= and =ah agent fs status=, and =ah session show= covers part of
+    the session fields.
+
+  The task-session and launch-owned cleanup sections of the same document
+  (=:116-184=) do match the code; this issue is about the design sections
+  above them. =FS-Snapshots-Overview.md:514= (Git summary, "=git stash
+  create=") and =:421= (=GitProvider::new(GitConfig { .. })=) repeat the same
+  drift.
+
+* Reproduction / test idea
+
+  - Repository: agent-harbor. Entry point: =GitProvider::snapshot_now= on a
+    temporary repository, then =git -C <shadow> for-each-ref=.
+  - Provocation: take two snapshots in one workspace.
+  - Expected per spec: =refs/ah/sessions/<sid>/snapshots/0= and =/1=, the
+    second commit parented to the first, and =<shadow>/index-<sid>= present in
+    a shadow under the main repository's =.git=.
+  - Observed (from the code): no ref for an ordinary snapshot (or
+    =refs/agent-harbor/snapshots/<id>= for a retained one), both commits
+    parented to =HEAD=, no =index-<sid>=, shadow under =~/.cache/ah/git-shadows/<hash>=.
+  - Test home: =crates/ah-fs-snapshots/src/git.rs= tests (whichever side the
+    owner keeps becomes the asserted contract). Platform: any.
+
+* Notes
+
+  Related, separately filed: the automatic-snapshot capture scope
+  (=issues/2026-12-10-automatic-git-snapshots-capture-git-ignored-files-such-as-env-secrets-into-a-shadow-repository-the-spec-says-excludes-them.org=)
+  and the cleanup result
+  (=issues/2026-12-10-git-provider-cleanup-reports-a-failed-worktree-removal-as-success-so-the-durable-cleanup-record-is-deleted-and-the-worktree-leaks.org=).
+  The O(changes) claim (=:28, 43, 188=) and the in-progress-operation refusal
+  (=:51, 190=) are recorded in the audit ledger.

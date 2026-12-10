@@ -1,0 +1,103 @@
+#+TITLE: The Git provider's cleanup reports a failed worktree removal as success, so the durable cleanup record is deleted and the worktree leaks
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, code reading; not run)
+  :area: crates/ah-fs-snapshots/src/git.rs (=GitProvider::cleanup=), crates/ah-cli/src/agent/workspace.rs (=ah agent workspace cleanup=), crates/ah-core/src/session_workspace_cleanup.rs (=release=, =discharge=)
+  :spec: specs/FS-Snapshots/Git-Based-Snapshots.md § Cleanup, § Task session worktrees
+  :kind: differs
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p2
+  :END:
+
+* Expected
+
+  =specs/FS-Snapshots/Git-Based-Snapshots.md:130-133@e6e2e741a2=
+  (§ Task session worktrees):
+
+  #+begin_quote
+  A failed removal is logged at error level, never changes the session's
+  terminal state, and leaves the obligation recorded for the next
+  reconciliation.
+  #+end_quote
+
+  =specs/FS-Snapshots/Git-Based-Snapshots.md:135-140@e6e2e741a2=:
+
+  #+begin_quote
+  The removal is a durable obligation, not a property of the task manager's
+  memory: the task manager records it (...) **before** the prepared session is
+  handed to the launcher (...) and deletes the record only after the removal
+  succeeded.
+  #+end_quote
+
+* Observed
+
+  =GitProvider::cleanup= discards the outcome of both removal steps for a
+  =git:worktree:…= token and for a =git:branch:…= token, then returns the
+  read-only-mount release result, which is =Ok(())= when the provider tracks no
+  read-only mount:
+
+  - =crates/ah-fs-snapshots/src/git.rs:2106@e6e2e741a2=: =let _ = remove_cmd.status();=
+    (=git worktree remove --force <path>=, stderr sent to =/dev/null=)
+  - =crates/ah-fs-snapshots/src/git.rs:2109@e6e2e741a2=: =let _ = std::fs::remove_dir_all(&worktree_path);=
+  - =crates/ah-fs-snapshots/src/git.rs:2121@e6e2e741a2=: =self.cleanup_readonly_mounts()=
+  - the =git:branch:= arm repeats the same three steps at
+    =crates/ah-fs-snapshots/src/git.rs:2146-2161@e6e2e741a2=.
+
+  =ah agent workspace cleanup= propagates only that result
+  (=crates/ah-cli/src/agent/workspace.rs:802-804@e6e2e741a2=,
+  =provider.cleanup(&self.cleanup_token)=), so it exits 0. The task manager's
+  =SessionWorkspaceCleanups::release=
+  (=crates/ah-core/src/session_workspace_cleanup.rs:248-268@e6e2e741a2=) treats
+  exit 0 as a successful removal and calls =discharge=
+  (=crates/ah-core/src/session_workspace_cleanup.rs:347-355@e6e2e741a2=), which
+  deletes the =session_workspace_cleanups= record. The worktree directory, and
+  its registration in the user's repository if =git worktree remove= failed,
+  survive with no record left for the startup reconciliation to retry, and the
+  log says ="Removed the session's workspace"= at info level instead of an
+  error.
+
+  Ways the removal fails while cleanup still succeeds: a file in the worktree
+  the user cannot delete (read-only directory left by a build, a file owned by
+  another uid written through a sandbox, a busy mount point under the
+  worktree), or =git= missing from =PATH= at cleanup time.
+
+  A second, related path: the cleanup derives the worktree path from the token
+  and the provider's cache root (=managed_worktree_path_from_token=, using
+  =GitProvider::new()='s =cache_dir_env_first()= root,
+  =crates/ah-fs-snapshots/src/git.rs:309-318@e6e2e741a2=), not from the
+  =--exec-path= the task manager passes
+  (=crates/ah-core/src/session_workspace_cleanup.rs:77-87@e6e2e741a2=). If the
+  cleaning process resolves a different cache root than the preparing one (for
+  example a daemon restarted with another =XDG_CACHE_HOME=), the removal
+  targets a path that does not exist, succeeds trivially, and the record is
+  deleted.
+
+* Reproduction / test idea
+
+  - Repository: agent-harbor. Entry point: =GitProvider::cleanup= (unit), and
+    =SessionWorkspaceCleanups::release= with the real =ah agent workspace
+    cleanup= (integration).
+  - Provocation: prepare a Git worktree workspace
+    (=prepare_writable_workspace= with =WorkingCopyMode::Worktree=), create a
+    subdirectory in it containing a file, =chmod 0555= the subdirectory, then
+    call =cleanup(token)=.
+  - Expected failing output today: =cleanup= returns =Ok(())= and the worktree
+    directory still exists (the assertion =!worktree_path.exists()= or
+    =cleanup(..).is_err()= fails). At the task-manager level, the
+    =session_workspace_cleanups= row is gone after =release= although the
+    directory is still on disk.
+  - Test home: =crates/ah-fs-snapshots/src/git.rs= tests (provider) and
+    =crates/ah-core= tests beside =session_workspace_cleanup.rs= (record
+    retention). Platform: Linux and macOS (not as root, which ignores the mode
+    bits).
+
+* Notes
+
+  The launch-owned path (=LaunchOwnedWorktreeSlot::remove_registered_with=,
+  =crates/ah-cli/src/agent/launch_wait.rs:798-832@e6e2e741a2=) handles an =Err=
+  from its removal closure, but a closure that goes through
+  =GitProvider::cleanup= never receives one, so its =Failed= branch is also
+  unreachable for this cause.
