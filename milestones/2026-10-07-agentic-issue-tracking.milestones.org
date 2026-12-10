@@ -161,7 +161,11 @@
   - Filesystem isolation of a fork in a CoW branch, because it is a different
     tree (M6).
   - The fork budget, =MAX_FORKS_PER_LAUNCH= (=crates/ah-cli/src/session_fork.rs:148=),
-    and the fix-now depth bound (M6, M7).
+    and the fix-now depth bound and total budget, both held by the daemon (M6,
+    M7).
+  - Fix-now's switch and bounds are user-scope only: scope admission and the
+    security-critical floor, applied by the daemon, so no repository, task
+    layer or agent environment can turn fix-now on (M3, M7).
   - The =TodoWrite= plugin's opt-in, Active Proxy's provider-original
     immutability, and no authority expansion (M10).
 
@@ -769,19 +773,30 @@
       and =backend= are required; =backend= has **no default**, because an
       unnamed backend is unconfigured and not "probably files"
     - [ ] Keys and their lowest meaningful layer, per the specification's table:
-      =default-tracker=, =guide-path= and every =tracker[]= key at repo scope;
-      =fix-now=, =fix-now-agent= and =max-fix-depth= at user scope, because they
-      are spend-and-concurrency preferences about this machine and this person.
-      Every key still resolves through the ordinary merge, so a higher layer
-      wins
+      =default-tracker=, =guide-path= and every =tracker[]= key at repo scope,
+      resolved through the ordinary merge, so a higher layer wins. The
+      =[issues.fix-now]= table (=enabled=, =agent=, =max-depth=,
+      =max-launches=, =max-spend-usd=) is **user-scope only**
+      (=specs/Agentic-Issue-Tracking.md= § "Fix-now is the user's to enable,
+      and only the user's", proposed 2026-12-10): declared in
+      =ah_config_types::key_scopes= as =host= with process input not admitted,
+      each key a =SecurityCriticalKey= in =ah_config_types::policy_floor=, and
+      folded with the user's file as the only layer that may widen. A value
+      from any other layer -- repo, repo-user, workspace file, a database
+      layer, the environment, =--config=, a flag -- is ignored with a report
+      line naming the key and the layer, never the value
     - [ ] Every flag that participates in the precedence chain is =Option<T>=
       with **no** Clap =default_value=, and its default is applied after the
       merge. The rule is already violated in the sibling surface
       (=crates/ah-cli/src/milestone.rs:37=, =crates/ah-cli/src/plan.rs:260=), so
       a repo-scope =milestones.dir= can never win; this section does not repeat
       it
-    - [ ] ENV spellings: =AH_ISSUES_FIX_NOW=, =AH_ISSUES_DEFAULT_TRACKER=, and
-      the rest by the same rule -- dashes to underscores, =AH_= prefix
+    - [ ] ENV spellings: =AH_ISSUES_DEFAULT_TRACKER=, and the rest by the same
+      rule -- dashes to underscores, =AH_= prefix -- except the
+      =[issues.fix-now]= table, which has no admitted ENV spelling. No reader
+      consults its flat environment key (=issues-fix-now-enabled=) in the
+      provenance, as =crates/ah-cli/src/layered_setting.rs= consults
+      =AH_PRIORITY=: a side read routes around the floor
     - [ ] =ah issue config check= prints the resolved =[[issues.tracker]]= set
       with each value's originating layer. This is the **only** way to tell a
       workspace that intended to configure filing from one that did not, until
@@ -813,13 +828,23 @@
     - =issues/2026-10-05-a-misspelled-configuration-key-is-silently-ignored= --
       the prerequisite defect, with the =schemars= flatten mechanism and the
       measured table.
+    - =crates/ah-config-types/src/key_scopes.rs= and
+      =crates/ah-config-types/src/policy_floor.rs= -- the scope declaration and
+      the floor the =[issues.fix-now]= table is put on. =narrow_layer= with
+      =data_source_layer_may_widen= is the model for the fold in which only the
+      user's file may widen; =apply_trusted_scopes_only_floor= is the shape
+      that is **not** enough, because it honours the environment, =--config=,
+      flags, the managed file and the database layers.
 
 *** Verification
     Catalog metadata: =@tag issues= and =@tag config= on every entry, with
     =@tag ah-cli= on the command entries, each on the cell's own doc comment.
     Specifications named here rather than in a directive:
-    =specs/Configuration.md= § "Configuration Layers and Precedence" and
-    § "Mapping Rules", and =specs/Agentic-Issue-Tracking.md= § "Configuration".
+    =specs/Configuration.md= § "Configuration Layers and Precedence",
+    § "Security-critical keys and the monotonic policy floor", § "Key scopes"
+    and § "Mapping Rules", and =specs/Agentic-Issue-Tracking.md=
+    § "Configuration" and § "Fix-now is the user's to enable, and only the
+    user's".
     Determinism: layers are written into temporary =AH_HOME= and repository
     directories; no entry reads the developer's own configuration.
 
@@ -833,13 +858,13 @@
       status: pending
       file: crates/ah-cli/src/config_commands.rs
 
-    - test_name: test_fix_now_resolves_from_the_user_layer_and_a_repo_layer_still_wins
-      description: issues.fix-now set at user scope resolves when nothing else sets it, a repo-scope value overrides it, and AH_ISSUES_FIX_NOW overrides both, with the originating layer reported correctly in each case. Fails if the key is read from one layer only, which is what assigning a lowest meaningful layer would become if the merge were bypassed -- a lowest layer is where setting it is meaningful, not where it is read
+    - test_name: test_fix_now_is_read_from_the_user_file_only_and_every_other_layer_is_ignored_with_a_report_line
+      description: issues.fix-now.enabled = true and issues.fix-now.max-launches = 64 written into the repo, repo-user, un-enrolled and enrolled workspace-file, DB workspace and DB repo layers, into AH_ISSUES_FIX_NOW_ENABLED and into a --config file resolve to the defaults (off, 8), each with one report line naming the key and the layer and never the value; the same two values in the user file resolve as written (the control), and a system-file enabled = false holds a user-file true off. Fails if any layer but the user file can turn fix-now on or raise a bound -- the 2026-12-10 finding, since under the ordinary merge repo (6), repo-user (4), the environment (3) and flags (1) all outrank the user scope (8). Mutation, run once and red: delete the issues.fix-now entry from KEY_SCOPES, and the repo-layer case turns fix-now on
       status: pending
       file: crates/config-core/tests/issues_config_precedence.rs
 
-    - test_name: test_an_unset_fix_now_flag_does_not_stomp_the_configured_value
-      description: With issues.fix-now true in configuration and no flag passed, the resolved value is true; with --no-fix-now it is false; with --fix-now against a configured false it is true. Fails if the flag carries a Clap default_value, which makes an absent flag indistinguishable from an explicit false -- the defect already shipped at crates/ah-cli/src/milestone.rs:37 and crates/ah-cli/src/plan.rs:260, where a repo-scope dir can never win
+    - test_name: test_the_fix_now_flags_can_decline_and_never_enable
+      description: With the user file enabling fix-now and no flag, the filing requests an attempt; with --no-fix-now it requests none; with the user file not enabling it, --fix-now requests nothing, the filing succeeds, and the command prints the ignored-input line naming --fix-now. Fails if --fix-now enables fix-now, which is the calling agent choosing to spend on the user's account, or if --no-fix-now is ignored, which takes away the one restraint any caller may apply. Mutation, run once and red: map --fix-now onto issues.fix-now.enabled as an ordinary flag layer
       status: pending
       file: crates/ah-cli/src/agent/issue.rs
 
@@ -884,8 +909,8 @@
 
 *** Deliverables
     - [ ] =ah agent issue new --title <TITLE> --area <PATH>... [--tracker <NAME>]
-      [--fix-now | --no-fix-now] [--status filed|open]=, every flag =Option<T>=
-      with no Clap default
+      [--no-fix-now] [--status filed|open]=, every flag =Option<T>= with no Clap
+      default. =--fix-now= is accepted and enables nothing (M7)
     - [ ] It writes the artifact in the =filed= state by default, prints the
       path, and exits. It does **not** investigate and does **not** publish an
       =issue.confirmed=: completing the investigation is what makes a finding
@@ -1235,8 +1260,14 @@
     attempt is not a lie.
 
 *** Deliverables
-    - [ ] =issues.fix-now= and =--fix-now= / =--no-fix-now=, =Option<bool>= with
-      no Clap default, so an unset flag does not stomp the configured value
+    - [ ] =issues.fix-now.enabled=, read by the **daemon** from the user's own
+      configuration file only (M3's floor), never by =ah agent issue new= from
+      its own environment, because an agent can set =AH_HOME=,
+      =XDG_CONFIG_HOME= or =AH_USER_CONFIG_LOCATION= for the commands it runs.
+      The filing command asks for an attempt through the session's endpoint, as
+      it reaches its fork, with a request that names the filed record and
+      nothing else (=deny_unknown_fields=). =--no-fix-now= declines one filing;
+      =--fix-now= is accepted and enables nothing
     - [ ] **Soft.** It tries. A refusal is a normal outcome, not an error; the
       issue stays filed and the command's exit status does not depend on whether
       a fix session launched
@@ -1344,15 +1375,30 @@
       nothing publishes a withdrawal, because the artifact is still there and
       the defect is still live; and no failure path deletes an issue file,
       because deletion is closure and a killed session has closed nothing
-    - [ ] =issues.max-fix-depth=, =Option<usize>=, defaulting to =8= after the
-      merge. The depth is incremented when a fix-now session is launched and
-      **inherited by that session**, and travels as a session attribute rather
-      than as a flag an agent can set -- a bound a caller can reset is not a
-      bound. A fresh session inherits no part of =MAX_FORKS_PER_LAUNCH=: it is a
-      new launch with its own counter at zero, which is why this bound exists at
-      all
+    - [ ] =issues.fix-now.max-depth=, =Option<usize>=, defaulting to =8= after
+      the merge, user-scope only. The daemon sets a fix session's depth to its
+      parent's plus one when it launches it, and the depth travels as a session
+      attribute rather than as a flag an agent can set -- a bound a caller can
+      reset is not a bound. A fresh session inherits no part of
+      =MAX_FORKS_PER_LAUNCH=: it is a new launch with its own counter at zero,
+      which is why this bound exists at all
     - [ ] The number is **borrowed, deliberately**, so there is one number to
       remember about how far an agent's self-directed fan-out can go
+    - [ ] **The fix-now budget** (=specs/Agentic-Issue-Tracking.md= § "The
+      fix-now budget", proposed 2026-12-10). Depth alone admitted 19,173,960
+      launches below one session at eight filings each. =issues.fix-now.max-launches=,
+      =Option<usize>=, defaulting to =8=, counts the fix sessions launched
+      below one **root session** at every depth combined; a fork and a fix
+      session inherit their session's root and are never roots. The daemon
+      holds the count in the root's record and checks and increments it in one
+      transaction before the launch; a unit is spent at admission and never
+      refunded, and the root, like the depth, is a session attribute no request
+      can name
+    - [ ] =issues.fix-now.max-spend-usd=, =Option<f64>=, unset by default. When
+      set, the daemon refuses a launch once the tree's reconciled spend (the
+      ledger of =specs/Spend-Circuit-Breakers.md=) reaches it, and launches a
+      fix session with a per-branch ceiling of what remains
+    - [ ] A session under a third-party grant gets no fix-now launch
     - [ ] Failure semantics are **not restated**. A fix-now session is an
       ordinary session and inherits =specs/Task-Resource-Management.md= and
       =specs/Agent-Session-Supervision.md= -- SS-2, a vanished session is not
@@ -1394,8 +1440,10 @@
     command and oracle entries, =@tag scenario-format= on the format entry and
     =@tag e2e= on the launch entry, each on the cell's own doc comment.
     Specifications named here rather than in a directive:
-    =specs/Agentic-Issue-Tracking.md= § "Fix-now", § "The capacity oracle" and
-    § "The Loop Bound", =specs/Task-Resource-Management.md=,
+    =specs/Agentic-Issue-Tracking.md= § "Fix-now", § "Fix-now is the user's to
+    enable, and only the user's", § "The capacity oracle", § "The Loop Bound"
+    and § "The fix-now budget", =specs/Spend-Circuit-Breakers.md=,
+    =specs/Task-Resource-Management.md=,
     =specs/Agent-Session-Supervision.md=, =specs/Scenario-Format.md= §§
     "Sections", "Test and Control Events" and "Assertions", and
     =docs/contributors/Designing-Automated-Tests.md= § "Mocking Third-Party
@@ -1459,9 +1507,24 @@
       file: crates/ah-cli/src/agent/issue.rs
 
     - test_name: test_the_fix_depth_is_inherited_by_the_launched_session_and_refused_at_eight
-      description: A fix-now session launched at depth 7 runs and carries depth 8 to its own session, and one at depth 8 is refused naming the bound; a request that sets its own depth is ignored. Fails if the depth rides the request, since a bound a caller can reset is not a bound -- and a fresh session inherits no part of MAX_FORKS_PER_LAUNCH, which is the whole reason this counter exists
+      description: A fix-now session launched at depth 7 runs and carries depth 8 to its own session, and one at depth 8 is refused naming the bound; a request that names its own depth is refused as an unknown field and launches nothing. Fails if the depth rides the request, since a bound a caller can reset is not a bound -- and a fresh session inherits no part of MAX_FORKS_PER_LAUNCH, which is the whole reason this counter exists
       status: pending
-      file: crates/ah-cli/src/agent/issue.rs
+      file: crates/ah-cli/tests/issue_fix_now.rs
+
+    - test_name: test_fix_now_enabled_by_a_repository_or_by_the_agents_environment_launches_nothing
+      description: In a session whose repository's .agents/config.toml enables fix-now with max-launches = 64, and whose agent runs ah agent issue new with AH_ISSUES_FIX_NOW_ENABLED=true, with --fix-now, and with AH_HOME, XDG_CONFIG_HOME or AH_USER_CONFIG_LOCATION naming a file the agent wrote that enables it, no fix session launches, the filing succeeds, and the output carries one report line per ignored input and the line "fix-now: not attempted (not enabled in the user's configuration)"; with the user's own file enabling it, the same filing launches one (the control). Fails if the decision is made from the in-session process's view of the configuration, which is the agent's to choose. Mutation, run once and red: resolve the table in ah agent issue new instead of in the daemon
+      status: pending
+      file: tests/e2e-tests/launcher-commands/tests/issue_fix_now_launch.rs
+
+    - test_name: test_the_fix_now_budget_is_shared_by_the_whole_tree_below_one_root_session
+      description: With max-launches at its default, eight fix sessions launch below one root session, spread across depths 1 to 3 and across two forks of the root, and the ninth request is refused naming the bound and the root, the issue filed and the exit status the filing's; two concurrent requests for the last unit launch exactly one session; a launch that fails to start still spends its unit; and a session a person starts afterwards is a new root with a fresh budget (the control). Fails if the budget is per session, which brings the exponential fan-out back through each fix session's own filings, or per fork, which brings it back through the forks. Mutation, run once and red: count launches per session instead of per root
+      status: pending
+      file: crates/ah-cli/tests/issue_fix_now.rs
+
+    - test_name: test_a_fix_now_spend_cap_refuses_the_next_launch_and_bounds_the_running_session
+      description: With max-spend-usd at 2.00 and the scenario's reconciled spend for the tree at 2.00, the next request is refused naming the cap; at 1.50 a session launches with a per-branch ceiling of 0.50 and is paused by budget when its spend reaches it, the issue left filed, not fixed; with the key unset neither happens (the control). Fails if the cap is checked only at launch, which lets one running session spend without bound. Mutation, run once and red: launch without the per-branch ceiling
+      status: pending
+      file: crates/ah-cli/tests/issue_fix_now.rs
 
     - test_name: test_a_killed_fix_session_leaves_filed_not_fixed
       description: A fix session that reaches in_progress and is then killed leaves the artifact in place, its qualifier naming a session id ah session report still resolves, and publishes no withdrawal. Fails if a failed fix deletes the issue, which is closure without a closure, or publishes a withdrawal, which hides a live defect from the one reader that cannot poll

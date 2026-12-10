@@ -1,10 +1,10 @@
 ---
 title: Agentic Issue Tracking
 status: Draft, Needs-Implementation
-last_updated: 2026-11-14
+last_updated: 2026-12-10
 ---
 
-<!-- cspell:words beads RunQuota unfiled Vivafolio -->
+<!-- cspell:words beads microdollars RunQuota unfiled Vivafolio -->
 
 # Agentic Issue Tracking
 
@@ -23,7 +23,8 @@ Four parts:
    filed here.
 3. **`ah agent issue new`** — the in-session filing command, with four
    configuration states, a fork that carries out the investigation, and an
-   optional fix-now attempt.
+   optional fix-now attempt, which only the user's own configuration can turn
+   on and which a total budget per session bounds.
 4. **Proxy interception of `TodoWrite`**, which classifies a TODO and rewrites a
    long-term one as a milestone edit or an issue.
 
@@ -183,7 +184,6 @@ win. **Every flag in this document is `Option<T>` with no Clap default.**
 [issues]
 default-tracker = "ah"
 guide-path = "docs/how-we-file-issues.md"
-fix-now = false
 
 [[issues.tracker]]
 name = "ah"
@@ -205,6 +205,17 @@ backend = "github"
 project = "owner/name"
 ```
 
+Fix-now is not in that file. A repository has no say over it (§ "Fix-now is the
+user's to enable, and only the user's"):
+
+```toml
+# ~/.config/agent-harbor/config.toml — user scope, the only layer that can turn
+# fix-now on or raise its bounds
+[issues.fix-now]
+enabled = true
+max-launches = 4
+```
+
 `[[issues.tracker]]` is an array of tables, like `[[server]]` and
 `[[fleet-followers]]`, because the configuration points at the **locations of
 the issue tracking repos** — plural, and § "Repository Policy" is why there is
@@ -218,25 +229,34 @@ to).
 The layer column names the **lowest** layer at which setting the key is
 meaningful, in the chain of `specs/Configuration.md` § "Configuration Layers and
 Precedence". Every key resolves through the ordinary merge, so a higher layer
-still wins.
+still wins — **except the `[issues.fix-now]` table**, which is user-scope only:
+no layer above or beside the user's own file can set it, and a value from one is
+ignored with a report line (§ "Fix-now is the user's to enable, and only the
+user's").
 
-| Key                        | Type                  | Lowest meaningful layer | Why there                                                                                                                         |
-| -------------------------- | --------------------- | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| `issues.default-tracker`   | `Option<String>`      | **Repo scope** (6)      | Names an entry of `[[issues.tracker]]`, which is repo-shaped. A user-scope value would name a tracker another repo does not have. |
-| `issues.guide-path`        | `Option<String>`      | **Repo scope** (6)      | The house guide is a file in the workspace (§ "The follow-house-guide state"). A path is meaningless outside the repo it is in.   |
-| `issues.fix-now`           | `Option<bool>`        | **User scope** (8)      | A spend-and-concurrency preference about **this machine and this person**, not about the repository. See § "Fix-now".             |
-| `issues.fix-now-agent`     | `Option<AgentChoice>` | **User scope** (8)      | Which agent the fresh fix session runs. Same reasoning, same type as `default-agents`.                                            |
-| `issues.tracker[].name`    | `String`, required    | **Repo scope** (6)      | The handle `default-tracker`, `--tracker` and `owns` resolution use.                                                              |
-| `issues.tracker[].backend` | enum, required        | **Repo scope** (6)      | `files` \| `beads` \| `github` \| `linear`. No default: an unnamed backend is **unconfigured**, not "probably files".             |
-| `issues.tracker[].repo`    | `Option<String>`      | **Repo scope** (6)      | Workspace-relative path to the repository that owns the tracker. Defaults to `.` after the merge, never in Clap.                  |
-| `issues.tracker[].dir`     | `Option<String>`      | **Repo scope** (6)      | `files` backend only. Defaults to `issues` after the merge. See the caveat below.                                                 |
-| `issues.tracker[].project` | `Option<String>`      | **Repo scope** (6)      | `github`/`linear`/`beads` backends: the remote project handle.                                                                    |
-| `issues.tracker[].owns`    | `Option<Vec<String>>` | **Repo scope** (6)      | Path globs this tracker owns, resolving § "Which tracker a filing goes to".                                                       |
-| `issues.max-fix-depth`     | `Option<usize>`       | **User scope** (8)      | The loop bound. Defaults to `8` after the merge. See § "The loop bound".                                                          |
+| Key                            | Type                  | Lowest meaningful layer | Why there                                                                                                                                                              |
+| ------------------------------ | --------------------- | ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `issues.default-tracker`       | `Option<String>`      | **Repo scope** (6)      | Names an entry of `[[issues.tracker]]`, which is repo-shaped. A user-scope value would name a tracker another repo does not have.                                      |
+| `issues.guide-path`            | `Option<String>`      | **Repo scope** (6)      | The house guide is a file in the workspace (§ "The follow-house-guide state"). A path is meaningless outside the repo it is in.                                        |
+| `issues.tracker[].name`        | `String`, required    | **Repo scope** (6)      | The handle `default-tracker`, `--tracker` and `owns` resolution use.                                                                                                   |
+| `issues.tracker[].backend`     | enum, required        | **Repo scope** (6)      | `files` \| `beads` \| `github` \| `linear`. No default: an unnamed backend is **unconfigured**, not "probably files".                                                  |
+| `issues.tracker[].repo`        | `Option<String>`      | **Repo scope** (6)      | Workspace-relative path to the repository that owns the tracker. Defaults to `.` after the merge, never in Clap.                                                       |
+| `issues.tracker[].dir`         | `Option<String>`      | **Repo scope** (6)      | `files` backend only. Defaults to `issues` after the merge. See the caveat below.                                                                                      |
+| `issues.tracker[].project`     | `Option<String>`      | **Repo scope** (6)      | `github`/`linear`/`beads` backends: the remote project handle.                                                                                                         |
+| `issues.tracker[].owns`        | `Option<Vec<String>>` | **Repo scope** (6)      | Path globs this tracker owns, resolving § "Which tracker a filing goes to".                                                                                            |
+| `issues.fix-now.enabled`       | `Option<bool>`        | **User scope only** (8) | Whether a filing may launch a fix session: spend and concurrency on **this machine, for this person**, not about the repository. Defaults to `false`. See § "Fix-now". |
+| `issues.fix-now.agent`         | `Option<AgentChoice>` | **User scope only** (8) | Which agent the fresh fix session runs. Same reasoning, same type as `default-agents`.                                                                                 |
+| `issues.fix-now.max-depth`     | `Option<usize>`       | **User scope only** (8) | The loop bound. Defaults to `8` after the merge. See § "The loop bound".                                                                                               |
+| `issues.fix-now.max-launches`  | `Option<usize>`       | **User scope only** (8) | The total budget: fix sessions launched below one root session. Defaults to `8`. See § "The fix-now budget".                                                           |
+| `issues.fix-now.max-spend-usd` | `Option<f64>`         | **User scope only** (8) | A spend cap over the same sessions. Unset by default. See § "The fix-now budget".                                                                                      |
 
 ENV spellings replace dashes with underscores and keep the `AH_` prefix:
-`AH_ISSUES_FIX_NOW`, `AH_ISSUES_DEFAULT_TRACKER`. Flags on
-`ah agent issue new`: `--tracker`, `--fix-now` / `--no-fix-now`.
+`AH_ISSUES_DEFAULT_TRACKER`, `AH_ISSUES_GUIDE_PATH`. The `[issues.fix-now]` table
+has **no** environment spelling and no configuration flag: a value from the
+environment, `--config` or the command line is ignored with a report line, as a
+repository's is. Flags on `ah agent issue new`: `--tracker`, and `--no-fix-now`,
+which declines fix-now for one filing and is not a configuration value
+(§ "Fix-now").
 
 **`issues.tracker[].dir` does not move the directory the substrate reads.**
 `issue.confirmed` resolves `issues/` from a constant —
@@ -275,10 +295,12 @@ security-relevant direction:
 § "Observed"
 
 The consequence for this document is direct and worth stating where a reader
-will configure from it: **`[issue]` instead of `[issues]`, or `fix_now` instead
-of `fix-now`, produces the unconfigured state with no diagnostic at all** — and
-the unconfigured state's error says "ask the developer", which is the wrong
-remedy for a typo. Until that issue is closed, `ah issue config check`
+will configure from it: **`[issue]` instead of `[issues]` produces the
+unconfigured state with no diagnostic at all** — and the unconfigured state's
+error says "ask the developer", which is the wrong remedy for a typo.
+`[issues.fix_now]` instead of `[issues.fix-now]` in the user's file leaves
+fix-now off just as silently: the safe direction, but the user who meant to turn
+it on is not told. Until that issue is closed, `ah issue config check`
 (**NOT IMPLEMENTED**) is the only way to tell a workspace that intended to
 configure filing from one that did not: it prints the resolved
 `[[issues.tracker]]` set with each value's originating layer, so a dropped
@@ -568,7 +590,7 @@ work it was actually doing.
 
 ```text
 ah agent issue new --title <TITLE> --area <PATH>... [--tracker <NAME>]
-                   [--fix-now | --no-fix-now] [--status filed|provisional|open]
+                   [--no-fix-now] [--status filed|provisional|open]
                    NOT IMPLEMENTED
 ```
 
@@ -813,6 +835,11 @@ needs to know which is which before relying on either.
   refuses the ninth fork.
 - Configuration resolution. An unconfigured workspace gets an error from the
   command, not a note in a prompt.
+- Fix-now's switch, its bounds and its budget. The daemon reads them from the
+  user's own configuration file, and holds the depth and the budget in its own
+  session records, so neither a repository, a task's layers nor the agent's
+  environment or flags can turn fix-now on or move a bound (§ "Fix-now is the
+  user's to enable, and only the user's", § "The fix-now budget").
 - Filesystem isolation. A fork in a CoW branch cannot reach the parent's tree,
   because it is a different tree.
 
@@ -836,10 +863,13 @@ change.
 **NOT IMPLEMENTED.** A policy that tries to fix the issue immediately after
 filing it.
 
-- **Both a configuration option and a CLI flag**: `issues.fix-now` and
-  `--fix-now` / `--no-fix-now` on `ah agent issue new`. The flag is
-  `Option<bool>` with no Clap default, so an unset flag does not stomp the
-  configured value.
+- **A user-scope setting, and a per-filing decline.** `issues.fix-now.enabled`
+  in the user's own configuration file turns it on, and nothing else can
+  (§ "Fix-now is the user's to enable, and only the user's"). `--no-fix-now` on
+  `ah agent issue new` declines it for one filing; a decline spends nothing, so
+  any caller may make one. `--fix-now`, the enabling flag of the 2026-11-14
+  text, is accepted so that a filing never fails on it, and it enables nothing:
+  with fix-now on it changes nothing, and otherwise it is reported as ignored.
 - **Soft.** It _tries_. A refusal is a normal outcome, not an error, and the
   issue stays filed. The command's exit status does not depend on whether a fix
   session launched.
@@ -857,6 +887,185 @@ that `## Expected` cite the document that decides the question and that `Area`
 name paths that exist. An issue whose `## Expected` reads "Not specified.
 Proposed:" is still fix-now eligible; one with no `## Evidence` is not, because
 a fresh session cannot reproduce it.
+
+### Fix-now is the user's to enable, and only the user's
+
+> **Status:** Proposed amendment, 2026-12-10, from a security review finding;
+> not yet approved. It changes the 2026-11-14 text in four places: the fix-now
+> keys move into an `[issues.fix-now]` table that is user-scope only;
+> `--fix-now` no longer enables; the daemon, not the filing command, decides;
+> and a total budget per root session joins the depth bound (§ "The fix-now
+> budget"). Nothing implements fix-now yet, so the renamed keys break no
+> configuration.
+
+**The finding.** As first written, fix-now's switch and its loop bound were
+ordinary configuration keys. The table above gave them a _lowest_ meaningful
+layer, the user scope, and resolved them through the ordinary merge, in which
+the repo-user, DB repo, repo and DB workspace layers, the environment,
+`--config` and the command line all outrank the user scope
+([Configuration Layers and Precedence](Configuration.md#configuration-layers-and-precedence)).
+So a cloned repository's `.agents/config.toml` could carry
+
+```toml
+[issues]
+fix-now = true
+max-fix-depth = 1000
+```
+
+and the calling agent could run `AH_ISSUES_FIX_NOW=1 ah agent issue new --fix-now …`.
+Either turned on spend-bearing launches the user never enabled, and raised the
+only bound on them. That bound was the second half of the finding: it limited
+depth and nothing else (§ "The fix-now budget").
+
+**The rule.** Every key of the `[issues.fix-now]` table (`enabled`, `agent`,
+`max-depth`, `max-launches`, `max-spend-usd`, and any key added to the table
+later, which the rule covers on the day it is added because the rule is the
+table's) is **user-scope only**:
+
+| Layer                                                                                                     | Its value of an `[issues.fix-now]` key                                                                                                                                         |
+| --------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| User scope: `~/.config/agent-harbor/config.toml`, or `$AH_HOME/config.toml`, as the **daemon** locates it | **Read.** The only layer that can turn fix-now on or raise a bound above its default.                                                                                          |
+| Managed and system files                                                                                  | **May only narrow**: turn fix-now off, or lower a bound below the user's value. A value that would turn it on or raise a bound is ignored, with a report line.                 |
+| Repo-user, DB repo, repo, DB workspace, the workspace file at any revision, DB team, DB org               | **Ignored, with a report line.** These are the layers a repository writes and the ones a task's resolution adds ([Per-task resolution](Configuration.md#per-task-resolution)). |
+| The environment, `--config`, the command line                                                             | **Ignored, with a report line.** Inside a session they are the calling agent's input.                                                                                          |
+
+**Why the user scope, and not "trusted scopes".** The floor's existing
+`TrustedScopesOnly` shape does not give this, for two measured reasons:
+
+1. It ignores only the **untrusted** tier: repo, repo-user, and a workspace file
+   that is not the enrolled revision (`Scope::trust_tier`,
+   `crates/config-core/src/provenance.rs`). The environment, `--config`, flags
+   and the managed file form the **invoking user's** tier, which
+   `apply_trusted_scopes_only_floor` honours
+   (`crates/ah-config-types/src/policy_floor.rs`), and the DB repo and DB
+   workspace layers count as configured, so they are honoured too.
+2. Inside a session the invoking user of `ah agent issue new` **is the agent**.
+   It can set any variable and pass any flag, and it can move the user file
+   itself: `AH_HOME`, `XDG_CONFIG_HOME` and `AH_USER_CONFIG_LOCATION` are its to
+   set for the commands it runs. The launch removes `AH_HOME` from the agent's
+   environment (`INTERNAL_ENV_VARS`, `crates/ah-cli/src/agent/start.rs`), which
+   stops the agent inheriting it and does not stop the agent setting it. A user
+   file found through a session's environment is whichever file the agent
+   named.
+
+So the rule is applied where the agent cannot reach it:
+
+- **The daemon decides, not the filing command.** `ah agent issue new` asks for
+  an attempt through the session's endpoint, the way it reaches its own fork:
+  one endpoint per launch, bound by the process that built the launch, outside
+  the sandbox (`crates/ah-cli/src/session_fork.rs`). The request names the filed
+  record and nothing else (no enablement, depth, root, budget or agent), and an
+  unknown field is refused, as the fork request refuses one
+  (`deny_unknown_fields`). The daemon resolves the table from its own
+  configuration, reads the depth and the budget from its own session records,
+  asks the capacity oracle, and launches or refuses.
+- **The mechanism is the security-critical floor's.** Each key of the table is
+  a `SecurityCriticalKey` in `ah_config_types::policy_floor` (`enabled` safe at
+  `false`; `max-depth`, `max-launches` and `max-spend-usd` stricter when
+  smaller; `agent` unordered, so read from the user's file alone), and the table
+  is declared in `ah_config_types::key_scopes` as a `host` key with process
+  input not admitted
+  ([Key scopes](Configuration.md#key-scopes-daemon-wide-and-task-scoped-keys)).
+  These are the declarations by which Configuration.md floors every other
+  security-critical key
+  ([monotonic policy floor](Configuration.md#security-critical-keys-and-the-monotonic-policy-floor)),
+  and by which the command-execution shell, `[sudo]` and the silence-detection
+  keys are being put on the floor. Scope admission removes every workspace,
+  database, environment, `--config` and flag value at load and reports it. The
+  floor then folds the user, managed and system values with the user's file as
+  the only layer that may widen: `narrow_layer` with a `may_widen` that admits
+  the user layer alone, the shape `data_source_layer_may_widen` gives the
+  data-source keys.
+- **No reader reads the table's environment spelling on the side.** The `AH_*`
+  overlay turns `AH_ISSUES_FIX_NOW_ENABLED` into a flat key,
+  `issues-fix-now-enabled` (`crates/config-core/src/env.rs`), which scope
+  admission never sees as part of the table. A reader that consulted it in the
+  provenance, as `crates/ah-cli/src/layered_setting.rs` consults `AH_PRIORITY`,
+  would route around the floor. None may.
+
+**The report line.** Each ignored value is reported once per process, naming the
+key and the layer and never the value, as a scope refusal is
+([Enforcement at load](Configuration.md#enforcement-at-load)):
+
+```text
+warning: issues.fix-now.enabled from the repo layer (.agents/config.toml) is
+         ignored: fix-now is set only in the user's own configuration
+```
+
+`ah agent issue new` prints the same line for each of its own ignored inputs
+(`--fix-now`, and any `AH_ISSUES_FIX_NOW_*` variable in its environment) and
+then the daemon's answer, as one line that is never an error and never changes
+the exit status:
+
+```text
+fix-now: not attempted (not enabled in the user's configuration)
+fix-now: not attempted (depth 8 of 8)
+fix-now: not attempted (budget: 8 of 8 launches below session <root-id> used)
+fix-now: not attempted (no capacity: host room unknown)
+fix-now: launched session <id> (depth 2; 3 of 8 launches below session <root-id> used)
+```
+
+`ah config --explain-security` and `ah issue config check` show, for every key
+of the table, the requested value, the layer that requested it and the
+effective value. None of these lines tells the reader how to write the setting
+into the user's file: that file is the one layer the agent must not choose.
+
+**Third-party grants.** A session under a third-party BYOS grant gets no fix-now
+launches. The daemon refuses its requests, and the `fix-now:` line says so: the
+user's switch is about the user's own sessions, not about sessions run under
+someone else's grant.
+
+#### Threats
+
+| Threat                                                                                                                     | 2026-11-14 text                                                                             | With this amendment                                                                                                                                                                                          |
+| -------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| A cloned repository's `.agents/config.toml` or `config.user.toml` turns fix-now on or raises a bound                       | Honoured: repo (6) and repo-user (4) outrank user (8)                                       | Ignored, with a report line                                                                                                                                                                                  |
+| A task's layers (the workspace file, the DB repo, workspace, team and org layers, the launch's `--config` and flags) do so | Honoured wherever they outrank the user scope                                               | Ignored, with a report line                                                                                                                                                                                  |
+| The calling agent sets `AH_ISSUES_FIX_NOW` (or any `AH_ISSUES_FIX_NOW_*`) or passes `--fix-now`                            | Honoured: the environment (3) and the command line (1) outrank every file                   | Ignored, with a report line; the request carries no enablement                                                                                                                                               |
+| The calling agent moves the user file (`AH_HOME`, `XDG_CONFIG_HOME`, `AH_USER_CONFIG_LOCATION`)                            | The filing command would read the agent's file as the user's                                | The daemon locates the user's file from its own environment                                                                                                                                                  |
+| A request claims a depth, a root or a budget                                                                               | The depth was a session attribute; no budget existed                                        | Refused as an unknown field; the daemon reads both from its records                                                                                                                                          |
+| Each fix session files again, so the fan-out compounds                                                                     | Only depth bounded it: 19,173,960 launches below one session at eight filings each, depth 8 | At most `max-launches` (default 8) below one root session, in total                                                                                                                                          |
+| An unsandboxed agent writes the user's file itself                                                                         | —                                                                                           | **Not closed by this section.** Every user-scope key is then the agent's; the Linux sandbox seals the user configuration read-only ([Local-Sandboxing-on-Linux.md](Sandboxing/Local-Sandboxing-on-Linux.md)) |
+| An agent launches sessions directly (a nested `ah <agent>`)                                                                | —                                                                                           | **Out of scope.** Not a fix-now launch; the launch path's own bounds apply                                                                                                                                   |
+
+#### Acceptance
+
+M3 and M7 of
+[`2026-10-07-agentic-issue-tracking.milestones.org`](../milestones/2026-10-07-agentic-issue-tracking.milestones.org)
+test these. Each names the control that must stay green and the mutation that
+must turn it red.
+
+1. **A non-user layer cannot turn fix-now on.** With `enabled = true` and
+   `max-launches = 64` in a repository's `.agents/config.toml` and
+   `config.user.toml`, an enrolled and an un-enrolled workspace file, the DB
+   repo and workspace layers, `AH_ISSUES_FIX_NOW_ENABLED`, a `--config` file,
+   and as `--fix-now`, no fix session launches, the effective values are the
+   defaults, and each value yields one report line naming the key and the
+   layer. _Control:_ the same values in the user's file launch one.
+   _Mutation:_ removing the table's `key_scopes` entry launches from the
+   repository case.
+2. **The agent cannot move the user file.** An agent-set `AH_HOME`,
+   `XDG_CONFIG_HOME` or `AH_USER_CONFIG_LOCATION` naming a file that enables
+   fix-now launches nothing. _Mutation:_ resolving the table in the filing
+   command instead of the daemon.
+3. **The administrator's files only narrow.** A managed or system value turns
+   fix-now off or lowers a bound, and cannot turn it on or raise one.
+   _Mutation:_ a `may_widen` that admits every trusted layer.
+4. **The budget is the tree's.** The ninth fix-now launch below one root
+   session is refused, whether the eight before it were at one depth or spread
+   across depths and forks, and two concurrent requests for the last unit
+   launch one session. _Mutation:_ counting per session instead of per root.
+5. **A spent unit stays spent.** A launch that fails to start, and a session
+   killed mid-flight, are not refunded. _Mutation:_ refunding on failure.
+6. **The spend cap bounds the running session too.** With `max-spend-usd` set,
+   a launch is refused once the tree's reconciled spend reaches it, and a
+   running fix session pauses at the remainder. _Mutation:_ checking the cap at
+   launch only.
+7. **Every refusal is soft.** Each refusal above leaves the issue filed, the
+   exit status the filing's, and one `fix-now:` line naming the reason.
+8. **The request carries nothing to reset.** A request naming an enablement, a
+   depth, a root, a budget or an agent is refused as an unknown field and
+   launches nothing.
 
 ### The capacity oracle
 
@@ -888,6 +1097,11 @@ which is the normal outcome of a soft flag. The cost of a wrong **yes** is a
 session launched onto a host that cannot run it, which fails in a way that costs
 another session's progress. Those are not symmetric, and fail-closed is the only
 defensible direction for a signal whose whole purpose is restraint.
+
+The oracle is not a bound on how many sessions fix-now launches. It answers
+whether this computer can run one more now, and a tree of fix sessions that
+waits for room is admitted again each time room returns. § "The fix-now budget"
+is that bound.
 
 ### Degrading to "filed, not fixed"
 
@@ -958,11 +1172,13 @@ That bound does not cover fix-now, because **a fresh session inherits no
 budget**. It is a new launch with a new endpoint and its own counter at zero. So
 fix-now needs a bound of its own.
 
-**A depth counter, refused at the same ceiling.** `ah agent issue new` carries an
-issue-filing depth, incremented when a fix-now session is launched and inherited
-by that session, and refuses to launch a fix-now session at depth 8. The
-configuration key is `issues.max-fix-depth`, `Option<usize>`, defaulting to `8`
-after the merge.
+**A depth counter, refused at the same ceiling.** Every session carries an
+issue-filing depth, zero for a session fix-now did not launch. The daemon sets a
+fix session's depth to its parent's plus one when it launches it, and refuses to
+launch a fix-now session from a session at depth 8. The configuration key is
+`issues.fix-now.max-depth`, `Option<usize>`, defaulting to `8` after the merge,
+and user-scope only like the rest of its table (§ "Fix-now is the user's to
+enable, and only the user's").
 
 **The same number, deliberately.** Eight is not re-derived from fix-now's own
 economics; it is borrowed so that there is **one number to remember** about how
@@ -974,6 +1190,71 @@ bounding — transfers without change.
 The depth travels as a session attribute, not as a flag an agent can set, for
 the same reason the fork counter lives in the endpoint rather than in the
 request: a bound a caller can reset is not a bound.
+
+### The fix-now budget
+
+> **Status:** Proposed amendment, 2026-12-10, with § "Fix-now is the user's to
+> enable, and only the user's"; not yet approved.
+
+**Depth bounds the length of a chain, not its width.** A session that files `k`
+issues may launch `k` fix sessions, each of which may file `k` more, so the tree
+below one session holds up to `k + k² + … + k^D` launches at depth bound `D`.
+The fork budget bounds a session's forks, not its filings, so nothing holds `k`
+even to eight. At `k = 8` and the default `D = 8` that is `(8⁹ − 8) / 7` =
+19,173,960 fix sessions, all launched on the user's account. The capacity oracle does not bound it either
+(§ "The capacity oracle"), and neither does the host:
+[`Fleet-Capacity.md`](Fleet-Capacity.md#signal-1-host-room) has no session cap.
+
+**So a total budget joins the depth bound.** Every fix-now launch draws from one
+budget that belongs to the tree's **root session**: the session at the top, which
+a person, a schedule or a manager started. A fork and a fix session inherit the
+root of the session they came from, and neither is ever a root; otherwise a fork
+would bring a fresh budget, and the fan-out would return through the forks.
+
+| Key                            | Type            | Default | What it bounds                                                        |
+| ------------------------------ | --------------- | ------- | --------------------------------------------------------------------- |
+| `issues.fix-now.max-launches`  | `Option<usize>` | `8`     | Fix sessions launched below one root session, at every depth combined |
+| `issues.fix-now.max-spend-usd` | `Option<f64>`   | unset   | The reconciled spend of those sessions, in US dollars                 |
+
+**Eight launches: the same number again.** It keeps one number to remember
+(§ "The loop bound"). Honest use files a few issues in a session and fixes them,
+which eight covers; a loop stops at eight sessions instead of at millions. With
+both defaults the depth bound is no longer the one that stops a tree, since eight
+launches cannot build a chain deeper than eight. It stays for a user who raises
+`max-launches`.
+
+**The spend cap is opt-in, and the default says so.** A default dollar cap would
+bring the spend ledger's `unpriced_model_policy` with it, whose default refuses
+every turn of a model the price table does not know
+([Spend-Circuit-Breakers.md](Spend-Circuit-Breakers.md#layered-precedence-and-monotonic-tightening)),
+so it would make fix-now fail outright on such a model rather than bound it. The
+launch count is the bound every tree has. A user who also wants a money bound
+sets `max-spend-usd`; it is normalised to integer microdollars and counted by the
+spend ledger under that specification's accounting rules
+(`subscription_accounting` included). When it is set, the daemon refuses a launch
+once the tree's reconciled spend reaches it, and launches a fix session with a
+per-branch ceiling of what remains, so one session cannot overshoot it. A
+session that reaches its ceiling is paused by budget (`SessionStatus::PausedByBudget`),
+and the issue stays filed, not fixed.
+
+**Where the budget lives, and why it cannot be reset:**
+
+- The daemon holds the count in the root session's record, and checks and
+  increments it **in one transaction, before** the launch. Two filings racing for
+  the last unit launch one session.
+- A unit is spent at admission, not at success. A launch that fails to start, and
+  a session killed mid-flight, are not refunded: a refund would let a launch that
+  keeps failing retry without bound.
+- The root travels as a session attribute the daemon sets when it launches the
+  fix session, as the depth does. No request field, flag or environment variable
+  names it.
+- The budget is per root session, not per day. A new session a person starts is a
+  new root with a fresh budget; a ceiling across sessions is what the ordinary
+  `[spend]` caps are for.
+
+**An exhausted budget is the ordinary soft outcome.** Like a **no** from the
+capacity oracle, it leaves the issue filed and the command successful
+(§ "Degrading to 'filed, not fixed'"), and the `fix-now:` line names the bound.
 
 ## Proxy Interception of `TodoWrite`
 
@@ -1077,7 +1358,10 @@ acceptable error is the false negative.
 - [`Agent-Notification-Channel.md`](Agent-Notification-Channel.md) —
   `issue.confirmed`, the pointer-not-prose rule, and the final report.
 - [`Configuration.md`](Configuration.md) — layer precedence and the mapping
-  rules the `[issues]` section follows.
+  rules the `[issues]` section follows, and the security-critical floor and key
+  scopes the `[issues.fix-now]` table is put on.
+- [`Spend-Circuit-Breakers.md`](Spend-Circuit-Breakers.md) — the spend ledger
+  the optional fix-now spend cap is counted by.
 - [`Task-Resource-Management.md`](Task-Resource-Management.md) and
   [`Agent-Session-Supervision.md`](Agent-Session-Supervision.md) — failure
   semantics for a fix-now session.
