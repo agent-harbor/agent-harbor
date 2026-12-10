@@ -1096,10 +1096,14 @@ pub mod guarded {
     }
 
     /// `POST /api/v1/sessions/{id}/prompt`: [`ActKind::Prompt`].
+    // Each argument is an axum extractor the route needs; the session
+    // principal is the eighth (ANC-AREQ7, a session as the sender).
+    #[allow(clippy::too_many_arguments)]
     pub async fn prompt_session(
         Extension(tenant_ctx): Extension<TenantContext>,
         Extension(principal): Extension<RequestPrincipal>,
         manager: Option<Extension<ManagerCaller>>,
+        data_principal: Option<Extension<crate::data_auth::DataPrincipal>>,
         State(state): State<AppState>,
         Path(session_id): Path<String>,
         headers: HeaderMap,
@@ -1110,6 +1114,7 @@ pub mod guarded {
         let send = sessions::prompt_session(
             Extension(tenant_ctx),
             Extension(principal),
+            data_principal,
             State(state.clone()),
             Path(session_id.clone()),
             Json(payload),

@@ -883,12 +883,20 @@ pub struct ParticipantOrigin {
     /// The peer session id, for a `PeerAgent` sender.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_session_id: Option<String>,
+    /// The host the server records for the peer session, for a `PeerAgent`
+    /// sender the server authenticated as a session (ANC-AREQ7); named in its
+    /// tag line. `None` when the server records none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_host: Option<String>,
 }
 
 impl ParticipantOrigin {
     /// True when no provenance detail is set (the common owner case).
     pub fn is_empty(&self) -> bool {
-        self.channel.is_none() && self.platform_handle.is_none() && self.peer_session_id.is_none()
+        self.channel.is_none()
+            && self.platform_handle.is_none()
+            && self.peer_session_id.is_none()
+            && self.peer_host.is_none()
     }
 }
 
@@ -970,6 +978,13 @@ impl Participant {
     /// sanitized (control characters and header-breaking `]` / newlines removed)
     /// so a hostile display name cannot break framing.
     pub fn attribution_header(&self) -> String {
+        // Another agent's message is tagged in the fleet tooling's style, so
+        // a turn it starts is never read as the operator's own
+        // (`specs/Agent-Notification-Channel.md` ANC-AREQ7, "The fallback
+        // mimics the fleet tooling").
+        if self.kind == ParticipantKind::PeerAgent {
+            return agent_message_tag(&self.display_name, self.origin.peer_host.as_deref());
+        }
         let name = sanitize_inline(&self.display_name);
         match self.role_label() {
             Some(role) => format!("[from: {name} ({role})]"),
@@ -1002,6 +1017,52 @@ guessing.";
 
 /// Collapse a display name / label to a single safe inline token: strip control
 /// characters and the delimiter characters (`]`, `<`, `>`, newlines) that could
+/// The first line of a typed message from another agent (ANC-AREQ7):
+/// `[agent message from <session name> (<host>) via Agent Harbor, not typed by
+/// the operator]`. `host` is the server's record of the sending session, and
+/// `(host not reported)` without one. Both names are reduced to
+/// [`tag_identifier`] characters, so neither can close the tag or start a
+/// line.
+pub fn agent_message_tag(session_name: &str, host: Option<&str>) -> String {
+    let host = host.map_or_else(|| "host not reported".to_string(), tag_identifier);
+    format!(
+        "[{AGENT_MESSAGE_TAG_OPENING} {} ({host}) via Agent Harbor, not typed by the operator]",
+        tag_identifier(session_name)
+    )
+}
+
+/// The tag opening an agent's message where no Agent Harbor server
+/// authenticated the sender: the sending client's claim, worded as one
+/// (ANC-AREQ7, option (ii)). `host` is `None` or blank when not reported.
+pub fn agent_message_claim_tag(session: &str, host: Option<&str>) -> String {
+    let host = host
+        .filter(|host| !host.trim().is_empty())
+        .map_or_else(|| "host not reported".to_string(), tag_identifier);
+    format!(
+        "[{AGENT_MESSAGE_TAG_OPENING} {} ({host}), as the sending client says; not typed by \
+         the operator]",
+        tag_identifier(session)
+    )
+}
+
+/// The words every agent message tag opens with, after its `[`.
+pub const AGENT_MESSAGE_TAG_OPENING: &str = "agent message from";
+
+/// `name` as a tag names it: letters, digits, `.`, `_`, `-` and spaces kept,
+/// every other character replaced with `_` (ANC-AREQ7).
+pub fn tag_identifier(name: &str) -> String {
+    name.trim()
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
 /// break a host-generated header or envelope tag.
 fn sanitize_inline(s: &str) -> String {
     s.chars()
@@ -1046,23 +1107,24 @@ pub fn escape_participant_framing(body: &str) -> String {
         out = out.replace(&format!("</{tag}>"), &format!("&lt;/{tag}&gt;"));
         out = out.replace(&format!("<{tag}"), &format!("&lt;{tag}"));
     }
-    // Attribution-header lookalikes: neutralize any `[from:` token (case
-    // insensitive) so a body line can never be mistaken for a host header.
-    neutralize_from_token(&out)
+    // Attribution-header lookalikes: neutralize any `[from:` token, and any
+    // agent message tag (case insensitive), so a body line can never be
+    // mistaken for a host header.
+    neutralize_token(&neutralize_token(&out, "[from:"), "[agent message")
 }
 
-/// Replace every case-insensitive `[from:` token with a neutralized, auditable
-/// form (`&#91;from:`) so it cannot be read as a host-generated attribution
-/// header.
-fn neutralize_from_token(s: &str) -> String {
-    const NEEDLE: &str = "[from:";
+/// Replace every case-insensitive `needle` (an ASCII token opening with `[`)
+/// with a neutralized, auditable form (`&#91;` and the rest of the token), so
+/// it cannot be read as a host-generated header.
+fn neutralize_token(s: &str, needle: &str) -> String {
     let lower = s.to_ascii_lowercase();
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
     while i < s.len() {
-        if lower[i..].starts_with(NEEDLE) {
-            out.push_str("&#91;from:");
-            i += NEEDLE.len();
+        if lower[i..].starts_with(needle) {
+            out.push_str("&#91;");
+            out.push_str(&s[i + 1..i + needle.len()]);
+            i += needle.len();
         } else {
             let ch = s[i..].chars().next().expect("i is a char boundary");
             out.push(ch);
@@ -1124,7 +1186,11 @@ pub fn attributed_message_body(framed: &str) -> &str {
     while let Some(line_end) = rest.find('\n') {
         let line = &rest[..line_end];
         rest = &rest[line_end + 1..];
-        if line.starts_with("[from: ") && line.ends_with(']') {
+        let agent_tag = line
+            .strip_prefix('[')
+            .is_some_and(|tag| tag.starts_with(AGENT_MESSAGE_TAG_OPENING))
+            && line.ends_with("not typed by the operator]");
+        if (line.starts_with("[from: ") && line.ends_with(']')) || agent_tag {
             body = rest;
         }
     }
@@ -7041,6 +7107,7 @@ impl SessionParticipantEvent {
                 channel: opt(&self.origin_channel),
                 platform_handle: opt(&self.origin_platform_handle),
                 peer_session_id: opt(&self.origin_peer_session_id),
+                peer_host: None,
             },
         }
     }

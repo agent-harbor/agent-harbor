@@ -63,7 +63,8 @@ Operator decisions of 2026-11-04 and 2026-11-05, approved 2026-11-05
 attach-viewer parts approved 2026-11-17; and of 2026-11-19, refined
 2026-11-21 (SVSB-AREQ14, implemented); and of 2026-12-02 (SVSB-AREQ15 to
 SVSB-AREQ18, and SVSB-AREQ7 and SVSB-AREQ14 amended by them); and of
-2026-12-04 (SVSB-AREQ19). SVSB-AREQ13 is
+2026-12-04 (SVSB-AREQ19); and of 2026-12-09 (SVSB-AREQ20, amending
+SVSB-AREQ14). SVSB-AREQ13 is
 still proposed; its widget is live in the live recorder and the post-record
 viewer (the replay viewer is given no port that configures a tool yet).
 
@@ -75,7 +76,7 @@ viewer (the replay viewer is given no port that configures a tool yet).
 > consistent workflows and terminology, so feel free to align the design of
 > the TUI to the latest changes to the WebUI." The Agent Activity view and the
 > agent's native TUI show the same row, from the same template and
-> SVSB-AREQ14 groups. Its leader caption `<leader> then key` is shown in both,
+> SVSB-AREQ14 groups. Its leader caption (`Ctrl+6 then`, SVSB-AREQ20) is shown in both,
 > and only the switch affordance's destination differs. Where this document's
 > per-view templates or "Shown when" rules differ between the two, they are to
 > be aligned to this rule. The TUI follows the WebUI's workflows and terms:
@@ -355,7 +356,7 @@ in the replay viewer, and the inbox widgets are built but not yet wired to a
 live inbox source (see the inbox note below).
 
 The operator, 2026-12-02: the left edge has the leader caption
-`Ctrl+6 then key`, followed at once by the leader keys (`n New conversation`,
+(`Ctrl+6 then` since SVSB-AREQ20), followed at once by the leader keys (`n New conversation`,
 `? All shortcuts`), then the contextual shortcut keys appended to that left
 section; there is no centre column, and the indicators move to the right
 edge. It mirrors the WebUI's status bar in its terms and its indicator order
@@ -363,13 +364,14 @@ edge. It mirrors the WebUI's status bar in its terms and its indicator order
 _Why_: the caption explains the keys after it only when it comes before them,
 and the row reads left to right as one list of commands, then the session's
 figures. _Observed_: at 80, 120 and 200 columns the native live recorder's row
-starts, after its gutter, with `Ctrl+6 then key` (or `Ctrl+6 …`), its
+starts, after its gutter, with `Ctrl+6 then` (or `Ctrl+6 …`), its
 indicators end at the right gutter, and nothing is centred.
 
 - **Two groups.** The default templates have one spacer. The widgets before it
   are left-aligned, the ones after it right-aligned.
 - **Left (the leader caption, then the shortcuts)**, in order:
-  - `leader`: the leader caption, `<leader> then key`, first;
+  - `leader`: the leader key, `<leader>`, first, followed by the template's
+    text `then` (SVSB-AREQ20);
   - the global leader commands: `new` (`<key> New conversation`) and `help`
     (`<key> All shortcuts`);
   - the global shortcuts that need no leader: `inbox` (the bell with its
@@ -379,7 +381,8 @@ indicators end at the right gutter, and nothing is centred.
     extension contributes as contextual.
 
   `leader`, `switch` and `acp` are docked: two spaces separate them from
-  their neighbors instead of `•`.
+  their neighbors instead of `•`. A widget followed by template text is set
+  off from the next widget by one space (SVSB-AREQ20).
 
 - **Right (indicators)**, in the WebUI's order: `model`, `cost` and
   `cost-rate`, `context`, `halts`, `changes`, then `shared`. The runway is not
@@ -405,13 +408,15 @@ indicators end at the right gutter, and nothing is centred.
     (`n New conversation`, `? All shortcuts`, `t Shell`).
   - Keys that need no leader are written whole (`Alt+] Next in inbox`,
     `F4 Switch to Claude TUI`).
-  - The leftmost item is the leader caption, `<leader> then key` (for example
-    `Ctrl+6 then key`; compact `<leader> …`). It is shown while any leader
-    command is shown, and it drops after all of them. The wording is the
-    default; the operator may revise.
+  - The leftmost item is the leader caption: the `{leader}` widget, which
+    shows the leader key alone (`Ctrl+6`), and the default template's text
+    `then` after it (SVSB-AREQ20): `Ctrl+6 then`, compact `Ctrl+6 …`. It is
+    shown while any leader command is shown, and it drops after all of
+    them. The wording is the default template's; a user's template may
+    write other text.
   - Example, with an inbox source (not yet live, above) and workspace
     tools:
-    `Ctrl+6 then key  n New conversation • ? All shortcuts • 🔔 3 • Alt+] Next in inbox • t Shell • e Editor  F4 Switch to Claude TUI     opus-4 • $3.12 • $4.20/h • 45% ctx`
+    `Ctrl+6 then n New conversation • ? All shortcuts • 🔔 3 • Alt+] Next in inbox • t Shell • e Editor  F4 Switch to Claude TUI     opus-4 • $3.12 • $4.20/h • 45% ctx`
   - Clicking a label runs its command, whether or not it needs the leader:
     a click never needs the leader. Clicking the caption enters leader mode,
     as before (operator: "all commands are still executable by clicking in
@@ -597,6 +602,56 @@ per-category counts? … the popup I described should work both for the TUI
 session view and the WebUI." _Observed_: on 2026-12-04 the indicator showed
 only `N halts prevented`, and a click opened the analytics view.
 
+<a id="svsb-areq20"></a>
+
+### SVSB-AREQ20: The leader is a widget, and `then` is template text
+
+The operator, 2026-12-09: "In the default status bar template, the leader key
+should exist as an entry, but the 'then key' should be part of the template.
+In the default template, we should say just 'then'. This will result in a
+status bar reading '{leader} then {other shortcuts}'". It amends SVSB-AREQ14,
+[Layout](#layout), the segment table's Leader caption row and the template
+grammar of [Configuration](#configuration). ☐ Planned: milestone M17 of the
+status-row plan.
+
+- **The `{leader}` widget shows the leader key alone**: `Ctrl+6`, or
+  `Ctrl+Shift+6` where the host delivers only that (LRK-AREQ2). It has one
+  form. _Why_: the words around the key are the template's, so a user can
+  reword them without a new widget.
+- **A template may write text between its entries.** The three default
+  templates begin `{leader:5} then {new:20} {help:40} …` ([Layout](#layout)),
+  so the row reads `Ctrl+6 then n New conversation • ? All shortcuts …`.
+  _Why_: the operator's decision above.
+- **Text belongs to the entry before it.** It is drawn after that widget,
+  one space from it, in the muted color, and is shown only while the widget
+  is: when the widget is not shown at the moment, is meaningless in the view
+  (`{leader}` in the post-record viewer), or gives up its space when the row
+  is too narrow (the leader with the last leader command), its text goes
+  with it. A click on it does what a click on the end of its widget does
+  (on `then`, leader mode). _Why_: a phrase such as `Ctrl+6 then` only makes
+  sense whole, and the drop rules stay those of widgets.
+- **One space after text.** A widget followed by text is set off from the
+  next widget by one space, not by `•` nor a docked widget's two spaces.
+  _Why_: the text reads on into the next widget, as `then` does.
+- **Text is written as words.** The text between two entries is trimmed,
+  and each run of whitespace in it is one space; text that is only
+  whitespace is none. _Why_: the template's spacing lays out the TOML, not
+  the row.
+- **Text has a compact form, `…`.** It is the row's first shortening step
+  ([When the row is too narrow](#when-the-row-is-too-narrow)), so
+  `Ctrl+6 then` becomes `Ctrl+6 …`, the leader caption's compact form as
+  before. _Why_: the row keeps the room the compact caption gave it, and
+  gives up no widget it kept before this decision.
+- **`{{` and `}}` write a brace.** A `}` that is not doubled, and text
+  before a template's first entry or right after a `{spacer}`, are
+  configuration errors. _Why_: the usual escape of brace templates (Rust's
+  and Python's format strings); text with no widget before it would have
+  nothing to be shown and dropped with.
+
+_Observed_: on 2026-12-09 the leader caption was one widget, `Ctrl+6 then
+key` (compact `Ctrl+6 …`), and text outside braces in a template was an
+error.
+
 ## Segments
 
 | Segment             | Full label                                   | Compact label                        | Shown when                                                                                                                                                                                        | Click / key                                                                                                                                                                | Meaning                                                                                                                               |
@@ -618,7 +673,7 @@ only `N halts prevented`, and a click opened the analytics view.
 | Tools               | `t Shell  g Changes  e Editor`               | `t g e`; keyless: none (as built)    | while at least one workspace tool is configured (SVSB-AREQ13: configured in the live recorder and the post-record viewer; the replay viewer has none yet)                                         | a chip opens or focuses its tool, as its `keys:open-workspace-*` key does                                                                                                  | [TUI-PRD.md § Task Window](TUI-PRD.md#task-window-and-workspace-tools)                                                                |
 | Switch affordance   | `<key> Switch to <destination> TUI`          | `<destination> TUI`                  | the session has a native view, except in the native live recorder (SVSB-AREQ4)                                                                                                                    | flips views                                                                                                                                                                | [ah-agent-record.md §6.0.2](ah-agent-record.md#602-runtime-ui-switch-native-tui--agent-activity)                                      |
 | ACP label           | `<agent> (ACP)`                              | same                                 | a structured-only ACP session                                                                                                                                                                     | none (passive)                                                                                                                                                             | [ah-agent-record.md §6.0.2](ah-agent-record.md#602-runtime-ui-switch-native-tui--agent-activity)                                      |
-| Leader caption      | `<leader> then key`                          | `<leader> …`                         | native live recorder (LRK-AREQ5); `.ahr` replay viewer (LRK-AREQ9); while any leader command is shown                                                                                             | enters leader mode                                                                                                                                                         | [ah-agent-record.md §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder)                         |
+| Leader caption      | `<leader>` and its text, `Ctrl+6 then`       | `<leader>` and `…`                   | native live recorder (LRK-AREQ5); `.ahr` replay viewer (LRK-AREQ9); while any leader command is shown                                                                                             | enters leader mode                                                                                                                                                         | [ah-agent-record.md §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder)                         |
 | Version             | `Agent Harbor <version>`                     | `<version>`                          | leader mode is active (SVSB-AREQ12): the leader-mode row's right end                                                                                                                              | opens the [version popup](#version-popup); `keys:show-version-popup`                                                                                                       | [The version item](#the-version-item)                                                                                                 |
 
 The rows list the global shortcuts, the indicators (model · spend · context
@@ -684,8 +739,9 @@ Label details:
   place. The durations are the account limits page's (`1h40m`, `2h`, `<1m`).
 - **Leader caption.** `<leader>` is the key the operator types: `Ctrl+6`, or
   `Ctrl+Shift+6` in hosts that deliver only the shifted form (LRK-AREQ2).
-  `<leader> then key` says that the post-leader key shown before a label is
-  typed after the leader. It is the row's leftmost item (SVSB-AREQ14), shown
+  The `{leader}` widget shows it alone; the default template's text after
+  it, `then`, says that the post-leader key shown before a label is typed
+  after the leader (SVSB-AREQ20). It is the row's leftmost item (SVSB-AREQ14), shown
   while any leader command is shown, and it drops after all of them. Clicking
   it enters leader mode.
 - **Version.** It is an item of the leader-mode row, not of the ordinary row,
@@ -706,7 +762,9 @@ three groups: the widgets before the first are left-aligned, those between the
 two are centred in the free room between the other two groups, and those
 after the second are right-aligned. A template with no `{spacer}` has only
 the left group. Adjacent widgets in a group are separated by `•` (docked
-widgets: `switch`, `acp`, `leader`, by two spaces). Each spacer is at least two
+widgets: `switch`, `acp`, `leader`, by two spaces; a widget followed by
+template text, by one space, SVSB-AREQ20). Template text is drawn after the
+widget before it, one space from it, and only while that widget is shown. Each spacer is at least two
 columns wide, so the groups never read as one. A widget that is not shown at
 the moment (the segment table's "Shown when", and SVSB-AREQ16) takes no space
 and no separator. The relay notice is not a template widget: it always takes
@@ -722,11 +780,11 @@ the shared badge on the right. Each entry carries its default priority
 (SVSB-AREQ15, [When the row is too narrow](#when-the-row-is-too-narrow)). No
 default template names `{runway}` (SVSB-AREQ17).
 
-| View                      | Default template                                                                                                                                                                   |
-| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Native live recorder      | `{leader:5} {new:20} {help:40} {inbox:95} {next:90} {tools:10} {switch:35} {spacer} {model:75} {cost:80} {cost-rate:50} {context:85} {halts:70} {changes:65} {shared:60}`          |
-| Native post-record viewer | `{leader:5} {help:40} {tools:10} {switch:35} {spacer} {model:75} {cost:80} {cost-rate:50} {context:85} {halts:70} {changes:65} {shared:60}`                                        |
-| Agent Activity view       | `{leader:5} {new:20} {help:40} {inbox:95} {next:90} {tools:10} {switch:35} {acp:30} {spacer} {model:75} {cost:80} {cost-rate:50} {context:85} {halts:70} {changes:65} {shared:60}` |
+| View                      | Default template                                                                                                                                                                        |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Native live recorder      | `{leader:5} then {new:20} {help:40} {inbox:95} {next:90} {tools:10} {switch:35} {spacer} {model:75} {cost:80} {cost-rate:50} {context:85} {halts:70} {changes:65} {shared:60}`          |
+| Native post-record viewer | `{leader:5} then {help:40} {tools:10} {switch:35} {spacer} {model:75} {cost:80} {cost-rate:50} {context:85} {halts:70} {changes:65} {shared:60}`                                        |
+| Agent Activity view       | `{leader:5} then {new:20} {help:40} {inbox:95} {next:90} {tools:10} {switch:35} {acp:30} {spacer} {model:75} {cost:80} {cost-rate:50} {context:85} {halts:70} {changes:65} {shared:60}` |
 
 `{tools}` and `{shared}` are in every template; `{shared}` renders nothing
 yet, and `{tools}` nothing while no workspace tool is configured
@@ -742,7 +800,7 @@ item. I don't want to have the status bar items be reshuffled too much when
 changing modes". When it is built:
 
 - every default template gains `{gui-style:40}` right after `{help:40}`
-  (`{leader:5} {new:20} {help:40} {gui-style:40} …`);
+  (`{leader:5} then {new:20} {help:40} {gui-style:40} …`);
 - the widget is drawn only in the Agent Activity view (the Agent Harbor
   TUI), never in the native views, which show the third-party agent's own
   TUI;
@@ -762,15 +820,15 @@ and the `terminal` and `editor` tools configured (neither is live yet:
 [SVSB-AREQ14](#svsb-areq14), [SVSB-AREQ13](#svsb-areq13)), 200 columns:
 
 ```text
-  Ctrl+6 then key  n New conversation • ? All shortcuts • 🔔 3 • Alt+] Next in inbox • t Shell  e Editor                                        opus-4 • $3.12 • $4.20/h • 34% ctx • 0 halts prevented
+  Ctrl+6 then n New conversation • ? All shortcuts • 🔔 3 • Alt+] Next in inbox • t Shell  e Editor                                             opus-4 • $3.12 • $4.20/h • 34% ctx • 0 halts prevented
 ```
 
-The same row at 120 columns: the caption, the halts label and the tools
-widget take their compact forms, then the tools widget (priority 10) and New
+The same row at 120 columns: the leader's text `then`, the halts label and
+the tools widget take their compact forms, then the tools widget (priority 10) and New
 conversation (20) drop ([When the row is too narrow](#when-the-row-is-too-narrow)):
 
 ```text
-  Ctrl+6 …  ? All shortcuts • 🔔 3 • Alt+] Next in inbox                  opus-4 • $3.12 • $4.20/h • 34% ctx • 0 halts
+  Ctrl+6 … ? All shortcuts • 🔔 3 • Alt+] Next in inbox                   opus-4 • $3.12 • $4.20/h • 34% ctx • 0 halts
 ```
 
 At 80 columns All shortcuts (40) drops too, and with it the caption, the last
@@ -787,11 +845,10 @@ Native post-record viewer with snapshots, 160 columns:
 ```
 
 Agent Activity view of the live recorder, with an inbox source (not yet live,
-[SVSB-AREQ14](#svsb-areq14)), 160 columns, where the caption takes its compact
-form:
+[SVSB-AREQ14](#svsb-areq14)), 160 columns:
 
 ```text
- Ctrl+6 …  n New conversation • ? All shortcuts • 🔔 3 • Alt+] Next in inbox  F4 Switch to Claude TUI    opus-4 • $3.12 • $4.20/h • 45% ctx • 3 halts prevented
+ Ctrl+6 then n New conversation • ? All shortcuts • 🔔 3 • Alt+] Next in inbox  F4 Switch to Claude TUI  opus-4 • $3.12 • $4.20/h • 45% ctx • 3 halts prevented
 ```
 
 ### Gutters
@@ -861,7 +918,8 @@ Serves: SVSB-AREQ14, SVSB-AREQ15.
 The row never cuts a label mid-word. When everything does not fit, it first
 shortens labels, in this order:
 
-1. the leader caption shortens to `<leader> …`;
+1. the text a template writes between entries shortens to `…`, so the
+   leader caption reads `<leader> …` (SVSB-AREQ20);
 2. the switch affordance shortens to `<destination> TUI`;
 3. the halts and changes labels take their compact forms (`N halts`,
    `N changes · S MB`);
@@ -1665,10 +1723,12 @@ installed on every machine. As implemented (M9b):
 `ah config show`. The viewer says a
 template was rejected for 10 seconds from the first frame it is rejected in,
 as `tui.status-bar.<key> rejected: <reason>`, and not again while the
-rejection is the same. A template is the widgets' names in braces, in order,
-separated by spaces; a name may be followed by a colon and its priority, an
-integer from 0 to 99 (`{cost:80}`, SVSB-AREQ15; spaces around the name, the
-colon and the number are allowed):
+rejection is the same. A template is the widgets' names in braces, in order;
+a name may be followed by a colon and its priority, an integer from 0 to 99
+(`{cost:80}`, SVSB-AREQ15; spaces around the name, the colon and the number
+are allowed). Between two entries a template may write text, which belongs
+to the entry before it (SVSB-AREQ20): `{leader} then {new}`. In text, `{{`
+and `}}` write `{` and `}`:
 
 | Widget                    | Segment                                                          |
 | ------------------------- | ---------------------------------------------------------------- |
@@ -1687,13 +1747,15 @@ colon and the number are allowed):
 | `tools`                   | workspace tools (SVSB-AREQ13; nothing while none is configured)  |
 | `switch`                  | switch affordance                                                |
 | `acp`                     | ACP label                                                        |
-| `leader`                  | leader caption                                                   |
+| `leader`                  | the leader key (the caption with the text after it, SVSB-AREQ20) |
 | `spacer`                  | the boundary between two groups (at most two; [Layout](#layout)) |
 | `<plugin-id>.<widget-id>` | a [contributed widget](#contributed-widgets)                     |
 
 A widget in a view where it means nothing (`leader` outside the native live
 recorder and the `.ahr` replay viewer, `switch` in either of them) is shown
-nowhere and is not an error. A third `{spacer}`, text outside braces, a
+nowhere and is not an error, and neither is the text after it, which is
+shown with it. A third `{spacer}`, text before the first entry or right after
+a `{spacer}`, a `}` that is not doubled in text, a
 name that is neither built in nor of the `<plugin-id>.<widget-id>` shape, a
 priority on `{spacer}`, and a priority that is not an integer from 0 to 99 are
 each a configuration error: `ah config` reports it with the key's origin. A
