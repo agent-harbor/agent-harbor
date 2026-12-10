@@ -1609,12 +1609,12 @@ async fn wait_for_control(
             #[cfg(target_os = "linux")]
             {
                 // A stale regular file can exist at `.agentharborfs/control` when the previous mount
-                // disappeared unexpectedly. For non-root, non-allow_root mounts, require an
-                // actual mount point to avoid false readiness.
+                // disappeared unexpectedly. For non-root, non-allow_root mounts, require the
+                // host's AgentHarborFS mount to be on the mount point to avoid false readiness.
                 if uid == 0 || allow_root {
                     return Ok(());
                 }
-                if is_mount_point_mounted(mount_point) {
+                if is_agentharborfs_mounted_at(mount_point) {
                     return Ok(());
                 }
             }
@@ -1628,10 +1628,12 @@ async fn wait_for_control(
         // When the filesystem is mounted by a non-root UID without `allow_root`, the privileged
         // supervisor may be unable to probe `.agentharborfs/control` directly (FUSE can deny requests
         // from root unless explicitly allowed). In that configuration, fall back to verifying
-        // that the mount point itself is mounted.
+        // that an AgentHarborFS FUSE mount is on the mount point. SECURITY: any other mount there
+        // (one the caller made, or one that was there before the host started) is not this host
+        // being ready, and accepting it hands that mount to the teardown below.
         if uid != 0 && !allow_root {
             #[cfg(target_os = "linux")]
-            if is_mount_point_mounted(mount_point) {
+            if is_agentharborfs_mounted_at(mount_point) {
                 return Ok(());
             }
         }
@@ -1646,40 +1648,217 @@ async fn wait_for_control(
     Err(FuseError::ReadyTimeout(timeout))
 }
 
+/// Readiness by mount table: the host's own AgentHarborFS mount is on top of
+/// `mount_point`. Any other mount there (one the caller made, or one that was
+/// there before the host started) is not this host being ready.
 #[cfg(target_os = "linux")]
-fn is_mount_point_mounted(mount_point: &Path) -> bool {
-    mount_point_mount_state(mount_point).unwrap_or(false)
+fn is_agentharborfs_mounted_at(mount_point: &Path) -> bool {
+    matches!(mount_at_path(mount_point), Ok(MountAtPath::AgentHarborFs))
 }
 
+/// What the kernel reports mounted at a path, as far as the supervisor's
+/// readiness and teardown are concerned.
 #[cfg(target_os = "linux")]
-fn mount_point_mount_state(mount_point: &Path) -> std::io::Result<bool> {
-    // Linux mountinfo escapes whitespace and backslashes with octal sequences;
-    // compare in that representation so a path containing spaces cannot be
-    // mistaken for an ordinary directory and released while still mounted.
-    let mount_point = mount_point
-        .to_string_lossy()
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MountAtPath {
+    /// Nothing is mounted at the path.
+    Nothing,
+    /// The topmost mount at the path is an AgentHarborFS FUSE mount.
+    AgentHarborFs,
+    /// The topmost mount at the path is something else.
+    Foreign { fstype: String, source: String },
+}
+
+/// Classify the topmost mount at `mount_point` from `/proc/self/mountinfo`.
+///
+/// Mountinfo lists canonical paths, so a path through a symlink, or with
+/// `..` in it, never matches and reads as [`MountAtPath::Nothing`].
+#[cfg(target_os = "linux")]
+fn mount_at_path(mount_point: &Path) -> std::io::Result<MountAtPath> {
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
+    Ok(classify_mount_at(
+        &mountinfo,
+        &escape_mountinfo_path(mount_point),
+    ))
+}
+
+/// Linux mountinfo escapes whitespace and backslashes with octal sequences;
+/// compare in that representation so a path containing spaces cannot be
+/// mistaken for an ordinary directory and released while still mounted.
+#[cfg(target_os = "linux")]
+fn escape_mountinfo_path(path: &Path) -> String {
+    path.to_string_lossy()
         .replace('\\', "\\134")
         .replace(' ', "\\040")
         .replace('\t', "\\011")
-        .replace('\n', "\\012");
-    let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
+        .replace('\n', "\\012")
+}
 
-    for line in mountinfo.lines() {
-        let mut parts = line.split_whitespace();
-        // Fields: id parent major:minor root mount_point ...
-        let _id = parts.next();
-        let _parent = parts.next();
-        let _major_minor = parts.next();
-        let _root = parts.next();
-        let Some(mount_path) = parts.next() else {
-            continue;
-        };
-        if mount_path == mount_point {
-            return Ok(true);
-        }
+/// The mountinfo half of [`mount_at_path`], separated for unit tests.
+///
+/// Each line is `id parent major:minor root mount_point options [optional
+/// fields] - fstype source super_options`
+/// (<https://www.kernel.org/doc/Documentation/filesystems/proc.txt> §3.5).
+/// Several mounts can be stacked on one path; the topmost is the one that no
+/// other mount at the same path names as its parent, and it is the one a
+/// lookup of the path (and an unmount of it) reaches.
+#[cfg(target_os = "linux")]
+fn classify_mount_at(mountinfo: &str, escaped_mount_point: &str) -> MountAtPath {
+    struct Entry<'a> {
+        id: &'a str,
+        parent: &'a str,
+        fstype: &'a str,
+        source: &'a str,
     }
 
-    Ok(false)
+    let mut entries = Vec::new();
+    for line in mountinfo.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let mut fields = left.split(' ');
+        let (Some(id), Some(parent), Some(mount_path)) =
+            (fields.next(), fields.next(), fields.nth(2))
+        else {
+            continue;
+        };
+        if mount_path != escaped_mount_point {
+            continue;
+        }
+        let mut tail = right.split(' ');
+        let fstype = tail.next().unwrap_or("");
+        let source = tail.next().unwrap_or("");
+        entries.push(Entry {
+            id,
+            parent,
+            fstype,
+            source,
+        });
+    }
+
+    let topmost = entries
+        .iter()
+        .rev()
+        .find(|entry| !entries.iter().any(|other| other.parent == entry.id));
+    match topmost.or(entries.last()) {
+        None => MountAtPath::Nothing,
+        Some(entry) if is_agentharborfs_fuse(entry.fstype, entry.source) => {
+            MountAtPath::AgentHarborFs
+        }
+        Some(entry) => MountAtPath::Foreign {
+            fstype: entry.fstype.to_string(),
+            source: entry.source.to_string(),
+        },
+    }
+}
+
+/// Whether a mountinfo `fstype`/`source` pair is an AgentHarborFS FUSE mount:
+/// the hosts mount with `fsname=agentharborfs,subtype=agentharborfs`, which
+/// the kernel reports as `fuse.agentharborfs` from `agentharborfs` (a bare
+/// `fuse` when no subtype was applied).
+#[cfg(target_os = "linux")]
+fn is_agentharborfs_fuse(fstype: &str, source: &str) -> bool {
+    fstype.starts_with("fuse") && (fstype == "fuse.agentharborfs" || source == "agentharborfs")
+}
+
+/// What [`unmount_agentharborfs_nofollow`] found to do.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NofollowUnmount {
+    /// The AgentHarborFS mount at the path was unmounted.
+    Unmounted,
+    /// Nothing was mounted at the path.
+    NothingMounted,
+}
+
+/// Unmount the AgentHarborFS FUSE mount at `mount_point`, and nothing else.
+///
+/// SECURITY: a FUSE mount point is the requesting identity's directory (the
+/// daemon chowns it to them), so they can put another mount there, or replace
+/// the mount point or an ancestor they own with a symlink, at any moment.
+/// `umount(8)` and a bare `umount2(2)` resolve such a symlink, so the root
+/// daemon would unmount whatever mount it names. This unmount therefore:
+///
+/// * acts only when the topmost mount at the path is AgentHarborFS (a
+///   foreign mount is refused, an empty path is a no-op);
+/// * opens the parent directory once and checks, through
+///   `/proc/self/fd/<fd>`, that it is the directory the path names, so a
+///   symlinked ancestor cannot redirect the unmount;
+/// * unmounts `/proc/self/fd/<fd>/<name>` with `UMOUNT_NOFOLLOW`, so the
+///   entry itself is never followed, and anything swapped into that
+///   directory after the check is the caller's own mount at worst.
+///
+/// <https://man7.org/linux/man-pages/man2/umount2.2.html>
+#[cfg(target_os = "linux")]
+fn unmount_agentharborfs_nofollow(
+    mount_point: &Path,
+    detach: bool,
+) -> std::io::Result<NofollowUnmount> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    match mount_at_path(mount_point)? {
+        MountAtPath::Nothing => return Ok(NofollowUnmount::NothingMounted),
+        MountAtPath::Foreign { fstype, source } => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to unmount {}: the mount there is {fstype} from {source}, \
+                     not AgentHarborFS",
+                    mount_point.display()
+                ),
+            ));
+        }
+        MountAtPath::AgentHarborFs => {}
+    }
+
+    let (Some(parent), Some(name)) = (mount_point.parent(), mount_point.file_name()) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} names no directory entry", mount_point.display()),
+        ));
+    };
+    let parent_dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(parent)?;
+    let anchor = PathBuf::from(format!("/proc/self/fd/{}", parent_dir.as_raw_fd()));
+    let opened = fs::read_link(&anchor)?;
+    if opened != parent {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to unmount {}: its parent directory now resolves to {}",
+                mount_point.display(),
+                opened.display()
+            ),
+        ));
+    }
+
+    let target = CString::new(anchor.join(name).as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "mount point contains an interior NUL byte",
+        )
+    })?;
+    let flags = libc::UMOUNT_NOFOLLOW | if detach { libc::MNT_DETACH } else { 0 };
+    // SAFETY: `target` is a NUL-terminated path that outlives the call, and
+    // `parent_dir` keeps the descriptor it names open until after it.
+    let unmounted = unsafe { libc::umount2(target.as_ptr(), flags) };
+    drop(parent_dir);
+    if unmounted == 0 {
+        return Ok(NofollowUnmount::Unmounted);
+    }
+    let error = std::io::Error::last_os_error();
+    // EINVAL: the entry is no longer a mount point. The caller unmounted it,
+    // or swapped in a symlink, after the check; either way nothing of ours
+    // is left there once the mount table agrees.
+    if error.raw_os_error() == Some(libc::EINVAL)
+        && matches!(mount_at_path(mount_point), Ok(MountAtPath::Nothing))
+    {
+        return Ok(NofollowUnmount::NothingMounted);
+    }
+    Err(error)
 }
 
 /// Darwin's answer to the Linux `/proc/self/mountinfo` probe above.
@@ -1725,20 +1904,49 @@ fn mount_point_mount_state(mount_point: &Path) -> std::io::Result<bool> {
 
 async fn try_unmount(path: &Path) -> Result<(), FuseError> {
     // Platform-specific unmount strategies:
-    // - Linux: Try fusermount -u first (preferred for FUSE), then umount as fallback
+    // - Linux, root daemon: unmount the host's AgentHarborFS mount itself,
+    //   never through a symlink (`unmount_agentharborfs_nofollow`)
+    // - Linux, unprivileged daemon: fusermount -u, then umount as fallback,
+    //   which can do no more than the daemon's own user could
     // - macOS: Use umount directly (fusermount doesn't exist on macOS)
     #[cfg(target_os = "linux")]
     {
-        // A successful procfs read is authoritative and avoids invoking
-        // privileged helpers for ordinary directories used by tests and by
-        // hosts that already auto-unmounted themselves.
-        if matches!(mount_point_mount_state(path), Ok(false)) {
-            return Ok(());
+        // SECURITY: `path` is the caller's mount point. Only the host's own
+        // AgentHarborFS mount is unmounted there: a successful procfs read
+        // that finds nothing is authoritative (ordinary directories used by
+        // tests, hosts that already auto-unmounted themselves), and a foreign
+        // mount on top is refused, never handed to `umount` as root.
+        match mount_at_path(path) {
+            Ok(MountAtPath::Nothing) => return Ok(()),
+            Ok(MountAtPath::Foreign { fstype, source }) => {
+                return Err(FuseError::runtime(format!(
+                    "refusing to unmount {}: the mount there is {fstype} from {source}, \
+                     not AgentHarborFS",
+                    path.display()
+                )));
+            }
+            Ok(MountAtPath::AgentHarborFs) => {}
+            Err(error) => {
+                return Err(FuseError::runtime(format!(
+                    "cannot tell what is mounted at {}: {error}",
+                    path.display()
+                )));
+            }
+        }
+
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return unmount_agentharborfs_nofollow(path, false).map(|_| ()).map_err(|error| {
+                FuseError::runtime(format!(
+                    "failed to unmount AgentHarborFS at {}: {error}",
+                    path.display()
+                ))
+            });
         }
 
         let strategies: &[(&str, &[&str])] = &[("fusermount", &["-u"]), ("umount", &[])];
         let result = run_unmount_strategies(path, strategies).await;
-        if result.is_err() && matches!(mount_point_mount_state(path), Ok(false)) {
+        if result.is_err() && matches!(mount_at_path(path), Ok(MountAtPath::Nothing)) {
             // The host may have auto-unmounted between the first procfs probe
             // and the command failures.
             return Ok(());
@@ -2013,18 +2221,35 @@ fn mount_point_has_live_host(mount_point: &Path) -> bool {
 /// that reliably clears an `ENOTCONN` endpoint without blocking.
 #[cfg(target_os = "linux")]
 async fn lazy_unmount_and_remove(mount_point: &Path) {
-    match run_umount("fusermount", &["-u", "-z"], mount_point).await {
-        Ok(()) => {}
-        Err(error) => {
-            // `umount -l` is the fallback when fusermount is unavailable.
-            if let Err(error2) = run_umount("umount", &["-l"], mount_point).await {
-                warn!(
-                    mount_point = %mount_point.display(),
-                    %error,
-                    fallback_error = %error2,
-                    "could not unmount orphaned AgentHarborFS FUSE mount; leaving the mount-point directory in place"
-                );
-                return;
+    // SECURITY: the orphan's mount point belongs to whoever mounted it, who
+    // can swap it for a symlink between the sweep's checks and the unmount.
+    // A root daemon therefore detaches it only while it is still an
+    // AgentHarborFS mount and never through a symlink; `umount -l` as root
+    // would resolve the symlink and detach whatever mount it names.
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        if let Err(error) = unmount_agentharborfs_nofollow(mount_point, true) {
+            warn!(
+                mount_point = %mount_point.display(),
+                %error,
+                "could not unmount orphaned AgentHarborFS FUSE mount; leaving the mount-point directory in place"
+            );
+            return;
+        }
+    } else {
+        match run_umount("fusermount", &["-u", "-z"], mount_point).await {
+            Ok(()) => {}
+            Err(error) => {
+                // `umount -l` is the fallback when fusermount is unavailable.
+                if let Err(error2) = run_umount("umount", &["-l"], mount_point).await {
+                    warn!(
+                        mount_point = %mount_point.display(),
+                        %error,
+                        fallback_error = %error2,
+                        "could not unmount orphaned AgentHarborFS FUSE mount; leaving the mount-point directory in place"
+                    );
+                    return;
+                }
             }
         }
     }
@@ -2692,5 +2917,349 @@ while true; do sleep 1; done
         unsafe {
             libc::utimes(cpath.as_ptr(), times.as_ptr());
         }
+    }
+
+    /// Mount a fresh tmpfs at `path` (root only): a mount the supervisor did
+    /// not make, standing in for anything a caller can have on its mount point.
+    #[cfg(target_os = "linux")]
+    fn mount_test_tmpfs(path: &Path) -> std::io::Result<()> {
+        let target = CString::new(path.as_os_str().as_bytes())?;
+        // SAFETY: every pointer is a NUL-terminated string that outlives the
+        // call; tmpfs takes no data argument.
+        let mounted = unsafe {
+            libc::mount(
+                c"none".as_ptr(),
+                target.as_ptr(),
+                c"tmpfs".as_ptr(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        if mounted == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    /// Mount an AgentHarborFS FUSE mount at `path` whose connection is
+    /// already aborted (root only). The kernel lists it exactly like a host's
+    /// mount (`fuse.agentharborfs` from `agentharborfs`), and every access to
+    /// it fails at once with ENOTCONN instead of waiting for a server.
+    #[cfg(target_os = "linux")]
+    fn mount_dead_agentharborfs(path: &Path) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let device = OpenOptions::new().read(true).write(true).open("/dev/fuse")?;
+        let target = CString::new(path.as_os_str().as_bytes())?;
+        let options = CString::new(format!(
+            "fd={},rootmode=40000,user_id=0,group_id=0",
+            device.as_raw_fd()
+        ))?;
+        // SAFETY: every pointer is a NUL-terminated string that outlives the
+        // call, and `device` keeps the descriptor named in `options` open.
+        let mounted = unsafe {
+            libc::mount(
+                c"agentharborfs".as_ptr(),
+                target.as_ptr(),
+                c"fuse.agentharborfs".as_ptr(),
+                libc::MS_NOSUID | libc::MS_NODEV,
+                options.as_ptr().cast(),
+            )
+        };
+        let result = if mounted == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        };
+        // Closing the only descriptor aborts the connection.
+        drop(device);
+        result
+    }
+
+    /// Whether `/proc/self/mountinfo` lists a mount at exactly `path` (a test
+    /// path without whitespace, so it needs no mountinfo escaping).
+    #[cfg(target_os = "linux")]
+    fn listed_as_mount_point(path: &Path) -> bool {
+        let wanted = path.to_string_lossy().into_owned();
+        fs::read_to_string("/proc/self/mountinfo")
+            .expect("read /proc/self/mountinfo")
+            .lines()
+            .any(|line| line.split(' ').nth(4) == Some(wanted.as_str()))
+    }
+
+    /// Detach every mount a test left at `path`.
+    #[cfg(target_os = "linux")]
+    fn detach_all_at(path: &Path) {
+        let target = CString::new(path.as_os_str().as_bytes()).expect("mount point path");
+        for _ in 0..8 {
+            if !listed_as_mount_point(path) {
+                return;
+            }
+            // SAFETY: `target` is a NUL-terminated path.
+            unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH) };
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn classify_mount_at_reports_the_topmost_mount() {
+        let mountinfo = "\
+22 1 0:21 / /tmp rw,nosuid shared:5 - tmpfs tmpfs rw
+40 22 0:50 / /tmp/mnt rw - tmpfs none rw
+41 40 0:51 / /tmp/mnt rw,nosuid,nodev - fuse.agentharborfs agentharborfs rw,user_id=1000,group_id=1000
+50 22 0:52 / /tmp/other\\040dir rw - fuse agentharborfs rw,user_id=0,group_id=0
+60 22 0:53 / /tmp/stacked rw - fuse.agentharborfs agentharborfs rw,user_id=0,group_id=0
+61 60 0:54 / /tmp/stacked rw - fuse.sshfs host:/srv rw,user_id=1000,group_id=1000
+";
+        assert_eq!(
+            classify_mount_at(mountinfo, "/tmp/mnt"),
+            MountAtPath::AgentHarborFs,
+            "the AgentHarborFS mount stacked on a tmpfs is the one on top"
+        );
+        assert_eq!(
+            classify_mount_at(
+                mountinfo,
+                &escape_mountinfo_path(Path::new("/tmp/other dir"))
+            ),
+            MountAtPath::AgentHarborFs
+        );
+        assert_eq!(
+            classify_mount_at(mountinfo, "/tmp/stacked"),
+            MountAtPath::Foreign {
+                fstype: "fuse.sshfs".to_string(),
+                source: "host:/srv".to_string(),
+            },
+            "a foreign mount stacked over AgentHarborFS is what a lookup reaches"
+        );
+        assert_eq!(
+            classify_mount_at(mountinfo, "/tmp"),
+            MountAtPath::Foreign {
+                fstype: "tmpfs".to_string(),
+                source: "tmpfs".to_string(),
+            }
+        );
+        assert_eq!(
+            classify_mount_at(mountinfo, "/tmp/none"),
+            MountAtPath::Nothing
+        );
+    }
+
+    /// SECURITY regression (tm-ah-sandbox unconfirmed lead "FUSE teardown and
+    /// readiness timeouts"): the supervisor's teardown runs as root on the
+    /// caller's mount point. It must unmount the host's AgentHarborFS mount
+    /// there and nothing else: not a mount the caller (or anyone) has at that
+    /// path, and not the mount a symlink at that path names. Needs root.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn teardown_unmounts_only_agentharborfs_at_the_mount_point() {
+        let _guard = TEST_GUARD.lock().await;
+        let log_path = unique_test_log("teardown-unmounts-only-agentharborfs");
+        if unsafe { libc::geteuid() } != 0 {
+            fs::write(&log_path, "skipped: mounting needs root\n").expect("write skip log");
+            return;
+        }
+        let temp = tempdir().expect("tempdir");
+        let base = temp.path().canonicalize().expect("canonical tempdir");
+        let foreign = base.join("foreign");
+        let link = base.join("link");
+        let own = base.join("own");
+        fs::create_dir(&foreign).expect("create foreign mount point");
+        fs::create_dir(&own).expect("create own mount point");
+        if let Err(error) = mount_test_tmpfs(&foreign) {
+            fs::write(
+                &log_path,
+                format!("skipped: cannot mount a tmpfs: {error}\n"),
+            )
+            .expect("write skip log");
+            return;
+        }
+        std::os::unix::fs::symlink(&foreign, &link).expect("plant mount point symlink");
+        let own_mounted = mount_dead_agentharborfs(&own);
+
+        let foreign_result = try_unmount(&foreign).await;
+        let foreign_survived = listed_as_mount_point(&foreign);
+        let link_result = try_unmount(&link).await;
+        let foreign_survived_link = listed_as_mount_point(&foreign);
+        let own_result = try_unmount(&own).await;
+        let own_gone = !listed_as_mount_point(&own);
+
+        detach_all_at(&foreign);
+        detach_all_at(&own);
+        fs::write(
+            &log_path,
+            format!(
+                "foreign_result={foreign_result:?}\nforeign_survived={foreign_survived}\n\
+                 link_result={link_result:?}\nforeign_survived_link={foreign_survived_link}\n\
+                 own_mounted={own_mounted:?}\nown_result={own_result:?}\nown_gone={own_gone}\n"
+            ),
+        )
+        .expect("write test log");
+        let context = format!(
+            "log={} ({} bytes)",
+            log_path.display(),
+            fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0)
+        );
+        assert!(
+            foreign_survived,
+            "teardown unmounted a foreign mount at the mount point; {context}"
+        );
+        assert!(
+            foreign_survived_link,
+            "teardown unmounted the mount a symlinked mount point names; {context}"
+        );
+        assert!(
+            own_mounted.is_ok(),
+            "could not stage an AgentHarborFS mount; {context}"
+        );
+        assert!(
+            own_result.is_ok() && own_gone,
+            "teardown left the host's own AgentHarborFS mount behind; {context}"
+        );
+    }
+
+    /// SECURITY regression (same lead): readiness by mount table, used for an
+    /// unprivileged host without `allow_root`, must not take whatever is
+    /// mounted at the mount point for the host's mount. Needs root.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn readiness_accepts_only_an_agentharborfs_mount() {
+        let _guard = TEST_GUARD.lock().await;
+        let log_path = unique_test_log("readiness-accepts-only-an-agentharborfs-mount");
+        if unsafe { libc::geteuid() } != 0 {
+            fs::write(&log_path, "skipped: mounting needs root\n").expect("write skip log");
+            return;
+        }
+        let temp = tempdir().expect("tempdir");
+        let base = temp.path().canonicalize().expect("canonical tempdir");
+        let foreign = base.join("foreign");
+        let own = base.join("own");
+        fs::create_dir(&foreign).expect("create foreign mount point");
+        fs::create_dir(&own).expect("create own mount point");
+        if let Err(error) = mount_test_tmpfs(&foreign) {
+            fs::write(
+                &log_path,
+                format!("skipped: cannot mount a tmpfs: {error}\n"),
+            )
+            .expect("write skip log");
+            return;
+        }
+        let own_mounted = mount_dead_agentharborfs(&own);
+        let shutdown = CancellationToken::new();
+        let unprivileged_uid = 65_534;
+
+        let foreign_ready = wait_for_control(
+            &foreign,
+            &foreign.join(".agentharborfs").join("control"),
+            unprivileged_uid,
+            false,
+            false,
+            Duration::from_millis(600),
+            &shutdown,
+        )
+        .await;
+        let own_ready = wait_for_control(
+            &own,
+            &own.join(".agentharborfs").join("control"),
+            unprivileged_uid,
+            false,
+            false,
+            Duration::from_secs(5),
+            &shutdown,
+        )
+        .await;
+
+        detach_all_at(&foreign);
+        detach_all_at(&own);
+        fs::write(
+            &log_path,
+            format!(
+                "foreign_ready={foreign_ready:?}\nown_mounted={own_mounted:?}\n\
+                 own_ready={own_ready:?}\n"
+            ),
+        )
+        .expect("write test log");
+        let context = format!(
+            "log={} ({} bytes)",
+            log_path.display(),
+            fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0)
+        );
+        assert!(
+            matches!(foreign_ready, Err(FuseError::ReadyTimeout(_))),
+            "a foreign mount at the mount point was taken for a ready host; {context}"
+        );
+        assert!(
+            own_mounted.is_ok(),
+            "could not stage an AgentHarborFS mount; {context}"
+        );
+        assert!(
+            own_ready.is_ok(),
+            "an AgentHarborFS mount at the mount point was not taken for a ready host; {context}"
+        );
+    }
+
+    /// SECURITY regression (same lead, the start-up sweep of orphaned
+    /// mounts): the reaper lazily detaches dead AgentHarborFS mounts as root.
+    /// A symlink swapped in at such a mount point must not make it detach the
+    /// mount the symlink names, while a dead AgentHarborFS mount is still
+    /// detached and its directory removed. Needs root.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn orphan_reaper_never_detaches_through_a_symlink() {
+        let _guard = TEST_GUARD.lock().await;
+        let log_path = unique_test_log("orphan-reaper-never-detaches-through-a-symlink");
+        if unsafe { libc::geteuid() } != 0 {
+            fs::write(&log_path, "skipped: mounting needs root\n").expect("write skip log");
+            return;
+        }
+        let temp = tempdir().expect("tempdir");
+        let base = temp.path().canonicalize().expect("canonical tempdir");
+        let victim = base.join("victim");
+        let link = base.join(format!("{AGENTHARBORFS_MOUNT_PREFIX}swapped"));
+        let orphan = base.join(format!("{AGENTHARBORFS_MOUNT_PREFIX}orphan"));
+        fs::create_dir(&victim).expect("create victim mount point");
+        fs::create_dir(&orphan).expect("create orphan mount point");
+        if let Err(error) = mount_test_tmpfs(&victim) {
+            fs::write(
+                &log_path,
+                format!("skipped: cannot mount a tmpfs: {error}\n"),
+            )
+            .expect("write skip log");
+            return;
+        }
+        std::os::unix::fs::symlink(&victim, &link).expect("plant orphan symlink");
+        let orphan_mounted = mount_dead_agentharborfs(&orphan);
+
+        lazy_unmount_and_remove(&link).await;
+        let victim_survived = listed_as_mount_point(&victim);
+        lazy_unmount_and_remove(&orphan).await;
+        let orphan_gone = !listed_as_mount_point(&orphan) && !orphan.exists();
+
+        detach_all_at(&victim);
+        detach_all_at(&orphan);
+        fs::write(
+            &log_path,
+            format!(
+                "victim_survived={victim_survived}\norphan_mounted={orphan_mounted:?}\n\
+                 orphan_gone={orphan_gone}\n"
+            ),
+        )
+        .expect("write test log");
+        let context = format!(
+            "log={} ({} bytes)",
+            log_path.display(),
+            fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0)
+        );
+        assert!(
+            victim_survived,
+            "the orphan reaper detached the mount a symlink names; {context}"
+        );
+        assert!(
+            orphan_mounted.is_ok(),
+            "could not stage an orphaned mount; {context}"
+        );
+        assert!(
+            orphan_gone,
+            "the orphan reaper left a dead AgentHarborFS mount behind; {context}"
+        );
     }
 }

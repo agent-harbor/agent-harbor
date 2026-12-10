@@ -1,0 +1,67 @@
+#+TITLE: The root snapshot daemon unmounts whatever is mounted at a FUSE caller's mount point
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-12-10
+  :resolved: 2026-12-10
+  :observed_in: agent-harbor agents ae97cc910 (tm-ah-sandbox unconfirmed lead "FUSE teardown and readiness timeouts"); reproduced as root in tests
+  :area: crates/ah-fs-snapshots-daemon/src/fuse_manager.rs (wait_for_control ~1617/1634, try_unmount ~1726-1745, lazy_unmount_and_remove)
+  :severity: high (a caller of the root daemon can have it unmount mounts it does not own)
+  :END:
+
+* Observed
+
+  The FUSE mount point is the caller's directory (the daemon chowns it to
+  the requested identity). Three places acted on whatever was mounted there:
+
+  - Readiness (~wait_for_control~): for an unprivileged host without
+    ~allow_root~, any mount listed at the mount point counted as the host
+    being ready, so a mount that was there before the host started (or one
+    the caller made) was reported as the running AgentHarborFS mount.
+  - Teardown (~try_unmount~, after a readiness timeout, a host exit or an
+    unmount request): if anything was mounted at the path, root ran
+    ~fusermount -u~ and then ~umount~ on it. Without ~fusermount~ (or on a
+    fuse3-only host, which ships ~fusermount3~) ~umount~ as root removed
+    whatever was there; ~umount(8)~ also resolves a symlink swapped in
+    between the check and the command.
+  - The start-up sweep of orphaned mounts (~lazy_unmount_and_remove~): its
+    ~umount -l~ fallback, as root, follows a symlink at the orphan's mount
+    point and lazily detaches the mount it names. Reproduced: with no
+    ~fusermount~ installed, a symlink ~agentharborfs-x -> victim~ made the
+    sweep detach the victim tmpfs.
+
+* Expected
+
+  The supervisor treats only an AgentHarborFS FUSE mount
+  (~fuse.agentharborfs~ from ~agentharborfs~) at the mount point as its
+  host's mount: readiness accepts only that, and teardown unmounts only
+  that, never through a symlink.
+
+* Fix and test
+
+  - ~mount_at_path~ / ~classify_mount_at~ read the topmost mount at the path
+    from ~/proc/self/mountinfo~: nothing, AgentHarborFS, or foreign.
+  - Readiness by mount table accepts only AgentHarborFS.
+  - A root daemon's teardown and orphan sweep use
+    ~unmount_agentharborfs_nofollow~: refuse a foreign mount, open the
+    parent directory once and check through ~/proc/self/fd~ that it is the
+    directory the path names, then ~umount2(/proc/self/fd/<fd>/<name>,
+    UMOUNT_NOFOLLOW[|MNT_DETACH])~. An unprivileged daemon keeps the
+    ~fusermount~/~umount~ commands (they run with its own user's power) but
+    also refuses a foreign mount.
+
+  Tests (~fuse_manager::tests~; the first three need root):
+  ~teardown_unmounts_only_agentharborfs_at_the_mount_point~,
+  ~readiness_accepts_only_an_agentharborfs_mount~,
+  ~orphan_reaper_never_detaches_through_a_symlink~ (each stages a foreign
+  tmpfs and a real ~fuse.agentharborfs~ mount with an aborted connection),
+  and ~classify_mount_at_reports_the_topmost_mount~ (parsing, stacked
+  mounts, escaping). The three behavioural tests fail against the old code
+  and pass with the fix; making the AgentHarborFS predicate accept any
+  mount fails three of the four again.
+
+  Not changed: macOS (~umount~/~diskutil~ on a ~statfs~ probe); the
+  ~UnmountAgentHarborFsFuse~ request itself is still not authorised against
+  the peer (any client may ask to unmount any mount point the daemon
+  manages).
