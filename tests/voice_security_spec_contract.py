@@ -1,0 +1,439 @@
+#!/usr/bin/env python3
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+"""Executable contract for the voice specs' security and privacy amendments.
+
+The findings of 2026-12-10 were answered in the specs as Proposed text:
+
+* #138 (security): the auto-submit and go-ahead-now phrases let an ambient
+  desk wake commit input to an agent session without waiting for OK. The
+  amendment: `auto_submit` and the go-ahead-now phrases never apply to
+  ambient input, and only the enrolled user's confirmation (a confirm on the
+  device, or a spoken OK that passes the user's speaker verification) commits
+  it (specs/Voice-Read-Back.md, "Ambient input waits for the enrolled user").
+
+Each RULE names a spec, the text that must be in it and what that text stands
+for. Text is matched with its whitespace collapsed, so rewrapping a paragraph
+or re-aligning a table does not break a rule; changing what the rule says
+does. The CONTROLS are approved sentences that predate the amendments: they
+hold at the base and at the head, so a red run is attributable to a missing
+amendment, not to a moved or renamed spec.
+
+``--mutations`` proves the contract. Each MUTATION is an edit the contract
+exists to reject, the kind that reads as harmless (one clause dropped, one
+word changed) and reverts an amendment. The harness copies the specs into a
+scratch tree, checks that the unchanged copy passes, applies one mutation,
+and requires the contract to fail on exactly that tree.
+
+``--root DIR`` checks another checkout, for example a worktree of the base
+commit, which must fail every rule (the amendments are not there) and pass
+every control.
+
+Run: ``just test-voice-security-spec-contract`` (the contract, then its
+mutations). On failure the script prints the path and size of its log, under
+``target/test-logs/``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shutil
+import sys
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+
+DEFAULT_ROOT = Path(__file__).resolve().parents[1]
+
+READ_BACK = "specs/Voice-Read-Back.md"
+APPS = "specs/Voice-Apps.md"
+ACTIVATION = "specs/Voice-Activation.md"
+TRANSCRIPTION = "specs/Voice-Transcription.md"
+PHONE = "specs/Phone-PWA.md"
+
+SPECS = (READ_BACK, APPS, ACTIVATION, TRANSCRIPTION, PHONE)
+
+
+@dataclass(frozen=True)
+class Rule:
+    """Text that must be in a spec, after whitespace is collapsed."""
+
+    rule_id: str
+    path: str
+    text: str
+    means: str
+    # True when `text` is a regular expression over the collapsed text;
+    # otherwise it is a literal substring.
+    regex: bool = False
+
+
+@dataclass(frozen=True)
+class Mutation:
+    """An edit of one spec that the contract must reject."""
+
+    name: str
+    path: str
+    old: str
+    new: str
+
+
+RULES: tuple[Rule, ...] = (
+    # --- #138: ambient input never commits without the enrolled user ---
+    Rule(
+        "T1.section",
+        READ_BACK,
+        "### Ambient input waits for the enrolled user",
+        "the read-back spec has the ambient-input rule",
+    ),
+    Rule(
+        "T1.auto-submit-off",
+        READ_BACK,
+        "**`auto_submit` is off.** An ambient dictation waits for a confirmation on its read-back, "
+        "whatever `auto_submit` says globally or for the surface.",
+        "auto_submit never applies to ambient input",
+    ),
+    Rule(
+        "T1.go-ahead-now-is-plain-end",
+        READ_BACK,
+        "**A go-ahead-now phrase is a plain end command,** whatever `override_phrases` says",
+        "a go-ahead-now phrase never skips the OK on ambient input",
+    ),
+    Rule(
+        "T1.closing-phrase-row",
+        READ_BACK,
+        r"\| go ahead now \| [^|]*; for ambient input, a plain end \(",
+        "the closing-phrase table says go-ahead-now is a plain end for ambient input",
+        regex=True,
+    ),
+    Rule(
+        "T1.only-enrolled-user-commits",
+        READ_BACK,
+        "**Only the enrolled user's confirmation commits it** to the user's fleet",
+        "only the enrolled user's confirmation commits ambient input",
+    ),
+    Rule(
+        "T1.device-confirm",
+        READ_BACK,
+        "**a confirm on the device that heard the wake:** a key, a click or a tap on the read-back",
+        "a confirm on the device commits ambient input",
+    ),
+    Rule(
+        "T1.verified-spoken-ok",
+        READ_BACK,
+        "**a spoken OK that passes the user's speaker verification:**",
+        "a spoken OK commits ambient input only when it passes speaker verification",
+    ),
+    Rule(
+        "T1.unverified-ok-stays-pending",
+        READ_BACK,
+        "An OK that fails it, or any spoken OK while the user has no enrolled profile, does not "
+        "commit: the read-back stays pending",
+        "an unverified spoken OK leaves the read-back pending",
+    ),
+    Rule(
+        "T1.committing",
+        READ_BACK,
+        "Ambient input is committed only on the enrolled user's confirmation, whatever "
+        "`auto_submit` or a closing phrase says",
+        "the Committing section carries the ambient rule",
+    ),
+    Rule(
+        "T1.record-never-went-ahead",
+        READ_BACK,
+        "a committed read-back whose `input_mode` is `ambient` never has "
+        "`confirmed_by = 'went_ahead'`",
+        "the ReadBack record shows ambient input never went ahead",
+    ),
+    Rule(
+        "T1.config-auto-submit",
+        READ_BACK,
+        r"auto_submit = false #[^#\n]*; never for ambient input \(Proposed, #138\)",
+        "the configuration says auto_submit never applies to ambient input",
+        regex=True,
+    ),
+    Rule(
+        "T1.config-override-phrases",
+        READ_BACK,
+        r"override_phrases = true #[^#\n]*; never for ambient input \(Proposed, #138\)",
+        "the configuration says override_phrases never applies to ambient input",
+        regex=True,
+    ),
+    Rule(
+        "T1.gate-never-goes-ahead",
+        READ_BACK,
+        "**Ambient input never goes ahead at once.** With `auto_submit = true` globally and for "
+        "the surface, and `override_phrases = true`",
+        "an acceptance gate: ambient input never goes ahead, with explicit input as the control",
+    ),
+    Rule(
+        "T1.gate-only-enrolled-user",
+        READ_BACK,
+        "**Only the enrolled user confirms ambient input.**",
+        "an acceptance gate: only the enrolled user confirms ambient input",
+    ),
+    Rule(
+        "T1.gate-record",
+        READ_BACK,
+        "no committed read-back with `input_mode = 'ambient'` has `confirmed_by = 'went_ahead'`",
+        "an acceptance gate: the record shows how ambient input was confirmed",
+    ),
+    Rule(
+        "T1.ambient-definition",
+        APPS,
+        "Nor does it ever go ahead without a confirmation: `auto_submit` and the go-ahead-now "
+        "phrases are off for it",
+        "the authority model says ambient input never goes ahead at once",
+    ),
+    Rule(
+        "T1.desk-wake",
+        APPS,
+        "The request goes ahead only on the user's own confirmation of that read-back: a confirm "
+        "on the device, or a spoken OK that passes the user's speaker verification. "
+        "`auto_submit` and the go-ahead-now phrases never skip it",
+        "the desktop's always-on Manager wake waits for the user's confirmation",
+    ),
+    Rule(
+        "T1.threat-row",
+        APPS,
+        "**T1 (#138): a voice that is not the user's commits input to the fleet.**",
+        "the threat table has the #138 row",
+    ),
+    Rule(
+        "T1.activation-read-back",
+        ACTIVATION,
+        "It is sent only on the user's own confirmation of that read-back",
+        "an always-on utterance is sent only on the user's confirmation",
+    ),
+    Rule(
+        "T1.activation-desktop-entry",
+        ACTIVATION,
+        "the always-on leader keyword is ambient, so its utterance never launches, sends or saves "
+        "anything on its own",
+        "the desktop's always-on entry never commits on its own",
+    ),
+)
+
+
+# Approved text that predates the amendments. Each must hold at the base and
+# at the head.
+CONTROLS: tuple[Rule, ...] = (
+    Rule(
+        "control.auto-submit-default",
+        READ_BACK,
+        "by `auto_submit`: `false`, the default, waits for OK; `true` goes ahead.",
+        "the approved auto_submit rule is still there",
+    ),
+    Rule(
+        "control.gate-is-a-signal",
+        APPS,
+        "**A gate is a signal, not authentication.**",
+        "the approved speaker-gate rule is still there",
+    ),
+    Rule(
+        "control.visible-indicator-goal",
+        ACTIVATION,
+        "No audio is captured without a visible recording indicator.",
+        "the approved recording-indicator goal is still there",
+    ),
+    Rule(
+        "control.child-no-audio",
+        APPS,
+        "No audio is kept, whatever `save_audio` says.",
+        "the approved child-audience retention rule is still there",
+    ),
+    Rule(
+        "control.correction-log",
+        TRANSCRIPTION,
+        "**The correction log.** Every correction a strategy makes, applied or not, is logged",
+        "the approved correction log is still there",
+    ),
+    Rule(
+        "control.terminal-app",
+        PHONE,
+        "The Home activity starts the microphone foreground service",
+        "the approved terminal app text is still there",
+    ),
+)
+
+
+MUTATIONS: tuple[Mutation, ...] = (
+    Mutation(
+        "t1-auto-submit-applies-to-ambient",
+        READ_BACK,
+        "**`auto_submit` is off.** An ambient dictation waits",
+        "**`auto_submit` applies.** An ambient dictation waits",
+    ),
+    Mutation(
+        "t1-go-ahead-now-goes-ahead-for-ambient",
+        READ_BACK,
+        "; for ambient input, a plain end (",
+        "; for ambient input too (",
+    ),
+    Mutation(
+        "t1-any-voice-confirms",
+        READ_BACK,
+        "**a spoken OK that passes the user's speaker verification:**",
+        "**a spoken OK from any voice:**",
+    ),
+    Mutation(
+        "t1-unverified-ok-commits",
+        READ_BACK,
+        "does not commit: the read-back stays pending",
+        "commits: the read-back is done",
+    ),
+    Mutation(
+        "t1-committing-clause-dropped",
+        READ_BACK,
+        "Ambient input is committed only on the enrolled user's confirmation, whatever",
+        "Ambient input is committed on any confirmation, whatever",
+    ),
+    Mutation(
+        "t1-config-auto-submit-applies",
+        READ_BACK,
+        "at once; never for ambient input (Proposed, #138)",
+        "at once (Proposed, #138)",
+    ),
+    Mutation(
+        "t1-gate-dropped",
+        READ_BACK,
+        "**Ambient input never goes ahead at once.**",
+        "**Ambient input goes ahead as configured.**",
+    ),
+    Mutation(
+        "t1-record-may-go-ahead",
+        READ_BACK,
+        "no committed read-back with `input_mode = 'ambient'` has `confirmed_by = 'went_ahead'`",
+        "a committed read-back with `input_mode = 'ambient'` may have `confirmed_by = 'went_ahead'`",
+    ),
+    Mutation(
+        "t1-desk-wake-goes-ahead-after-read-back",
+        APPS,
+        "The request goes ahead only on the user's own confirmation of that read-back",
+        "The request goes ahead after that read-back",
+    ),
+    Mutation(
+        "t1-threat-row-dropped",
+        APPS,
+        "**T1 (#138): a voice that is not the user's commits input to the fleet.**",
+        "",
+    ),
+    Mutation(
+        "t1-activation-sends-on-its-own",
+        ACTIVATION,
+        "so its utterance never launches, sends or saves anything on its own",
+        "so its utterance launches as hold-to-talk's does",
+    ),
+)
+
+
+def collapse(text: str) -> str:
+    """Collapse every run of whitespace, newlines included, to one space."""
+    return re.sub(r"\s+", " ", text)
+
+
+def holds(rule: Rule, texts: dict[str, str]) -> bool:
+    text = texts.get(rule.path)
+    if text is None:
+        return False
+    if rule.regex:
+        return re.search(rule.text, text) is not None
+    return collapse(rule.text) in text
+
+
+def read_specs(root: Path) -> tuple[dict[str, str], list[str]]:
+    texts: dict[str, str] = {}
+    errors: list[str] = []
+    for rel in SPECS:
+        path = root / rel
+        try:
+            texts[rel] = collapse(path.read_text(encoding="utf-8"))
+        except OSError as err:
+            errors.append(f"cannot read {rel}: {err}")
+    return texts, errors
+
+
+def check(root: Path) -> list[str]:
+    """Every violation of the contract in the checkout at `root`."""
+    texts, violations = read_specs(root)
+    for rule in CONTROLS + RULES:
+        if not holds(rule, texts):
+            violations.append(f"{rule.rule_id}: {rule.path} lacks the text for: {rule.means}")
+    return violations
+
+
+def run_mutations(root: Path) -> list[str]:
+    """Every mutation the contract failed to reject, and every stale one."""
+    problems: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="voice-security-spec-contract-") as scratch:
+        tree = Path(scratch)
+        for rel in SPECS:
+            (tree / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(root / rel, tree / rel)
+        baseline = check(tree)
+        if baseline:
+            return ["the unchanged copy does not pass:"] + baseline
+        for mutation in MUTATIONS:
+            target = tree / mutation.path
+            original = target.read_text(encoding="utf-8")
+            # Mutate the collapsed text, as the rules read it, so a mutation
+            # names a clause the way it reads and not the way it is wrapped.
+            collapsed = collapse(original)
+            old = collapse(mutation.old)
+            if old not in collapsed:
+                problems.append(
+                    f"{mutation.name}: stale, {mutation.path} no longer contains {mutation.old!r}"
+                )
+                continue
+            target.write_text(collapsed.replace(old, collapse(mutation.new)), encoding="utf-8")
+            try:
+                if not check(tree):
+                    problems.append(f"{mutation.name}: survived, the contract passed the mutated tree")
+            finally:
+                target.write_text(original, encoding="utf-8")
+    return problems
+
+
+def write_log(root: Path, lines: list[str]) -> Path:
+    log_dir = DEFAULT_ROOT / "target" / "test-logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / f"voice-security-spec-contract-{os.getpid()}.log"
+    log_path.write_text(f"root: {root}\n" + "\n".join(lines) + "\n", encoding="utf-8")
+    return log_path
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--root", type=Path, default=DEFAULT_ROOT, help="the checkout to check")
+    parser.add_argument(
+        "--mutations", action="store_true", help="prove the contract by mutation instead"
+    )
+    args = parser.parse_args(argv)
+    root = args.root.resolve()
+
+    if args.mutations:
+        problems = run_mutations(root)
+        label = f"{len(MUTATIONS)} mutations"
+        verdict = "every one rejected"
+    else:
+        problems = check(root)
+        label = f"{len(RULES)} rules and {len(CONTROLS)} controls"
+        verdict = "all hold"
+
+    if problems:
+        log_path = write_log(root, problems)
+        print(
+            f"voice security spec contract failed ({len(problems)} problems in {label}); "
+            f"see {log_path} ({log_path.stat().st_size} bytes)",
+            file=sys.stderr,
+        )
+        return 1
+    print(f"voice security spec contract: {label}, {verdict}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

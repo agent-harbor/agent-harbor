@@ -1,14 +1,16 @@
 ---
 title: Voice Read-Back and Confirmation
 status: Draft
-last_updated: 2026-11-24
+last_updated: 2026-12-10
 ---
 
 # Voice Read-Back and Confirmation
 
 <!-- cspell:words ASR TTS -->
 
-> **Status:** ☐ Planned.
+> **Status:** ☐ Planned. [Ambient input waits for the enrolled user](#ambient-input-waits-for-the-enrolled-user)
+> and the parts of other sections that point to it are Proposed (security finding #138,
+> 2026-12-10) and not approved.
 
 ## Summary
 
@@ -24,7 +26,10 @@ _Approved 2026-11-21 by ZK._
 
 - Nothing from voice input is committed without the user's OK on its read-back, unless
   `auto_submit` is set for that surface, or the user closed the dictation with a go-ahead-now
-  phrase ([Closing phrases](#closing-phrases)).
+  phrase ([Closing phrases](#closing-phrases)). Neither exception applies to ambient input, which
+  is committed only on the enrolled user's confirmation
+  ([Ambient input waits for the enrolled user](#ambient-input-waits-for-the-enrolled-user)).
+  _Proposed (#138)._
 - A keyboard path to edit and confirm the read-back, always: voice is never the only way.
 - Read-back latency measured, from the true end of speech to the read-back shown and to its first audible sample.
 
@@ -88,11 +93,11 @@ what is being said:
 
 A dictation ends when the user says one of three kinds of closing phrase:
 
-| The user says (defaults)                                                                                                                                                          | Kind          | What happens                                                                          |
-| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------- | ------------------------------------------------------------------------------------- |
-| "go", "go ahead", "done", "that's it" (`end_commands`)                                                                                                                            | end           | the dictation ends; `auto_submit` decides what follows                                |
-| "go ahead right away", "go ahead without confirmation", "go ahead without confirming", "do it right away", "no need to confirm" (`immediate_phrases`)                             | go ahead now  | the dictation ends and goes ahead without waiting for OK, whatever `auto_submit` says |
-| "ask for confirmation before sending", "ask for confirmation before executing", "ask for confirmation first", "ask me before sending", "confirm with me first" (`review_phrases`) | confirm first | the dictation ends and its read-back waits for OK, whatever `auto_submit` says        |
+| The user says (defaults)                                                                                                                                                          | Kind          | What happens                                                                                                                                                                |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| "go", "go ahead", "done", "that's it" (`end_commands`)                                                                                                                            | end           | the dictation ends; `auto_submit` decides what follows                                                                                                                      |
+| "go ahead right away", "go ahead without confirmation", "go ahead without confirming", "do it right away", "no need to confirm" (`immediate_phrases`)                             | go ahead now  | the dictation ends and goes ahead without waiting for OK, whatever `auto_submit` says; for ambient input, a plain end ([below](#ambient-input-waits-for-the-enrolled-user)) |
+| "ask for confirmation before sending", "ask for confirmation before executing", "ask for confirmation first", "ask me before sending", "confirm with me first" (`review_phrases`) | confirm first | the dictation ends and its read-back waits for OK, whatever `auto_submit` says                                                                                              |
 
 A closing phrase counts only when all of these hold; otherwise its words are dictated
 text:
@@ -164,6 +169,53 @@ dictation (§ Closing phrases). Whether they may is set by `override_phrases` (d
 
 _Approved 2026-11-24 by ZK._
 
+### Ambient input waits for the enrolled user
+
+Input heard by an always-on microphone, through a wake or a trigger, is **ambient**
+([Voice Apps → Ambient and explicit input](Voice-Apps.md#ambient-and-explicit-input)). A call on
+a speaker, a video, a television or a visitor can say the wake phrase, a request and a closing
+phrase as easily as the user. The presence that lets the desktop's wake reach the fleet
+([Voice Apps → The desktop's always-on Manager wake](Voice-Apps.md#the-desktops-always-on-manager-wake))
+says that someone is at the device, never who spoke. So, for ambient input:
+
+- **`auto_submit` is off.** An ambient dictation waits for a confirmation on its read-back,
+  whatever `auto_submit` says globally or for the surface.
+- **A go-ahead-now phrase is a plain end command,** whatever `override_phrases` says: the dictation
+  ends and its read-back waits. A confirm-first phrase waits, as it always does.
+- **Only the enrolled user's confirmation commits it** to the user's fleet: a waiting session's
+  input, a task or a draft, or the Manager
+  ([Voice Dictation Intents → What OK Commits](Voice-Dictation-Intents.md#what-ok-commits)). The
+  confirmation is one of:
+  - **a confirm on the device that heard the wake:** a key, a click or a tap on the read-back, the
+    keyboard path every read-back has; or
+  - **a spoken OK that passes the user's speaker verification:** the answer's own audio passes the
+    verification a Manager wake passes
+    ([Voice Activation → Wake detection stages](Voice-Activation.md#wake-detection-stages), stage
+    4), against the user's own enrolled profile and its calibrated threshold
+    ([Voice Activation → Voice enrollment](Voice-Activation.md#voice-enrollment)). An OK that
+    fails it, or any spoken OK while the user has no enrolled profile, does not commit: the
+    read-back stays pending, says that the OK was not recognised as the user's, and the device
+    confirm still works.
+- **Other answers need no verification.** A correction from any voice changes the text and leaves
+  the read-back pending, and its `understood` sentence names the change. A cancel from any voice
+  cancels, because refusing is always safe.
+- **The record says how it was confirmed:** `input_mode`, `confirmed_by` and `speaker_score` in
+  [The ReadBack Record](#the-readback-record).
+
+Speaker verification is a signal, not authentication: it turns away the other voices in the room,
+not a recording or a close imitation of the user, which
+[Voice Activation → Voice enrollment](Voice-Activation.md#voice-enrollment) does not expect it to
+reject. The device confirm is the one only a person at the device can give, so it is always
+offered, and `ambient_confirm = "device"` makes it the only one. Inside a voice app's own session,
+which reaches the fleet only through a proposal the user taps, the read-back is answered under the
+app's authority and its speaker gate
+([Voice Apps → Authority levels and escalation](Voice-Apps.md#authority-levels-and-escalation));
+its input is ambient too, so `auto_submit` and the go-ahead-now phrases are off there as well.
+Explicit input is unchanged.
+
+_Proposed 2026-12-10 for the security finding #138 (the auto-submit and go-ahead-now phrases let an
+ambient desk wake commit without waiting for OK); not approved._
+
 ## Answering a Read-Back
 
 While a read-back is pending, an utterance is parsed as an answer, not as new content:
@@ -201,6 +253,11 @@ edit the read-back at any time; voice is never the only way.
 
 _Approved 2026-11-26 by ZK (S-1, G5, G6, G7)._
 
+On ambient input, an OK commits only as
+[Ambient input waits for the enrolled user](#ambient-input-waits-for-the-enrolled-user) says: a
+confirm on the device, or a spoken OK that passes the user's speaker verification.
+_Proposed (#138)._
+
 ## Committing
 
 On OK, exactly the read-back text goes to the destination that
@@ -209,7 +266,10 @@ On OK, exactly the read-back text goes to the destination that
 OK), or a call's decision ([Voice Channel](Voice-Channel.md)). The transcript, the corrections and
 any anchors are recorded with it under the artifact-retention policy. With `auto_submit` false,
 nothing is committed without OK, unless the user closed the dictation with a go-ahead-now phrase
-([Closing phrases](#closing-phrases)).
+([Closing phrases](#closing-phrases)). Ambient input is committed only on the enrolled user's
+confirmation, whatever `auto_submit` or a closing phrase says
+([Ambient input waits for the enrolled user](#ambient-input-waits-for-the-enrolled-user)).
+_Proposed (#138)._
 
 ## The ReadBack Record
 
@@ -228,6 +288,9 @@ interface ReadBack {
     | 'spec_draft'
     | 'manager' // manager: a question to the Manager Agent
     | 'call_decision';
+  input_mode: 'explicit' | 'ambient'; // Voice-Apps.md, Ambient and explicit input
+  confirmed_by?: 'device' | 'voice' | 'went_ahead'; // set on commit; went_ahead: auto_submit or a go-ahead-now phrase
+  speaker_score?: number; // a spoken OK on ambient input: its speaker-verification score
 }
 ```
 
@@ -237,6 +300,11 @@ The whole `CorrectionResult` is recorded with the commit (§ Committing).
 [Voice Dictation Intents → Anchoring Feedback](Voice-Dictation-Intents.md#anchoring-feedback).
 
 _Approved 2026-11-26 by ZK (S-1, G3, G4)._
+
+`input_mode`, `confirmed_by` and `speaker_score` are Proposed (#138): a committed read-back whose
+`input_mode` is `ambient` never has `confirmed_by = 'went_ahead'`, and one confirmed by `voice`
+carries the score that passed
+([Ambient input waits for the enrolled user](#ambient-input-waits-for-the-enrolled-user)).
 
 ## Measurements
 
@@ -285,8 +353,9 @@ immediate_phrases = ["go ahead right away", "go ahead without confirmation", "go
 review_phrases = ["ask for confirmation before sending", "ask for confirmation before executing", "ask for confirmation first", "ask me before sending", "confirm with me first"]
 end_command_pause_ms = 200     # VUC-R6 (an Apple M1 Pro laptop, synthetic speech, 2026-11-24); R5 re-checks
 end_command_hold_ms = 1200     # VUC-R6 (an Apple M1 Pro laptop, synthetic speech, 2026-11-24); R5 re-checks
-auto_submit = false            # dictation: false waits for OK on the read-back, true goes ahead at once
-override_phrases = true        # whether "go ahead right away" / "ask for confirmation before sending" may override auto_submit
+auto_submit = false            # dictation: false waits for OK on the read-back, true goes ahead at once; never for ambient input (Proposed, #138)
+override_phrases = true        # whether "go ahead right away" / "ask for confirmation before sending" may override auto_submit; never for ambient input (Proposed, #138)
+ambient_confirm = "device_or_voice"  # what commits ambient input: "device_or_voice" | "device" (Proposed, #138)
 ```
 
 ## Acceptance Gates
@@ -295,9 +364,31 @@ override_phrases = true        # whether "go ahead right away" / "ask for confir
   unless `auto_submit` is set for that surface, or the user closed the dictation with a
   go-ahead-now phrase ([Closing phrases](#closing-phrases)).
 
+The gates for ambient input, Proposed (#138) with
+[Ambient input waits for the enrolled user](#ambient-input-waits-for-the-enrolled-user):
+
+- **Ambient input never goes ahead at once.** With `auto_submit = true` globally and for the
+  surface, and `override_phrases = true`, an ambient dictation closed with each `immediate_phrases`
+  entry, and one closed with an end command, leaves its read-back pending: nothing reaches the
+  session, the task, the draft or the Manager before a confirmation. The control: the same
+  fixtures given as explicit input go ahead, as `auto_submit` and the phrases say.
+- **Only the enrolled user confirms ambient input.** On a pending ambient read-back, a device
+  confirm commits, and so does a spoken OK in the user's enrolled voice. A spoken OK in another
+  voice (another enrolled member of the household, an unenrolled voice, speech from a television),
+  one whose score is below the user's calibrated threshold, and any spoken OK while the user has
+  no enrolled profile each leave it pending and say why. With `ambient_confirm = "device"`, the
+  OK in the user's own voice leaves it pending too. A correction from any voice changes the text
+  and keeps it pending; a cancel from any voice cancels.
+- **The record shows how ambient input was confirmed.** Every committed read-back carries
+  `input_mode` and `confirmed_by`, and a spoken OK on ambient input carries `speaker_score`; no
+  committed read-back with `input_mode = 'ambient'` has `confirmed_by = 'went_ahead'`.
+
 ## Cross-References
 
-- [Voice Activation](Voice-Activation.md) — the activation modes, whose ends end the input.
+- [Voice Activation](Voice-Activation.md) — the activation modes, whose ends end the input; the
+  speaker verification a spoken OK on ambient input passes.
+- [Voice Apps](Voice-Apps.md) — ambient and explicit input, the authority levels and the speaker
+  gate.
 - [Voice Transcription](Voice-Transcription.md) — the correction records the read-back marks.
 - [Voice Dictation Intents](Voice-Dictation-Intents.md) — the destinations OK commits to.
 - [Voice Channel](Voice-Channel.md) — calls, whose decisions are read back.

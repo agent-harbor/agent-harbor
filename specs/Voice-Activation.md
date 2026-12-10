@@ -1,7 +1,7 @@
 ---
 title: Voice Activation
 status: Draft
-last_updated: 2026-11-24
+last_updated: 2026-12-10
 ---
 
 # Voice Activation
@@ -91,9 +91,13 @@ heard it ([Voice Apps → The desktop's always-on Manager wake](Voice-Apps.md#th
 _Amended for voice apps (D4, D6, D10), approved 2026-11-27 and 2026-11-29 by ZK
 (voice-apps questions 2, 3 and 5; relayed by voice-mgr)._
 
-Either way it is read back before it is sent ([Voice Read-Back](Voice-Read-Back.md)). During a
-call, follow-up utterances need no wake phrase. Every origin uses the same ASR/TTS backends and
-artifact-retention policy, so a Telegram call, a WebRTC call and an always-on utterance on the
+Either way it is read back before it is sent ([Voice Read-Back](Voice-Read-Back.md)). It is sent
+only on the user's own confirmation of that read-back, a confirm on the device or a spoken OK that
+passes [stage 4](#wake-detection-stages)'s verification, and never by `auto_submit` or a
+go-ahead-now phrase
+([Voice Read-Back → Ambient input waits for the enrolled user](Voice-Read-Back.md#ambient-input-waits-for-the-enrolled-user)).
+_Proposed (#138)._ During a call, follow-up utterances need no wake phrase. Every origin uses the
+same ASR/TTS backends and artifact-retention policy, so a Telegram call, a WebRTC call and an always-on utterance on the
 desktop produce comparable transcripts, audio artifacts and Manager Agent messages.
 
 ## Desktop Global Audio Entry
@@ -114,6 +118,12 @@ Both surfaces must reuse the `ah task --voice-input` /
 normalization, ASR, domain correction, intent parsing, and Manager Agent routing.
 Tier-1 may capture audio and show state, but it must not carry a divergent ASR
 implementation or a separate intent parser.
+
+The two surfaces differ in what they may commit. Hold-to-talk is explicit input; the always-on
+leader keyword is ambient, so its utterance never launches, sends or saves anything on its own: it
+waits on its read-back for the user's own confirmation
+([Voice Read-Back → Ambient input waits for the enrolled user](Voice-Read-Back.md#ambient-input-waits-for-the-enrolled-user)).
+_Proposed (#138)._
 
 Microphone capture is one interface, defined once in the `ah-voice` crate
 ([Voice Backend System → Crate Architecture](Voice-Backend-System.md#crate-architecture)),

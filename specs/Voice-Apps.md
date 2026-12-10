@@ -1,7 +1,7 @@
 ---
 title: Voice Apps
 status: Draft
-last_updated: 2026-11-27
+last_updated: 2026-12-10
 ---
 
 # Voice Apps
@@ -16,6 +16,8 @@ last_updated: 2026-11-27
 > Manager wake (D4) (2026-11-29, voice-apps q3); the general display takeover, spoken lines,
 > [Endpoint configuration](#endpoint-configuration) and the endpoint's surface object (2026-11-30).
 > The implementation plan is [2026-11-27-Voice-Apps](../milestones/2026-11-27-Voice-Apps.milestones.org).
+> Proposed, not approved: the rows of [Threats and Privacy](#threats-and-privacy) and the text
+> they point to, marked _Proposed_ where it stands (security and privacy findings of 2026-12-10).
 
 ## Summary
 
@@ -315,7 +317,10 @@ Every voice input has an **input mode**, recorded with everything it causes:
 - **`ambient`:** heard by an always-on microphone, through a wake or a trigger and not through a
   deliberate act on a trusted device. This covers the desktop's always-on listener and every voice
   endpoint. Anyone in the room, a recording or a television can produce ambient input, so ambient
-  input never carries the user's full authority, whatever the speaker gate says.
+  input never carries the user's full authority, whatever the speaker gate says. Nor does it ever
+  go ahead without a confirmation: `auto_submit` and the go-ahead-now phrases are off for it
+  ([Voice Read-Back → Ambient input waits for the enrolled user](Voice-Read-Back.md#ambient-input-waits-for-the-enrolled-user)).
+  _Proposed (#138)._
 
 ### Authority levels and escalation
 
@@ -347,6 +352,11 @@ the person at the device whose microphone heard the wake:
   Routing's: its presence tracker counts the user **at the screen** on that device (Notification
   Routing → Whereabouts), and for this decision the input window is **60 s**, not the routing
   default of 10 minutes. Any other presence signal the tracker gains counts the same way.
+  The request goes ahead only on the user's own confirmation of that read-back: a confirm on the
+  device, or a spoken OK that passes the user's speaker verification. `auto_submit` and the
+  go-ahead-now phrases never skip it
+  ([Voice Read-Back → Ambient input waits for the enrolled user](Voice-Read-Back.md#ambient-input-waits-for-the-enrolled-user)).
+  _Proposed (#138)._
 - **Otherwise it becomes a card:** when the device is not "at the screen" (no input within 60 s,
   or the OS session locked), or the tracker shows the user at the screen on another device, the
   request becomes a V1 proposal ([Authority levels and escalation](#authority-levels-and-escalation)).
@@ -779,6 +789,22 @@ site-pack version; and any `siteModes` it writes follow the site-pack rules.
 For a voice app, a setup session additionally may not raise the app's authority level, change a
 voice inbound policy, or enroll a voice: those are the user's own acts on a trusted device. A
 voice app's self-test is a fixture utterance through its verifier, with no microphone.
+
+## Threats and Privacy
+
+What the voice-app design must answer for the people within reach of a microphone, and where it
+does. Each row names the threat, where it arises, the rule that answers it, and the acceptance
+criteria that check the rule. _Proposed 2026-12-10 for the security and privacy findings of that
+day; not approved._
+
+| Threat                                                                                                                                                                                                                                                                                                    | Where it arises                                                                                                                                                                                                 | The rule                                                                                                                                                                                                                                                                                                   | Checked by                                                                                     |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| **T1 (#138): a voice that is not the user's commits input to the fleet.** A call on a speaker, a video, a television or a visitor says the Manager's name, a request and "go ahead right away", or speaks while `auto_submit` is on, and the request reaches a waiting session or the Manager with no OK. | the desktop's always-on Manager wake while the operator is present ([The desktop's always-on Manager wake](#the-desktops-always-on-manager-wake)); presence says that someone is at the device, never who spoke | ambient input never goes ahead at once, and only the user's own confirmation commits it: a confirm on the device, or a spoken OK that passes the user's speaker verification ([Voice Read-Back → Ambient input waits for the enrolled user](Voice-Read-Back.md#ambient-input-waits-for-the-enrolled-user)) | the ambient gates of [Voice Read-Back → Acceptance Gates](Voice-Read-Back.md#acceptance-gates) |
+
+**What remains.** T1: a recording or a close imitation of the user's voice can pass speaker
+verification ([Voice Activation → Voice enrollment](Voice-Activation.md#voice-enrollment) does not
+expect it to reject a replay). Against that, the device confirm is always offered, and
+`[voice.readback] ambient_confirm = "device"` makes it the only confirmation.
 
 ## Cross-References
 

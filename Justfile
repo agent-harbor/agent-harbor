@@ -5908,6 +5908,13 @@ test-extras-ci-coverage-contract:
 test-agents-branch-ci-contract:
     @bash "{{root-dir}}/tests/agents-branch-ci-contract-test" "{{just_executable()}}"
 
+# The voice specs keep their security and privacy amendments of 2026-12-10
+# (the findings' rules, read back from the spec text), and every mutation that
+# reverts one of them is rejected. Reads only specs/; builds nothing.
+test-voice-security-spec-contract:
+    @python3 "{{root-dir}}/tests/voice_security_spec_contract.py"
+    @python3 "{{root-dir}}/tests/voice_security_spec_contract.py" --mutations
+
 # Exercise the real shared hook, including exact vendored-byte approval.
 test-large-file-hook:
     @python3 "{{root-dir}}/tests/large_file_hook_tests.py"
