@@ -300,8 +300,11 @@ fn render_bytes(document: &Value, format: KeyedFormat) -> std::io::Result<Vec<u8
 
 /// What delivery recorded from the file it merged into, for teardown.
 struct Recorded {
+    /// Each session key and its value before the session (`None`: absent).
     originals: Vec<(Vec<String>, Option<Value>)>,
+    /// The tables the session's keys would create.
     created_parents: Vec<Vec<String>>,
+    /// Whether the file was there.
     existed: bool,
 }
 
@@ -329,12 +332,7 @@ impl KeyedFile {
                     Some(bytes) => parse_bytes(bytes, self.format)?,
                     None => Value::Object(Map::new()),
                 };
-                let (originals, created_parents) = self.originals(&document);
-                recorded = Some(Recorded {
-                    originals,
-                    created_parents,
-                    existed,
-                });
+                recorded = Some(self.record(&document, existed));
                 if !self.write {
                     return Ok(Edit::Keep);
                 }
@@ -368,9 +366,10 @@ impl KeyedFile {
         })
     }
 
-    /// Each session key's value in `document` (`None`: absent), and the
-    /// tables the session's keys would create there.
-    fn originals(&self, document: &Value) -> (Vec<(Vec<String>, Option<Value>)>, Vec<Vec<String>>) {
+    /// What teardown needs from `document`, the file as delivery read it
+    /// (`existed`: whether it was there): each session key's value there,
+    /// and the tables the session's keys would create there.
+    fn record(&self, document: &Value, existed: bool) -> Recorded {
         let mut originals = Vec::new();
         let mut created_parents: Vec<Vec<String>> = Vec::new();
         for leaf in leaves(&self.values) {
@@ -382,7 +381,11 @@ impl KeyedFile {
             }
             originals.push((leaf.clone(), get(document, &leaf).cloned()));
         }
-        (originals, created_parents)
+        Recorded {
+            originals,
+            created_parents,
+            existed,
+        }
     }
 }
 
