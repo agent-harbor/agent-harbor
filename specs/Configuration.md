@@ -2811,13 +2811,15 @@ on the agent notification channel
 from sessions this agent spawned"), and the bounds on the LLM API proxy's
 re-arm of an ended monitor watch
 ([Agent-Notification-Channel.md](Agent-Notification-Channel.md) § "Keeping the
-monitor armed: proxy re-arm after expiry").
+monitor armed: proxy re-arm after expiry"), and the idle backstop's wait
+(ANC-AREQ7).
 
 ```toml
 [notifications]
 slow-threshold = "1h"                       # every command
 monitor-rearm-min-interval = "5m"           # never two re-arms of one session within this
 monitor-rearm-max = 200                     # re-arms per session
+idle-backstop = "10s"                       # type a channel event at an idle prompt after this
 
 [notifications.slow-threshold-per-command]
 review = "2h"                               # a slow-by-design command raises its own
@@ -2828,6 +2830,16 @@ review = "2h"                               # a slow-by-design command raises it
 - `notifications.slow-threshold-per-command`: a table keyed by command name. More
   specific than the global key, so it wins against it — this is how a command that
   is slow by design raises its threshold **without disabling the signal**.
+- `notifications.idle-backstop`: a duration in the same syntax, default 10
+  seconds. How long a session must sit idle at its prompt, with no turn
+  started, after a `session.messaged` event is appended before TUI injection
+  types that event ([Agent-Notification-Channel.md](Agent-Notification-Channel.md)
+  ANC-AREQ7, "Every channel has an idle backstop"). `ah agent start`
+  resolves it through the file layers only (it has no flag or environment
+  variable) and hands it to the session's recorder, which applies it in its
+  TUI-injection decision. A malformed value is reported against the layer
+  that set it. `0` means no grace: the event is typed as soon as the session
+  is idle at its prompt.
 
 Flag / ENV mapping:
 

@@ -421,6 +421,11 @@ import {
   type VoiceSurface,
   type VoiceSurfaceDeclaration,
 } from './voice-rings.js';
+import {
+  readVoiceCallRecords,
+  type VoiceCallRecord,
+  type VoiceUrgentMark,
+} from './voice-call-records.js';
 import type {
   LlmTrafficAvailability,
   LlmTrafficExchangeDetail,
@@ -5116,6 +5121,27 @@ export class ApiClient {
     await this.request<unknown>(`/voice/surfaces/${encodeURIComponent(surfaceId)}`, {
       method: 'PUT',
       body: JSON.stringify(declaration),
+    });
+  }
+
+  /**
+   * The user's call records, newest first (`GET /api/v1/voice/call-records`;
+   * specs/WebUI-PRD.md WCALL-AREQ7), those that rang at or after `since`
+   * (RFC 3339) when given; malformed records are dropped.
+   */
+  async listVoiceCallRecords(since?: string): Promise<VoiceCallRecord[]> {
+    const query = since ? `?since=${encodeURIComponent(since)}` : '';
+    return readVoiceCallRecords(await this.request<unknown>(`/voice/call-records${query}`));
+  }
+
+  /**
+   * The user's "was this urgent?" mark of an urgent call
+   * (`POST /api/v1/manager/urgent-calls/{callId}/mark`).
+   */
+  async markUrgentCall(callId: string, mark: VoiceUrgentMark): Promise<void> {
+    await this.request<unknown>(`/manager/urgent-calls/${encodeURIComponent(callId)}/mark`, {
+      method: 'POST',
+      body: JSON.stringify({ mark }),
     });
   }
 
