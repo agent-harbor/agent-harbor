@@ -44,6 +44,11 @@ specs/evidence/**
 # would break the checksums.
 fixtures/metacraft-branching-policy/**
 
+# The channel probe's recorded website page: release-messaging.test.tsx in
+# apps/agent-harbor.com compares it byte for byte with the markup the download
+# sections render, so a reformat makes that test fail.
+tests/fixtures/public-channels/website-downloads-rendered.html
+
 # Generated study results pages: check_integ_results.py compares each page's
 # generated part byte for byte with integ_analysis.py's render_md, and both
 # scripts are pinned by the study's pre-registration, so a reformat would make
