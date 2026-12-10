@@ -365,7 +365,8 @@ run_native_install_internal() {
     error "Native installation failed"
     return 1
   fi
-  verify_installation "$family"
+  verify_installation "$family" || return 1
+  note_missing_ripgrep "$family"
 }
 
 # >>> install-dev-only: the standalone entry point; the bundle's is install.sh's main.

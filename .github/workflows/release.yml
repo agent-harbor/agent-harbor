@@ -2564,8 +2564,8 @@ jobs:
       # (specs/Packaging.md, PKG-AREQ1, channels 6 and 7): agent-harbor, the
       # one Agent Harbor package, which pulls agent-harbor-fs and
       # agent-harbor-ai-tools from the repository (BPP-M2p). On Arch its
-      # desktop stack is hard (nFPM writes no optdepends); the .apk declares
-      # none.
+      # desktop stack is hard and the other soft dependencies are optdepends,
+      # which pacman does not install; the .apk declares none.
       - name: Verify Arch Linux repository installation
         # Unsigned until issues/2026-11-12-the-arch-and-alpine-repositories-are-unsigned-x86-64-only-and-their-documented-key-urls-answer-404.org
         # is fixed (IS-M4): with no gpg-key.asc the script sets SigLevel = Never.
