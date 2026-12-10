@@ -47,6 +47,7 @@ pub mod hkdf_util;
 pub mod kdf;
 pub mod key;
 pub mod sign;
+pub mod vault_format;
 pub mod wrap;
 
 pub use error::{CryptoError, Result};

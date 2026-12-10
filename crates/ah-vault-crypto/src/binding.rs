@@ -26,17 +26,20 @@
 //! ```text
 //! dek_wrap_ad = "AH/vault/dek-wrap/v2" ‖ u64be(len(vault_id)) ‖ vault_id
 //!               ‖ u64be(len(object_id)) ‖ object_id ‖ u64be(version) ‖ tombstone
+//!               ‖ SHA-256(payload)
 //! payload_ad  = "AH/vault/secret/v2"   ‖ u64be(len(vault_id)) ‖ vault_id
 //!               ‖ u64be(len(object_id)) ‖ object_id ‖ tombstone
 //! ```
 //!
-//! `tombstone` is one byte, `0x01` or `0x00`. Each variable field is
-//! length-prefixed and each other field has a fixed width, so the encoding is
-//! injective, and the distinct prefixes keep a DEK wrap from opening as a
-//! payload. The AEAD layer authenticates the encoding after the blob header,
-//! whose `FORMAT` byte is `0x02` ([`crate::aead::WireFormat::ObjectBound`]).
+//! `tombstone` is one byte, `0x01` or `0x00`, and `SHA-256(payload)` is the
+//! 32-byte digest of the whole payload blob, header included
+//! ([`payload_digest`]). Each variable field is length-prefixed and each other
+//! field has a fixed width, so the encoding is injective, and the distinct
+//! prefixes keep a DEK wrap from opening as a payload. The AEAD layer
+//! authenticates the encoding after the blob header, whose `FORMAT` byte is
+//! `0x02` ([`crate::aead::WireFormat::ObjectBound`]).
 //!
-//! ## Why the version is bound by the DEK wrap only
+//! ## Why the version and the digest are bound by the DEK wrap only
 //!
 //! An object's version advances without its content changing: a Team Key
 //! rewrap leaves the payload byte-for-byte unchanged, and a write refused with
@@ -44,13 +47,13 @@
 //! the plaintext and rewrites only the DEK wrap
 //! ([`crate::envelope::rebind_object_dek`]), so the DEK wrap carries the
 //! version and the payload carries the three values that never change for one
-//! payload. Every content write uses a fresh DEK, so the DEK wrap bound to a
-//! version yields the one DEK that version's payload is sealed under, and key
-//! commitment ([`crate::aead`]) keeps every other payload from opening under
-//! it. That holds against everyone who does not know the DEK: a party that
-//! does (a member removed from a team before its objects are re-encrypted) can
-//! seal another payload under it, and that payload opens under the object's
-//! DEK wrap.
+//! payload. The DEK wrap also carries the digest of the payload blob, so it
+//! opens next to that one payload only, and a rewrite keeps the digest. Every
+//! content write uses a fresh DEK, and key commitment ([`crate::aead`]) keeps a
+//! payload sealed under another DEK from opening under it. A party that knows
+//! a DEK but not the KEK (a member removed from a team, whose DEKs a Team Key
+//! rewrap keeps) can seal another payload under that DEK, but that payload has
+//! another digest, so no DEK wrap of the object opens next to it.
 //!
 //! Spec: `specs/Platform-Login-and-Credential-Sync.md` § "Object binding",
 //! which also defines the vault id (`personal:` followed by the vault
@@ -58,6 +61,18 @@
 //! objects that are never synced.
 
 use crate::error::{CryptoError, Result};
+use sha2::{Digest, Sha256};
+
+/// Length of [`payload_digest`]: a SHA-256 digest.
+pub const PAYLOAD_DIGEST_LEN: usize = 32;
+
+/// The digest a format-2 DEK wrap binds: SHA-256 of the whole payload blob
+/// (`sealed_secret`), header included. Sealing computes it over the payload it
+/// just sealed; opening and re-binding compute it over the payload they are
+/// given, so a DEK wrap opens only next to the payload it was written with.
+pub fn payload_digest(sealed_secret: &[u8]) -> [u8; PAYLOAD_DIGEST_LEN] {
+    Sha256::digest(sealed_secret).into()
+}
 
 /// Prefix of the associated data of a format-2 object's DEK wrap.
 pub const DEK_WRAP_AD_PREFIX: &[u8] = b"AH/vault/dek-wrap/v2";
@@ -124,12 +139,17 @@ impl<'a> ObjectBinding<'a> {
             && self.tombstone == other.tombstone
     }
 
-    /// The canonical associated data of the object's DEK wrap (`dek_wrap_ad`).
+    /// The canonical associated data of the object's DEK wrap (`dek_wrap_ad`),
+    /// next to the payload whose [`payload_digest`] is `payload_digest`.
     ///
     /// Fails with [`CryptoError::InvalidParameter`] when the vault id or the
     /// object id is empty.
-    pub fn dek_wrap_ad(&self) -> Result<Vec<u8>> {
-        self.encode(DEK_WRAP_AD_PREFIX, true)
+    pub fn dek_wrap_ad(&self, payload_digest: &[u8; PAYLOAD_DIGEST_LEN]) -> Result<Vec<u8>> {
+        let mut ad = self.encode_ids(DEK_WRAP_AD_PREFIX, 8 + 1 + PAYLOAD_DIGEST_LEN)?;
+        ad.extend_from_slice(&self.version.to_be_bytes());
+        ad.push(u8::from(self.tombstone));
+        ad.extend_from_slice(payload_digest);
+        Ok(ad)
     }
 
     /// The canonical associated data of the object's payload (`payload_ad`).
@@ -137,13 +157,14 @@ impl<'a> ObjectBinding<'a> {
     /// Fails with [`CryptoError::InvalidParameter`] when the vault id or the
     /// object id is empty.
     pub fn payload_ad(&self) -> Result<Vec<u8>> {
-        self.encode(PAYLOAD_AD_PREFIX, false)
+        let mut ad = self.encode_ids(PAYLOAD_AD_PREFIX, 1)?;
+        ad.push(u8::from(self.tombstone));
+        Ok(ad)
     }
 
-    /// The shared encoder of both associated data: the prefix, the
-    /// length-prefixed vault id and object id, the version (DEK wrap only) and
-    /// the tombstone byte.
-    fn encode(&self, prefix: &[u8], with_version: bool) -> Result<Vec<u8>> {
+    /// The start both associated data share: the prefix and the
+    /// length-prefixed vault id and object id, with room for `tail` more bytes.
+    fn encode_ids(&self, prefix: &[u8], tail: usize) -> Result<Vec<u8>> {
         if self.vault_id.is_empty() {
             return Err(CryptoError::InvalidParameter(
                 "object binding: the vault id must not be empty",
@@ -155,15 +176,11 @@ impl<'a> ObjectBinding<'a> {
             ));
         }
         let mut ad = Vec::with_capacity(
-            prefix.len() + 8 + self.vault_id.len() + 8 + self.object_id.len() + 8 + 1,
+            prefix.len() + 8 + self.vault_id.len() + 8 + self.object_id.len() + tail,
         );
         ad.extend_from_slice(prefix);
         push_length_prefixed(&mut ad, self.vault_id);
         push_length_prefixed(&mut ad, self.object_id);
-        if with_version {
-            ad.extend_from_slice(&self.version.to_be_bytes());
-        }
-        ad.push(u8::from(self.tombstone));
         Ok(ad)
     }
 }
@@ -188,7 +205,7 @@ impl core::fmt::Debug for ObjectBinding<'_> {
 }
 
 /// Append `u64be(len(field)) ‖ field`.
-fn push_length_prefixed(out: &mut Vec<u8>, field: &[u8]) {
+pub(crate) fn push_length_prefixed(out: &mut Vec<u8>, field: &[u8]) {
     out.extend_from_slice(&(field.len() as u64).to_be_bytes());
     out.extend_from_slice(field);
 }
@@ -197,13 +214,18 @@ fn push_length_prefixed(out: &mut Vec<u8>, field: &[u8]) {
 mod tests {
     use super::*;
 
+    const DIGEST: [u8; PAYLOAD_DIGEST_LEN] = [0x5a; PAYLOAD_DIGEST_LEN];
+
     /// Shifting bytes between the vault id and the object id changes the
     /// encoding: the length prefixes keep the field boundaries.
     #[test]
     fn test_object_binding_length_prefixes_keep_field_boundaries() {
         let a = ObjectBinding::live(b"team:ops", b"acct_x", 1);
         let b = ObjectBinding::live(b"team:op", b"sacct_x", 1);
-        assert_ne!(a.dek_wrap_ad().unwrap(), b.dek_wrap_ad().unwrap());
+        assert_ne!(
+            a.dek_wrap_ad(&DIGEST).unwrap(),
+            b.dek_wrap_ad(&DIGEST).unwrap()
+        );
         assert_ne!(a.payload_ad().unwrap(), b.payload_ad().unwrap());
     }
 
@@ -214,10 +236,24 @@ mod tests {
         let v1 = ObjectBinding::live(b"team:ops", b"acct_x", 1);
         let v2 = v1.at_version(2);
         assert_eq!(v1.payload_ad().unwrap(), v2.payload_ad().unwrap());
-        assert_ne!(v1.dek_wrap_ad().unwrap(), v2.dek_wrap_ad().unwrap());
-        assert_ne!(v1.payload_ad().unwrap(), v1.dek_wrap_ad().unwrap());
+        assert_ne!(
+            v1.dek_wrap_ad(&DIGEST).unwrap(),
+            v2.dek_wrap_ad(&DIGEST).unwrap()
+        );
+        assert_ne!(v1.payload_ad().unwrap(), v1.dek_wrap_ad(&DIGEST).unwrap());
         assert!(v1.binds_same_payload(&v2));
         assert!(!v1.binds_same_payload(&v2.with_tombstone(true)));
+    }
+
+    /// The DEK-wrap encoding ends with the payload digest, so two payloads
+    /// never share a DEK-wrap encoding.
+    #[test]
+    fn test_object_binding_dek_wrap_ends_with_the_payload_digest() {
+        let binding = ObjectBinding::live(b"team:ops", b"acct_x", 1);
+        let other = payload_digest(b"another payload blob");
+        let ad = binding.dek_wrap_ad(&DIGEST).unwrap();
+        assert!(ad.ends_with(&DIGEST));
+        assert_ne!(ad, binding.dek_wrap_ad(&other).unwrap());
     }
 
     #[test]

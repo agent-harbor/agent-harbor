@@ -266,9 +266,14 @@ pub fn open(key: &SymmetricKey, blob: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
 
 /// [`open`] for a blob of the `expected` wire format. Any other format is
 /// refused before decryption. A [`WireFormat::Generic`] blob where a
-/// [`WireFormat::ObjectBound`] one is expected is a format-1 vault object and
-/// fails with [`CryptoError::LegacyFormat`], so a caller never falls back to
-/// opening a vault object without its binding.
+/// [`WireFormat::ObjectBound`] one is expected fails as
+/// [`CryptoError::Decryption`], like any other vault-object blob that does not
+/// open: its `FORMAT` byte is unauthenticated until the blob opens, so it says
+/// nothing about the object, and only [`crate::envelope::open_object`] reports
+/// a format-1 object, once it has opened with the format-1 associated data. A
+/// [`WireFormat::ObjectBound`] blob where a [`WireFormat::Generic`] one is
+/// expected is not one the generic functions read
+/// ([`CryptoError::MalformedInput`]).
 pub(crate) fn open_as(
     expected: WireFormat,
     key: &SymmetricKey,
@@ -279,7 +284,7 @@ pub(crate) fn open_as(
     // layout from.
     match (expected, wire_format(blob)?) {
         (expected, found) if expected == found => {}
-        (WireFormat::ObjectBound, WireFormat::Generic) => return Err(CryptoError::LegacyFormat),
+        (WireFormat::ObjectBound, WireFormat::Generic) => return Err(CryptoError::Decryption),
         _ => return Err(CryptoError::MalformedInput("unsupported wire format")),
     }
     let alg = AeadAlg::from_id(blob[3])?;

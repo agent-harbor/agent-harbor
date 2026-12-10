@@ -16,7 +16,8 @@
 //! - a tombstone presented as a live object, and the reverse (the flag
 //!   flipped);
 //! - a stale payload spliced under the current version's DEK wrap;
-//! - a blob whose `FORMAT` byte was turned to the other format.
+//! - a blob whose `FORMAT` byte was turned to the other format, opened or
+//!   re-bound.
 //!
 //! The controls show that honest objects still seal and open, that a version
 //! or KEK change re-wraps only the DEK, that a format-1 object is called one
@@ -32,11 +33,12 @@ use std::io::Write;
 use ah_vault_crypto::CryptoError;
 use ah_vault_crypto::SymmetricKey;
 use ah_vault_crypto::aead::{self, AeadAlg, DEFAULT_ALG, WireFormat, wire_format};
-use ah_vault_crypto::binding::ObjectBinding;
+use ah_vault_crypto::binding::{ObjectBinding, payload_digest};
 use ah_vault_crypto::envelope::{
     Migration, ObjectEnvelope, migrate_object, open_object, open_secret, rebind_object_dek,
     seal_object, seal_object_with, seal_secret_with, seal_with_envelope, unwrap_dek, wrap_dek,
 };
+use ah_vault_crypto::vault_format::MarkerVerdict;
 use proptest::prelude::*;
 
 /// Personal vault ids: `personal:` and the vault fingerprint in hex.
@@ -314,6 +316,7 @@ fn object_binding_control_seal_open_and_rebind() {
                 &old_team_key,
                 &new_team_key,
                 &shared.wrapped_dek,
+                &shared.sealed_secret,
                 &at_7,
                 &at_8,
             )
@@ -340,6 +343,7 @@ fn object_binding_control_seal_open_and_rebind() {
             &new_team_key,
             &new_team_key,
             &rewrapped.wrapped_dek,
+            &rewrapped.sealed_secret,
             &at_8,
             &at_8.at_version(11),
         )
@@ -372,6 +376,7 @@ fn object_binding_control_seal_open_and_rebind() {
                 &old_team_key,
                 &new_team_key,
                 &shared.wrapped_dek,
+                &shared.sealed_secret,
                 &at_7,
                 &to,
             );
@@ -388,6 +393,7 @@ fn object_binding_control_seal_open_and_rebind() {
                 &old_team_key,
                 &new_team_key,
                 &shared.wrapped_dek,
+                &shared.sealed_secret,
                 &wrong_from,
                 &at_8
             ),
@@ -424,10 +430,16 @@ fn object_binding_control_migration_reseals_legacy_objects_which_then_open() {
 
         // Migrate at the ledger version + 1 (3 + 1).
         let mut classified = Vec::new();
-        let migrated = match migrate_object(&umk, &legacy_wrap, &legacy_payload, |plaintext| {
-            classified.push(plaintext.to_vec());
-            Ok(at_4)
-        })
+        let migrated = match migrate_object(
+            &umk,
+            &legacy_wrap,
+            &legacy_payload,
+            MarkerVerdict::NotMigrated,
+            |plaintext| {
+                classified.push(plaintext.to_vec());
+                Ok(at_4)
+            },
+        )
         .unwrap()
         {
             Migration::Resealed(envelope) => envelope,
@@ -464,9 +476,13 @@ fn object_binding_control_migration_reseals_legacy_objects_which_then_open() {
 
         // Idempotent: migrating the result again changes nothing and never
         // calls the classifier.
-        let again = migrate_object(&umk, &migrated.wrapped_dek, &migrated.sealed_secret, |_| {
-            panic!("a format-2 object was opened by the migration")
-        })
+        let again = migrate_object(
+            &umk,
+            &migrated.wrapped_dek,
+            &migrated.sealed_secret,
+            MarkerVerdict::NotMigrated,
+            |_| panic!("a format-2 object was opened by the migration"),
+        )
         .unwrap();
         assert!(matches!(again, Migration::Current));
 
@@ -476,17 +492,21 @@ fn object_binding_control_migration_reseals_legacy_objects_which_then_open() {
         let gcm_payload = seal_secret_with(AeadAlg::Aes256Gcm, &dek, TOMBSTONE_PAYLOAD).unwrap();
         let gcm_wrap = wrap_dek(&umk, &dek).unwrap();
         let tombstone_at_6 = ObjectBinding::tombstone(VAULT_A, ACCOUNT_HOME, 6);
-        let Migration::Resealed(migrated_tombstone) =
-            migrate_object(&umk, &gcm_wrap, &gcm_payload, |plaintext| {
+        let Migration::Resealed(migrated_tombstone) = migrate_object(
+            &umk,
+            &gcm_wrap,
+            &gcm_payload,
+            MarkerVerdict::NotMigrated,
+            |plaintext| {
                 // The vault reads the flag from the payload it owns.
                 let is_tombstone = plaintext.windows(16).any(|w| w == b"\"tombstone\":true");
                 Ok(ObjectBinding {
                     tombstone: is_tombstone,
                     ..ObjectBinding::live(VAULT_A, ACCOUNT_HOME, 6)
                 })
-            })
-            .unwrap()
-        else {
+            },
+        )
+        .unwrap() else {
             panic!("a format-1 tombstone was reported as current");
         };
         assert_eq!(
@@ -508,17 +528,35 @@ fn object_binding_control_migration_reseals_legacy_objects_which_then_open() {
         // A wrong KEK cannot migrate (nothing is re-sealed without the key).
         let stranger = SymmetricKey::generate();
         assert!(matches!(
-            migrate_object(&stranger, &legacy_wrap, &legacy_payload, |_| Ok(at_4)),
+            migrate_object(
+                &stranger,
+                &legacy_wrap,
+                &legacy_payload,
+                MarkerVerdict::NotMigrated,
+                |_| Ok(at_4)
+            ),
             Err(CryptoError::Decryption)
         ));
         // No object is written with its halves in different formats: one that
         // has them was tampered with, in either direction.
         assert!(matches!(
-            migrate_object(&umk, &migrated.wrapped_dek, &legacy_payload, |_| Ok(at_4)),
+            migrate_object(
+                &umk,
+                &migrated.wrapped_dek,
+                &legacy_payload,
+                MarkerVerdict::NotMigrated,
+                |_| Ok(at_4)
+            ),
             Err(CryptoError::Decryption)
         ));
         assert!(matches!(
-            migrate_object(&umk, &legacy_wrap, &migrated.sealed_secret, |_| Ok(at_4)),
+            migrate_object(
+                &umk,
+                &legacy_wrap,
+                &migrated.sealed_secret,
+                MarkerVerdict::NotMigrated,
+                |_| Ok(at_4)
+            ),
             Err(CryptoError::Decryption)
         ));
     });
@@ -545,7 +583,7 @@ fn object_binding_refuses_a_format_2_object_downgraded_to_format_1() {
         let header_only = aead::open(
             &umk,
             &downgraded.wrapped_dek,
-            &labels.dek_wrap_ad().unwrap(),
+            &labels.dek_wrap_ad(&payload_digest(&object.sealed_secret)).unwrap(),
         );
         writeln!(
             log,
@@ -562,10 +600,62 @@ fn object_binding_refuses_a_format_2_object_downgraded_to_format_1() {
             &umk,
             &downgraded.wrapped_dek,
             &downgraded.sealed_secret,
+            MarkerVerdict::NotMigrated,
             |_| Ok(labels),
         );
         writeln!(log, "migration: {:?}", migrated.as_ref().map(|_| ())).unwrap();
         assert!(matches!(migrated, Err(CryptoError::Decryption)));
+    });
+}
+
+/// A relay turns the `FORMAT` byte of a format-2 DEK wrap back to `0x01`, and a
+/// device re-binds the wrap (a Team Key rewrap, a `409` retry). The re-bind
+/// fails like any other wrap that does not open: a format-1 verdict is given
+/// only once a pair opens with the format-1 associated data, never on the
+/// strength of an unauthenticated `FORMAT` byte.
+#[test]
+fn object_binding_rebind_refuses_a_downgraded_wrap() {
+    logged("rebind_downgraded_wrap", |log| {
+        let team_key = SymmetricKey::generate();
+        let at_7 = ObjectBinding::live(b"team:ops", ACCOUNT_WORK, 7);
+        let at_8 = at_7.at_version(8);
+        let shared = seal_object(&team_key, LIVE_PAYLOAD, &at_7).unwrap();
+        let mut downgraded_wrap = shared.wrapped_dek.clone();
+        downgraded_wrap[2] = 0x01;
+
+        let outcome = rebind_object_dek(
+            &team_key,
+            &team_key,
+            &downgraded_wrap,
+            &shared.sealed_secret,
+            &at_7,
+            &at_8,
+        );
+        writeln!(
+            log,
+            "rebind of a downgraded wrap: {:?}",
+            outcome.as_ref().map(|_| ())
+        )
+        .unwrap();
+        assert!(
+            matches!(outcome, Err(CryptoError::Decryption)),
+            "the rebind gave an unauthenticated verdict: {:?}",
+            outcome.as_ref().map(|_| ())
+        );
+        // Control: the wrap as written re-binds, and opens at version 8.
+        let rebound = ObjectEnvelope {
+            wrapped_dek: rebind_object_dek(
+                &team_key,
+                &team_key,
+                &shared.wrapped_dek,
+                &shared.sealed_secret,
+                &at_7,
+                &at_8,
+            )
+            .unwrap(),
+            sealed_secret: shared.sealed_secret.clone(),
+        };
+        assert_eq!(served(&team_key, &rebound, &at_8).unwrap(), LIVE_PAYLOAD);
     });
 }
 
@@ -578,13 +668,6 @@ fn object_binding_refuses_a_format_1_blob_relabelled_as_format_2() {
         let umk = SymmetricKey::generate();
         let labels = ObjectBinding::live(VAULT_A, ACCOUNT_WORK, 3);
         let dek = SymmetricKey::generate();
-        let wrap = aead::seal(
-            DEFAULT_ALG,
-            &umk,
-            dek.as_bytes(),
-            &labels.dek_wrap_ad().unwrap(),
-        )
-        .unwrap();
         let payload = aead::seal(
             DEFAULT_ALG,
             &dek,
@@ -592,11 +675,14 @@ fn object_binding_refuses_a_format_1_blob_relabelled_as_format_2() {
             &labels.payload_ad().unwrap(),
         )
         .unwrap();
+        let mut upgraded_payload = payload.clone();
+        upgraded_payload[2] = 0x02;
+        // The wrap binds the digest a reader computes over the payload it is
+        // served, so only the authenticated header is left to refuse the pair.
+        let wrap_ad = labels.dek_wrap_ad(&payload_digest(&upgraded_payload)).unwrap();
+        let wrap = aead::seal(DEFAULT_ALG, &umk, dek.as_bytes(), &wrap_ad).unwrap();
         // Control: in the format they were sealed in, both open.
-        assert_eq!(
-            aead::open(&umk, &wrap, &labels.dek_wrap_ad().unwrap()).unwrap(),
-            dek.as_bytes()
-        );
+        assert_eq!(aead::open(&umk, &wrap, &wrap_ad).unwrap(), dek.as_bytes());
         assert_eq!(
             aead::open(&dek, &payload, &labels.payload_ad().unwrap()).unwrap(),
             LIVE_PAYLOAD
@@ -604,10 +690,9 @@ fn object_binding_refuses_a_format_1_blob_relabelled_as_format_2() {
 
         let mut upgraded = ObjectEnvelope {
             wrapped_dek: wrap,
-            sealed_secret: payload,
+            sealed_secret: upgraded_payload,
         };
         upgraded.wrapped_dek[2] = 0x02;
-        upgraded.sealed_secret[2] = 0x02;
         assert_refused(
             log,
             "format-1 blobs relabelled 0x02",
@@ -731,7 +816,12 @@ fn object_binding_control_format_1_is_reported_only_once_it_opens() {
         for (what, outcome) in [
             (
                 "aead::open of a format-2 wrap",
-                aead::open(&umk, &current.wrapped_dek, &at_4.dek_wrap_ad().unwrap()).map(|_| ()),
+                aead::open(
+                    &umk,
+                    &current.wrapped_dek,
+                    &at_4.dek_wrap_ad(&payload_digest(&current.sealed_secret)).unwrap(),
+                )
+                .map(|_| ()),
             ),
             (
                 "unwrap_dek of a format-2 wrap",
@@ -763,12 +853,18 @@ fn object_binding_control_migration_seals_nothing_the_vault_refuses() {
         let umk = SymmetricKey::generate();
         let (legacy_wrap, legacy_payload) = seal_with_envelope(&umk, LIVE_PAYLOAD).unwrap();
         let mut seen = Vec::new();
-        let outcome = migrate_object(&umk, &legacy_wrap, &legacy_payload, |plaintext| {
-            seen.push(plaintext.to_vec());
-            Err(CryptoError::InvalidParameter(
-                "the payload names another object",
-            ))
-        });
+        let outcome = migrate_object(
+            &umk,
+            &legacy_wrap,
+            &legacy_payload,
+            MarkerVerdict::NotMigrated,
+            |plaintext| {
+                seen.push(plaintext.to_vec());
+                Err(CryptoError::InvalidParameter(
+                    "the payload names another object",
+                ))
+            },
+        );
         writeln!(log, "refused payload: {outcome:?}").unwrap();
         assert!(
             matches!(
@@ -785,9 +881,13 @@ fn object_binding_control_migration_seals_nothing_the_vault_refuses() {
         let mut tampered = legacy_payload.clone();
         let last = tampered.len() - 1;
         tampered[last] ^= 0x01;
-        let outcome = migrate_object(&umk, &legacy_wrap, &tampered, |_| {
-            panic!("the migration showed the vault a tampered payload")
-        });
+        let outcome = migrate_object(
+            &umk,
+            &legacy_wrap,
+            &tampered,
+            MarkerVerdict::NotMigrated,
+            |_| panic!("the migration showed the vault a tampered payload"),
+        );
         writeln!(log, "tampered payload: {:?}", outcome.as_ref().map(|_| ())).unwrap();
         assert!(matches!(outcome, Err(CryptoError::Decryption)));
     });
@@ -798,7 +898,14 @@ fn object_binding_control_migration_seals_nothing_the_vault_refuses() {
 fn object_binding_known_answer_vectors() {
     logged("known_answer_vectors", |log| {
         let live = ObjectBinding::live(b"team:ops", ACCOUNT_WORK, 7);
-        let dek_wrap_ad = hex(&live.dek_wrap_ad().unwrap());
+        // SHA-256("abc"), the FIPS 180-2 example, stands in for the digest of
+        // a payload blob.
+        let digest = payload_digest(b"abc");
+        assert_eq!(
+            hex(&digest),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let dek_wrap_ad = hex(&live.dek_wrap_ad(&digest).unwrap());
         let payload_ad = hex(&live.payload_ad().unwrap());
         writeln!(
             log,
@@ -814,7 +921,8 @@ fn object_binding_known_answer_vectors() {
                 "0000000000000010",
                 "616363745f776f726b5f636c61756465",
                 "0000000000000007",
-                "00"
+                "00",
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
             )
         );
         assert_eq!(
@@ -829,9 +937,12 @@ fn object_binding_known_answer_vectors() {
             )
         );
         let tombstone = live.with_tombstone(true);
+        // The tombstone byte comes just before the 32-byte (64 hex digit)
+        // digest in the DEK wrap, and last in the payload.
+        let (wrap_head, wrap_digest) = dek_wrap_ad.split_at(dek_wrap_ad.len() - 64);
         assert_eq!(
-            hex(&tombstone.dek_wrap_ad().unwrap()),
-            format!("{}01", &dek_wrap_ad[..dek_wrap_ad.len() - 2])
+            hex(&tombstone.dek_wrap_ad(&digest).unwrap()),
+            format!("{}01{wrap_digest}", &wrap_head[..wrap_head.len() - 2])
         );
         assert_eq!(
             hex(&tombstone.payload_ad().unwrap()),
@@ -850,7 +961,7 @@ fn object_binding_known_answer_vectors() {
                 "empty {what} accepted"
             );
             assert!(matches!(
-                empty.dek_wrap_ad(),
+                empty.dek_wrap_ad(&digest),
                 Err(CryptoError::InvalidParameter(_))
             ));
         }
@@ -933,8 +1044,9 @@ proptest! {
         let kek = SymmetricKey::from_bytes([0x5a; 32]);
         let object = seal_object(&kek, &plaintext, &sealed_binding).unwrap();
         prop_assert_eq!(served(&kek, &object, &sealed_binding).unwrap(), plaintext);
+        let digest = payload_digest(&object.sealed_secret);
         if sealed_as != served_as {
-            prop_assert!(sealed_binding.dek_wrap_ad().unwrap() != served_binding.dek_wrap_ad().unwrap());
+            prop_assert!(sealed_binding.dek_wrap_ad(&digest).unwrap() != served_binding.dek_wrap_ad(&digest).unwrap());
             prop_assert!(served(&kek, &object, &served_binding).is_err());
         }
         if (&sealed_as.0, &sealed_as.1, sealed_as.3) != (&served_as.0, &served_as.1, served_as.3) {
@@ -963,7 +1075,8 @@ proptest! {
         let kek = SymmetricKey::from_bytes([0xa5; 32]);
         let object = seal_object(&kek, &plaintext, &sealed_binding).unwrap();
         prop_assert_eq!(served(&kek, &object, &sealed_binding).unwrap(), plaintext);
-        prop_assert!(sealed_binding.dek_wrap_ad().unwrap() != served_binding.dek_wrap_ad().unwrap());
+        let digest = payload_digest(&object.sealed_secret);
+        prop_assert!(sealed_binding.dek_wrap_ad(&digest).unwrap() != served_binding.dek_wrap_ad(&digest).unwrap());
         if !matches!(change, OneChange::Version(_)) {
             prop_assert!(sealed_binding.payload_ad().unwrap() != served_binding.payload_ad().unwrap());
         }
