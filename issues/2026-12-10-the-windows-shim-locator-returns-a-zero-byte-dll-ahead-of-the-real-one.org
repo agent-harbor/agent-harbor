@@ -1,0 +1,90 @@
+#+TITLE: The Windows shim locator returns a zero-byte DLL ahead of the real one
+
+* Issue
+  :PROPERTIES:
+  :status: open -- low: fails closed (the child dies, it does not run unhooked), but with no diagnostic
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ e7c6710207 (=agents=), read, not run
+  :area: =crates/ah-cli/src/sandbox.rs= (=find_shim_library=, =find_shim_library_in_dir=; callers =find_agentharborfs_interpose_shim=, =find_sandbox_interpose_shim=)
+  :spec: codetracer-pm =spec/Architecture/Hooking-Cygwin-Binaries-On-Windows.md= §4.4 (names this function as its reference implementation); =specs/Command-Execution-Tracing.md= "Shim availability" (zero-byte cdylib copies are a known hazard here)
+  :found_by: spec-vs-implementation audit ct-arch (2026-12-10), section S14
+  :END:
+
+* Observed
+
+  Both Windows injector locators accept a candidate DLL if it is a file,
+  whatever its size.
+
+  - =find_shim_library= (=sandbox.rs:8004@e7c67102=) returns the
+    =$AGENTHARBORFS_INTERPOSE_SHIM_PATH= / =$AH_SANDBOX_INTERPOSE_SHIM_PATH=
+    override on =path.is_file()= alone.
+  - It then calls =find_shim_library_in_dir= (=:7973=). That function returns
+    the uplifted =<target>/<profile>/<crate>.dll= on =direct.is_file()=, and
+    only if that is missing does it scan =deps/=. There it takes the first
+    name match on =path.is_file()=:
+
+    #+begin_src rust
+    let direct = dir.join(format!("{prefix}{suffix}"));
+    if direct.is_file() {
+        return Some(direct);
+    }
+    ...
+    if name.starts_with(prefix.as_str()) && name.ends_with(suffix) && path.is_file() {
+        return Some(path);
+    }
+    #+end_src
+
+  - No length check exists anywhere on this path. The callers
+    (=sandbox.rs:2139=, =:3007=, =:3498=, =:3554=) hand the result to the Detours
+    launch, which passes it unchecked to =DetourCreateProcessWithDllsW=
+    (=crates/ah-sandbox-windows/src/lib.rs:879-930@e7c67102=).
+
+  So a stale zero-byte =agentharborfs_interpose_shim.dll= or
+  =ah_sandbox_interpose_shim.dll= at the uplift location is chosen ahead of
+  the real DLL in =deps/= and injected.
+
+* Expected
+
+  codetracer-pm =spec/Architecture/Hooking-Cygwin-Binaries-On-Windows.md= §4.4
+  (=:441-450@2407a415=): "The injector-locator function must reject
+  zero-byte candidates before returning them" (=m.is_file() && m.len() > 0=).
+  §4.4 names this agent-harbor function as the reference implementation
+  (=:456-457=). Per §4.4, injecting a zero-byte DLL kills the child at
+  section creation (=0xC0000020=) with no diagnostic.
+
+  agent-harbor's own =specs/Command-Execution-Tracing.md= ("Key Challenges"
+  item 2 and "Deterministic Artifact Placement") records that parallel test
+  runs produced zero-byte cdylib copies at exactly this kind of uplift path.
+  That record is for the Linux command-trace shim, so the hazard is known
+  in this repository.
+
+* Evidence
+
+  Inferred from reading code; nothing was built or run.
+
+  #+begin_src sh
+  git show e7c6710207:crates/ah-cli/src/sandbox.rs | sed -n '7973,8015p'
+  git grep -n 'find_shim_library\|DetourCreateProcessWithDllsW' e7c6710207 -- crates/ah-cli/src/sandbox.rs
+  #+end_src
+
+  Test idea (unit, any OS, because the locator is plain filesystem logic):
+  create =<tmp>/debug/agentharborfs_interpose_shim.dll= with zero bytes, next
+  to a non-empty =<tmp>/debug/deps/agentharborfs_interpose_shim-<hash>.dll=.
+  =find_shim_library_in_dir(<tmp>/debug, "agentharborfs_interpose_shim")=
+  should return the =deps/= path. Today it returns the zero-byte one. Add the
+  same arm for the environment override, which should be refused or skipped
+  when empty.
+
+* Suggested direction
+
+  Require =metadata.len() > 0= at all three acceptance points (the override,
+  the uplift and the =deps/= scan), and skip, rather than return, a
+  zero-byte candidate. For the override, an error naming the empty file is
+  more useful than silently falling through. The alternative, fixing the
+  codetracer-pm spec instead, would be wrong: the spec states the guard
+  because of a measured crash.
+
+* Related
+
+  - codetracer-pm =issues/2026-12-10-cygwin-hooking-reference-implementation-pointers-name-code-agent-harbor-does-not-have.md=
+    (the same spec's other pointers into agent-harbor).
