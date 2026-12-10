@@ -6,6 +6,12 @@
 #![cfg(target_os = "linux")]
 
 pub mod error;
+pub mod policy;
+
+pub use policy::{
+    CLOUD_METADATA_NETWORKS, CloudMetadataAccess, EgressDecision, IpNetwork, NetworkPolicy,
+    is_cloud_metadata_hostname,
+};
 
 use nix::ifaddrs::getifaddrs;
 use std::path::PathBuf;

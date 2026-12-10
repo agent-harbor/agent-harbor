@@ -221,6 +221,15 @@ struct PreparedLaunch {
     /// so that the launcher can create the missing ones before it forks.
     /// Empty for a launch without the full sandbox mount tree.
     state_roots: Vec<std::path::PathBuf>,
+    /// The host's sandbox network policy (`sandbox_net::policy`), for a
+    /// launch with internet access: the cloud-metadata blocks its network
+    /// namespace refuses ([`ProcessManager::setup_cloud_metadata_guard`]).
+    /// Read in the parent, from the host's policy file only
+    /// (`sandbox_net::policy::HOST_POLICY_PATH`), because the children see
+    /// the sandbox's mount tree. A payload without it decodes to the
+    /// default, which refuses.
+    #[serde(default)]
+    network_policy: sandbox_net::policy::NetworkPolicy,
 }
 
 /// (De)serialize cBPF instructions as `(code, jt, jf, k)` tuples, for the
@@ -648,6 +657,17 @@ const SLIRP_DNS_ADDR: &str = "10.0.2.3";
 /// as every sandbox's does unless [`ProcessManager::with_host_loopback_ports`]
 /// names ports.
 pub const SLIRP_HOST_ADDR: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 0, 2, 2);
+
+/// Whether this kernel has IPv6 at all. Without it (`ipv6.disable=1`) no IPv6
+/// socket can be created, so no IPv6 packet can leave the sandbox and there is
+/// no IPv6 route to add. Any other failure counts as IPv6 being present, so the
+/// cloud-metadata guard still installs (or fails the launch on) its IPv6 routes.
+fn kernel_has_ipv6() -> bool {
+    match std::net::UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, 0)) {
+        Ok(_) => true,
+        Err(e) => e.raw_os_error() != Some(nix::libc::EAFNOSUPPORT),
+    }
+}
 
 /// The nftables ruleset that narrows the host loopback slirp4netns exposes at
 /// [`SLIRP_HOST_ADDR`] to `ports` (TCP): any other packet to that address is
@@ -1842,6 +1862,13 @@ impl ProcessManager {
                     .as_deref()
                     .and_then(std::path::Path::parent),
             );
+        }
+
+        if self.config.allow_internet {
+            // Only the host's own policy file can lift the cloud-metadata
+            // refusal (Local-Sandboxing-on-Linux.md § 7, "Cloud metadata is
+            // not egress"); nothing the launch carries can.
+            prepared.network_policy = sandbox_net::policy::NetworkPolicy::load_host();
         }
 
         Ok(prepared)
@@ -4201,6 +4228,68 @@ impl ProcessManager {
             "Narrowing admitted egress addresses to their allowed ports"
         );
         self.load_nft_ruleset(&build_egress_port_restriction_nft_ruleset(allowed))
+    }
+
+    /// Refuse the cloud instance-metadata destinations inside the sandbox's
+    /// network namespace (`sandbox_net::policy`; Local-Sandboxing-on-Linux.md
+    /// § 7, "Cloud metadata is not egress"): one `prohibit` route per block
+    /// `policy` refuses, so `connect(2)` and `sendto(2)` fail with `EACCES`
+    /// before a packet leaves. Routing precedes the netfilter `output` hook,
+    /// so no egress chain (EX8, EX8b, a broker grant) can admit a refused
+    /// block. Nothing to do once the host opted out.
+    ///
+    /// Called from the grandchild (PID 1), which holds `CAP_NET_ADMIN` over its
+    /// private netns, after loopback is up and before the user command execs.
+    /// The workload cannot remove the routes: the sandbox drops
+    /// `CAP_NET_ADMIN` before exec.
+    ///
+    /// **Fail-closed:** the caller aborts the launch on any error. An IPv6
+    /// block is skipped only when this kernel has no IPv6 at all
+    /// ([`kernel_has_ipv6`]), where no IPv6 packet can leave either.
+    fn setup_cloud_metadata_guard(
+        &self,
+        policy: &sandbox_net::policy::NetworkPolicy,
+    ) -> Result<()> {
+        let networks = policy.denied_networks();
+        if networks.is_empty() {
+            warn!(
+                path = sandbox_net::policy::HOST_POLICY_PATH,
+                "the host's sandbox network policy lets this sandbox reach the cloud \
+                 instance-metadata service (allow-cloud-metadata)"
+            );
+            return Ok(());
+        }
+        let ipv6 = kernel_has_ipv6();
+        for network in networks {
+            if !network.addr().is_ipv4() && !ipv6 {
+                debug!(%network, "no IPv6 in this kernel: nothing to refuse");
+                continue;
+            }
+            let args = network.prohibit_route_args();
+            let shown = format!("ip {}", args.join(" "));
+            let mut ip_cmd = StdCommand::new("ip");
+            ip_cmd.args(&args).stdout(Stdio::null()).stderr(Stdio::piped());
+            // EG4: see `setup_network_isolation`; the exec'd `ip` keeps
+            // CAP_NET_ADMIN only through the ambient set.
+            unsafe {
+                ip_cmd.pre_exec(raise_net_admin_ambient);
+            }
+            let output = ip_cmd
+                .reliable_output()
+                .map_err(|e| Error::Execution(format!("cannot run '{shown}': {e}")))?;
+            if !output.status.success() {
+                return Err(Error::Execution(format!(
+                    "'{shown}' exited {}: {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )));
+            }
+        }
+        info!(
+            networks = %networks.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "),
+            "cloud instance-metadata destinations refused in the sandbox network namespace"
+        );
+        Ok(())
     }
 
     /// Load an nftables ruleset via `nft -f -`, mapping a non-zero exit to a

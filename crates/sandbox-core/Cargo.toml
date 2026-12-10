@@ -13,7 +13,9 @@ repository.workspace = true
 default = ["cgroups", "seccomp", "net", "devices"]
 cgroups = ["sandbox-cgroups"]
 seccomp = ["sandbox-seccomp"]
-net = ["sandbox-net"]
+# The legacy `NetworkManager` API only: the network policy of every launch
+# (`sandbox_net::policy`) is not optional.
+net = []
 devices = ["sandbox-devices"]
 
 [dependencies]
@@ -35,7 +37,10 @@ nix = { version = "0.27", features = [
 sandbox-cgroups = { workspace = true, optional = true }
 sandbox-devices = { workspace = true, optional = true }
 sandbox-fs = { workspace = true }
-sandbox-net = { workspace = true, optional = true }
+# The sandbox network policy every network-ON launch enforces (the
+# cloud-metadata refusal, `sandbox_net::policy`), and the legacy
+# `NetworkManager` behind the `net` feature.
+sandbox-net = { workspace = true }
 sandbox-proto = { workspace = true }
 sandbox-seccomp = { workspace = true, optional = true }
 serde = { workspace = true }

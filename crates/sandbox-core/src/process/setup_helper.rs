@@ -814,6 +814,27 @@ impl ProcessManager {
                             ));
                         }
 
+                        // The sandbox network policy (`sandbox_net::policy`):
+                        // a network-ON sandbox never reaches the cloud
+                        // instance-metadata service. Installed before any
+                        // egress chain below, and it holds whatever they
+                        // admit (a `prohibit` route refuses at route lookup,
+                        // before netfilter). MUST fail closed: on a cloud VM
+                        // the alternative is a workload holding the
+                        // instance's credentials.
+                        if self.config.allow_internet {
+                            if let Err(e) =
+                                self.setup_cloud_metadata_guard(&prepared.network_policy)
+                            {
+                                abort_sandbox_setup(format_args!(
+                                    "Failed to refuse cloud instance metadata in the sandbox \
+                                     network namespace: {} — aborting session rather than \
+                                     letting it reach the host's metadata service",
+                                    e
+                                ));
+                            }
+                        }
+
                         // EX8 / EX8b: install the per-host egress
                         // allowlist firewall inside this netns when
                         // internet is enabled and an allowlist was
@@ -1307,6 +1328,11 @@ mod tests {
                 PathBuf::from("/home/u/.local/state/agent-harbor"),
                 PathBuf::from("/ah"),
             ],
+            // Not the default, so that the check below sees the host's
+            // opt-out cross to the helper rather than a re-derived default.
+            network_policy: sandbox_net::policy::NetworkPolicy::with_cloud_metadata(
+                sandbox_net::policy::CloudMetadataAccess::Allow,
+            ),
         };
         let cwd = PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/not-utf8-\xff"));
         let payload = SetupPayload::new(
@@ -1341,6 +1367,12 @@ mod tests {
             Some("127.0.0.1 example.org\n")
         );
         assert_eq!(decoded.prepared.protected_config, protected_config);
+        // The helper reads no host file itself (it sees the sandbox's mount
+        // tree), so the host's cloud-metadata policy must travel here.
+        assert_eq!(
+            decoded.prepared.network_policy.cloud_metadata(),
+            sandbox_net::policy::CloudMetadataAccess::Allow
+        );
         assert_eq!(
             decoded.prepared.state_roots,
             [
@@ -1382,6 +1414,24 @@ mod tests {
             decoded.log_max_level.parse::<tracing::level_filters::LevelFilter>().is_ok(),
             "{:?}",
             decoded.log_max_level
+        );
+    }
+
+    /// A payload that carries no network policy (one written before the
+    /// field existed) decodes to the policy that refuses cloud metadata:
+    /// a missing field must never open the metadata service.
+    #[test]
+    fn a_payload_without_a_network_policy_refuses_cloud_metadata() {
+        let mut value = serde_json::to_value(minimal_payload()).expect("encode");
+        let removed = value
+            .get_mut("prepared")
+            .and_then(serde_json::Value::as_object_mut)
+            .and_then(|prepared| prepared.remove("network_policy"));
+        assert!(removed.is_some(), "the payload names the field: {value}");
+        let decoded: SetupPayload = serde_json::from_value(value).expect("decode");
+        assert_eq!(
+            decoded.prepared.network_policy.cloud_metadata(),
+            sandbox_net::policy::CloudMetadataAccess::Deny
         );
     }
 

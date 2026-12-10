@@ -16,7 +16,19 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+# The host's system configuration file, the only source of the cloud-metadata
+# opt-out (`policy::NetworkPolicy::load_host`).
+toml = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+# `Command::output` is disallowed workspace-wide (#681).
+ah-process-output = { workspace = true }
+# Tracked skips (`skip_void!`) of the real-sandbox test.
+ci-skip-tracker = { workspace = true }
+# `tests/cloud_metadata_sandbox_e2e.rs` proves the cloud-metadata policy through
+# a real sandbox launch. A dev-dependency cycle (sandbox-core depends on this
+# crate), which Cargo permits: dev-dependencies are not in the normal build
+# graph. sandbox-core's own tests are not built for it.
+sandbox-core = { workspace = true }
 tempfile = { workspace = true }

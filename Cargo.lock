@@ -18110,13 +18110,17 @@ dependencies = [
 name = "sandbox-net"
 version = "0.6.19"
 dependencies = [
+ "ah-process-output",
  "anyhow",
+ "ci-skip-tracker",
  "nix 0.30.1",
+ "sandbox-core",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
+ "toml 0.8.2",
  "tracing",
 ]
 
