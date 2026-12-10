@@ -1,0 +1,120 @@
+#+TITLE: ah session prompt types a prompt into a Claude session's composer and reports it delivered, but it is never submitted
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 438d06f7ab (the landing queue on the gate host, 2026-12-10 and 2026-12-11)
+  :area: crates/ah-tui/src/notification_inject.rs (prompt delivery through the recorder: paste, SUBMIT_DELAY, submit key, PromptAck); crates/ah-cli/src/session_cmd.rs (ah session prompt); scripts/land_queue.py (its ah fallback)
+  :spec: specs/Session-Lifecycle.md § Unified Delivery
+  :kind: divergence
+  :severity: medium
+  :source: landing-queue notices observed by the fleet's landers, 2026-12-10/11
+  :END:
+
+* Observed
+
+  The landing queue (=scripts/land_queue.py run=, user unit
+  =agent-harbor-land-queue.service= on the gate host) sends each landing
+  notice to the registering session. For a session on another host it tries
+  =fleet-campaign send= first. When that types nothing, it falls back to
+  =ah session prompt --server <hub> <handle> <line>= (=land_queue.py:2554=).
+  =ah= reported these prompts delivered: the queue then went on to read the
+  composer (=land_queue.py= =_stuck=, "which ah reported delivered"). The
+  notice text sat typed in the agent's composer and was never submitted:
+  - nixos-ci-bare-001, Claude Code session =cld-resets@cloud-mgr=: the queue
+    logged =landed ed67a48b2923 on agents= at 2026-12-10T23:17:11+02:00 and
+    sent the notice by =ah= at 23:17:49. It sat in the composer, not submitted, for about 1.5 h,
+    until someone looked at the pane.
+  - arch, Claude Code session =cloud-land-4@cloud-mgr=: =landed 438d06f7ab79
+    on agents= at 2026-12-11T01:11:06+02:00, notice by =ah= at 01:11:28,
+    found typed and not submitted.
+
+  Journal lines from the gate host (=journalctl --user -u
+  agent-harbor-land-queue.service=):
+
+  #+begin_example
+  2026-12-10T23:17:49+02:00 land-queue: could not read the composer of nixos-ci-bare-001:cld-resets@cloud-mgr after its notice: fleet-campaign exited 255: ...: Permission denied (publickey).
+  2026-12-11T01:11:28+02:00 land-queue: could not read the composer of arch:cloud-land-4@cloud-mgr after its notice: fleet-campaign exited 255: ...: Permission denied (publickey).
+  #+end_example
+
+  The =fleet-campaign= exit 255 is a separate, host-configuration problem:
+  the service's SSH has no key the fleet hosts accept. It is why the queue
+  fell back to =ah= and why it could not repair the stuck notice. It is not
+  this issue. This issue is the =ah= route: it reported a delivery whose
+  submit never took effect.
+
+  A stuck notice blocks the session. =fleet-campaign= refuses to type onto a
+  draft, so no later note reaches it, and the agent sits idle until a person
+  clears the composer.
+
+  Prompts reach the agent through the recorder's injection host
+  (=notification_inject.rs=, "Delivered prompts share the gate"). It sends one
+  bracketed paste, then a carriage return after =SUBMIT_DELAY= (500 ms). It
+  answers the prompt "delivered at its submit". It answers "ambiguous" only
+  when the submit key "could not follow the paste". Here the carriage return
+  was written, or at least reported, but Claude Code did not submit.
+  Unconfirmed causes, from reading the code:
+  - Claude Code had not finished rendering a long one-line paste within
+    500 ms, so it took the carriage return as part of the paste or dropped it.
+  - The carriage return reached the composer while it showed a paste
+    placeholder ("[Pasted text …]"), which in some states needs a second
+    submit.
+  - "Delivered" is acknowledged at the write of the submit key, not when a
+    turn starts ("processed").
+
+* Expected
+
+  =specs/Session-Lifecycle.md= § Unified Delivery: a prompt delivered to a
+  session's terminal is typed as a turn of its own and submitted. A prompt
+  is reported delivered only when it was submitted. When the submit is not
+  seen to take effect, the answer is "ambiguous" or "not delivered", so the
+  sender can retry or escalate. A prompt that =ah= reports delivered never
+  sits in the composer.
+
+* Reproduction
+
+  1. On host A, run a Claude Code session under =ah= (as the fleet's ah-lite
+     sessions run), idle at its prompt.
+  2. From host B, send it a long single line (about 300 to 500 characters,
+     like a landing notice) with
+     =ah session prompt --server <hub> <A>:<window>@<manager> "<line>"=.
+  3. Read the pane on A (=tmux capture-pane= or =fleet-campaign status=):
+     the line sits in the composer, and no turn starts, although step 2
+     reported it delivered.
+
+  Repeat with a short line, and with a line just over Claude Code's paste
+  placeholder threshold, to find where the submit stops taking effect.
+
+* Suggested direction
+
+  - Treat a prompt as delivered only once the turn it submitted starts (the
+    "processed" acknowledgement), or once the screen shows the composer
+    empty.
+  - When neither happens within a bound after the submit key, press the
+    submit key again, at most once or twice, while the composer still holds
+    exactly the injected text. Then report "ambiguous", never "delivered".
+  - Make =SUBMIT_DELAY= scale with the paste length, or wait for the paste to
+    render.
+
+* Related
+
+  - =scripts/land_queue.py= =_submit_stuck= already repairs a stuck notice
+    by pressing Enter on the pane. It does this only when the pane is
+    reachable (=--notify-check=, =--notify-submit=). It is a workaround on
+    the sender's side for this defect.
+  - The same symptom, multi-line notices typed and never submitted, led the
+    queue to send every notice as one line (=land_queue.py= =_send=
+    docstring, 2026-11-27 to 2026-11-30).
+
+* Confirmation
+
+  Not yet confirmed by a controlled run.
+
+  Run the reproduction above against a Claude Code session under =ah=. The
+  expected behaviour: after =ah session prompt= reports delivered, the pane's
+  composer is empty within a few seconds and a turn has started. The defect
+  is confirmed if the line still sits in the composer.
+
+  Control: the same line sent with =fleet-campaign send <A> <window> "<line>"=
+  (which confirms the text left the composer) starts a turn.
