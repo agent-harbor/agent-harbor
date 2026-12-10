@@ -1,0 +1,68 @@
+#+TITLE: ah_bench warms the repo fully for --warmup-level none or all outside --run-script, and never runs the three warmup levels the spec describes
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: bench/ah_bench.py, specs/Agent-Harbor-Benchmarks.md, Justfile
+  :kind: divergence
+  :severity: medium
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Harbor-Benchmarks.md vs bench/ah_bench.py
+  :END:
+
+* Observed
+  The spec defines three warmup levels. specs/Agent-Harbor-Benchmarks.md § Pre-Warming Levels, lines 151-177@0abed1535a:
+  "The benchmark supports three warmup levels ... Level 0: source-only ... Level 1: deps-installed ... Level 2:
+  deps-and-build (default) ... The report shows all three levels to demonstrate the scaling advantage of CoW". § Running
+  Locally (line 295) gives "# Full run with all warmup levels / just bench-ah-report -- --warmup-level all". § Output
+  Format (line 270) lists "Warmup comparison: Side-by-side results across warmup levels".
+
+  In bench/ah_bench.py@0abed1535a:
+  - `--warmup-level` (in `main`, the `parser.add_argument("--warmup-level", default="full", ...)` call) is documented
+    as "comma-separated: none, deps, full. Multiple values create a warmup matrix".
+  - Only the `--run-script` path builds that matrix. `_build_warmup_matrix` maps names through
+    `_WARMUP_LEVEL_MAP = {"none": "source-only", "deps": "deps", "full": "full"}` (line 4204) and is called only in the
+    `if args.run_script:` branch (line 4686).
+  - The standard sandbox and agent modes pass the raw argument string to `warm_project`, once per clone: line 5049
+    (`warm_project(project, default_repo_dir, args.warmup_level)`), line 5077 (test-filesystem clones for sandbox mode)
+    and line 5147 (clones for agent mode).
+  - `warm_project` (line 985) skips warming only for the literal `"source-only"` (line 993) and stops after the
+    dependency step only for `"deps"` (line 1004). Any other value runs `setup_command` and then `test_command`.
+
+  So outside `--run-script`:
+  - `--warmup-level none`, the value the help text names for "no warmup", warms fully.
+  - `--warmup-level all`, as the spec's example uses it, warms fully and runs one level, not three.
+  - `--warmup-level none,deps,full` is not split; the whole string is one unknown level and warms fully.
+  - Results and reports carry no warmup level, so a run asked for cold or deps-only state is recorded as if it had
+    been asked for, with fully warmed numbers.
+  - The level names in the spec (`source-only`, `deps-installed`, `deps-and-build`) are not what the CLI accepts
+    (`none`, `deps`, `full`). `deps-installed` and `deps-and-build` also fall through to a full warmup.
+
+* Expected
+  The spec's § Pre-Warming Levels and § Running Locally: a standard (sandbox or agent) run can be made at level 0, 1 or
+  2. `--warmup-level all` runs all three, and the report compares them. At least, a level the harness does not run
+  should be refused, not silently replaced by a full warmup.
+
+* Evidence
+  Inferred from reading bench/ah_bench.py at 0abed1535a; nothing was run. Read: the argparse block in `main`,
+  `_WARMUP_LEVEL_MAP`, `_build_warmup_matrix`, `warm_project`, and the standard-mode loop (lines 5040-5210). Searched
+  `rg -n 'warmup_level' bench/` and found only the lines above. bench/ah_bench.py is unchanged at the GitHub tip
+  f358c1fb7f.
+
+* Suggested direction
+  Map `args.warmup_level` through `_WARMUP_LEVEL_MAP` (accepting `all` and the spec's names), refuse unknown values,
+  and either loop the standard modes over the levels (tagging each result with its level) or refuse more than one
+  level outside `--run-script` and correct the spec. The refusal and mapping are small; the per-level loop is the
+  larger change.
+
+* Related
+  specs/Agent-Harbor-Benchmarks.md § Output Format (warmup comparison in bench-results.html). The HTML report gap is
+  drafted separately (2026-12-10-the-benchmark-html-report-has-no-agent-request-timeline-gaps-or-warmup-comparison.org).
+  No milestone covers it: `rg -il warmup milestones/` finds nothing about ah_bench.
+
+* Confirmation
+  Not yet confirmed. Test idea: in bench/test_ah_bench.py (run by `just test-bench-harness`), patch `subprocess.run`
+  and call `warm_project(project, repo_dir, level)` with what `main` would pass for `--warmup-level none`. Assert that
+  neither `setup_command` nor `test_command` is run (today both are). A second test parses `--warmup-level all` with
+  `--mode sandbox` and asserts that the run plans three warmup variants, or that it is rejected with an error.
+  Exact assertions; any platform.
