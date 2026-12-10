@@ -4384,6 +4384,11 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       summary: The command opens conversations as chats through the turn router. The operator's fork goes away.
       commits:
       approval: pending
+    - spec: specs/External-Conversation-Routing.md
+      sections: CKR-AREQ1
+      summary: The router's manager destination starts a new Manager conversation, never the main one.
+      commits:
+      approval: pending
     - spec: specs/WebUI-Task-Details-Page.md
       sections: TDP-AREQ17
       summary: The conversation page reads the fused stream as any session's events.

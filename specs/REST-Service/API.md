@@ -8001,9 +8001,10 @@ follows the conversation live. It has three frame types:
   turn marks that reply as final; its text is the last message the serving
   session already streamed.
 - `lineage`: `{ "sessionId", "role": "reply" | "distill", "forTurn": <seq>,
-"reused": bool }`, sent before the first event of a session that serves the
-  conversation. `reused` is true when the turn router kept the conversation's
-  live session (stickiness) and false for a fresh fork.
+"reused": bool }`, one per routing decision, in the order the decisions were
+  made. A session's first lineage frame comes before its first event. `reused`
+  is true when the turn router kept the conversation's live session
+  (stickiness), and false for a fresh fork.
 - `session`: `{ "sessionId", "event": SessionEvent }`. An event of a serving
   session, in the shape `GET /sessions/{id}/events` sends it. The prompts the
   server gave that session (its seed and its kick-off) are left out.

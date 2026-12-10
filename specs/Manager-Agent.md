@@ -3045,8 +3045,10 @@ by fm-mgr, adopting the Manager ACP facade direction), approval pending._
   - each FM-AREQ28 distillation session started by one of its operator turns, as
     a child.
 
-  Each served session appears as a **lineage** frame before its first event. The
-  frame names the session and the turn it serves, like a sub-agent's lineage in
+  Each routing decision appears as a **lineage** frame naming the session that
+  serves the turn, the turn, and whether that session was kept or is new. A
+  session's first lineage frame comes before its first event, like a sub-agent's
+  lineage in
   [AHR-Event-Fusion.md](AHR-Event-Fusion.md#native-session-ownership-invariant).
 
 - **The client does not choose.** Mechanically, the turn router below forks on
@@ -3068,8 +3070,10 @@ communication channel and the one sitting at top of the sidebar"), approval pend
   Manager, titled with the Manager's name, and pinned at the top of the sidebar, above the
   conversations group.
 - **It is never settled or hidden.** Settling it is refused.
-- **External channels reach it.** An external channel binding that names no conversation
-  delivers there:
+- **External channels reach it.** A thread-style channel's thread (an issue, an email thread)
+  is a conversation of its own
+  ([External-Conversation-Routing.md → ConversationUnit](External-Conversation-Routing.md#conversationunit--sliding-window-vs-bounded-thread)).
+  An external channel binding that names no conversation delivers to the main conversation:
   - a chat-network binding;
   - the Manager's voice app
     ([Voice-Apps.md → Managers are voice apps](Voice-Apps.md#managers-are-voice-apps));
@@ -3077,7 +3081,9 @@ communication channel and the one sitting at top of the sidebar"), approval pend
 - **It announces new conversations.** A conversation the Manager starts (FM-AREQ45) is announced
   there with a message that links it.
 - **The operator's own conversations are separate.** A conversation the operator starts, from the
-  WebUI, the TUI or an ACP client's `session/new`, is a separate conversation (the operator:
+  WebUI, the TUI, an ACP client's `session/new`, or a message the conversation router sends to the
+  Manager ([External-Conversation-Routing.md → CKR-AREQ1](External-Conversation-Routing.md#ckr-areq1-one-routing-call-sends-a-new-conversation-to-the-manager-or-to-web-chat)),
+  is a separate conversation (the operator:
   "And I can still start a new conversation myself. This is expressed as a separate ACP
   conversation").
 - **Routing still applies.** The main conversation's turns go through the turn router like any
