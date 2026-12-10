@@ -92,4 +92,4 @@ Between editing and running tools, the system captures an FsSnapshot tied to the
 ### Open Items
 
 - Per‑agent tailored injections (see `docs/agents/`), including auth scopes and rate‑limit guidance.
-- Localization of injections for international teams.
+- Localization of injections for international teams. [Localization.md § Never-localized outputs](Localization.md#never-localized-outputs) proposes that text sent to agents stays English; the owner has not decided.

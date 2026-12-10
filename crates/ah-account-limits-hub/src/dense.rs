@@ -399,8 +399,13 @@ fn is_superseded(account: &AccountLimits, window: &AccountLimitWindow) -> bool {
 /// one as an ordinary `other` window, and this client still shows none.
 pub fn shown_windows(account: &AccountLimits) -> impl Iterator<Item = &AccountLimitWindow> {
     account.windows.iter().filter(move |window| {
-        !is_superseded(account, window)
-            && !ah_account_limits::is_five_hour_limit_marker_str(&window.window_kind, &window.scope)
+        // The banked-expiry row (CLD-M10) is part of the banked resets
+        // ([`banked_resets`]), never a window of its own.
+        let banked_expiry = window.window_kind == "credits"
+            && window.scope == ah_rest_api_contract::RESET_CREDITS_EXPIRY_SCOPE;
+        !(is_superseded(account, window)
+            || ah_account_limits::is_five_hour_limit_marker_str(&window.window_kind, &window.scope)
+            || banked_expiry)
     })
 }
 
@@ -774,6 +779,23 @@ pub fn reset_phrase(
     } else {
         "available"
     };
+    // Claude's grants (CLD-M10, AL-AREQ17): every banked reset and when the
+    // soonest expires, `2 banked · expires 18:00`, with `1 usable` when one
+    // can be claimed now.
+    if let Some(count) = banked.banked_count {
+        let mut phrase = format!("{count} banked");
+        if let Some(expires) = banked.expires_at_ms.filter(|_| count > 0) {
+            if expires <= now_ms {
+                phrase.push_str(&format!(" · expired {}", clock(expires, now_ms)));
+            } else {
+                phrase.push_str(&format!(" · expires {}", clock(expires, now_ms)));
+            }
+        }
+        if banked.available_count > 0 {
+            phrase.push_str(&format!(" · {} usable", banked.available_count));
+        }
+        return phrase;
+    }
     match banked.next_available_at_ms {
         Some(next) if banked.available_count == 0 => {
             if banked.freshness == "rolled_over" || next <= now_ms {
@@ -1025,6 +1047,56 @@ mod tests {
             view: None,
             latest_binding: None,
         }
+    }
+
+    /// AL-AREQ17 (CLD-M10): a Claude account whose body stated grants shows
+    /// `<n> banked · expires <time>` under RESETS, with the usable count when
+    /// one is usable now; the expiry row is no window of its own; an expiry
+    /// row from an older body is not paired with a newer count. Falsifying
+    /// mutation: dropping the `observed_at_ms` check pairs the stale expiry.
+    #[test]
+    fn banked_resets_show_their_count_and_expiry() {
+        let clock = |at: i64, _now: i64| format!("@{at}");
+        let credits = |scope: &str, count: f64, reset: Option<i64>| AccountLimitWindow {
+            window_kind: "credits".into(),
+            scope: scope.into(),
+            limit_value: Some(count),
+            unit: Some("resets".into()),
+            ..window("credits", None, "ok", reset)
+        };
+        let expires = NOW + 20 * HOUR_MS;
+        let claude = account(
+            "claude:zk-fixture",
+            vec![
+                window("weekly", Some(40.0), "ok", Some(NOW + 2 * DAY_MS)),
+                credits(ah_rest_api_contract::RESET_CREDITS_SCOPE, 1.0, None),
+                credits(
+                    ah_rest_api_contract::RESET_CREDITS_EXPIRY_SCOPE,
+                    3.0,
+                    Some(expires),
+                ),
+            ],
+        );
+        assert_eq!(
+            resets_cell(&claude, NOW, &clock),
+            format!("3 banked · expires @{expires} · 1 usable?")
+        );
+        assert!(
+            shown_windows(&claude)
+                .all(|w| w.scope != ah_rest_api_contract::RESET_CREDITS_EXPIRY_SCOPE),
+            "the expiry row is not a window of its own"
+        );
+        // An expiry read with an older body is left out.
+        let mut older = claude.clone();
+        older.windows[2].observed_at_ms -= MINUTE_MS;
+        assert_eq!(resets_cell(&older, NOW, &clock), "1 available?");
+        // Nothing usable now: the banked count and the expiry alone.
+        let mut spent = claude.clone();
+        spent.windows[1].limit_value = Some(0.0);
+        assert_eq!(
+            resets_cell(&spent, NOW, &clock),
+            format!("3 banked · expires @{expires}?")
+        );
     }
 
     /// `MAS-AREQ7`: the detail says the weekly reset, the unspent share and

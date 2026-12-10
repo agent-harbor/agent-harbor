@@ -714,6 +714,74 @@ pub fn launch_gate<'a>(
     Ok(newest)
 }
 
+/// How long the structural checks of a preflight vouch for a claim
+/// ([`can_start_sessions`]): 24 hours.
+pub const CLAIM_LAUNCHABLE_MAX_AGE_MS: i64 = 24 * 3_600_000;
+
+/// Whether cloud sessions can be started on the account, as a banked-reset
+/// claim needs it (CLD-AREQ17: "don't reset accounts before you have the
+/// ability to start sessions"; spec § Design: banked resets, the gate's
+/// condition 2). Unlike [`launch_gate`], usage does not count: an account at
+/// its weekly limit fails every preflight at the canary (the session answers
+/// 429 `usage_limit_reached`) or at the headroom check, and that limit is
+/// what the claim clears. So it holds when
+///
+/// * the account's newest preflight with the structural checks
+///   ([`LOGIN`], [`GITHUB`], [`REPO_ACCESS`]) is at most `max_age_ms` old at
+///   `now_ms` and passed all three; and
+/// * some preflight of the account (of any age) passed the [`CANARY`]: a
+///   session of the account has pushed through the launcher before.
+pub fn can_start_sessions(
+    preflights: &[CloudPreflightRecord],
+    now_ms: i64,
+    max_age_ms: i64,
+) -> Result<(), GateRefusal> {
+    let passed = |record: &CloudPreflightRecord, name: &str| {
+        record
+            .checks
+            .iter()
+            .any(|check| check.name == name && check.status == CloudCheckStatus::Passed)
+    };
+    let ran = |record: &CloudPreflightRecord, name: &str| {
+        record
+            .checks
+            .iter()
+            .any(|check| check.name == name && check.status != CloudCheckStatus::Skipped)
+    };
+    let newest = preflights
+        .iter()
+        .filter(|record| ran(record, LOGIN))
+        .max_by_key(|record| record.checked_at_ms)
+        .ok_or_else(|| GateRefusal {
+            code: "no_preflight",
+            message: "the account has no preflight; run `ah cloud preflight` first".to_owned(),
+        })?;
+    if now_ms - newest.checked_at_ms > max_age_ms {
+        return Err(GateRefusal {
+            code: "preflight_stale",
+            message: format!(
+                "the account's newest preflight is {} minutes old (at most {})",
+                (now_ms - newest.checked_at_ms) / 60_000,
+                max_age_ms / 60_000
+            ),
+        });
+    }
+    if let Some(name) = [LOGIN, GITHUB, REPO_ACCESS].into_iter().find(|name| !passed(newest, name))
+    {
+        return Err(GateRefusal {
+            code: "preflight_failed",
+            message: format!("the account's newest preflight did not pass the {name} check"),
+        });
+    }
+    if !preflights.iter().any(|record| passed(record, CANARY)) {
+        return Err(GateRefusal {
+            code: "no_canary",
+            message: "no preflight of the account has passed the canary".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -941,5 +1009,90 @@ mod tests {
             ..reading.clone()
         };
         assert!(evaluate_headroom(Some(&no_week), 1, 0.05, &share, NOW).is_err());
+    }
+
+    /// Cloud-mgr's defect 3 (live, 2026-12-10): a claim's "sessions can be
+    /// started" must hold for an account at its weekly limit, whose
+    /// preflight fails at the canary (429 `usage_limit_reached`). The launch
+    /// gate, which the claim used, refuses it; its replacement, can_start_sessions,
+    /// accepts it, and still refuses a broken login, GitHub connection or
+    /// repository access, a stale preflight, and an account no canary ever
+    /// passed for.
+    #[test]
+    fn sessions_can_start_at_the_weekly_limit() {
+        let check = |name: &str, status: CloudCheckStatus| CloudPreflightCheck {
+            name: name.into(),
+            status,
+            detail: String::new(),
+        };
+        let record = |at: i64, canary: CloudCheckStatus, github: CloudCheckStatus| {
+            let after = |status| {
+                if github == CloudCheckStatus::Passed {
+                    status
+                } else {
+                    CloudCheckStatus::Skipped
+                }
+            };
+            CloudPreflightRecord {
+                account: "a".into(),
+                host: "h".into(),
+                checked_at_ms: at,
+                passed: canary == CloudCheckStatus::Passed && github == CloudCheckStatus::Passed,
+                failed_check: String::new(),
+                checks: vec![
+                    check(LOGIN, CloudCheckStatus::Passed),
+                    check(GITHUB, github),
+                    check(REPO_ACCESS, after(CloudCheckStatus::Passed)),
+                    check(CANARY, after(canary)),
+                    check(HEADROOM, CloudCheckStatus::Skipped),
+                ],
+                ..CloudPreflightRecord::default()
+            }
+        };
+        use CloudCheckStatus::{Failed, Passed};
+        let hour = 3_600_000;
+        let day = CLAIM_LAUNCHABLE_MAX_AGE_MS;
+        // At the limit: today's preflight failed at the canary; yesterday's passed.
+        let at_limit = [
+            record(NOW - 30 * hour, Passed, Passed),
+            record(NOW - hour, Failed, Passed),
+        ];
+        assert_eq!(
+            launch_gate(&at_limit, &[], NOW, 6 * hour).unwrap_err().code,
+            "preflight_failed",
+            "the launch gate refuses an account at its limit (the defect)"
+        );
+        assert_eq!(can_start_sessions(&at_limit, NOW, day), Ok(()));
+        // Still refused: a broken GitHub connection, a stale preflight, no
+        // canary ever, no preflight.
+        assert_eq!(
+            can_start_sessions(
+                &[
+                    record(NOW - 30 * hour, Passed, Passed),
+                    record(NOW - hour, Passed, Failed)
+                ],
+                NOW,
+                day
+            )
+            .unwrap_err()
+            .code,
+            "preflight_failed"
+        );
+        assert_eq!(
+            can_start_sessions(&[record(NOW - 25 * hour, Passed, Passed)], NOW, day)
+                .unwrap_err()
+                .code,
+            "preflight_stale"
+        );
+        assert_eq!(
+            can_start_sessions(&[record(NOW - hour, Failed, Passed)], NOW, day)
+                .unwrap_err()
+                .code,
+            "no_canary"
+        );
+        assert_eq!(
+            can_start_sessions(&[], NOW, day).unwrap_err().code,
+            "no_preflight"
+        );
     }
 }
