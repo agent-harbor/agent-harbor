@@ -721,10 +721,10 @@ async fn e2e_proxy_request_unaffected_when_limit_sink_fails() {
         }]))
         .for_account("work-b"),
     );
-    // One fixture provider per account: the proxy shares one routing
-    // configuration, credentials included, between non-switching sessions of
-    // the same provider name and base URL (`SessionManager::calculate_config_hash`),
-    // so two accounts on one base URL would present one credential.
+    // One fixture provider per account. This was a workaround for a fixed
+    // defect: non-switching sessions of one provider name and base URL used to
+    // share one routing configuration, credential included. Every session now
+    // owns its configuration (`proxy::session_credential_isolation_tests`).
     let providers = [
         Provider::start(script.clone()).await,
         Provider::start(script).await,
