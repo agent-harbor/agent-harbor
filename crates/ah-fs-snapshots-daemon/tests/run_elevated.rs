@@ -35,6 +35,31 @@ fn test_state(tmp: &std::path::Path) -> Arc<DaemonState> {
     ))
 }
 
+/// A registration binding `token` to the command, identity, environment and
+/// working directory the matching `RunElevated` request carries.
+fn registration(
+    token: &[u8],
+    canonical: &[u8],
+    uid: u32,
+    gid: u32,
+    env: &[(Vec<u8>, Vec<u8>)],
+    workdir: &[u8],
+) -> DecisionTokenRegistration {
+    DecisionTokenRegistration {
+        decision_token: token.to_vec(),
+        canonical_command: canonical.to_vec(),
+        run_as_uid: uid,
+        run_as_gid: gid,
+        env: env.to_vec(),
+        workdir: workdir.to_vec(),
+    }
+}
+
+/// The environment and working directory the tests below send.
+fn default_env() -> Vec<(Vec<u8>, Vec<u8>)> {
+    vec![(b"PATH".to_vec(), b"/usr/bin:/bin".to_vec())]
+}
+
 /// Spawn the daemon server on `socket_path`, serving in the background until the
 /// returned handle is aborted.
 async fn spawn_daemon(
@@ -96,12 +121,7 @@ async fn e2e_daemon_runs_elevated_with_pty() {
 
     // Register the decision token (in a blocking context: the client is sync).
     let client = DaemonClient::with_socket_path(&socket_path);
-    let reg = DecisionTokenRegistration {
-        decision_token: token.clone(),
-        canonical_command: canonical.clone(),
-        run_as_uid: uid,
-        run_as_gid: gid,
-    };
+    let reg = registration(&token, &canonical, uid, gid, &default_env(), b"/");
     let client2 = client.clone();
     tokio::task::spawn_blocking(move || client2.register_decision_token(reg))
         .await
@@ -263,12 +283,7 @@ async fn test_daemon_rejects_invalid_decision_token() {
     // 3. Already-consumed token: register once, consume once (success), then a
     //    second identical RunElevated with the same token must be refused.
     let token = b"single-use-tok".to_vec();
-    let reg = DecisionTokenRegistration {
-        decision_token: token.clone(),
-        canonical_command: canonical.clone(),
-        run_as_uid: uid,
-        run_as_gid: gid,
-    };
+    let reg = registration(&token, &canonical, uid, gid, &default_env(), b"/");
     let client_c = client.clone();
     tokio::task::spawn_blocking(move || client_c.register_decision_token(reg))
         .await
@@ -355,12 +370,7 @@ async fn test_daemon_rejects_argv_swap_for_valid_decision_token() {
     let canonical = b"/bin/sh -c :".to_vec();
     let token = b"argv-swap-token".to_vec();
     let client = DaemonClient::with_socket_path(&socket_path);
-    let reg = DecisionTokenRegistration {
-        decision_token: token.clone(),
-        canonical_command: canonical.clone(),
-        run_as_uid: uid,
-        run_as_gid: gid,
-    };
+    let reg = registration(&token, &canonical, uid, gid, &default_env(), b"/");
     let client_reg = client.clone();
     tokio::task::spawn_blocking(move || client_reg.register_decision_token(reg))
         .await
@@ -415,4 +425,170 @@ async fn test_daemon_rejects_argv_swap_for_valid_decision_token() {
     );
 
     daemon.abort();
+}
+
+/// SECURITY regression (tm-ah-sandbox unconfirmed lead "RunElevated"): a
+/// decision token binds everything the elevated child is started with, not
+/// only its argv and identity. A bearer of a token approved for one command
+/// must not run it with an environment (`LD_PRELOAD`, a different `PATH`,
+/// `AH_RUN_ELEVATED_ARG0`, the `argv[0]` the child sees) or a working
+/// directory other than the ones registered with the token: each decides
+/// what the approved command does. A request that matches still runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_daemon_binds_environment_workdir_and_arg0_to_the_decision_token() {
+    let log_dir = PathBuf::from("target/test-logs/ah-fs-snapshots-daemon");
+    std::fs::create_dir_all(&log_dir).expect("create test log dir");
+    let log_path = log_dir.join(format!(
+        "run_elevated_context_binding_{}_{}.log",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock before unix epoch")
+            .as_nanos()
+    ));
+
+    let tmp = tempfile::tempdir().expect("tmpdir");
+    let socket_path = tmp.path().join("daemon.sock");
+    let approved_dir = tmp.path().join("approved");
+    let other_dir = tmp.path().join("elsewhere");
+    std::fs::create_dir(&approved_dir).expect("create approved workdir");
+    std::fs::create_dir(&other_dir).expect("create other workdir");
+    let state = test_state(tmp.path());
+    let daemon = spawn_daemon(socket_path.clone(), state).await;
+    for _ in 0..100 {
+        if socket_path.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let uid = unsafe { libc::geteuid() };
+    let gid = unsafe { libc::getegid() };
+    // The approved command leaves a marker in its working directory.
+    let argv = vec![
+        b"/bin/sh".to_vec(),
+        b"-c".to_vec(),
+        b"printf ran > marker".to_vec(),
+    ];
+    let canonical = b"/bin/sh -c 'printf ran > marker'".to_vec();
+    let approved_env = default_env();
+    let approved_workdir = approved_dir.as_os_str().as_encoded_bytes().to_vec();
+    let client = DaemonClient::with_socket_path(&socket_path);
+
+    // Register a fresh token for the approved context, then present it with
+    // `env`/`workdir`; return what the daemon answered.
+    let attempt = |token: &[u8], env: Vec<(Vec<u8>, Vec<u8>)>, workdir: Vec<u8>| {
+        let reg = registration(
+            token,
+            &canonical,
+            uid,
+            gid,
+            &approved_env,
+            &approved_workdir,
+        );
+        let req = RunElevatedRequest {
+            argv: argv.clone(),
+            env,
+            workdir,
+            run_as_uid: uid,
+            run_as_gid: gid,
+            decision_token: token.to_vec(),
+            canonical_command: canonical.clone(),
+            stdio_mode: 1,
+            fd_count: 3,
+            session_socket: vec![],
+        };
+        let client = client.clone();
+        tokio::task::spawn_blocking(move || {
+            client.register_decision_token(reg).expect("register token");
+            let fds: Vec<i32> = (0..3)
+                .map(|_| std::fs::File::open("/dev/null").unwrap().into_raw_fd())
+                .collect();
+            let result = client.run_elevated_with_fds(req, &fds);
+            for fd in fds {
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+            result.map(|_| ()).map_err(|error| error.to_string())
+        })
+    };
+
+    let mut preloaded = approved_env.clone();
+    preloaded.push((b"LD_PRELOAD".to_vec(), b"/nonexistent/payload.so".to_vec()));
+    let mut renamed = approved_env.clone();
+    renamed.push((b"AH_RUN_ELEVATED_ARG0".to_vec(), b"payload".to_vec()));
+    let repathed = vec![(b"PATH".to_vec(), b"/nonexistent/bin:/usr/bin:/bin".to_vec())];
+    let other_workdir = other_dir.as_os_str().as_encoded_bytes().to_vec();
+    let refused_cases = [
+        ("LD_PRELOAD added", preloaded, approved_workdir.clone()),
+        (
+            "AH_RUN_ELEVATED_ARG0 added",
+            renamed,
+            approved_workdir.clone(),
+        ),
+        ("PATH changed", repathed, approved_workdir.clone()),
+        (
+            "working directory changed",
+            approved_env.clone(),
+            other_workdir,
+        ),
+    ];
+    let mut outcomes = Vec::new();
+    for (index, (case, env, workdir)) in refused_cases.into_iter().enumerate() {
+        let token = format!("context-binding-refused-{index}").into_bytes();
+        let result = attempt(&token, env, workdir).await.expect("join");
+        outcomes.push((case, result));
+    }
+    // Give any child that was wrongly started time to leave its marker.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let stray_markers =
+        [approved_dir.join("marker"), other_dir.join("marker")].map(|marker| marker.exists());
+
+    // The registered context itself still runs.
+    let matching = attempt(
+        b"context-binding-matching",
+        approved_env.clone(),
+        approved_workdir.clone(),
+    )
+    .await
+    .expect("join");
+    let mut matching_ran = false;
+    for _ in 0..100 {
+        if approved_dir.join("marker").exists() {
+            matching_ran = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    daemon.abort();
+
+    std::fs::write(
+        &log_path,
+        format!(
+            "refused_cases={outcomes:#?}\nstray_markers={stray_markers:?}\n\
+             matching={matching:?}\nmatching_ran={matching_ran}\n"
+        ),
+    )
+    .expect("write test log");
+    let context = format!(
+        "log={} ({} bytes)",
+        log_path.display(),
+        std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0)
+    );
+    for (case, result) in &outcomes {
+        assert!(
+            result.is_err(),
+            "a RunElevated request with {case} was not refused; {context}"
+        );
+    }
+    assert_eq!(
+        stray_markers,
+        [false, false],
+        "an elevated child ran outside its registered context; {context}"
+    );
+    assert!(
+        matching.is_ok() && matching_ran,
+        "a RunElevated request matching its registration did not run; {context}"
+    );
 }

@@ -1,0 +1,65 @@
+#+TITLE: A RunElevated decision token does not bind the environment or working directory of the elevated child
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-12-10
+  :resolved: 2026-12-10
+  :observed_in: agent-harbor agents ae97cc910 (tm-ah-sandbox unconfirmed lead "RunElevated"); reproduced in a test against the daemon
+  :area: crates/ah-fs-snapshots-daemon/src/server.rs (DecisionTokenTable, RunElevated dispatch, handle_run_elevated), crates/ah-fs-snapshots-daemon/src/types.rs (DecisionTokenRegistration), crates/ah-sudo-broker/src/pty_exec.rs (run_via_daemon)
+  :severity: high (whoever presents a valid decision token chooses the environment and working directory of a command the broker approved to run as root)
+  :END:
+
+* Observed
+
+  The broker approves a command, mints a single-use decision token and
+  registers it with the daemon, bound to the canonical command and the
+  target identity (~RegisterDecisionToken~). The ~RunElevated~ request that
+  presents the token also carries the child's environment and working
+  directory, and the daemon starts the child with exactly those
+  (~env_clear~, then the request's pairs; ~current_dir~ = the request's
+  ~workdir~), and uses ~AH_RUN_ELEVATED_ARG0~ from that environment as the
+  child's ~argv[0]~. None of them was part of the registration, so the token
+  authorised them all: a request with the approved command, identity and
+  token but ~LD_PRELOAD~ added, ~PATH~ changed, ~AH_RUN_ELEVATED_ARG0~ added
+  or another working directory was accepted and run. ~LD_PRELOAD~ or ~PATH~
+  alone decides what an approved command such as ~/bin/sh -c '...'~ or a
+  script runs, and a relative argument of the approved command resolves
+  against the working directory.
+
+  Reproduced at ae97cc910 with the test below: all four mismatching requests
+  were accepted and the child ran in both directories.
+
+* Expected
+
+  The token binds everything the elevated child is started with: command,
+  identity, environment (including ~AH_RUN_ELEVATED_ARG0~) and working
+  directory. A ~RunElevated~ that differs in any of them is refused before
+  anything is spawned, and the token is consumed.
+
+* Fix and test
+
+  ~DecisionTokenRegistration~ carries ~env~ and ~workdir~, compared exactly
+  (same pairs, same order, same bytes) by ~DecisionTokenTable::validate_and_consume~
+  against the request as received, before the handler strips
+  ~AH_RUN_ELEVATED_ARG0~ out of the environment. The broker builds the
+  environment and working directory once and registers the same values it
+  sends. Sudo-Broker.md and Privileged-Daemon.md say what the token binds.
+
+  Wire format: the two fields are appended to an SSZ container, so a
+  registration from an old broker no longer decodes in a new daemon, and a
+  new broker's registration does not decode in an old daemon. Both fail
+  closed (the registration is refused, so the elevated run fails); the broker
+  and the daemon have to be upgraded together.
+
+  Test: ~test_daemon_binds_environment_workdir_and_arg0_to_the_decision_token~
+  in ~crates/ah-fs-snapshots-daemon/tests/run_elevated.rs~ (runs unprivileged;
+  the daemon runs as the test user and targets its own identity). It
+  registers a token per attempt and requires a request with ~LD_PRELOAD~
+  added, ~AH_RUN_ELEVATED_ARG0~ added, ~PATH~ changed or another working
+  directory to be refused with no child started, then requires a request
+  matching its registration to run. It fails against the old daemon (all
+  four accepted, the child ran) and passes with the fix; dropping the
+  environment comparison makes it fail again. The broker's
+  ~e2e_broker_routes_approved_command_through_daemon~ shows the broker
+  registers what it sends.

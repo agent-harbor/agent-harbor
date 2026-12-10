@@ -348,17 +348,35 @@ fn daemon_holds_gid(gid: u32) -> bool {
 /// A single-use elevation capability registered by the broker (Sudo-Broker M7).
 ///
 /// The broker mints a random `decision_token` after policy + human approval and
-/// registers it here, bound to the exact canonical command and target identity.
-/// A later `RunElevated` request that presents the same token is authorized only
-/// if its command + identity match the binding; the token is then consumed
-/// (removed) so it can never authorize a second run. This resolves Open
+/// registers it here, bound to the exact canonical command, target identity,
+/// environment and working directory. A later `RunElevated` request that
+/// presents the same token is authorized only if all four match the binding;
+/// the token is then consumed (removed) so it can never authorize a second run. This resolves Open
 /// Question 2 in `Sudo-Broker.md`: an in-daemon capability table keyed by token,
 /// with no shared secret between broker and daemon.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct ElevationCapability {
     pub canonical_command: Vec<u8>,
     pub run_as_uid: u32,
     pub run_as_gid: u32,
+    /// The exact environment the elevated child is started with (including
+    /// `AH_RUN_ELEVATED_ARG0`, the `argv[0]` it sees). SECURITY: the child
+    /// gets this environment and no other, so `LD_PRELOAD`, `PATH`,
+    /// `BASH_ENV` and the like decide what the approved command runs; a
+    /// bearer of the token must not be able to choose them.
+    pub env: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The exact working directory the elevated child is started in.
+    pub workdir: Vec<u8>,
+}
+
+/// What a `RunElevated` request asks the daemon to start, as compared with
+/// the [`ElevationCapability`] its token was registered for.
+pub(crate) struct ElevationRequest<'a> {
+    pub canonical_command: &'a [u8],
+    pub run_as_uid: u32,
+    pub run_as_gid: u32,
+    pub env: &'a [(Vec<u8>, Vec<u8>)],
+    pub workdir: &'a [u8],
 }
 
 /// In-memory, single-use capability table mapping a `decision_token` to the
@@ -392,15 +410,14 @@ impl DecisionTokenTable {
     }
 
     /// Validate and CONSUME a token. Returns `Ok(())` only when the token is
-    /// present and its binding matches the presented command + identity; the
+    /// present and its binding matches everything the request would start the
+    /// child with: command, identity, environment and working directory. The
     /// entry is removed on any lookup so a token is single-use even when the
-    /// command/identity mismatch (defense against replay probing).
+    /// request mismatches (defense against replay probing).
     pub(crate) fn validate_and_consume(
         &self,
         token: &[u8],
-        canonical_command: &[u8],
-        run_as_uid: u32,
-        run_as_gid: u32,
+        request: &ElevationRequest<'_>,
     ) -> std::result::Result<(), String> {
         if token.is_empty() {
             return Err("RunElevated refused: empty decision_token".to_string());
@@ -415,15 +432,27 @@ impl DecisionTokenTable {
                 Err("RunElevated refused: unknown or already-consumed decision_token".to_string())
             }
             Some(cap) => {
-                if cap.canonical_command != canonical_command {
+                if cap.canonical_command != request.canonical_command {
                     return Err(
                         "RunElevated refused: decision_token does not authorize this command"
                             .to_string(),
                     );
                 }
-                if cap.run_as_uid != run_as_uid || cap.run_as_gid != run_as_gid {
+                if cap.run_as_uid != request.run_as_uid || cap.run_as_gid != request.run_as_gid {
                     return Err(
                         "RunElevated refused: decision_token does not authorize this identity"
+                            .to_string(),
+                    );
+                }
+                if cap.env != request.env {
+                    return Err(
+                        "RunElevated refused: decision_token does not authorize this environment"
+                            .to_string(),
+                    );
+                }
+                if cap.workdir != request.workdir {
+                    return Err(
+                        "RunElevated refused: decision_token does not authorize this working directory"
                             .to_string(),
                     );
                 }
@@ -2478,6 +2507,8 @@ impl DaemonState {
                         canonical_command: reg.canonical_command,
                         run_as_uid: reg.run_as_uid,
                         run_as_gid: reg.run_as_gid,
+                        env: reg.env,
+                        workdir: reg.workdir,
                     },
                 );
                 Response::success()
@@ -2516,11 +2547,19 @@ impl DaemonState {
                     );
                     return Response::error(msg);
                 }
+                // SECURITY: the environment (including `AH_RUN_ELEVATED_ARG0`)
+                // and the working directory are compared exactly as received,
+                // before the handler strips `AH_RUN_ELEVATED_ARG0` out of the
+                // environment: they decide what the approved command runs.
                 if let Err(msg) = self.decision_tokens.validate_and_consume(
                     &req.decision_token,
-                    &actual_canonical,
-                    req.run_as_uid,
-                    req.run_as_gid,
+                    &ElevationRequest {
+                        canonical_command: &actual_canonical,
+                        run_as_uid: req.run_as_uid,
+                        run_as_gid: req.run_as_gid,
+                        env: &req.env,
+                        workdir: &req.workdir,
+                    },
                 ) {
                     warn!(
                         operation = "run_elevated_denied",
@@ -6476,8 +6515,7 @@ mod idle_exit_tests {
             b"token".to_vec(),
             ElevationCapability {
                 canonical_command: b"true".to_vec(),
-                run_as_uid: 0,
-                run_as_gid: 0,
+                ..ElevationCapability::default()
             },
         );
         let (mut server, _socket, _kept) = socket_activated(temp.path(), state);
@@ -6646,13 +6684,21 @@ mod idle_reexec_tests {
             b"token".to_vec(),
             ElevationCapability {
                 canonical_command: b"true".to_vec(),
-                run_as_uid: 0,
-                run_as_gid: 0,
+                ..ElevationCapability::default()
             },
         );
         let (server, _socket, request) = self_bound(temp.path(), state.clone());
         assert_waits_for(server, request, move || {
-            let _ = state.decision_tokens.validate_and_consume(b"token", b"true", 0, 0);
+            let _ = state.decision_tokens.validate_and_consume(
+                b"token",
+                &ElevationRequest {
+                    canonical_command: b"true",
+                    run_as_uid: 0,
+                    run_as_gid: 0,
+                    env: &[],
+                    workdir: b"",
+                },
+            );
         })
         .await;
     }
