@@ -279,8 +279,17 @@ export interface FeedLink {
 }
 
 export interface FeedOptions {
-  /** The viewer: user inputs with this id or name are `self` (FST-1). */
+  /**
+   * The viewer (FST-1): a user input with the viewer's account id is `self`;
+   * the name only gives the viewer's mark its initials (a display name never
+   * makes a row `self`).
+   */
   self?: { id?: string; name?: string };
+  /**
+   * The session owner's account id: a human participant of the session
+   * besides the account ids of its user inputs (FST-1). Absent: unknown.
+   */
+  owner?: string;
   /** Strip this prefix from paths; detected from the events when absent. */
   workspaceRoot?: string;
   /** Present a finished session (no running rows). Default false (as the stories' sessions are). */
@@ -300,9 +309,6 @@ type AnyEvent = Record<string, unknown>;
 
 const str = (value: unknown): string => (typeof value === 'string' ? value : '');
 const NO_EXIT_CODE = 4294967295;
-
-/** The user names the recorders give the session's own operator. */
-const SELF_NAMES = new Set(['', 'you', 'native-session']);
 
 function toolArgs(event: AnyEvent): Record<string, unknown> {
   const args = event['tool_args'] ?? event['args'];
@@ -992,6 +998,12 @@ interface Context {
   models: string[];
   /** Operator identity → colour index (FST-4), filled in transcript order. */
   operatorIndex: Map<string, number>;
+  /**
+   * Whether the session has a human participant other than the viewer (the
+   * owner, an account id of a user input): an unattributed input is then
+   * not the viewer's (FST-1).
+   */
+  othersTookPart: boolean;
   /** Sub-agent call id → the model its events name. */
   subagentModels: Map<string, string>;
   /** An answered question → the index of the user input carrying its answer (linked after building). */
@@ -1028,18 +1040,45 @@ function subagentModels(events: readonly AnyEvent[]): Map<string, string> {
   return out;
 }
 
+/**
+ * The session's human participants other than the viewer (FST-1): the owner
+ * and the account ids of its user inputs, the viewer's own left out.
+ */
+function otherHumansTookPart(
+  events: readonly AnyEvent[],
+  self: { id?: string },
+  owner: string | undefined,
+): boolean {
+  const others = (id: string) => id !== '' && id !== self.id;
+  if (owner !== undefined && others(owner.trim())) return true;
+  return events.some(
+    event => str(event['type']) === 'user_input' && others(str(event['user_id']).trim()),
+  );
+}
+
+const selfAuthor = (ctx: Context): FeedAuthor => ({
+  role: 'self',
+  name: 'You',
+  initials: initialsOf(ctx.self.name ?? 'You'),
+});
+
+/**
+ * FST-1: a user input's author. With an account id: `self` when it is the
+ * viewer's, otherwise an `operator`. With none: `self` only while the
+ * session has no other human participant, otherwise an `operator` named by
+ * its `user_name`, or "Unknown" with the initials `?`. A display name alone
+ * never makes a row `self`.
+ */
 function humanAuthor(event: AnyEvent, ctx: Context): FeedAuthor {
   const userId = str(event['user_id']).trim();
   const userName = str(event['user_name']).trim();
-  const isSelf =
-    (ctx.self.id !== undefined && userId === ctx.self.id) ||
-    (ctx.self.name !== undefined && userName === ctx.self.name) ||
-    (!userId && SELF_NAMES.has(userName.toLowerCase()));
-  if (isSelf) {
-    return { role: 'self', name: 'You', initials: initialsOf(ctx.self.name ?? 'You') };
+  if (userId) {
+    if (ctx.self.id !== undefined && userId === ctx.self.id) return selfAuthor(ctx);
+    return operatorAuthor(userId, userName || userId, ctx);
   }
-  const id = userId || userName;
-  return operatorAuthor(id, userName || userId, ctx);
+  if (!ctx.othersTookPart) return selfAuthor(ctx);
+  if (userName) return operatorAuthor(userName, userName, ctx);
+  return { ...operatorAuthor('', 'Unknown', ctx), initials: '?' };
 }
 
 function operatorAuthor(id: string, name: string, ctx: Context): FeedAuthor {
@@ -1159,7 +1198,7 @@ function questionOf(row: ActivityRow, ctx: Context): FeedQuestion {
       if (participant) {
         question.answeredBy =
           participant === ctx.self.id
-            ? { role: 'self', name: 'You', initials: initialsOf(ctx.self.name ?? 'You') }
+            ? selfAuthor(ctx)
             : operatorAuthor(participant, participant, ctx);
       }
       // Keep looking for the human input that carries the answer's text.
@@ -1384,6 +1423,7 @@ export function toFeedItems(
     self: opts.self ?? {},
     models: sessionModels(list),
     operatorIndex: new Map(),
+    othersTookPart: otherHumansTookPart(list, opts.self ?? {}, opts.owner),
     subagentModels: subagentModels(list),
     answerEvents: new Map(),
   };

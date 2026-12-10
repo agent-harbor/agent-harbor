@@ -7,11 +7,6 @@
  * the viewer's only while the session has no other human participant, and
  * otherwise an `operator` row, named "Unknown" when it carries no name. A
  * missing name is never proof that the viewer wrote it (FEED-5).
- *
- * The shared-session case is `it.fails`: today's `humanAuthor` reads an empty
- * `user_name` as the viewer's (WBG-M6 in
- * milestones/2026-11-30-WebUI-Brief-Gaps.milestones.org). The fix flips it to
- * `it`.
  */
 
 import { describe, expect, it } from 'vitest';
@@ -52,7 +47,7 @@ describe('the author of an unattributed message (FST-1)', () => {
     expect(rows.map(row => row.author.role)).toEqual(['self', 'self']);
   });
 
-  it.fails('is not the viewer in a session another operator has joined', () => {
+  it('is not the viewer in a session another operator has joined', () => {
     const rows = humanRows([
       userInput(0, 'Run the tests', { user_id: SELF.id, user_name: SELF.name }),
       userInput(5, 'Use the staging database', ALICE),
