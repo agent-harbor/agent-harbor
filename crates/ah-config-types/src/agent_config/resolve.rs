@@ -691,12 +691,13 @@ struct Slot<T> {
     definition: Option<(T, LayerRef)>,
     replaced: Vec<LayerRef>,
     toggle: Option<(bool, LayerRef)>,
-    /// The item as the trusted layers (all but the repository and workspace
-    /// layers) left it: their latest definition, and whether their latest
-    /// word on it (a toggle, else that definition's own `enabled`) leaves it
-    /// enabled. A repository or workspace layer never changes it, so it is
-    /// the same whatever consent says, and a definition of theirs that
-    /// replaced the trusted one does not hide it.
+    /// The item as the trusted layers (those whose values apply without
+    /// consent: every layer not of the untrusted tier,
+    /// [`LayerRef::is_untrusted`]) left it: their latest definition, and
+    /// whether their latest word on it (a toggle, else that definition's own
+    /// `enabled`) leaves it enabled. An untrusted layer never changes it, so
+    /// it is the same whatever consent says, and a definition of such a layer
+    /// that replaced the trusted one does not hide it.
     trusted: Option<(T, bool)>,
 }
 
@@ -732,6 +733,17 @@ impl<T: NamedEntry> Slot<T> {
     fn trusted_in_effect(&self) -> Option<&T> {
         let (definition, enabled) = self.trusted.as_ref()?;
         (*enabled && self.enabled() == Some(true)).then_some(definition)
+    }
+
+    /// The disabled definition a toggle `enabled = true` would turn back on,
+    /// unless it is the trusted layers' own and they leave it enabled: then
+    /// only an untrusted layer switched it off, and turning it back on
+    /// returns to what they put in effect.
+    fn restored_definition(&self) -> Option<&T> {
+        let entry = self.disabled_definition()?;
+        let (_, defined_by) = self.definition.as_ref()?;
+        let trusted_leave_it_on = matches!(self.trusted, Some((_, true)));
+        (defined_by.is_untrusted() || !trusted_leave_it_on).then_some(entry)
     }
 
     /// Read `layer`'s definition: it replaces the definition so far and
@@ -999,12 +1011,13 @@ impl<'a> Resolver<'a> {
         if entry.is_toggle() {
             let enabled = entry.is_enabled();
             // `true` restores a definition a lower layer disabled, and runs
-            // it; `false` may switch off a hook the trusted layers put in
-            // effect (`hook_off_admitted`).
+            // it, unless that only returns to the trusted layers' own hook
+            // (`Slot::restored_definition`); `false` may switch off a hook
+            // the trusted layers put in effect (`hook_off_admitted`).
             let admitted = if enabled {
                 let restored = self.hooks[index]
                     .1
-                    .disabled_definition()
+                    .restored_definition()
                     .map(|definition| hook_critical(&id, definition));
                 self.toggle_admitted(restored, layer)
             } else {
@@ -2878,6 +2891,10 @@ mod tests {
                          command = \"exit 2\"\n";
     /// A toggle that removes `guard`.
     const GUARD_OFF: &str = "[[agent-config.hooks]]\nid = \"guard\"\nenabled = false\n";
+    /// A `stop` hook under the guard's `id`: it replaces the guard and guards
+    /// nothing.
+    const GUARD_STAND_IN: &str = "[[agent-config.hooks]]\nid = \"guard\"\nevent = \"stop\"\n\
+                                  command = \"true\"\n";
 
     /// Regression (agent-harbor
     /// `issues/2026-12-10-a-repository-layer-can-switch-off-a-trusted-layers-hook-with-enabled-false-without-consent.org`):
@@ -3108,6 +3125,23 @@ mod tests {
         assert_eq!(config.hooks[0].defined_by.scope.tag, "repo");
         assert_eq!(config.pending_consent().collect::<Vec<_>>(), [&off]);
         assert!(all_consented(&layers).hooks.is_empty());
+
+        // A stand-in that is not a copy: the question still names the
+        // user's guard, not the entry that replaced it.
+        let layers = [
+            user(GUARD),
+            repo(GUARD_STAND_IN),
+            layer("repo-user", ConfigScopeTier::Untrusted, GUARD_OFF),
+        ];
+        for config in [resolve(&layers), all_consented(&layers)] {
+            let off = &config.consent_candidates[1];
+            assert_eq!(
+                (off.key.as_str(), off.scope.as_str()),
+                ("agent-config.hooks.guard", "repo-user")
+            );
+            assert_eq!(off.text, switched_off("guard", &guard));
+        }
+        assert!(all_consented(&layers).hooks.is_empty());
     }
 
     /// A repository definition with `enabled = false` over a hook the user
@@ -3159,6 +3193,64 @@ mod tests {
             resolve(&[repo(&disabled_copy)]).consent_candidates,
             [definition]
         );
+    }
+
+    /// Regression (review of this fix): once the repository's removal of the
+    /// user's guard was asked, a higher layer turning the guard back on asked
+    /// to run it only after that removal was consented, in the second consent
+    /// pass, whose questions `ah-cli` never asks; so the guard stayed off and
+    /// the question came back at every launch. The guard is the user's own
+    /// and the user leaves it on, so turning it back on returns to what the
+    /// user put in effect: it asks nothing, in either pass. A repository
+    /// definition switched off still needs consent to be turned back on.
+    #[test]
+    fn turning_a_trusted_hook_back_on_after_a_repository_removal_asks_nothing() {
+        let on = "[[agent-config.hooks]]\nid = \"guard\"\nenabled = true\n";
+        let repo_user_on = layer("repo-user", ConfigScopeTier::Untrusted, on);
+        let layers = [user(GUARD), repo(GUARD_OFF), repo_user_on.clone()];
+        for config in [resolve(&layers), all_consented(&layers)] {
+            let hooks: Vec<_> = config
+                .hooks
+                .iter()
+                .map(|hook| {
+                    (
+                        hook.name.as_str(),
+                        hook.defined_by.scope.tag.as_str(),
+                        hook.toggled_by.as_ref().map(|layer| layer.scope.tag.as_str()),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                hooks,
+                [("guard", "user", Some("repo-user"))],
+                "{:#?}",
+                config.removed
+            );
+            assert!(config.removed.is_empty(), "{:#?}", config.removed);
+            assert_eq!(
+                questions(&config.consent_candidates),
+                [("agent-config.hooks.guard", "repo")]
+            );
+        }
+        assert_eq!(all_consented(&layers).pending_consent().count(), 0);
+
+        // The stand-in, defined switched off (both its questions consented),
+        // is the repository's own entry: turning it on runs it, so it asks.
+        let layers = [
+            user(GUARD),
+            repo(&format!("{GUARD_STAND_IN}enabled = false\n")),
+            repo_user_on,
+        ];
+        let first: HashSet<ConsentQuery> =
+            resolve(&layers).consent_candidates.into_iter().collect();
+        assert_eq!(first.len(), 2);
+        let config = resolve_agent_config(&layers, SessionPolicy::UNRESTRICTED, &first);
+        assert!(config.hooks.is_empty(), "{:#?}", config.hooks);
+        let pending: Vec<_> = config
+            .pending_consent()
+            .map(|query| (query.key.as_str(), query.scope.as_str()))
+            .collect();
+        assert_eq!(pending, [("agent-config.hooks.guard", "repo-user")]);
     }
 
     /// Who must ask to remove a hook: a repository or workspace layer
