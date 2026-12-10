@@ -211,8 +211,13 @@ export function compactCount(n: number): string {
  */
 export const INDEX_FILE_LIMIT = 5000;
 
+/** A count as the page writes it: `6,200`. */
+export function countText(n: number): string {
+  return n.toLocaleString('en-US');
+}
+
 /** The bound as the page writes it: `5,000`. */
-export const INDEX_FILE_LIMIT_TEXT = INDEX_FILE_LIMIT.toLocaleString('en-US');
+export const INDEX_FILE_LIMIT_TEXT = countText(INDEX_FILE_LIMIT);
 
 /**
  * The one-line notice under the toolbar when the answer is `truncated`

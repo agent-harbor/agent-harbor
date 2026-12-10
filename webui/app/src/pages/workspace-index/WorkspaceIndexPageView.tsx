@@ -36,6 +36,7 @@ import {
   ISSUE_SORTS,
   statusLabel,
   statusTone,
+  countText,
   INDEX_FILE_LIMIT_TEXT,
   truncationNotice,
   type AreqSort,
@@ -346,18 +347,21 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
           </div>
           {/* No count while the listing loads or failed (WSI-12): never `0 of 0`.
               Never truncated: below 1024 px the noun yields, the tab names it;
-              a truncated answer's words yield too (`809 of 5,000`), the notice
-              under the toolbar says the rest. */}
+              a truncated answer's words yield too (`809 of 5,000`,
+              `430 of 6,200`), the notice under the toolbar says the rest. */}
           <span
             class="ml-auto flex-none whitespace-nowrap font-mono text-[11px] tabular-nums text-secondary"
             aria-live="polite"
             data-testid="workspace-index-count"
           >
             <Show when={!vm.loading() && !vm.error()}>
-              {/* A truncated answer counts against the index's bound (WSI-13):
-                  `809 of the first 5,000 indexed`. */}
-              <Show
-                when={vm.truncated()}
+              {/* A truncated answer says so (WSI-13). An issue is one file, so
+                  the issues count against the bound: `809 of the first 5,000
+                  indexed`. AREQ cards come from spec files and can outnumber
+                  them, so the AREQs keep their total and name the files:
+                  `430 of 6,200 AREQs from the first 5,000 spec files indexed`,
+                  never a fraction over the bound. */}
+              <Switch
                 fallback={
                   <>
                     {shown()} of {total()}
@@ -365,9 +369,18 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
                   </>
                 }
               >
-                {shown()} of<span class="max-lg:sr-only"> the first</span> {INDEX_FILE_LIMIT_TEXT}
-                <span class="max-lg:sr-only"> indexed</span>
-              </Show>
+                <Match when={vm.truncated() && vm.tab() === 'issues'}>
+                  {countText(shown())} of<span class="max-lg:sr-only"> the first</span>{' '}
+                  {INDEX_FILE_LIMIT_TEXT}
+                  <span class="max-lg:sr-only"> indexed</span>
+                </Match>
+                <Match when={vm.truncated()}>
+                  {countText(shown())} of {countText(total())}
+                  <span class="max-lg:sr-only">
+                    {` AREQs from the first ${INDEX_FILE_LIMIT_TEXT} spec files indexed`}
+                  </span>
+                </Match>
+              </Switch>
             </Show>
           </span>
           <label class="flex flex-none items-center gap-1.5 text-xs text-secondary">

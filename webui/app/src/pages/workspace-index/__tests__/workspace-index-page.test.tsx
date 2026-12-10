@@ -289,8 +289,9 @@ describe('workspace index page', () => {
       listAreqs: async id => ({ ...(await api.listAreqs(id)), truncated: true }),
     });
     await waitFor(() => expect(rows().length).toBeGreaterThan(0));
+    // AREQs are counted from the spec files the index holds (WSI-13).
     expect(screen.getByTestId('workspace-index-count').textContent).toBe(
-      `${rows().length} of the first 5,000 indexed`,
+      `${rows().length} of ${AGENT_HARBOR_INDEX.areqs.length.toLocaleString('en-US')} AREQs from the first 5,000 spec files indexed`,
     );
     expect(screen.getByTestId('workspace-index-truncated').textContent).toBe(
       'Only the first 5,000 spec files are indexed: no filter can find the others.',
@@ -304,6 +305,37 @@ describe('workspace index page', () => {
       ),
     );
     expect(screen.queryByTestId('workspace-index-truncated')).toBeNull();
+  });
+
+  // WSI-13: AREQ cards come from spec files and can outnumber the 5,000 the
+  // index holds; the count keeps the AREQ total, names the files, and never
+  // reads as a fraction over the limit, in full or in its narrow form.
+  it('wsi_13_a_truncated_areq_list_with_more_areqs_than_the_limit_counts_them_from_the_spec_files', async () => {
+    const api = standInWorkspaceIndexApi();
+    const card = (await api.listAreqs('ws-agent-harbor')).items[0]!;
+    const items = Array.from({ length: 6200 }, (_, i) => ({
+      ...card,
+      id: `GEN-AREQ${i + 1}`,
+      specPath: `specs/Generated-${Math.floor(i / 2)}.md`,
+      // Ten outstanding (the default filter's), the rest done.
+      status: i < 10 ? ('planned' as const) : ('implemented' as const),
+      milestones: [],
+    }));
+    renderPage('areqs', undefined, 'ws-agent-harbor', undefined, {
+      ...api,
+      listAreqs: async id => ({ ...(await api.listAreqs(id)), items, truncated: true }),
+    });
+    await waitFor(() => expect(rows()).toHaveLength(10));
+    const count = screen.getByTestId('workspace-index-count');
+    expect(count.textContent).toBe('10 of 6,200 AREQs from the first 5,000 spec files indexed');
+    // Below 1024 px the words after the numbers yield; what stays is no fraction of 5,000.
+    const narrow = count.cloneNode(true) as HTMLElement;
+    narrow.querySelectorAll('[class~="max-lg:sr-only"]').forEach(el => el.remove());
+    expect(narrow.textContent).toBe('10 of 6,200');
+    expect(count.textContent).not.toMatch(/of (the first )?5,000/);
+    expect(screen.getByTestId('workspace-index-truncated').textContent).toBe(
+      'Only the first 5,000 spec files are indexed: no filter can find the others.',
+    );
   });
 
   it('wsi_42_shows_card_skeletons_and_no_count_while_loading', async () => {
