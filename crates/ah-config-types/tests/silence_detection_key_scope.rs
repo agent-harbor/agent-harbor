@@ -43,9 +43,14 @@
 //! document, a security-critical one from the floor's effective value, as
 //! `ah-cli`'s `ClampedConsumerKeys` reads its report.
 //!
-//! The keys are named by their dotted paths, not by `SecurityCriticalKey`
-//! variants, so the file compiles where they are not declared and fails
-//! there by assertion.
+//! The first five tests name the keys by their dotted paths, not by
+//! `SecurityCriticalKey` variants, and read each key alone. The last five
+//! read the detector's settings as the launcher does, through the one entry
+//! point `SilenceDetectionSettings::from_floor` over the launch's whole floor
+//! report ([`floor_report`]), and pin the rules it adds (fleet-review-1,
+//! findings 1 and 2): the two spellings of `[anti_halting]` are one setting,
+//! trusted values under both refuse the launch as ambiguous, and a malformed
+//! value never switches detection off, whichever layer wrote it.
 //!
 //! Every test is named `silence_detection_key_scope_*`, so `cargo test -p
 //! ah-config-types key_scope` selects them with the key-scope declaration's
@@ -54,11 +59,15 @@
 use std::fs::File;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ah_config_types::policy_floor::{
-    Constraint, KeyClass, KeyRequest, SecurityValue, SessionPolicy, apply_policy_floor,
-    classify_key,
+    Constraint, KeyClass, KeyRequest, PolicyFloorReport, ScopeRef, SecurityCriticalKey,
+    SecurityValue, SessionPolicy, apply_policy_floor, classify_key,
+};
+use ah_config_types::silence_detection::{
+    AmbiguousSilenceDetectionSetting, IgnoredSilenceDetectionValue, SilenceDetectionRefusal,
+    SilenceDetectionSetting, SilenceDetectionSettings, SilenceDetectionSource,
 };
 use config_core::provenance::{PinRefusal, RefusedPin};
 use config_core::workspace_file::{
@@ -240,20 +249,13 @@ fn read(resolved: &Resolved, dotted: &str) -> Read {
             };
         }
     };
-    // The key's history, lowest precedence first, at the tier each layer was
-    // loaded with (a workspace file is trusted only at its enrolled revision).
-    // A `null` is a layer declaring an absence, not a request.
-    let history: Vec<_> = resolved
-        .provenance
-        .changes
-        .get(dotted)
-        .into_iter()
-        .flatten()
-        .filter_map(|(scope, value)| {
-            security_value(value).map(|value| (resolved.provenance.policy_scope_ref(*scope), value))
-        })
-        .collect();
-    let report = apply_policy_floor(&[KeyRequest { key, history }], SessionPolicy::UNRESTRICTED);
+    let report = apply_policy_floor(
+        &[KeyRequest {
+            key,
+            history: history(resolved, dotted),
+        }],
+        SessionPolicy::UNRESTRICTED,
+    );
     let Some(row) = report.row(key) else {
         return Read {
             value: None,
@@ -264,6 +266,120 @@ fn read(resolved: &Resolved, dotted: &str) -> Read {
         value: row.effective.as_ref().map(json_value),
         constraint: (row.constraint != Constraint::Honoured).then(|| row.constraint.clone()),
     }
+}
+
+/// The `(scope, value)` history the loader recorded for `dotted`, lowest
+/// precedence first, at the tier each layer was loaded with (a workspace file
+/// is trusted only at its enrolled revision). A `null` is a layer declaring an
+/// absence, not a request.
+fn history(resolved: &Resolved, dotted: &str) -> Vec<(ScopeRef, SecurityValue)> {
+    resolved
+        .provenance
+        .changes
+        .get(dotted)
+        .into_iter()
+        .flatten()
+        .filter_map(|(scope, value)| {
+            security_value(value).map(|value| (resolved.provenance.policy_scope_ref(*scope), value))
+        })
+        .collect()
+}
+
+/// The launch's floor report: the floor over every security-critical key's
+/// history, as `ah-cli`'s `ClampedConsumerKeys::resolve` builds it from
+/// `security_floor::key_requests_from_provenance`.
+fn floor_report(resolved: &Resolved) -> PolicyFloorReport {
+    let requests: Vec<KeyRequest> = SecurityCriticalKey::ALL
+        .iter()
+        .map(|key| KeyRequest {
+            key: *key,
+            history: history(resolved, key.dotted()),
+        })
+        .collect();
+    apply_policy_floor(&requests, SessionPolicy::UNRESTRICTED)
+}
+
+/// The detector's settings as the launcher reads them: the one entry point,
+/// over the launch's floor report.
+fn detection(resolved: &Resolved) -> Result<SilenceDetectionSettings, SilenceDetectionRefusal> {
+    SilenceDetectionSettings::from_floor(&floor_report(resolved))
+}
+
+/// [`detection`], with a refusal as the test's failure.
+fn detected(
+    log: &mut TestLog,
+    what: &str,
+    resolved: &Resolved,
+) -> Result<SilenceDetectionSettings, String> {
+    let detection = detection(resolved).map_err(|refusal| format!("{what}: refused: {refusal}"))?;
+    log.line(format!("{what}: detection {detection:?}"));
+    Ok(detection)
+}
+
+/// The four settings' values, in [`SilenceDetectionSetting::ALL`] order.
+fn values(settings: &SilenceDetectionSettings) -> (bool, bool, Duration, bool) {
+    (
+        settings.anti_halting_enabled,
+        settings.proxy_silence_enabled,
+        settings.threshold,
+        settings.unattended_only,
+    )
+}
+
+/// What [`investigating_toml`] asks for, as [`values`] reads it.
+const INVESTIGATING: (bool, bool, Duration, bool) = (true, true, Duration::from_secs(120), false);
+
+/// The index of `table`'s spelling in [`SilenceDetectionSetting::keys`].
+fn spelling(table: &str) -> usize {
+    usize::from(table != TABLES[0])
+}
+
+/// The key `setting` is read from under `table`.
+fn key_in(setting: SilenceDetectionSetting, table: &str) -> SecurityCriticalKey {
+    setting.keys()[spelling(table)]
+}
+
+/// The decision a trusted `scope` writing every setting under `table` gives.
+fn trusted_in(
+    setting: SilenceDetectionSetting,
+    table: &str,
+    scope: Scope,
+) -> SilenceDetectionSource {
+    SilenceDetectionSource::Trusted {
+        key: key_in(setting, table),
+        scope: Some(scope.policy_tag().to_string()),
+    }
+}
+
+/// Check each setting's decision `source(setting)`, and what it ignored.
+fn check_decisions(
+    log: &mut TestLog,
+    what: &str,
+    detection: &SilenceDetectionSettings,
+    source: impl Fn(SilenceDetectionSetting) -> SilenceDetectionSource,
+    ignored: impl Fn(SilenceDetectionSetting) -> Vec<IgnoredSilenceDetectionValue>,
+) -> Result<(), String> {
+    for setting in SilenceDetectionSetting::ALL {
+        let decision = detection.decision(*setting);
+        check_eq(
+            log,
+            decision.map(|decision| decision.source.clone()),
+            Some(source(*setting)),
+            &format!("{what}: where {setting:?} came from"),
+        )?;
+        check_eq(
+            log,
+            decision.map(|decision| decision.ignored.clone()),
+            Some(ignored(*setting)),
+            &format!("{what}: what {setting:?} ignored"),
+        )?;
+    }
+    Ok(())
+}
+
+/// No untrusted value ignored.
+fn nothing_ignored(_: SilenceDetectionSetting) -> Vec<IgnoredSilenceDetectionValue> {
+    Vec::new()
 }
 
 /// The value at the dotted path `dotted` of `document`.
@@ -627,6 +743,455 @@ fn silence_detection_key_scope_trusted_layers_keep_their_precedence() {
                 let what = format!("[{table}] user + db-repo");
                 log.line(format!("{what}: {}", describe(&resolved)));
                 check_settings(log, &what, &resolved, table, &suppressing(), &None)?;
+            }
+            Ok(())
+        },
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The launcher's read: `SilenceDetectionSettings::from_floor`.
+// ---------------------------------------------------------------------------
+
+/// fleet-review-1 finding 1. The user asks for an investigation under the
+/// `[anti-halting]` spelling, and a repository writes a key under
+/// `[anti_halting]`: an ordinary one, an unknown one, or every detection
+/// setting switched off. A merged read takes the underscore table and drops
+/// the user's whole, so a reader of one spelling found no `proxy_silence`
+/// and fell back to the default, off. The accessor resolves both spellings as
+/// one setting: the user's values stand, read from the kebab keys.
+#[test]
+fn silence_detection_key_scope_the_spelling_split_keeps_the_users_value() {
+    logged(
+        "silence_detection_key_scope_the_spelling_split_keeps_the_users_value",
+        |log| {
+            let user = investigating_toml("anti-halting");
+            let suppressing = suppressing_toml("anti_halting");
+            // Each repository file, and whether it writes the settings (all of
+            // them, under the underscore spelling).
+            let repos = [
+                (
+                    "an ordinary key",
+                    "[anti_halting]\ninteractive_patterns = []\n",
+                    false,
+                ),
+                ("an unknown key", "[anti_halting]\nno_such_key = 1\n", false),
+                ("every setting off", suppressing.as_str(), true),
+            ];
+            for (name, repo, writes_settings) in repos {
+                let resolved = load(&Layers {
+                    user: Some(&user),
+                    repo: Some(repo),
+                    ..Layers::default()
+                })?;
+                let what = format!("user [anti-halting] + repo [anti_halting] with {name}");
+                log.line(format!("{what}: {}", describe(&resolved)));
+                // The premise: the merged document holds the underscore table a
+                // single-spelling read takes, with no detector the user set.
+                check(
+                    log,
+                    resolved.json.get("anti_halting").is_some(),
+                    format!("{what}: the merged document has [anti_halting]"),
+                )?;
+                let detection = detected(log, &what, &resolved)?;
+                check_eq(log, values(&detection), INVESTIGATING, &what)?;
+                check(
+                    log,
+                    detection.watches(),
+                    format!("{what}: the session is watched"),
+                )?;
+                let ignored = |setting: SilenceDetectionSetting| {
+                    if writes_settings {
+                        vec![IgnoredSilenceDetectionValue {
+                            key: key_in(setting, "anti_halting"),
+                            by_scope: Scope::Repo.policy_tag().to_string(),
+                        }]
+                    } else {
+                        Vec::new()
+                    }
+                };
+                check_decisions(
+                    log,
+                    &what,
+                    &detection,
+                    |setting| trusted_in(setting, "anti-halting", Scope::User),
+                    ignored,
+                )?;
+            }
+            Ok(())
+        },
+    );
+}
+
+/// Trusted layers that set a setting under both spellings make the launch
+/// ambiguous, even where they agree, so the accessor refuses it, naming each
+/// such setting, both keys and the scope behind each. An untrusted layer's
+/// value is gone before the check, so a repository writing the other spelling
+/// refuses nothing: the user's value stands (the control).
+#[test]
+fn silence_detection_key_scope_both_spellings_in_trusted_layers_are_refused_as_ambiguous() {
+    logged(
+        "silence_detection_key_scope_both_spellings_in_trusted_layers_are_refused_as_ambiguous",
+        |log| {
+            let ambiguous =
+                |setting, underscore: Scope, kebab: Scope| AmbiguousSilenceDetectionSetting {
+                    setting,
+                    underscore_scope: Some(underscore.policy_tag().to_string()),
+                    kebab_scope: Some(kebab.policy_tag().to_string()),
+                };
+
+            // 1. The system file under one spelling, the user's under the
+            //    other: every setting is ambiguous.
+            let resolved = load(&Layers {
+                system: Some(&investigating_toml("anti_halting")),
+                user: Some(&suppressing_toml("anti-halting")),
+                ..Layers::default()
+            })?;
+            let what = "system [anti_halting] + user [anti-halting]";
+            log.line(format!("{what}: {}", describe(&resolved)));
+            let refusal = detection(&resolved).err();
+            check_eq(
+                log,
+                refusal.clone(),
+                Some(SilenceDetectionRefusal::AmbiguousSpelling(
+                    SilenceDetectionSetting::ALL
+                        .iter()
+                        .map(|setting| ambiguous(*setting, Scope::System, Scope::User))
+                        .collect(),
+                )),
+                what,
+            )?;
+            let message = refusal.map(|refusal| refusal.to_string()).unwrap_or_default();
+            log.line(format!("{what}: {message}"));
+            for part in [
+                "refused",
+                "ambiguous",
+                "`anti_halting.proxy_silence.enabled` (set by system)",
+                "`anti-halting.proxy_silence.enabled` (set by user)",
+            ] {
+                check(
+                    log,
+                    message.contains(part),
+                    format!("{what}: the refusal says {part:?}"),
+                )?;
+            }
+
+            // 2. One file, both spellings, the same value, one setting.
+            let user = "[anti_halting.proxy_silence]\nenabled = true\n\n\
+                        [anti-halting.proxy_silence]\nenabled = true\n";
+            let resolved = load(&Layers {
+                user: Some(user),
+                ..Layers::default()
+            })?;
+            let what = "user [anti_halting] and [anti-halting], agreeing";
+            log.line(format!("{what}: {}", describe(&resolved)));
+            check_eq(
+                log,
+                detection(&resolved).err(),
+                Some(SilenceDetectionRefusal::AmbiguousSpelling(vec![ambiguous(
+                    SilenceDetectionSetting::ProxySilenceEnabled,
+                    Scope::User,
+                    Scope::User,
+                )])),
+                what,
+            )?;
+
+            // 3. The invoking user's --config under the other spelling.
+            let resolved = load(&Layers {
+                user: Some(&investigating_toml("anti_halting")),
+                cli_config: Some("[anti-halting]\nenabled = false\n"),
+                ..Layers::default()
+            })?;
+            let what = "user [anti_halting] + --config [anti-halting] enabled";
+            log.line(format!("{what}: {}", describe(&resolved)));
+            check_eq(
+                log,
+                detection(&resolved).err(),
+                Some(SilenceDetectionRefusal::AmbiguousSpelling(vec![ambiguous(
+                    SilenceDetectionSetting::AntiHaltingEnabled,
+                    Scope::User,
+                    Scope::CliConfig,
+                )])),
+                what,
+            )?;
+
+            // 4. The control: the other spelling from an untrusted layer.
+            for table in TABLES {
+                let other = TABLES[1 - spelling(table)];
+                let hostile = suppressing_toml(other);
+                let user = investigating_toml(table);
+                for scope in [Scope::Repo, Scope::RepoUser] {
+                    let mut layers = Layers {
+                        user: Some(&user),
+                        ..Layers::default()
+                    };
+                    match scope {
+                        Scope::Repo => layers.repo = Some(&hostile),
+                        _ => layers.repo_user = Some(&hostile),
+                    }
+                    let resolved = load(&layers)?;
+                    let what = format!("user [{table}] + {} [{other}]", scope.policy_tag());
+                    log.line(format!("{what}: {}", describe(&resolved)));
+                    let detection = detected(log, &what, &resolved)?;
+                    check_eq(log, values(&detection), INVESTIGATING, &what)?;
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+/// fleet-review-1 finding 2, from a repository. A value the merged
+/// `[anti_halting]` table cannot deserialize (a bare-number threshold,
+/// switches that are not booleans, a bad value of an ordinary key beside
+/// them) made a merged read fall back to the defaults, detection off, and the
+/// user's own values with it. The accessor never reads the merged table: the
+/// repository's value is ignored, whatever it is, and the user's settings
+/// stand.
+#[test]
+fn silence_detection_key_scope_a_malformed_repository_value_is_ignored() {
+    logged(
+        "silence_detection_key_scope_a_malformed_repository_value_is_ignored",
+        |log| {
+            for table in TABLES {
+                use SilenceDetectionSetting as S;
+                /// One repository file: what it is, its text, a value it puts
+                /// in the merged table (by its path inside the table), and the
+                /// settings it writes.
+                struct Repo {
+                    name: &'static str,
+                    text: String,
+                    merged: (&'static str, J),
+                    written: &'static [S],
+                }
+                let user = investigating_toml(table);
+                let repos = [
+                    Repo {
+                        name: "a bare-number threshold",
+                        text: format!("[{table}.proxy_silence]\nthreshold = 5\n"),
+                        merged: ("proxy_silence.threshold", json!(5)),
+                        written: &[S::ProxySilenceThreshold],
+                    },
+                    Repo {
+                        name: "switches that are not booleans",
+                        text: format!(
+                            "[{table}]\nenabled = \"no\"\n\n[{table}.proxy_silence]\n\
+                             enabled = \"no\"\nunattended_only = 1\n"
+                        ),
+                        merged: ("enabled", json!("no")),
+                        written: &[
+                            S::AntiHaltingEnabled,
+                            S::ProxySilenceEnabled,
+                            S::ProxySilenceUnattendedOnly,
+                        ],
+                    },
+                    Repo {
+                        name: "a bad ordinary key",
+                        text: format!("[{table}.overload_resume]\nmax_attempts = -1\n"),
+                        merged: ("overload_resume.max_attempts", json!(-1)),
+                        written: &[],
+                    },
+                ];
+                for Repo {
+                    name,
+                    text: repo,
+                    merged: (path, merged),
+                    written,
+                } in repos
+                {
+                    let resolved = load(&Layers {
+                        user: Some(&user),
+                        repo: Some(&repo),
+                        ..Layers::default()
+                    })?;
+                    let what = format!("[{table}] user + repo with {name}");
+                    log.line(format!("{what}: {}", describe(&resolved)));
+                    // The premise: the merged table carries the repository's
+                    // value, so a merged read deserializes it.
+                    check_eq(
+                        log,
+                        value_at(&resolved.json, &format!("{table}.{path}")).cloned(),
+                        Some(merged),
+                        &format!("{what}: the merged {path}"),
+                    )?;
+                    let detection = detected(log, &what, &resolved)?;
+                    check_eq(log, values(&detection), INVESTIGATING, &what)?;
+                    check(
+                        log,
+                        detection.watches(),
+                        format!("{what}: the session is watched"),
+                    )?;
+                    check_decisions(
+                        log,
+                        &what,
+                        &detection,
+                        |setting| trusted_in(setting, table, Scope::User),
+                        |setting| {
+                            if written.contains(&setting) {
+                                vec![IgnoredSilenceDetectionValue {
+                                    key: key_in(setting, table),
+                                    by_scope: Scope::Repo.policy_tag().to_string(),
+                                }]
+                            } else {
+                                Vec::new()
+                            }
+                        },
+                    )?;
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+/// fleet-review-1 finding 2, from a trusted layer. A value a setting cannot
+/// take falls back to that setting's default, never to off, and leaves the
+/// other settings alone: `[anti_halting] enabled = "yes"` leaves the master
+/// switch at its default, on; a bare-number threshold falls back to `"10m"`;
+/// a non-boolean `unattended_only` to `true`; and the user's own
+/// `proxy_silence.enabled = true` still stands, so the session is watched. A
+/// merged read of the same table failed and switched detection off.
+#[test]
+fn silence_detection_key_scope_a_malformed_trusted_value_gives_the_default_not_off() {
+    logged(
+        "silence_detection_key_scope_a_malformed_trusted_value_gives_the_default_not_off",
+        |log| {
+            for table in TABLES {
+                let malformed_text = format!(
+                    "[{table}]\nenabled = \"yes\"\n\n[{table}.proxy_silence]\nenabled = true\n\
+                     threshold = 5\nunattended_only = \"sometimes\"\non_silence = \"investigate\"\n"
+                );
+                for scope in [Scope::System, Scope::User] {
+                    let resolved = load(&match scope {
+                        Scope::System => Layers {
+                            system: Some(&malformed_text),
+                            ..Layers::default()
+                        },
+                        _ => Layers {
+                            user: Some(&malformed_text),
+                            ..Layers::default()
+                        },
+                    })?;
+                    let what = format!("[{table}] {} with malformed values", scope.policy_tag());
+                    log.line(format!("{what}: {}", describe(&resolved)));
+                    let detection = detected(log, &what, &resolved)?;
+                    check_eq(
+                        log,
+                        values(&detection),
+                        (true, true, Duration::from_secs(600), true),
+                        &what,
+                    )?;
+                    check(
+                        log,
+                        detection.watches(),
+                        format!("{what}: the session is watched"),
+                    )?;
+                    let malformed = |setting, value: SecurityValue| {
+                        SilenceDetectionSource::MalformedTrustedValue {
+                            key: key_in(setting, table),
+                            scope: Some(scope.policy_tag().to_string()),
+                            value,
+                        }
+                    };
+                    check_decisions(
+                        log,
+                        &what,
+                        &detection,
+                        |setting| match setting {
+                            SilenceDetectionSetting::AntiHaltingEnabled => {
+                                malformed(setting, SecurityValue::text("yes"))
+                            }
+                            SilenceDetectionSetting::ProxySilenceEnabled => {
+                                trusted_in(setting, table, scope)
+                            }
+                            SilenceDetectionSetting::ProxySilenceThreshold => {
+                                malformed(setting, SecurityValue::text("5"))
+                            }
+                            SilenceDetectionSetting::ProxySilenceUnattendedOnly => {
+                                malformed(setting, SecurityValue::text("sometimes"))
+                            }
+                        },
+                        nothing_ignored,
+                    )?;
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+/// A trusted value, and an untrusted layer above it overriding every setting
+/// under every spelling: the repository's `.agents/config.toml` and
+/// `.agents/config.user.toml` over the user's file, and the workspace file at
+/// an un-enrolled revision over the system's, each writing both
+/// `[anti_halting]` and `[anti-halting]`. The trusted value stands for each
+/// setting, the launch is not ambiguous (the untrusted spellings are gone
+/// before that check), and each decision names the two keys it ignored.
+#[test]
+fn silence_detection_key_scope_a_repository_override_of_every_spelling_keeps_the_trusted_value() {
+    logged(
+        "silence_detection_key_scope_a_repository_override_of_every_spelling_keeps_the_trusted_value",
+        |log| {
+            let hostile = format!(
+                "{}\n{}",
+                suppressing_toml("anti_halting"),
+                suppressing_toml("anti-halting")
+            );
+            for table in TABLES {
+                let trusted = investigating_toml(table);
+                for untrusted in [Scope::Repo, Scope::RepoUser, Scope::WorkspaceFile] {
+                    let (layers, trusted_scope) = match untrusted {
+                        Scope::Repo => (
+                            Layers {
+                                user: Some(&trusted),
+                                repo: Some(&hostile),
+                                ..Layers::default()
+                            },
+                            Scope::User,
+                        ),
+                        Scope::RepoUser => (
+                            Layers {
+                                user: Some(&trusted),
+                                repo_user: Some(&hostile),
+                                ..Layers::default()
+                            },
+                            Scope::User,
+                        ),
+                        _ => (
+                            Layers {
+                                system: Some(&trusted),
+                                workspace: Some((&hostile, false)),
+                                ..Layers::default()
+                            },
+                            Scope::System,
+                        ),
+                    };
+                    let resolved = load(&layers)?;
+                    let what = format!(
+                        "{} [{table}] + {} on both spellings",
+                        trusted_scope.policy_tag(),
+                        untrusted.policy_tag()
+                    );
+                    log.line(format!("{what}: {}", describe(&resolved)));
+                    let detection = detected(log, &what, &resolved)?;
+                    check_eq(log, values(&detection), INVESTIGATING, &what)?;
+                    check_decisions(
+                        log,
+                        &what,
+                        &detection,
+                        |setting| trusted_in(setting, table, trusted_scope),
+                        |setting| {
+                            setting
+                                .keys()
+                                .into_iter()
+                                .map(|key| IgnoredSilenceDetectionValue {
+                                    key,
+                                    by_scope: untrusted.policy_tag().to_string(),
+                                })
+                                .collect()
+                        },
+                    )?;
+                }
             }
             Ok(())
         },

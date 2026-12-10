@@ -65,6 +65,7 @@ pub mod semantic_index;
 pub mod server;
 pub mod session_trust;
 pub mod sharing;
+pub mod silence_detection;
 pub mod spend;
 pub mod starting_point;
 pub mod starting_point_definitions;
