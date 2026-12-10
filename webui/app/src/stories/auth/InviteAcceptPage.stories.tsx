@@ -12,8 +12,10 @@
  * ExpiredInvitation (the server refuses it), ExpiredDetails (the details say
  * it expired), InvalidLink (no token: an error
  * and no Accept), NoLongerValid (a token the server does not know),
- * AlreadyUsed (an accepted invitation: "Sign in"), AnotherAccount (signed in
- * as another email than the invited one).
+ * AlreadyUsed (an accepted invitation: "Sign in"), UsedSignedIn (the
+ * same, signed in as the invited account: "Go to dashboard"), AnotherAccount
+ * (signed in as another email than the invited one), SignOutFails (its
+ * switch could not sign out).
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
@@ -128,5 +130,29 @@ export const AnotherAccount: Story = {
   render: () => page('invite-another-account', { signedInEmail: 'bob@example.com' }),
   play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
     await within(canvasElement).findByRole('button', { name: 'Sign in as alice@example.com' });
+  },
+};
+
+/** An invitation already accepted, opened by the invited account: the way on is the dashboard. */
+export const UsedSignedIn: Story = {
+  render: () =>
+    page('invite-used-signed-in', {
+      invitation: { ...STAND_IN_INVITATION, status: 'accepted' },
+      signedInEmail: STAND_IN_INVITATION.email,
+    }),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    await within(canvasElement).findByRole('link', { name: 'Go to dashboard' });
+  },
+};
+
+/** The switch to the invited account could not sign out: the page says so and stays. */
+export const SignOutFails: Story = {
+  render: () => page('invite-sign-out-fails', { signedInEmail: 'bob@example.com', signOut: false }),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(
+      await canvas.findByRole('button', { name: 'Sign in as alice@example.com' }),
+    );
+    await canvas.findByText(/could not sign out/i);
   },
 };

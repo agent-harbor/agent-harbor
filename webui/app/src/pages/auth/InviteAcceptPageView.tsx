@@ -22,6 +22,7 @@ export function InviteAcceptPageView(props: { vm: InviteAcceptPageVM }): JSX.Ele
         link={props.vm.link()}
         details={props.vm.invitation()}
         signedInEmail={props.vm.signedInEmail()}
+        signedInAsInvited={props.vm.signedInAsInvited()}
         onSwitchAccount={() => void props.vm.switchAccount()}
         switching={props.vm.switching()}
         switchError={props.vm.switchError()}

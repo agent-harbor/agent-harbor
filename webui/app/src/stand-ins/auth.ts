@@ -30,6 +30,8 @@ export interface StandInAuthOptions {
   invitation?: InvitationDetails | 'not-found' | 'pending';
   /** The signed-in account's email; default: nobody signed in. */
   signedInEmail?: string | null;
+  /** Whether the sign-out ends the session; default: it does. */
+  signOut?: boolean;
 }
 
 /** The stand-in invitation: pending, to Acme Corp, from Jane Smith. */
@@ -103,6 +105,6 @@ export function createStandInAuthPageServices(options: StandInAuthOptions = {}):
       return invitation;
     },
     signedInEmail: async () => options.signedInEmail ?? null,
-    signOut: async () => true,
+    signOut: async () => options.signOut ?? true,
   };
 }

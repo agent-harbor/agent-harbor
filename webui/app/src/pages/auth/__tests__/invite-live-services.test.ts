@@ -29,18 +29,20 @@ function writeTestLog(name: string, lines: string[]): string {
   return `log: ${path}`;
 }
 
-/** `fetch` answering `status` with `body` as JSON, and recording the URLs asked. */
+/** `fetch` answering `status` with `body` as JSON, recording the URLs and the abort signals. */
 function answer(status: number, body: unknown) {
   const urls: string[] = [];
+  const signals: unknown[] = [];
   vi.restoreAllMocks();
-  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL, init) => {
     urls.push(String(input));
+    signals.push(init?.signal);
     return new Response(JSON.stringify(body), {
       status,
       headers: { 'Content-Type': 'application/json' },
     });
   });
-  return urls;
+  return { urls, signals };
 }
 
 const DETAILS = {
@@ -54,7 +56,7 @@ const DETAILS = {
 
 describe('the invitation page reads the platform', () => {
   it('maps the invitation details, with the inviter when sent', async () => {
-    const urls = answer(200, { ...DETAILS, inviterName: 'Jane Smith' });
+    const { urls } = answer(200, { ...DETAILS, inviterName: 'Jane Smith' });
     const details = await createLiveAuthPageServices().readInvitation('tok/1');
     const log = writeTestLog('details', [JSON.stringify(urls), JSON.stringify(details)]);
     expect(urls, log).toEqual(['/api/v1/auth/invite/tok%2F1']);
@@ -106,8 +108,19 @@ describe('the invitation page reads the platform', () => {
     expect(unknownStatus, log).toBe('The invitation details are incomplete.');
   });
 
+  it('both reads carry an abort signal, so neither waits forever', async () => {
+    const asked = answer(200, { ...DETAILS, email: 'bob@example.com' });
+    await createLiveAuthPageServices().readInvitation('tok-1');
+    await createLiveAuthPageServices().signedInEmail();
+    const log = writeTestLog('signals', [
+      asked.signals.map(signal => Object.prototype.toString.call(signal)).join(', '),
+    ]);
+    expect(asked.signals.length, log).toBe(2);
+    for (const signal of asked.signals) expect(signal, log).toBeInstanceOf(AbortSignal);
+  });
+
   it("the signed-in email is /user/me's, and null when signed out", async () => {
-    const urls = answer(200, { id: 'u-1', email: 'bob@example.com' });
+    const { urls } = answer(200, { id: 'u-1', email: 'bob@example.com' });
     const signedIn = await createLiveAuthPageServices().signedInEmail();
     answer(401, { error: 'unauthorized' });
     const signedOut = await createLiveAuthPageServices().signedInEmail();

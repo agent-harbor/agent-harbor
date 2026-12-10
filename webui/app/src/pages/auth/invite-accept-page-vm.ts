@@ -41,6 +41,8 @@ export interface InviteAcceptPageVM {
   signedInEmail: () => string | null;
   /** Both emails when the invitation is for another account than the signed-in one. */
   mismatch: () => InviteAccountMismatch | null;
+  /** The signed-in account is the invited one (the email compared without case). */
+  signedInAsInvited: () => boolean;
   accept: () => Promise<void>;
   /** Sign out, then go to the sign-in page with this invitation's token. */
   switchAccount: () => Promise<void>;
@@ -160,6 +162,11 @@ export function createInviteAcceptPageVM(
     },
     signedInEmail,
     mismatch,
+    signedInAsInvited: () => {
+      const invitation = details();
+      const signedIn = signedInEmail();
+      return invitation !== null && signedIn !== null && sameEmail(invitation.email, signedIn);
+    },
     switching,
     switchError,
     signInHref,
@@ -170,7 +177,21 @@ export function createInviteAcceptPageVM(
       setSwitching(true);
       setSwitchError('');
       const signedOut = await services.signOut();
-      if (mine !== generation) return;
+      if (mine !== generation) {
+        // The page moved to another token meanwhile. The session has ended all
+        // the same, and that token's read of the account may predate it: read
+        // the account again rather than show the one that signed out.
+        if (signedOut) {
+          const now = generation;
+          void services
+            .signedInEmail()
+            .catch(() => null)
+            .then(email => {
+              if (now === generation) setSignedInEmail(email);
+            });
+        }
+        return;
+      }
       setSwitching(false);
       if (!signedOut) {
         // Still signed in: the sign-in page would carry on as the same account.

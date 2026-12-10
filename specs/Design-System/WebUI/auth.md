@@ -347,7 +347,7 @@ the `phone-width` story); themes dark and light.
 | `pages-auth-deviceverification--default`      | 900, 1280       |                         |
 | `pages-auth-deviceverification--approved`     | 1280            | needs play (below)      |
 | `pages-auth-deviceverification--expired`      | 1280            | needs play (below)      |
-| `pages-auth-inviteaccept--valid-invitation`   | 1280            |                         |
+| `pages-auth-inviteaccept--valid-invitation`   | 1280            | needs play (below)      |
 | `pages-auth-inviteaccept--loading`            | 1280            |                         |
 | `pages-auth-inviteaccept--expired-invitation` | 1280            | needs play (below)      |
 | `pages-auth-inviteaccept--invalid-link`       | 1280            |                         |
@@ -355,6 +355,8 @@ the `phone-width` story); themes dark and light.
 | `pages-auth-inviteaccept--expired-details`    | 1280            | needs play (below)      |
 | `pages-auth-inviteaccept--no-longer-valid`    | 1280            | needs play (below)      |
 | `pages-auth-inviteaccept--already-used`       | 1280            | needs play (below)      |
+| `pages-auth-inviteaccept--used-signed-in`     | 1280            | needs play (below)      |
+| `pages-auth-inviteaccept--sign-out-fails`     | 1280            | needs play (below)      |
 | `pages-auth-inviteaccept--another-account`    | 900, 1280       | needs play (below)      |
 | `pages-auth-verifyemail--loading`             | 1280            |                         |
 | `pages-auth-verifyemail--success`             | 1280            |                         |

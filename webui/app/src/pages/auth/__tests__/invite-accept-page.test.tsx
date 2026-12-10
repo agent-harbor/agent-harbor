@@ -192,6 +192,9 @@ describe('the invitation page (auth.md § 2.5)', () => {
       'Jane Smith invited you to join Acme Corp as Member',
     );
     expect(details.textContent, log.path).toContain('alice@example.com');
+    expect(screen.getByTestId('invite-read-status').textContent, log.path).toBe(
+      'Invitation to Acme Corp loaded.',
+    );
     // The heading names the organization (AUTH-3).
     expect(screen.getByRole('heading', { level: 1 }).textContent, log.path).toBe('Join Acme Corp');
     // The details come before the accept action.
@@ -259,6 +262,16 @@ describe('the invitation page (auth.md § 2.5)', () => {
         text: /already been used/i,
         link: ['Go to dashboard', '/'],
       },
+      {
+        // Another account is not a member: no dashboard to promise it.
+        name: 'accepted-other-account',
+        options: {
+          invitation: { ...ALICE, status: 'accepted' },
+          signedInEmail: 'bob@example.com',
+        },
+        text: /already been used/i,
+        link: ['Sign in', '/auth/login'],
+      },
     ];
     for (const { name, options, text, link } of cases) {
       const log = testLog(`state-${name}`);
@@ -279,38 +292,75 @@ describe('the invitation page (auth.md § 2.5)', () => {
   it('a new token starts afresh and drops the answers for the old one', async () => {
     const log = testLog('token-change');
     const reads = new Map<string, (details: InvitationDetails | 'not-found') => void>();
+    let accepted!: (result: Awaited<ReturnType<AuthPageServices['acceptInvitation']>>) => void;
+    let signedOut!: (done: boolean) => void;
+    let accountReads = 0;
     const [token, setToken] = createSignal('tok-a');
     await createRoot(async dispose => {
-      const { vm, visits } = setup(
-        { signedInEmail: null, acceptInvitation: { ok: false, error: 'Refused for tok-a.' } },
-        token,
-        s => {
-          s.readInvitation = t => new Promise(done => reads.set(t, done));
-        },
-      );
+      const { vm, visits } = setup({}, token, s => {
+        s.readInvitation = t => new Promise(done => reads.set(t, done));
+        s.signedInEmail = async () => {
+          accountReads += 1;
+          return accountReads === 1 ? 'bob@example.com' : null;
+        };
+        s.acceptInvitation = () => new Promise(done => (accepted = done));
+        s.signOut = () => new Promise(done => (signedOut = done));
+      });
       await settle();
-      reads.get('tok-a')?.(ALICE);
-      await settle();
-      await vm.accept();
-      log.add(`tok-a: link=${vm.link()} state=${vm.state()} message=${vm.message()}`);
-      expect(vm.state(), log.path).toBe('error');
+      // tok-a: its details, an acceptance and a sign-out all still in flight.
+      void vm.accept();
+      void vm.switchAccount();
+      log.add(`tok-a: link=${vm.link()} state=${vm.state()} switching=${vm.switching()}`);
+      expect(vm.state(), log.path).toBe('submitting');
+      expect(vm.switching(), log.path).toBe(true);
 
       setToken('tok-b');
       await settle();
-      log.add(`tok-b: link=${vm.link()} state=${vm.state()} message=${vm.message()}`);
+      log.add(`tok-b: link=${vm.link()} state=${vm.state()} switching=${vm.switching()}`);
       expect(vm.link(), log.path).toBe('loading');
       expect(vm.state(), log.path).toBe('idle');
-      expect(vm.message(), log.path).toBe('');
-      // tok-a's late answer is not tok-b's.
+      expect(vm.switching(), log.path).toBe(false);
+
+      // tok-a's late answers are not tok-b's.
       reads.get('tok-a')?.('not-found');
+      accepted({ status: 'success', fieldErrors: {}, serverError: '', result: { message: 'ok' } });
       reads.get('tok-b')?.({ ...ALICE, organization: 'Beta Ltd' });
       await settle();
-      log.add(`tok-b read: link=${vm.link()} org=${vm.invitation()?.organization ?? ''}`);
+      log.add(
+        `tok-b read: link=${vm.link()} org=${vm.invitation()?.organization ?? ''} state=${vm.state()}`,
+      );
       expect(vm.link(), log.path).toBe('ready');
       expect(vm.invitation()?.organization, log.path).toBe('Beta Ltd');
+      expect(vm.state(), log.path).toBe('idle');
+
+      // The sign-out did end the session: the account is read again, nothing navigates.
+      signedOut(true);
+      await settle();
+      log.add(
+        `after sign-out: accountReads=${accountReads} signedIn=${String(vm.signedInEmail())}`,
+        `visits=${JSON.stringify(visits)}`,
+      );
+      expect(accountReads, log.path).toBe(3);
+      expect(vm.signedInEmail(), log.path).toBeNull();
+      expect(vm.switching(), log.path).toBe(false);
       expect(visits, log.path).toEqual([]);
       dispose();
     });
+  });
+
+  it('a refused acceptance moves focus to its message', async () => {
+    const log = testLog('accept-refused');
+    renderPage({
+      invitation: ALICE,
+      signedInEmail: 'alice@example.com',
+      acceptInvitation: { ok: false, error: 'This invitation has expired.' },
+    });
+    fireEvent.click(await found(log, screen.findByRole('button', { name: 'Accept invitation' })));
+    const message = await found(log, screen.findByTestId('invite-accept-error'));
+    await settle();
+    log.add(`message: ${message.textContent ?? ''}`);
+    expect(message.textContent, log.path).toContain('This invitation has expired.');
+    expect(document.activeElement, log.path).toBe(message);
   });
 
   it('a role reads as words with a capital', () => {

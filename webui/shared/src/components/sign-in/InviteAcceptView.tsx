@@ -59,6 +59,8 @@ export interface InviteAcceptViewProps {
   details?: InviteDetails | null;
   /** The signed-in account's email, named in the `another-account` state. */
   signedInEmail?: string | null;
+  /** The signed-in account is the invited one: a used invitation then leads to the dashboard. */
+  signedInAsInvited?: boolean;
   /** The outcome's copy: the welcome, or the reason the acceptance failed. */
   message: string;
   /** The server asked for an account first: offer to create one. */
@@ -92,6 +94,23 @@ function DetailsSkeleton(): JSX.Element {
   );
 }
 
+/**
+ * An error message that takes focus when it appears, so a keyboard or
+ * screen-reader user is taken to it (AUTH-111); each new error re-creates it.
+ */
+function FocusedOnArrival(props: { testId: string; children: JSX.Element }): JSX.Element {
+  return (
+    <div
+      tabIndex={-1}
+      class="focus-ring rounded-lg"
+      data-testid={props.testId}
+      ref={element => queueMicrotask(() => element.isConnected && element.focus())}
+    >
+      {props.children}
+    </div>
+  );
+}
+
 /** The organization, the inviter, the role and the invited email (AUTH-40). */
 function Details(props: { details: InviteDetails }): JSX.Element {
   return (
@@ -120,6 +139,13 @@ export function InviteAcceptView(props: InviteAcceptViewProps): JSX.Element {
   // The footer's way to another account: the states that offer their own hide it.
   const footerLink = () =>
     props.state !== 'success' && link() !== 'another-account' && link() !== 'accepted';
+  const readStatus = () => {
+    if (link() === 'loading') return 'Loading the invitation…';
+    if (props.details && (link() === 'ready' || link() === 'another-account')) {
+      return `Invitation to ${props.details.organization} loaded.`;
+    }
+    return '';
+  };
   // AUTH-3: the heading names the organization once the details say which.
   const heading = () =>
     props.details ? `Join ${props.details.organization}` : 'Join an organization';
@@ -167,9 +193,11 @@ export function InviteAcceptView(props: InviteAcceptViewProps): JSX.Element {
             when={props.state !== 'error'}
             fallback={
               <>
-                <SignInMessage tone="error" title="This invitation can't be accepted.">
-                  {props.message}
-                </SignInMessage>
+                <FocusedOnArrival testId="invite-accept-error">
+                  <SignInMessage tone="error" title="This invitation can't be accepted.">
+                    {props.message}
+                  </SignInMessage>
+                </FocusedOnArrival>
                 <Show when={props.needsAccount} fallback={backHome()}>
                   <a href={props.signUpHref} class="btn btn-primary h-10 w-full">
                     Create an account to accept
@@ -178,9 +206,11 @@ export function InviteAcceptView(props: InviteAcceptViewProps): JSX.Element {
               </>
             }
           >
-            {/* One status region for the whole read, so its end is announced too. */}
-            <p class="sr-only" role="status">
-              {link() === 'loading' ? 'Loading the invitation…' : ''}
+            {/* One status region for the whole read: it says the read is under way,
+                then which invitation it found. A link that cannot be accepted
+                says so in its own alert. */}
+            <p class="sr-only" role="status" data-testid="invite-read-status">
+              {readStatus()}
             </p>
             <Switch>
               <Match when={link() === 'loading'}>
@@ -205,14 +235,15 @@ export function InviteAcceptView(props: InviteAcceptViewProps): JSX.Element {
                   role="status"
                   title="This invitation has already been used."
                 >
-                  {props.signedInEmail
+                  {props.signedInAsInvited
                     ? 'Its organization is on your dashboard.'
                     : 'Sign in to reach the organization.'}
                 </SignInMessage>
-                {/* Signed in already, the way on is the dashboard; otherwise the
-                    plain sign-in, since the invitation's own would lead back here. */}
+                {/* Signed in as the invited account, the way on is the dashboard;
+                    otherwise the plain sign-in, since the invitation's own would
+                    lead back here. */}
                 <Show
-                  when={props.signedInEmail}
+                  when={props.signedInAsInvited}
                   fallback={
                     <a href={props.loginHref ?? '/auth/login'} class="btn btn-primary h-10 w-full">
                       Sign in
@@ -231,17 +262,11 @@ export function InviteAcceptView(props: InviteAcceptViewProps): JSX.Element {
                   {props.signedInEmail}.
                 </SignInMessage>
                 <Show when={props.switchError}>
-                  {/* After an error, focus moves to the message (AUTH-111). */}
-                  <div
-                    tabIndex={-1}
-                    class="focus-ring rounded-lg"
-                    data-testid="invite-switch-error"
-                    ref={element => queueMicrotask(() => element.isConnected && element.focus())}
-                  >
+                  <FocusedOnArrival testId="invite-switch-error">
                     <SignInMessage tone="error" role="alert">
                       {props.switchError}
                     </SignInMessage>
-                  </div>
+                  </FocusedOnArrival>
                 </Show>
                 <SignInButton
                   type="button"
