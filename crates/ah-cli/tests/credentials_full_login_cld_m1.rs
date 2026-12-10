@@ -807,6 +807,101 @@ async fn full_login_consent_is_handed_to_a_person() {
     assert!(!text.contains("sk-ant-"), "a token leaked: {text}");
 }
 
+/// CLD-M6: live, an imported claude.ai session always lands on
+/// `/login?reauth=1` after the authorize hop. With a person approving
+/// (`--consent-by person`), the mint hands that sign-in page to the person
+/// in the same window too, and waits for the window to reach consent instead
+/// of stopping at `reauth-required`; then it hands over the consent. The test
+/// plays the person twice: it "signs in" (the simulated provider stops asking
+/// for a reauth, and its login page returns to `returnTo` as claude.ai does),
+/// then approves the shown consent. The driver clicks neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::parallel(env)]
+async fn full_login_sign_in_is_handed_to_a_person() {
+    let mock = Mock::start(ClaudeOauthScript::default()).await;
+    let script = |reauth| ClaudeOauthScript {
+        signed_in: Some(alice()),
+        redirect_to_origin: Some(mock.second_origin()),
+        reauth,
+        ..ClaudeOauthScript::default()
+    };
+    mock.state.set_claude_oauth_script(script(true));
+    let env = Env::new();
+    let mut cmd = env.mint_command(
+        &mock,
+        &chromium(),
+        ACCOUNT,
+        &["--consent-wait-minutes", "2"],
+    );
+    cmd.env("AH_CLAUDE_CONSENT_BY", "person")
+        .env("AH_CLAUDE_AI_ORIGIN", mock.second_origin());
+    if std::env::var_os("AH_TEST_HEADED").is_none() {
+        cmd.env(
+            "AH_MINT_BROWSER_ARGS",
+            format!("{BROWSER_ARGS} --headless=new"),
+        );
+    }
+    let mint = tokio::spawn(run(cmd));
+
+    let wait_for = |what: &'static str, done: Box<dyn Fn() -> bool + Send>| async move {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "never: {what}");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    let state = mock.state.clone();
+    wait_for(
+        "the reauth page",
+        Box::new(move || state.claude_oauth_report().reauth_pages >= 1),
+    )
+    .await;
+    // The mint waits on the sign-in page rather than ending.
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    assert!(!mint.is_finished(), "the mint stopped at the sign-in page");
+    assert_eq!(mock.state.claude_oauth_report().consent_pages, 0);
+
+    // The person signs in; the window returns to the consent page.
+    mock.state.set_claude_oauth_script(script(false));
+    let state = mock.state.clone();
+    wait_for(
+        "the consent page after the sign-in",
+        Box::new(move || state.claude_oauth_report().consent_pages >= 1),
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert_eq!(
+        mock.state.claude_oauth_report().codes_issued,
+        0,
+        "the driver clicked"
+    );
+    let callback = mock
+        .state
+        .approve_claude_oauth_shown_consent()
+        .expect("the shown consent page is approved");
+    let answer = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+        .get(&callback)
+        .send()
+        .await
+        .expect("the callback answers");
+    assert!(answer.status().is_success(), "{}", answer.status());
+
+    let output = mint.await.unwrap();
+    let text = all_output(&output);
+    assert!(output.status.success(), "mint failed: {text}");
+    assert!(text.contains("sign in as the account you mean"), "{text}");
+    assert!(text.contains("click Authorize"), "{text}");
+    assert!(
+        !text.contains("reauth=1") && !text.contains("returnTo"),
+        "{text}"
+    );
+    assert_eq!(mock.state.claude_oauth_report().code_exchanges, 1);
+    assert!(env.key_file().exists(), "the login is held");
+}
+
 /// CLD-M6: `claude.com/cai/oauth/authorize` answers `307` to
 /// `claude.ai/oauth/authorize` (measured 2026-12-10), so the consent page is
 /// served from the second origin Claude Code 2.1.322 names

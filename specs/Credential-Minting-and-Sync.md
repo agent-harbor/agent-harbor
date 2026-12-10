@@ -289,6 +289,11 @@ configuration directory ever holds the refresh token:
    intended account), and waits for their click (`--consent-wait-minutes`, default 10) without
    clicking itself; the window must be visible (`--headless` is refused with it), and the loopback
    listener waits as long as the person may take. No click within the wait is `consent-not-given`.
+   `ah credentials mint` also hands the person a sign-in page met before consent
+   (`ReauthRequired`, `NotSignedIn`): they sign in in that window (the email link's "Sign in here
+   instead"), the driver keeps watching it, reopens the authorize page if the sign-in lands on
+   claude.ai's home (`/`, `/new`), and hands over the consent once it appears; each step has the
+   full wait. A re-login's mint does not: it stops there so the re-login signs in by email itself.
    This click is the one interactive step of a login (CLD-AREQ6: "the interactive login happens once
    per account"); everything before it and after it stays automated. The person is told on stderr;
    routing the notice as a fleet-attention item is **open**. `--consent-by click` has the driver

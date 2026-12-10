@@ -86,13 +86,17 @@ pub enum ConsentBy {
 const DEFAULT_CONSENT_WAIT_MINUTES: u64 = 10;
 
 /// The consent approver of a Claude full login with these settings, in the
-/// window of the browser profile `profile`. A person is told on stderr which
-/// window to use and what to check; no account, address or token is printed.
+/// window of the browser profile `profile`. With `sign_in`, a sign-in page on
+/// the way to consent is handed to the person too (the mint); without, it
+/// ends the mint so a re-login signs in by email (the re-login). A person is
+/// told on stderr which window to use and what to do; no account, address or
+/// token is printed.
 pub(crate) fn full_login_approver(
     settings: &CdpMintSettings,
     profile: &str,
+    sign_in: bool,
 ) -> Result<ah_credentials::claude_full_login::ConsentApprover> {
-    use ah_credentials::claude_full_login::ConsentApprover;
+    use ah_credentials::claude_full_login::{ConsentApprover, HandoffStep};
     match settings.consent_by {
         ConsentBy::Click => Ok(ConsentApprover::Click),
         ConsentBy::Person => {
@@ -109,18 +113,30 @@ pub(crate) fn full_login_approver(
             let profile = profile.to_string();
             Ok(ConsentApprover::Person {
                 wait: std::time::Duration::from_secs(minutes.saturating_mul(60)),
+                sign_in,
                 notify: std::sync::Arc::new(move |handoff| {
                     use std::io::Write as _;
-                    let _ = writeln!(
-                        std::io::stderr().lock(),
-                        "ACTION NEEDED: Claude asks a person to approve this login. In the browser \
-                         window of profile '{profile}' ({}), check that the page says \
-                         \"Logged in as\" the account you mean, then click Authorize within {} \
-                         minutes. Agent Harbor does not click it: the page requires a human \
-                         check.",
-                        handoff.origin,
-                        handoff.wait.as_secs().div_ceil(60),
-                    );
+                    let minutes = handoff.wait.as_secs().div_ceil(60);
+                    let text = match handoff.step {
+                        HandoffStep::SignIn => format!(
+                            "ACTION NEEDED: Claude asks this browser profile to sign in before \
+                             it shows the login's consent. In the browser window of profile \
+                             '{profile}' ({}), sign in as the account you mean (Continue with \
+                             email, then open the emailed link and choose \"Sign in here \
+                             instead\") within {minutes} minutes; the window then returns to \
+                             the consent page.",
+                            handoff.origin
+                        ),
+                        HandoffStep::Consent => format!(
+                            "ACTION NEEDED: Claude asks a person to approve this login. In the \
+                             browser window of profile '{profile}' ({}), check that the page \
+                             says \"Logged in as\" the account you mean, then click Authorize \
+                             within {minutes} minutes. Agent Harbor does not click it: the page \
+                             requires a human check.",
+                            handoff.origin
+                        ),
+                    };
+                    let _ = writeln!(std::io::stderr().lock(), "{text}");
                 }),
             })
         }

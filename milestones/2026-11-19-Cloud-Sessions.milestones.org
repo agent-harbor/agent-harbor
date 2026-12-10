@@ -269,6 +269,7 @@
     - [ ] A setup-token target account is refused before the browser opens, naming the parallel =<label>-cloud= label.
     - [ ] The canary: the session pushes =claude/canary-<account>=, the launch host deletes it (CLD-AREQ5); the preflight table's =canary= row matches.
     - [ ] =AccountLogins= materializes the held login under the held lock before each preflight, launch and watch pass (CLD-M3's open deliverable).
+    - [ ] Launches run in the account's ah-cloud environment (remote.defaultEnvironmentId), on an onboarded config dir (onboarding_required otherwise), and report the container limit as capacity_refused (launch and send).
     - [ ] A macOS aarch64 binary handed to m1-mini (=~/ah/cloud-ops/bin/ah=); one account minted, materialized, listed and preflighted live.
 
 *** Verification
@@ -289,6 +290,18 @@
       status: pending
     - test_name: account_logins_materialize_the_held_login
       description: preflight, launch and watch read a login materialized from the vault under the held lock, refreshed when it expires soon
+      status: pending
+    - test_name: full_login_sign_in_is_handed_to_a_person
+      description: with --consent-by person the mint hands claude.ai's reauth page to the person in the same window, waits for the window to return to consent, then hands over the consent; it clicks neither
+      status: pending
+    - test_name: launch_runs_in_the_configured_environment
+      description: cloud.launch.environment = "ah-cloud" is resolved through the account's environment list and seeded as remote.defaultEnvironmentId before claude --cloud runs; an unknown name refuses (environment_unavailable) before any run
+      status: pending
+    - test_name: a_fresh_config_dir_is_onboarded_and_a_first_run_screen_is_named
+      description: the launcher seeds hasCompletedOnboarding and a theme; a first-run screen ends the run as onboarding_required at once, never a launch timeout
+      status: pending
+    - test_name: launch_past_the_container_limit_is_capacity_refused
+      description: a failed provision with org_container_limit (the captured event) makes the launch refuse as capacity_refused and records the session failed
       status: pending
     - test_name: live_full_login_lists_sessions
       description: on m1-mini, a full login minted for one account lists its cloud sessions with HTTP 200 and passes ah cloud preflight against agent-harbor/ah-cloud-canary (live)

@@ -45,7 +45,8 @@ use std::time::Duration;
 
 use ah_claude_cloud::api::EventsPage;
 use ah_claude_cloud::launcher::{
-    LAUNCH_BRANCH, LaunchError, clone_dir_for, launch_in_pty, lock_clone, prepare_clone, seed_trust,
+    LAUNCH_BRANCH, LaunchError, clone_dir_for, launch_in_pty, lock_clone, prepare_clone,
+    seed_onboarding, seed_trust,
 };
 use ah_claude_cloud::login::{
     AccountLogin, AccountLogins, LoginError, REQUIRED_SCOPES, StaticLogins,
@@ -93,6 +94,66 @@ printf 'View: https://claude.ai/code/session_01FakeLaunch?from=cli&m=0\r\n'
 printf 'Resume with: claude --teleport session_01FakeLaunch\r\n'
 exit 0
 "#;
+
+/// Claude Code 2.1.322's first run on a config dir that has not completed
+/// onboarding (captured on m1-mini on 2026-12-10,
+/// `~/ah/cloud-ops/captures/2026-12-10-claude-first-run-screen.txt`): the
+/// banner, "Let's get started." and the theme picker, which then waits for
+/// input. With onboarding done it prints the three lines.
+const FIRST_RUN_UNLESS_ONBOARDED: &str = r#"
+if [ ! -t 1 ]; then echo "Error: --cloud requires an interactive terminal." >&2; exit 1; fi
+if ! grep -q '"hasCompletedOnboarding": *true' "$CLAUDE_CONFIG_DIR/.claude.json" 2>/dev/null; then
+  printf 'Welcome to Claude Code v2.1.322\r\n\r\nLet'"'"'s get started.\r\n'
+  printf 'Choose the text style that looks best with your terminal\r\n'
+  sleep 600
+fi
+printf 'Created cloud session: Fix the flaky test\r\n'
+printf 'View: https://claude.ai/code/session_01FakeLaunch?from=cli&m=0\r\n'
+printf 'Resume with: claude --teleport session_01FakeLaunch\r\n'
+exit 0
+"#;
+
+/// CLD-M6 (live, 2026-12-10): a fresh `CLAUDE_CONFIG_DIR` stopped `claude
+/// --cloud` at its first-run screens under the pty until the 180 s launch
+/// timeout. The launcher seeds the onboarding (`hasCompletedOnboarding`, a
+/// theme) before each run, and a first-run screen that still shows ends the
+/// run at once as `onboarding_required`, never a timeout.
+#[test]
+fn a_fresh_config_dir_is_onboarded_and_a_first_run_screen_is_named() {
+    let tmp = tempfile::tempdir().unwrap();
+    let claude = fake_claude(tmp.path(), FIRST_RUN_UNLESS_ONBOARDED);
+    let config = tmp.path().join("fresh-account");
+    std::fs::create_dir_all(&config).unwrap();
+    let clone = tmp.path().join("clone");
+    std::fs::create_dir_all(&clone).unwrap();
+
+    // Not seeded: the first-run screen is named well before the timeout.
+    let started = std::time::Instant::now();
+    let error = launch_in_pty(&claude, "task", &clone, &config, Duration::from_secs(60))
+        .expect_err("the first-run screen stops the launch");
+    assert_eq!(error.code(), "onboarding_required", "{error}");
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "named, not timed out"
+    );
+
+    // Seeded (keeping what the file holds): the launch goes through.
+    std::fs::write(
+        config.join(".claude.json"),
+        r#"{"projects":{"x":{}},"theme":"light"}"#,
+    )
+    .unwrap();
+    seed_onboarding(&config).unwrap();
+    let state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(config.join(".claude.json")).unwrap())
+            .unwrap();
+    assert_eq!(state["hasCompletedOnboarding"], true);
+    assert_eq!(state["theme"], "light", "an existing theme is kept");
+    assert!(state["projects"]["x"].is_object());
+    let session = launch_in_pty(&claude, "task", &clone, &config, Duration::from_secs(60))
+        .expect("an onboarded dir launches");
+    assert_eq!(session.session_id, "session_01FakeLaunch");
+}
 
 #[test]
 fn launcher_reads_the_three_lines_from_a_fake_claude_under_a_pty() {

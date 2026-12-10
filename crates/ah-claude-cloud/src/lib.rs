@@ -44,6 +44,7 @@ pub mod launcher;
 pub mod login;
 pub mod multi_repo;
 pub mod preflight;
+pub mod provision;
 pub mod repo_url;
 pub mod state;
 pub mod token;

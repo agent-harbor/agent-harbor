@@ -1011,6 +1011,7 @@ async fn run_full_login_mint(
     transport.approver = crate::credentials::cdp_consent::full_login_approver(
         &cdp.settings,
         &profile_label(&cdp.source),
+        true,
     )?;
     let mut request = FullLoginRequest::new(endpoints);
     request.expected_account = full.expect_account_fingerprint.clone();

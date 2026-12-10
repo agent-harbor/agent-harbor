@@ -417,10 +417,12 @@ pub fn evaluate_headroom(
         return Err(stale.describe());
     }
     let reading = reading.ok_or_else(|| "no usage reading".to_owned())?;
-    let (Some(five), Some(seven)) = (&reading.five_hour, &reading.seven_day) else {
-        return Err("the usage reading lacks a window".to_owned());
+    let Some(seven) = &reading.seven_day else {
+        return Err("the usage reading lacks the seven_day window".to_owned());
     };
-    if !window_has_headroom(five, floor) {
+    // No five_hour window: the account has no five-hour cap.
+    let five = reading.five_hour.as_ref();
+    if let Some(five) = five.filter(|five| !window_has_headroom(five, floor)) {
         return Err(format!(
             "five_hour at {:.1}% ({}) leaves no headroom above the floor {:.1}%",
             five.utilization * 100.0,
@@ -443,8 +445,11 @@ pub fn evaluate_headroom(
         ));
     }
     Ok(format!(
-        "five_hour {:.1}%, seven_day {:.1}% → {:.1}% after {batch_size} sessions × {:.2}% ({}); floor {:.1}%",
-        five.utilization * 100.0,
+        "five_hour {}, seven_day {:.1}% → {:.1}% after {batch_size} sessions × {:.2}% ({}); floor {:.1}%",
+        five.map_or_else(
+            || "none (no five-hour cap)".to_owned(),
+            |five| format!("{:.1}%", five.utilization * 100.0)
+        ),
         seven.utilization * 100.0,
         after * 100.0,
         share.value * 100.0,
@@ -915,5 +920,20 @@ mod tests {
                 .contains("no usage reading")
         );
         assert!(evaluate_headroom(Some(&reading), 1, 0.05, &share, NOW + 16 * 60_000).is_err());
+
+        // CLD-M6 (live, 2026-12-10): an account without a five-hour cap has
+        // no five_hour window; headroom is decided on seven_day alone.
+        let uncapped = CloudAccountUsageRecord {
+            five_hour: None,
+            ..reading.clone()
+        };
+        let detail = evaluate_headroom(Some(&uncapped), 1, 0.05, &share, NOW).unwrap();
+        assert!(detail.contains("no five-hour cap"), "{detail}");
+        assert!(evaluate_headroom(Some(&uncapped), 60, 0.05, &share, NOW).is_err());
+        let no_week = CloudAccountUsageRecord {
+            seven_day: None,
+            ..reading.clone()
+        };
+        assert!(evaluate_headroom(Some(&no_week), 1, 0.05, &share, NOW).is_err());
     }
 }

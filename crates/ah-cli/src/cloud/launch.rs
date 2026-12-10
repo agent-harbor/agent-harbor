@@ -37,7 +37,8 @@ use ah_claude_cloud::client::base_url_from_override;
 use ah_claude_cloud::depletion::{AccountInput, Decision, choose_account};
 use ah_claude_cloud::launcher::{
     Admission, HostLimits, LaunchError, LaunchedSession, acquire_slot, admit, clone_dir_for,
-    launch_in_pty, load_average, lock_clone, prepare_clone, seed_trust,
+    launch_in_pty, load_average, lock_clone, prepare_clone, resolve_environment,
+    seed_default_environment, seed_onboarding, seed_trust,
 };
 use ah_claude_cloud::login::{AccountLogin, AccountLogins, ConfigDirLogins, LoginError};
 use ah_claude_cloud::multi_repo::{AttachSupport, plan_launch};
@@ -46,6 +47,7 @@ use ah_claude_cloud::preflight::{
     canary_branch, canary_prompt, canary_push_seen, launch_gate, newest_rate_limit, run_canary,
     run_preflight,
 };
+use ah_claude_cloud::provision::{ProvisionOutcome, provision_outcome};
 use ah_claude_cloud::repo_url::redact_url;
 use ah_claude_cloud::state::{CloudState, EventFacts};
 use ah_claude_cloud::token::TokenSource;
@@ -145,6 +147,8 @@ struct Settings {
     canary_repository: Result<String, String>,
     preflight_max_age_ms: i64,
     canary_timeout: Duration,
+    /// `cloud.launch.provision-wait`.
+    provision_wait: Duration,
     limits: HostLimits,
     clones_dir: PathBuf,
     launcher_dir: PathBuf,
@@ -153,6 +157,10 @@ struct Settings {
     share: f64,
     accounts: BTreeMap<String, CloudAccountConfig>,
     host: String,
+    /// `cloud.launch.environment`, the default of every account.
+    environment: Option<String>,
+    /// `AH_CLAUDE_CLOUD_BASE_URL`, for the calls the launcher makes itself.
+    api_base: Option<String>,
 }
 
 fn usage_error(ctx: &Ctx, message: impl Into<String>) -> CloudCommandFailed {
@@ -259,6 +267,12 @@ impl Settings {
                 launch.canary_timeout.as_deref(),
                 DEFAULT_CANARY_TIMEOUT,
             )?,
+            provision_wait: duration_key(
+                ctx,
+                "cloud.launch.provision-wait",
+                launch.provision_wait.as_deref(),
+                DEFAULT_PROVISION_WAIT,
+            )?,
             limits,
             clones_dir: launch
                 .clones_dir
@@ -282,6 +296,13 @@ impl Settings {
             )?,
             accounts,
             host: super::watch::host_name(),
+            environment: launch
+                .environment
+                .as_deref()
+                .map(str::trim)
+                .filter(|e| !e.is_empty())
+                .map(str::to_owned),
+            api_base: ctx.env.base_url.clone(),
         })
     }
 
@@ -309,6 +330,17 @@ impl Settings {
             configured,
             dirs::home_dir().as_deref(),
         )
+    }
+
+    /// The environment `account`'s launches run in, as configured (an id or
+    /// a name): its own, else `cloud.launch.environment`.
+    fn environment_of(&self, account: &str) -> Option<&str> {
+        self.accounts
+            .get(account)
+            .and_then(|a| a.environment.as_deref())
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .or(self.environment.as_deref())
     }
 
     fn floor_of(&self, account: &str) -> f64 {
@@ -606,16 +638,108 @@ struct Launched {
     batch_id: String,
     task_key: String,
     host: String,
+    /// The environment id the session was started in
+    /// (`remote.defaultEnvironmentId`), when one is configured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    environment: Option<String>,
+    /// The environment the session reports it runs in (`environment_id` of
+    /// its record), when it was read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    environment_seen: Option<String>,
     bundles: Vec<serde_json::Value>,
     registry: Sharing,
 }
 
 /// One launch (spec § `ah cloud launch`, steps 3 to 6).
+/// The default of `cloud.launch.provision-wait`.
+const DEFAULT_PROVISION_WAIT: Duration = Duration::from_secs(60);
+/// How often a launch reads its new session's events while it provisions.
+const PROVISION_POLL: Duration = Duration::from_secs(2);
+
+/// A cloud-session client for `login`, at the API base of `s`.
+fn account_client(s: &Settings, login: &AccountLogin) -> Result<CloudClient, CloudError> {
+    base_url_from_override(s.api_base.as_deref()).and_then(|base| {
+        CloudClient::new(
+            base,
+            &TokenSource::CredentialsFile(
+                login.config_dir.join(ah_claude_cloud::token::CREDENTIALS_FILE),
+            ),
+        )
+    })
+}
+
+/// Follows `session_id`'s events (from after `after_seq`) for at most
+/// `wait` until its newest `provision` step completes or fails (spec §
+/// "Provisioning and the container limit"). `Ok(None)` when it did not end
+/// in time or the events could not be read: provisioning is then unknown,
+/// never assumed failed.
+pub(super) async fn await_provision(
+    client: &CloudClient,
+    session_id: &str,
+    after_seq: Option<u64>,
+    wait: Duration,
+) -> Option<ProvisionOutcome> {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        match client.events_since(session_id, after_seq).await {
+            Ok(events) => match provision_outcome(&events, after_seq) {
+                Some(ProvisionOutcome::Pending) | None => {
+                    // A session that answers has a sandbox, whether or not
+                    // a provision step was logged (a warm one is reused).
+                    let answered = events.iter().any(|e| {
+                        e.payload.get("type").and_then(serde_json::Value::as_str)
+                            == Some("assistant")
+                    });
+                    if answered {
+                        return Some(ProvisionOutcome::Provisioned);
+                    }
+                }
+                ended => return ended,
+            },
+            Err(error) => {
+                tracing::warn!(%error, session_id, "cloud: the provision events were not read");
+            }
+        }
+        if std::time::Instant::now() + PROVISION_POLL > deadline {
+            return None;
+        }
+        tokio::time::sleep(PROVISION_POLL).await;
+    }
+}
+
+/// The environment id a launch of `login`'s account runs in (spec § "The
+/// environment of a launch"): `None` when none is configured; else the
+/// configured id or name resolved against the account's environment list.
+/// Refused (`environment_unavailable`) when it cannot be resolved.
+async fn launch_environment(
+    s: &Settings,
+    login: &AccountLogin,
+) -> Result<Option<String>, LaunchFailure> {
+    let Some(wanted) = s.environment_of(&login.account) else {
+        return Ok(None);
+    };
+    let refuse = |why: String| {
+        LaunchFailure::refused(
+            "environment_unavailable",
+            format!("{}: environment {wanted:?}: {why}", login.account),
+        )
+    };
+    let org = login
+        .organization_uuid
+        .as_deref()
+        .ok_or_else(|| refuse("the account's .claude.json names no organizationUuid".to_owned()))?;
+    let client = account_client(s, login).map_err(|e| refuse(e.to_string()))?;
+    let environments = client.list_environments(org).await.map_err(|e| refuse(e.to_string()))?;
+    resolve_environment(wanted, &environments).map(Some).map_err(refuse)
+}
+
 async fn launch_one(
     s: &Settings,
     registry: &Registry,
     req: LaunchRequest<'_>,
 ) -> Result<Launched, LaunchFailure> {
+    // Resolved before the host slot is taken: it is a network call.
+    let environment = launch_environment(s, req.login).await?;
     let plan = plan_launch(
         req.repos,
         AttachSupport::PrimaryOnly,
@@ -702,18 +826,24 @@ async fn launch_one(
         .await
         .map_err(|e| LaunchFailure::failed("launch_failed", format!("the launch log: {e}")))?;
 
-    // The shared clone, the trust entry and the pty, under the clone's lock.
+    // The shared clone, the trust entry, the environment and the pty, under
+    // the clone's lock.
     let (config_dir, timeout, revision) = (
         req.login.config_dir.clone(),
         s.limits.launch_timeout,
         req.revision.map(str::to_owned),
     );
     let (clone_dir, url) = (clone.clone(), primary.clone());
+    let (seeded_environment, launched_environment) = (environment.clone(), environment);
     let ran =
         tokio::task::spawn_blocking(move || -> Result<(String, LaunchedSession), LaunchError> {
             let _lock = lock_clone(&clone_dir)?;
             let commit = prepare_clone(&clone_dir, &url, revision.as_deref())?;
+            seed_onboarding(&config_dir)?;
             seed_trust(&config_dir, &clone_dir)?;
+            if let Some(id) = &seeded_environment {
+                seed_default_environment(&config_dir, id)?;
+            }
             let claude = which::which("claude")
                 .map_err(|_| LaunchError::Io("claude is not on PATH".to_owned()))?;
             let session = launch_in_pty(&claude, &prompt, &clone_dir, &config_dir, timeout)?;
@@ -772,6 +902,73 @@ async fn launch_one(
         },
     };
     warn_unshared(&sharing);
+
+    // The session exists; whether its sandbox could start shows only in its
+    // events (the container limit leaves its list row `finished`).
+    let client = account_client(s, req.login)
+        .map_err(|error| tracing::warn!(%error, "cloud launch: no client to follow the session"))
+        .ok();
+    let provisioned = match &client {
+        Some(client) => await_provision(client, &session.session_id, None, s.provision_wait).await,
+        None => None,
+    };
+    if let Some(ProvisionOutcome::Failed {
+        capacity,
+        category,
+        detail,
+    }) = provisioned
+    {
+        let failed = CloudSessionRecord {
+            state: CloudSessionState::Failed,
+            state_detail: fit_text(
+                &format!(
+                    "provision failed ({}): {detail}",
+                    category.as_deref().unwrap_or("?")
+                ),
+                MAX_TEXT_CHARS,
+            ),
+            observed_at_ms: now_ms(),
+            ..record.clone()
+        };
+        if let Err(error) = registry.record(&failed).await {
+            tracing::warn!(%error, "cloud launch: the failed provision was not recorded");
+        }
+        let message = format!(
+            "session {} was created but its sandbox was not provisioned: {detail}",
+            session.session_id
+        );
+        return Err(if capacity {
+            LaunchFailure::refused(
+                "capacity_refused",
+                format!(
+                    "{message} ({account} is at its organization's container limit; launch \
+                     again when one of its sessions ends)"
+                ),
+            )
+        } else {
+            LaunchFailure::failed("provision_failed", message)
+        });
+    }
+    // Read back the environment the session got, when one was asked for.
+    let environment_seen = match (&launched_environment, &client) {
+        (Some(_), Some(client)) => client
+            .get_session(&session.session_id)
+            .await
+            .ok()
+            .and_then(|row| row.environment_id),
+        _ => None,
+    };
+    if let (Some(wanted), Some(seen)) = (&launched_environment, &environment_seen) {
+        if wanted != seen {
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "warning: cloud launch: session {} runs in environment {seen}, not the \
+                 configured {wanted}",
+                session.session_id
+            );
+        }
+    }
     Ok(Launched {
         session_id: session.session_id,
         url: record.url,
@@ -782,6 +979,8 @@ async fn launch_one(
         batch_id: record.batch_id,
         task_key: record.task_key,
         host: record.launch_host,
+        environment: launched_environment,
+        environment_seen,
         bundles: plan
             .bundles
             .iter()

@@ -864,10 +864,24 @@ pub trait ConsentTransport: Send {
     }
 }
 
-/// What a person is told when the consent page is handed to them
+/// Which page a person is handed ([`ConsentApprover::Person`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandoffStep {
+    /// A sign-in page on the way to consent: the person signs in in the same
+    /// window (claude.ai's email link: "Continue with email", then the link's
+    /// "Sign in here instead"), after which the window returns to consent.
+    SignIn,
+    /// The consent page: the person checks "Logged in as" and clicks
+    /// Authorize.
+    Consent,
+}
+
+/// What a person is told when a page is handed to them
 /// ([`ConsentApprover::Person`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsentHandoff {
+    /// The page handed over.
+    pub step: HandoffStep,
     /// The origin the consent page is served from (`https://claude.ai`).
     pub origin: String,
     /// How long the window waits for the click.
@@ -895,8 +909,14 @@ pub enum ConsentApprover {
     /// the redirect, never clicking itself. The caller keeps the window
     /// visible (the CLI refuses `--headless` with it).
     Person {
-        /// How long to wait for the click.
+        /// How long to wait for the click (and, with `sign_in`, for the
+        /// sign-in before it).
         wait: Duration,
+        /// A sign-in page on the way to consent (`not-signed-in`,
+        /// `reauth-required`) is handed to the person too, and the driver
+        /// waits for the window to reach consent, instead of stopping so a
+        /// re-login can sign in by itself.
+        sign_in: bool,
         /// Tells the person (stderr, an attention item).
         notify: std::sync::Arc<dyn Fn(&ConsentHandoff) + Send + Sync>,
     },
@@ -906,7 +926,9 @@ impl std::fmt::Debug for ConsentApprover {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Click => f.write_str("Click"),
-            Self::Person { wait, .. } => f.debug_struct("Person").field("wait", wait).finish(),
+            Self::Person { wait, sign_in, .. } => {
+                f.debug_struct("Person").field("wait", wait).field("sign_in", sign_in).finish()
+            }
         }
     }
 }
@@ -1091,6 +1113,14 @@ pub struct CdpConsentTransport {
 }
 
 impl CdpConsentTransport {
+    /// How long a person has for one step (zero for a driver's click).
+    fn person_wait(&self) -> Duration {
+        match &self.approver {
+            ConsentApprover::Click => Duration::ZERO,
+            ConsentApprover::Person { wait, .. } => *wait,
+        }
+    }
+
     /// A transport for `launch` with 30-second timeouts whose driver clicks
     /// Authorize itself ([`ConsentApprover::Click`]).
     pub fn new(launch: BrowserLaunch) -> Self {
@@ -1142,8 +1172,13 @@ impl CdpConsentTransport {
                 "the browser could not load the authorize page".into(),
             ));
         }
-        let deadline = Instant::now() + self.page_timeout;
+        let mut deadline = Instant::now() + self.page_timeout;
         let mut last: Option<ConsentPageState> = None;
+        // A person signing in (`ConsentApprover::Person` with `sign_in`):
+        // when the window was handed over, and when it last sat on a
+        // signed-in landing page.
+        let mut signing_in = false;
+        let mut landed_since: Option<Instant> = None;
         loop {
             if redirect_arrived(&mut redirected, Duration::ZERO).await {
                 // The provider redirected without a click (an already
@@ -1151,7 +1186,62 @@ impl CdpConsentTransport {
                 return Ok(());
             }
             if let Some(state) = read_consent_state(cdp, session).await {
-                match classify_consent_page(&state, origins) {
+                let page = classify_consent_page(&state, origins);
+                let person_signs_in = matches!(
+                    &self.approver,
+                    ConsentApprover::Person { sign_in: true, .. }
+                ) && matches!(
+                    page,
+                    ConsentPage::NotSignedIn(_) | ConsentPage::ReauthRequired(_)
+                );
+                if person_signs_in || signing_in {
+                    if !signing_in && person_signs_in {
+                        if let ConsentApprover::Person { wait, notify, .. } = &self.approver {
+                            notify(&ConsentHandoff {
+                                step: HandoffStep::SignIn,
+                                origin: state.origin.clone(),
+                                wait: *wait,
+                            });
+                            deadline = Instant::now() + *wait;
+                        }
+                        signing_in = true;
+                    }
+                    if page == ConsentPage::Ready {
+                        break;
+                    }
+                    if page == ConsentPage::Refused {
+                        return Err(FullLoginError::ConsentRefused);
+                    }
+                    // The email link can leave the window on claude.ai's
+                    // signed-in landing page (`/new`) rather than back on
+                    // the authorize page; after a moment there, open the
+                    // authorize page again.
+                    let landed = state.complete
+                        && origins.contains(&state.origin)
+                        && matches!(state.path.as_str(), "/" | "/new");
+                    landed_since = match (landed, landed_since) {
+                        (true, Some(since)) if since.elapsed() >= Duration::from_secs(3) => {
+                            let _ = cdp
+                                .call(
+                                    "Page.navigate",
+                                    json!({ "url": authorize_url.as_str() }),
+                                    Some(session),
+                                )
+                                .await;
+                            None
+                        }
+                        (true, since) => since.or_else(|| Some(Instant::now())),
+                        (false, _) => None,
+                    };
+                    if Instant::now() >= deadline {
+                        return Err(FullLoginError::ConsentNotGiven(
+                            self.person_wait().as_secs().div_ceil(60),
+                        ));
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+                match page {
                     ConsentPage::Ready => break,
                     ConsentPage::NotSignedIn(why) => return Err(FullLoginError::NotSignedIn(why)),
                     ConsentPage::ReauthRequired(why) => {
@@ -1188,10 +1278,11 @@ impl CdpConsentTransport {
                 .await?;
                 Instant::now() + self.callback_timeout
             }
-            ConsentApprover::Person { wait, notify } => {
+            ConsentApprover::Person { wait, notify, .. } => {
                 let origin =
                     read_consent_state(cdp, session).await.map(|s| s.origin).unwrap_or_default();
                 notify(&ConsentHandoff {
+                    step: HandoffStep::Consent,
                     origin,
                     wait: *wait,
                 });
@@ -1252,7 +1343,14 @@ impl ConsentTransport for CdpConsentTransport {
     fn approval_window(&self) -> Duration {
         let approval = match &self.approver {
             ConsentApprover::Click => self.callback_timeout,
-            ConsentApprover::Person { wait, .. } => *wait,
+            // A sign-in and then the click, each up to `wait`.
+            ConsentApprover::Person { wait, sign_in, .. } => {
+                if *sign_in {
+                    *wait * 2
+                } else {
+                    *wait
+                }
+            }
         };
         self.launch.startup_timeout + self.page_timeout + approval
     }

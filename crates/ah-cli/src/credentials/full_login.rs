@@ -143,7 +143,8 @@ impl ReloginDriver for ProfileReloginDriver<'_> {
             transport.callback_timeout = Duration::from_secs(secs);
         }
         transport.approver =
-            super::cdp_consent::full_login_approver(&self.cdp, &self.profile).map_err(browser)?;
+            super::cdp_consent::full_login_approver(&self.cdp, &self.profile, false)
+                .map_err(browser)?;
         let minted = mint_full_login(&mut transport, request).await;
         // The browser has ended; the profile is free for the next step.
         drop(profile);

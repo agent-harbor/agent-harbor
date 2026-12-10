@@ -415,6 +415,7 @@ pub(crate) fn routes() -> Router<AppState> {
             get(authorize_get).post(authorize_post),
         )
         .route(&format!("{PREFIX}/login"), get(login_page))
+        .route(&format!("{PREFIX}/login-state"), get(login_state))
         .route(
             &format!("{PREFIX}/v1/oauth/token"),
             axum::routing::post(token),
@@ -534,7 +535,7 @@ fn sign_in_page() -> Response {
 fn reauth_login_page() -> Response {
     page(
         "Log in - Claude",
-        "<h1>Log in</h1>\
+        &"<h1>Log in</h1>\
          <p>Continue with your Claude.ai account to authenticate connections</p>\
          <button type=\"button\">Continue with Google</button>\
          <button type=\"button\">Continue with Apple</button>\
@@ -543,8 +544,25 @@ fn reauth_login_page() -> Response {
          <button type=\"button\">Continue with email</button></form>\
          <button type=\"button\">Continue with SSO</button>\
          <button type=\"button\">Use another account</button>\
-         <button type=\"button\">All accounts</button>",
+         <button type=\"button\">All accounts</button>\
+         <script>\
+         const back = new URLSearchParams(location.search).get('returnTo');\
+         setInterval(async () => {\
+           const r = await fetch('LOGIN_STATE');\
+           if ((await r.text()) === 'signed-in' && back) { location.href = back; }\
+         }, 500);\
+         </script>"
+            .replace("LOGIN_STATE", &format!("{PREFIX}/login-state")),
     )
+}
+
+/// `GET {PREFIX}/login-state`: `signed-in` once the script no longer asks
+/// for a reauth (a test's person stand-in has signed in), else `pending`.
+/// The reauth page polls it and then returns to its `returnTo`, as claude.ai
+/// does after a sign-in.
+async fn login_state(State(state): State<AppState>) -> Response {
+    let reauth = state.with_claude_oauth(|oauth| oauth.script.reauth);
+    (if reauth { "pending" } else { "signed-in" }).into_response()
 }
 
 /// `GET {PREFIX}/login`.
