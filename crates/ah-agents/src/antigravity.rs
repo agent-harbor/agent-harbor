@@ -295,22 +295,18 @@ pub fn projected_keyring_unavailable_marker_paths(home: &Path) -> Vec<PathBuf> {
 /// treats an existing `/run/user/<uid>/bus` as a usable session bus, and it
 /// would break D-Bus users among the commands the agent runs (a libsecret
 /// git credential helper, desktop notifications, `xdg-open` portals).
+///
+/// The markers are made outside the agent's sandbox, in a home the agent
+/// can write (a managed home `$AH_HOME/agents/<agent>`, or a host-home
+/// projection, whose marker directories are real directories of its own),
+/// so each goes through [`crate::managed_home_files::touch`]: a symbolic
+/// link planted anywhere below `home`, at a marker too, is refused (an
+/// error) rather than followed, and nothing behind it is created or has its
+/// modification time set.
 pub async fn mark_os_keyring_unavailable(home: &Path) -> std::io::Result<()> {
-    for marker in projected_keyring_unavailable_marker_paths(home) {
-        if let Some(parent) = marker.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        let file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&marker)
-            .await?
-            .into_std()
-            .await;
-        // Opening an existing file does not change its mtime, so set it.
-        tokio::task::spawn_blocking(move || file.set_modified(std::time::SystemTime::now()))
-            .await
-            .map_err(std::io::Error::other)??;
+    // Below an empty base the markers' paths are relative to the home.
+    for marker in projected_keyring_unavailable_marker_paths(Path::new("")) {
+        crate::managed_home_files::touch(home, &marker).map_err(std::io::Error::other)?;
     }
     Ok(())
 }
@@ -1492,6 +1488,88 @@ mod tests {
                 "{} must be refreshed; {}",
                 marker.display(),
                 fx.context()
+            );
+        }
+    }
+
+    /// A link planted in a managed home — at a directory on the way to a
+    /// keyring marker, or at a marker itself — is refused, not followed. The
+    /// launcher makes the markers outside the agent's sandbox, so a followed
+    /// link would create, or set the modification time of, whatever the link
+    /// names: an empty file or directory anywhere the operator can write, or
+    /// the operator's own agy marker, which keeps their own `agy` off the OS
+    /// keyring for an hour.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn antigravity_keyring_markers_never_follow_a_link_planted_in_a_managed_home() {
+        // Every path below `dir`, relative to it, without following links.
+        fn tree(dir: &Path) -> Vec<PathBuf> {
+            let mut found = Vec::new();
+            let mut pending = vec![dir.to_path_buf()];
+            while let Some(next) = pending.pop() {
+                for entry in std::fs::read_dir(&next).unwrap() {
+                    let path = entry.unwrap().path();
+                    if std::fs::symlink_metadata(&path).unwrap().is_dir() {
+                        pending.push(path.clone());
+                    }
+                    found.push(path.strip_prefix(dir).unwrap().to_path_buf());
+                }
+            }
+            found.sort();
+            found
+        }
+        let marker = |dir: &str| Path::new(dir).join(AGY_KEYRING_UNAVAILABLE_MARKER_NAME);
+        let stale = std::time::SystemTime::now() - 2 * AGY_KEYRING_UNAVAILABLE_MARKER_TTL;
+        // Where the link is planted, and what it names in `outside`: the
+        // directory itself, a file that does not exist, or an existing file.
+        for (link, names) in [
+            (PathBuf::from(".gemini"), None),
+            (PathBuf::from(".gemini/cache"), None),
+            (marker(".gemini/antigravity-cli/cache"), Some("absent")),
+            (marker(".gemini/cache"), Some("existing")),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let existing = outside.path().join("existing");
+            std::fs::write(&existing, "the operator's own\n").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&existing)
+                .and_then(|file| file.set_modified(stale))
+                .unwrap();
+            let mtime = || std::fs::metadata(&existing).unwrap().modified().unwrap();
+            let before = mtime();
+            let planted = home.path().join(&link);
+            std::fs::create_dir_all(planted.parent().unwrap()).unwrap();
+            let target = names.map_or(outside.path().to_path_buf(), |name| {
+                outside.path().join(name)
+            });
+            std::os::unix::fs::symlink(&target, &planted).unwrap();
+
+            let result = mark_os_keyring_unavailable(home.path()).await;
+
+            assert_eq!(
+                tree(outside.path()),
+                [PathBuf::from("existing")],
+                "{}: nothing is created behind the link",
+                link.display()
+            );
+            assert_eq!(
+                std::fs::read_to_string(&existing).unwrap(),
+                "the operator's own\n"
+            );
+            assert_eq!(
+                mtime(),
+                before,
+                "{}: the file behind the link is not touched",
+                link.display()
+            );
+            let error = result.expect_err("a planted link is refused").to_string();
+            assert!(
+                error.contains("is a symbolic link"),
+                "{}: {error}",
+                link.display()
             );
         }
     }

@@ -27,6 +27,11 @@
 //!   (`renameat`), which replaces a directory entry and never writes through
 //!   one.
 //!
+//! A marker only the modification time of which matters ([`touch`]) is
+//! opened after the same walk with `O_CREAT | O_NOFOLLOW` and no `O_TRUNC`,
+//! so a link at its name, even one naming nothing yet, is refused rather
+//! than followed (and its target created).
+//!
 //! The home itself is the launcher's own choice and may be reached through a
 //! link (macOS's temporary directories are), so only what lies below it is
 //! checked — the rule `crate::agent_config::keyed_files::unsafe_location`
@@ -143,6 +148,19 @@ pub fn write_if_absent(
 ) -> Result<bool, HomeFileError> {
     let target = Target::new(home, relative)?;
     sys::write_if_absent(&target, contents)
+}
+
+/// Make the file `relative` inside the managed home `home` exist with its
+/// modification time set to now: a marker whose age is what it says (agy's
+/// keyring-unavailable marker). A missing file is created empty (mode
+/// `0600`) and an existing regular file keeps its bytes; missing directories
+/// are created (mode `0700`). A symbolic link anywhere below `home` (at the
+/// file too, even one that names nothing yet), a non-directory on the way, or
+/// something at `relative` that is not a regular file is refused, and then
+/// nothing is created or touched.
+pub fn touch(home: &Path, relative: &Path) -> Result<(), HomeFileError> {
+    let target = Target::new(home, relative)?;
+    sys::touch(&target)
 }
 
 /// A checked location: `home`, and the plain components of the path below it.
@@ -495,6 +513,50 @@ mod sys {
         Ok(true)
     }
 
+    pub(super) fn touch(target: &Target<'_>) -> Result<(), HomeFileError> {
+        let (file_name, parents) = target.names.split_last().expect("Target has a component");
+        let dir = walk(target, parents.len())?;
+        let name = c_name(file_name).map_err(|source| target.io(&target.path, source))?;
+        // No `O_TRUNC`: an existing file keeps its bytes. `O_NOFOLLOW`
+        // refuses a link at the name, a dangling one too, whose target
+        // `O_CREAT` would otherwise create. `O_NONBLOCK`: a FIFO planted
+        // there must not hang the launch (without a reader it is ENXIO).
+        // SAFETY: valid descriptor and NUL-terminated name; `O_CREAT` reads
+        // the mode argument, passed as the promoted `c_uint`.
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_WRONLY
+                    | libc::O_CREAT
+                    | libc::O_NOFOLLOW
+                    | libc::O_NONBLOCK
+                    | libc::O_NOCTTY
+                    | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if fd < 0 {
+            let error = io::Error::last_os_error();
+            return Err(match error.raw_os_error() {
+                // `O_NOFOLLOW` on a link: ELOOP (EMLINK on FreeBSD).
+                Some(libc::ELOOP | libc::EMLINK) => target.refused(&target.path, A_LINK),
+                Some(libc::EISDIR | libc::ENXIO) => {
+                    target.refused(&target.path, "is not a regular file")
+                }
+                _ => target.io(&target.path, error),
+            });
+        }
+        // SAFETY: `openat` returned a new descriptor that nothing else owns.
+        let file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        let metadata = file.metadata().map_err(|source| target.io(&target.path, source))?;
+        if !metadata.file_type().is_file() {
+            return Err(target.refused(&target.path, "is not a regular file"));
+        }
+        file.set_modified(std::time::SystemTime::now())
+            .map_err(|source| target.io(&target.path, source))
+    }
+
     pub(super) fn update(
         target: &Target<'_>,
         mode: Option<u32>,
@@ -558,6 +620,27 @@ mod sys {
             }
             Err(source) => Err(target.io(&target.path, source)),
         }
+    }
+
+    pub(super) fn touch(target: &Target<'_>) -> Result<(), HomeFileError> {
+        check(target)?;
+        let parent = target.path.parent().expect("a file below the home has a parent");
+        std::fs::create_dir_all(parent).map_err(|source| target.io(parent, source))?;
+        check(target)?;
+        match std::fs::symlink_metadata(&target.path) {
+            Ok(metadata) if !metadata.is_file() => {
+                return Err(target.refused(&target.path, "is not a regular file"));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => return Err(target.io(&target.path, source)),
+        }
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&target.path)
+            .and_then(|file| file.set_modified(std::time::SystemTime::now()))
+            .map_err(|source| target.io(&target.path, source))
     }
 
     pub(super) fn update(
@@ -811,5 +894,60 @@ mod tests {
         let refused = write_with_mode(&home, Path::new(".agent/hooks/linked/x.sh"), b"x", 0o700);
         assert!(refusal(refused).contains("is a symbolic link"));
         assert!(!outside.join("x.sh").exists());
+    }
+
+    /// `touch` creates an empty private file, keeps an existing file's bytes
+    /// while setting its modification time to now, and refuses a link at the
+    /// file (to an existing file and to an absent one), a link on the way and
+    /// a directory at the name, leaving what they name as it was.
+    #[test]
+    fn touch_creates_or_refreshes_a_regular_file_and_refuses_links() {
+        let (_root, home, outside) = fixture();
+        let marker = Path::new(".agent/cache/marker");
+        let file = home.join(marker);
+        touch(&home, marker).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"");
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        std::fs::write(&file, b"kept").unwrap();
+        let hour = std::time::Duration::from_secs(3600);
+        let stale = std::time::SystemTime::now() - 2 * hour;
+        let modified = |path: &Path| std::fs::metadata(path).unwrap().modified().unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .and_then(|file| file.set_modified(stale))
+            .unwrap();
+        touch(&home, marker).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"kept");
+        assert!(modified(&file) > stale + hour, "the mtime is set to now");
+
+        // A link at the file, to an existing file and to an absent one.
+        for target in ["settings.json", "absent.json"] {
+            let (_root, home, outside) = fixture();
+            std::fs::create_dir(home.join(".agent")).unwrap();
+            symlink(outside.join(target), home.join(".agent/marker")).unwrap();
+            let before = modified(&outside.join("settings.json"));
+            let reason = refusal(touch(&home, Path::new(".agent/marker")));
+            assert!(reason.contains("is a symbolic link"), "{reason}");
+            assert_eq!(
+                std::fs::read_to_string(outside.join("settings.json")).unwrap(),
+                OUTSIDE
+            );
+            assert_eq!(modified(&outside.join("settings.json")), before);
+            assert!(!outside.join("absent.json").exists());
+        }
+
+        // A link on the way, and a directory at the name.
+        symlink(&outside, home.join(".linked")).unwrap();
+        let reason = refusal(touch(&home, Path::new(".linked/marker")));
+        assert!(reason.contains("is a symbolic link"), "{reason}");
+        assert!(!outside.join("marker").exists());
+        std::fs::create_dir(home.join(".agent/cache/dir")).unwrap();
+        let reason = refusal(touch(&home, Path::new(".agent/cache/dir")));
+        assert!(reason.contains("is not a regular file"), "{reason}");
     }
 }
