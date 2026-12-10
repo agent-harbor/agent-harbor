@@ -426,7 +426,10 @@ from the trusted device revokes the key.
 **The indicator** follows Voice Activation's goal that no audio is captured without a visible
 recording indicator: a device with a screen shows a persistent listening mark; a screenless device
 uses an LED where it has one; otherwise it plays a periodic soft tone. An always-on endpoint with
-none of these is not allowed.
+none of these is not allowed. The indicator shows whenever the endpoint captures, not only while
+its always-on switch is on, and an endpoint that cannot show it does not capture: a device whose
+indicator is its screen captures nothing while the screen is off, and says so in its heartbeat
+([Health](#health)). _Proposed (#139b)._
 
 A phone's endpoint mode is a separate endpoint app: the Android terminal app
 ([Phone PWA → The Terminal App](Phone-PWA.md#the-terminal-app-android)), not the phone app or its
@@ -453,6 +456,7 @@ endpoint registry keeps each endpoint's last heartbeat and derives its state fro
 | **deaf**         | frames arrive, but their level stays flat for 5 minutes while the endpoint is listening (a muted or failed microphone) | yes                                         |
 | **not charging** | a device meant to be on its charger reports it is not charging: usually a power cut or an unplugged charger            | yes, with the battery's estimated time left |
 | **hot**          | temperature above about 45 °C                                                                                          | yes                                         |
+| **stopped**      | it says in its heartbeat that it does not capture, and why: for example a terminal whose screen is off                 | yes (Proposed, #139b)                       |
 | **listening**    | none of the above                                                                                                      | no                                          |
 
 Each raised state is a level-triggered notification in
@@ -499,7 +503,13 @@ Rooms never decide authority or identity: rooms that share open air hear each ot
   A web page is not an always-on endpoint: browsers stop capture when the screen turns off.
   The endpoint app is a separate app
   ([Phone PWA → The Terminal App](Phone-PWA.md#the-terminal-app-android)), not the phone app or its
-  shell.
+  shell. The service's notification alone is not the indicator: in Lock Task the status bar shows
+  notification icons only when the Device Owner keeps them, and from Android 13 an app without
+  `POST_NOTIFICATIONS` has its foreground service's notification listed in the Task Manager only.
+  So the terminal captures only while its screen is on and shows the listening mark, and keeps
+  that notification and Android's own microphone indicator visible
+  ([Phone PWA → The listening indicator](Phone-PWA.md#the-listening-indicator)).
+  _Proposed (#139b)._
 - **Small boards** (Raspberry Pi class) need a USB microphone; whether a spotter fits beside other
   workloads is measured per device. **Without an echo canceller** such an endpoint is half duplex:
   it does not listen while it plays sound of its own, and the room's other sources (a TV, a
@@ -817,22 +827,29 @@ does. Each row names the threat, where it arises, the rule that answers it, and 
 criteria that check the rule. _Proposed 2026-12-10 for the security and privacy findings of that
 day; not approved._
 
-| Threat                                                                                                                                                                                                                                                                                                                                                                                                  | Where it arises                                                                                                                                                                                                                         | The rule                                                                                                                                                                                                                                                                                                   | Checked by                                                                                     |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| **T1 (#138): a voice that is not the user's commits input to the fleet.** A call on a speaker, a video, a television or a visitor says the Manager's name, a request and "go ahead right away", or speaks while `auto_submit` is on, and the request reaches a waiting session or the Manager with no OK.                                                                                               | the desktop's always-on Manager wake while the operator is present ([The desktop's always-on Manager wake](#the-desktops-always-on-manager-wake)); presence says that someone is at the device, never who spoke                         | ambient input never goes ahead at once, and only the user's own confirmation commits it: a confirm on the device, or a spoken OK that passes the user's speaker verification ([Voice Read-Back → Ambient input waits for the enrolled user](Voice-Read-Back.md#ambient-input-waits-for-the-enrolled-user)) | the ambient gates of [Voice Read-Back → Acceptance Gates](Voice-Read-Back.md#acceptance-gates) |
-| **P1 (#139a): a child's speech leaves the home, or stays on disk.** A child-audience session's transcript goes to the contextual pass's hosted model (the user's agent's `fast` tier), and its corrections, with their original and corrected text, go to the on-disk correction log for `retention_days` (30 by default). A child's speech is a child's personal data, with COPPA and GDPR-K exposure. | [Voice Transcription → Stage 2](Voice-Transcription.md#stage-2-domain-error-correction), which every voice session uses; [Child audiences](#child-audiences) b named the STT, the talker, the brain and the TTS, but not the correction | correction stays on the device with strategies 1 to 3; no correction log, no collection and no process log carries the session's speech; the retention is stated ([Child audiences](#child-audiences), b and c)                                                                                            | P1a to P1c below                                                                               |
+| Threat                                                                                                                                                                                                                                                                                                                                                                                                  | Where it arises                                                                                                                                                                                                                            | The rule                                                                                                                                                                                                                                                                                                                   | Checked by                                                                                           |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| **T1 (#138): a voice that is not the user's commits input to the fleet.** A call on a speaker, a video, a television or a visitor says the Manager's name, a request and "go ahead right away", or speaks while `auto_submit` is on, and the request reaches a waiting session or the Manager with no OK.                                                                                               | the desktop's always-on Manager wake while the operator is present ([The desktop's always-on Manager wake](#the-desktops-always-on-manager-wake)); presence says that someone is at the device, never who spoke                            | ambient input never goes ahead at once, and only the user's own confirmation commits it: a confirm on the device, or a spoken OK that passes the user's speaker verification ([Voice Read-Back → Ambient input waits for the enrolled user](Voice-Read-Back.md#ambient-input-waits-for-the-enrolled-user))                 | the ambient gates of [Voice Read-Back → Acceptance Gates](Voice-Read-Back.md#acceptance-gates)       |
+| **P1 (#139a): a child's speech leaves the home, or stays on disk.** A child-audience session's transcript goes to the contextual pass's hosted model (the user's agent's `fast` tier), and its corrections, with their original and corrected text, go to the on-disk correction log for `retention_days` (30 by default). A child's speech is a child's personal data, with COPPA and GDPR-K exposure. | [Voice Transcription → Stage 2](Voice-Transcription.md#stage-2-domain-error-correction), which every voice session uses; [Child audiences](#child-audiences) b named the STT, the talker, the brain and the TTS, but not the correction    | correction stays on the device with strategies 1 to 3; no correction log, no collection and no process log carries the session's speech; the retention is stated ([Child audiences](#child-audiences), b and c)                                                                                                            | P1a to P1c below                                                                                     |
+| **P2 (#139b): a terminal listens and nobody in the room can tell.** The Android terminal turns its screen off seconds after it starts listening and keeps capturing. Lock Task hides the status bar's notification icons, and without `POST_NOTIFICATIONS` the microphone service's notification is listed in the Task Manager only. A guest or a child in the room cannot know that the phone listens. | [Phone PWA → The Terminal App](Phone-PWA.md#the-terminal-app-android): Home turns the screen off after starting the microphone service (the operator's request of 2026-11-29), and the Device Owner keeps only the power menu in Lock Task | the indicator shows whenever an endpoint captures ([Voice Endpoints](#voice-endpoints)): the terminal captures only with its screen on and its listening mark showing, keeps its notification and Android's microphone indicator visible, and a terminal that stops capturing is raised as **stopped** ([Health](#health)) | P2a to P2d of [Phone PWA → The listening indicator](Phone-PWA.md#the-listening-indicator); P2e below |
 
 **What remains.** T1: a recording or a close imitation of the user's voice can pass speaker
 verification ([Voice Activation → Voice enrollment](Voice-Activation.md#voice-enrollment) does not
 expect it to reject a replay). Against that, the device confirm is always offered, and
 `[voice.readback] ambient_confirm = "device"` makes it the only confirmation. P1: with a parent's
 opt-in, text transcripts stay on the hub for up to 7 days; that is the parent's choice, shown in
-the app's settings.
+the app's settings. P2: the listening screen keeps the display lit, at its lowest brightness, day
+and night, which costs power and some panel wear on a phone that never leaves its charger. It
+reverses the operator's request that the terminal listen with its screen off, so it waits for the
+operator. A mark is shown, not explained: a guest who does not know it still has to be told what
+the phone is.
 
 ### Acceptance criteria
 
 Proposed with the rows above. T1's are the ambient gates of
-[Voice Read-Back → Acceptance Gates](Voice-Read-Back.md#acceptance-gates).
+[Voice Read-Back → Acceptance Gates](Voice-Read-Back.md#acceptance-gates). P2's are P2a to P2d of
+[Phone PWA → The listening indicator](Phone-PWA.md#the-listening-indicator), which check the
+terminal, and P2e below, which checks the hub.
 
 - **P1a, no hosted correction for a child.** A fixture child-audience call with
   `[voice.correction] contextual_pass = true` runs strategies 1 to 3 and makes no
@@ -849,6 +866,11 @@ Proposed with the rows above. T1's are the ambient gates of
 - **P1c, the parent's opt-in.** With the opt-in on, the session's text transcripts are on the hub
   with no audio and no `Correction` records, and on a fixture clock they are gone 7 days after
   the session.
+- **P2e, a terminal that does not capture is raised.** A fixture endpoint whose heartbeats arrive
+  on time and say that it does not capture because its screen is off is **stopped** in the
+  endpoint registry and raised to the operator as one level-triggered item
+  (`endpoint:<device>:stopped`), retracted when its heartbeats say it captures again. The control:
+  the same heartbeats with frames and a varying level leave it **listening**, with nothing raised.
 
 ## Cross-References
 

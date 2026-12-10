@@ -17,6 +17,13 @@ The findings of 2026-12-10 were answered in the specs as Proposed text:
   child-audience session corrects on the device with strategies 1 to 3, writes
   no correction log, collection record or process log of its speech, and its
   retention is stated (specs/Voice-Apps.md, "Child Audiences" b and c).
+* #139b (privacy): the Android terminal listened with its screen off and no
+  visible indicator. The amendment: an endpoint's indicator shows whenever it
+  captures; the terminal captures only while its screen is on and shows the
+  listening mark, keeps its notification and Android's microphone indicator
+  visible, and a terminal that stops capturing is raised to the operator
+  (specs/Phone-PWA.md, "The listening indicator"; specs/Voice-Apps.md, "Voice
+  Endpoints" and "Health").
 
 Each RULE names a spec, the text that must be in it and what that text stands
 for. Text is matched with its whitespace collapsed, so rewrapping a paragraph
@@ -343,6 +350,146 @@ RULES: tuple[Rule, ...] = (
         "the configuration says the correction log is never written for a child",
         regex=True,
     ),
+    # --- #139b: the terminal never listens without a visible indicator ---
+    Rule(
+        "P2.indicator-section",
+        PHONE,
+        "### The listening indicator",
+        "Phone PWA has the section the other specs link to (#the-listening-indicator)",
+    ),
+    Rule(
+        "P2.replaces-screen-off",
+        PHONE,
+        'replaces "The screen is off unless needed" and "The screen is used for" above, and '
+        '"keeping only the power menu" in what the Device Owner sets',
+        "the proposal names the approved screen-off text it replaces",
+    ),
+    Rule(
+        "P2.no-screen-off-listening",
+        PHONE,
+        "**No screen-off listening.** The service captures only while the display is on and Home "
+        "shows its listening mark.",
+        "the terminal captures only with the display on and the mark showing",
+    ),
+    Rule(
+        "P2.stops-within-a-second",
+        PHONE,
+        "the service stops capture within 1 s, clears its rolling buffer and holds no microphone",
+        "a display that goes off stops capture within 1 s, with nothing buffered",
+    ),
+    Rule(
+        "P2.heartbeat-says-why",
+        PHONE,
+        "the heartbeat says that the terminal does not listen because its screen is off, and the "
+        "hub raises it",
+        "a terminal that stops capturing says why, and the hub raises it",
+    ),
+    Rule(
+        "P2.self-test-waits",
+        PHONE,
+        "The self-test above does not count the time the screen is off: it never restarts a "
+        "pipeline that stopped for that reason",
+        "the self-test never restarts capture while the screen is off",
+    ),
+    Rule(
+        "P2.listening-screen",
+        PHONE,
+        "**The listening screen.** While it listens, Home keeps the screen on "
+        "(`FLAG_KEEP_SCREEN_ON`) at its lowest brightness",
+        "the screen stays on, dim, with the mark, while the terminal listens",
+    ),
+    Rule(
+        "P2.notification-permission",
+        PHONE,
+        "**The notification is visible.** The Device Owner grants the app `POST_NOTIFICATIONS` "
+        "(`setPermissionGrantState`)",
+        "the app holds POST_NOTIFICATIONS, so its notification is not hidden",
+    ),
+    Rule(
+        "P2.lock-task-features",
+        PHONE,
+        "(`LOCK_TASK_FEATURE_SYSTEM_INFO`, and `LOCK_TASK_FEATURE_NOTIFICATIONS`, which needs "
+        "`LOCK_TASK_FEATURE_HOME`;",
+        "Lock Task keeps the status bar's system and notification icons",
+    ),
+    Rule(
+        "P2.screen-used-for",
+        PHONE,
+        "**The screen is used for:** the listening mark, a pairing code",
+        "the listening mark is what the screen is for",
+    ),
+    Rule(
+        "P2.criterion-no-capture-screen-off",
+        PHONE,
+        "**P2a, no capture with the screen off.**",
+        "an acceptance criterion: no capture with the display off, with a display-on control",
+    ),
+    Rule(
+        "P2.criterion-recording-check",
+        PHONE,
+        "(`AudioManager.getActiveRecordingConfigurations()` is empty) within 1 s",
+        "the criterion reads the platform's active recordings, within 1 s",
+    ),
+    Rule(
+        "P2.criterion-mark",
+        PHONE,
+        "**P2b, the mark whenever capture runs.**",
+        "an acceptance criterion: every capturing sample shows the mark",
+    ),
+    Rule(
+        "P2.criterion-notification",
+        PHONE,
+        "**P2c, the notification is visible.**",
+        "an acceptance criterion: the notification and the microphone indicator show, per model",
+    ),
+    Rule(
+        "P2.criterion-policy",
+        PHONE,
+        'The mutation that restores "start the service, then turn the screen off" fails it.',
+        "the JVM policy test is proven by the mutation that restores screen-off listening",
+    ),
+    Rule(
+        "P2.apps-indicator-whenever-capturing",
+        APPS,
+        "The indicator shows whenever the endpoint captures, not only while its always-on switch "
+        "is on, and an endpoint that cannot show it does not capture: a device whose indicator is "
+        "its screen captures nothing while the screen is off",
+        "every endpoint's indicator shows whenever it captures",
+    ),
+    Rule(
+        "P2.apps-android-terminal",
+        APPS,
+        "So the terminal captures only while its screen is on and shows the listening mark, and "
+        "keeps that notification and Android's own microphone indicator visible",
+        "the Android device class captures only with the mark and a visible notification",
+    ),
+    Rule(
+        "P2.health-stopped",
+        APPS,
+        r"\| \*\*stopped\*\* \| it says in its heartbeat that it does not capture, and why: for "
+        r"example a terminal whose screen is off \| yes \(Proposed, #139b\) \|",
+        "an endpoint that does not capture is a raised state, not listening",
+        regex=True,
+    ),
+    Rule(
+        "P2.threat-row",
+        APPS,
+        "**P2 (#139b): a terminal listens and nobody in the room can tell.**",
+        "the threat table has the #139b row",
+    ),
+    Rule(
+        "P2.criteria-pointer",
+        APPS,
+        "P2's are P2a to P2d of [Phone PWA → The listening indicator]"
+        "(Phone-PWA.md#the-listening-indicator)",
+        "the acceptance criteria point to the terminal's checks",
+    ),
+    Rule(
+        "P2.criterion-raised",
+        APPS,
+        "**P2e, a terminal that does not capture is raised.**",
+        "an acceptance criterion: the hub raises a terminal that does not capture",
+    ),
 )
 
 
@@ -520,6 +667,104 @@ MUTATIONS: tuple[Mutation, ...] = (
         TRANSCRIPTION,
         '<a id="the-correction-log"></a>',
         "",
+    ),
+    Mutation(
+        "p2-listens-with-screen-off",
+        PHONE,
+        "**No screen-off listening.** The service captures only while the display is on",
+        "**Screen-off listening.** The service captures whether or not the display is on",
+    ),
+    Mutation(
+        "p2-capture-outlives-the-screen",
+        PHONE,
+        "the service stops capture within 1 s,",
+        "the service stops capture within 60 s,",
+    ),
+    Mutation(
+        "p2-buffer-kept",
+        PHONE,
+        "clears its rolling buffer and holds no microphone",
+        "keeps its rolling buffer",
+    ),
+    Mutation(
+        "p2-stop-not-raised",
+        PHONE,
+        "and the hub raises it",
+        "and the hub ignores it",
+    ),
+    Mutation(
+        "p2-self-test-restarts-capture",
+        PHONE,
+        "it never restarts a pipeline that stopped for that reason",
+        "it restarts a pipeline that stopped for that reason after 30 s",
+    ),
+    Mutation(
+        "p2-screen-off-kept",
+        PHONE,
+        'replaces "The screen is off unless needed"',
+        'adds to "The screen is off unless needed"',
+    ),
+    Mutation(
+        "p2-notification-permission-dropped",
+        PHONE,
+        "The Device Owner grants the app `POST_NOTIFICATIONS`",
+        "The app does without `POST_NOTIFICATIONS`",
+    ),
+    Mutation(
+        "p2-power-menu-only",
+        PHONE,
+        "(`LOCK_TASK_FEATURE_SYSTEM_INFO`, and `LOCK_TASK_FEATURE_NOTIFICATIONS`, which needs "
+        "`LOCK_TASK_FEATURE_HOME`;",
+        "(`LOCK_TASK_FEATURE_GLOBAL_ACTIONS` only;",
+    ),
+    Mutation(
+        "p2-criterion-eventually",
+        PHONE,
+        "(`AudioManager.getActiveRecordingConfigurations()` is empty) within 1 s",
+        "(`AudioManager.getActiveRecordingConfigurations()` is empty) eventually",
+    ),
+    Mutation(
+        "p2-policy-mutation-dropped",
+        PHONE,
+        'The mutation that restores "start the service, then turn the screen off" fails it.',
+        "",
+    ),
+    Mutation(
+        "p2-section-renamed",
+        PHONE,
+        "### The listening indicator",
+        "### Listening",
+    ),
+    Mutation(
+        "p2-indicator-only-while-switched-on",
+        APPS,
+        "The indicator shows whenever the endpoint captures, not only while its always-on switch "
+        "is on",
+        "The indicator shows while its always-on switch is on",
+    ),
+    Mutation(
+        "p2-screen-off-device-captures",
+        APPS,
+        "a device whose indicator is its screen captures nothing while the screen is off",
+        "a device whose indicator is its screen may capture while the screen is off",
+    ),
+    Mutation(
+        "p2-stopped-not-raised",
+        APPS,
+        "| yes (Proposed, #139b) |",
+        "| no (Proposed, #139b) |",
+    ),
+    Mutation(
+        "p2-threat-row-dropped",
+        APPS,
+        "**P2 (#139b): a terminal listens and nobody in the room can tell.**",
+        "",
+    ),
+    Mutation(
+        "p2-hub-criterion-dropped",
+        APPS,
+        "**P2e, a terminal that does not capture is raised.**",
+        "**P2e.**",
     ),
 )
 

@@ -1,14 +1,16 @@
 ---
 title: Phone PWA
 status: Draft
-last_updated: 2026-11-27
+last_updated: 2026-12-10
 ---
 
 # Phone PWA
 
-<!-- cspell:words WebAPK VAPID CallKit PushKit CallStyle geolocation beforeinstallprompt appinstalled -->
+<!-- cspell:words WebAPK VAPID CallKit PushKit CallStyle geolocation beforeinstallprompt appinstalled OLED dismissable Automator -->
 
 > **Status:** ☐ Planned. Plan: [Agent Harbor Phone](../milestones/2026-11-27-Agent-Harbor-Phone.milestones.org).
+> [The listening indicator](#the-listening-indicator) is Proposed (privacy finding #139b,
+> 2026-12-10) and not approved.
 
 _Approved 2026-11-27 by ZK (relayed by voice-mgr, from the phone proposal of the
 same day)._
@@ -294,6 +296,75 @@ _Approved 2026-12-07 by ZK (mobile-pwa, Phone-PWA design from the plan)._
   shorter than the 5 minutes after which the hub reports a terminal deaf
   ([Voice-Apps.md](Voice-Apps.md#voice-endpoints)), so the app tries its own restart before the
   operator is alerted.
+
+### The listening indicator
+
+**Proposed (for operator approval, 2026-12-10; replaces "The screen is off unless needed" and "The
+screen is used for" above, and "keeping only the power menu" in what the Device Owner sets):**
+privacy finding #139b. The terminal listens with its screen off and shows no indicator. Home
+turns the screen off seconds after it starts the microphone service, and Lock Task keeps only the
+power menu, which hides the status bar's notification icons. The app also does not hold
+`POST_NOTIFICATIONS`, and without it Android 13 and later list a foreground service's notification
+in the Task Manager only, not in the notification drawer. Nobody in the room can tell that the
+phone listens. [Voice Apps → Voice Endpoints](Voice-Apps.md#voice-endpoints) forbids that: a
+device with a screen shows a persistent listening mark, and no audio is captured without a visible
+indicator. So the terminal never listens without one:
+
+- **No screen-off listening.** The service captures only while the display is on and Home shows
+  its listening mark. When the display goes off anyway (the power button, a system timeout, Home
+  failing), the service stops capture within 1 s, clears its rolling buffer and holds no
+  microphone. It reads the display's state (`Display.getState()`), woken by an `ACTION_SCREEN_OFF`
+  receiver registered at run time, since a manifest cannot declare one. A wake shows Home, and
+  capture resumes with the mark showing. Meanwhile the heartbeat says that the terminal does not
+  listen because its screen is off, and the hub raises it
+  ([Voice Apps → Health](Voice-Apps.md#health)) rather than taking it for deaf or quiet. The
+  self-test above does not count the time the screen is off: it never restarts a pipeline that
+  stopped for that reason, since a restart would capture with the screen off.
+- **The listening screen.** While it listens, Home keeps the screen on (`FLAG_KEEP_SCREEN_ON`) at
+  its lowest brightness (`screenBrightness = BRIGHTNESS_OVERRIDE_OFF`), black but for the listening
+  mark: a microphone glyph and the word "Listening", which moves a little every minute so that an
+  OLED panel does not burn in. It is the nearest thing to a dark screen that still shows the mark.
+  `[voice.terminals] screen_off_secs` no longer applies while it listens. The phone stays on its
+  charger, as before.
+- **The notification is visible.** The Device Owner grants the app `POST_NOTIFICATIONS`
+  (`setPermissionGrantState`), and Lock Task keeps the status bar's system icons and notification
+  icons (`LOCK_TASK_FEATURE_SYSTEM_INFO`, and `LOCK_TASK_FEATURE_NOTIFICATIONS`, which needs
+  `LOCK_TASK_FEATURE_HOME`; Home is the app itself, so the Home button stays in it). Android's own
+  microphone indicator and the service's ongoing "Listening" notification then show above Home.
+  Posted by a device policy controller, the notification stays non-dismissable on Android 14.
+  Quick Settings stay disabled in Lock Task.
+- **The screen is used for:** the listening mark, a pairing code, an error the terminal cannot
+  report to the hub, and a deliberate wake.
+
+Sources: [`setLockTaskFeatures`](<https://developer.android.com/reference/android/app/admin/DevicePolicyManager#setLockTaskFeatures(android.content.ComponentName,%20int)>),
+[Lock task mode → Customize the UI](https://developer.android.com/work/dpc/dedicated-devices/lock-task-mode#customize-ui),
+[the notification permission's exemptions](https://developer.android.com/develop/ui/views/notifications/notification-permission#exemptions),
+[Android 14's non-dismissable notifications](https://developer.android.com/about/versions/14/behavior-changes-all#non-dismissable-notifications),
+[`ACTION_SCREEN_OFF`](https://developer.android.com/reference/android/content/Intent#ACTION_SCREEN_OFF),
+[keeping the screen on](https://developer.android.com/develop/background-work/background-tasks/awake/screen-on)
+and [privacy indicators](https://source.android.com/docs/core/permissions/privacy-indicators).
+That a device owner may grant `POST_NOTIFICATIONS` to itself, and that Android's microphone
+indicator shows in Lock Task, follow from those pages and the platform source but no page says
+them; P2c checks both on each phone model.
+
+**Acceptance criteria** (Proposed, #139b):
+
+- **P2a, no capture with the screen off.** On a phone or an emulator with the app as Device
+  Owner, turning the display off while the service listens leaves no active recording
+  (`AudioManager.getActiveRecordingConfigurations()` is empty) within 1 s, and the heartbeat says
+  why; turning it on with Home in front resumes capture. The control: with the display on,
+  capture runs throughout.
+- **P2b, the mark whenever capture runs.** Through a run that starts, wakes, sleeps and restarts
+  the service, every sample in which the service captures has the display on and Home in front
+  with its listening mark.
+- **P2c, the notification is visible.** On each phone model used as a terminal, after
+  provisioning: `POST_NOTIFICATIONS` is granted; the Lock Task features include system info,
+  notifications and Home; and while the service captures, its notification is among the active
+  notifications and both it and Android's microphone indicator show in the status bar (a UI
+  Automator check of the screen).
+- **P2d, the policy without a phone.** The terminal's policy, tested on the JVM, never turns the
+  screen off while capture is enabled and holds the three Lock Task features and the permission
+  grant. The mutation that restores "start the service, then turn the screen off" fails it.
 
 ## Cross-References
 
