@@ -312,6 +312,25 @@ describe('workspace index page', () => {
     expect(notice?.textContent).toMatch(/other files are not indexed, so no filter can find them/);
   });
 
+  it.fails('a_truncated_areq_list_counts_spec_files_not_areqs', async () => {
+    // The AREQ list is truncated when the workspace has more spec files than
+    // the index reads; its items are cards, several to a file, so their count
+    // is no number of files.
+    const api = standInWorkspaceIndexApi();
+    renderPage('areqs', undefined, 'ws-agent-harbor', undefined, {
+      ...api,
+      listAreqs: async id => ({ ...(await api.listAreqs(id)), truncated: true }),
+    });
+    const notice = await screen.findByTestId('workspace-index-truncated');
+    const cards = (await api.listAreqs('ws-agent-harbor')).items.length;
+    log(`cards: ${cards}`);
+    log(`notice: ${notice.textContent ?? ''}`);
+    expect(notice.textContent).toMatch(/spec files/);
+    expect(notice.textContent).not.toMatch(/AREQ files/);
+    expect(notice.textContent).not.toContain(cards.toLocaleString('en-US'));
+    expect(notice.textContent).toMatch(/not indexed, so no filter can find them/);
+  });
+
   it('an_untruncated_issue_list_shows_n_of_m_and_no_notice', async () => {
     renderPageWith(issueListAnswer(false));
     await waitFor(() => expect(rows().length).toBeGreaterThan(0));
