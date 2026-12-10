@@ -50,24 +50,19 @@ impl Drop for TestLog {
     }
 }
 
-/// `name` becomes the key and leaves the table; the other keys stay; the
-/// auth mode is the one `ah servers add` records for the same keys, unless
-/// the entry sets one in either spelling.
+/// `name` becomes the key and leaves the table; the other keys stay as they
+/// are, and no `auth_mode` is added: the catalog read infers one.
 #[test]
 fn legacy_entry_reads_as_the_keyed_table() {
     let mut log = TestLog::new("legacy_entry_reads_as_the_keyed_table");
     let cases = [
         (
             json!({"name": "a", "url": "https://a.example"}),
-            json!({"url": "https://a.example", "auth_mode": "header"}),
+            json!({"url": "https://a.example"}),
         ),
         (
             json!({"name": "a", "url": "https://a.example", "api-key-file": "/k"}),
-            json!({"url": "https://a.example", "api-key-file": "/k", "auth_mode": "api_key"}),
-        ),
-        (
-            json!({"name": "a", "url": "https://a.example", "api_key": "k"}),
-            json!({"url": "https://a.example", "api_key": "k", "auth_mode": "api_key"}),
+            json!({"url": "https://a.example", "api-key-file": "/k"}),
         ),
         (
             json!({"name": "a", "url": "https://a.example", "auth-mode": "oauth2"}),
@@ -86,6 +81,39 @@ fn legacy_entry_reads_as_the_keyed_table() {
         ));
         assert_eq!(name, "a");
         assert_eq!(serde_json::Value::Object(body), expected, "{entry}");
+    }
+}
+
+/// Any catalog entry, keyed or legacy, that sets no `auth_mode` reads as the
+/// mode `ah servers add` records for the same keys: `api_key` with an
+/// `api_key` or an `api_key_file` (either spelling), `header` otherwise. A
+/// mode the entry sets is kept.
+#[test]
+fn an_entry_without_an_auth_mode_reads_as_the_inferred_one() {
+    let mut log = TestLog::new("an_entry_without_an_auth_mode_reads_as_the_inferred_one");
+    for (keys, expected) in [
+        ("", ServerAuthMode::Header),
+        ("api_key = \"k\"\n", ServerAuthMode::ApiKey),
+        ("api-key = \"k\"\n", ServerAuthMode::ApiKey),
+        ("api_key_file = \"/k\"\n", ServerAuthMode::ApiKey),
+        ("api-key-file = \"/k\"\n", ServerAuthMode::ApiKey),
+        (
+            "auth_mode = \"oauth2\"\napi_key = \"k\"\n",
+            ServerAuthMode::Oauth2,
+        ),
+        (
+            "auth-mode = \"header\"\napi_key_file = \"/k\"\n",
+            ServerAuthMode::Header,
+        ),
+    ] {
+        for body in [
+            format!("[servers.a]\nurl = \"https://a.example\"\n{keys}"),
+            format!("[[server]]\nname = \"a\"\nurl = \"https://a.example\"\n{keys}"),
+        ] {
+            let catalog = parse_servers_catalog(&body).expect("parses");
+            log.record(format!("{body:?} -> {:?}", catalog["a"].auth_mode));
+            assert_eq!(catalog["a"].auth_mode, expected, "{body}");
+        }
     }
 }
 
@@ -131,7 +159,7 @@ fn a_document_moves_its_legacy_entries_into_the_catalog() {
     assert_eq!(
         document["servers"],
         json!({
-            "a": {"url": "https://a.example", "auth_mode": "header"},
+            "a": {"url": "https://a.example"},
             "b": {"url": "https://b.example", "auth_mode": "oauth2"},
         })
     );
@@ -150,7 +178,7 @@ fn a_document_moves_its_legacy_entries_into_the_catalog() {
     log.record(&only_legacy);
     assert_eq!(
         only_legacy,
-        json!({"servers": {"a": {"url": "https://a.example", "auth_mode": "header"}}})
+        json!({"servers": {"a": {"url": "https://a.example"}}})
     );
 }
 

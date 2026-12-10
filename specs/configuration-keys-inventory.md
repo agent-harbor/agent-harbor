@@ -912,7 +912,8 @@ runner's `--execution-epoch`, the daemon-to-runner hand-off of the launch fence'
 
 ### Server Configuration
 
-- `[[server]]` entries with name and url for remote server aliases
+- `[servers.<name>]` connected-server catalog entries (`url`, `fallback_urls`, `auth_mode`, `api_key`, `api_key_file`, `user_id`, `enabled`, `ca_cert_file`)
+- `[[server]]` legacy entries with name and url, read as `[servers.<name>]` entries
 
 ### REST Server TOML (ah-rest-server crate)
 

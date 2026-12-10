@@ -23,6 +23,16 @@ pub enum ServerAuthMode {
 }
 
 impl ServerAuthMode {
+    /// The mode of an entry that names none: `api_key` when it carries an API
+    /// key or a key file, `header` otherwise, as `ah servers add` records it.
+    pub fn inferred(carries_key: bool) -> Self {
+        if carries_key {
+            ServerAuthMode::ApiKey
+        } else {
+            ServerAuthMode::Header
+        }
+    }
+
     /// The stable TOML/string spelling of this auth mode.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -42,7 +52,13 @@ impl ServerAuthMode {
 /// `api_key_file`, `user_id`). The kebab-case spellings used by the rest of the
 /// configuration (`auth-mode`, `api-key`, `api-key-file`, `user-id`) are
 /// accepted as aliases, so a hand-written catalog in either style loads.
+///
+/// An entry that sets no `auth_mode` reads as [`ServerAuthMode::inferred`]
+/// (`specs/Configuration.md` § "Connected Server Catalog"): the default is
+/// applied when the catalog is read, never written into a configuration
+/// layer, so a layer that names no mode never overrides a lower layer's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(from = "ServerEntryWire")]
 pub struct ServerEntry {
     /// Base URL of the remote Agent Harbor server.
     pub url: String,
@@ -93,6 +109,43 @@ pub struct ServerEntry {
 
 fn default_true() -> bool {
     true
+}
+
+/// [`ServerEntry`] as it is written: the same keys and spellings, with
+/// `auth_mode` optional ([`ServerAuthMode::inferred`] fills it in).
+#[derive(Deserialize)]
+struct ServerEntryWire {
+    url: String,
+    #[serde(default)]
+    fallback_urls: Vec<String>,
+    #[serde(default, alias = "auth-mode")]
+    auth_mode: Option<ServerAuthMode>,
+    #[serde(default, alias = "api-key")]
+    api_key: Option<String>,
+    #[serde(default, alias = "api-key-file")]
+    api_key_file: Option<PathBuf>,
+    #[serde(default, alias = "user-id")]
+    user_id: Option<String>,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default, alias = "ca-cert-file")]
+    ca_cert_file: Option<PathBuf>,
+}
+
+impl From<ServerEntryWire> for ServerEntry {
+    fn from(wire: ServerEntryWire) -> Self {
+        let carries_key = wire.api_key.is_some() || wire.api_key_file.is_some();
+        ServerEntry {
+            url: wire.url,
+            fallback_urls: wire.fallback_urls,
+            auth_mode: wire.auth_mode.unwrap_or(ServerAuthMode::inferred(carries_key)),
+            api_key: wire.api_key,
+            api_key_file: wire.api_key_file,
+            user_id: wire.user_id,
+            enabled: wire.enabled,
+            ca_cert_file: wire.ca_cert_file,
+        }
+    }
 }
 
 impl ServerEntry {
@@ -401,11 +454,11 @@ pub const LEGACY_SERVER_ARRAY_KEY: &str = "server";
 /// no non-blank string `name`, or has no string `url`.
 ///
 /// `name` becomes the catalog key and every other key of the entry goes
-/// through unchanged, so a legacy entry may carry any catalog key. A legacy
-/// entry predates `auth_mode`; one that sets none gets the mode
-/// `ah servers add` records for the same keys (`api_key` when it carries an
-/// `api_key` or an `api_key_file`, in either spelling, `header` otherwise),
-/// so it reads as the entry `ah servers add <name> <url>` would have written.
+/// through unchanged, so a legacy entry may carry any catalog key. No
+/// `auth_mode` is added: one the entry does not set is inferred when the
+/// catalog is read ([`ServerAuthMode::inferred`]), so the aliased table
+/// merges with a lower layer's `[servers.<name>]` exactly as the same keys
+/// written as `[servers.<name>]` would.
 pub fn legacy_server_entry(
     entry: &serde_json::Value,
 ) -> Option<(String, serde_json::Map<String, serde_json::Value>)> {
@@ -417,17 +470,6 @@ pub fn legacy_server_entry(
     table.get("url")?.as_str()?;
     let mut body = table.clone();
     body.remove("name");
-    if !body.contains_key("auth_mode") && !body.contains_key("auth-mode") {
-        let carries_key = ["api_key", "api-key", "api_key_file", "api-key-file"]
-            .iter()
-            .any(|key| body.contains_key(*key));
-        let mode = if carries_key {
-            ServerAuthMode::ApiKey
-        } else {
-            ServerAuthMode::Header
-        };
-        body.insert("auth_mode".to_string(), mode.as_str().into());
-    }
     Some((name.to_string(), body))
 }
 

@@ -153,3 +153,53 @@ fn test_legacy_server_array_aliases_to_servers_catalog() {
         },
     );
 }
+
+/// A legacy entry merges with a lower layer's keyed entry of the same name
+/// exactly as `[servers.<name>]` with the same keys would: its URL wins, and
+/// the lower layer's `auth_mode`, key file and `enroll` stay, because the
+/// alias writes no `auth_mode` of its own into the layer.
+#[test]
+#[serial_test::serial(env)]
+fn a_legacy_entry_keeps_a_lower_layers_auth_mode() {
+    logged("a_legacy_entry_keeps_a_lower_layers_auth_mode", |log| {
+        let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let mut paths = user_only_paths(
+            tmp.path(),
+            "[[server]]\nname = \"corp\"\nurl = \"https://user.corp/api\"\n",
+        );
+        paths.system = tmp.path().join("system.toml");
+        std::fs::write(
+            &paths.system,
+            "[servers.corp]\nurl = \"https://system.corp/api\"\nauth_mode = \"api_key\"\n\
+             api_key_file = \"/run/secrets/corp.key\"\nenroll = true\n",
+        )
+        .map_err(|e| e.to_string())?;
+
+        let resolved = load_all(&paths, None).map_err(|e| format!("load_all: {e:#}"))?;
+        log.line(format!("layer_errors: {:?}", resolved.layer_errors));
+        log.line(format!("servers: {}", resolved.json["servers"]));
+        check(
+            resolved.layer_errors.is_empty(),
+            format!("both layers must load: {:?}", resolved.layer_errors),
+        )?;
+        let corp = &resolved.json["servers"]["corp"];
+        check(
+            corp["url"] == "https://user.corp/api",
+            format!("the user file's URL wins: {corp}"),
+        )?;
+        check(
+            corp["auth_mode"] == "api_key"
+                && corp["api_key_file"] == "/run/secrets/corp.key"
+                && corp["enroll"] == true,
+            format!("the system entry's auth_mode, key file and enroll stay: {corp}"),
+        )?;
+        let merged: ServersFile =
+            serde_json::from_value(serde_json::json!({ "servers": resolved.json["servers"] }))
+                .map_err(|e| format!("the merged [servers] catalog does not parse: {e}"))?;
+        check(
+            merged.servers["corp"].auth_mode == ServerAuthMode::ApiKey,
+            format!("{:?}", merged.servers["corp"]),
+        )?;
+        Ok(())
+    });
+}
