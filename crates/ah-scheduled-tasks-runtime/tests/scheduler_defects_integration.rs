@@ -13,6 +13,9 @@
 //!   notifying once, as a timed-out run does (`2026-10-11-a-scheduled-run-leaves-the-in-flight-states-at-dispatch`,
 //!   `2026-10-11-a-scheduled-runs-started-at-is-never-saved`,
 //!   `2026-10-11-scheduled-run-failures-are-neither-classified-nor-notified`);
+//! - a run a cancel ended keeps its state, and the schedule's last run state,
+//!   when its task then fails
+//!   (`2026-11-13-a-scheduled-run-ended-by-a-cancel-still-records-its-tasks-failed-as-the-schedules-last-run-state`);
 //! - a task paused until an instant resumes then, without a catch-up
 //!   (`2026-10-11-a-paused-scheduled-task-never-resumes-at-paused-until`);
 //! - the history reaper runs at startup and daily on the Runner's clock
@@ -474,6 +477,135 @@ async fn a_timed_out_run_fails_and_notifies() {
 
     let _ = handle.shutdown_tx.send(());
     let _ = tokio::time::timeout(StdDuration::from_secs(2), join).await;
+}
+
+/// A dispatcher whose [`FireDispatcher::task_outcome`] first cancels the run
+/// it is asked about, exactly as `manager.scheduled_task.cancel_run` does
+/// (`update_run_state(.., Cancelled, ..)`), and then reports the run's task
+/// `Failed`. It makes deterministic the race that
+/// `Runner::track_running_runs` must lose gracefully: the run was listed
+/// `Running`, and a cancel ended it before the task's outcome was written.
+struct CancelledWhileReadingOutcome {
+    pool: sqlx::AnyPool,
+    run_id: String,
+    /// The run id of each `notify_failure` call.
+    notified: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl FireDispatcher for CancelledWhileReadingOutcome {
+    async fn dispatch(
+        &self,
+        _task: &ScheduledTask,
+        _run: &ScheduledTaskRun,
+    ) -> Result<DispatchOutcome, DispatchError> {
+        Err(DispatchError::Rejected(
+            "this test dispatches nothing".into(),
+        ))
+    }
+
+    async fn task_outcome(
+        &self,
+        org_id: &str,
+        _task_id: &str,
+    ) -> Result<Option<TargetTaskOutcome>, DispatchError> {
+        ScheduledTasksStore::new(&self.pool)
+            .update_run_state(org_id, &self.run_id, RunState::Cancelled, Some(t0()), None)
+            .await
+            .expect("cancel the run");
+        Ok(Some(TargetTaskOutcome::Failed {
+            detail: "downstream task task-1: 1 of 1 session(s) interrupted".into(),
+        }))
+    }
+
+    async fn notify_failure(
+        &self,
+        _task: &ScheduledTask,
+        run: &ScheduledTaskRun,
+        _failure_reason: Option<&str>,
+        _error: &str,
+    ) {
+        self.notified.lock().unwrap().push(run.id.clone());
+    }
+}
+
+/// A run a cancel ended keeps its state when its task then reports `Failed`
+/// (an agent that exits mid-cancel ends its session `interrupted`): the run
+/// stays `Cancelled`, no `ScheduledTaskFailed` is published, and the
+/// schedule's `last_run_state` is not overwritten with `Failed`
+/// (`2026-11-13-a-scheduled-run-ended-by-a-cancel-still-records-its-tasks-failed-as-the-schedules-last-run-state`;
+/// `specs/Scheduled-Tasks.md` § "Run history").
+#[tokio::test]
+#[file_serial(scheduled_tasks_runtime)]
+async fn a_run_cancelled_before_its_task_fails_keeps_the_last_run_state() {
+    let (db, _dir) = fresh_db().await;
+    let store = ScheduledTasksStore::new(db.pool());
+    let fire_at = t0();
+    let task = ScheduledTask {
+        notify_on_failure: true,
+        ..every_minute_task("cancelled", None)
+    };
+    store.create_task(&task).await.unwrap();
+    // The fire as the Runner records it at dispatch: in flight on task-1.
+    let run = ScheduledTaskRun {
+        id: Uuid::now_v7().to_string(),
+        scheduled_task_id: task.id.clone(),
+        org_id: TENANT.to_string(),
+        fire_at,
+        started_at: Some(fire_at),
+        ended_at: None,
+        state: RunState::Running,
+        target_session_id: None,
+        target_task_id: Some("task-1".to_string()),
+        error: None,
+        skipped_reason: None,
+        failure_reason: None,
+        metadata_json: None,
+        created_at: fire_at,
+    };
+    store.create_run(&run).await.unwrap();
+    store
+        .record_fire(&task, fire_at, RunState::Running, None, fire_at)
+        .await
+        .unwrap();
+    let before = store.get_task(TENANT, &task.id).await.unwrap().unwrap();
+    assert_eq!(before.last_fire_at, Some(fire_at));
+    assert_eq!(before.last_run_state, Some(RunState::Running));
+
+    let notified = Arc::new(Mutex::new(Vec::new()));
+    let dispatcher = CancelledWhileReadingOutcome {
+        pool: db.pool().clone(),
+        run_id: run.id.clone(),
+        notified: notified.clone(),
+    };
+    let (runner, _handle) = Runner::new(
+        db.pool().clone(),
+        StubClock::new(fire_at + ChronoDuration::seconds(30)),
+        dispatcher,
+        config(),
+    );
+
+    let ended = runner.track_running_runs().await;
+
+    let after_run = run_of(&store, &run.id).await;
+    assert_eq!(after_run.state, RunState::Cancelled, "{after_run:?}");
+    assert_eq!(
+        after_run.error, None,
+        "the cancel's row was rewritten: {after_run:?}"
+    );
+    assert!(
+        notified.lock().unwrap().is_empty(),
+        "a cancelled run published ScheduledTaskFailed"
+    );
+    let after = store.get_task(TENANT, &task.id).await.unwrap().unwrap();
+    assert_eq!(
+        after.last_run_state, before.last_run_state,
+        "the schedule recorded the task's Failed for a run a cancel ended"
+    );
+    assert_eq!(
+        ended, 0,
+        "a run the cancel ended was counted as ended by its task"
+    );
 }
 
 /// A task paused until an instant is resumed when the instant passes —

@@ -608,13 +608,19 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
     /// End a `Running` run `Failed` with `error` and `failure_reason`, and
     /// publish the `ScheduledTaskFailed` notification when `task` opted in
     /// (`notify_on_failure`).
+    ///
+    /// Returns whether this call ended the run: `false` when a `Replace`, a
+    /// cancel or the timeout watcher ended it first (its state stands, and
+    /// nothing is published) or when the `Failed` state could not be
+    /// written. A caller that records the run's outcome elsewhere, such as
+    /// the schedule's `last_run_state`, must do so only on `true`.
     async fn fail_run(
         &self,
         task: &ScheduledTask,
         run: &ScheduledTaskRun,
         failure_reason: Option<&str>,
         error: &str,
-    ) {
+    ) -> bool {
         let tag = self.log_tag().to_string();
         let store = ScheduledTasksStore::new(&self.pool);
         match store
@@ -632,10 +638,12 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
                 if task.notify_on_failure {
                     self.dispatcher.notify_failure(task, run, failure_reason, error).await;
                 }
+                true
             }
-            Ok(false) => {}
+            Ok(false) => false,
             Err(e) => {
                 warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, run_id = %run.id, error = %e, "failed to write Failed state");
+                false
             }
         }
     }
@@ -868,11 +876,18 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
                     continue;
                 }
             };
+            // Every arm ends the run only while it is still `Running`: a run
+            // a `Replace`, a cancel or the timeout watcher ended between the
+            // listing above and this write keeps its state, and the schedule's
+            // `last_run_state` is left as that ending recorded it
+            // (`specs/Scheduled-Tasks.md` § "Run history").
             let state = match &outcome {
                 TargetTaskOutcome::Succeeded => RunState::Succeeded,
                 TargetTaskOutcome::Cancelled => RunState::Cancelled,
                 TargetTaskOutcome::Failed { detail } => {
-                    self.fail_run(&task, &run, None, detail).await;
+                    if !self.fail_run(&task, &run, None, detail).await {
+                        continue;
+                    }
                     RunState::Failed
                 }
             };
