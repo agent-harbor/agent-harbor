@@ -15,10 +15,10 @@ Classes: OK, DIFFERS, MISSING, UNSPECIFIED, CONTRADICTS.
 | Output-Modes.md | 54 | audited |
 | One-Shot-LLM-Calls.md | 369 | audited |
 | Notification-Routing.md | 1809 | audited (sub-agent, Opus) |
-| One-Click-Cloud-Launchers.md | 1318 | pending |
+| One-Click-Cloud-Launchers.md | 1318 | audited (sub-agent, Opus) |
 | OpenTelemetry-Observability-Export.md | 1322 | pending |
 | Native-Session-Migration.md | 840 | pending |
-| Named-Starting-Points.md | 496 | pending |
+| Named-Starting-Points.md | 496 | audited (sub-agent, Opus) |
 | Organizational-Context.md | 749 | pending |
 | Organizations-and-Teams.md | 559 | pending |
 | Negotiated-Access-Standard.md | 593 | pending |
@@ -134,3 +134,83 @@ Implementation: `crates/ah-notification-routing`, `crates/ah-rest-server/src/not
   - `…-notification-routing-relies-on-a-presence-tracker…` (HubPresenceTracker)
 - Could not check: timing (retraction within 1 s), live Telegram/Slack, push crypto correctness,
   the WebUI and PWA clients, and the hosted boot path.
+
+## Named-Starting-Points.md
+
+Implementation: `crates/ah-named-starting-points`, `crates/ah-config-types`,
+`crates/ah-cli/src/starting_points.rs`, `crates/ah-rest-server/src/{handlers/named_starting_points,named_starting_point_maintenance,admission}.rs`,
+`crates/ah-cache-algebra`.
+
+- OK:
+  - every refusal code (`two-sources`, `empty-selection`, `path-outside-repository`,
+    `enforced-path-isolation`, `unknown-materializer`, `unknown-cache-mode`,
+    `invalid-cache-backend`, `invalid-tracked-ref`), the name and `ws_` rules, and the JSON Schema;
+  - a cross-workspace definition is refused;
+  - layer precedence (whole definitions, never merged) and trust tiers;
+  - the content digest, resolution, the focus report and the staleness stamp, with a bounded,
+    redacted ls-remote and `RecordedRefHeads`;
+  - the CLI `list/show/resolve` and the three REST GET routes (team-scoped, 409 when unresolved);
+  - preparation (untrusted recipe and backend mismatch refused) and the maintenance defaults and
+    backoff;
+  - the NSP-AREQ12 admission diagnostics (`session-accounts-undetermined`,
+    `reported-accounts-not-held`, `session-history-undetermined`, …) and the sub-session refusal;
+  - the contraction display, the cache-algebra conformance names, and the delivery SSH pinning.
+- MISSING (medium): the server never reads the workspace file's definitions →
+  `issues/2026-12-10-the-server-never-reads-starting-point-definitions-from-the-enrolled-workspace-file.org`
+- CONTRADICTS (low): CLI local resolution vs REST only →
+  `issues/2026-12-10-named-starting-points-md-says-the-cli-resolves-starting-points-locally-and-also-that-it-reads-only-through-rest.org`
+- DIFFERS (low): a structural error names no field →
+  `issues/2026-12-10-a-structural-error-in-a-starting-point-definition-names-no-field.org`
+- Already recorded: a `paths` launch is admitted and then fails at dispatch →
+  `issues/2026-11-21-a-launch-from-a-path-subset-starting-point-is-admitted-and-then-refused-at-dispatch.org`
+- Could not check in depth: the cache backends' algebraic laws (NSP2), the Reprobuild backend and
+  delivery layout (NSP7/8), crash-recovery abort points, the sparse-cone view (NSP6), AWS delivery
+  (NSP10), and the sealing of contraction records.
+
+## One-Click-Cloud-Launchers.md
+
+Implementation: `packaging/cloud-launchers/`, `crates/ah-cloud-bootstrap`,
+`crates/ah-cli/src/server/{hub_selection,bootstrap_token}.rs`, `nix/nixos-modules/ah-fleet-hub.nix`,
+`nix/ah-oss-hub-appliance.nix`, `.github/workflows/cloud-launcher-release.yml`, `release/`.
+
+- OK:
+  - the runtime selector (grammar, mode precedence, custom-file checks, memory floor, atomic
+    record, drift, `--reset`);
+  - unit gating and ordering;
+  - ACME through lego (timers, renew window, placeholder certificate) and the internal CA;
+  - `ah server status`;
+  - the volume layout and SQLite/pgBackRest backups;
+  - single-owner PostgreSQL;
+  - the bootstrap token format, claim and redeem endpoint;
+  - `/healthz` and the container form;
+  - the per-provider template details (IMDSv2, encryption, retention, devices, firewall);
+  - the release pipeline's permissions;
+  - one image per architecture;
+  - the §8 VM-test coverage.
+- MISSING (medium):
+  - recovery onto a retained volume (milestone M8 planned; the spec and guide present it as
+    available) →
+    `issues/2026-12-10-the-cloud-launcher-guide-and-spec-describe-recovery-onto-a-retained-volume-that-no-launcher-supports.org`
+  - the DigitalOcean image runs no hub →
+    `issues/2026-12-10-the-digitalocean-marketplace-image-installs-no-hub-units.org`
+- DIFFERS (medium): the templates accept TLS inputs the selector refuses →
+  `issues/2026-12-10-cloud-launcher-templates-create-an-instance-for-tls-inputs-the-boot-time-selector-refuses.org`
+- DIFFERS (low):
+  - the OCI deploy link is listed →
+    `issues/2026-12-10-the-readme-and-guide-link-deploy-to-oracle-cloud-though-the-oci-launcher-is-to-stay-unlisted.org`
+  - the spec says server status is not implemented →
+    `issues/2026-12-10-one-click-cloud-launchers-md-still-says-the-server-status-endpoint-is-not-implemented.org`
+  - the `acme/` owner →
+    `issues/2026-12-10-the-hub-acme-directory-is-owned-by-the-hub-account-not-the-tls-front.org`
+  - the root volume size →
+    `issues/2026-12-10-cloud-launchers-provision-a-30-or-50-gib-root-volume-where-the-spec-says-20-gib.org`
+- MISSING (low): the NoEcho bootstrap pre-seed →
+  `issues/2026-12-10-no-cloud-launcher-can-pre-seed-the-bootstrap-secret-through-a-noecho-parameter.org`
+- CONTRADICTS (low): "selection unit still not implemented" →
+  `issues/2026-12-10-one-click-cloud-launchers-md-says-the-hub-selection-unit-is-still-not-implemented.org`
+- UNSPECIFIED (no issue filed): custom TLS mode requires a PKCS#8 key and refuses PKCS#1 and SEC1
+  keys (`hub_selection.rs:708-716`); the arm64 image leg runs on the GitHub-hosted
+  `ubuntu-24.04-arm` when `CI_RUNNER_MODE=github-hosted` (`cloud-launcher-release.yml:145`).
+- Already recorded: the `ubuntu` vs `admin` SSH user in the spec (milestones/…:552, item 5).
+- Could not check: builds and VM tests, `terraform validate`, `bicep build`, real cloud behaviour,
+  nginx proxying, the `eph-linux-arm64` runner facts.
