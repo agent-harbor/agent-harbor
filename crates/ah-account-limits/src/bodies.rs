@@ -3816,7 +3816,8 @@ mod tests {
         let body = anthropic_body_with("cedar_ember", grant(true, 2));
         let reading = read(&body);
         assert!(reading.field_drifts.is_empty());
-        assert_eq!(reading.windows.len(), base.len() + 1);
+        // The banked-reset row and the banked-expiry row (CLD-M10).
+        assert_eq!(reading.windows.len(), base.len() + 2);
         let row = window(&reading.windows, WindowKind::Credits, RESET_CREDITS_SCOPE);
         assert_eq!(row.limit_value, Some(2.0));
         assert_eq!(row.label.as_deref(), Some("five_hour,seven_day"));
@@ -4009,7 +4010,13 @@ mod tests {
         );
         let reading = read(&reshaped);
         assert_eq!(reading.field_drifts.len(), 1);
-        assert!(reading.windows.iter().all(|w| w.window_kind != WindowKind::Credits));
+        assert!(
+            reading
+                .windows
+                .iter()
+                .all(|w| w.scope != RESET_CREDITS_SCOPE && w.scope != RESET_CREDITS_EXPIRY_SCOPE),
+            "a drifted member gives no banked rows"
+        );
     }
 
     /// The body and the headers of one Codex account name the same windows,

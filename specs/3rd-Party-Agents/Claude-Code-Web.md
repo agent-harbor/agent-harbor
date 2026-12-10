@@ -609,7 +609,7 @@ The first `--repo` is the session's repository; the others get patch bundles thr
 
 ### Depletion policy (CLD-AREQ10)
 
-`ah_claude_cloud::depletion::choose_account(accounts, now_ms, policy)` is a pure function. Each input names an account and carries whether it has a passing preflight no older than the maximum age, whether it is **waiting on its limit**, and its reading. It answers one of:
+`ah_claude_cloud::depletion::choose_account(accounts, now_ms, policy)` is a pure function. Each input names an account and carries whether it has a passing preflight no older than the maximum age, whether it is **waiting on its limit**, its reading, its floor, its running sessions and their cap, and when its soonest banked reset expires (§ Design: banked resets, "Depletion policy with grants"). It answers one of:
 
 - `Chosen(account)`: the account to drain;
 - `Refresh(accounts)`: the usable accounts whose reading is missing, stale or rolled over; the caller probes each and asks again;
@@ -618,11 +618,12 @@ The first `--repo` is the session's repository; the others get patch bundles thr
 The rules, in order:
 
 1. **Usable**: a passing, fresh preflight and not waiting on its limit.
-2. **Fresh readings**: if any usable account's reading is missing, older than 15 minutes, lacks a window, or has a window whose `resetsAt` passed, the answer is `Refresh` for those accounts (sorted). A stale reading is never assumed.
-3. **Headroom**: of the usable accounts, those whose `five_hour` and `seven_day` windows both have headroom above `headroom-floor`.
-4. **Order**: the soonest `seven_day.resetsAt`; a tie is broken by the lower `seven_day` utilization, then the lower `five_hour` utilization, then the label.
+2. **Under its cap**: fewer running sessions than the account's cap (`AtCap` otherwise).
+3. **Fresh readings**: if any usable account under its cap has a reading that is missing, older than 15 minutes, lacks a window, or has a window whose `resetsAt` passed, the answer is `Refresh` for those accounts (sorted). A stale reading is never assumed.
+4. **Headroom**: of those accounts, the ones whose `five_hour` and `seven_day` windows both have headroom above `headroom-floor`; an account draining a banked reset that expires within the drain horizon has a floor of 0.
+5. **Order**: accounts draining a banked reset first, the soonest expiry first; then the soonest `seven_day.resetsAt`; a tie is broken by the lower `seven_day` utilization, then the lower `five_hour` utilization, then the label.
 
-So the launcher keeps choosing the same account until one of its windows reaches the floor, and then moves to the next reset.
+So the launcher fills the accounts whose banked resets expire soonest up to their caps and then spills to the next account, and keeps an account busy until one of its windows reaches the floor (its limit, for an account draining a grant).
 
 An account is **waiting on its limit** when its reading has a window whose `status` is `rejected` and whose `resetsAt` has not passed, or when the registry holds a session of the account in `waiting-limit` observed at or after that reading.
 
@@ -649,6 +650,85 @@ Preflight results and usage readings go through the registry of CLD-M2 (decision
 | ---- | ---------------------------------------------------------------- |
 | 12   | `preflight_failed`: at least one account failed a check          |
 | 13   | `launch_refused`: a gate refused the launch (`refusal` names it) |
+
+## Design: banked resets (CLD-M10, CLD-M11)
+
+How CLD-AREQ10 (as amended on 2026-12-10) and CLD-AREQ17 are built. The CLD-M10/M11 driver wrote this section on 2026-12-10. A point it does not settle is marked **open**, and the answer goes to `cloud-mgr`.
+
+### The two calls
+
+Both were read from the Claude Code 2.1.322 bundle (2026-12-10; the bundle's `cedar_ember` client module). Neither has been sent by Agent Harbor yet: the live checks `live_usage_request_variants_compared` and `live_first_claim` confirm them.
+
+| Call            | Shape                                                                                                                                                                                                                                                                        | Answer                                                                                                                                                                                                                                                          |
+| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Read the grants | `GET /api/oauth/usage?cedar_ember=1&skip_spend=1` (Claude Code sends `?at_wall=1&skip_spend=1` at a limit), `Authorization: Bearer <access token>`, `anthropic-beta: oauth-2025-04-20`. Claude Code refuses it without `user:profile` (`no_profile_scope`), and so does `ah` | the usage body; its `cedar_ember` member is `{eligible, at_limit?, grants: [{id, type, resets_left, resets_total, usable_now, use_requires_limit (default true), clears: [<window>], ends_at, paused?, …}], next_grant_id, weekly_resets_at?, cooldown_until?}` |
+| Claim one reset | `POST /api/organizations/<org>/reset_rate_limits` with `{"program": "cedar_ember", "grant_id", "request_id"}`, 25-second timeout. The bundle refuses a grant id outside `^[a-z0-9_-]{1,40}$` and a request id outside `^[A-Za-z0-9_-]{1,64}$`                                | `{result, reason?, resets_left?, cleared?, weekly_resets_at?, cooldown_until?}`; `result` is `reset`, `already_used`, `not_limited`, `cooldown`, `ineligible` or `unavailable`, and the bundle reads any other value as `unavailable`                           |
+
+**`weekly_resets_at` and `cooldown_until`.** The bundle's answer schema accepts both members, but its claim function returns only `weekly_resets_at` (with `result`, `reason`, `resets_left` and `cleared`); `cooldown_until` is read from the usage body's `cedar_ember` instead. `ah` keeps both from the answer when present. The measured cooldown (about 2 minutes) came from the usage page, not from a claim answer.
+
+**The host.** The bundle sends both through its OAuth API client. `ah` sends them to `https://api.anthropic.com` (the cloud-session client's base, `AH_CLAUDE_CLOUD_BASE_URL` overrides it) with the full login's bearer token. The claims made on 2026-12-10 went through claude.ai's web route instead (`POST https://claude.ai/api/organizations/<org>/reset_rate_limits` from the usage page, answered 200, and the page reads `https://claude.ai/api/organizations/<org>/usage?cedar_ember=1&skip_spend=1`). **Open:** whether `api.anthropic.com` accepts the bearer route; `live_first_claim` decides, and if it does not, the claim moves to the web route of CLD-AREQ12 behind the same transport.
+
+**What the live claims showed** (CLD-AREQ17's measurement, three claims on m1-mini): every grant had `use_requires_limit: false`; a claim zeroes the cleared window without moving its `resets_at`, `resets_left` drops by one, `next_grant_id` becomes null and a cooldown of about 2 minutes follows, during which other grants read `usable_now: false`.
+
+### Readings (CLD-M10)
+
+`ah cloud resets read [--account A …] [--read cedar_ember|at_wall|plain]` reads each account (every configured account by default) with its full login, through `AccountLogins` (the `<label>-cloud` accounts of CLD-AREQ14), and:
+
+1. parses the body with the account-limits parser (`ah_account_limits::read_usage_reading` and `parse_anthropic_limit_resets`). Every grant is kept as a `ClaudeResetGrant`: `id`, `type` (one of `session`, `weekly`, `full`, else none), `resets_left`, `ends_at`, `clears` (known window names only), `usable_now`, `use_requires_limit` (absent reads `true`) and `paused`. The id is kept only for the claim: no window, log line or `Debug` output carries it;
+2. records the account's `five_hour` and `seven_day` windows as a usage reading of the registry (§ Usage readings), source `oauth-usage:<variant>`; a window at 99 % or more, or `rejected`, is recorded `rejected`. This is a third source of readings beside the sessions' `rate_limit_event`s and `ah account-limits`, and it needs no probe session;
+3. records the body's windows in `ah account-limits` under the account's `limits-account` (Account-Limits-Dashboard.md § Banked resets): the banked-reset row and the **banked-expiry row** (`reset_credits_expiry`: every banked reset, and when the soonest expires);
+4. prints each grant (`--json`: the windows, `banked`, `expires_at_ms`, `at_limit`, `cooldown_until_ms` and the grants without their ids).
+
+A member whose shape changed is a drift of that member alone: the windows are still recorded, and the command names the drift.
+
+### Depletion policy with grants (CLD-AREQ10 as amended)
+
+`choose_account(accounts, now_ms, policy)` (§ Depletion policy) gains three inputs per account and one setting:
+
+- `grant_expires_at_ms`: when the account's soonest banked reset expires, from its banked-expiry row in `ah account-limits` (a row that counts at least one reset, with its expiry ahead);
+- `running_sessions`: the account's sessions this device's registry holds as `running`, `waiting-approval` or `waiting-github`;
+- `max_running`: `cloud.accounts.<label>.max-running`, else `cloud.launch.max-running-per-account` (default 4);
+- `policy.drain_horizon_ms`: `cloud.launch.drain-horizon` (default `24h`).
+
+The rules, in order: **usable** (a fresh passing preflight, not waiting on its limit); **under its cap** (`running_sessions < max_running`, else `AtCap`; a capped account's stale reading asks no refresh); **fresh readings**; **headroom**; **order**. An account is **draining a grant** when its soonest expiry is ahead and within the horizon. Such an account is ordered first, the soonest expiry first, and its floor is 0: it is drained into its limit, where CLD-AREQ17 can claim. The other accounts follow in the CLD-M3 order (the soonest `seven_day.resetsAt`, then the lower weekly and five-hour utilization, then the label). Because a launch counts as running on the account the policy chose, successive launches fill the expiring accounts up to their caps and then spill to the next account, so several accounts drain at once.
+
+**Open:** the running count is this device's view of the registry. Two launch hosts each see their own launches until a watch pass updates the shared records; the overshoot is bounded as in § Records in the registry, "Cross-host overshoot".
+
+### Claims (CLD-M11)
+
+The claim lives in credentials (`ah_credentials::claude_reset_claim`) and is triggered only by `ah cloud`.
+
+**The gate** (`claim_gate`, a pure function; the first failing condition is the recorded skip reason and nothing is sent):
+
+| #   | Condition (CLD-AREQ17)                                                                                                | Skip reason       |
+| --- | --------------------------------------------------------------------------------------------------------------------- | ----------------- |
+| 1   | cloud work is queued (the caller's queue depth is at least 1)                                                         | `no_queued_work`  |
+| 2   | cloud sessions can be started: the account's newest preflight passed within `cloud.launch.preflight-max-age`          | `cannot_launch`   |
+| 3   | a window of the account is at its limit: `rejected`, or utilization at least 0.99 (the live claim script's threshold) | `not_at_limit`    |
+| 4   | such a window would not reset by itself within 4 hours (its `resets_at` more than 4 hours away, or unknown)           | `resets_soon`     |
+| 5   | a grant clears that window and is claimable: resets left, `usable_now`, not paused, `ends_at` ahead                   | `no_usable_grant` |
+
+Of several claimable grants the one that expires first is claimed. The gate decides from a **claim-time reading** made just before (`ah cloud resets read`'s request), never from a stored one. `use_requires_limit` does not relax condition 3: the operator's rule requires the limit for every claim.
+
+**The claim log.** Table `claude_reset_claims` (migration `20261210000100_claude_reset_claims`, both backends; served by no route): one row per claim with the `request_id`, account, grant id, kind and expiry, trigger (`launcher`, `supervisor`, `operator`), queue depth, the limited window and its natural reset, the host, the state, the number of sends and the answer (`result`, `reason`, `resets_left`, `cleared`, a one-line `detail`). A partial unique index admits one `open` or `unknown` claim per account.
+
+**The state machine** (the `pool_claim.rs` pattern):
+
+1. **Reserve.** A row with a fresh v4 UUID as `request_id` is committed as `open` before anything is sent. An account with an `open` claim is refused `claim_already_open`; one with an `unknown` claim is refused `account_frozen`.
+2. **Send.** The login's holder sends the request under the held-login lock (`ah_credentials::storage::lock_login_file` on `<config dir>/.credentials.json`, the lock every refresh of that login takes), at most 3 times, 5 seconds apart, always with the same id. A send is retried only when its outcome is unknown; the provider answers a replayed id `already_used`.
+3. **Settle.** A known `result` settles the row with the answer. An HTTP refusal (a 4xx other than 408 and 429, or a send that never left the host) settles it as `refused`: nothing was spent. A timeout, transport error, 408, 429 or 5xx is unknown; when every send is unknown, or an answer carries a `result` the bundle does not know, the row becomes `unknown` and the account is **frozen**: no claim of it until `ah cloud resets clear --account A --detail "<what the operator found>"`.
+
+**Audit.** Each step is an event on the tracing target `ah_audit::claude_reset_claim`: `reset_claim_skipped` (with the skip reason), `reset_claim_submitted`, `reset_claim_outcome`, `reset_claim_unknown`, `reset_claim_frozen`, `reset_claim_cleared`. Events name the account, the grant's kind and expiry, the trigger, the queue depth, the window and its natural reset, and the first 8 characters of the request id. No token, body or provider text is logged.
+
+**Triggers.**
+
+- `ah cloud launch --account auto`: when the policy answers `NoneUsable` and an account is excluded as waiting on its limit, the launcher runs the claim (trigger `launcher`, queue depth `--queue-depth`, default 1, this launch included) for each such account, then asks the policy once more. A claim answered `reset` is followed by a fresh reading of the account, so the cleared window is what the policy sees at the next ask.
+- `ah cloud resets claim-due --queued N` (trigger `supervisor`): the same decision for every configured account; CLD-M12's supervisor runs it with its queue's depth.
+- `ah cloud resets claim --account A --queued N` (trigger `operator`): one account. `--dry-run` prints the gate's decision and sends nothing.
+
+`ah cloud resets log [--account A] [--limit N]` prints the claim log. **Open:** the daily report of resets that expired unused (CLD-AREQ17's observation) needs the skipped decisions kept, not only logged; CLD-M12's supervisor owns it.
+
+**Exit codes added.** 15 `reset_not_claimed` (the gate or the log refused the claim, or the provider answered something other than `reset` or `already_used`); 16 `reset_claim_unknown` (the claim's outcome is unknown and the account is now frozen).
 
 ## Related documents
 

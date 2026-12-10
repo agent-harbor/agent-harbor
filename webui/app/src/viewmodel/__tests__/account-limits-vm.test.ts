@@ -85,6 +85,7 @@ import {
   refreshFailureMessage,
   refreshRefused,
   refreshRequested,
+  RESET_CREDITS_EXPIRY_SCOPE,
   RESET_CREDITS_SCOPE,
   type RefreshStates,
   serverNowMs,
@@ -2009,6 +2010,8 @@ describe('account-limits view model shows bankable resets apart from the meters 
       nextAvailableAtMs: null,
       window: null,
       label: '3 banked',
+      bankedCount: null,
+      expiresAtMs: null,
       confirmed: true,
       stale: false,
       age: '20m ago',
@@ -2045,6 +2048,36 @@ describe('account-limits view model shows bankable resets apart from the meters 
       UTC,
     ).bankableResets;
     expect(passed?.label).toBe('next: 11:59 (passed; not observed since)');
+  });
+
+  // AL-AREQ17 (CLD-M10): Claude's grants show every banked reset and the
+  // soonest expiry; an expiry row of an older body is not paired.
+  it('gives a Claude card with grants "<n> banked · expires <time>"', () => {
+    const expiry = (count: number, overrides: Partial<AccountLimitWindow> = {}) =>
+      bankedRow(count, {
+        scope: RESET_CREDITS_EXPIRY_SCOPE,
+        reset_at_ms: NOW + 3 * HOUR,
+        ...overrides,
+      });
+    const card = toAccountCardModel(
+      account('claude:work-a', {}, [window(), bankedRow(1), expiry(3)]),
+      NOW,
+      UTC,
+    );
+    expect(card.bankableResets?.label).toBe('3 banked · expires 15:00 · 1 usable');
+    expect(card.bankableResets?.bankedCount).toBe(3);
+    expect(card.bankableResets?.expiresAtMs).toBe(NOW + 3 * HOUR);
+    expect(card.meters.map(meter => meter.key)).toEqual(['rolling_5h:']);
+    const older = toAccountCardModel(
+      account('claude:work-a', {}, [
+        bankedRow(1),
+        expiry(3, { observed_at_ms: NOW - 30 * MINUTE }),
+      ]),
+      NOW,
+      UTC,
+    ).bankableResets;
+    expect(older?.label).toBe('1 available');
+    expect(older?.bankedCount).toBeNull();
   });
 
   it('marks a stale reading and falls back to the served field', () => {

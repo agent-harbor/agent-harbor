@@ -378,8 +378,8 @@
    Serves CLD-AREQ10 (as amended on 2026-12-10), CLD-AREQ17 and AL-AREQ17. Executor: =nixos-ci-bare-001:cld-resets@cloud-mgr=, workspace =~/ah/fixes/cld-resets=.
 
 *** Deliverables
-    - [ ] Grants read with the held full login (=/api/oauth/usage?cedar_ember=1&skip_spend=1=, =at_wall= at a limit), keeping =ends_at=, =clears=, =usable_now=, =use_requires_limit= and =type= per grant, served through account-limits.
-    - [ ] The depletion policy drains several accounts at once under a per-account cap, accounts with grants expiring within the drain horizon first.
+    - [X] Grants read with the held full login (=/api/oauth/usage?cedar_ember=1&skip_spend=1=, =at_wall= at a limit), keeping =ends_at=, =clears=, =usable_now=, =use_requires_limit= and =type= per grant, served through account-limits.
+    - [X] The depletion policy drains several accounts at once under a per-account cap, accounts with grants expiring within the drain horizon first.
 
 *** Verification
     - test_name: cedar_ember_grants_keep_expiry_and_count
@@ -405,8 +405,8 @@
    Serves CLD-AREQ17. Executor: =nixos-ci-bare-001:cld-resets@cloud-mgr=. Credentials-Management.md's banked-reset section is rewritten to the operator's rule.
 
 *** Deliverables
-    - [ ] The claim (=POST /api/organizations/{org}/reset_rate_limits=) sent by the login's holder under the held lock, with the request id persisted first, one open claim per account and the account frozen on an unknown outcome.
-    - [ ] Triggered by =ah cloud= only under CLD-AREQ17's constraint; every attempt and answer recorded.
+    - [X] The claim (=POST /api/organizations/{org}/reset_rate_limits=) sent by the login's holder under the held lock, with the request id persisted first, one open claim per account and the account frozen on an unknown outcome.
+    - [X] Triggered by =ah cloud= only under CLD-AREQ17's constraint; every attempt and answer recorded.
 
 *** Verification
     - test_name: claim_requires_queued_work_and_the_account_at_its_limit
