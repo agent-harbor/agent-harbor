@@ -39,9 +39,12 @@ export interface ArenaSideEnd {
 export interface ArenaBattleAnswers {
   responseA: string;
   responseB: string;
-  failureA?: ArenaSideEnd;
-  failureB?: ArenaSideEnd;
+  failureA?: ArenaSideFailure;
+  failureB?: ArenaSideFailure;
 }
+
+/** A side's end the services report: only the user cancels a battle. */
+export type ArenaSideFailure = ArenaSideEnd & { end: 'failed' | 'timed-out' };
 
 /** What a vote reveals: the two models and their rating changes. */
 export interface ArenaReveal {

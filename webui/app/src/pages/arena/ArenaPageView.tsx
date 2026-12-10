@@ -8,7 +8,7 @@
  * this same View (ARENA §8: no story-only copy of the page).
  */
 
-import { For, Show, type JSX } from 'solid-js';
+import { For, Show, createEffect, on, type JSX } from 'solid-js';
 import type {
   ArenaBattleResult,
   ArenaCategory,
@@ -104,6 +104,8 @@ function AnswerPane(props: {
   eloChange?: number | undefined;
   revealed: boolean;
   winner: boolean;
+  /** The battle waits for this side's answer. */
+  writing: boolean;
   /** The side did not complete: its reason in place of its answer (ARENA-7). */
   end?: ArenaSideEnd | undefined;
 }): JSX.Element {
@@ -124,7 +126,7 @@ function AnswerPane(props: {
             <EloDelta value={props.eloChange ?? 0} />
           </Show>
         </Show>
-        <Show when={!props.response && !props.end}>
+        <Show when={props.writing}>
           <span class="ml-auto text-xs text-secondary" role="status">
             Writing…
           </span>
@@ -141,16 +143,14 @@ function AnswerPane(props: {
           </p>
         )}
       </Show>
-      <Show
-        when={!props.end && props.response}
-        fallback={
-          <div class="space-y-2" aria-hidden="true">
-            <div class="h-4 w-3/4 animate-pulse rounded bg-surface-skeleton" />
-            <div class="h-4 w-full animate-pulse rounded bg-surface-skeleton" />
-            <div class="h-4 w-2/3 animate-pulse rounded bg-surface-skeleton" />
-          </div>
-        }
-      >
+      <Show when={props.writing}>
+        <div class="space-y-2" aria-hidden="true" data-skeleton="">
+          <div class="h-4 w-3/4 animate-pulse rounded bg-surface-skeleton" />
+          <div class="h-4 w-full animate-pulse rounded bg-surface-skeleton" />
+          <div class="h-4 w-2/3 animate-pulse rounded bg-surface-skeleton" />
+        </div>
+      </Show>
+      <Show when={!props.end && props.response}>
         <Markdown source={props.response} class="text-sm leading-relaxed text-primary" />
       </Show>
     </section>
@@ -163,6 +163,38 @@ export function ArenaPageView(props: ArenaPageViewProps): JSX.Element {
   const ended = () => props.battle.phase === 'ended';
   const cancelled = () =>
     props.battle.endA?.end === 'cancelled' || props.battle.endB?.end === 'cancelled';
+  const writing = (response: string) => props.battle.phase === 'streaming' && !response;
+  // What the page's status region announces when a battle ends with no vote.
+  const endedStatus = () => {
+    if (!ended()) return '';
+    const sides = [
+      props.battle.endA ? `Model A: ${props.battle.endA.reason}` : '',
+      props.battle.endB ? `Model B: ${props.battle.endB.reason}` : '',
+    ].filter(Boolean);
+    return [cancelled() ? 'Battle cancelled. No vote.' : 'This battle ended. No vote.', ...sides]
+      .join(' ')
+      .trim();
+  };
+  // The vote row's buttons leave with it: the focus moves to what replaced
+  // them (the ended row's first action, or Cancel battle after a retry), so a
+  // keyboard user is not dropped to the page.
+  let endedRow: HTMLDivElement | undefined;
+  let cancelButton: HTMLButtonElement | undefined;
+  createEffect(
+    on(
+      () => props.battle.phase,
+      (phase, was) => {
+        if (phase === was || typeof document === 'undefined') return;
+        queueMicrotask(() => {
+          const active = document.activeElement;
+          if (active && active !== document.body && active.isConnected) return;
+          if (phase === 'ended') endedRow?.querySelector<HTMLElement>('button')?.focus();
+          else if (phase === 'streaming' && was === 'ended') cancelButton?.focus();
+        });
+      },
+      { defer: true },
+    ),
+  );
   return (
     <div class="flex h-full min-h-0 flex-col bg-surface-page">
       {/* Header with category tabs */}
@@ -245,7 +277,9 @@ export function ArenaPageView(props: ArenaPageViewProps): JSX.Element {
                   ? undefined
                   : revealed() || ended()
                     ? 'Start a new battle below'
-                    : 'Vote on this battle first'
+                    : props.battle.phase === 'streaming'
+                      ? 'Wait for both answers, or cancel the battle'
+                      : 'Vote on this battle first'
               }
               class="btn btn-primary ml-auto px-6"
             >
@@ -260,6 +294,11 @@ export function ArenaPageView(props: ArenaPageViewProps): JSX.Element {
             </p>
           </Show>
 
+          {/* Always mounted, so a battle's end is announced when its text arrives. */}
+          <p class="sr-only" role="status" data-testid="arena-status">
+            {endedStatus()}
+          </p>
+
           {/* Response panes */}
           <Show when={props.battle.phase !== 'idle'}>
             <div class="mt-6 grid grid-cols-1 gap-4 md:grid-cols-2">
@@ -270,6 +309,7 @@ export function ArenaPageView(props: ArenaPageViewProps): JSX.Element {
                 eloChange={props.battle.eloChangeA}
                 revealed={revealed()}
                 winner={revealed() && props.battle.result === 'model_a'}
+                writing={writing(props.battle.responseA)}
                 end={props.battle.endA}
               />
               <AnswerPane
@@ -279,6 +319,7 @@ export function ArenaPageView(props: ArenaPageViewProps): JSX.Element {
                 eloChange={props.battle.eloChangeB}
                 revealed={revealed()}
                 winner={revealed() && props.battle.result === 'model_b'}
+                writing={writing(props.battle.responseB)}
                 end={props.battle.endB}
               />
             </div>
@@ -302,6 +343,7 @@ export function ArenaPageView(props: ArenaPageViewProps): JSX.Element {
                 {/* While the answers run, the battle can be ended with no vote. */}
                 <Show when={props.battle.phase === 'streaming'}>
                   <button
+                    ref={cancelButton}
                     onClick={() => props.onCancel()}
                     class="btn btn-ghost px-4"
                     data-testid="arena-cancel"
@@ -315,7 +357,11 @@ export function ArenaPageView(props: ArenaPageViewProps): JSX.Element {
             {/* A side did not complete: no vote; a new battle and, unless the
                 battle was cancelled, the same prompt again (ARENA-7). */}
             <Show when={ended()}>
-              <div class="mt-4 flex items-center justify-center gap-3" data-testid="arena-ended">
+              <div
+                ref={endedRow}
+                class="mt-4 flex items-center justify-center gap-3"
+                data-testid="arena-ended"
+              >
                 <span class="text-sm text-secondary">
                   {cancelled() ? 'Battle cancelled. No vote.' : 'This battle ended. No vote.'}
                 </span>

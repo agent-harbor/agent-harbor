@@ -24,7 +24,7 @@ import type {
 import { createSignal, getOwner, onCleanup } from 'solid-js';
 
 import type { ArenaPageViewProps, BattleState } from './ArenaPageView';
-import type { ArenaServices, ArenaSideEnd } from './services';
+import type { ArenaBattleAnswers, ArenaServices, ArenaSideEnd } from './services';
 
 export interface ArenaPageOptions {
   category?: ArenaCategory;
@@ -56,11 +56,11 @@ function failureReason(error: unknown): string {
 
 /** "No answer within 10 minutes." for a time-out of `ms`. */
 function timeoutReason(ms: number): string {
-  const minutes = ms / 60_000;
+  const count = (n: number, unit: string) => `${n} ${unit}${n === 1 ? '' : 's'}`;
   const span =
-    minutes >= 1
-      ? `${Math.round(minutes)} minute${Math.round(minutes) === 1 ? '' : 's'}`
-      : `${Math.round(ms / 1000)} seconds`;
+    ms >= 60_000 && ms % 60_000 === 0
+      ? count(ms / 60_000, 'minute')
+      : count(Math.round(ms / 1000), 'second');
   return `No answer within ${span}.`;
 }
 
@@ -109,31 +109,36 @@ export function createArenaPageVM(
       const timedOut: ArenaSideEnd = { end: 'timed-out', reason: timeoutReason(timeoutMs) };
       end(timedOut, timedOut);
     }, timeoutMs);
-    services
-      .startBattle({
+    // A start that throws instead of rejecting fails the battle the same way.
+    let answers: Promise<ArenaBattleAnswers>;
+    try {
+      answers = services.startBattle({
         prompt: text,
         category: category(),
         mode: mode(),
         thinkingLevel: thinkingLevel(),
-      })
-      .then(
-        ({ responseA, responseB, failureA, failureB }) => {
-          // A new battle, a retry, a cancel or the time-out came first.
-          if (current !== generation) return;
-          if (failureA || failureB) {
-            setBattle(prev => ({ ...prev, responseA, responseB }));
-            end(failureA, failureB);
-            return;
-          }
-          stopTimer();
-          setBattle(prev => ({ ...prev, phase: 'voting', responseA, responseB }));
-        },
-        (error: unknown) => {
-          if (current !== generation) return;
-          const failed: ArenaSideEnd = { end: 'failed', reason: failureReason(error) };
-          end(failed, failed);
-        },
-      );
+      });
+    } catch (error: unknown) {
+      answers = Promise.reject(error);
+    }
+    answers.then(
+      ({ responseA, responseB, failureA, failureB }) => {
+        // A new battle, a retry, a cancel or the time-out came first.
+        if (current !== generation) return;
+        if (failureA || failureB) {
+          setBattle(prev => ({ ...prev, responseA, responseB }));
+          end(failureA, failureB);
+          return;
+        }
+        stopTimer();
+        setBattle(prev => ({ ...prev, phase: 'voting', responseA, responseB }));
+      },
+      (error: unknown) => {
+        if (current !== generation) return;
+        const failed: ArenaSideEnd = { end: 'failed', reason: failureReason(error) };
+        end(failed, failed);
+      },
+    );
   };
 
   const onBattle = () => {
@@ -146,7 +151,11 @@ export function createArenaPageVM(
     // The vote needs both sides completed.
     if (battle().phase !== 'voting') return;
     setBattle(prev => ({ ...prev, phase: 'revealed', result }));
-    void services.vote(result).then(reveal => setBattle(prev => ({ ...prev, ...reveal })));
+    // A reveal that answers after a new battle began is the old battle's.
+    const current = generation;
+    void services.vote(result).then(reveal => {
+      if (current === generation) setBattle(prev => ({ ...prev, ...reveal }));
+    });
   };
 
   const onCancel = () => {

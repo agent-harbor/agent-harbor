@@ -85,6 +85,8 @@ describe('a battle that does not complete (ArenaMode.md § When an answer does n
   function heldServices() {
     const held = {
       starts: 0,
+      /** Each start's resolver, in order; `answer` settles the newest. */
+      answers: [] as ((a: ArenaBattleAnswers) => void)[],
       answer: (_a: ArenaBattleAnswers) => {},
       fail: (_e: Error) => {},
       votes: 0,
@@ -93,6 +95,7 @@ describe('a battle that does not complete (ArenaMode.md § When an answer does n
       startBattle: () => {
         held.starts += 1;
         return new Promise((resolve, reject) => {
+          held.answers.push(resolve);
           held.answer = resolve;
           held.fail = reject;
         });
@@ -198,6 +201,56 @@ describe('a battle that does not complete (ArenaMode.md § When an answer does n
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('answers before the time-out stop it; a timed-out start answering during its retry is dropped', async () => {
+    vi.useFakeTimers();
+    try {
+      await createRoot(async dispose => {
+        const { held, services } = heldServices();
+        const vm = createArenaPageVM(services, { prompt: 'Which is faster?', timeoutMs: 1000 });
+        vm.onBattle();
+        held.answer({ responseA: 'A', responseB: 'B' });
+        await vi.advanceTimersByTimeAsync(2000);
+        const lines = [`answered, then past the time-out: ${JSON.stringify(vm.battle)}`];
+        // A second battle times out; its retry runs when the second start answers.
+        vm.onNewBattle();
+        vm.onPromptInput('Again?');
+        vm.onBattle();
+        await vi.advanceTimersByTimeAsync(1000);
+        vm.onRetry();
+        held.answers[1]!({ responseA: 'late', responseB: 'late' });
+        await vi.advanceTimersByTimeAsync(0);
+        lines.push(`the timed-out start answers during the retry: ${JSON.stringify(vm.battle)}`);
+        const log = writeTestLog('arena-timer', lines);
+        expect(lines[0], log).toContain('"phase":"voting"');
+        expect(vm.battle.phase, log).toBe('streaming');
+        expect(vm.battle.responseA, log).toBe('');
+        // Disposing the page clears the running time-out.
+        dispose();
+        expect(vi.getTimerCount(), log).toBe(0);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a start that throws ends the battle failed', async () => {
+    await createRoot(async dispose => {
+      const services: ArenaServices = {
+        startBattle: () => {
+          throw new Error('The hub is not reachable');
+        },
+        vote: createStandInArenaServices().vote,
+      };
+      const vm = createArenaPageVM(services, { prompt: 'Which is faster?' });
+      vm.onBattle();
+      await settle();
+      const log = writeTestLog('arena-throws', [`battle=${JSON.stringify(vm.battle)}`]);
+      expect(vm.battle.phase, log).toBe('ended');
+      expect(vm.battle.endA, log).toEqual({ end: 'failed', reason: 'The hub is not reachable' });
+      dispose();
+    });
   });
 
   it('a cancelled battle ends without a vote and offers no Retry', async () => {

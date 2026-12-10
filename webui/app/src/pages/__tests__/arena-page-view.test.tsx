@@ -43,19 +43,32 @@ const voteButtons = () => screen.queryAllByRole('button', { name: /is better|Tie
 
 describe('ArenaPageView: a battle that does not complete', () => {
   it('a failed side says why in its pane; New battle and Retry replace the vote row', async () => {
+    // The first start reports side B failed; the retry's start keeps writing.
+    let starts = 0;
     renderArena(
-      async (): Promise<ArenaBattleAnswers> => ({
-        responseA: 'TCP is reliable.',
-        responseB: '',
-        failureB: { end: 'failed', reason: 'The provider answered 503' },
-      }),
+      (): Promise<ArenaBattleAnswers> =>
+        (starts += 1) === 1
+          ? Promise.resolve({
+              responseA: 'TCP is reliable.',
+              responseB: '',
+              failureB: { end: 'failed', reason: 'The provider answered 503' },
+            })
+          : new Promise(() => {}),
     );
     const ended = await screen.findByTestId('arena-ended');
     const log = writeTestLog('side-failed', [
       `pane A=${pane('Model A').textContent ?? ''}`,
       `pane B=${pane('Model B').textContent ?? ''}`,
       `row=${ended.textContent ?? ''}`,
+      `status=${screen.getByTestId('arena-status').textContent ?? ''}`,
     ]);
+    // The ended pane shows no skeleton: nothing is being written.
+    expect(pane('Model B').querySelector('[data-skeleton]'), log).toBeNull();
+    // The end is announced by the page's status region, which stays mounted.
+    expect(screen.getByTestId('arena-status').getAttribute('role'), log).toBe('status');
+    expect(screen.getByTestId('arena-status').textContent, log).toContain(
+      'Model B: The provider answered 503',
+    );
     expect(within(pane('Model B')).getByTestId('arena-side-end').textContent, log).toBe(
       'The provider answered 503',
     );
@@ -66,22 +79,38 @@ describe('ArenaPageView: a battle that does not complete', () => {
     expect(within(ended).getByRole('button', { name: 'Retry' }), log).toBeTruthy();
     expect(within(ended).getByRole('button', { name: 'New battle' }), log).toBeTruthy();
 
-    // Retry asks again: the panes write again.
-    fireEvent.click(within(ended).getByRole('button', { name: 'Retry' }));
+    // Retry asks again: the panes write again, and the focus is on Cancel battle.
+    const retry = within(ended).getByRole('button', { name: 'Retry' });
+    retry.focus();
+    fireEvent.click(retry);
     expect(screen.queryByTestId('arena-ended'), log).toBeNull();
+    expect(within(pane('Model B')).getByText('Writing…'), log).toBeTruthy();
+    expect(pane('Model B').querySelector('[data-skeleton]'), log).not.toBeNull();
+    await Promise.resolve();
+    expect(document.activeElement, log).toBe(screen.getByTestId('arena-cancel'));
   });
 
-  it('a running battle can be cancelled: no vote and no Retry', () => {
+  it('a running battle can be cancelled: no vote and no Retry', async () => {
     renderArena(() => new Promise(() => {}));
-    const log = writeTestLog('cancelled', ['services=a start that never answers; Cancel battle']);
+    const lines = ['services=a start that never answers; Cancel battle'];
     // While the answers run the votes wait for both answers.
-    expect(
-      voteButtons().every(b => (b as HTMLButtonElement).disabled),
-      log,
-    ).toBe(true);
-    expect(voteButtons()[0]?.getAttribute('title'), log).toBe('Waiting for both answers');
-    fireEvent.click(screen.getByTestId('arena-cancel'));
+    expect(voteButtons()).toHaveLength(4);
+    expect(voteButtons().every(b => (b as HTMLButtonElement).disabled)).toBe(true);
+    expect(voteButtons()[0]?.getAttribute('title')).toBe('Waiting for both answers');
+    const cancel = screen.getByTestId('arena-cancel');
+    cancel.focus();
+    fireEvent.click(cancel);
+    await Promise.resolve();
     const ended = screen.getByTestId('arena-ended');
+    lines.push(
+      `row=${ended.textContent ?? ''}`,
+      `status=${screen.getByTestId('arena-status').textContent ?? ''}`,
+      `focus=${document.activeElement?.textContent ?? ''}`,
+    );
+    const log = writeTestLog('cancelled', lines);
+    // The focus does not fall to the page: New battle, the row's one action.
+    expect(document.activeElement?.textContent, log).toBe('New battle');
+    expect(screen.getByTestId('arena-status').textContent, log).toContain('Battle cancelled');
     expect(voteButtons(), log).toEqual([]);
     expect(within(ended).queryByRole('button', { name: 'Retry' }), log).toBeNull();
     expect(within(ended).getByRole('button', { name: 'New battle' }), log).toBeTruthy();
