@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
+  :resolved: 2026-12-10
   :recorded: 2026-12-07
   :observed_in: agent-harbor =agents= (ah-lib/agent-config/model-tiers.toml); Codex source third-party/codex at =ba0d0e1f74=
   :area: ah-lib/agent-config/model-tiers.toml; crates/ah-agents/src/agent_config/model_tiers.rs; specs/Shared-Agent-Configuration/Session-Settings.md § Model and reasoning effort
@@ -85,3 +86,17 @@
 
   - The Luna reserve issues of 2026-10-26 and 2026-11-14 are about Codex switching to Luna when an account's limits run out, which is a different matter.
   - Voice-Transcription.md "Strategy 4 live" (approved 2026-12-07) runs strategy 4 on the user's agent's =fast= tier. Until Codex has an entry, a Codex user's strategy 4 has no fast model in the table.
+
+* Resolution (2026-12-10, SAC-M14)
+
+  The tier defaults left =model-tiers.toml=. A tier the operator does not configure now
+  resolves from ah-lib's world data: the tier's models in the provider model catalog for the
+  agent's provider, limited to the models the installed version of the agent offers, so
+  Codex's fast model follows its version and OpenCode's follows its configured provider.
+  - The spec: =77098a060a66= (AHLIB-AREQ1 in specs/ah-lib/ah-lib-overview.md, and
+    Session-Settings.md § Model and reasoning effort).
+  - The world-data loader and provider catalogs: =9220b3d743c9=.
+  - The tier resolver: =6aae581106e5= (crates/ah-agents/src/agent_config/model_tiers.rs).
+  A tier that still resolves to no model is now a gap in that data or in the agent's own
+  catalog, reported as =partial= with the reason.
+
