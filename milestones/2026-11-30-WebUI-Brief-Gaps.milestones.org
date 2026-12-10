@@ -266,30 +266,40 @@
    :END:
 
 *** Deliverables
-    - [X] When a list answer is =truncated=, the count reads =N of the first 5,000 indexed= and a notice under the toolbar says the workspace's other files are not indexed ([[file:../specs/Design-System/WebUI/workspace-index.md][workspace-index.md]] WSI-13); today the page reads only the per-file =truncated= of an issue's text and an AREQ's section.
+    - [X] When a list answer is =truncated=, the count reads =N of the first 5,000 indexed= (on the AREQs tab =N of M AREQs from the first 5,000 spec files indexed=) and a notice under the toolbar says the workspace's other files are not indexed ([[file:../specs/Design-System/WebUI/workspace-index.md][workspace-index.md]] WSI-13); today the page reads only the per-file =truncated= of an issue's text and an AREQ's section.
 
 *** Verification
     - test_name: a_truncated_issue_list_shows_the_index_limit
       description: Services whose issue list answer has =truncated: true=; the page shows the first-5,000 count and the notice. Control: an untruncated answer shows =N of M= and no notice.
-      status: passing 2026-12-10 on 023fc09469 (vitest, =src/pages/workspace-index/__tests__/= and =src/viewmodel/__tests__/workspace-index-vm.test.ts=: 25 passed; type-check and lint exit 0). Written first at d820456cfc as =it.fails=; on 0bd84ae1ff (=agents=) the body failed with the count =45 of 60 issues=, expected =45 of the first 5,000 indexed=. The fix flips it to =it=.
+      status: passing 2026-12-10 on 616260e3af (vitest, =src/pages/workspace-index/__tests__/= and =src/viewmodel/__tests__/workspace-index-vm.test.ts=: 27 passed in 12 s; type-check exit 0 in 53 s, lint exit 0 in 52 s); first passing on 023fc09469 (25 passed). Written first at d820456cfc as =it.fails=; on 0bd84ae1ff (=agents=) the body failed with the count =45 of 60 issues=, expected =45 of the first 5,000 indexed=. The fix flips it to =it=.
 
 *** Implementation Details
     - The bound is the daemon index's 5,000 files of each kind (Agentic-Issue-Tracking.md § "The Daemon's In-Memory Index"); the list answer carries only =truncated=, not the bound, so the page names it from =INDEX_FILE_LIMIT=.
     - =truncated()= reads the current tab's loaded answer, so each tab says so for its own list; while the list loads or failed there is no count and no notice (WSI-12, WSI-45).
     - The count's words =the first= and =indexed= yield below 1024 px as the noun does (=809 of 5,000=; the full text stays for screen readers), so the toolbar row keeps its width; the notice says the rest.
+    - The AREQs tab counts differently (manager's decision, WSI-13 as amended on this branch): the bound counts spec files and one spec file holds many AREQs, so a truncated AREQ count keeps the AREQ total and names the files, =430 of 6,200 AREQs from the first 5,000 spec files indexed=, and below 1024 px =430 of 6,200=; it never reads as a fraction over the bound (=6200 of the first 5,000=). Counts in a truncated answer are written with thousands separators (=countText=).
     - The notice reads =Only the first 5,000 issue files are indexed: no filter can find the others.= (=spec files= on the AREQ tab, since AREQ cards are read from spec files). It is one line on the toolbar's inset at the usual widths and wraps rather than clip its clause in a narrow centre; 12 px secondary text (WSI-63), =data-testid="workspace-index-truncated"=, no live region of its own (the count's =aria-live= announces the change).
     - The existing =Truncated= story (=stories/pages/WorkspaceIndex.stories.tsx=) now shows the count and the notice; its screenshot was not captured here.
-    - Also added: =wsi_13_a_truncated_areq_list_shows_the_index_limit_on_its_tab_only= (page) and =wsi_13_the_notice_names_the_bound_and_what_no_filter_finds= (helpers).
+    - Also added: =wsi_13_a_truncated_areq_list_shows_the_index_limit_on_its_tab_only= and =wsi_13_a_truncated_areq_list_with_more_areqs_than_the_limit_counts_them_from_the_spec_files= (page; both failed on 6b50e42a26 with =63 of the first 5,000 indexed= and =10 of the first 5,000 indexed=), and =wsi_13_the_notice_names_the_bound_and_what_no_filter_finds= (helpers).
 
 *** Key Source Files
-    - webui/app/src/pages/workspace-index/WorkspaceIndexPageView.tsx - the count (=shown() of total()=, or the first-5,000 count) and the notices, the truncation notice under the toolbar.
+    - webui/app/src/pages/workspace-index/WorkspaceIndexPageView.tsx - the count (=shown() of total()=, the issues' first-5,000 count, or the AREQs' count from the first 5,000 spec files) and the notices, the truncation notice under the toolbar.
     - webui/app/src/pages/workspace-index/workspace-index-page-vm.ts - =loaded()= (the current tab's answer) and =truncated()=.
-    - webui/app/src/viewmodel/workspace-index-vm.ts - =INDEX_FILE_LIMIT=, =INDEX_FILE_LIMIT_TEXT=, =truncationNotice=.
+    - webui/app/src/viewmodel/workspace-index-vm.ts - =INDEX_FILE_LIMIT=, =INDEX_FILE_LIMIT_TEXT=, =countText=, =truncationNotice=.
     - webui/app/src/pages/workspace-index/__tests__/workspace-index-page.test.tsx - the Verification test.
+    - specs/Design-System/WebUI/workspace-index.md - WSI-13, with the AREQ form.
+
+*** Spec Changes
+    - spec: specs/Design-System/WebUI/workspace-index.md
+      sections: 2.2 The centre toolbar (tabs, filter box, count, sort), WSI-13
+      summary: The bound counts files, not cards: on the AREQs tab a truncated count keeps the AREQ total and names the files (=430 of 6,200 AREQs from the first 5,000 spec files indexed=; below 1024 px =430 of 6,200=), never a fraction over the bound, and the notice names spec files.
+      commits: 038fe7a924
+      approval: pending (decided by the WBG manager; not yet approved by the operator)
 
 *** Outstanding Tasks
     - [X] Write the test above first; it fails on today's page.
-    - [ ] Decision for the spec owner (WSI-13): the bound counts spec files, and one spec file holds many AREQ cards, so a truncated AREQ answer can list more than 5,000 cards and read =6200 of the first 5,000 indexed=. Should the AREQ tab's count read otherwise (e.g. =6200 AREQs from the first 5,000 spec files=)? The page follows WSI-13's wording on both tabs until this is decided.
+    - [X] Decide the AREQ tab's truncated count (WSI-13): decided by the WBG manager, implemented in 616260e3af and written into WSI-13 in 038fe7a924.
+    - [ ] Operator approval of the WSI-13 spec change above.
     - [ ] Capture the =Truncated= story and run the WebUI e2e suites on a fleet host (not run in the cloud session: they need the served stack).
 
 ** WBG-M12: At 900 px the task page opens with the right sidebar collapsed
