@@ -49,8 +49,8 @@ disable` script) belongs to the SIP-off consumer (that initiative's M5). See
      cross-computed with `openssl enc -des-ecb`), a deterministic real-`TcpStream`
      loopback integration test, and an env-gated self-skipping live capture test.
      The efficient encoding is ZRLE (RFC 6143 §7.7.6), advertised ahead of Raw
-     in `SetEncodings` with Raw as the fallback (`rfb/zrle.rs`, d5b4c36c1 and
-     7179cca28),
+     in `SetEncodings` with Raw as the fallback (`rfb/zrle.rs`, d5b4c36c1,
+     7179cca28 and dd22ea935),
      proven by synthetic-byte codec tests, a real-socket loopback test and live
      captures from TigerVNC 1.13 on Linux that match an independent Raw capture
      byte for byte. Not yet exercised against a live Virtualization.framework/Tart
@@ -89,18 +89,18 @@ disable` script) belongs to the SIP-off consumer (that initiative's M5). See
       deterministic real-`TcpStream` loopback test that runs unconditionally.)
     - test_name: cargo test -p ah-vm-computer-use --locked --lib zrle
       file: crates/ah-vm-computer-use/src/rfb/zrle.rs
-      description: RFB codec unit tests for the efficient encoding over synthetic byte sequences (crates/ah-vm-computer-use). The 29 tests this filter selects (26 in =rfb/zrle.rs=, one two-capture session test in =client.rs=, and two =rfb/mod.rs= tests of the advertised encoding list, ZRLE then Raw, as literal =SetEncodings= bytes) decode ZRLE rectangles to literal expected RGBA pixels. They cover each subencoding (raw, solid, packed palette at 1, 2 and 4 bits with row padding, plain RLE with 255-continuation run lengths, palette RLE), the 64x64 tile order, the three-byte CPIXEL placements (little- and big-endian, low and high bytes, both-fit, four-byte and 16 bpp), the zlib stream shared across rectangles, updates and captures, consumption of every compressed byte (including bytes after a finished zlib stream), and the protocol errors (unused subencodings, palette index out of range, overlong runs, data beyond the tiles, truncation, a corrupt zlib header, a rectangle outside the framebuffer rejected before any tile is read). The zlib data is written by hand as stored deflate blocks, plus one real =flate2= compressor stream.
-      status: passing 2026-12-10 on 7179cca28 (29 passed, 0 failed)
+      description: RFB codec unit tests for the efficient encoding over synthetic byte sequences (crates/ah-vm-computer-use). The 29 tests this filter selects (26 in =rfb/zrle.rs=, one two-capture session test in =client.rs=, and two =rfb/mod.rs= tests: the advertised list as literal =SetEncodings= bytes, ZRLE then Raw, and the wire-number-to-=Encoding= mapping) decode ZRLE rectangles to literal expected RGBA pixels. They cover each subencoding (raw, solid, packed palette at 1, 2 and 4 bits with row padding, plain RLE with 255-continuation run lengths, palette RLE), the 64x64 tile order, the three-byte CPIXEL placements (little- and big-endian, low and high bytes, both-fit, four-byte and 16 bpp), the zlib stream shared across rectangles, updates and captures, consumption of every compressed byte (including bytes after a finished zlib stream), and the protocol errors (unused subencodings, palette index out of range, overlong runs, data beyond the tiles, truncation, a corrupt zlib header, a rectangle outside the framebuffer rejected before any tile is read). The zlib data is written by hand as stored deflate blocks, plus one real =flate2= compressor stream.
+      status: passing 2026-12-10 on dd22ea935 (29 passed, 0 failed)
       vacuity_guard: Every decode asserts the whole RGBA buffer against literal pixels; the persistence test asserts the repeated rectangle compresses to under a quarter of its size, so its decode depends on the first rectangle's window.
       negative_control: The second rectangle of a real compressed stream, given to a fresh decoder, fails to decode. (In the full-suite entry, =unsupported_encoding_is_rejected= checks that a Tight (7) rectangle still yields UnsupportedEncoding(7).)
-      falsifying_mutation: Each turned tests red: on d5b4c36c1, a fresh zlib stream per rectangle (5 tests, the loopback test among them), swapped first/last CPIXEL placement (19), an off-by-one run length (3), LSB-first palette indices (4), reversed tile rows (7), and removing the final =tiles.finish()= (2); on 7179cca28, making the post-stream-end drain a no-op (1) and removing the framebuffer bounds check (2, one Raw and one ZRLE).
+      falsifying_mutation: Each turned tests red: on d5b4c36c1, a fresh zlib stream per rectangle (5 tests, the loopback test among them), swapped first/last CPIXEL placement (19), an off-by-one run length (3), LSB-first palette indices (4), reversed tile rows (7), and removing the final =tiles.finish()= (2); on 7179cca28, making the post-stream-end drain a no-op (1) and removing the framebuffer bounds check (2, one Raw and one ZRLE); on dd22ea935, dropping the bottom-edge half of the bounds check (1), the per-update area cap (1), the client's broken-connection flag (1), and checking bounds before the encoding (1).
     - test_name: cargo test -p ah-vm-computer-use --locked
-      description: The crate's whole suite after the ZRLE change, which also changed =SetEncodings= to ZRLE then Raw and rejects rectangles outside the framebuffer: 93 lib tests, both loopback tests (=tcp_loopback_zrle_captures_share_one_zlib_stream= serves two ZRLE updates from a real zlib compressor over a real =TcpStream= and checks the advertised encodings), and the two env-gated live tests.
-      status: passing 2026-12-10 on 7179cca28 (93 + 0 + 1 + 1 + 2 passed, 0 failed)
+      description: The crate's whole suite after the ZRLE change, which also changed =SetEncodings= to ZRLE then Raw rejects rectangles outside the framebuffer and updates covering more than four framebuffers, and refuses further captures after a decode error: 97 lib tests, both loopback tests (=tcp_loopback_zrle_captures_share_one_zlib_stream= serves two ZRLE updates from a real zlib compressor over a real =TcpStream= and checks the advertised encodings), and the two env-gated live tests.
+      status: passing 2026-12-10 on dd22ea935 (97 + 0 + 1 + 1 + 2 passed, 0 failed)
     - test_name: cargo test -p ah-vm-computer-use --locked --test live_capture -- --nocapture
       file: crates/ah-vm-computer-use/tests/live_capture.rs
       description: The existing env-gated live capture test still skips with its precise reason. With neither variable set it prints "skipping live capture: set AH_VM1_LIVE_VNC_URL (any host) or AH_VM1_LIVE_TART_VM (macOS) to run it" and passes, with no =#[ignore]=. With =AH_VM1_LIVE_VNC_URL= pointing at a TigerVNC 1.13 =Xtigervnc= on loopback (=-SecurityTypes None,VncAuth=, password) it connects through VNC-Auth and captures 320x200.
-      status: passing 2026-12-10 on 7179cca28 (skip run without the variables; live run against TigerVNC, whose log shows the update ZRLE-encoded)
+      status: passing 2026-12-10 on dd22ea935 (skip run without the variables; live run against TigerVNC, whose log shows the update ZRLE-encoded)
 
 *** Implementation Details
     ZRLE (encoding 16, RFC 6143 §7.7.6) is the efficient encoding: TigerVNC,
@@ -119,13 +119,22 @@ disable` script) belongs to the SIP-off consumer (that initiative's M5). See
       §7.6.1) and is rejected as =Malformed= from its header otherwise. Without
       this check a few KiB of solid ZRLE tiles describing a 65535x65535
       rectangle kept the client painting for about 80 s (found in review).
+    - One update may cover at most four framebuffers' worth of pixels
+      (=MAX_UPDATE_AREA_FACTOR=): over the shared zlib stream a repeated
+      full-frame solid rectangle costs about 38 wire bytes, and 300 of them at
+      1920x1080 took 21 s to decode before the cap (found in the second review).
+    - A rectangle in an encoding the client did not advertise is reported as
+      =UnsupportedEncoding= before the bounds check.
     - A decode error leaves the connection unusable (the RFB and zlib streams
-      stop at an unknown point); the caller reconnects.
+      stop at an unknown point): =VncClient= remembers it and answers every
+      later capture with =ConnectionBroken= without reading; the caller
+      reconnects.
     - CPIXEL placement for 32 bpp depth <= 24 true colour follows the RFC and,
       where it fits both ends, TigerVNC's =ZRLEDecoder= (the first three wire
       bytes).
     - =CLIENT_ENCODINGS= = =[Zrle, Raw]=; a server without ZRLE sends Raw.
-    Live proof on Linux (2026-12-10, d5b4c36c1, repeated on 7179cca28):
+    Live proof on Linux (2026-12-10, d5b4c36c1, repeated on 7179cca28 and
+    dd22ea935):
     =Xtigervnc= 1.13.1 on loopback, 320x200 with a =#336699= root and an =xclock= (119 distinct colours). The
     crate CLI's =screenshot --out= (ZRLE, VNC-Auth) wrote a PPM identical to
     one written by an independent Python Raw-only client. Three ZRLE captures
