@@ -17,30 +17,57 @@
 //! launches, and one organization's administrator could withdraw an Extension
 //! for all of them.
 //!
-//! # The rule
+//! # Writes
 //!
 //! [`ServerExtensionStores`] decides where a store write may land. It decides
 //! from facts only the server holds, which the server passes in rather than
 //! this crate guessing them:
 //!
 //! - how the server is deployed ([`ServerTenancy`]);
-//! - who is writing ([`StoreCaller`], the caller's tenant);
+//! - whether it keeps a store per tenant ([`PerTenantStore`]);
+//! - who is writing ([`StoreCaller`]: the caller's tenant, and whether the
+//!   caller is the server operator);
 //! - which store the write is for ([`StoreScope`]).
 //!
 //! On a single-tenant server every write lands in the one server-wide store,
-//! exactly as before. On a multi-tenant server a write attributed to a tenant is
-//! **refused** with [`TenantStoreError::PerTenantStoreRequired`]: the only store
-//! is the one every tenant launches from. This is what `specs/Extensions.md`
-//! already promises ("installing an Extension on a multi-tenant server is not
-//! offered yet"); this module makes the store APIs enforce it instead of
-//! trusting every caller to remember it.
+//! exactly as before. On a multi-tenant server:
+//!
+//! - a write for the caller's own tenant lands in that tenant's store,
+//!   `<server root>/.tenants/<tenant id>/`, holding its installed trees and its
+//!   own `revocations.toml`;
+//! - while the per-tenant store is disabled, or not configured at all, that
+//!   write is **refused** with [`TenantStoreError::PerTenantStoreRequired`],
+//!   because the only store is the one every tenant launches from. This is what
+//!   `specs/Extensions.md` promises today ("installing an Extension on a
+//!   multi-tenant server is not offered yet"). The per-tenant store is opt-in
+//!   so that a server turns it on only once its launch path reads it;
+//! - a write to the server-wide store is the **server operator's** alone; a
+//!   tenant's administrator is refused with
+//!   [`TenantStoreError::ServerWideRequiresOperator`].
+//!
+//! # Launch
+//!
+//! A launch for a tenant resolves Extension names in that tenant's store first
+//! and then in the server-wide store ([`ServerExtensionStores::launch_roots`]),
+//! the way `specs/Plugin-Framework.md` layers a tenant's namespace over the
+//! shared one, which is read-only from a tenant context. A tenant's own install
+//! therefore shadows an operator's Extension of the same name for that tenant's
+//! launches, and for no one else's. Revocations only accumulate
+//! ([`ServerExtensionStores::launch_revocations`]): the server-wide list binds
+//! every tenant, a tenant's list binds that tenant alone, and nothing a tenant
+//! writes can lift an operator's revocation. No tenant's store is ever read for
+//! another tenant: tenant ids and Extension names are single path components,
+//! so no name resolves outside the root it is looked up in
+//! ([`crate::store::DirExtensionStore`]).
 //!
 //! The install and revocation entry points that take a bare root
 //! ([`crate::install_verified_extension`], [`crate::apply_update`],
 //! [`RevocationList::revoke_and_save`],
 //! [`RevocationList::merge_entries_for_name`]) keep their meaning for a
 //! single-tenant host such as the CLI. A server that may run multi-tenant writes
-//! through the methods here, which choose the root, or refuse, first.
+//! through the methods here, which choose the root, or refuse, first, and
+//! launches from [`ServerExtensionStores::launch_roots`] and
+//! [`ServerExtensionStores::launch_revocations`].
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -146,33 +173,62 @@ pub enum ServerTenancy {
     MultiTenant,
 }
 
-/// Who asks to write the Extension store: the authenticated caller's tenant, as
-/// the server's request context carries it.
+/// Who asks to write the Extension store: the authenticated caller's tenant and
+/// whether the caller is the server operator, as the server's request context
+/// carries them.
+///
+/// "Operator" here means the operator of the whole server, who may change what
+/// every tenant launches. It is not an organization's `operator` role, which
+/// administers one tenant and is a tenant administrator here.
 ///
 /// There is deliberately no `Default`: a caller is always stated, never
-/// assumed, because an unstated tenant must not read as the operator.
+/// assumed, because an unstated caller must not read as the operator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreCaller {
     tenant: Option<TenantId>,
+    operator: bool,
 }
 
 impl StoreCaller {
-    /// A caller acting for `tenant`, such as an organization's owner or operator.
-    pub fn tenant_admin(tenant: TenantId) -> Self {
-        Self {
-            tenant: Some(tenant),
-        }
+    /// A caller acting for `tenant` (if any) who is, or is not, the server
+    /// operator.
+    pub fn new(tenant: Option<TenantId>, operator: bool) -> Self {
+        Self { tenant, operator }
     }
 
-    /// A caller acting for no tenant: the server's operator.
+    /// A caller acting for `tenant` who is not the server operator, such as an
+    /// organization's owner or operator.
+    pub fn tenant_admin(tenant: TenantId) -> Self {
+        Self::new(Some(tenant), false)
+    }
+
+    /// The server operator, acting for no tenant.
     pub fn operator() -> Self {
-        Self { tenant: None }
+        Self::new(None, true)
     }
 
     /// The tenant the caller acts for, if any.
     pub fn tenant(&self) -> Option<&TenantId> {
         self.tenant.as_ref()
     }
+
+    /// Whether the caller is the server operator.
+    pub fn is_operator(&self) -> bool {
+        self.operator
+    }
+}
+
+/// Whether a multi-tenant server keeps an Extension store and a revocation list
+/// per tenant. A single-tenant server ignores it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PerTenantStore {
+    /// Not configured, or turned off: the only store is server-wide, so every
+    /// write for a tenant is refused.
+    #[default]
+    Disabled,
+    /// Each tenant writes, and launches from, its own store under the server
+    /// root, over the operator's server-wide store.
+    Enabled,
 }
 
 /// Which store a write is for.
@@ -201,16 +257,28 @@ pub enum TenantStoreError {
         reason: &'static str,
     },
     /// A tenant's write on a multi-tenant server whose only Extension store and
-    /// revocation list are server-wide.
+    /// revocation list are server-wide: the per-tenant store is disabled or not
+    /// configured.
     #[error(
         "refusing to install, update, remove or revoke an Extension for tenant '{tenant}': \
          this server is multi-tenant and its Extension store and revocation list are \
          server-wide, so the write would change what every tenant launches; a tenant's \
-         Extension writes need a per-tenant store"
+         Extension writes need the per-tenant store, which this server has not enabled"
     )]
     PerTenantStoreRequired {
         /// The tenant the refused write was for.
         tenant: TenantId,
+    },
+    /// A write to the server-wide store by a caller who is not the server
+    /// operator, on a multi-tenant server.
+    #[error(
+        "refusing to write the server-wide Extension store or revocation list for {}: only \
+         the server operator may change what every tenant launches",
+        caller_phrase(.tenant)
+    )]
+    ServerWideRequiresOperator {
+        /// The tenant the caller acts for, if any.
+        tenant: Option<TenantId>,
     },
     /// A write for the caller's own tenant from a caller that has none.
     #[error(
@@ -218,6 +286,14 @@ pub enum TenantStoreError {
          (a server operator writes the server-wide store instead)"
     )]
     TenantRequired,
+}
+
+/// How a refusal names the caller.
+fn caller_phrase(tenant: &Option<TenantId>) -> String {
+    match tenant {
+        Some(tenant) => format!("a caller acting for tenant '{tenant}'"),
+        None => "a caller acting for no tenant".to_string(),
+    }
 }
 
 /// A store write that was refused, or allowed and then failed.
@@ -286,34 +362,66 @@ impl<'a> TenantInstallRequest<'a> {
     }
 }
 
+/// The directory, under the server-wide root, that holds one store per tenant.
+///
+/// Its leading `.` keeps it out of every Extension namespace: no Extension name
+/// contains a `.`, so no store lookup or listing of the server-wide root can
+/// reach it ([`crate::store::DirExtensionStore`]).
+pub const TENANTS_DIR: &str = ".tenants";
+
 /// The installed Extension store of one server, with the tenancy rules that say
-/// where each write may land.
+/// where each write may land and what each launch reads.
 #[derive(Debug, Clone)]
 pub struct ServerExtensionStores {
     /// The writable server-wide root: `$AH_HOME/extensions` in production.
     server_root: PathBuf,
+    /// Further server-wide roots a launch reads after `server_root` but nothing
+    /// writes: the legacy `$AH_HOME/extras`.
+    legacy_roots: Vec<PathBuf>,
     tenancy: ServerTenancy,
+    per_tenant: PerTenantStore,
 }
 
 impl ServerExtensionStores {
     /// The stores of a server deployed as `tenancy`, whose server-wide store is
-    /// `server_root`.
+    /// `server_root`, with the per-tenant store disabled.
     pub fn new(server_root: impl Into<PathBuf>, tenancy: ServerTenancy) -> Self {
         Self {
             server_root: server_root.into(),
+            legacy_roots: Vec::new(),
             tenancy,
+            per_tenant: PerTenantStore::Disabled,
         }
     }
 
     /// The stores rooted at this process's Extension store
-    /// ([`crate::extensions_store_root`]).
+    /// ([`crate::extensions_store_root`]), with the legacy roots
+    /// [`crate::extensions_store_roots`] also searches.
     ///
     /// # Panics
     ///
     /// When no Agent Harbor configuration directory can be resolved, as
     /// [`crate::extensions_store_root`] does.
     pub fn from_ah_home(tenancy: ServerTenancy) -> Self {
-        Self::new(crate::store::extensions_store_root(), tenancy)
+        let server_root = crate::store::extensions_store_root();
+        let legacy = crate::store::extensions_store_roots()
+            .into_iter()
+            .filter(|root| *root != server_root)
+            .collect();
+        Self::new(server_root, tenancy).with_legacy_roots(legacy)
+    }
+
+    /// The same stores with server-wide `roots` a launch reads after the
+    /// server root, highest priority first. Nothing is ever written there.
+    pub fn with_legacy_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.legacy_roots = roots;
+        self
+    }
+
+    /// The same stores with the per-tenant store `per_tenant`.
+    pub fn with_per_tenant_store(mut self, per_tenant: PerTenantStore) -> Self {
+        self.per_tenant = per_tenant;
+        self
     }
 
     /// How the server is deployed.
@@ -321,9 +429,21 @@ impl ServerExtensionStores {
         self.tenancy
     }
 
+    /// Whether the server keeps a store per tenant.
+    pub fn per_tenant_store(&self) -> PerTenantStore {
+        self.per_tenant
+    }
+
     /// The server-wide store root.
     pub fn server_root(&self) -> &Path {
         &self.server_root
+    }
+
+    /// The root of `tenant`'s own store: `<server root>/.tenants/<tenant>`.
+    /// It is used only while the per-tenant store is enabled on a multi-tenant
+    /// server.
+    pub fn tenant_root(&self, tenant: &TenantId) -> PathBuf {
+        self.server_root.join(TENANTS_DIR).join(tenant.as_str())
     }
 
     /// The store root a write by `caller` for `scope` lands in: the directory an
@@ -338,16 +458,68 @@ impl ServerExtensionStores {
         match self.tenancy {
             // One tenant: the server-wide store is that tenant's store.
             ServerTenancy::SingleTenant => Ok(self.server_root.clone()),
-            ServerTenancy::MultiTenant => match (caller.tenant(), scope) {
-                // Whatever the scope, a tenant's write would land in the store
-                // every tenant launches from.
-                (Some(tenant), _) => Err(TenantStoreError::PerTenantStoreRequired {
-                    tenant: tenant.clone(),
+            ServerTenancy::MultiTenant => match scope {
+                // What every tenant launches is the operator's to change.
+                StoreScope::ServerWide if caller.is_operator() => Ok(self.server_root.clone()),
+                StoreScope::ServerWide => Err(TenantStoreError::ServerWideRequiresOperator {
+                    tenant: caller.tenant().cloned(),
                 }),
-                (None, StoreScope::ServerWide) => Ok(self.server_root.clone()),
-                (None, StoreScope::OwnTenant) => Err(TenantStoreError::TenantRequired),
+                StoreScope::OwnTenant => {
+                    let tenant = caller.tenant().ok_or(TenantStoreError::TenantRequired)?;
+                    match self.per_tenant {
+                        PerTenantStore::Enabled => Ok(self.tenant_root(tenant)),
+                        // No store of its own: the write would land in the
+                        // store every tenant launches from.
+                        PerTenantStore::Disabled => Err(TenantStoreError::PerTenantStoreRequired {
+                            tenant: tenant.clone(),
+                        }),
+                    }
+                }
             },
         }
+    }
+
+    /// The tenant store a launch for `tenant` reads before the server-wide one:
+    /// only a multi-tenant server with the per-tenant store enabled has one.
+    fn tenant_launch_root(&self, tenant: Option<&TenantId>) -> Option<PathBuf> {
+        match (self.tenancy, self.per_tenant, tenant) {
+            (ServerTenancy::MultiTenant, PerTenantStore::Enabled, Some(tenant)) => {
+                Some(self.tenant_root(tenant))
+            }
+            _ => None,
+        }
+    }
+
+    /// The store roots a launch for `tenant` resolves Extension names in,
+    /// highest priority first: the tenant's own store (multi-tenant, per-tenant
+    /// store enabled), then the server-wide root, then the legacy roots. A
+    /// launch for no tenant reads the server-wide roots alone. Hand these to
+    /// [`crate::builtin::InstalledWithBuiltins::new`] or
+    /// [`DirExtensionStore::new`].
+    pub fn launch_roots(&self, tenant: Option<&TenantId>) -> Vec<PathBuf> {
+        let mut roots = Vec::with_capacity(2 + self.legacy_roots.len());
+        roots.extend(self.tenant_launch_root(tenant));
+        roots.push(self.server_root.clone());
+        roots.extend(self.legacy_roots.iter().cloned());
+        roots
+    }
+
+    /// The installed store a launch for `tenant` resolves names in
+    /// ([`Self::launch_roots`]).
+    pub fn launch_store(&self, tenant: Option<&TenantId>) -> DirExtensionStore {
+        DirExtensionStore::new(self.launch_roots(tenant))
+    }
+
+    /// The revocations a launch for `tenant` honours: the server-wide list, plus
+    /// the tenant's own list when it has a store of its own. Either list
+    /// failing to load fails the whole read, as [`RevocationList::load`] does,
+    /// so corrupt policy never reads as "nothing revoked".
+    pub fn launch_revocations(&self, tenant: Option<&TenantId>) -> anyhow::Result<RevocationList> {
+        let mut list = RevocationList::load_from_root(&self.server_root)?;
+        if let Some(root) = self.tenant_launch_root(tenant) {
+            list.revocations.extend(RevocationList::load_from_root(&root)?.revocations);
+        }
+        Ok(list)
     }
 
     /// Install one verified Extension ([`install_verified_extension`]) into the
@@ -496,24 +668,118 @@ mod tests {
 
     #[test]
     fn multi_tenant_writes_for_a_tenant_are_refused_while_the_store_is_server_wide() {
-        let stores = ServerExtensionStores::new("/srv/ext", ServerTenancy::MultiTenant);
-        let acme = StoreCaller::tenant_admin(tenant("acme"));
-        for scope in [StoreScope::OwnTenant, StoreScope::ServerWide] {
+        for stores in [
+            ServerExtensionStores::new("/srv/ext", ServerTenancy::MultiTenant),
+            ServerExtensionStores::new("/srv/ext", ServerTenancy::MultiTenant)
+                .with_per_tenant_store(PerTenantStore::Disabled),
+        ] {
+            let acme = StoreCaller::tenant_admin(tenant("acme"));
             assert_eq!(
-                stores.write_root(&acme, scope),
+                stores.write_root(&acme, StoreScope::OwnTenant),
                 Err(TenantStoreError::PerTenantStoreRequired {
                     tenant: tenant("acme")
-                }),
-                "{scope:?}"
+                })
+            );
+            // An operator acting for a tenant has no tenant store to write
+            // either.
+            assert_eq!(
+                stores.write_root(
+                    &StoreCaller::new(Some(tenant("acme")), true),
+                    StoreScope::OwnTenant
+                ),
+                Err(TenantStoreError::PerTenantStoreRequired {
+                    tenant: tenant("acme")
+                })
+            );
+            assert_eq!(
+                stores.write_root(&acme, StoreScope::ServerWide),
+                Err(TenantStoreError::ServerWideRequiresOperator {
+                    tenant: Some(tenant("acme"))
+                })
+            );
+            assert_eq!(
+                stores.write_root(&StoreCaller::operator(), StoreScope::ServerWide),
+                Ok(PathBuf::from("/srv/ext"))
+            );
+            assert_eq!(
+                stores.write_root(&StoreCaller::operator(), StoreScope::OwnTenant),
+                Err(TenantStoreError::TenantRequired)
+            );
+        }
+    }
+
+    #[test]
+    fn multi_tenant_per_tenant_writes_land_in_the_callers_tenant_store() {
+        let stores = ServerExtensionStores::new("/srv/ext", ServerTenancy::MultiTenant)
+            .with_per_tenant_store(PerTenantStore::Enabled);
+        let acme_root = PathBuf::from("/srv/ext/.tenants/acme");
+        assert_eq!(
+            stores.write_root(
+                &StoreCaller::tenant_admin(tenant("acme")),
+                StoreScope::OwnTenant
+            ),
+            Ok(acme_root.clone())
+        );
+        // The operator may act within a tenant, and may write server-wide.
+        assert_eq!(
+            stores.write_root(
+                &StoreCaller::new(Some(tenant("acme")), true),
+                StoreScope::OwnTenant
+            ),
+            Ok(acme_root)
+        );
+        assert_eq!(
+            stores.write_root(
+                &StoreCaller::new(Some(tenant("acme")), true),
+                StoreScope::ServerWide
+            ),
+            Ok(PathBuf::from("/srv/ext"))
+        );
+        // Nobody else writes server-wide, with or without a tenant.
+        for caller in [
+            StoreCaller::tenant_admin(tenant("acme")),
+            StoreCaller::new(None, false),
+        ] {
+            assert!(
+                matches!(
+                    stores.write_root(&caller, StoreScope::ServerWide),
+                    Err(TenantStoreError::ServerWideRequiresOperator { .. })
+                ),
+                "{caller:?}"
             );
         }
         assert_eq!(
-            stores.write_root(&StoreCaller::operator(), StoreScope::ServerWide),
-            Ok(PathBuf::from("/srv/ext"))
-        );
-        assert_eq!(
-            stores.write_root(&StoreCaller::operator(), StoreScope::OwnTenant),
+            stores.write_root(&StoreCaller::new(None, false), StoreScope::OwnTenant),
             Err(TenantStoreError::TenantRequired)
         );
+    }
+
+    #[test]
+    fn a_tenant_launch_reads_its_own_store_over_the_server_wide_roots() {
+        let legacy = vec![PathBuf::from("/srv/extras")];
+        let per_tenant = ServerExtensionStores::new("/srv/ext", ServerTenancy::MultiTenant)
+            .with_per_tenant_store(PerTenantStore::Enabled)
+            .with_legacy_roots(legacy.clone());
+        assert_eq!(
+            per_tenant.launch_roots(Some(&tenant("acme"))),
+            [
+                PathBuf::from("/srv/ext/.tenants/acme"),
+                PathBuf::from("/srv/ext"),
+                PathBuf::from("/srv/extras"),
+            ]
+        );
+        let server_wide = [PathBuf::from("/srv/ext"), PathBuf::from("/srv/extras")];
+        assert_eq!(per_tenant.launch_roots(None), server_wide);
+        // No tenant store is read while there is none to write.
+        for stores in [
+            ServerExtensionStores::new("/srv/ext", ServerTenancy::MultiTenant),
+            ServerExtensionStores::new("/srv/ext", ServerTenancy::SingleTenant)
+                .with_per_tenant_store(PerTenantStore::Enabled),
+        ] {
+            assert_eq!(
+                stores.with_legacy_roots(legacy.clone()).launch_roots(Some(&tenant("acme"))),
+                server_wide
+            );
+        }
     }
 }

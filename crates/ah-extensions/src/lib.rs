@@ -136,8 +136,8 @@ pub use schema::{
 };
 pub use store::{DirExtensionStore, ExtensionStore, extensions_store_root, extensions_store_roots};
 pub use tenant_store::{
-    ServerExtensionStores, ServerTenancy, StoreCaller, StoreScope, TenantId, TenantInstallRequest,
-    TenantStoreError, TenantWriteError,
+    PerTenantStore, ServerExtensionStores, ServerTenancy, StoreCaller, StoreScope, TenantId,
+    TenantInstallRequest, TenantStoreError, TenantWriteError,
 };
 pub use update::{
     InstalledRecordError, PlannedUpdate, UpdateError, apply_update, installed_revision, plan_update,

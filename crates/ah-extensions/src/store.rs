@@ -61,8 +61,26 @@ impl DirExtensionStore {
     }
 }
 
+/// Whether `name` can name an Extension's directory in a store root: one
+/// portable path component with no `.`, the rule every Extension manifest name
+/// already satisfies (`schema` validation refuses a `.` and validates the name
+/// as a registry component).
+///
+/// A store lookup is the only thing between a reference a caller wrote (a
+/// configuration key, a launch `--with`) and a directory on disk. A name that
+/// fails this rule, such as `..`, `a/b` or `.tenants`, therefore resolves to
+/// nothing, so a reference never reaches outside the root it is looked up in.
+/// On a multi-tenant server that root is a tenant's store, and the next one up
+/// holds the other tenants' stores ([`crate::tenant_store`]).
+pub(crate) fn is_store_name(name: &str) -> bool {
+    !name.contains('.') && crate::payload::validate_registry_component(name).is_ok()
+}
+
 impl ExtensionStore for DirExtensionStore {
     fn extension_dir(&self, name: &str) -> Option<PathBuf> {
+        if !is_store_name(name) {
+            return None;
+        }
         for root in &self.roots {
             let dir = root.join(name);
             // Either manifest spelling locates the directory; choosing between
@@ -130,4 +148,42 @@ pub fn extensions_store_roots() -> Vec<PathBuf> {
         }
     }
     roots
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_store_lookup_never_leaves_its_root_for_another_tenant() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("tenant");
+        // Every directory a crafted name could aim at holds a real manifest,
+        // so only the name rule stands between the lookup and that directory.
+        for dir in [
+            root.join("notes"),
+            temp.path().join("sibling"),
+            root.join(".tenants/other/notes"),
+            root.join("nested/notes"),
+            root.join("dotted.name"),
+        ] {
+            std::fs::create_dir_all(&dir).expect("create dir");
+            std::fs::write(dir.join("extension.toml"), "name = 'x'").expect("write manifest");
+        }
+        let store = DirExtensionStore::new(vec![root.clone()]);
+        assert_eq!(store.extension_dir("notes"), Some(root.join("notes")));
+        for crafted in [
+            "../sibling",
+            ".tenants/other/notes",
+            "nested/notes",
+            "nested\\notes",
+            "dotted.name",
+            ".",
+            "..",
+            "",
+        ] {
+            assert_eq!(store.extension_dir(crafted), None, "{crafted:?}");
+        }
+        assert_eq!(store.extension_names(), vec!["notes".to_string()]);
+    }
 }

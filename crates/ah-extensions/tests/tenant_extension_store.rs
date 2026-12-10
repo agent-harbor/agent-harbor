@@ -22,12 +22,13 @@ use ah_extensions::grants::{RepositoryNarrowing, RuntimeSupport, TrustedGrants, 
 use ah_extensions::install::{
     FileFragmentStore, FragmentGeneration, FragmentStore, InstallOutcome,
 };
+use ah_extensions::tenant_store::TENANTS_DIR;
 use ah_extensions::update::plan_update;
 use ah_extensions::update_policy::{CheckStatus, HardCheck, ReleaseRelation};
 use ah_extensions::{
-    PublisherIdentity, Registry, Revocation, RevocationList, ServerExtensionStores, ServerTenancy,
-    StoreCaller, StoreScope, TenantId, TenantInstallRequest, TenantStoreError, TenantWriteError,
-    VerifiedArtifact, load_extension,
+    ExtensionStore, PerTenantStore, PublisherIdentity, Registry, Revocation, RevocationList,
+    ServerExtensionStores, ServerTenancy, StoreCaller, StoreScope, TenantId, TenantInstallRequest,
+    TenantStoreError, TenantWriteError, VerifiedArtifact, VersionIdentity, load_extension,
 };
 use config_core::Scope;
 use support::logged;
@@ -293,6 +294,381 @@ fn single_tenant_store_writes_land_in_the_server_wide_store() {
         assert_eq!(list.revocations.len(), 1, "{list:?}");
         assert!(stores.purge(&caller, StoreScope::OwnTenant, "notes")?);
         assert!(!server_root.join("notes").exists());
+        Ok(())
+    });
+}
+
+/// A multi-tenant server over `server_root` that keeps a store per tenant.
+fn per_tenant_server(server_root: &Path) -> ServerExtensionStores {
+    ServerExtensionStores::new(server_root, ServerTenancy::MultiTenant)
+        .with_per_tenant_store(PerTenantStore::Enabled)
+}
+
+/// The version of `name` a launch for `tenant` resolves, read from the manifest
+/// in the directory the launch store resolves the name to.
+fn launched(
+    stores: &ServerExtensionStores,
+    tenant: Option<&TenantId>,
+    name: &str,
+) -> R<Option<String>> {
+    match stores.launch_store(tenant).extension_dir(name) {
+        Some(dir) => Ok(Some(load_extension(&dir)?.manifest.version)),
+        None => Ok(None),
+    }
+}
+
+/// Every build of `name@version`, as a revocation without a content hash
+/// matches it.
+fn any_build(name: &str, version: &str) -> VersionIdentity {
+    VersionIdentity {
+        name: name.to_string(),
+        version: version.to_string(),
+        content_hash: "any-build".to_string(),
+    }
+}
+
+/// Check 1: with the per-tenant store, one tenant's install, revocation,
+/// revocation propagation and purge are invisible to another tenant (and to
+/// the operator's server-wide view), and no reference another tenant can write
+/// reaches the first tenant's store.
+#[test]
+fn tenant_installs_and_revocations_are_invisible_to_other_tenants() {
+    logged("tenant-isolation", |log| {
+        let temp = tempfile::tempdir()?;
+        let server_root = temp.path().join("extensions");
+        let registry = Registry::new(temp.path().join("market"));
+        let work = temp.path().join("work");
+        let terms = Terms::new()?;
+        let stores = per_tenant_server(&server_root);
+        let (acme, globex) = (TenantId::new("acme")?, TenantId::new("globex")?);
+        let acme_admin = StoreCaller::tenant_admin(acme.clone());
+        let globex_admin = StoreCaller::tenant_admin(globex.clone());
+        let v1 = signed(&registry, &work, "notes", "1.0.0")?;
+        let v2 = signed(&registry, &work, "notes", "2.0.0")?;
+
+        // acme installs notes@1.0.0, revokes notes@2.0.0, and propagates a
+        // registry revocation of notes@0.9.0, all in its own store.
+        let acme_record = FileFragmentStore::new(temp.path().join("acme.json"));
+        let outcome = terms.install(
+            &stores,
+            &acme_admin,
+            StoreScope::OwnTenant,
+            &v1,
+            &acme_record,
+        )?;
+        writeln!(log, "acme install -> {}", outcome.store_dir.display())?;
+        assert_eq!(outcome.store_dir, stores.tenant_root(&acme).join("notes"));
+        stores.revoke(
+            &acme_admin,
+            StoreScope::OwnTenant,
+            "notes",
+            "2.0.0",
+            None,
+            Some("acme withdrew it".into()),
+        )?;
+        let added = stores.merge_revocations_for_name(
+            &acme_admin,
+            StoreScope::OwnTenant,
+            &revocation("notes", "0.9.0"),
+            "notes",
+        )?;
+        assert_eq!(added, 1);
+
+        // acme launches what it installed and honours its own revocations...
+        assert_eq!(
+            launched(&stores, Some(&acme), "notes")?.as_deref(),
+            Some("1.0.0")
+        );
+        let acme_revocations = stores.launch_revocations(Some(&acme))?;
+        assert!(acme_revocations.is_revoked(v2.identity()));
+        assert!(acme_revocations.is_revoked(&any_build("notes", "0.9.0")));
+
+        // ...and globex sees none of it, nor does the operator's view.
+        assert_eq!(launched(&stores, Some(&globex), "notes")?, None);
+        assert!(stores.launch_store(Some(&globex)).extension_names().is_empty());
+        assert!(stores.launch_revocations(Some(&globex))?.revocations.is_empty());
+        assert_eq!(launched(&stores, None, "notes")?, None);
+        assert!(stores.launch_revocations(None)?.revocations.is_empty());
+
+        // globex installs the very version acme revoked: globex launches it,
+        // unrevoked, while acme keeps 1.0.0 and keeps refusing 2.0.0.
+        let globex_record = FileFragmentStore::new(temp.path().join("globex.json"));
+        terms.install(
+            &stores,
+            &globex_admin,
+            StoreScope::OwnTenant,
+            &v2,
+            &globex_record,
+        )?;
+        assert_eq!(
+            launched(&stores, Some(&globex), "notes")?.as_deref(),
+            Some("2.0.0")
+        );
+        assert!(!stores.launch_revocations(Some(&globex))?.is_revoked(v2.identity()));
+        assert_eq!(
+            launched(&stores, Some(&acme), "notes")?.as_deref(),
+            Some("1.0.0")
+        );
+        assert!(stores.launch_revocations(Some(&acme))?.is_revoked(v2.identity()));
+
+        // globex purges its copy; acme's copy stays.
+        assert!(stores.purge(&globex_admin, StoreScope::OwnTenant, "notes")?);
+        assert_eq!(launched(&stores, Some(&globex), "notes")?, None);
+        assert_eq!(
+            launched(&stores, Some(&acme), "notes")?.as_deref(),
+            Some("1.0.0")
+        );
+
+        // No reference globex can write resolves into acme's store.
+        let globex_store = stores.launch_store(Some(&globex));
+        for crafted in [
+            "../acme/notes",
+            ".tenants/acme/notes",
+            "../../extensions/.tenants/acme/notes",
+        ] {
+            assert_eq!(globex_store.extension_dir(crafted), None, "{crafted}");
+        }
+        // Nothing reached the server-wide store.
+        assert!(!server_root.join("notes").exists());
+        assert!(!server_root.join("revocations.toml").exists());
+        Ok(())
+    });
+}
+
+/// Check 2: the server operator's server-wide entries, an install and a
+/// revocation, apply to every tenant, and a tenant's own store can shadow the
+/// operator's Extension for that tenant alone but cannot lift the operator's
+/// revocation.
+#[test]
+fn an_operator_server_wide_entry_applies_to_every_tenant() {
+    logged("tenant-operator-entries", |log| {
+        let temp = tempfile::tempdir()?;
+        let server_root = temp.path().join("extensions");
+        let registry = Registry::new(temp.path().join("market"));
+        let work = temp.path().join("work");
+        let terms = Terms::new()?;
+        let stores = per_tenant_server(&server_root);
+        let (acme, globex) = (TenantId::new("acme")?, TenantId::new("globex")?);
+        let v1 = signed(&registry, &work, "ops-tool", "1.0.0")?;
+        let v2 = signed(&registry, &work, "ops-tool", "2.0.0")?;
+
+        let operator = StoreCaller::operator();
+        let operator_record = FileFragmentStore::new(temp.path().join("operator.json"));
+        let outcome = terms.install(
+            &stores,
+            &operator,
+            StoreScope::ServerWide,
+            &v2,
+            &operator_record,
+        )?;
+        writeln!(log, "operator install -> {}", outcome.store_dir.display())?;
+        assert_eq!(outcome.store_dir, server_root.join("ops-tool"));
+        stores.revoke(
+            &operator,
+            StoreScope::ServerWide,
+            "ops-tool",
+            "1.0.0",
+            None,
+            Some("compromised".into()),
+        )?;
+
+        for tenant in [Some(&acme), Some(&globex), None] {
+            assert_eq!(
+                launched(&stores, tenant, "ops-tool")?.as_deref(),
+                Some("2.0.0"),
+                "{tenant:?} launches the operator's install"
+            );
+            assert!(
+                stores.launch_revocations(tenant)?.is_revoked(v1.identity()),
+                "{tenant:?} honours the operator's revocation"
+            );
+        }
+
+        // acme installs the revoked 1.0.0 in its own store: it shadows the
+        // operator's 2.0.0 for acme alone, and the operator's revocation still
+        // refuses it at acme's launch.
+        let acme_admin = StoreCaller::tenant_admin(acme.clone());
+        let acme_record = FileFragmentStore::new(temp.path().join("acme.json"));
+        terms.install(
+            &stores,
+            &acme_admin,
+            StoreScope::OwnTenant,
+            &v1,
+            &acme_record,
+        )?;
+        assert_eq!(
+            launched(&stores, Some(&acme), "ops-tool")?.as_deref(),
+            Some("1.0.0")
+        );
+        assert!(stores.launch_revocations(Some(&acme))?.is_revoked(v1.identity()));
+        assert_eq!(
+            launched(&stores, Some(&globex), "ops-tool")?.as_deref(),
+            Some("2.0.0")
+        );
+        Ok(())
+    });
+}
+
+/// Check 3: a tenant administrator, or any caller who is not the server
+/// operator, cannot write a server-wide entry: not an install, an update, a
+/// revocation, a revocation propagation or a purge. The refused writes leave
+/// every byte under the store root as it was, and the operator's entries keep
+/// applying to the tenant.
+#[test]
+fn a_tenant_admin_cannot_write_a_server_wide_entry() {
+    logged("tenant-admin-server-wide-refused", |log| {
+        let temp = tempfile::tempdir()?;
+        let server_root = temp.path().join("extensions");
+        let registry = Registry::new(temp.path().join("market"));
+        let work = temp.path().join("work");
+        let terms = Terms::new()?;
+        let stores = per_tenant_server(&server_root);
+        let acme = TenantId::new("acme")?;
+        let v1 = signed(&registry, &work, "notes", "1.0.0")?;
+        let v2 = signed(&registry, &work, "notes", "2.0.0")?;
+
+        let operator_record = FileFragmentStore::new(temp.path().join("operator.json"));
+        terms.install(
+            &stores,
+            &StoreCaller::operator(),
+            StoreScope::ServerWide,
+            &v1,
+            &operator_record,
+        )?;
+        stores.revoke(
+            &StoreCaller::operator(),
+            StoreScope::ServerWide,
+            "notes",
+            "0.1.0",
+            None,
+            None,
+        )?;
+        let plan = plan_update(
+            &operator_record.load()?.fragment,
+            "notes",
+            &v2,
+            &terms.owner,
+            &terms.admin,
+            ReleaseRelation::Upgrade,
+            &terms.checks,
+        )?;
+        let before = tree(&server_root)?;
+
+        let record = FileFragmentStore::new(temp.path().join("acme.json"));
+        for caller in [
+            StoreCaller::tenant_admin(acme.clone()),
+            StoreCaller::new(None, false),
+        ] {
+            for (write, result) in tenant_writes(
+                &stores,
+                &terms,
+                &caller,
+                StoreScope::ServerWide,
+                &v2,
+                &plan,
+                &record,
+            ) {
+                writeln!(log, "{caller:?} {write} -> {result:?}")?;
+                let error = result.expect_err("only the operator writes server-wide");
+                assert_eq!(
+                    error.refusal(),
+                    Some(&TenantStoreError::ServerWideRequiresOperator {
+                        tenant: caller.tenant().cloned()
+                    }),
+                    "{write}: {error}"
+                );
+            }
+        }
+        assert_eq!(tree(&server_root)?, before, "no server-wide byte changed");
+        assert_eq!(
+            launched(&stores, Some(&acme), "notes")?.as_deref(),
+            Some("1.0.0")
+        );
+        assert!(stores.launch_revocations(Some(&acme))?.is_revoked(&any_build("notes", "0.1.0")));
+        Ok(())
+    });
+}
+
+/// Check 4: step (a)'s refusal holds while the per-tenant store is disabled,
+/// or not configured at all. Every tenant write is refused, nothing is written,
+/// no tenant store is even created, and a launch for the tenant reads only the
+/// server-wide store.
+#[test]
+fn the_tenant_write_refusal_holds_while_the_per_tenant_store_is_disabled_or_absent() {
+    logged("tenant-refusal-per-tenant-store-off", |log| {
+        let temp = tempfile::tempdir()?;
+        let registry = Registry::new(temp.path().join("market"));
+        let work = temp.path().join("work");
+        let terms = Terms::new()?;
+        let acme = TenantId::new("acme")?;
+        let v1 = signed(&registry, &work, "notes", "1.0.0")?;
+        let v2 = signed(&registry, &work, "notes", "2.0.0")?;
+
+        for (label, configure) in [
+            ("absent", None),
+            ("disabled", Some(PerTenantStore::Disabled)),
+        ] {
+            let server_root = temp.path().join(label).join("extensions");
+            let mut stores = ServerExtensionStores::new(&server_root, ServerTenancy::MultiTenant);
+            if let Some(per_tenant) = configure {
+                stores = stores.with_per_tenant_store(per_tenant);
+            }
+            assert_eq!(
+                stores.per_tenant_store(),
+                PerTenantStore::Disabled,
+                "{label}"
+            );
+            let operator_record = FileFragmentStore::new(temp.path().join(label).join("op.json"));
+            terms.install(
+                &stores,
+                &StoreCaller::operator(),
+                StoreScope::ServerWide,
+                &v1,
+                &operator_record,
+            )?;
+            let plan = plan_update(
+                &operator_record.load()?.fragment,
+                "notes",
+                &v2,
+                &terms.owner,
+                &terms.admin,
+                ReleaseRelation::Upgrade,
+                &terms.checks,
+            )?;
+            let before = tree(&server_root)?;
+
+            let caller = StoreCaller::tenant_admin(acme.clone());
+            let record = FileFragmentStore::new(temp.path().join(label).join("acme.json"));
+            for (write, result) in tenant_writes(
+                &stores,
+                &terms,
+                &caller,
+                StoreScope::OwnTenant,
+                &v2,
+                &plan,
+                &record,
+            ) {
+                writeln!(log, "{label} {write} -> {result:?}")?;
+                let error = result.expect_err("no per-tenant store: the write is refused");
+                assert_eq!(
+                    error.refusal(),
+                    Some(&TenantStoreError::PerTenantStoreRequired {
+                        tenant: acme.clone()
+                    }),
+                    "{label} {write}: {error}"
+                );
+            }
+            assert_eq!(tree(&server_root)?, before, "{label}: nothing written");
+            assert!(
+                !server_root.join(TENANTS_DIR).exists(),
+                "{label}: no tenant store is created"
+            );
+            assert_eq!(
+                stores.launch_roots(Some(&acme)),
+                [server_root.clone()],
+                "{label}: a launch reads the server-wide store alone"
+            );
+        }
         Ok(())
     });
 }
