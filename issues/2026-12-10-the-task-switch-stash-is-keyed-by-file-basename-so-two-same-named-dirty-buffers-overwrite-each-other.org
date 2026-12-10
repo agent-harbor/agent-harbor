@@ -1,0 +1,99 @@
+#+TITLE: The task-switch stash is keyed by file basename, so two dirty buffers with the same name overwrite each other and one is restored into the other's file
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 85225edc199b (spec deep review, read, not run)
+  :area: =specs/Editor-Support/Vim-Extension-PRD.md= and =specs/Editor-Support/Emacs-Extension-PRD.md= (§ "Graceful refresh", step 2 "Handle modified buffers"); =specs/REST-Service/API.md= (stash endpoints); =sanitize_stash_basename= in =crates/ah-rest-server/src/handlers/editor_support.rs=; =ide-plugins/nvim/lua/agent-harbor/workspace.lua=, =ide-plugins/emacs/agent-harbor-workspace.el=
+  :kind: design
+  :severity: high
+  :source: review-ah-p1, spec deep review of specs/Editor-Support/, 2026-12-10
+  :END:
+
+* Observed
+
+  The specs key a stashed buffer by its file's basename:
+
+  - =Vim-Extension-PRD.md= line 359: "='stash'=: write each modified buffer
+    to =vim.fn.stdpath('cache') .. '/agent-harbor/stash/<task-id>/<basename>'=,
+    then revert. Restored on next focus."
+  - =Emacs-Extension-PRD.md= line 344: "=stash=: save modified buffer
+    contents to a per-task scratch location
+    (=~/.cache/agent-harbor/emacs-stash/<task-id>/=) and revert. Restored on
+    next focus." (no per-file key given).
+  - =API.md= lines 11945-11947: =POST /api/v1/sessions/{id}/stash?editor_pid=<pid>&path=<path>=
+    stores "raw dirty-buffer bytes under
+    =.ah/stash/<task-id>/<sanitized-basename>/<editor_pid>.buf=", and
+    lines 11948-11950 make =editor_pid= "part of the lookup key".
+
+  The implementation follows the API text:
+
+  - =sanitize_stash_basename= (=editor_support.rs= lines 621-629) keeps
+    only the last path segment; the store overwrites atomically.
+  - Both plugins send the full branch-relative path, record it in an
+    in-memory index and, on the next focus, fetch each recorded path and
+    load the bytes into that path's buffer, marked modified
+    (=workspace.lua= =stash_buffer= lines 364-368, =restore_stash= lines
+    516-537; =agent-harbor-workspace.el= lines 222-231, 313-323). Two
+    recorded paths with the same basename get the same (last-written)
+    bytes.
+  - The ah-rest-server stash test (=rest_api.rs= around lines 339-360)
+    asserts the basename-only key; the plugin tests stash a single file.
+
+  The two PRDs also disagree with =API.md= on where the stash lives (the
+  editor's local cache in the PRDs; the daemon's task workspace in the API
+  and the code), and "Restored on next focus" does not hold after an editor
+  restart: the index is in memory and the lookup key includes the old
+  editor's PID, while the stashed buffers were marked unmodified, so
+  quitting the editor gives no unsaved-changes warning.
+
+* Expected
+
+  Not specified. Proposed: the stash key is the normalized branch-relative
+  path (or a hash of it), not its basename; the stash index is durable
+  and keyed by a stable editor identity rather than the PID, so a restart
+  can restore; both PRDs and =API.md= describe one location (the daemon
+  endpoint); and the spec states that a stashed buffer is reverted before
+  it is re-pointed at the new branch.
+
+* Evidence
+
+  Inferred from reading at 85225edc199b; nothing was run.
+
+  - =grep -n -A10 'fn sanitize_stash_basename' crates/ah-rest-server/src/handlers/editor_support.rs=
+  - =grep -n 'sanitized-basename' specs/REST-Service/API.md=
+  - =grep -n -A22 'local function restore_stash' ide-plugins/nvim/lua/agent-harbor/workspace.lua=
+
+  An independent reader (a fresh sub-agent given the claim and citations,
+  not the reasoning) re-read every citation at 85225edc199b and upheld it as
+  high severity: silent loss of unsaved edits on an implemented path the
+  default =prompt= dialog offers, needing only two dirty buffers that share
+  a basename (=mod.rs=, =index.ts=, =__init__.py=). Correction applied: the
+  Emacs PRD names only a directory; the basename key comes from the Vim
+  PRD, =API.md=, the plan (=milestones/Editor-Support/Editor-Support.milestones.org=
+  lines 367-368) and the server.
+  The reader also found that the in-memory index is never cleared, so the
+  stash is re-applied on every later focus, and that the Vim 9 fallback
+  ignores =stash= (=autoload/agent_harbor.vim= lines 1502-1512).
+
+* Related
+
+  - =issues/2026-12-10-branchfs-saves-in-vim-and-emacs-carry-a-branch-wide-expected-head-that-goes-stale-after-a-sibling-save.org=
+
+* Confirmation
+
+  Not yet confirmed. Repository: agent-harbor. Two assertions:
+
+  1. Server: a test in =crates/ah-rest-server/tests/= (beside the existing
+     stash test in =rest_api.rs=) posts to
+     =/api/v1/sessions/{id}/stash?editor_pid=1&path=crates/a/src/lib.rs=
+     with body "A", then =path=crates/b/src/lib.rs= with body "B", then
+     GETs =path=crates/a/src/lib.rs=. Expected "A"; today it returns "B",
+     which shows the stated reason. Control: two paths with different
+     basenames each return their own bytes.
+  2. Plugin: the Neovim plugin's headless test (=ide-plugins/nvim/tests/=)
+     opens two modified buffers at those paths under a branch root, runs
+     the task switch with =on_switch_modified = 'stash'=, switches back,
+     and asserts each buffer holds its own text. Same test for Emacs in
+     =ide-plugins/emacs/tests/= with ERT. Platform-independent.
