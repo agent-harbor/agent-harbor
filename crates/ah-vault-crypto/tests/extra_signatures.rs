@@ -4,10 +4,8 @@
 //! Independent wire vectors and strict-verification regressions for Extra
 //! signatures. Credential provenance deliberately keeps its existing API.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::Write;
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use ah_vault_crypto::sign::{ProvenanceSigner, ProvenanceVerifier};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
@@ -28,59 +26,12 @@ fn decode<const N: usize>(hex: &str) -> [u8; N] {
     std::array::from_fn(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
 }
 
-/// Persistent unique full-output logs without adding an I/O dependency to the
-/// pure crypto crate. All test diagnostics go through this file, including panic
-/// messages/backtraces; only a bounded artifact pointer is printed on failure.
+mod support;
+
+/// Every test of this file logs under `target/test-logs/extra-signatures/`
+/// ([`support::logged`]).
 fn logged(name: &str, body: impl FnOnce(&mut File)) {
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let root = std::env::var_os("CARGO_TARGET_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target")
-        })
-        .join("test-logs/extra-signatures");
-    std::fs::create_dir_all(&root).unwrap();
-    let (mut file, path) = loop {
-        let path = root.join(format!(
-            "{name}-{}-{}-{}.log",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            SEQUENCE.fetch_add(1, Ordering::Relaxed),
-        ));
-        match OpenOptions::new().create_new(true).write(true).open(&path) {
-            Ok(file) => break (file, path),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => panic!("cannot create test log {}: {error}", path.display()),
-        }
-    };
-    writeln!(file, "test: {name}").unwrap();
-    let result = catch_unwind(AssertUnwindSafe(|| body(&mut file)));
-    if let Err(panic) = result {
-        let message = panic
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| panic.downcast_ref::<&str>().copied())
-            .unwrap_or("non-string panic");
-        writeln!(
-            file,
-            "PANIC: {message}\n{}",
-            std::backtrace::Backtrace::force_capture()
-        )
-        .unwrap();
-        file.flush().unwrap();
-        let _ = writeln!(
-            std::io::stderr().lock(),
-            "test output: {} ({} bytes)",
-            path.display(),
-            file.metadata().unwrap().len(),
-        );
-        resume_unwind(panic);
-    }
-    writeln!(file, "PASS").unwrap();
-    file.flush().unwrap();
+    support::logged("extra-signatures", name, body);
 }
 
 #[test]

@@ -15,7 +15,10 @@
 //!   AES-256-GCM alternate) that defends against invisible-salamander /
 //!   key-substitution attacks via an explicit HKDF-SHA-256 commitment tag.
 //! - [`envelope`] — envelope encryption: per-secret DEKs, seal/open a secret
-//!   under its DEK, wrap/unwrap a DEK under a KEK (UMK or Team Key).
+//!   under its DEK, wrap/unwrap a DEK under a KEK (UMK or Team Key), and the
+//!   format-2 vault object functions that bind each object to its vault id,
+//!   object id, version and tombstone flag, with the migration from format 1.
+//! - [`binding`] — the canonical associated data of a format-2 vault object.
 //! - [`wrap`] — X25519 sealed-box-style recipient wrapping of keys/DEKs.
 //! - [`sign`] — Ed25519 provenance signatures over
 //!   `(secret-id, version, ciphertext, timestamp)`, plus the domain-separated
@@ -37,6 +40,7 @@
 #![warn(missing_docs)]
 
 pub mod aead;
+pub mod binding;
 pub mod envelope;
 pub mod error;
 pub mod hkdf_util;

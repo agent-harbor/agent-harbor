@@ -31,6 +31,17 @@ pub enum CryptoError {
     #[error("malformed ciphertext or blob: {0}")]
     MalformedInput(&'static str),
 
+    /// A vault object in format 1, whose associated data binds none of its
+    /// vault id, object id, version or tombstone flag, reached an operation
+    /// that needs format 2 (`specs/Platform-Login-and-Credential-Sync.md`
+    /// § "Object binding"). An object at rest is migrated
+    /// ([`crate::envelope::migrate_object`]); one received from the relay is
+    /// refused. The format byte is public, so this reveals nothing secret.
+    #[error(
+        "vault object is in format 1, which binds no vault id, object id, version or tombstone flag"
+    )]
+    LegacyFormat,
+
     /// An unknown or unsupported algorithm id appeared in a header.
     #[error("unsupported algorithm id: {0}")]
     UnsupportedAlgorithm(u8),

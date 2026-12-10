@@ -29,7 +29,16 @@
 //! ```
 //!
 //! - `MAGIC`  = `b"AV"` (Agent-harbor Vault).
-//! - `FORMAT` = `0x01` (this wire format version).
+//! - `FORMAT` selects what the caller's part of the associated data is
+//!   ([`WireFormat`]):
+//!   - `0x01` = generic: the caller's own associated data ([`seal`] / [`open`]).
+//!     Key wraps, the chat history store and the other users of this layer use
+//!     it, and so does a vault object sealed in format 1, which binds only a
+//!     constant tag.
+//!   - `0x02` = a format-2 vault object: the associated data is an
+//!     [object binding](crate::binding) encoding (vault id, object id, version,
+//!     tombstone flag). Only [`crate::envelope`]'s object functions produce and
+//!     open it, so no caller can put arbitrary associated data under `0x02`.
 //! - `ALG_ID` selects the AEAD backend and thus the nonce length:
 //!   - `0x01` = XChaCha20-Poly1305 (24-byte nonce) — default.
 //!   - `0x02` = AES-256-GCM (12-byte nonce) — alternate.
@@ -38,9 +47,11 @@
 //! - `AEAD_CT` is the backend ciphertext including its own 16-byte auth tag.
 //!
 //! The entire header (`MAGIC..=COMMIT_TAG`) is fed to the AEAD as **associated
-//! data**, so the algorithm id, nonce, and commitment tag are all authenticated
-//! by the AEAD as well — a defence-in-depth against header tampering and
-//! algorithm-confusion.
+//! data**, so the format, algorithm id, nonce, and commitment tag are all
+//! authenticated by the AEAD as well — a defence-in-depth against header
+//! tampering, algorithm-confusion, and turning a format-2 blob back into
+//! format 1. The caller's associated data follows the header, after its `u64`
+//! big-endian length.
 //!
 //! References:
 //! - XChaCha20-Poly1305 (libsodium): <https://doc.libsodium.org/secret-key_cryptography/aead/chacha20-poly1305/xchacha20-poly1305_construction>
@@ -59,8 +70,56 @@ use chacha20poly1305::XChaCha20Poly1305;
 use rand_core::{OsRng, RngCore};
 
 const MAGIC: [u8; 2] = *b"AV";
-const FORMAT: u8 = 0x01;
 const COMMIT_LEN: usize = 32;
+
+/// The wire format of a blob, serialized as its `FORMAT` header byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WireFormat {
+    /// `0x01`: the associated data is the caller's own. Also the format of a
+    /// vault object sealed in format 1, which binds no object labels.
+    Generic,
+    /// `0x02`: a format-2 vault object, whose associated data is an
+    /// [object binding](crate::binding) encoding.
+    ObjectBound,
+}
+
+impl WireFormat {
+    fn byte(self) -> u8 {
+        match self {
+            WireFormat::Generic => 0x01,
+            WireFormat::ObjectBound => 0x02,
+        }
+    }
+
+    fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0x01 => Some(WireFormat::Generic),
+            0x02 => Some(WireFormat::ObjectBound),
+            _ => None,
+        }
+    }
+}
+
+/// Read the wire format from a blob's header without opening it.
+///
+/// The `FORMAT` byte is authenticated only when the blob is opened, so this
+/// is for routing (which opener to use, whether a vault object still needs
+/// migration), never a security decision on its own.
+pub fn wire_format(blob: &[u8]) -> Result<WireFormat> {
+    if blob.len() < 4 {
+        return Err(CryptoError::MalformedInput("blob too short for header"));
+    }
+    if blob[0..2] != MAGIC {
+        return Err(CryptoError::MalformedInput("bad magic"));
+    }
+    WireFormat::from_byte(blob[2]).ok_or(CryptoError::MalformedInput("unsupported wire format"))
+}
+
+/// The AEAD backend a blob was sealed with, read from its header.
+pub(crate) fn blob_alg(blob: &[u8]) -> Result<AeadAlg> {
+    wire_format(blob)?;
+    AeadAlg::from_id(blob[3])
+}
 
 /// AEAD backend selector, serialized as the `ALG_ID` byte in the header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,6 +189,19 @@ fn header_len(alg: AeadAlg) -> usize {
 /// collision risk; AES-GCM's 96-bit nonce is acceptable here because each DEK
 /// encrypts a single small object (per-secret keys), not a high-volume stream.
 pub fn seal(alg: AeadAlg, key: &SymmetricKey, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+    seal_as(WireFormat::Generic, alg, key, plaintext, aad)
+}
+
+/// [`seal`] in the given wire format. Crate-private: a
+/// [`WireFormat::ObjectBound`] blob is sealed only by [`crate::envelope`]'s
+/// object functions, with an object binding encoding as `aad`.
+pub(crate) fn seal_as(
+    format: WireFormat,
+    alg: AeadAlg,
+    key: &SymmetricKey,
+    plaintext: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>> {
     let mut nonce = vec![0u8; alg.nonce_len()];
     OsRng.fill_bytes(&mut nonce);
 
@@ -140,7 +212,7 @@ pub fn seal(alg: AeadAlg, key: &SymmetricKey, plaintext: &[u8], aad: &[u8]) -> R
     // confused with each other.
     let mut header = Vec::with_capacity(header_len(alg));
     header.extend_from_slice(&MAGIC);
-    header.push(FORMAT);
+    header.push(format.byte());
     header.push(alg.id());
     header.extend_from_slice(&nonce);
     header.extend_from_slice(&commit);
@@ -188,15 +260,26 @@ pub fn seal(alg: AeadAlg, key: &SymmetricKey, plaintext: &[u8], aad: &[u8]) -> R
 /// time *before* AEAD decryption. Any mismatch — wrong key, tampered header,
 /// tampered ciphertext, or wrong `aad` — yields [`CryptoError::Decryption`].
 pub fn open(key: &SymmetricKey, blob: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
-    // Need at least MAGIC+FORMAT+ALG to learn the layout.
-    if blob.len() < 4 {
-        return Err(CryptoError::MalformedInput("blob too short for header"));
-    }
-    if blob[0..2] != MAGIC {
-        return Err(CryptoError::MalformedInput("bad magic"));
-    }
-    if blob[2] != FORMAT {
-        return Err(CryptoError::MalformedInput("unsupported wire format"));
+    open_as(WireFormat::Generic, key, blob, aad)
+}
+
+/// [`open`] for a blob of the `expected` wire format. Any other format is
+/// refused before decryption. A [`WireFormat::Generic`] blob where a
+/// [`WireFormat::ObjectBound`] one is expected is a format-1 vault object and
+/// fails with [`CryptoError::LegacyFormat`], so a caller never falls back to
+/// opening a vault object without its binding.
+pub(crate) fn open_as(
+    expected: WireFormat,
+    key: &SymmetricKey,
+    blob: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>> {
+    // `wire_format` checks there is at least MAGIC+FORMAT+ALG to learn the
+    // layout from.
+    match (expected, wire_format(blob)?) {
+        (expected, found) if expected == found => {}
+        (WireFormat::ObjectBound, WireFormat::Generic) => return Err(CryptoError::LegacyFormat),
+        _ => return Err(CryptoError::MalformedInput("unsupported wire format")),
     }
     let alg = AeadAlg::from_id(blob[3])?;
     let nlen = alg.nonce_len();
