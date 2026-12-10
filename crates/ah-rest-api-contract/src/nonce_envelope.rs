@@ -42,9 +42,11 @@
 //!
 //! This is the one implementation of the envelope in this crate; callers pass
 //! the tag name and the attributes. Spec: `specs/Multi-Participant-Sessions.md`
-//! § "Per-message attribution envelope"; the same design bounds the
-//! delegated-agent `<untrusted_input>` block (`specs/Delegated-Agent-Layer.md`
-//! § "Prompt-isolation conventions").
+//! § "Per-message attribution envelope". The delegated-agent
+//! `<untrusted_input>` block (`specs/Delegated-Agent-Layer.md`
+//! § "Prompt-isolation conventions") is still built by a separate
+//! implementation in `ah-delegated-agent-session`, which puts the nonce last;
+//! moving it onto this one is an open follow-up outside this crate.
 
 use std::borrow::Cow;
 

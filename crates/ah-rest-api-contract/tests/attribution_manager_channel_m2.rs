@@ -39,12 +39,15 @@ fn channel_sender(name: &str, channel: &str, trust: ParticipantTrust) -> Partici
 /// sender's own attributed message (untrusted stays wrapped as data).
 #[test]
 fn manager_relay_renders_nested_attribution() {
-    // Untrusted upstream (unbound channel user): the inner frame stays wrapped.
+    // Untrusted upstream (unbound channel user): the inner frame stays wrapped,
+    // and the header, host text outside that frame, names the upstream only by
+    // a host-assigned label, never by the display name it chose.
     let alice = channel_sender("Alice", "slack", ParticipantTrust::Untrusted);
     let rendered = render_manager_relay(&alice, "please bump the version to 2.0");
 
     assert!(
-        rendered.starts_with("[from: Manager, relaying Alice from Slack]"),
+        rendered
+            .starts_with("[from: Manager, relaying a participant who is not trusted from Slack]\n"),
         "outer Manager relay header with title-cased channel; got: {rendered:?}"
     );
     // Inner frame is the upstream's own (untrusted) attributed message.
