@@ -579,7 +579,7 @@ approved identity
    - **`.ahr` Recording Archive Root Subkey (`K_ahr`) & Per-Session `.ahr` DEK (`K_ahr_dek`):**
      `K_ahr = HKDF-SHA256(salt = db_salt, ikm = M_chat, info = "AH/chat-history/ahr-archive/v1")`
      `K_ahr_dek = HKDF-SHA256(salt = session_id_bytes, ikm = K_ahr, info = "AH/chat-history/ahr-dek/v1")`
-     ☐ Derived (`ChatHistoryKeys` in `crates/ah-local-db/src/chat_history.rs`) but unused: no recording is sealed under it (§3.2). A recorder may not hold it either, because [Sensitive-Store-Key-Custody.md KC-AREQ2](Sensitive-Store-Key-Custody.md#kc-areq2-writing-never-needs-the-read-key) gives every writer only a public key; SDS4 therefore plans to seal recordings to a recipient key ([Lockable history key](#lockable-history-key)).
+     ☐ Derived (`ChatHistoryKeyHierarchy` in `crates/ah-local-db/src/chat_history.rs`) but unused: no recording is sealed under it (§3.2). A recorder may not hold it either, because [Sensitive-Store-Key-Custody.md KC-AREQ2](Sensitive-Store-Key-Custody.md#kc-areq2-writing-never-needs-the-read-key) gives every writer only a public key; SDS4 therefore plans to seal recordings to a recipient key ([Lockable history key](#lockable-history-key)).
 
 ---
 

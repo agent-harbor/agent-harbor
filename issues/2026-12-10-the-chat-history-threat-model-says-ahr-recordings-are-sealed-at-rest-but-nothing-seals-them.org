@@ -48,12 +48,13 @@
     - =encrypt_ahr_archive= and =EncryptedChatHistoryStore::encrypt_session_ahr=
       in =crates/ah-local-db/src/chat_history.rs=;
     - =seal_recording= in =crates/ah-recorder/src/recording_seal.rs=. It was
-      added by =9ad2ccd281= (2026-10-29), which is still the only commit that
-      calls it.
+      added by =9ad2ccd281= (2026-10-29), and no later commit added a call to
+      it.
   - No production code provisions a key to seal to:
-    - The symmetric =K_ahr= is derived by =ChatHistoryKeys=, from =M_chat=
-      (the OS store) and =db_salt= (inside the database). KC-AREQ2 of
-      =specs/Sensitive-Store-Key-Custody.md= forbids handing it to a writer.
+    - The symmetric =K_ahr= is derived by =ChatHistoryKeyHierarchy=, from
+      =M_chat= (the OS store) and =db_salt= (inside the database). KC-AREQ2
+      of =specs/Sensitive-Store-Key-Custody.md= forbids handing it to a
+      writer.
     - The SDS4 recipient key pair is minted only by =lock_history_key=, and
       no history path calls it. =ah-screen-archive= calls it, but only to
       lock its own archive.
@@ -109,7 +110,7 @@
   #+end_src
 
   #+begin_example
-  specs/Email-Login-Link-Forwarding.md:3295      (another store; not a recording)
+  specs/Email-Login-Link-Forwarding.md:3295
   specs/Encrypted-Chat-History-Database.md:179
   specs/Local-Mode.md:101
   specs/ah-agent-record.md:57
@@ -131,7 +132,8 @@
   9ad2ccd281 2026-10-29 feat(ah-local-db): lockable history key, sealed spool, recorder AHRE (SDS4)
   #+end_example
 
-  These hits are definitions, the store wrapper, a re-export and tests
+  The =Email-Login-Link-Forwarding.md= hit is about another store. The
+  crate hits are definitions, the store wrapper, a re-export and tests
   (=chat_history.rs:3932= and =recording_seal.rs:204,265= are test modules);
   none is a production call. The =platform= submodule has none either.
 
@@ -152,8 +154,9 @@
 
 * Decision taken here (2026-12-10): the model is corrected
 
-  Sealing is not implemented in this change, because none of the four things
-  it needs is in =ah-recorder=:
+  Sealing is not implemented in this change. It needs four things, and only
+  the last could be built in =ah-recorder=, where it waits on an owner
+  decision:
 
   1. *A key.* The writer may hold only a public key (KC-AREQ2), and none is
      provisioned. The SDS4 pair exists only while history is locked, and
@@ -170,7 +173,7 @@
        (=next_event_index_after=) and de-duplicates the same way
        (=write_event_once=, =write_delivery_event_once=);
      - =ah-server= rebuilds its reconnect cursor by counting events.
-  4. *A format.* The two envelopes conflict (table above), and both are
+  4. *A format.* The two envelopes conflict (listed above), and both are
      whole-stream envelopes. Which one is the recording format is an open
      operator question (Q-826).
 
@@ -189,6 +192,8 @@
   - =specs/Local-Mode.md=, =specs/ah-agent-record.md= and
     =specs/Sensitive-Store-Key-Custody.md=: their sealing claims are
     corrected.
+  - =docs/research/App-Bound-Encryption.md= § 4.1: the history master key no
+    longer lists =.ahr= among what it protects.
   - =crates/ah-recorder/src/recording_seal.rs=: the module documentation now
     says the module is a library only.
 
@@ -458,8 +463,9 @@
     recipient, simulating a sealing writer. Result: *green*
     (=1 passed; 0 failed=). The test therefore separates a sealed recording
     from a plain one in both directions.
-  - At the head of the branch that recorded this issue: *red*, the same
-    failure, because this change does not seal.
+  - At =1e1c955933= (the change that recorded this issue, merged with
+    =agents= at =84784f626d=): *red*, the same failure, because the change
+    does not seal.
 
   Once a writer seals, this test passes with the recipient handed to it.
   Writing unsealed again (the falsifying mutation) turns it red.
