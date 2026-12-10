@@ -1456,6 +1456,7 @@
     "ingester",
     "init",
     "initdb",
+    "initgroups",
     "initialisation",
     "initialise",
     "initialised",

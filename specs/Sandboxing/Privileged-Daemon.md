@@ -200,7 +200,7 @@ In the forked child, before `execve()`:
 
 1. **Chroot** — `chroot(path)` if `apply_chroot=true`. The path is the AgentHarborFS mount point or a prepared chroot environment.
 2. **Chdir** — `chdir(working_directory)` relative to the chroot root.
-3. **Setgid** — `setgid(target_gid)` to the requesting user's group.
+3. **Supplementary groups, then setgid** — `setgroups()` to the requesting user's supplementary groups, then `setgid(target_gid)` to its group. The groups are the ones `initgroups(3)` gives the user that `target_uid` names, with `target_gid`, or none when `target_uid` names no user. Without this step the workload would keep root's supplementary groups (on macOS `admin`, `operator`, `tty`, …) and the access they grant. The daemon reads the groups from the user database (`getgrouplist(3)`) before it forks, because reading it between `fork` and `exec` in a multi-threaded process is not safe; the child only makes the system calls. If `setgroups` fails the launch fails: the workload never runs with the daemon's groups. A daemon that is not root cannot change supplementary groups, and a child of it keeps its own user's.
 4. **Setuid** — `setuid(target_uid)` to the requesting user. **This is the privilege drop point** — after this call the process can no longer regain root.
 5. **Seatbelt** — If `apply_seatbelt=true`, build and apply a Seatbelt (SBPL) profile from the request's allow/deny lists:
    - `allow_read`, `allow_write`, `allow_exec` — path lists for Seatbelt file policy.
@@ -211,6 +211,8 @@ In the forked child, before `execve()`:
 
 6. **Clear environment** — `env_clear()` removes all inherited variables; only explicitly provided env vars are set.
 7. **Exec** — the specified command replaces the process image.
+
+Every other child the daemon starts as another identity drops privileges the same way, with steps 3 and 4: a `RunElevated` command whose target is not the daemon's own identity, and the AgentHarborFS FUSE host on Linux.
 
 ### 4. Reply, then report the exit over the session socket
 

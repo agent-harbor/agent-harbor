@@ -13,6 +13,7 @@ use crate::operations::{
     handle_zfs_list_snapshots, handle_zfs_renew_lease, handle_zfs_snapshot_owned,
     handle_zfs_unmount_exact, handle_zfs_unmount_owned,
 };
+use crate::privilege_drop::ChildIdentity;
 use crate::types::{
     AgentHarborFsFuseMountRequest, AgentHarborFsInterposeMountHints,
     AgentHarborFsInterposeMountRequest, Request, Response,
@@ -3024,6 +3025,28 @@ impl DaemonState {
         }
         let log_file_for_preexec = log_file.clone();
 
+        // Steps 3 and 4 of the pre-exec setup give the workload the requesting
+        // user's supplementary groups before its gid and uid; `setgid` and
+        // `setuid` alone would leave it the daemon's (root's `admin`,
+        // `operator`, `tty`, ...). The groups come from the user database,
+        // which is read here, in the daemon: reading it between fork and exec
+        // is not safe (`privilege_drop`).
+        let identity = match ChildIdentity::resolve_async(uid, gid).await {
+            Ok(identity) => identity,
+            Err(err) => {
+                append_log(
+                    &log_file,
+                    &format!(
+                        "cannot resolve the supplementary groups of uid={} gid={}: {}",
+                        uid, gid, err
+                    ),
+                );
+                return Response::error(format!(
+                    "cannot resolve the supplementary groups of uid {uid}: {err}"
+                ));
+            }
+        };
+
         if apply_chroot && !chroot_path.is_empty() {
             let chroot_c = match CString::new(chroot_path.clone()) {
                 Ok(c) => c,
@@ -3083,24 +3106,20 @@ impl DaemonState {
                         }
                         preexec_stderr("chdir succeeded");
                     }
-                    preexec_stderr(&format!("attempting setgid({})", gid));
-                    if libc::setgid(gid) != 0 {
-                        let err = std::io::Error::last_os_error();
-                        let msg = format!("setgid({}) failed: {}", gid, err);
-                        preexec_stderr(&format!("setgid FAILED: {:?}", err));
+                    preexec_stderr(&format!(
+                        "attempting setgroups({:?}), setgid({}), setuid({})",
+                        identity.supplementary_groups(),
+                        gid,
+                        uid
+                    ));
+                    if let Err(err) = identity.apply() {
+                        let msg =
+                            format!("privilege drop to uid={} gid={} failed: {}", uid, gid, err);
+                        preexec_stderr(&format!("privilege drop FAILED: {}", err));
                         preexec_log(&log_for_chroot, &msg);
-                        return Err(err);
+                        return Err(err.into());
                     }
-                    preexec_stderr("setgid succeeded");
-                    preexec_stderr(&format!("attempting setuid({})", uid));
-                    if libc::setuid(uid) != 0 {
-                        let err = std::io::Error::last_os_error();
-                        let msg = format!("setuid({}) failed: {}", uid, err);
-                        preexec_stderr(&format!("setuid FAILED: {:?}", err));
-                        preexec_log(&log_for_chroot, &msg);
-                        return Err(err);
-                    }
-                    preexec_stderr("setuid succeeded");
+                    preexec_stderr("setgroups, setgid and setuid succeeded");
                     if apply_seatbelt {
                         preexec_stderr("applying seatbelt...");
                         // Apply seatbelt to child
@@ -3157,17 +3176,13 @@ impl DaemonState {
             unsafe {
                 let workdir_clone = workdir.clone();
                 cmd.pre_exec(move || {
-                    if libc::setgid(gid) != 0 {
-                        let err = std::io::Error::last_os_error();
-                        let msg = format!("setgid({}) failed (no chroot): {}", gid, err);
+                    if let Err(err) = identity.apply() {
+                        let msg = format!(
+                            "privilege drop to uid={} gid={} failed (no chroot): {}",
+                            uid, gid, err
+                        );
                         preexec_log(&log_for_no_chroot, &msg);
-                        return Err(err);
-                    }
-                    if libc::setuid(uid) != 0 {
-                        let err = std::io::Error::last_os_error();
-                        let msg = format!("setuid({}) failed (no chroot): {}", uid, err);
-                        preexec_log(&log_for_no_chroot, &msg);
-                        return Err(err);
+                        return Err(err.into());
                     }
                     // Honor workdir even without chroot to keep launch behavior predictable.
                     if !workdir_clone.is_empty() {
@@ -3807,7 +3822,8 @@ impl DaemonState {
     /// (1=SCM_RIGHTS FDs, 2=daemon PTY, 3=client PTY slave) and its
     /// session-socket relay for `Signal`/`PtyResize`/`ExitStatus`, but WITHOUT
     /// the seatbelt/chroot sandboxing — the command runs *elevated*. The
-    /// privilege-drop `setgid`/`setuid` is applied only when the target
+    /// privilege drop (the target's supplementary groups, then `setgid` and
+    /// `setuid`; see [`crate::privilege_drop`]) is applied only when the target
     /// identity differs from the daemon's own euid/egid (so the daemon, when
     /// root, becomes the requested identity; when the target is the daemon's
     /// own identity — the unprivileged test path — no transition is attempted).
@@ -4000,24 +4016,35 @@ impl DaemonState {
         }
 
         // Privilege transition (NO drop to a sandbox; we become the requested
-        // identity). Only attempt setgid/setuid when the target differs from
-        // the daemon's own identity, so the unprivileged test path (target ==
+        // identity). Only transition when the target differs from the
+        // daemon's own identity, so the unprivileged test path (target ==
         // daemon euid) does not call setuid (which would EPERM as non-root).
-        let need_setgid = gid != daemon_gid;
-        let need_setuid = uid != daemon_uid;
-        if need_setgid || need_setuid {
-            // SAFETY: pre_exec runs in the forked child before exec. setgid
-            // must precede setuid so we still have privilege to change the gid.
+        // The child takes the target's supplementary groups before its gid
+        // and uid: `setgid`/`setuid` alone would leave it the daemon's
+        // (`privilege_drop`). They are read from the user database here, in
+        // the daemon, where that is safe; the child only makes the calls.
+        if gid != daemon_gid || uid != daemon_uid {
+            let identity = match ChildIdentity::resolve_async(uid, gid).await {
+                Ok(identity) => identity,
+                Err(err) => {
+                    warn!(
+                        operation = "run_elevated_identity_unresolved",
+                        uid = %uid,
+                        gid = %gid,
+                        error = %err,
+                        "Refused RunElevated: cannot resolve the target's supplementary groups"
+                    );
+                    return Response::error(format!(
+                        "RunElevated refused: cannot resolve the supplementary groups of uid \
+                         {uid}: {err}"
+                    ));
+                }
+            };
+            // SAFETY: pre_exec runs in the forked child before exec, and
+            // `apply` makes only the setgroups, setgid and setuid calls; it
+            // stops at the first failure, which fails the spawn.
             unsafe {
-                cmd.pre_exec(move || {
-                    if need_setgid && libc::setgid(gid) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    if need_setuid && libc::setuid(uid) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
+                cmd.pre_exec(move || identity.apply().map_err(std::io::Error::from));
             }
         }
 

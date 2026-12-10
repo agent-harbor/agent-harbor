@@ -17,6 +17,8 @@ pub mod interpose_manager;
 #[cfg(unix)]
 pub mod operations;
 #[cfg(unix)]
+pub mod privilege_drop;
+#[cfg(unix)]
 pub mod replacement;
 #[cfg(unix)]
 pub mod server;

@@ -48,6 +48,10 @@ mod types;
 // Re-use the library's client module for socket path computation
 #[cfg(unix)]
 use ah_fs_snapshots_daemon::client;
+// ...and its privilege drop, which `server` and `fuse_manager` reach as
+// `crate::privilege_drop`.
+#[cfg(unix)]
+use ah_fs_snapshots_daemon::privilege_drop;
 
 #[cfg(unix)]
 use server::{DaemonServer, DaemonState};

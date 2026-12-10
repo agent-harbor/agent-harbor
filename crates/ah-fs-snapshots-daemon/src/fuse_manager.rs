@@ -1322,16 +1322,25 @@ async fn spawn_agentharborfs_host(
         // On Linux, drop privileges as before
         #[cfg(not(target_os = "macos"))]
         if current_euid == 0 && request.uid != 0 {
-            // Look up username from uid for initgroups call. We need the username
-            // to properly initialize supplementary groups.
-            let username = lookup_username(request.uid);
-            let username_for_log = username.as_ref().map(|s| s.to_string_lossy().into_owned());
+            // The host takes the requesting user's supplementary groups (what
+            // initgroups(3) gives it) before its gid and uid. They are read
+            // from the user database here, before the fork; the child only
+            // makes the system calls (`crate::privilege_drop`).
+            let identity =
+                crate::privilege_drop::ChildIdentity::resolve_async(request.uid, request.gid)
+                    .await
+                    .map_err(|err| {
+                        FuseError::Spawn(format!(
+                            "cannot resolve the supplementary groups of uid {}: {err}",
+                            request.uid
+                        ))
+                    })?;
 
             debug!(
                 uid = request.uid,
                 gid = request.gid,
-                username = ?username_for_log,
-                "looked up username for privilege drop"
+                groups = ?identity.supplementary_groups(),
+                "resolved the FUSE host's identity for the privilege drop"
             );
 
             // The unsafe block is required by CommandExt but the operations are
@@ -1355,8 +1364,6 @@ async fn spawn_agentharborfs_host(
             // code below is kept correct so it's a one-line revert at the
             // gate when the EPERM root cause is identified.
             unsafe {
-                let uid = request.uid;
-                let gid = request.gid;
                 cmd.pre_exec(move || {
                     // PR_SET_KEEPCAPS keeps the permitted-cap set across setuid;
                     // without it, switching uid→non-zero drops every permitted
@@ -1365,28 +1372,10 @@ async fn spawn_agentharborfs_host(
                         return Err(std::io::Error::last_os_error());
                     }
 
-                    // Initialize supplementary groups from the system user database.
-                    if let Some(ref name) = username {
-                        let result = libc::initgroups(name.as_ptr(), gid as libc::gid_t);
-                        if result != 0 {
-                            // initgroups failed, fall back to clearing groups
-                            if libc::setgroups(0, std::ptr::null()) != 0 {
-                                return Err(std::io::Error::last_os_error());
-                            }
-                        }
-                    } else {
-                        // No username found, clear supplementary groups
-                        if libc::setgroups(0, std::ptr::null()) != 0 {
-                            return Err(std::io::Error::last_os_error());
-                        }
-                    }
-                    // Set GID before UID (setuid drops privilege to change gid)
-                    if libc::setgid(gid) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    if libc::setuid(uid) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
+                    // Supplementary groups, then gid, then uid (setuid gives up
+                    // the privilege the other two need); any failure fails the
+                    // spawn.
+                    identity.apply()?;
                     // After a 0 → non-zero setuid, the kernel marks the
                     // process non-dumpable (SUID_DUMP_DISABLE).  Non-dumpable
                     // processes have their ambient set cleared on execve, so
@@ -1502,51 +1491,6 @@ async fn spawn_agentharborfs_host(
         ))
     })?;
     Ok((child, process_group))
-}
-
-/// Look up the username for a given uid from the system password database.
-///
-/// This is used on Linux to call `initgroups()` when dropping privileges,
-/// which requires the username to properly initialize supplementary groups.
-///
-/// Returns `None` if the user cannot be found or an error occurs during lookup.
-#[cfg(target_os = "linux")]
-fn lookup_username(uid: u32) -> Option<CString> {
-    use std::ffi::CStr;
-
-    // Buffer size for getpwuid_r. 1024 is typically enough for most systems,
-    // but we use a larger buffer to be safe. See sysconf(_SC_GETPW_R_SIZE_MAX).
-    let mut buf = vec![0u8; 4096];
-    let mut passwd: libc::passwd = unsafe { std::mem::zeroed() };
-    let mut result: *mut libc::passwd = std::ptr::null_mut();
-
-    // SAFETY: We're calling getpwuid_r with properly sized buffers and checking
-    // the return value. The passwd struct and buffer are valid for the duration
-    // of the call.
-    let ret = unsafe {
-        libc::getpwuid_r(
-            uid,
-            &mut passwd,
-            buf.as_mut_ptr() as *mut libc::c_char,
-            buf.len(),
-            &mut result,
-        )
-    };
-
-    if ret != 0 || result.is_null() {
-        return None;
-    }
-
-    // SAFETY: We've verified result is not null and getpwuid_r succeeded.
-    // The pw_name pointer is valid as long as we don't modify buf.
-    let name_ptr = unsafe { (*result).pw_name };
-    if name_ptr.is_null() {
-        return None;
-    }
-
-    // SAFETY: pw_name is a valid null-terminated C string from the passwd database.
-    let name_cstr = unsafe { CStr::from_ptr(name_ptr) };
-    Some(name_cstr.to_owned())
 }
 
 /// Best-effort chown of `path` to `uid:gid`. Logs a warning on failure.

@@ -403,7 +403,10 @@ the agent-side shim owns the PTY master, the daemon gets the slave FD), the same
 `session_socket` relay for `Signal` / `PtyResize` / `ExitStatus`
 (`TaskManagerMessage`), and the same `SO_PEERCRED` / `getpeereid` authorization.
 Critically, the daemon authorizes the run via the broker's `decision_token`, not
-merely the peer uid — the broker, not the daemon, owns sudo policy.
+merely the peer uid — the broker, not the daemon, owns sudo policy. When the
+target identity is not the daemon's own, the child takes it as a sandbox launch
+does: the target's supplementary groups, then its gid and uid
+([Privileged-Daemon.md, Sandbox launch flow, steps 3 and 4](Privileged-Daemon.md#sandbox-launch-flow-macos)).
 
 When no privileged daemon is present, the per-session broker runs the command
 itself under `sudo -n`, reusing the identical PTY/FD/signal forwarding code path
