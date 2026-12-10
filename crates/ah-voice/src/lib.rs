@@ -46,10 +46,12 @@ pub mod vad;
 pub mod whisper_local;
 
 pub use ambient_commit::{
-    AMBIENT_COMMIT_TTL, AMBIENT_PRESENCE_WINDOW, AmbientCommitGate, AmbientCommitRefusal,
-    AmbientConfirmation, AmbientConfirmationKind, AmbientDeviceId, AmbientProposeError,
-    ConfirmedAmbientCommit, OnDeviceAction, OnDeviceConfirmControl, PendingAmbientCommit,
-    READ_BACK_TAIL_GUARD, ReadBackNonce, ReadBackPlaybackError, is_confirm_utterance,
+    AMBIENT_COMMIT_TTL, AMBIENT_PRESENCE_WINDOW, AMBIENT_VOICE_READ_BACKS_IN_A_ROW,
+    AmbientCommitGate, AmbientCommitRefusal, AmbientConfirmPolicy, AmbientConfirmation,
+    AmbientConfirmationKind, AmbientDeviceId, AmbientProposeError, ConfirmedAmbientCommit,
+    InputOrigin, OnDeviceAction, OnDeviceConfirmControl, PendingAmbientCommit,
+    READ_BACK_TAIL_GUARD, ReadBackNonce, ReadBackPlaybackError, SpeakerVerdict,
+    is_confirm_utterance,
 };
 pub use artifacts::{VoiceArtifactKind, VoiceArtifactRecord, VoiceArtifactStore};
 pub use backend::{
