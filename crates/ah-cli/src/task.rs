@@ -1075,6 +1075,29 @@ impl TaskCreateArgs {
         crate::auto_answer::resolve_auto_answer(self.auto_answer.clone(), self.effective_engine())
     }
 
+    /// Refuse a local-mode task on a hub whose state is in PostgreSQL (the
+    /// writers' rule, [`crate::run_sessions::hub_reason`], for the daemon
+    /// database at `daemon_database`): its task, session row and launch
+    /// parameters would be written to the file, outside the hub's database
+    /// (`specs/Auto-Daemonization.md` § "Work that runs once per host";
+    /// operator, 2026-12-10). The error names the REST path. A SQLite host,
+    /// and a task routed to a server, are not affected.
+    fn guard_local_tracking(route: &TaskExecutionRoute, daemon_database: &Path) -> Result<()> {
+        if !matches!(route, TaskExecutionRoute::Local) {
+            return Ok(());
+        }
+        if let Some(why) = crate::run_sessions::hub_reason(daemon_database) {
+            anyhow::bail!(
+                "Error: this host's state is a PostgreSQL hub's ({why}); a local task would be \
+                 recorded in {}, outside the hub's database. Create it through the hub's REST \
+                 server instead: --execution server (this machine's server), or \
+                 --remote-server <url>.",
+                daemon_database.display()
+            );
+        }
+        Ok(())
+    }
+
     fn task_tracking_database_url() -> Result<String> {
         let db_path = ah_server::recorder::default_daemon_db_path();
         if let Some(parent) = db_path.parent() {
@@ -1790,6 +1813,13 @@ impl TaskCreateArgs {
         // even been read at this point, which is the property this milestone
         // exists to guarantee.
         let execution_route = self.resolve_execution_route(&resolved_config.json)?;
+        // FHA-M4 R7: on a PostgreSQL hub a local-mode task would be recorded
+        // in daemon.sqlite, outside the hub's database; it is refused before
+        // anything is opened or written.
+        Self::guard_local_tracking(
+            &execution_route,
+            &ah_server::recorder::default_daemon_db_path(),
+        )?;
 
         // `--with`: refuse an unresolvable Extension before any side effect
         // (including a `--dry-run` that would otherwise print a plan that
@@ -4189,6 +4219,42 @@ mod completion_criteria_flag_tests {
 #[allow(clippy::disallowed_methods, clippy::items_after_test_module)]
 mod tests {
     use super::*;
+
+    /// R7 (operator, 2026-12-10): on a PostgreSQL hub a local-mode task is
+    /// refused before anything is opened or written, and the error names the
+    /// REST path; no daemon.sqlite is created.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_local_task_on_a_postgres_hub_is_refused_and_names_the_rest_path() {
+        let dir = tempfile::tempdir().expect("state directory");
+        let database = dir.path().join("daemon.sqlite");
+        ah_notification_routing::queue_location::write_postgres(&database, "hub-test")
+            .expect("the hub's marker");
+        let refused = TaskCreateArgs::guard_local_tracking(&TaskExecutionRoute::Local, &database)
+            .expect_err("a local task on a hub is refused");
+        let message = refused.to_string();
+        assert!(message.contains("--execution server"), "{message}");
+        assert!(message.contains("--remote-server"), "{message}");
+        assert!(!database.exists(), "nothing was opened or created");
+        // A task routed to a server goes on.
+        TaskCreateArgs::guard_local_tracking(
+            &TaskExecutionRoute::Server { base_url: None },
+            &database,
+        )
+        .expect("the REST path is the hub's own");
+    }
+
+    /// A SQLite host (no marker beside its database) is unchanged: a local
+    /// task goes on, and the guard creates nothing.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_local_task_on_a_sqlite_host_is_unchanged() {
+        let dir = tempfile::tempdir().expect("state directory");
+        let database = dir.path().join("daemon.sqlite");
+        TaskCreateArgs::guard_local_tracking(&TaskExecutionRoute::Local, &database)
+            .expect("a SQLite host keeps local tasks");
+        assert!(!database.exists(), "the guard itself creates nothing");
+    }
     use ah_fs_snapshots::FsSnapshotProvider;
     use clap::Parser;
     use std::fs;
