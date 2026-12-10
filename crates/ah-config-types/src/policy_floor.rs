@@ -1404,6 +1404,89 @@ security_critical_keys! {
         Monotonicity::Ladder(&["investigate", "notify"]),
         AbsentFloor::SafeValueIsTheDefault,
         GrantFloor::LatticeOnly;
+    /// `[anti_halting] enabled`, as the switch of session silence detection
+    /// (HD-AREQ2/HD-AREQ3, `specs/Halt-Discovery.md` § "Session silence
+    /// detection" and § "Investigation of silent sessions" → "Launch").
+    ///
+    /// The launcher watches a session for silence only while this and
+    /// [`Self::AntiHaltingProxySilenceEnabled`] are both true
+    /// (`ah_cli::agent_launchers::proxy_silence_args_from`), so `false`
+    /// switches off every investigation a trusted scope asked for with
+    /// [`Self::AntiHaltingProxySilenceOnSilence`]: an off-switch of the
+    /// detector, like the three keys below. The four are the
+    /// [`SilenceDetectionSetting`]s, and they follow the rule
+    /// `[anti_halting.proxy_silence.investigator]` already follows
+    /// (`ah_cli::security_floor::floor_proxy_silence_investigator`): a scope
+    /// that may not ask for an investigation may not decide whether one can
+    /// happen either. Neither direction is safe. Off, a threshold no session
+    /// reaches, or attended sessions exempted suppress the investigation;
+    /// on, a shorter threshold, or attended sessions included run the
+    /// trusted scope's investigation for sessions it did not choose to watch,
+    /// which is a repository deciding that a silence spawns agents. So there
+    /// is no rung to clamp to, and an untrusted layer's value is ignored and
+    /// reported, whatever it is ([`Monotonicity::TrustedScopesOnly`]).
+    ///
+    /// Issue: `issues/2026-12-10-a-repository-can-switch-off-the-investigation-a-trusted-scope-asked-for-by-turning-silence-detection-off.org`.
+    AntiHaltingEnabled => "anti_halting.enabled",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: an untrusted value is ignored whether or not a trusted
+        // scope named one; the key's default (`true`) then applies.
+        AbsentFloor::LowerScopeStands,
+        // A third-party grant adds nothing: the lattice already ignores every
+        // untrusted value, and the grant has no detection of its own to pin.
+        GrantFloor::LatticeOnly;
+    /// The kebab spelling of [`Self::AntiHaltingEnabled`]. `[anti_halting]` is
+    /// read under either spelling and the floor matches the literal dotted path
+    /// a layer wrote, so both are declared, as for
+    /// [`Self::AntiHaltingProxySilenceOnSilenceKebab`].
+    AntiHaltingEnabledKebab => "anti-halting.enabled",
+        Monotonicity::TrustedScopesOnly,
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[anti_halting.proxy_silence] enabled` (HD-AREQ2): whether the session
+    /// is watched for silence at all. `false` switches the detector off; see
+    /// [`Self::AntiHaltingEnabled`].
+    AntiHaltingProxySilenceEnabled => "anti_halting.proxy_silence.enabled",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the key's default (`false`) applies.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// The kebab spelling of [`Self::AntiHaltingProxySilenceEnabled`]'s table.
+    AntiHaltingProxySilenceEnabledKebab => "anti-halting.proxy_silence.enabled",
+        Monotonicity::TrustedScopesOnly,
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[anti_halting.proxy_silence] threshold` (HD-AREQ2): how long without
+    /// an LLM request before the session counts as silent. `"9999h"` is never
+    /// reached, and the macro has no duration order to clamp a value to; see
+    /// [`Self::AntiHaltingEnabled`].
+    AntiHaltingProxySilenceThreshold => "anti_halting.proxy_silence.threshold",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the key's default (`"10m"`) applies.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// The kebab spelling of [`Self::AntiHaltingProxySilenceThreshold`]'s
+    /// table.
+    AntiHaltingProxySilenceThresholdKebab => "anti-halting.proxy_silence.threshold",
+        Monotonicity::TrustedScopesOnly,
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[anti_halting.proxy_silence] unattended_only` (HD-AREQ2): `true`
+    /// suppresses a `turn_ended` silence in a session a person is watching, so
+    /// it switches the investigation off for every session that counts as
+    /// attended; see [`Self::AntiHaltingEnabled`].
+    AntiHaltingProxySilenceUnattendedOnly => "anti_halting.proxy_silence.unattended_only",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the key's default (`true`) applies.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// The kebab spelling of [`Self::AntiHaltingProxySilenceUnattendedOnly`]'s
+    /// table.
+    AntiHaltingProxySilenceUnattendedOnlyKebab =>
+        "anti-halting.proxy_silence.unattended_only",
+        Monotonicity::TrustedScopesOnly,
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
     /// `[credentials.interventions] cloaking`
     /// (`specs/3rd-Party-Agents/Credential-Switching.md` § Configuration
     /// flags (ACS-M2), decision Q3): whether the device's base-URL proxy may
@@ -2040,6 +2123,75 @@ security_critical_keys! {
         // absent floor: absent is the agent's own default.
         AbsentFloor::LowerScopeStands,
         GrantFloor::LatticeOnly;
+}
+
+/// The spellings the `[anti_halting]` table is read under: the underscore one
+/// and its kebab alias (`ah_cli::live_anti_halting::ANTI_HALTING_KEY` and
+/// `ANTI_HALTING_KEBAB_KEY`). When the merged document carries both, the
+/// launcher reads the underscore table and drops the other whole
+/// (`ah_cli::live_anti_halting::anti_halting_table_key`).
+pub const ANTI_HALTING_TABLES: [&str; 2] = ["anti_halting", "anti-halting"];
+
+/// A setting of `[anti_halting]` that decides whether, and how soon, a
+/// session's silence is detected (HD-AREQ2, `specs/Halt-Discovery.md` §
+/// "Session silence detection"), and so whether the investigation a trusted
+/// scope asked for with `on_silence = "investigate"` can run at all.
+///
+/// Each one is a [`SecurityCriticalKey`] under both spellings of the table,
+/// read from trusted scopes only; [`SecurityCriticalKey::AntiHaltingEnabled`]
+/// says why. This is the accessor a consumer reads them through. It names each
+/// setting once, so a consumer that matches on it exhaustively must decide
+/// what to do with a setting added later, and [`Self::key_under`] gives the
+/// key under the spelling the merged read used, so the floor's answer comes
+/// from the same table as the merged value it replaces.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum SilenceDetectionSetting {
+    /// `[anti_halting] enabled`, a boolean, default `true`: the table's own
+    /// switch, which the detector needs too.
+    AntiHaltingEnabled,
+    /// `[anti_halting.proxy_silence] enabled`, a boolean, default `false`.
+    ProxySilenceEnabled,
+    /// `[anti_halting.proxy_silence] threshold`, duration text with a unit,
+    /// default `"10m"`.
+    ProxySilenceThreshold,
+    /// `[anti_halting.proxy_silence] unattended_only`, a boolean, default
+    /// `true`.
+    ProxySilenceUnattendedOnly,
+}
+
+impl SilenceDetectionSetting {
+    /// Every setting.
+    pub const ALL: &'static [Self] = &[
+        Self::AntiHaltingEnabled,
+        Self::ProxySilenceEnabled,
+        Self::ProxySilenceThreshold,
+        Self::ProxySilenceUnattendedOnly,
+    ];
+
+    /// The setting's dotted path inside the `[anti_halting]` table.
+    pub const fn path(self) -> &'static str {
+        match self {
+            Self::AntiHaltingEnabled => "enabled",
+            Self::ProxySilenceEnabled => "proxy_silence.enabled",
+            Self::ProxySilenceThreshold => "proxy_silence.threshold",
+            Self::ProxySilenceUnattendedOnly => "proxy_silence.unattended_only",
+        }
+    }
+
+    /// The security-critical key that holds this setting in the
+    /// `[anti_halting]` table spelled `table`, one of
+    /// [`ANTI_HALTING_TABLES`] (the spelling
+    /// `ah_cli::live_anti_halting::anti_halting_table_key` says the merged read
+    /// used), or `None` for any other spelling.
+    ///
+    /// Looked up through [`SecurityCriticalKey::from_dotted`], so it names a
+    /// key exactly while the closed set declares one at that path.
+    pub fn key_under(self, table: &str) -> Option<SecurityCriticalKey> {
+        if !ANTI_HALTING_TABLES.contains(&table) {
+            return None;
+        }
+        SecurityCriticalKey::from_dotted(&format!("{table}.{}", self.path()))
+    }
 }
 
 /// The fields of a `[data-sources.<source>]` table that are security-critical
@@ -3594,7 +3746,10 @@ mod tests {
         // shell, tool environment, additional directories and the
         // dangerous-command guard — SAC-M11) and 2 more (the native
         // pass-through and the security-critical agent-specific keys —
-        // SAC-M12).
+        // SAC-M12) and 8 silence-detection keys (`[anti_halting] enabled`
+        // and `[anti_halting.proxy_silence]` `enabled`, `threshold` and
+        // `unattended_only`, each under both spellings of the anti_halting
+        // table — Halt-Discovery HD-AREQ2, the 2026-12-10 issue).
         assert_eq!(
             10 + 3
                 + 5
@@ -3625,10 +3780,11 @@ mod tests {
                 + 3
                 + 10
                 + 6
-                + 2,
-            154
+                + 2
+                + 8,
+            162
         );
-        assert_eq!(SecurityCriticalKey::ALL.len(), 154);
+        assert_eq!(SecurityCriticalKey::ALL.len(), 162);
 
         let mut seen: Vec<&str> = Vec::new();
         for key in SecurityCriticalKey::ALL {
@@ -4314,6 +4470,35 @@ mod tests {
                 K::AntiHaltingProxySilenceOnSilenceKebab,
                 AbsentFloor::SafeValueIsTheDefault,
             ),
+            // The silence-detection keys are read from trusted scopes only and
+            // have no safe value: an untrusted value is ignored, and the key's
+            // own default then applies.
+            (K::AntiHaltingEnabled, AbsentFloor::LowerScopeStands),
+            (K::AntiHaltingEnabledKebab, AbsentFloor::LowerScopeStands),
+            (
+                K::AntiHaltingProxySilenceEnabled,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::AntiHaltingProxySilenceEnabledKebab,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::AntiHaltingProxySilenceThreshold,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::AntiHaltingProxySilenceThresholdKebab,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::AntiHaltingProxySilenceUnattendedOnly,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::AntiHaltingProxySilenceUnattendedOnlyKebab,
+                AbsentFloor::LowerScopeStands,
+            ),
             // ACS-M2: cloaking is off and unacknowledged by default, which
             // are the safe values.
             (
@@ -4697,6 +4882,76 @@ mod tests {
         let (value, constraint) = apply_scope_floor(&extend);
         assert_eq!(value, Some(SecurityValue::list(["~/.ssh", "~/.aws"])));
         assert_eq!(constraint, Constraint::Honoured);
+    }
+
+    /// The silence-detection accessor names a trusted-scopes-only key for
+    /// each setting under both spellings of `[anti_halting]`, and nothing
+    /// for another spelling; and every key the closed set declares in the
+    /// detector's subsection is a setting or `on_silence`, so a detector key
+    /// declared later cannot be missing from the accessor its consumers read
+    /// (the 2026-12-10 issue: a repository could switch off the
+    /// investigation a trusted scope asked for by turning detection off).
+    #[test]
+    fn silence_detection_key_scope_the_accessor_names_each_setting_under_both_spellings() {
+        let mut keys = Vec::new();
+        for setting in SilenceDetectionSetting::ALL {
+            for table in ANTI_HALTING_TABLES {
+                let dotted = format!("{table}.{}", setting.path());
+                let key = setting
+                    .key_under(table)
+                    .unwrap_or_else(|| panic!("{dotted} is not security-critical"));
+                assert_eq!(key.dotted(), dotted);
+                assert_eq!(classify_key(&dotted), KeyClass::SecurityCritical(key));
+                assert_eq!(key.lattice(), Monotonicity::TrustedScopesOnly, "{dotted}");
+                assert_eq!(key.grant_floor(), GrantFloor::LatticeOnly, "{dotted}");
+                // A repository's value is ignored over the user's, and alone.
+                let (value, constraint) = apply_scope_floor(&KeyRequest {
+                    key,
+                    history: vec![
+                        (configured("user"), SecurityValue::Bool(true)),
+                        (untrusted("repo"), SecurityValue::Bool(false)),
+                    ],
+                });
+                assert_eq!(value, Some(SecurityValue::Bool(true)), "{dotted}");
+                assert_eq!(
+                    constraint,
+                    Constraint::UntrustedValueIgnored {
+                        by_scope: "repo".to_string(),
+                        trusted_scope: Some("user".to_string()),
+                    },
+                    "{dotted}"
+                );
+                let (value, _) = apply_scope_floor(&KeyRequest::single(
+                    key,
+                    untrusted("repo"),
+                    SecurityValue::text("9999h"),
+                ));
+                assert_eq!(value, None, "{dotted}");
+                keys.push(key);
+            }
+            assert_eq!(setting.key_under("anti_halting.proxy_silence"), None);
+            assert_eq!(setting.key_under("antihalting"), None);
+        }
+        let distinct: HashSet<SecurityCriticalKey> = keys.iter().copied().collect();
+        assert_eq!(distinct.len(), 8);
+
+        for key in SecurityCriticalKey::ALL {
+            for table in ANTI_HALTING_TABLES {
+                let Some(path) = key.dotted().strip_prefix(&format!("{table}.")) else {
+                    continue;
+                };
+                let detector = path == "enabled"
+                    || (path.starts_with("proxy_silence.")
+                        && !path.starts_with("proxy_silence.investigator."));
+                if detector && path != "proxy_silence.on_silence" {
+                    assert!(
+                        distinct.contains(key),
+                        "{} is a detector key the accessor does not name",
+                        key.dotted()
+                    );
+                }
+            }
+        }
     }
 
     /// The path-source classifier, swept over every class **and** over the
