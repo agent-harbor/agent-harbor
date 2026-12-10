@@ -237,6 +237,37 @@ describe('workspace index page', () => {
     expect(screen.getByTestId('workspace-index-count').textContent).toMatch(/^\d+ of \d+ issues$/);
   });
 
+  // WSI-13: the index holds at most 5,000 files of each kind; a truncated list
+  // answer says so in the count and in a notice under the toolbar.
+  it.fails('a_truncated_issue_list_shows_the_index_limit', async () => {
+    const api = standInWorkspaceIndexApi();
+    const live = AGENT_HARBOR_INDEX.issues.filter(i => i.status !== 'nonconforming').length;
+    renderPageWith({
+      ...api,
+      listIssues: async id => ({ ...(await api.listIssues(id)), truncated: true }),
+    });
+    await waitFor(() => expect(rows()).toHaveLength(live));
+    expect(screen.getByTestId('workspace-index-count').textContent).toBe(
+      `${live} of the first 5,000 indexed`,
+    );
+    const notice = screen.getByTestId('workspace-index-truncated');
+    expect(notice.textContent).toMatch(/other files are not indexed/);
+    // Under the toolbar: after the filter box, before the card list.
+    const filter = screen.getByTestId('workspace-index-filter');
+    const list = screen.getByTestId('workspace-index-list');
+    expect(filter.compareDocumentPosition(notice) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(notice.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    // Control: an untruncated answer shows `N of M` and no notice.
+    cleanup();
+    renderPage('issues');
+    await waitFor(() => expect(rows()).toHaveLength(live));
+    expect(screen.getByTestId('workspace-index-count').textContent).toBe(
+      `${live} of ${AGENT_HARBOR_INDEX.issues.length} issues`,
+    );
+    expect(screen.queryByTestId('workspace-index-truncated')).toBeNull();
+  });
+
   it('wsi_42_shows_card_skeletons_and_no_count_while_loading', async () => {
     renderPageWith({
       ...standInWorkspaceIndexApi(),
