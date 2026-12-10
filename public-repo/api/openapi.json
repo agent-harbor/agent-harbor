@@ -6674,7 +6674,8 @@
         "enum": [
           "turn_ended",
           "question_pending",
-          "unknown"
+          "unknown",
+          "login_expired"
         ]
       },
       "BadgeForgeKind": {
@@ -17658,6 +17659,7 @@
           "ended_turn",
           "permission_gate",
           "login_request",
+          "login_expired",
           "approval_request",
           "async_feedback",
           "budget_approval_required",
@@ -25370,6 +25372,13 @@
             "propertyNames": {
               "type": "string"
             }
+          },
+          "state_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For `waiting_on_operator`, the wait's reason, named as the inbox\nitem's `kind` (`blocked_question`, `permission_gate`,\n`login_request`, `login_expired`, `ended_turn`, …;\n`specs/Session-Activity-States.md` § An expired login). Absent for\nany other state, and from servers that predate it."
           },
           "state_since": {
             "type": [
