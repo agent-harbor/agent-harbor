@@ -258,7 +258,9 @@ describe('workspace index page', () => {
   });
 });
 
-describe("the crumb names the page's workspace (WSIX-AREQ8, WSI-47, WSI-73, TOP-60)", () => {
+// The crumb names the page's workspace (WSIX-AREQ8, WSI-47, WSI-73, TOP-60):
+// the Verification test of WBG-M14, its variants and its control.
+describe('a_workspace_index_page_names_its_own_workspace_in_the_crumb', () => {
   const A = STORY_WORKSPACES[0]!; // ws-agent-harbor, the selected workspace
   const B = STORY_WORKSPACES[1]!; // ws-client-projects
 
@@ -284,15 +286,27 @@ describe("the crumb names the page's workspace (WSIX-AREQ8, WSI-47, WSI-73, TOP-
     [B.id]: summary(B.id, 3, 4),
   };
 
+  /** The rejection of a workspace the operator cannot read. */
+  const notFound = () =>
+    Promise.reject(Object.assign(new Error('workspace not found'), { status: 404 }));
+
   /**
    * The page for workspace `pageId` (a signal: Back changes it in place, as
-   * the route's params do) while A is selected in the switcher, over `api`.
+   * the route's params do) while A is selected in the switcher, over `api`;
+   * the index of each workspace in `unreadable` answers 404.
    */
-  function renderCrumbPage(pageId: string, api: WorkspaceIndexApi = standInWorkspaceIndexApi()) {
+  function renderCrumbPage(
+    pageId: string,
+    api: WorkspaceIndexApi = standInWorkspaceIndexApi(),
+    unreadable: string[] = [],
+  ) {
     const [workspaceId, setWorkspaceId] = createSignal(pageId);
     const switcher = createFakeWorkspaceSwitcher({
       current: A,
-      loadIndexSummary: async workspace => COUNTS[workspace.id] ?? null,
+      loadIndexSummary: workspace =>
+        unreadable.includes(workspace.id)
+          ? notFound()
+          : Promise.resolve(COUNTS[workspace.id] ?? null),
     });
     render(() => {
       const vm = createWorkspaceIndexPageVM(
@@ -320,12 +334,17 @@ describe("the crumb names the page's workspace (WSIX-AREQ8, WSI-47, WSI-73, TOP-
   const trigger = () => screen.getByTestId('workspace-switcher-trigger');
   const crumbCounters = () => screen.getByTestId('workspace-crumb-counters');
 
-  /** The crumb names `workspace` and shows its counts, each a link to its own pages. */
-  async function expectCrumbFor(workspace: Workspace) {
+  /** The crumb names `workspace`. */
+  async function expectCrumbNames(workspace: Workspace) {
     await waitFor(() =>
       expect(trigger().getAttribute('aria-label')).toBe(`Workspace: ${workspace.name}`),
     );
     expect(screen.getByTestId('workspace-switcher-name').textContent).toBe(workspace.name);
+  }
+
+  /** The crumb names `workspace` and shows its counts, each a link to its own pages. */
+  async function expectCrumbFor(workspace: Workspace) {
+    await expectCrumbNames(workspace);
     const counts = COUNTS[workspace.id]!;
     const issues = await within(crumbCounters()).findByTestId('workspace-counter-issues');
     const areqs = within(crumbCounters()).getByTestId('workspace-counter-areqs');
@@ -351,8 +370,7 @@ describe("the crumb names the page's workspace (WSIX-AREQ8, WSI-47, WSI-73, TOP-
     fireEvent.keyDown(document, { key: 'Escape' });
   }
 
-  it('a_workspace_index_page_names_its_own_workspace_in_the_crumb', async () => {
-    // A fresh tab on B's page: no selection change before it.
+  it("in a fresh tab on B's page (no selection change before it)", async () => {
     const { switcher } = renderCrumbPage(B.id);
     await expectCrumbFor(B);
     expectSelectionStaysA(switcher);
@@ -368,17 +386,18 @@ describe("the crumb names the page's workspace (WSIX-AREQ8, WSI-47, WSI-73, TOP-
     expectSelectionStaysA(switcher);
   });
 
-  it("a page whose workspace's index answers 404 shows its unavailable state and keeps A selected", async () => {
+  it("with B's index answering 404: the page's unavailable state, B named without counters, A selected", async () => {
     const api = standInWorkspaceIndexApi();
-    const notFound = () =>
-      Promise.reject(Object.assign(new Error('workspace not found'), { status: 404 }));
-    const { switcher } = renderCrumbPage(B.id, {
-      ...api,
-      listIssues: notFound,
-      listAreqs: notFound,
-    });
+    const { switcher } = renderCrumbPage(
+      B.id,
+      { ...api, listIssues: notFound, listAreqs: notFound },
+      [B.id],
+    );
     expect(await screen.findByTestId('workspace-index-unavailable')).toBeTruthy();
-    await expectCrumbFor(B);
+    await expectCrumbNames(B);
+    // The counts cannot be had: nothing, not `0` nor A's (WSIX-AREQ2, TOP-62).
+    await waitFor(() => expect(crumbCounters().dataset['state']).toBe('unavailable'));
+    expect(within(crumbCounters()).queryByTestId('workspace-counters')).toBeNull();
     expectSelectionStaysA(switcher);
   });
 
