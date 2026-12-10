@@ -358,22 +358,30 @@
    :END:
 
 *** Deliverables
-    - [ ] On =/workspaces/:id/issues= and =/areqs= the breadcrumb's workspace item shows workspace =:id=, its name and its two counters, while the selected workspace stays as it was; the item's ▾ still opens the popup with the selected workspace as its current row ([[file:../specs/Workspace-Index.md][Workspace-Index.md]] WSIX-AREQ8; [[file:../specs/Design-System/WebUI/workspace-index.md][workspace-index.md]] WSI-47, WSI-73; [[file:../specs/Design-System/WebUI/top-bar.md][top-bar.md]] TOP-60). Today =BrowsePageFrame= renders =PageTitleCrumbs= from the switcher's services, so B's index is labelled with the selected workspace A and A's counters.
-    - [ ] Opening the page by a counter link, a pasted URL, Back, or in a new tab never changes the selected workspace; a page whose workspace the operator cannot read shows the page's unavailable state and leaves the selection as it was.
+    - [x] On =/workspaces/:id/issues= and =/areqs= the breadcrumb's workspace item shows workspace =:id=, its name and its two counters, while the selected workspace stays as it was; the item's ▾ still opens the popup with the selected workspace as its current row ([[file:../specs/Workspace-Index.md][Workspace-Index.md]] WSIX-AREQ8; [[file:../specs/Design-System/WebUI/workspace-index.md][workspace-index.md]] WSI-47, WSI-73; [[file:../specs/Design-System/WebUI/top-bar.md][top-bar.md]] TOP-60). Today =BrowsePageFrame= renders =PageTitleCrumbs= from the switcher's services, so B's index is labelled with the selected workspace A and A's counters.
+    - [x] Opening the page by a counter link, a pasted URL, Back, or in a new tab never changes the selected workspace; a page whose workspace the operator cannot read shows the page's unavailable state and leaves the selection as it was.
 
 *** Verification
     - test_name: a_workspace_index_page_names_its_own_workspace_in_the_crumb
       file: webui/app/src/pages/workspace-index/__tests__/workspace-index-page.test.tsx
       description: Selected workspace A; the page for workspace B renders; the crumb's workspace item names B and its counters are B's, the switcher's selected workspace is still A, and the counters link to B's pages. Variants: the page opened in a fresh tab (no prior selection change), after Back from B to A's page, and with B's index answering 404. Control: the page for the selected workspace A names A.
-      status: pending
+      status: passing 2026-12-10 at a765c1f00 (18 tests in the file); failing on 575987e47 as plain =it=, the crumb naming the selected "Client Projects" for the page of "Agent Harbor". The variants are the tests =names each page's workspace in turn, Back included, and never switches= and =names a workspace whose index answers 404, shows the unavailable state, keeps the selection= (both failing on 575987e47, passing at a765c1f00); the fresh-tab variant is the named test itself, which mounts the page with no prior switch. The control passes on both
+
+*** Implementation Details
+    - Committed test-first: 05c9db945 adds the tests as =it.fails=; a765c1f00 fixes the crumb and drops =it.fails=.
+    - =WorkspaceSwitcher= takes =shownWorkspace=: the trigger's name, initials, tooltip, accessible name and crumb counters are that workspace's (asked for when it changes and when the popup opens), while the popup's current row stays the selected workspace. =PageWorkspaceSwitcher= and =PageTitleCrumbs= take =pageWorkspace= (id and name), resolved to the listed workspace with that id, else one named by the page; =BrowsePageFrame= takes =workspace=, and =WorkspaceIndexPageView= passes =vm.workspaceId()= and =vm.workspaceName()=.
+    - The second deliverable needed no code: nothing on the page or its route calls =onSwitch=; the tests pin it (no switch in any variant, the popup's current row unchanged). The route test that drives real Back and new-tab navigation through the router was not written; the tests drive the page's workspace id as the route would.
 
 *** Key Source Files
-    - webui/app/src/components/browse-page/BrowsePageFrame.tsx - the crumbs from =shell.workspaceSwitcher=.
-    - webui/app/src/components/layout/PageWorkspaceSwitcher.tsx - =PageTitleCrumbs=.
+    - webui/app/src/components/layout/WorkspaceSwitcher.tsx - =shownWorkspace=, the trigger and the crumb counters.
+    - webui/app/src/components/layout/PageWorkspaceSwitcher.tsx - =PageWorkspace=, =pageWorkspace= on =PageWorkspaceSwitcher= and =PageTitleCrumbs=.
+    - webui/app/src/components/browse-page/BrowsePageFrame.tsx - the =workspace= prop, passed to the crumbs.
     - webui/app/src/pages/workspace-index/WorkspaceIndexPageView.tsx - passes the page's workspace.
+    - webui/app/src/pages/workspace-index/__tests__/workspace-index-page.test.tsx - the Verification test, its variants and the control.
 
 *** Outstanding Tasks
-    - [ ] Write the test above first; it fails on today's page, whose crumb names the selected workspace.
+    - [x] Write the test above first; it fails on today's page, whose crumb names the selected workspace.
+    - [ ] Not run in the cloud session: =shell-top-bar-stories.test.tsx= and the app-shell layout tests (they load =ah-recording:= fixtures, which need =ah= on =PATH=), the WebUI e2e suites and the Storybook captures (WSI-47: the =not-hosted= story names =ws-client-projects= in the crumb).
 
 ** WBG-M15: The status bar holds no page chip but the inbox strip
    :PROPERTIES:
