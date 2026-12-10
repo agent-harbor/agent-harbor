@@ -82,6 +82,15 @@
       left); still opens a world-readable file, the caller's workspace
       file, and creates in the caller's own carve-out; the thread's
       identity is restored.
+  - End to end, the reproduction above re-run at 0cdf212cef (2026-12-10T22:00Z),
+    with a setuid ~fusermount3~ (nixpkgs fuse3 3.18.2) and an openable
+    ~/dev/fuse~ added for the run so the user's daemon can mount its branch
+    view: the session came up healthy, its daemon ran with
+    ~Uid: 30033 30033 30033 30033~, ~Gid: 30033 30033 30033 30033~,
+    ~Groups: 30033~, and logged to the runtime directory. Through the shim
+    ~cat /etc/shadow~ failed with "Permission denied", the create in ~/dev~
+    failed with "Permission denied" and left no file, and the user's own
+    workspace file and ~/etc/passwd~ still read.
 
 * Related
 
@@ -93,6 +102,11 @@
 
 * Open questions
 
+  - The user's daemon mounts its branch view with ~fusermount3~, as the
+    FUSE host already does (FS-Snapshots-Overview.md: helpers mount through
+    the setuid ~fusermount3~). A Linux host without a setuid ~fusermount3~
+    and an openable ~/dev/fuse~, where the root daemon could mount, now
+    fails the session at start instead.
   - Without ~allow_other~ (added only for a root mounter), the dropped
     daemon's branch view is reachable only by processes whose uid and gid
     match the session's: an agent run with the workspace's group as its
