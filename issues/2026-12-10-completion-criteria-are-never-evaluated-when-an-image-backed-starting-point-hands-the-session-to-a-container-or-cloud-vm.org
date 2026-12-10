@@ -1,0 +1,94 @@
+#+TITLE: Completion criteria are never evaluated when an image-backed starting point hands the session to a container access point or a cloud VM
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f0
+  :area: crates/ah-rest-server/src/completion_criteria.rs (admission), crates/ah-rest-server/src/executor.rs (remote REST hand-off, delegated VM session)
+  :spec: specs/Task-Completion-Criteria.md TCC-AREQ1
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Admission refuses criteria only for hosted or enrolled-executor placement and
+  for a non-native engine. =admit_completion_criteria=
+  (=crates/ah-rest-server/src/completion_criteria.rs:806-856@3ea0520f0=) gets
+  =placed_elsewhere= = =hosted_byo_request= from =create_task_from_body=
+  (=crates/ah-rest-server/src/handlers/tasks.rs:1673-1679=, =1813-1826=).
+
+  The route chosen later, at launch, is not covered. When the session's
+  starting point is image-backed, =provision_workspace_on_checked_route= asks
+  the =provider_native_image_launcher= to materialize it
+  (=executor.rs:9142-9200@3ea0520f0=). Two of its hand-offs run the agent
+  outside this executor:
+
+  - =RemoteRestAccessPoint= (the devcontainer OCI image launcher returns it,
+    =devcontainer_image_launcher.rs:596=). =dispatch_remote_rest_task=
+    (=executor.rs:8122=) builds the target's task with
+    =remote_rest_create_task_request_for_session=, which sets
+    =completion_criteria: None= (=executor.rs:868=). As soon as the target
+    accepts the task, the local session is published =completed=:
+    "internal_session.session.status = SessionStatus::Completed;"
+    (=executor.rs:8246=), with a =completed= status event at =executor.rs:8268=.
+  - =DelegatedVmSession= (the cloud VM image launcher).
+    =record_delegated_vm_session= (=executor.rs:8476-8486=) publishes
+    =Completed= when the child's agent exited 0 and =Failed= otherwise.
+
+  Neither path reads =InternalSession::completion_criteria=. In
+  =executor.rs=, the field is read only by the exit sweep (=9910=) and the
+  recorder filter (=11836=). So a task with criteria on this route is accepted
+  with =201=, and its session ends =completed= without any evaluation. A
+  required path that was never written makes no difference. On the remote REST
+  route the session is =completed= before the agent has even started.
+
+  The executor already refuses a similar case: =refuse_unchecked_delegated_vm_launch=
+  (=executor.rs:879=) refuses connectors with shield patterns on a launch that
+  may delegate. Nothing like it exists for completion criteria.
+
+* Expected
+
+  =specs/Task-Completion-Criteria.md:84-88@3ea0520f0= (TCC-AREQ1): "A request
+  whose criteria are invalid is refused with `400` and creates nothing, and so
+  is one whose sessions this server's executor would not run itself (a session
+  placed on another executor or a hosted cell, or a task whose
+  `task_executor.engine` is not `native`): the criteria would be accepted and
+  never evaluated."
+
+  TCC-AREQ6 (=:255-304=): only a met verdict completes a session that has
+  criteria.
+
+* Evidence
+
+  Found by reading code at 3ea0520f0; nothing was run.
+
+  - Code read end to end as cited above. Searches:
+    =rg -n 'completion_criteria' crates/ah-rest-server/src/executor.rs= (only
+    =868= (None), =9910= and =11836=);
+    =rg -n 'completion' crates/ah-rest-server/src/cloud_vm_image_launcher.rs crates/ah-rest-server/src/devcontainer_image_launcher.rs crates/ah-rest-server/src/starting_point_image_launcher.rs=
+    (nothing).
+  - This is inferred from the code. It was not measured.
+  - Fix direction (not applied): refuse criteria on a launch that may hand off,
+    as shield patterns are refused. Or forward the criteria to the target and
+    keep the local session open until the target settles it.
+
+* Related
+
+  - specs/Task-Completion-Criteria.md TCC-AREQ1, TCC-AREQ6
+  - issues/2026-11-28-remote-hand-offs-and-hosted-placement-drop-a-tasks-extension-selection.org
+    (the same hand-offs dropped the Extension selection)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: an executor test with a fake =ProviderNativeImageLauncher= that
+  returns =ProviderNativeImageLaunchOutcome::remote_rest_access_point(..)= and a
+  fake remote dispatcher. Create a session with =completionCriteria:
+  {"requiredPaths": ["never-written"]}= and assert that it is not published
+  =completed= (either refused at creation, or criteria carried and evaluated).
+  Repeat with =delegated_vm_session("c", "e", "agent_exited", Some(0), "")=. I
+  expect both to end =completed= today.

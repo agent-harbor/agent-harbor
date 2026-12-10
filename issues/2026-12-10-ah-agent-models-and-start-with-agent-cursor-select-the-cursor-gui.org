@@ -1,0 +1,56 @@
+#+TITLE: Cursor-CLI.md's "ah agent models --agent cursor" and "ah agent start --agent cursor" select the Cursor GUI, and no model list comes back
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading in a spec-vs-implementation audit; not measured)
+  :area: crates/ah-cli/src/agent/models.rs (`AgentModelsArgs::list_models`); crates/ah-domain-types/src/agent.rs (`AgentSoftware::Cursor`); crates/ah-cli/src/agent/start.rs (`local_agent_executor`)
+  :spec: specs/3rd-Party-Agents/Cursor-CLI.md § Model Selection, "Agent Harbor Integration"
+  :severity: medium -- documented commands do something else (wrong agent; no model list)
+  :END:
+
+* Observed
+
+  `--agent` is `AgentSoftware` with clap `ValueEnum` names; `cursor` is
+  `AgentSoftware::Cursor`, documented as "Cursor GUI agent", and `cursor-cli`
+  is the CLI (crates/ah-domain-types/src/agent.rs:45-48@0abed1535a).
+  `local_agent_executor` maps `Cursor` to `ah_agents::cursor()`, which is
+  `CursorGuiAgent` (crates/ah-cli/src/agent/start.rs:177-178@0abed1535a,
+  crates/ah-agents/src/lib.rs:484-486@0abed1535a). So
+  `ah agent start --agent cursor --model <id>` opens `cursor -n <workspace>`.
+
+  `ah agent models` probes ACP when the catalog has an ACP command, else reads
+  the static catalog (crates/ah-cli/src/agent/models.rs:88-182@0abed1535a). The
+  catalog has no `Cursor` entry, so `--agent cursor` returns "Agent Cursor not
+  found in catalog" (models.rs:176). The `CursorCli` entry has
+  `acp_stdio_launch_command: None` and one model,
+  `model_defaults::agent_model(CursorCli)` or `"default"`
+  (crates/ah-core/src/agent_catalog.rs:554-576@0abed1535a). Nothing runs
+  `cursor-agent models`.
+
+* Expected
+
+  specs/3rd-Party-Agents/Cursor-CLI.md:510-518@0abed1535a:
+
+  #+begin_example
+  # List available models for Cursor
+  ah agent models --agent cursor
+  # Start with specific model
+  ah agent start --agent cursor --model <id from cursor-agent models>
+  #+end_example
+
+  and :489 "Available Models: the account's list, printed by `cursor-agent models`".
+  specs/3rd-Party-Agents/Cursor.md:22@0abed1535a: "`ah cursor` drives the headless **CLI**".
+
+* Evidence
+
+  Code reading. Reproduction: `ah agent models --agent cursor --output-format json`
+  prints an `error` "not found in catalog"; with `--agent cursor-cli` it prints a
+  single placeholder model, not the account's list. Either the spec examples
+  should use `cursor-cli` and say the list is static, or the models command
+  should run `cursor-agent models`.
+
+* Related
+
+  - Same model-listing path in Claude-Code.md (claimed by this audit area: Claude-Code.md:591 / models.rs:88).

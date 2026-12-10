@@ -1,0 +1,72 @@
+#+TITLE: The TUI task entry has no prompt history, and Up/Down leave the draft card instead
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f0
+  :area: crates/ah-tui/src/settings.rs (KeyboardOperation), crates/ah-tui/src/view_model/task_entry.rs (DRAFT_TEXT_EDITING_MODE, Up/Down handling)
+  :spec: specs/Task-Entry-TUI-PRD.md §3.1, §4.1; specs/TUI-PRD.md; specs/TUI-Keyboard-Shortcuts.md
+  :kind: gap
+  :severity: low
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - The TUI has no prompt-history operation. =KeyboardOperation=
+    (=crates/ah-tui/src/settings.rs:79@3ea0520f0=) has no =HistoryPrev= or
+    =HistoryNext=. =rg -n 'HistoryPrev|HistoryNext|history-prev' crates/ah-tui/=
+    finds nothing. =DRAFT_TEXT_EDITING_MODE=
+    (=crates/ah-tui/src/view_model/task_entry.rs:89-150=) lists neither. No
+    store of earlier prompts exists for the draft card to recall.
+  - Up and Down bubble out of the text area. In =task_entry.rs:588-620=, Up at
+    column 0 of the first line returns
+    =KeyboardOperationResult::Bubble { operation: MoveToPreviousLine }=. In
+    =:621-668=, Down returns =Bubble { operation: MoveToNextLine }= when the text
+    is empty or blank ("Treat "all blank" content as navigationally empty so Down
+    can bubble"), and also when the caret is already at the end of the last line.
+    So in an empty draft, Down moves focus to the task list below. It does not
+    recall a prompt.
+
+* Expected
+
+  - =specs/Task-Entry-TUI-PRD.md:135-140@3ea0520f0=: "=keys:navigate-up= inside
+    textarea: If the text area is empty: Cycles to the previous prompt in history
+    (equivalent to pressing =keys:history-prev=). Otherwise: Moves the caret up one
+    line. If already at the first line, moves to the start of the line. Does
+    not bubble focus to the parent context." Down is the same, with
+    =keys:history-next=.
+  - =:194= (§4.1, "the exact operations defined in the implementation"):
+    "=keys:history-prev=, =keys:history-next=: Cycle prompt history."
+  - =specs/TUI-PRD.md:881-885=: the same rule, ending "These keys do not bubble
+    focus to the parent context (e.g., they will not move focus to the dashboard
+    list)."
+  - =specs/TUI-Keyboard-Shortcuts.md:114-115=: =history-prev= Ctrl+Alt+Up and
+    =history-next= Ctrl+Alt+Down.
+
+  None of these is marked planned.
+
+* Evidence
+
+  Found by reading code at 3ea0520f0; nothing was run.
+
+  - Code read as cited. The bubbling is deliberate: the comment at
+    =task_entry.rs:632-634= calls it a "Regression guard" so that Down can reach
+    the existing tasks. So the code and the three specs disagree on purpose. One
+    of them has to change.
+  - This is inferred from the code. It was not measured.
+
+* Related
+
+  - specs/WebUI-PRD.md:1629 (the WebUI composer's recall is specified by
+    reference to Task-Entry-TUI-PRD §3.1; not checked here)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: a =TestBackend= dashboard test that launches a task with text
+  "first", opens a new empty draft, presses Up, and asserts the draft holds
+  "first" and keeps focus. Today I expect focus to move out of the card and the
+  text to stay empty. A second test can press Ctrl+Alt+Up and expect the same.

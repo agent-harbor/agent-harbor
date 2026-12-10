@@ -1,0 +1,95 @@
+#+TITLE: =ah cloud aws audit= and =reap= ignore the configured =[cloud.aws.reaper] grace-minutes=, and two specs say no such key exists while Configuration.md defines it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (spec-vs-implementation audit, code reading)
+  :area: =crates/ah-cli/src/cloud/aws.rs= (=AuditArgs::grace=, =ReapArgs::grace=), =crates/ah-cloud-vm/src/aws_doctor.rs= (=DoctorParameters::from_config_table=)
+  :spec: =specs/CLI/cloud-aws.md= "ah cloud aws reap" OPTIONS (=--grace=); =specs/Cloud-VM-AWS-Account-Contract.md= "Audit and reap"; =specs/Configuration.md= =cloud.aws.reaper=
+  :severity: medium
+  :END:
+
+* Observed
+
+  The audit and the reap take their grace only from the flag, with a
+  fixed default:
+
+  #+begin_src rust
+  // crates/ah-cli/src/cloud/aws.rs:119@0abed1535 (AuditArgs::grace), same at :136 (ReapArgs::grace)
+  #[arg(long, value_name = "DURATION", default_value = "5m", value_parser = parse_grace)]
+  pub grace: Duration,
+  #+end_src
+
+  =run_blocking= (crates/ah-cli/src/cloud/aws.rs:220 and :224@0abed1535)
+  builds the policy as =AuditPolicy::for_adapter(&adapter, args.grace)=;
+  nothing in =crates/ah-cli/src= reads =grace-minutes= (=grep -rn
+  "grace-minutes\|reaper_grace" crates/ah-cli/src= finds nothing).
+
+  The doctor, on the same host, does read the key:
+
+  #+begin_src rust
+  // crates/ah-cloud-vm/src/aws_doctor.rs:427@0abed1535 (DoctorParameters::from_config_table)
+  if let Some(n) = count(&reaper, "reaper", "grace-minutes")? {
+      params.reaper_grace_minutes = n;
+  }
+  #+end_src
+
+  and uses it for the bound it prints and for its =managed-images=
+  check (aws_doctor.rs:1281, :2130@0abed1535).
+
+  So an operator who sets =[cloud.aws.reaper] grace-minutes = 15= (to
+  match the account's reaper) gets a doctor and a bound computed with 15
+  minutes, while =ah cloud aws audit= marks resources =expired= and
+  =ah cloud aws reap --all-expired= deletes them 5 minutes past their
+  deadline, earlier than the account's own reaper (L3) would, although
+  the specs require the CLI and the reaper to "agree on what is expired".
+
+* Expected
+
+  The specs disagree with each other:
+
+  - specs/CLI/cloud-aws.md:142-143@0abed1535 ("ah cloud aws reap",
+    OPTIONS): "=--grace <DURATION>= As for audit (used by
+    --all-expired). There is no configuration key for it yet."
+  - specs/Cloud-VM-AWS-Account-Contract.md:704-705@0abed1535 ("Audit
+    and reap"): "the grace (the contract's =reaper.grace=, 5 minutes by
+    default, the commands' =--grace=; no =[cloud.aws]= key sets it
+    yet)".
+  - specs/Configuration.md:1643@0abed1535 (=cloud.aws.reaper=):
+    "=period-minutes= and =grace-minutes= (positive whole numbers;
+    defaults 10 and 5, the contract's =reaper.period= and
+    =reaper.grace=)".
+  - specs/CLI/cloud-aws.md:15-18@0abed1535: "The rules they apply are
+    the account reaper's (L3), so the CLI and the reaper agree on what is
+    expired and in which order it goes".
+
+  Either =audit= and =reap= default =--grace= to the configured
+  =reaper.grace-minutes= (and the two "no key yet" sentences go), or the
+  specs say plainly that =grace-minutes= only describes the deployed
+  reaper to the doctor and the commands' default is fixed at 5 minutes.
+
+* Evidence
+
+  Inferred from code reading at 0abed1535, not measured. Searches:
+  =grep -rn "grace-minutes\|reaper_grace" crates/ah-cli/src= (no hit);
+  =grep -n "grace-minutes" crates/ah-cloud-vm/src/aws_doctor.rs= (the
+  doctor's parser). No issue in =issues/= mentions =grace-minutes=, and
+  =milestones/2026-11-25-AWS-Provisioning-Contract.milestones.org= has no
+  open item about it.
+
+* Reproduction or test idea
+
+  With =[cloud.aws.reaper] grace-minutes = 30= and the recording EC2
+  (=AWS_EC2_ENDPOINT=) serving one managed volume whose deadline tag is
+  10 minutes in the past, =ah cloud aws audit --json= reports
+  ="grace_secs": 300= and the volume =expired=; =ah cloud aws doctor
+  --json= reports =bound.beyond_deadline_minutes= with 30 in it. A test
+  in =crates/ah-cli/tests/aws_audit_reap_cli_awp3.rs= asserting
+  =grace_secs == 1800= fails today.
+
+* Related
+
+  - =crates/ah-cloud-vm/src/aws_audit.rs= =DEFAULT_GRACE= (5 minutes).
+  - =specs/CLI/cloud-aws.md:57-58= (the doctor's =managed-images= check
+    uses =reaper.period= plus =reaper.grace=).

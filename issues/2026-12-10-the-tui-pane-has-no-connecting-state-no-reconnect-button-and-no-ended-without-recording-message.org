@@ -1,0 +1,48 @@
+#+TITLE: The TUI pane shows nothing while connecting, has no Reconnect button, and shows a strip instead of the ended-without-recording message
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/components/task-details/TerminalPanel.tsx= (=TerminalPanel=, =strip=)
+  :spec: =specs/Design-System/WebUI/center-views.md= VIEW-12, § 2.1 TUI view
+  :severity: medium -- a numbered state set is partly missing
+  :END:
+
+* Observed
+
+  =strip()= (webui/app/src/components/task-details/TerminalPanel.tsx:543-553@0abed1535a) knows recording, exited, disconnected and read-only:
+
+  #+begin_src tsx
+  if (exited()) return { tone: 'neutral', text: 'Session ended: the agent exited' };
+  if (disconnected())
+    return { tone: 'error', text: 'Disconnected: reconnecting to the terminal…' };
+  #+end_src
+
+  There is no connecting text: the grid is =visibility: hidden= until caught up
+  (webui/app/src/components/task-details/TerminalPanel.tsx:1377-1381@0abed1535a) and the pane is blank meanwhile (unless a latest state is shown).
+  The disconnected strip has no Reconnect button (it reconnects on its own,
+  =scheduleReconnect= at :1135). An ended session without a recording gets the strip,
+  not a centred message offering GUI and LLM.
+
+* Expected
+
+  specs/Design-System/WebUI/center-views.md:154-158@0abed1535a (VIEW-12): "Connecting: a quiet line "Connecting to the terminal…" in
+  the pane, no spinner larger than 16 px. Disconnected: the strip of VIEW-8 in the error
+  tokens with Reconnect. Ended with no recording: a centred message saying so and offering
+  GUI and LLM."
+
+* Evidence
+
+  =grep -n "Connecting\|Reconnect" webui/app/src/components/task-details/TerminalPanel.tsx= finds only the disconnected strip text. Code reading.
+
+* Reproduction / test idea
+
+  Stories =pages-taskdetails--tui-connecting= and =--tui-disconnected= (missing, brief §9):
+  a socket that never opens shows "Connecting to the terminal…"; a dropped one shows a
+  Reconnect button.
+
+* Related
+
+  specs/Design-System/WebUI/spec-audit.md VIEW-8, VIEW-12 (spec gap).

@@ -1,0 +1,61 @@
+#+TITLE: The cloud client's organization calls skip the trusted-device check, so repo_access reports a trusted-device 401 as login_expired
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading in a spec-vs-implementation audit; not measured)
+  :area: crates/ah-claude-cloud/src/client.rs (CloudClient::repo_access, get_org, github_connection, list_environments)
+  :spec: specs/3rd-Party-Agents/Claude-Code-Web.md § Passkeys and trusted devices
+  :severity: low -- the session-list call in the preflight's login check runs first and does classify the refusal; this path only differs if the API enforces trusted devices per endpoint, but then the operator is told to log in again, which the spec says never helps
+  :END:
+
+* Observed
+
+  =CloudClient::send= checks the error body for a trusted-device refusal before
+  it applies the 401 rule (=status_error=,
+  =crates/ah-claude-cloud/src/client.rs:794-803@0abed1535a=).
+
+  The three organization calls do not use =send=. They go through =get_org=
+  (=client.rs:731-748=), which returns the raw status and body:
+
+  - =repo_access= (=client.rs:664-708=) maps any 401 that is not GitHub's
+    =auth_required= to =CloudError::LoginExpired=:
+    #+begin_src rust
+    401 => {
+        return Err(CloudError::LoginExpired {
+            detail: "the API answered 401".to_owned(),
+        });
+    }
+    #+end_src
+  - =github_connection= (=client.rs:643-657=) and =list_environments=
+    (=client.rs:584-633=) turn any non-200 into =CloudError::Api=, never
+    =TrustedDeviceRequired=.
+
+  So a refusal body of =untrusted_device= or =no_device_proof= on these
+  calls becomes =login_expired= (exit 3) or =api= (exit 5), not
+  =trusted_device_required= (exit 11). =repo_access= runs in the preflight's
+  =repo-access= check and in a launch's first-launch repository check.
+
+* Expected
+
+  =specs/3rd-Party-Agents/Claude-Code-Web.md:35-38@0abed1535a=: "That refusal
+  is a named failure of its own, never an expired login, and no re-login is
+  attempted … the cloud-session client reports =trusted_device_required= (exit
+  status 11), checked before the 401 rule". Line 40: "A refusal is recognised
+  by a JSON string value (at most four levels deep), or a whole plain-text
+  body, equal to one of the two codes".
+
+* Evidence
+
+  Code reading. Test idea: in =crates/ah-claude-cloud/tests/client.rs=, serve
+  =GET /api/oauth/organizations/<org>/code/repos/o/n= as 401 with body
+  ={"error":{"code":"untrusted_device"}}=. Today =repo_access= returns
+  =Err(LoginExpired)=. It should return =Err(TrustedDeviceRequired)=. The same
+  body on =…/sync/github/auth= and =/v1/environment_providers= should also give
+  =TrustedDeviceRequired=, not =Api=.
+
+* Related
+
+  - CLD-M1 (passkeys and trusted devices decision, 2026-11-26).
+  - =crates/ah-claude-cloud/src/error.rs= =trusted_device_refusal=.

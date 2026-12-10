@@ -1,0 +1,56 @@
+#+TITLE: =ah shell-completion install= names the PowerShell script =_ah.ps1=, not the documented =ah.ps1=
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/completions.rs= (=completion_filename=)
+  :spec: =specs/CLI/completion.md= § "ah shell-completion install", DEFAULT INSTALL LOCATIONS
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-a, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  crates/ah-cli/src/completions.rs:152-160@0abed1535a, =completion_filename=:
+
+  #+begin_src rust
+  match shell {
+      Shell::Zsh => "_ah",
+      Shell::Fish => "ah.fish",
+      Shell::PowerShell => "_ah.ps1",
+      Shell::Elvish => "ah.elv",
+      _ => "ah",
+  }
+  #+end_src
+
+* Expected
+
+  specs/CLI/completion.md:27@0abed1535a: "powershell: ah.ps1 in the selected
+  completion directory".
+
+  The difference matters for =--force= / the overwrite refusal and for any
+  profile line a user writes from the documentation (=. …\Completions\ah.ps1=
+  would not find the file). The default directory
+  (=Documents/PowerShell/Completions=, completions.rs:146) is not stated in the
+  spec ("the selected completion directory") — worth stating too.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading, not measured. No test asserts the file names.
+
+* Related
+
+  - 2026-12-10-shell-completion-never-detects-elvish-from-shell.org
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah shell-completion install --shell powershell --dest /tmp/pc= prints
+  =/tmp/pc/_ah.ps1=. Test: assert =completion_filename(Shell::PowerShell) == "ah.ps1"=
+  (fails today), or change the spec to =_ah.ps1=.

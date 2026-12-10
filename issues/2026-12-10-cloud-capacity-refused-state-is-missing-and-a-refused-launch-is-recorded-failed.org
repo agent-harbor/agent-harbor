@@ -1,0 +1,79 @@
+#+TITLE: The capacity-refused state of CLD-AREQ2 does not exist: a refused launch is recorded failed, a refused follow-up is not recorded, and neither is retried
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading in a spec-vs-implementation audit; not measured)
+  :area: crates/ah-claude-cloud/src/state.rs (CloudState, derive_state); crates/ah-domain-types/src/cloud_session.rs (CloudSessionState); crates/ah-cli/src/cloud/launch.rs (launch_one); crates/ah-cli/src/cloud/commands.rs (send)
+  :spec: specs/3rd-Party-Agents/Claude-Code-Web.md § Requirements: `ah cloud` (CLD-AREQ), CLD-AREQ2 and CLD-AREQ10; § Provisioning and the container limit
+  :severity: medium -- a session refused a sandbox is counted terminal (failed) or idle/finished, so its batch can complete and its work is never retried, which CLD-AREQ2 forbids
+  :END:
+
+* Observed
+
+  There is no =capacity-refused= state. =CloudState= has nine variants
+  (=crates/ah-claude-cloud/src/state.rs:22-32@0abed1535a=), and so does
+  =CloudSessionState= (=crates/ah-domain-types/src/cloud_session.rs:119@0abed1535a=).
+  =derive_state= never reads =env_manager_log= events, and nothing in
+  =state.rs= or the watcher (=crates/ah-cli/src/cloud/watch.rs=) looks at a
+  =provision= step.
+
+  =launch_one= (=crates/ah-cli/src/cloud/launch.rs:915-950@0abed1535a=)
+  follows the new session's provisioning. On =org_container_limit= it writes
+  the record with =state: CloudSessionState::Failed= (line 922) and refuses
+  the launch as =capacity_refused=. =failed= is terminal: the watcher's
+  =batch_completion= counts it as done (=crates/ah-claude-cloud/src/watch.rs=,
+  =batch_completion=), and the launch is not queued again.
+
+  The record does not stay =failed= either. The record carries no
+  =last_event_seq=, so the next =list=, =status= or =watch= read, which
+  derives the state from the API row alone, wins the merge on
+  =observed_at_ms= and writes =idle= (or =finished= when the session already
+  pushed a branch).
+
+  =send= (=crates/ah-cli/src/cloud/commands.rs:1087-1112@0abed1535a=) answers
+  =capacity_refused= (exit 13) when the follow-up's provision is refused, but
+  writes no record of it. The session stays =idle= or =finished=.
+
+* Expected
+
+  =specs/3rd-Party-Agents/Claude-Code-Web.md:72@0abed1535a= (CLD-AREQ2): the
+  states include "=capacity-refused= (the last launch or message after it was
+  refused a sandbox: an =env_manager_log= event with =step_id = provision=,
+  =step_status = failed= and =provision_limit_category = org_container_limit=;
+  the message did not run, so it is retried when the account has room, and
+  the session is never counted finished)".
+
+  =Claude-Code-Web.md:80@0abed1535a= (CLD-AREQ10): "A launch or follow-up past
+  it is refused at provisioning (=capacity-refused=, CLD-AREQ2) and retried
+  when the account has room".
+
+  The spec contradicts itself. Its design section,
+  =Claude-Code-Web.md:714@0abed1535a= (§ Provisioning and the container
+  limit), says: "Either way the session's record is set =failed= with the
+  provision's category and content." The code follows the design section.
+  CLD-AREQ2 was added in 327e45fbd7 (2026-12-10 06:05), seven minutes before
+  the design and code commit 64fe03eaff. No milestone of
+  =milestones/2026-11-19-Cloud-Sessions.milestones.org= lists the state or the
+  retry.
+
+* Evidence
+
+  Code reading. Test idea: in =crates/ah-cli/tests/cloud_launch.rs=, extend
+  =launch_past_the_container_limit_is_capacity_refused=. After the refused
+  launch, run =ah cloud list --json= against the same fixture, whose list row
+  is =idle=. Today the record reads =failed= after the launch and =idle= after
+  the list. A correct implementation shows =capacity-refused= both times, does
+  not count the session in a batch completion, and re-queues or follows up the
+  message. A second case: =ah cloud send= to an idle session with a branch,
+  with the captured failed-provision event. Today the record stays
+  =finished=; it should read =capacity-refused=.
+
+* Related
+
+  - =milestones/2026-11-19-Cloud-Sessions.milestones.org= CLD-M6 (capacity
+    refusal for launch and send) and CLD-M12 (queue and supervisor, which
+    would own the retry).
+  - =Claude-Code-Web.md:717= ("The depletion policy does not yet count
+    sandboxes per account").

@@ -1,0 +1,74 @@
+#+TITLE: sandbox.read-only-workspace passes schema validation but the resolver refuses it, so every launch exits 2
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-config-types/src/sandbox.rs (=SandboxConfig::read_only_workspace=); crates/ah-config-types/src/sandbox_profiles.rs (=section_entries=, =TIGHTEN_ORDERS= / =tighten_order=, =resolve_sandbox_spec= step 3)
+  :spec: specs/Sandboxing/Sandbox-Profile-Catalog.md § Profile fields ("every key of [sandbox]")
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-sandboxing, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =SandboxConfig= has =read_only_workspace= (=read-only-workspace=,
+  documented "CLI: =--read-only-workspace=", default false). It is not
+  =schemars(skip)=, so it is in the =[sandbox]= schema
+  (=sandbox_section_keys=) and in the profile body schema, and config
+  validation accepts it in =[sandbox]= and in =[sandbox-profiles.<n>]=.
+
+  =section_entries= turns each schema key of a =[sandbox]= layer into an
+  override. Step 3 of =resolve_sandbox_spec= then looks each override up
+  with =tighten_order(key)=. =read-only-workspace= has no entry, so the
+  resolver records "read-only-workspace is not an overridable sandbox
+  setting" (=UnknownKey=) and the reduction fails. Every launching
+  command, which reduces through the resolver, exits 2 for a
+  configuration that validated. A profile body with the key fails the
+  same way when the profile is normalized.
+
+  The working route is the separate =--read-only-workspace= flag of
+  =ah agent start=, which the REST server passes for a task's
+  =sandbox.read-only-workspace=. It does not go through the resolver.
+
+* Expected
+
+  Sandbox-Profile-Catalog.md § Profile fields: a profile accepts "every
+  key of [=[sandbox]=] ... as documented there", and "One schema type
+  describes both a profile body and the =[sandbox]= section." A key the
+  schema accepts in =[sandbox]= is honoured, or the schema refuses it
+  with the same error the resolver gives. Sandbox-Spec § Reduction at the
+  edge: "Nothing is silently dropped or defaulted past this point."
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - specs/Sandboxing/Sandbox-Profile-Catalog.md:47-83.
+  - crates/ah-config-types/src/sandbox.rs:395-409 (=read_only_workspace=).
+  - crates/ah-config-types/src/sandbox_profiles.rs:239-242 (=sandbox_section_keys=), :1843-1852 (=section_entries=), :1999-2008 (the =UnknownKey= refusal); =grep -c '"read-only-workspace"' crates/ah-config-types/src/sandbox_profiles.rs= is 0.
+  - crates/ah-cli/src/agent/start.rs:4231-4238 (the flag).
+
+* Suggested direction
+
+  Either make =read-only-workspace= a profile field the spec carries
+  (a =filesystem= field of =SandboxSpec=, with a tighten order:
+  =true= is tighter), or mark it =schemars(skip)= like =ro-paths= so
+  validation refuses it where the resolver would.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Resolver unit test: an =EffectiveConfig= with one user layer
+  =[sandbox] read-only-workspace = true=; =resolve_sandbox_spec= returns
+  =Ok= under the fix and today returns =UnknownKey= naming
+  =sandbox.read-only-workspace=. Negative control: the same layer with
+  =debug = false= resolves.

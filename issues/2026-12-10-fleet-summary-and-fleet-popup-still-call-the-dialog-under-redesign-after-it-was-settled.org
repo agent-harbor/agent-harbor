@@ -1,0 +1,41 @@
+#+TITLE: Fleet-Summary.md and Fleet-Popup.md still call the fleet dialog "under redesign" although Fleet-Summary.md § The dialog records it settled
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =specs/Fleet-Balance/Fleet-Summary.md=, =specs/Fleet-Balance/Fleet-Popup.md=
+  :spec: =specs/Fleet-Balance/Fleet-Summary.md= § What the summary is for, § Fleet CPU profile, § The dialog
+  :severity: low -- the spec contradicts itself about whether the dialog's design is decided
+  :END:
+
+* Observed
+
+  - "How they show it is [under redesign](#the-dialog)." (=specs/Fleet-Balance/Fleet-Summary.md:361-362@0abed1535a=)
+  - "it stays the dialog's per-machine view of the compute drill-down while the dialog is under redesign."
+    (=Fleet-Summary.md:612-614@0abed1535a=)
+  - "☐ *Amended (proposed 2026-11-24; operator answers of 2026-11-25 recorded in ...; dialog under redesign).*"
+    (=specs/Fleet-Balance/Fleet-Popup.md:16@0abed1535a=)
+  - campaign-results.md repeats it (=specs/Design-System/WebUI/campaign-results.md:139-140, 300-301@0abed1535a=).
+
+* Expected
+
+  "### The dialog / _Settled 2026-11-25._ The operator chose among the three concepts of the redesign (2026-11-25, verbatim): ..."
+  (=specs/Fleet-Balance/Fleet-Summary.md:1351-1354@0abed1535a=), followed by the settled design ("The shared =Modal= frame
+  ..., =md= (672 px), titled *Fleet*"). The =Experiments/FleetDialogConcepts= stories the campaign record says would be
+  deleted after the pick are gone (=grep -rn "FleetDialogConcepts" webui/app/src= has no hit).
+
+  Proposed: replace the three "under redesign" phrases with a link to § The dialog as settled 2026-11-25.
+
+* Evidence
+
+  Inferred from reading the specs: =grep -n -i "under redesign\|Settled 2026-11-25" specs/Fleet-Balance/Fleet-Summary.md specs/Fleet-Balance/Fleet-Popup.md=.
+
+* Reproduction / test idea
+
+  Read Fleet-Summary.md lines 361, 614 and 1353 side by side.
+
+* Related
+
+  - draft 2026-12-10-campaign-results-open-items-still-list-fb-8-pop-29-and-deliverable-counts-as-unbuilt.org

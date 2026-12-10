@@ -1,0 +1,36 @@
+#+TITLE: left-sidebar.md still lists the removed pages-home--mock-banner story in its captures, against its own LSB-28
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =specs/Design-System/WebUI/left-sidebar.md= (§ 9 Captures)
+  :spec: =specs/Design-System/WebUI/left-sidebar.md= LSB-28, § 9 Captures
+  :severity: low -- a capture run looks for a story that no longer exists
+  :END:
+
+* Observed
+
+  =webui/app/src/stories/pages/Home.stories.tsx@0abed1535a= has no =MockBanner= export (grep -n "MockBanner" finds
+  none); its exports run from =NewConversation= to =NewConversationPixel=.
+
+* Expected
+
+  left-sidebar.md:274-276@0abed1535a, LSB-28: "The tree shows no "Fixture data …" line: ... the banner and its
+  `mocked` service are removed"; home.md:197-200: "... and its story are removed". Yet the captures table,
+  left-sidebar.md:497@0abed1535a, lists "`pages-home--mock-banner` | 1280 | dark | states-left-sidebar".
+  Also home.md:25 says "`Pages/Home`, 14 stories" while the file exports 30+.
+  Proposed: drop the row; update the story count or drop it.
+
+* Evidence
+
+  grep of the stories file. Inferred from code reading.
+
+* Reproduction / test idea
+
+  A spec-lint check that every story id in a brief's captures table resolves in Storybook's index.
+
+* Related
+
+  HOME-27, campaign-results.md:152.

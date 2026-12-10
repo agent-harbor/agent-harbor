@@ -1,0 +1,35 @@
+#+TITLE: The Arena prompt has no visible label and does not grow beyond four rows
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/pages/arena/ArenaPageView.tsx= (=ArenaPageView=)
+  :spec: =specs/Design-System/WebUI/arena-leaderboard.md= ARENA-2, § 2.1
+  :severity: low -- form affordance deviations
+  :END:
+
+* Observed
+
+  webui/app/src/pages/arena/ArenaPageView.tsx:162-174@0abed1535a: a =<textarea rows={4} class="input w-full p-4 text-sm">=
+  named only by =aria-label= ("Question" / "Research brief"); its placeholder is "Enter your question…". No
+  auto-grow (no =field-sizing=, no resize handler), so it stays 4 rows.
+
+* Expected
+
+  specs/Design-System/WebUI/arena-leaderboard.md:64-67@0abed1535a (ARENA-2): "A multi-line textarea, 4 rows (≈ 112 px)
+  growing to 12 rows, ... a visible label or a heading that names it ("Your question" / "Research brief"),
+  placeholder as an example." (Read-only while a battle runs is met.)
+
+* Evidence
+
+  Read of ArenaPageView.tsx; =grep -n "field-sizing" webui/app/src/app.css= finds nothing. Inferred from code reading.
+
+* Reproduction / test idea
+
+  vitest: a =<label>= or heading with text "Your question" is associated with the textarea; Storybook play typing 20 lines grows the textarea to 12 rows, then it scrolls.
+
+* Related
+
+  —

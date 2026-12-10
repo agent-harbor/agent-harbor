@@ -1,0 +1,38 @@
+#+TITLE: Grok-Build.md's "full event set" of grok 1.0.77 hooks omits StopCancelled, which the same spec and Agent Harbor's installed hooks rely on
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (spec-vs-implementation audit ah-3p-b, code reading)
+  :area: =crates/ah-agents/src/notification_capability/tui.rs= (=TurnHookFormat::Grok=)
+  :spec: =specs/3rd-Party-Agents/Grok-Build.md= § Support for custom hooks vs § Live-upgrade declaration
+  :severity: low -- spec self-contradiction; code follows the measured recipe
+  :classification: CONTRADICTS
+  :END:
+
+* Observed
+  The Grok turn-boundary hooks Agent Harbor installs register =Stop=, =StopFailure= and
+  =StopCancelled= (crates/ah-agents/src/notification_capability/tui.rs:67-68, :213-215@0abed1535a),
+  following grok 1.0.77's bundled busy/idle recipe quoted in =GROK_1_0_77_BUSY_IDLE_RECIPE= (:420-433:
+  "`Stop`, `StopFailure` and `StopCancelled` settle it, one of the three per turn"). Dropping
+  =StopCancelled= fails a mutation check (milestones/2026-12-04-Shared-Agent-Configuration.milestones.org:1065).
+
+* Expected (both sides)
+  - Grok-Build.md:118-122@0abed1535a: "The full event set (bundled `10-hooks.md`, grok 1.0.77, checked
+    2026-12-04) is Claude-shaped: `SessionStart`, `SessionEnd`, `UserPromptSubmit`, `PreToolUse`,
+    `PostToolUse`, `PostToolUseFailure`, `PermissionDenied`, `Notification`, `SubagentStart`,
+    `SubagentStop`, `PreCompact`, `PostCompact`, `Stop`, `StopFailure`." (no =StopCancelled=)
+  - Grok-Build.md:1596: "`turn_end_report` | `Stop` / `StopFailure` / `StopCancelled` hooks → `ah agent turn-boundary ended`".
+  - specs/Agent-Notification-Channel.md:3301: "Grok | 1.0.40..=1.0.77 | ... `Stop`, `StopFailure`, `StopCancelled` in `~/.grok/hooks/agent-harbor-turns.json`".
+
+* Evidence
+  Inferred from code reading, not executed.
+  - =rg -n 'StopCancelled' specs/3rd-Party-Agents/Grok-Build.md specs/Agent-Notification-Channel.md crates/ah-agents/src/notification_capability/tui.rs=
+
+* Reproduction / test idea
+  Re-read =~/.grok/docs/user-guide/10-hooks.md= of grok 1.0.77 and correct the list at Grok-Build.md:118;
+  no code test needed (tui.rs already asserts the three end events, :588).
+
+* Related
+  specs/Session-Activity-States.md:1005; specs/Live-Upgrades.md:1418.
