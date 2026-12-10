@@ -259,6 +259,16 @@ operator's routes select gets a placeholder and a pointer to the signed-in
 inbox; there the operator takes over through a handoff link the host mints
 for them on request, which opens the view once, only with the credential
 they minted it with, and is refused 60 seconds after it is minted.
+Until the host can attest the adapter's view (AMPA § 10.7, HS10), it keeps
+none, so steps 3 and 4 cannot hand the view over: every sink and the inbox
+get a notice that take-over is unavailable, and `ah adapter inspect` says
+why. Before the bootstrap, the operator signs the install's browser profile
+in at the host's own desktop instead, in a `--headed` instance of that
+profile
+([Browser-Command § The durable host and its page](Browser-Automation/Browser-Command.md#the-durable-host-and-its-page)),
+and closes the instance. The adapter checks step 5's "logged in" indicators
+before step 3, finds them, and skips steps 3 and 4. A desktop install's app
+is signed in at its desktop session's own screen.
 
 The bootstrap session is short-lived; once logged in, the adapter
 shuts down the interactive primitive and waits to be started in
@@ -411,7 +421,10 @@ _Proposed ([AMPA § 10.7](Agent-Messaging-and-Presence-Adapters.md#107-handoff-u
 is answered only in the signed-in inbox or in the view. An answer from a
 sink, a 2FA code typed into a chat included, is refused, and the example
 bodies' "Open the screencast URL" means taking over from the signed-in
-inbox.
+inbox. Until the host can attest the adapter's view (AMPA § 10.7, HS10), a
+login-expired request reaches the operator with a notice that take-over is
+unavailable; the operator disables the install, signs its profile in as
+for the bootstrap (§2), and enables the install again.
 
 ### 7. CAPTCHA / 2FA handoff
 
@@ -864,7 +877,11 @@ harness takes over as the addressed person does: it mints a handoff link
 with that person's test credential and redeems it once. On the way it
 checks acceptance criteria HS-AC1 to HS-AC4: no sink message and no log
 line holds a usable URL, a second redemption of the link is refused, and so
-is a fresh link redeemed with another credential.
+is a fresh link redeemed with another credential. Until the host can attest
+the adapter's view (AMPA § 10.7, HS10), no link can be minted, so steps 3
+and 4 cannot run: the harness checks HS-AC11 instead (the request arrives
+with the take-over-unavailable notice, and the dropped URL is audited by
+its digest).
 
 ## Conformance checklist
 

@@ -1276,26 +1276,35 @@ CDP-screencast / VNC infrastructure (see
 [Computer-Use/Computer-Use.md](Computer-Use/Computer-Use.md)); the sink
 that surfaces the notification embeds it as a clickable link, except for a
 person-answered notification, whose URL only the signed-in inbox shows
-(above). An AMPA request, though person-answered, shows its URL nowhere, the
-signed-in inbox and the person's own reads included (proposed, below).
+(above). An AMPA request, which the proposal below publishes person-answered,
+would show its URL nowhere, the signed-in inbox and the person's own reads
+included.
 
 ### Handoff URLs of AMPA requests `[status:proposed]`
 
 Proposed 2026-12-10, not approved; approval is by the operator. An
-`AmpaAttention` notification whose adapter reported a view URL follows
+`AmpaAttention` or `AmpaAccountFlagged` notification, the two kinds an AMPA
+`inbound/human_attention` request is published as, whose adapter reported a
+view URL follows
 [AMPA § 10.7](Agent-Messaging-and-Presence-Adapters.md#107-handoff-urls-are-bearer-secrets-statusproposed).
 The view URL never reaches the router: the host keeps it and publishes the
 request person-answered with the placeholder in its place, so every sink,
-`webui_inbox` included, and every read of the notification carry the
-placeholder, and the person's answer is bound to the host's own copy of the
-URL. The addressed person takes over through a handoff link that only
+`webui_inbox`, `chat_session`, `email` and an escalated `sms` included, and
+every read of the notification carry the placeholder, and the person's
+answer is bound to the host's own copy of the URL. The addressed person
+takes over through a handoff link that only
 `POST /api/v1/notifications/{id}/handoff-links` returns, in the response to
-that person's own authenticated request. The link is single-use, is refused
-60 seconds after it is minted, and is redeemed
-(`GET /api/v1/handoff-links/{ticket}`) only with the credential it was
-minted with; a second use or another identity is refused and audited.
-`/remote-view` answers `404` for such a request, an answer from a sink is
-refused, and no log line carries the view URL, its token or a link.
+that person's own authenticated request over TLS or on loopback. The link
+is single-use, is refused 60 seconds after it is minted, and is redeemed by
+a `POST` of its ticket to `/api/v1/handoff-links/redeem` on the same
+origin, over TLS or on loopback, only with the credential it was minted
+with; a second use or another identity is refused and audited, and no URL
+carries a ticket. `/remote-view` answers `404` for such a request, an
+answer from a sink is refused, and no log line carries the view URL, its
+token or a link. Until the host can attest an adapter's view (AMPA § 10.7,
+HS10), it keeps none: it drops the URL, and every sink and read carries the
+notice `<take-over unavailable: the host cannot yet verify this adapter's live view>`
+in its place. Such a request has no view, so it is not person-answered.
 
 ## TOML Bootstrap Preferences
 
@@ -1795,18 +1804,25 @@ prove.
 25. `/respond` with `Acknowledge` on an `expect_response=true` notification,
     with or without a `response_schema`, is refused; the notification stays
     `awaiting_response` and a `publish_and_await` on it stays blocked.
-26. _Proposed (§ Handoff URLs of AMPA requests):_ an `AmpaAttention`
-    notification whose adapter reported a view URL reaches every sink,
-    `webui_inbox` included, and every notification read with the
-    placeholder, never with the view URL, its token or a handoff link.
+26. _Proposed (§ Handoff URLs of AMPA requests):_ an `AmpaAttention` or
+    `AmpaAccountFlagged` notification whose adapter reported a view URL
+    reaches every sink, `webui_inbox`, `chat_session` and `email` included,
+    and every notification read with the placeholder, never with the view
+    URL, its token or a handoff link.
 27. _Proposed (§ Handoff URLs of AMPA requests):_ no log line of the host,
     the router or a sink, at any level, carries that view URL, its token
     or a handoff link.
 28. _Proposed (§ Handoff URLs of AMPA requests):_ a handoff link opens the
-    view once, for the identity it was minted for: a second redemption, a
-    redemption 60 seconds or more after minting, and a redemption without
-    the credential it was minted with (another credential, an agent's token
-    or none) are refused and audited.
+    view once, for the identity it was minted for, redeemed by a `POST` of
+    its ticket over TLS or on loopback: a second redemption, a redemption 60
+    seconds or more after minting, a redemption over plain HTTP from an
+    address that is not loopback, and a redemption without the credential it
+    was minted with (another credential, an agent's token or none) are
+    refused and audited.
+29. _Proposed (§ Handoff URLs of AMPA requests):_ until an adapter's view
+    can be attested, such a notification reaches every sink and read without
+    a handoff and with the take-over-unavailable notice, and the dropped URL
+    is audited by its SHA-256 prefix, never in full.
 
 ## Cross-References
 
