@@ -2577,22 +2577,24 @@ leader_suffix = ""      # optional word required after the name; default empty
 ### `[router]` Section
 
 Decided (operator, 2026-11-18 for the router; 2026-11-19 for the 2 s timeout;
-2026-12-08 for the call path, these keys and the draft kept on a failure).
+2026-12-08 for the call path, these keys and the draft kept on a failure;
+2026-12-09 for the configured provider as the proxy's upstream).
 The conversation-kind router that sends a new
 conversation to the Manager or to web chat
 ([External-Conversation-Routing.md → The conversation-kind router](External-Conversation-Routing.md#the-conversation-kind-router)):
 
 ```toml
 [router]
-llm-provider = ""   # empty: no direct endpoint; the call is a one-shot harness launch
+llm-provider = ""   # empty: the agent's own provider
 agent = ""          # empty: the user's default agent
 model = ""          # empty: that agent's fast tier
 timeout = "2s"      # past this, the message is kept as a draft and the user is notified
 ```
 
 - `router.llm-provider`: **ENV** `AH_ROUTER_LLM_PROVIDER`. The name of an `[[llm-provider]]` entry
-  (its URL and key). Set: the routing call goes to that endpoint directly. Empty: it is a one-shot
-  launch of the agent below ([One-Shot-LLM-Calls.md](One-Shot-LLM-Calls.md)).
+  (URL, `api-style` and key reference). Set: the LLM API proxy uses it as the upstream for the
+  router's one-shot launch ([One-Shot-LLM-Calls.md](One-Shot-LLM-Calls.md)); the agent still runs.
+  Empty: the agent uses its own provider.
 - `router.agent`: **ENV** `AH_ROUTER_AGENT`. The agent whose harness makes the call, as `--agent`
   names it.
 - `router.model`: **ENV** `AH_ROUTER_MODEL`. A model tier (`fast`) or a model name as `--model`
@@ -4779,7 +4781,9 @@ views' gutter measured from the third-party agent's own screen,
 `template-activity` (strings of widget names in braces; unset: each view's
 default template) and `tui.status-bar.drop-order` (an array of widget names),
 [SVSB-AREQ8](Session-Viewer-Status-Bar.md#svsb-areq8). A template naming an
-unknown widget, naming `{spacer}` twice or with text outside braces, and a
+unknown widget, naming `{spacer}` more than twice or with text that has no widget
+before it (text between entries belongs to the entry before it,
+[SVSB-AREQ20](Session-Viewer-Status-Bar.md#svsb-areq20)), and a
 `drop-order` entry naming no widget, are faults of their layer, reported with
 the key, the file and the widget ([A layer that does not load](#a-layer-that-does-not-load)).
 The viewer reads them from the user file only.

@@ -201,6 +201,13 @@ mod platform {
                 };
                 refused(status, code, message)
             }
+            // A stream over the recorder's own limit for streams, which it
+            // counts apart from keys, kill and hand-back: refused at once.
+            ControlAnswer::TooManyWatchers { message, .. } => refused(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "too_many_watchers",
+                message,
+            ),
             // The recorder could not serve it (its monitor stopped, a
             // protocol mismatch, a refused peer): it says why.
             ControlAnswer::Refused { message } => unreachable(session_id, message),
