@@ -2173,6 +2173,14 @@ fn test_graphical_session_registration_binds_to_the_session_or_falls_back() {
         "{}",
         log.hint()
     );
+    // ... and leaves a running unit alone (specs/Auto-Daemonization.md
+    // § Toggling afterwards: disable "does not stop ... a running tray").
+    assert!(
+        !runner.ran_any("systemctl --user stop"),
+        "disable stops nothing that is running; calls {:?}; {}",
+        runner.recorded(),
+        log.hint()
+    );
 
     // The daemon's unit is not a graphical-session service: unchanged, no probe.
     let daemon_runner = FakeSupervisor::default()
