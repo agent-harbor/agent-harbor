@@ -956,13 +956,7 @@ fn dynamic_mode_mediates_or_denies_every_path_family() {
                     ));
                 }
                 let path = fixture.path(name);
-                let audited = record.audits().iter().any(|entry| {
-                    entry.details.get("operation").and_then(|value| value.as_str())
-                        == Some(operation)
-                        && entry.details.get("resolved_path").and_then(|value| value.as_str())
-                            == Some(&*path.to_string_lossy())
-                });
-                if !audited {
+                if !record.audited(None, operation, &path) {
                     failures.push(format!(
                         "{label}: no audit entry for {operation} on {}",
                         path.display()

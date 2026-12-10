@@ -5,8 +5,9 @@
 //! and `statx` or `newfstatat` with an empty pathname and `AT_EMPTY_PATH`
 //! (how glibc implements `fstat(3)` and how Rust's `File::metadata` reads a
 //! descriptor). Such a call names no path to look up; it is about the file
-//! the descriptor names. It must complete with that file's metadata, and an
-//! empty pathname without `AT_EMPTY_PATH` must fail with `ENOENT` as it does
+//! the descriptor names. It must complete with that file's metadata, the
+//! supervisor's audit entry for it must name that file, and an empty
+//! pathname without `AT_EMPTY_PATH` must fail with `ENOENT` as it does
 //! without the filter. A supervisor that leaves a notification unanswered
 //! blocks its caller for good.
 //!
@@ -46,8 +47,9 @@ fn statx_size(ran: &Ran, out: Out) -> i64 {
 }
 
 /// `statx(fd, "", AT_EMPTY_PATH)`, `newfstatat(fd, "", AT_EMPTY_PATH)` and
-/// `fstat(fd)` complete with the size of the file `fd` names;
-/// `newfstatat(AT_FDCWD, "", 0)` fails with `ENOENT`.
+/// `fstat(fd)` complete with the size of the file `fd` names, and each is
+/// audited as a stat of that file; `newfstatat(AT_FDCWD, "", 0)` fails with
+/// `ENOENT`.
 #[test]
 fn mediation_completes_stat_calls_on_a_descriptor() {
     let mut log = TestLog::new("mediation_completes_stat_calls_on_a_descriptor");
@@ -99,24 +101,40 @@ fn mediation_completes_stat_calls_on_a_descriptor() {
         log.hint()
     );
     let size = i64::try_from(CONTENTS.len()).expect("a size");
-    for (name, step, reported) in [
+    for (name, nr, step, reported) in [
         (
             "statx(fd, \"\", AT_EMPTY_PATH)",
+            libc::SYS_statx,
             statx,
             statx_size(&ran, statx_out),
         ),
         (
             "newfstatat(fd, \"\", AT_EMPTY_PATH)",
+            libc::SYS_newfstatat,
             newfstatat,
             stat_size(&ran, stat_out),
         ),
-        ("fstat(fd)", fstat, stat_size(&ran, fstat_out)),
+        (
+            "fstat(fd)",
+            libc::SYS_fstat,
+            fstat,
+            stat_size(&ran, fstat_out),
+        ),
     ] {
         assert_eq!(
             (ran.result(step), reported),
             (Some(Ok(0)), size),
             "{name} must return 0 and the descriptor's file size; it {}; {}",
             describe(ran.result(step)),
+            log.hint()
+        );
+        // The call is about the descriptor's file, so that is the file the
+        // audit names; an audit of a failed lookup of "" would hide it.
+        assert!(
+            record.audited(Some(nr), "stat", &file),
+            "{name} must be audited as a stat of {}; {}; {}",
+            file.display(),
+            record.summary(),
             log.hint()
         );
     }

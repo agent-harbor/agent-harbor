@@ -499,6 +499,19 @@ impl Record {
             .any(|request| request.operation == operation && Path::new(&request.path) == path)
     }
 
+    /// Whether the supervisor audited `operation` on the file at `path`
+    /// (the entry's `resolved_path`, the file it found), for syscall `nr`
+    /// when one is given.
+    pub fn audited(&self, nr: Option<libc::c_long>, operation: &str, path: &Path) -> bool {
+        let path = path.to_string_lossy();
+        self.audits().iter().any(|entry| {
+            let field = |name: &str| entry.details.get(name);
+            nr.is_none_or(|nr| field("syscall").and_then(|value| value.as_i64()) == Some(nr))
+                && field("operation").and_then(|value| value.as_str()) == Some(operation)
+                && field("resolved_path").and_then(|value| value.as_str()) == Some(&*path)
+        })
+    }
+
     /// The requests as `operation path` lines, for assertion messages.
     pub fn summary(&self) -> String {
         let requests: Vec<String> = self
