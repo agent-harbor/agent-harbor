@@ -1946,8 +1946,13 @@ function ExecutiveSummary(props: {
   const open = () => props.ctx.expansion.isExpanded(props.item.id);
   const n = () => props.turn.count;
   const events = () => `${n()} ${n() === 1 ? 'event' : 'events'}`;
-  /** The turn's events unfold BELOW the expand row (the summary is read first and never moves). */
-  const entries = (
+  /**
+   * The turn's events unfold BELOW the expand row (the summary is read first
+   * and never moves). Built only while unfolded: a folded turn keeps no rows
+   * and no windowing listener; expansion inside it lives in the context, so
+   * unfolding again restores it.
+   */
+  const entries = () => (
     <div class="af-exec-entries" aria-label={`This turn's ${events()}`}>
       {/* The summary carries the turn's mark; its entries do not repeat it.
           The entries are inside one conversation event (the turn), so no fork
@@ -1991,7 +1996,7 @@ function ExecutiveSummary(props: {
         </svg>
         {open() ? `Hide the turn's ${events()}` : `Show everything in this turn (${events()})`}
       </button>
-      <Show when={open()}>{entries}</Show>
+      <Show when={open()}>{entries()}</Show>
     </div>
   );
 }

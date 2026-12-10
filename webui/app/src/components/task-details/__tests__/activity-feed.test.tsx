@@ -11,7 +11,7 @@
 
 import { cleanup, fireEvent, render, waitFor } from '@solidjs/testing-library';
 import { createSignal } from 'solid-js';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import type { Verbosity } from '@agent-harbor/webui-shared/lib/activity-presentation';
 
@@ -299,14 +299,96 @@ describe('tdp_areq25 the virtualized feed', () => {
     expect(group.querySelectorAll('.af-members [data-feed-row]').length).toBeLessThan(80);
   });
 
+  it("an expanded group's window follows where its members sit in the scroller", async () => {
+    // FST-B-55: the members' window is measured from the list's own top in
+    // the scrolled content, so it composes with what is above the list. jsdom
+    // lays nothing out: the scroller is 600 px tall at the viewport's top, and
+    // the members' list starts 1,000 px into the scrolled content.
+    const LIST_TOP = 1000;
+    const events: unknown[] = [{ type: 'user_input', content: 'Go', timestamp: START }];
+    for (let i = 0; i < 3000; i++) {
+      events.push(
+        ...call(`c${i}`, 'Bash', { command: `echo ${i}` }, START + 1000 * (i + 1), `${i}`),
+      );
+    }
+    const { container } = feed(events as SessionEvent[], 1);
+    const scroller = container.querySelector<HTMLElement>(
+      '[data-testid="activity-timeline-scroll-container"]',
+    )!;
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 600 });
+    const zero = new DOMRect(0, 0, 0, 0);
+    vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (
+      this: Element,
+    ) {
+      if (this === scroller) return new DOMRect(0, 0, 800, 600);
+      if (this.hasAttribute('data-child-window')) {
+        return new DOMRect(0, LIST_TOP - scroller.scrollTop, 800, 3000 * 28);
+      }
+      return zero;
+    });
+    try {
+      const group = await waitFor(() => {
+        const found = container.querySelector<HTMLElement>('[data-group-kinds="command"]');
+        expect(found).toBeTruthy();
+        return found!;
+      });
+      fireEvent.click(group.querySelector<HTMLElement>('[data-af-disclosure]')!);
+      const list = await waitFor(() => {
+        const found = group.querySelector<HTMLElement>('[data-child-window]');
+        expect(found).toBeTruthy();
+        return found!;
+      });
+      expect(Number(list.getAttribute('data-child-count'))).toBe(3000);
+
+      scroller.scrollTop = 40_000;
+      fireEvent.scroll(scroller);
+      // 39,000 px into the list, less the 300 px overscan, at 28 px a member.
+      const start = Math.floor((40_000 - LIST_TOP - 300) / 28);
+      await waitFor(() =>
+        expect(list.getAttribute('data-child-window')?.split('-')[0]).toBe(String(start)),
+      );
+      expect(list.querySelector('[data-feed-row]')?.textContent).toContain(`echo ${start}`);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
   it("an unfolded Executive turn's entries are windowed too (FST-B-55)", async () => {
     // One turn: 2,000 calls broken by a thought every 10, about 400 Compact entries.
+    // The scroll listeners the feed's scroller holds: a windowed list adds one.
+    let scrollListeners = 0;
+    const isScroller = (target: unknown, type: string) =>
+      type === 'scroll' &&
+      target instanceof Element &&
+      target.getAttribute('data-testid') === 'activity-timeline-scroll-container';
+    const add = EventTarget.prototype.addEventListener;
+    const remove = EventTarget.prototype.removeEventListener;
+    vi.spyOn(EventTarget.prototype, 'addEventListener').mockImplementation(function (
+      this: EventTarget,
+      ...args: Parameters<EventTarget['addEventListener']>
+    ) {
+      if (isScroller(this, args[0])) scrollListeners += 1;
+      add.apply(this, args);
+    });
+    vi.spyOn(EventTarget.prototype, 'removeEventListener').mockImplementation(function (
+      this: EventTarget,
+      ...args: Parameters<EventTarget['removeEventListener']>
+    ) {
+      if (isScroller(this, args[0])) scrollListeners -= 1;
+      remove.apply(this, args);
+    });
+    onTestFinished(() => {
+      vi.restoreAllMocks();
+    });
     const { container } = feed(longSession(2000), 0);
     const expand = await waitFor(() => {
       const button = container.querySelector<HTMLButtonElement>('[data-executive-expand]');
       expect(button).toBeTruthy();
       return button!;
     });
+    // Folded, the turn builds none of its entries and listens to no scroll.
+    expect(container.querySelector('.af-exec-entries')).toBeNull();
+    const folded = scrollListeners;
     fireEvent.click(expand);
     const entries = await waitFor(() => {
       const list = container.querySelector<HTMLElement>('.af-exec-entries');
@@ -318,6 +400,15 @@ describe('tdp_areq25 the virtualized feed', () => {
     );
     expect(rendered.length).toBeGreaterThan(0);
     expect(rendered.length).toBeLessThan(80);
+    // Over the threshold: the bound comes from the window, not from a short list.
+    expect(
+      Number(entries.querySelector('[data-child-window]')?.getAttribute('data-child-count')),
+    ).toBeGreaterThan(150);
+    expect(scrollListeners).toBe(folded + 1);
+    // Folded again, its entries and their listener are gone.
+    fireEvent.click(expand);
+    await waitFor(() => expect(container.querySelector('.af-exec-entries')).toBeNull());
+    expect(scrollListeners).toBe(folded);
   });
 
   it("a seek's end returns to following the bottom, and the same moment seeks again", async () => {
