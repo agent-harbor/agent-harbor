@@ -125,9 +125,9 @@
     request login needs nothing on it, its own organization's rows
     included. A floor would need an =org_id= column written by
     =SessionOwnerStore= (a migration and a store change in =ah-local-db=)
-    for a relation the hosted server does not use; the revoke instead makes
-    a hosted request that were ever given an owner node fail closed
-    ("permission denied") rather than write it.
+    for a relation the hosted server does not use. With the revoke, a
+    hosted server that was ever given an owner node fails closed
+    ("permission denied") instead of writing it.
   - =singleton_leases=, =inventory_leases=: revoke. They are per
     deployment, not per organization, and only a hub's replicas take them.
 
@@ -157,7 +157,23 @@
     sessions' owners through the real =ah_local_db= stores. Red at
     6f8692af04 (see Confirmation), green with the fix at 6b77526d55
     (=cargo test -p ah-migrate tenant=: 5 of 5, the prewarm and registry
-    tests included).
+    tests included), and again with =origin/agents= e2eab90b2e merged at
+    2fde26edb2 (=cargo test -p ah-migrate=: 13 of 13).
+  - Against the real platform SQL, with a throwaway probe that was not
+    committed. The probe copied the Confirmation's database (product
+    migrations, then the platform's =postgres.sql=, =crypto.sql= and
+    =rls.sql=, production names). It ran =ah-migrate='s post-platform
+    convergence (=converge_session_delivery_policy(…, true)=, the call
+    =run_migration= makes after the platform pass) on the copy, and then
+    connected as =ah_request= (not superuser). With the =lib.rs= of
+    2fde26edb2, the convergence returned =Ok=. Each relation's ACL went from
+    ={postgres=arwdDxt/postgres,ah_request=arwd/postgres,ah_maintenance=r/postgres}=
+    to ={postgres=arwdDxt/postgres}= (no row-level security, no policy, no
+    column grant). Every select, insert, update and delete by =ah_request=
+    went from =ok= to "permission denied", and =ah_request= kept SELECT,
+    INSERT and UPDATE on =sessions=. With the =lib.rs= of 6f8692af04 (the
+    base), the same convergence left the ACL, and every request probe
+    succeeded.
   - Falsifying mutation, run once at 6b77526d55: the convergence loop over
     =UNSERVED_TENANTLESS_TABLES= skipped the revoke for the three relations
     (the list unchanged). The test turned red: each posture listed the
