@@ -1,0 +1,67 @@
+#+TITLE: The manager scheduled-task resume tool skips the jitter cap and stores a schedule that does not evaluate
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ f083f2c88
+  :area: crates/ah-scheduled-tasks-tools/src/lib.rs (ScheduledTaskTools::resume)
+  :END:
+
+* Observed
+
+  Read from source, not run. =ScheduledTaskTools::resume= sets
+  #+begin_src rust
+  task.next_fire_at = scheduled_next_fire_at(&task, now).ok().flatten();
+  #+end_src
+  and never calls =check_jitter=. A task whose stored schedule does not
+  evaluate (malformed expression, unknown timezone) is resumed to =Enabled=
+  with =next_fire_at = None=, an enabled task that never fires, and a stored
+  =jitter_secs= above =DEFAULT_JITTER_CAP_SECS= (3600) is re-armed.
+
+  Commit =dd3da278e= (fix(scheduled-tasks-tools): refuse schedules REST
+  refuses in create/update) closed the same gap in =create= and =update=
+  through a private =computed_next_fire_at=; =resume= was out of that
+  change's scope.
+
+  The REST =resume= handler was checked as asked:
+  =resume_scheduled_task= (=crates/ah-rest-server/src/handlers/scheduled_tasks.rs=)
+  sets =next_fire_at= through REST's =computed_next_fire_at=, which calls
+  =check_jitter= first and answers =400 scheduled_task_schedule_invalid= on
+  a schedule error. Only the tool diverges.
+
+* Expected
+
+  =specs/Scheduled-Tasks.md= § Jitter: implementations cap =jitter_secs= at a
+  host-config limit (default 3600). § Manager-Agent tool surface: the tools
+  perform the REST endpoints' operations in-process. Not specified for
+  =resume= on the tool surface explicitly. Proposed: =resume= refuses what
+  REST =resume= refuses, with =ToolError::Schedule=, and writes nothing.
+
+* Evidence
+
+  =crates/ah-scheduled-tasks-tools/src/lib.rs=, =ScheduledTaskTools::resume=,
+  at =f083f2c88=. Reaching the state needs a row stored before =dd3da278e=
+  (or written by another path) with an over-cap jitter or a bad timezone,
+  since =create= and =update= now refuse both.
+
+* Suggested direction
+
+  Call the crate's =computed_next_fire_at= in =resume= in place of
+  =scheduled_next_fire_at(..).ok().flatten()=. Trade-off: a row already
+  stored with a bad schedule can then no longer be resumed until it is
+  patched, which is what REST does.
+
+* Related
+
+  [[file:2026-12-10-the-scheduled-task-next-fire-helper-is-duplicated-between-the-rest-handlers-and-the-manager-tools.org]].
+  Fixed for =create= and =update= by commit =dd3da278e=.
+
+* Confirmation
+
+  Not yet demonstrated. A test in
+  =crates/ah-scheduled-tasks-tools/tests/tools_integration.rs= would: store a
+  paused row with =jitter_secs = 3601= (or timezone =Africa/Atlantis=)
+  directly through =ScheduledTasksStore=, call =tools.resume(id)=, and expect
+  =ToolError::Schedule= with the stored row unchanged. At =f083f2c88= it is
+  expected to return =Ok= with the task =Enabled=.

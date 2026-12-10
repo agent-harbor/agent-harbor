@@ -1,0 +1,56 @@
+#+TITLE: The scheduled-task next-fire helper is duplicated between the REST handlers and the manager tools
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ f083f2c88
+  :area: crates/ah-scheduled-tasks-tools/src/lib.rs, crates/ah-rest-server/src/handlers/scheduled_tasks.rs, crates/ah-scheduled-tasks-parser
+  :END:
+
+* Observed
+
+  Read from source, not run. Two private functions named
+  =computed_next_fire_at= hold the same body: one in
+  =crates/ah-rest-server/src/handlers/scheduled_tasks.rs= (REST create,
+  =PATCH=, =resume=) and one in =crates/ah-scheduled-tasks-tools/src/lib.rs=
+  (manager tools =create= and =update=), added by commit =dd3da278e= to copy
+  the REST one. Each checks =jitter_secs= against =DEFAULT_JITTER_CAP_SECS=,
+  returns =None= for a task whose =retired_at= is set, and otherwise calls
+  =scheduled_next_fire_at=. Nothing ties the copies together; a change to
+  one (a new cap, a new retirement rule) does not reach the other.
+
+* Expected
+
+  Not specified. Proposed: one helper both surfaces call. The issue that
+  asked for the shared =scheduled_next_fire_at= asked for it "so the two
+  creation paths cannot diverge"
+  (=issues/2026-11-08-the-manager-scheduled-task-tools-accept-schedules-the-rest-surface-refuses.org=,
+  deleted by =dd3da278e=), and the drift it closed is the drift this
+  duplication allows again.
+
+* Evidence
+
+  =grep -n 'fn computed_next_fire_at' crates/ah-rest-server/src/handlers/scheduled_tasks.rs crates/ah-scheduled-tasks-tools/src/lib.rs=
+  at =f083f2c88= finds both.
+
+* Suggested direction
+
+  Move =computed_next_fire_at= (cap check, retired rule,
+  =scheduled_next_fire_at=) into =ah-scheduled-tasks-parser= beside
+  =scheduled_next_fire_at= and =check_jitter=, and call it from both crates.
+  Trade-off: the parser crate takes on a host policy (the default cap)
+  rather than a pure evaluation; a cap argument keeps that choice with the
+  caller.
+
+* Related
+
+  [[file:2026-12-10-the-manager-scheduled-task-resume-tool-skips-the-jitter-cap-and-stores-a-schedule-that-does-not-evaluate.org]].
+
+* Confirmation
+
+  Not demonstrable as a failure today: the copies agree at =f083f2c88=, so
+  this records a drift risk. It would be demonstrated by a schedule one
+  surface accepts and the other refuses; a parity test that feeds the same
+  schedules to REST create and =ScheduledTaskTools::create= and compares the
+  outcomes would catch it.
