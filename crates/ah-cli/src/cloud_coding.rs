@@ -4770,7 +4770,7 @@ pub fn run_cli_wrapper_in<T: for<'de> Deserialize<'de>>(
     let output = Command::new(&tsx)
         .args(&cmd_args)
         .reliable_output()
-        .with_context(|| format!("Failed to execute {}. Is Node.js installed?", tsx.display()))?;
+        .with_context(|| format!("Failed to start {}", tsx.display()))?;
 
     // Parse stdout as JSON
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -4822,8 +4822,7 @@ pub fn run_cli_wrapper_in<T: for<'de> Deserialize<'de>>(
 /// Errors with a hint to install the workspace's dependencies when it is
 /// missing, because the wrapper must not fall back to fetching tsx.
 fn installed_tsx(workspace_root: &std::path::Path) -> Result<std::path::PathBuf> {
-    let name = if cfg!(windows) { "tsx.cmd" } else { "tsx" };
-    let tsx = workspace_root.join("node_modules").join(".bin").join(name);
+    let tsx = tsx_bin_path(workspace_root, cfg!(windows));
     if !tsx.is_file() {
         anyhow::bail!(
             "tsx is not installed in this workspace ({} is missing). \
@@ -4833,6 +4832,51 @@ fn installed_tsx(workspace_root: &std::path::Path) -> Result<std::path::PathBuf>
         );
     }
     Ok(tsx)
+}
+
+/// Where the package manager installs tsx's executable in a workspace:
+/// `node_modules/.bin/tsx`, or the `tsx.cmd` shim on Windows (Yarn's
+/// node-modules linker writes both there). Separate from [`installed_tsx`]
+/// so each platform's choice is testable on any host.
+fn tsx_bin_path(workspace_root: &std::path::Path, windows: bool) -> std::path::PathBuf {
+    let name = if windows { "tsx.cmd" } else { "tsx" };
+    workspace_root.join("node_modules").join(".bin").join(name)
+}
+
+#[cfg(test)]
+mod installed_tsx_tests {
+    use super::{installed_tsx, tsx_bin_path};
+    use std::path::Path;
+
+    #[test]
+    fn each_platform_runs_its_own_tsx_entry() {
+        let root = Path::new("ws");
+        assert_eq!(
+            tsx_bin_path(root, true),
+            root.join("node_modules").join(".bin").join("tsx.cmd")
+        );
+        assert_eq!(
+            tsx_bin_path(root, false),
+            root.join("node_modules").join(".bin").join("tsx")
+        );
+    }
+
+    #[test]
+    fn a_workspace_without_tsx_gets_the_install_hint() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let error = installed_tsx(dir.path()).expect_err("no tsx installed");
+        let message = format!("{error:#}");
+        assert!(message.contains("yarn install"), "{message}");
+        assert!(
+            message.contains(&dir.path().display().to_string()),
+            "{message}"
+        );
+
+        let bin = tsx_bin_path(dir.path(), cfg!(windows));
+        std::fs::create_dir_all(bin.parent().expect("parent")).expect(".bin");
+        std::fs::write(&bin, "").expect("tsx entry");
+        assert_eq!(installed_tsx(dir.path()).expect("tsx installed"), bin);
+    }
 }
 
 /// Find the workspace root directory

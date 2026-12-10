@@ -111,9 +111,11 @@ fn validate_repo_name_test(repo: &str) -> Result<(), String> {
 /// (a `tsx` stand-in in `node_modules/.bin`) the wrapper runs and its JSON
 /// answer is parsed.
 ///
-/// One test, because it sets the process's `PATH`.
+/// One test, because it sets the process's `PATH` (restored on drop, also
+/// when an assertion fails).
 #[cfg(unix)]
 #[test]
+#[serial_test::serial(env)]
 fn the_cloud_wrapper_does_not_fetch_tsx_when_dependencies_are_missing() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -145,9 +147,20 @@ fn the_cloud_wrapper_does_not_fetch_tsx_when_dependencies_are_missing() {
             npx_log.display()
         ),
     );
-    let old_path = std::env::var_os("PATH").unwrap_or_default();
+    /// Puts the process's `PATH` back when the test ends.
+    struct RestorePath(Option<std::ffi::OsString>);
+    impl Drop for RestorePath {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(path) => std::env::set_var("PATH", path),
+                None => std::env::remove_var("PATH"),
+            }
+        }
+    }
+    let old_path = std::env::var_os("PATH");
+    let _restore = RestorePath(old_path.clone());
     let mut paths = vec![bin.clone()];
-    paths.extend(std::env::split_paths(&old_path));
+    paths.extend(std::env::split_paths(&old_path.unwrap_or_default()));
     std::env::set_var("PATH", std::env::join_paths(paths).expect("PATH"));
 
     let args = vec!["status".to_string(), "task-1".to_string()];
@@ -188,7 +201,6 @@ fn the_cloud_wrapper_does_not_fetch_tsx_when_dependencies_are_missing() {
         "#!/bin/sh\necho '{\"success\":true,\"data\":{\"ran\":\"local tsx\"}}'\n",
     );
     let installed = ah_cli::cloud_coding::run_cli_wrapper_in::<serde_json::Value>(&root, &args);
-    std::env::set_var("PATH", old_path);
     {
         use std::io::Write;
         let mut file = std::fs::OpenOptions::new().append(true).open(&log).expect("log");

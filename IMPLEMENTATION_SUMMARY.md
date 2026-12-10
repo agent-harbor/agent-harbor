@@ -384,7 +384,6 @@ All required dependencies already present in `Cargo.toml`:
 ### External Dependencies
 
 - **Node.js** (v18+) - Required for TypeScript execution
-- **npx** - Node package runner (bundled with npm)
 - **tsx** - TypeScript executor (a root devDependency, pinned in `yarn.lock`);
   the CLI runs the installed `node_modules/.bin/tsx` and never fetches it
 
