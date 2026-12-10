@@ -26,7 +26,7 @@
 //! ```
 
 use crate::config::{AuthMethod, RemoteHost, SshConfig};
-use crate::control_master::{ControlMaster, control_path_options};
+use crate::control_master::{ControlMaster, IDENTITIES_ONLY, control_path_options};
 use crate::error::{RemoteExecError, Result, is_transient_ssh_error};
 use crate::events::{RemoteExecEvent, emit};
 use crate::executor::{ExecOptions, ExecOutput, RemoteExecutor};
@@ -257,6 +257,8 @@ impl SshRemoteExecutor {
         match &self.host.auth {
             AuthMethod::KeyFile { path } => {
                 cmd.args(["-i", &path.display().to_string()]);
+                // Offer only the named key, not every ssh-agent key first.
+                cmd.args(["-o", IDENTITIES_ONLY]);
                 cmd.args(["-o", "PasswordAuthentication=no"]);
             }
             AuthMethod::Password { .. } => {
@@ -320,6 +322,8 @@ impl SshRemoteExecutor {
         match &self.host.auth {
             AuthMethod::KeyFile { path } => {
                 cmd.args(["-i", &path.display().to_string()]);
+                // Offer only the named key, not every ssh-agent key first.
+                cmd.args(["-o", IDENTITIES_ONLY]);
             }
             AuthMethod::Password { .. } => {
                 // Password is handled by sshpass.
@@ -1244,6 +1248,51 @@ mod tests {
         let desc = executor.description();
         assert!(desc.contains("admin@server.example.com:2222"));
         assert!(desc.contains("Linux"));
+    }
+
+    /// REGRESSION: every key-file SSH and SCP command must offer only the
+    /// named key.
+    ///
+    /// Without `IdentitiesOnly=yes`, `ssh`/`scp` offer every key the user's
+    /// ssh-agent holds before the `-i` file, and sshd's `MaxAuthTries`
+    /// disconnects with "Too many authentication failures" before the named
+    /// key is tried.
+    ///
+    /// Issue: issues/2026-11-18-a-key-file-ssh-controlmaster-offers-the-agents-keys-first-so-loopback-ssh-tests-hit-too-many-authentication-failures.org
+    ///
+    /// @tag ah-remote-exec ssh-remote-sessions auth
+    /// @spec specs/SSH-Remote-Sessions.md
+    #[tokio::test]
+    async fn key_file_commands_offer_only_the_named_key() {
+        let host = RemoteHost::with_key_file(
+            "server.example.com",
+            "admin",
+            "/keys/id_ed25519",
+            OperatingSystem::Linux,
+        );
+        let executor =
+            SshRemoteExecutor::without_control_master(host, SshConfig::for_testing()).unwrap();
+
+        let ssh_cmd = executor.build_base_command().await.expect("build key-file SSH command");
+        let scp_cmd = executor.build_scp_command().await.expect("build key-file SCP command");
+
+        for (label, cmd) in [("ssh", &ssh_cmd), ("scp", &scp_cmd)] {
+            let argv: Vec<String> =
+                cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+            let i_idx = argv
+                .iter()
+                .position(|s| s == "-i")
+                .unwrap_or_else(|| panic!("{label} argv has -i: {argv:?}"));
+            assert_eq!(
+                argv[i_idx + 1],
+                "/keys/id_ed25519",
+                "{label} argv: {argv:?}"
+            );
+            assert!(
+                argv.windows(2).any(|w| w[0] == "-o" && w[1] == "IdentitiesOnly=yes"),
+                "{label} key-file argv must carry `-o IdentitiesOnly=yes`: {argv:?}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -495,6 +495,8 @@ impl ControlMaster {
         match &self.host.auth {
             AuthMethod::KeyFile { path } => {
                 cmd.args(["-i", &path.display().to_string()]);
+                // Offer only the named key, not every ssh-agent key first.
+                cmd.args(["-o", IDENTITIES_ONLY]);
                 // Disable password auth when using key file.
                 cmd.args(["-o", "PasswordAuthentication=no"]);
             }
@@ -561,6 +563,23 @@ fn sanitize_for_path(s: &str) -> String {
         })
         .collect()
 }
+
+/// The `-o` value that limits public-key authentication to the identities the
+/// command names, added beside every `-i <key>` for [`AuthMethod::KeyFile`].
+///
+/// Without it `ssh`/`scp` offer every key the user's ssh-agent holds before
+/// the `-i` file, and a server whose `MaxAuthTries` (default 6) is smaller
+/// than the agent's key count disconnects with "Too many authentication
+/// failures" before the named key is tried. With it only the named key is
+/// offered, and an agent that holds that same key may still sign with it
+/// (which a passphrase-protected key file needs under `BatchMode=yes`); that
+/// is why `IdentityAgent=none`, which `crate::pinned` sets for its ephemeral
+/// guest key, is deliberately not used here.
+///
+/// See `IdentitiesOnly` in ssh_config(5):
+/// <https://man.openbsd.org/ssh_config#IdentitiesOnly>, and `MaxAuthTries`
+/// in sshd_config(5): <https://man.openbsd.org/sshd_config#MaxAuthTries>.
+pub(crate) const IDENTITIES_ONLY: &str = "IdentitiesOnly=yes";
 
 /// Get the SSH options for using an existing ControlMaster.
 ///
@@ -629,6 +648,68 @@ mod tests {
         assert!(options[1].contains("/tmp/test-socket"));
         assert_eq!(options[2], "-o");
         assert_eq!(options[3], "ControlMaster=no");
+    }
+
+    /// Collects a command's argv as strings for inspection.
+    fn argv_of(cmd: &Command) -> Vec<String> {
+        cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    /// Whether `argv` carries the adjacent `-o <option>` pair.
+    fn has_ssh_option(argv: &[String], option: &str) -> bool {
+        argv.windows(2).any(|w| w[0] == "-o" && w[1] == option)
+    }
+
+    /// REGRESSION: a key-file ControlMaster must offer only the named key.
+    ///
+    /// Without `IdentitiesOnly=yes`, `ssh` offers every key the user's
+    /// ssh-agent holds before the `-i` file, and sshd's `MaxAuthTries`
+    /// (default 6) disconnects with "Too many authentication failures" before
+    /// the named key is ever tried.
+    ///
+    /// Issue: issues/2026-11-18-a-key-file-ssh-controlmaster-offers-the-agents-keys-first-so-loopback-ssh-tests-hit-too-many-authentication-failures.org
+    ///
+    /// @tag ah-remote-exec ssh-remote-sessions control-master auth
+    /// @spec specs/SSH-Remote-Sessions.md
+    #[test]
+    fn key_file_master_command_offers_only_the_named_key() {
+        let host = RemoteHost::with_key_file(
+            "example.com",
+            "admin",
+            "/keys/id_ed25519",
+            OperatingSystem::Linux,
+        );
+        let cm = ControlMaster::new(&host).unwrap();
+        let argv = argv_of(&cm.build_ssh_command());
+
+        let i_idx = argv.iter().position(|s| s == "-i").expect("argv has -i");
+        assert_eq!(argv[i_idx + 1], "/keys/id_ed25519");
+        assert!(
+            has_ssh_option(&argv, "IdentitiesOnly=yes"),
+            "key-file ControlMaster argv must carry `-o IdentitiesOnly=yes`: {argv:?}"
+        );
+    }
+
+    /// Agent auth names no key file, so it must not restrict the offer to
+    /// configured identities: `IdentitiesOnly=yes` there would hide every
+    /// agent key that is not also an `IdentityFile`.
+    ///
+    /// @tag ah-remote-exec ssh-remote-sessions control-master auth
+    /// @spec specs/SSH-Remote-Sessions.md
+    #[test]
+    fn agent_master_command_keeps_offering_agent_keys() {
+        let host = RemoteHost::with_agent("example.com", "admin", OperatingSystem::Linux);
+        let cm = ControlMaster::new(&host).unwrap();
+        let argv = argv_of(&cm.build_ssh_command());
+
+        assert!(
+            !argv.iter().any(|s| s == "-i"),
+            "agent auth names no key: {argv:?}"
+        );
+        assert!(
+            !has_ssh_option(&argv, "IdentitiesOnly=yes"),
+            "agent-auth argv must not carry `-o IdentitiesOnly=yes`: {argv:?}"
+        );
     }
 
     #[test]

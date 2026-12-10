@@ -28,6 +28,7 @@
 //! no real SSH (see `remote_streamlocal_forward_argv_unit`).
 
 use crate::config::{AuthMethod, RemoteHost, SshConfig};
+use crate::control_master::IDENTITIES_ONLY;
 use crate::error::{RemoteExecError, Result};
 use crate::ssh::ssh_binary;
 use std::ffi::OsString;
@@ -55,7 +56,8 @@ use tracing::{debug, info, warn};
 ///   -o ConnectTimeout=<secs>,
 ///   -o StrictHostKeyChecking=no,      // only when disable_host_key_check
 ///   -o UserKnownHostsFile=/dev/null,  // only when disable_host_key_check
-///   -i <key>, -o PasswordAuthentication=no,  // only for KeyFile auth
+///   -i <key>, -o IdentitiesOnly=yes,         // only for KeyFile auth
+///   -o PasswordAuthentication=no,            // only for KeyFile auth
 ///   -o ControlPath=<control_path>, -o ControlMaster=no,
 ///   -o BatchMode=yes,
 ///   -N,
@@ -108,6 +110,9 @@ pub fn build_streamlocal_forward_argv(
     if let AuthMethod::KeyFile { path } = &host.auth {
         push!("-i");
         push!(path.display().to_string());
+        // Offer only the named key, not every ssh-agent key first.
+        push!("-o");
+        push!(IDENTITIES_ONLY);
         push!("-o");
         push!("PasswordAuthentication=no");
     }
@@ -345,6 +350,13 @@ mod tests {
         // Key auth flags.
         let i_idx = strs.iter().position(|s| s == "-i").expect("argv has -i");
         assert_eq!(strs[i_idx + 1], "/keys/id_ed25519");
+        // Only the named key is offered, so an ssh-agent holding many keys
+        // cannot exhaust sshd's MaxAuthTries before it is tried (issue
+        // 2026-11-18, key-file ssh offers the agent's keys first).
+        assert!(
+            strs.windows(2).any(|w| w[0] == "-o" && w[1] == "IdentitiesOnly=yes"),
+            "key-file argv must carry `-o IdentitiesOnly=yes`: {strs:?}"
+        );
 
         // Destination is last.
         assert_eq!(strs.last().unwrap(), "admin@example.com");
