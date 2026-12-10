@@ -360,6 +360,166 @@ is touched.
   explicit domain-separation `info` string per purpose (e.g.
   `"AH/vault/umk-wrap/v1"`, `"AH/vault/commit/v1"`).
 
+### Object binding
+
+The relay stores and serves every vault object under an object id and a
+version, and an object version can be a deletion or holder tombstone. The relay
+holds every ciphertext a vault ever pushed, so nothing it says about an object
+can be trusted on its own account. It could serve an old ciphertext labelled
+with a version above the version floor
+([Credential-Threat-Model.md](Credential-Threat-Model.md) control 8), which
+brings a deleted secret back. It could replay a tombstone over an object that
+was created again after it, move a ciphertext to another object id or another
+vault, or present a tombstone as a live object. A vault object is therefore
+sealed in **format 2**: the AEAD associated data of the object binds four
+values, and a ciphertext opens only under the values it was written with.
+
+- **`vault_id`**, a non-empty byte string. For a personal object it is the
+  ASCII text `personal:` followed by the 64 lowercase hex digits of the vault
+  fingerprint: SHA-256 over `AH/vault/device-fingerprint/v1`, the identity
+  X25519 public key and the identity Ed25519 public key of `vault/umk.json`
+  (`Vault::vault_fingerprint`). Every device of one vault computes the same
+  value and no other vault has it, and it changes only with the identity
+  keypairs, at a device revocation that re-encrypts every personal secret
+  anyway ([Device Enrollment and Trust](#device-enrollment-and-trust)). For a
+  shared object it is `team:` followed by the team id, because members of
+  different vaults open it.
+- **`object_id`**, a non-empty byte string: the id the relay stores the object
+  under, the sanitized single path component (`acct_work_claude`).
+- **`version`**, an unsigned 64-bit integer: the relay version the object is
+  written at, from 1. An object that is never synced (a session credential, a
+  payment method, a projection envelope) is bound at version 0, which no relay
+  object has.
+- **`tombstone`**, one byte: `0x01` when the payload is a deletion or holder
+  tombstone (`"tombstone": true` in an `ah-registry-credential/v1` payload,
+  [Credential-Minting-and-Sync.md](Credential-Minting-and-Sync.md#deleting-an-account-across-devices)),
+  `0x00` otherwise.
+
+An object is two AEAD blobs: the DEK sealed under the UMK or the Team Key (the
+DEK wrap) and the payload sealed under the DEK. Their associated data are,
+with `‖` for concatenation and `u64be` an unsigned 64-bit big-endian integer:
+
+```text
+dek_wrap_ad = "AH/vault/dek-wrap/v2"
+            ‖ u64be(len(vault_id))  ‖ vault_id
+            ‖ u64be(len(object_id)) ‖ object_id
+            ‖ u64be(version)
+            ‖ tombstone
+
+payload_ad  = "AH/vault/secret/v2"
+            ‖ u64be(len(vault_id))  ‖ vault_id
+            ‖ u64be(len(object_id)) ‖ object_id
+            ‖ tombstone
+```
+
+Each variable field is length-prefixed and each other field has a fixed width,
+so no two bindings encode to the same bytes, and the two prefixes keep a DEK
+wrap from opening as a payload. For vault id `team:ops`, object id
+`acct_work_claude`, version 7 and a live object:
+
+```text
+dek_wrap_ad = 41482f7661756c742f64656b2d777261702f7632
+              0000000000000008 7465616d3a6f7073
+              0000000000000010 616363745f776f726b5f636c61756465
+              0000000000000007 00
+payload_ad  = 41482f7661756c742f7365637265742f7632
+              0000000000000008 7465616d3a6f7073
+              0000000000000010 616363745f776f726b5f636c61756465
+              00
+```
+
+For a tombstone the last byte of each is `01`. Both blobs use the AEAD wire
+format of `ah_vault_crypto::aead`:
+
+```text
+"AV" ‖ FORMAT ‖ ALG_ID ‖ NONCE ‖ COMMIT_TAG ‖ AEAD ciphertext and tag
+AEAD associated data = "AV" ‖ FORMAT ‖ ALG_ID ‖ NONCE ‖ COMMIT_TAG
+                     ‖ u64be(len(ad)) ‖ ad
+```
+
+`ALG_ID` is `0x01` for XChaCha20-Poly1305 (24-byte nonce) or `0x02` for
+AES-256-GCM (12-byte nonce), and `COMMIT_TAG` is the 32-byte key-commitment tag
+above. `FORMAT` is `0x02` for the DEK wrap and the payload of a vault object,
+whose `ad` is exactly `dek_wrap_ad` or `payload_ad`. `0x01` is the generic
+format, whose `ad` is the caller's own: key wraps (UMK, identity keys, recovery
+paths), the chat history store and the other users of the AEAD, and vault
+objects in format 1, which carry the constant `AH/vault/dek-wrap/v1` and
+`AH/vault/secret/v1` and bind none of the four values. The header is part of
+the associated data, so a changed `FORMAT` byte fails authentication.
+
+**The version is bound by the DEK wrap.** An object's version advances without
+its content changing: a Team Key rewrap leaves the payload byte-for-byte
+unchanged ([Membership and rotation](#membership-and-rotation)), a UMK rotation
+re-wraps every DEK, and a write refused with `409` is written again at the
+stored version + 1 ([Sync Protocol](#sync-protocol)). Each of these needs the
+KEK but not the plaintext, and rewrites only the DEK wrap, so the DEK wrap
+carries the version and the payload carries the three values that never change
+for one payload. Every content write uses a fresh DEK, so the DEK wrap bound to
+version _v_ yields the one DEK that version _v_'s payload is sealed under, and
+key commitment keeps every other payload from opening under it.
+
+**Writing.** A client seals a new object, or new content of an object, under a
+fresh DEK, bound to the version it writes it at: the stored version + 1, or 1
+for a new object. A write that changes the version or the KEK but not the
+content re-wraps the DEK from the old binding to the new one and keeps the
+payload. The tombstone flag travels only inside the ciphertext, so the relay
+still cannot tell a tombstone from a credential.
+
+**Opening.** A reader builds the binding it expects from its own vault id (or
+the team's), the object id and version the relay labelled the object with (or
+the version in the sync ledger, for an object read from `vault/objects/`), and
+the tombstone flag 0. It opens the DEK wrap and then the payload under that
+binding. If they do not open, it tries once more with the flag 1. It refuses
+the object when the payload's own `tombstone` field differs from the flag the
+object opened under. A relabelled version, a ciphertext moved from another
+object or vault, and a tombstone replayed at a later version open under
+neither flag. They fail like any other decryption failure. The reader keeps
+its own copy, does not raise the object's floor, and reports the object as a
+relay integrity alert. This path refuses a format-1 object. The binding makes
+the relay's labels authentic, not fresh: the relay can still withhold an object,
+or serve an older version under that version's own number, and the version
+floor bounds how far back that reaches.
+
+**Migration to format 2.** Each time a client that writes format 2 unlocks a
+vault, it migrates every object in `vault/objects/` that is still in format 1.
+It opens the object with the format-1 associated data, reads the payload's
+tombstone flag, and seals the plaintext afresh under a fresh DEK, with the same
+AEAD algorithm as the old payload. The new object is bound to the vault id, the
+object id, the ledger version + 1 and that flag, and is written as that version
+of the object, so the next sync pass pushes it over the relay's format-1 copy.
+The pass is idempotent. An object already in format 2 is left byte-for-byte
+unchanged, and each ordinary open checks it, so a pass that was interrupted
+migrates, when it runs again, only what is still in format 1. The migration
+trusts the values it is given. It therefore runs only over the vault's own
+objects at rest, and never over an object received from the relay.
+
+**A vault in both formats.** During the migration, and while some devices of a
+vault run a release without format 2:
+
+- A device with format 2 opens format-2 objects only, and migrates its own
+  format-1 objects before it uses them.
+- A device with format 2 refuses a format-1 object it receives from the relay.
+  It does not install or migrate it, and does not raise the object's floor. It
+  keeps its own copy and reports the object as held at a legacy format. A
+  format-1 ciphertext binds none of the four values, so accepting one from the
+  relay would give the relay every attack above back, with any ciphertext the
+  vault pushed before its migration.
+- A device without format 2 refuses a format-2 object as an unsupported wire
+  format and keeps its own copy. Objects it writes are format 1, and devices
+  with format 2 refuse them.
+- An object becomes readable on a device with format 2 once a device that
+  holds it at rest has migrated it and pushed it. The vault converges once
+  every device runs format 2 and has unlocked it once.
+
+> **Implementation status:** the format-2 primitives are implemented in
+> `ah-vault-crypto`: `binding::ObjectBinding` (the encodings above),
+> `envelope::{seal_object, open_object, rebind_object_dek, migrate_object}` and
+> the `FORMAT` byte `0x02` (`aead::WireFormat`). ☐ Not implemented:
+> [vault objects are still sealed, synced and opened in format 1](../issues/2026-12-10-vault-objects-are-sealed-and-synced-without-the-format-2-object-binding.org).
+> That covers `SealedObject` and `SharedObject` in `ah-vault`, the migration
+> pass and the vault id, and the sync client's re-binding after a `409` and its
+> refusal of format-1 objects from the relay.
+
 ### Unlock Paths
 
 The RUK can be produced by any of the following. Each is just an alternative
@@ -618,7 +778,10 @@ membership/device metadata layer.
   wrapped DEKs, wrapped Team Keys, wrapped UMKs (per device/unlock/recovery),
   signatures, commitment tags.
 - **Metadata** (server-readable): key epochs, object versions, ACL hints, audit log —
-  the server may **order and store** these but they are advisory. **Security-authoritative
+  the server may **order and store** these but they are advisory. A client never
+  takes an object's version or id from the server alone: both are bound into the
+  object ([Object binding](#object-binding)), and an object that does not open
+  under the version and id it is served with is refused. **Security-authoritative
   bindings are NOT server-authoritative:** user ↔ device ↔ team membership, role
   assignments (incl. `authorized refresher`), and members' public keys live in a
   **team-admin-signed `team-membership` object** (signature chain rooted in the team
@@ -636,7 +799,8 @@ membership/device metadata layer.
   freshness and deletion-tombstone rules of
   [Credential-Minting-and-Sync.md](Credential-Minting-and-Sync.md#registry--vault-bridge-and-cross-executor-sync)
   (`ah_vault_sync_client::resolve`): it installs the stored copy, or writes its
-  own at the next version. A new version of a shared credential carries the
+  own at the next version, re-wrapping its DEK under that version's binding
+  ([Object binding](#object-binding)). A new version of a shared credential carries the
   authorized refresher's signature
   ([Authorized refresher, shared use](#authorized-refresher-shared-use)), which every member verifies against
   the admin-signed membership chain before accepting it.
@@ -1343,6 +1507,9 @@ remain unchanged for personal workstations.
 - The platform is untrusted for confidentiality; correctness of the zero-knowledge
   property rests on: per-secret DEKs, the commitment tag, Ed25519 provenance
   signatures, and out-of-band device-key fingerprint verification.
+- The platform is untrusted for the labels of an object too: its vault, id,
+  version and tombstone flag are authenticated by the
+  [object binding](#object-binding), never taken from the server.
 - Member removal does **not** by itself revoke knowledge of already-read secrets;
   the UI must make upstream rotation the explicit completing step.
 - Passkey-PRF and recovery shards must always be co-enrolled with a non-hardware
@@ -1362,9 +1529,11 @@ detail in [Platform-Login-and-Credential-Sync.milestones.org](../milestones/Plat
    tests (seal↔open, wrap↔unwrap, sign↔verify, derive↔re-derive) plus
    property-based tests (`proptest`) over random inputs asserting the invariants:
    open inverts seal only for the correct key, any wrong key or tampered byte
-   always fails, the commitment tag binds the ciphertext to its key, and Shamir
-   _k_-of-_n_ reconstructs while _k−1_ reveals nothing. Plus known-answer vectors
-   for TOTP (RFC 6238) and Argon2id.
+   always fails, the commitment tag binds the ciphertext to its key, a vault
+   object opens only under the vault id, object id, version and tombstone flag
+   it was sealed with, and Shamir _k_-of-_n_ reconstructs while _k−1_ reveals
+   nothing. Plus known-answer vectors for TOTP (RFC 6238), Argon2id and the
+   object binding encodings.
 2. **Vault-model + CLI tests** (`ah-vault`, `ah-cli`). Registry round-trips,
    in-process multi-device key handling, unlock backends, and CLI flows via the
    existing `assert_cmd` + `tempfile` + `XDG_*`-override harness against a _mock_

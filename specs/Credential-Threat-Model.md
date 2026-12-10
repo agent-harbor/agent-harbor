@@ -113,7 +113,10 @@ rotating it everywhere.
    cross untrusted networks in clear text (T6).
 7. **Sandbox profiles that hide credential directories** from agents (T5).
 8. **Relay integrity:** clients detect version rollback or deletion of vault
-   objects (T6).
+   objects (T6). The version, object id and tombstone flag a client checks are
+   bound into each object by its AEAD
+   ([object binding](Platform-Login-and-Credential-Sync.md#object-binding)), so
+   the relay cannot relabel an old ciphertext above the floor.
 9. **Gate before hard credentials:** 1, 3, 5 and 7 available before the product
    enrolls TOTP seeds or passkeys; option to require user presence (Touch ID,
    security-key touch) for releasing them.

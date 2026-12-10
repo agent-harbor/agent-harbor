@@ -1,0 +1,73 @@
+#+TITLE: Vault objects are sealed and synced without the format-2 object binding
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agents f358c1fb7f, reading the code (while adding the format-2 object binding to =ah-vault-crypto=)
+  :area: =crates/ah-vault/src/object.rs= (=SealedObject=), =crates/ah-vault/src/team.rs= (=SharedObject=), =crates/ah-vault/src/vault.rs=, =crates/ah-vault-sync-client/src/client.rs=
+  :related: [[file:../specs/Platform-Login-and-Credential-Sync.md][Platform-Login-and-Credential-Sync.md]] § "Object binding"; [[file:../specs/Credential-Threat-Model.md][Credential-Threat-Model.md]] T6, control 8
+  :END:
+
+* Observed
+
+  =SealedObject::seal= and =SharedObject::seal= seal the payload with the
+  constant associated data =AH/vault/secret/v1= and wrap the DEK with
+  =AH/vault/dek-wrap/v1=. Neither binds the vault, the object id, the version
+  or the tombstone flag. =SealedObject::open= compares =id= with nothing, and
+  the sync client installs a pulled personal object unopened, at the version
+  the relay labels it with (=Vault::write_sealed_object=, =mark_synced=). A
+  relay can therefore:
+
+  - serve an old ciphertext at a version above the object's floor, which
+    brings a deleted secret back;
+  - replay a deletion tombstone over an account created again after it;
+  - move a ciphertext to another object id (the JSON =id= the client compares
+    with the URL is not authenticated).
+
+  =ah-vault-crypto= has the format-2 primitives that close this
+  (=binding::ObjectBinding=, =envelope::{seal_object, open_object,
+  rebind_object_dek, migrate_object}=, the wire =FORMAT= byte =0x02=). No
+  caller uses them yet.
+
+* Expected
+
+  What the spec section "Object binding" describes:
+
+  - =SealedObject= and =SharedObject= in format 2 (=version: 2=), sealed with
+    =envelope::seal_object= and bound to (vault id, object id, version,
+    tombstone flag). The version is the one the object is written at, so it is
+    worked out before sealing. Today =seal_personal_object= seals first and
+    =SyncState::record_write= assigns the version afterwards.
+  - The vault id =personal:= followed by the vault fingerprint in hex
+    (=Vault::vault_fingerprint=), or =team:= followed by the team id for a
+    shared object.
+  - Opening with =envelope::open_object= under the binding the reader expects
+    (the relay's label, or the ledger version for an object at rest; live
+    first, then tombstone), and refusing a payload whose =tombstone= field
+    differs from the flag it opened under.
+  - =envelope::rebind_object_dek= wherever the version or the KEK changes
+    without new content: =Vault::rewrap_all_objects=,
+    =SharedObject::rewrap_dek=, and the sync client's =409= retries, which
+    today push the same ciphertext again at =remote.version + 1=.
+  - The migration pass on unlock (=envelope::migrate_object=) over
+    =vault/objects/=, and the refusal of format-1 objects received from the
+    relay.
+  - A write interrupted between the object file and =sync-state.toml= leaves
+    an object bound to a version the ledger does not hold yet. The vault
+    recovers it: it opens it at the ledger version + 1 and records that
+    version.
+  - Handover and projection envelopes wrap their DEK to an X25519 recipient;
+    their inner =SealedObject= is the part that carries the binding.
+
+* Notes
+
+  The relay-integrity floors of the sync client (branch
+  =claude/vault-sync-rollback-detection-82g3ne=, not on =agents= when this was
+  recorded) compare the relay's version label with the ledger. With the
+  binding in place, the label they compare is one the relay cannot change
+  without the object failing to open.
+
+  Changing =SealedObject::seal= and =open= touches every caller that reaches
+  them through =Vault= (=ah-cli=, =ah-rest-server=, =ah-cloud-vm=), so the
+  adoption is one change across those crates.
