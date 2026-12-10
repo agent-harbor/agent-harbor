@@ -201,6 +201,32 @@ export function compactCount(n: number): string {
 }
 
 // -----------------------------------------------------------------------------
+// The index's bound (WSI-13)
+// -----------------------------------------------------------------------------
+
+/**
+ * The daemon's index holds at most this many files of each kind (issue files,
+ * spec files); a list answer beyond it is marked `truncated`
+ * (specs/Agentic-Issue-Tracking.md § "The Daemon's In-Memory Index").
+ */
+export const INDEX_FILE_LIMIT = 5000;
+
+/** The listing's count when the answer is `truncated` (WSI-13): `809 of the first 5,000 indexed`. */
+export function truncatedCount(shown: number): string {
+  return `${shown} of the first ${INDEX_FILE_LIMIT.toLocaleString('en-US')} indexed`;
+}
+
+/**
+ * The one-line notice under the toolbar when the answer is `truncated`
+ * (WSI-13): the index stops at its bound, so no filter finds the rest. AREQ
+ * cards are read from spec files, so their bound counts spec files.
+ */
+export function truncationNotice(tab: WorkspaceIndexTab): string {
+  const files = tab === 'issues' ? 'issue files' : 'spec files';
+  return `Only the first ${INDEX_FILE_LIMIT.toLocaleString('en-US')} ${files} are indexed; the workspace's other files are not indexed, so no filter can find them.`;
+}
+
+// -----------------------------------------------------------------------------
 // The filter box (the sidebars' filter language) and the sort (WSIX-AREQ4)
 // -----------------------------------------------------------------------------
 

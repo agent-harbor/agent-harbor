@@ -36,6 +36,8 @@ import {
   ISSUE_SORTS,
   statusLabel,
   statusTone,
+  truncatedCount,
+  truncationNotice,
   type AreqSort,
   type IssueSort,
   type StatusTone,
@@ -353,8 +355,18 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
             data-testid="workspace-index-count"
           >
             <Show when={!vm.loading() && !vm.error()}>
-              {shown()} of {total()}
-              <span class="max-lg:sr-only"> {total() === 1 ? noun() : `${noun()}s`}</span>
+              {/* A truncated answer counts against the index's bound, not the files (WSI-13). */}
+              <Show
+                when={vm.truncated()}
+                fallback={
+                  <>
+                    {shown()} of {total()}
+                    <span class="max-lg:sr-only"> {total() === 1 ? noun() : `${noun()}s`}</span>
+                  </>
+                }
+              >
+                {truncatedCount(shown())}
+              </Show>
             </Show>
           </span>
           <label class="flex flex-none items-center gap-1.5 text-xs text-secondary">
@@ -401,6 +413,22 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
           />
         </fieldset>
       </div>
+
+      {/*
+        The index stopped at its bound (WSI-13): one line under the toolbar,
+        on the toolbar's inset, in the notice style (12 px, secondary text
+        at ≥ 4.5:1, WSI-63); the full sentence is the tooltip when it is cut.
+      */}
+      <Show when={!vm.loading() && !vm.error() && vm.truncated()}>
+        <p
+          class="truncate border-b border-bdr-subtle px-inset-panel py-1.5 text-xs text-secondary"
+          role="status"
+          title={truncationNotice(vm.tab())}
+          data-testid="workspace-index-truncated"
+        >
+          {truncationNotice(vm.tab())}
+        </p>
+      </Show>
 
       {/* The toolbar's inset; the scroll padding keeps it on a card brought into view. */}
       <div class="min-h-0 flex-1 scroll-py-inset-panel overflow-y-auto p-inset-panel">

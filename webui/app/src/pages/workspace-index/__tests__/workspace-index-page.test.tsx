@@ -239,7 +239,7 @@ describe('workspace index page', () => {
 
   // WSI-13: the index holds at most 5,000 files of each kind; a truncated list
   // answer says so in the count and in a notice under the toolbar.
-  it.fails('a_truncated_issue_list_shows_the_index_limit', async () => {
+  it('a_truncated_issue_list_shows_the_index_limit', async () => {
     const api = standInWorkspaceIndexApi();
     const live = AGENT_HARBOR_INDEX.issues.filter(i => i.status !== 'nonconforming').length;
     renderPageWith({
@@ -264,6 +264,30 @@ describe('workspace index page', () => {
     await waitFor(() => expect(rows()).toHaveLength(live));
     expect(screen.getByTestId('workspace-index-count').textContent).toBe(
       `${live} of ${AGENT_HARBOR_INDEX.issues.length} issues`,
+    );
+    expect(screen.queryByTestId('workspace-index-truncated')).toBeNull();
+  });
+
+  it('wsi_13_a_truncated_areq_list_shows_the_index_limit_on_its_tab_only', async () => {
+    const api = standInWorkspaceIndexApi();
+    const page = renderPage('areqs', undefined, 'ws-agent-harbor', undefined, {
+      ...api,
+      listAreqs: async id => ({ ...(await api.listAreqs(id)), truncated: true }),
+    });
+    await waitFor(() => expect(rows().length).toBeGreaterThan(0));
+    expect(screen.getByTestId('workspace-index-count').textContent).toBe(
+      `${rows().length} of the first 5,000 indexed`,
+    );
+    expect(screen.getByTestId('workspace-index-truncated').textContent).toMatch(
+      /first 5,000 spec files/,
+    );
+    // The issue list's answer is whole: its tab shows `N of M` and no notice.
+    press('[');
+    expect(page.tab()).toBe('issues');
+    await waitFor(() =>
+      expect(screen.getByTestId('workspace-index-count').textContent).toMatch(
+        /^\d+ of \d+ issues$/,
+      ),
     );
     expect(screen.queryByTestId('workspace-index-truncated')).toBeNull();
   });

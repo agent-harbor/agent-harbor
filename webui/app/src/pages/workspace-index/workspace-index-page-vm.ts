@@ -182,6 +182,11 @@ export function createWorkspaceIndexPageVM(
     setTab,
     issueList: issuesLoaded,
     areqList: areqsLoaded,
+    /**
+     * The current tab's list answer stopped at the index's bound
+     * (`truncated`, WSI-13): other files of the workspace are not indexed.
+     */
+    truncated: () => (opts.tab() === 'issues' ? issuesLoaded() : areqsLoaded())?.truncated === true,
     loading: () => list().loading,
     error: () => (list().error ? message(list().error) : null),
     /** Why the listing is missing: the server does not host the checkout, or the request failed. */
