@@ -18,6 +18,7 @@
  */
 
 import {
+  For,
   Show,
   createMemo,
   createRenderEffect,
@@ -77,6 +78,7 @@ import {
   type ActivityCard,
 } from '@agent-harbor/webui-shared/viewmodel/activity-timeline-vm';
 import { HeroCardVM } from '@agent-harbor/webui-shared/viewmodel/hero-card-vm';
+import type { QueuedInstruction } from '@agent-harbor/webui-shared/lib/queued-instructions';
 import { subscribeToSession } from '../../lib/sse-manager.js';
 import type { SessionEventSubscriber } from '@agent-harbor/webui-shared/lib/sse-manager';
 // Import the runtime guard from the package directly (not the app's `lib/api`
@@ -129,6 +131,11 @@ export interface ActivityFeedProps {
   subscribeToSessionEvents?: SessionEventSubscriber;
   /** The running session's Stop. */
   onHeroStop?: () => void;
+  /**
+   * Instructions sent while the agent worked and not yet taken by it
+   * (instruction-card.md CARD-33): pending rows at the end of the feed.
+   */
+  queuedInstructions?: readonly QueuedInstruction[] | undefined;
   /** Reports a terminal status received from the live event stream to the route owner. */
   onSessionTerminal?: (status: SessionStatus) => void;
   /** A branch insertion point was chosen. */
@@ -1021,6 +1028,24 @@ export function ActivityFeed(props: ActivityFeedProps) {
               }
             />
           </Show>
+          {/* Queued instructions (CARD-33): pending rows at the end of the
+              feed, each gone once the agent takes it (its own row then
+              arrives from the stream). */}
+          <For each={props.queuedInstructions ?? []}>
+            {item => (
+              <div
+                class="mt-2 flex items-baseline gap-2 px-3 text-xs text-secondary"
+                role="status"
+                data-testid="activity-queued-instruction"
+                data-pending=""
+              >
+                <span class="flex-none rounded-sm border border-bdr-subtle px-1.5 text-muted">
+                  Queued
+                </span>
+                <span class="min-w-0 whitespace-pre-wrap break-words">{item.text}</span>
+              </div>
+            )}
+          </For>
           {/* The running session's Stop (the former hero card's), at the end of the feed. */}
           <Show when={heroCardId() !== null && heroIsRunning() && !props.readOnly}>
             <div class="af-running" data-testid="activity-running">

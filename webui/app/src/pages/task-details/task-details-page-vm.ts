@@ -86,6 +86,8 @@ import { useTokenUsage } from '../../hooks/useTokenUsage';
 import { useManagerFollowup } from '../../hooks/useManagerFollowup';
 import { useInbox } from '../../contexts/InboxContext';
 import { createReframedQuestionState } from './reframed-question-state';
+import { createComposerTurn } from './composer-turn';
+import type { QueuedInstruction } from '@agent-harbor/webui-shared/lib/queued-instructions';
 import {
   fileInspectionEmptyState,
   sessionFilesErrorText,
@@ -925,6 +927,18 @@ export function createTaskDetailsPageVM(
     const status = focusedSessionStatus();
     if (!sessionId || !status || focusedSessionIsTerminal()) return undefined;
     return sessionId;
+  });
+  // CARD-23, CARD-33: whether the focused session's agent works (the
+  // composer's Stop beside or in place of Go), and the instructions sent
+  // meanwhile, pending in the feed until the agent takes them.
+  const composerTurn = createComposerTurn({
+    liveSessionId: liveFocusedSessionId,
+    status: focusedSessionStatus,
+    restAwaitingInput: () => {
+      const session = task();
+      return session && session.id === focusedSessionId() ? session.awaiting_input : undefined;
+    },
+    subscribe: (sessionId, callback) => services.events(sessionId, callback),
   });
   // FM4: accumulate the executor-emitted `source=terminal` link spans for the
   // focused session so the xterm.js TerminalPanel can overlay clickable file
@@ -2131,6 +2145,7 @@ export function createTaskDetailsPageVM(
     const text = note ? `${typed}\n\n${note}` : typed;
 
     setPromptSubmissionState('submitting');
+    let queued: QueuedInstruction | undefined;
     try {
       const branchPoint = pendingBranchPoint();
       if (branchPoint) {
@@ -2150,12 +2165,18 @@ export function createTaskDetailsPageVM(
         return;
       }
 
+      // Sent while the agent works, the instruction waits for its turn to
+      // end (CARD-33): pending in the feed from now, since the stream may
+      // report the agent taking it before the send returns.
+      queued = composerTurn.agentWorking() ? composerTurn.enqueue(text) : undefined;
       const response = await services.api.promptSession(sessionId, text);
       if (response.accepted) composer.clear();
+      else if (queued) composerTurn.drop(queued.id);
       setPromptSubmissionState(response.accepted ? 'confirmed' : 'idle');
       window.setTimeout(() => setPromptSubmissionState('idle'), 1200);
     } catch (error) {
       console.error('Failed to submit prompt:', error);
+      if (queued) composerTurn.drop(queued.id);
       setPromptSubmissionState('idle');
     }
   };
@@ -2951,6 +2972,17 @@ export function createTaskDetailsPageVM(
      * transcript (TDP-AREQ26: the card follows the pair), else to the
      * focused session.
      */
+    /**
+     * The composer's "agent working" (CARD-23, CARD-33): the focused
+     * session's, while the card sends to it. A pending fork sends to a new
+     * session and the Manager's transcript to the Manager, so neither queues.
+     */
+    composerAgentWorking: () =>
+      composerTurn.agentWorking() &&
+      pendingBranchPoint() === null &&
+      !reframed.managerTranscriptShown(),
+    /** Instructions sent while the agent worked, pending in the feed (CARD-33). */
+    queuedInstructions: composerTurn.queued,
     submitComposer: (text: string) =>
       reframed.managerTranscriptShown()
         ? managerFollowup.submitManagerInstruction(text).then(() => undefined)

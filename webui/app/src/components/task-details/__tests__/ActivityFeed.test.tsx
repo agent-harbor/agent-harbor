@@ -676,6 +676,70 @@ describe('ActivityFeed WebUI wrapper', () => {
     expect(onHeroStop, `log: ${logPath}`).toHaveBeenCalledOnce();
   });
 
+  it('shows queued instructions as pending rows at the end of the feed until they are taken (CARD-33)', async () => {
+    const logPath = writeTestLog(
+      'activity-timeline-wrapper-queued-instructions',
+      [
+        'session_status=running',
+        'queued=two instructions sent while the agent worked',
+        'expected=two pending rows after the feed rows, in order; the taken one leaves',
+      ].join('\n'),
+    );
+    const subscribeToSessionEvents = vi.fn(() => () => undefined);
+    const [queued, setQueued] = createSignal([
+      { id: 'queued-1', text: 'Also update the changelog' },
+      { id: 'queued-2', text: 'Then commit' },
+    ]);
+
+    render(() => (
+      <ActivityFeed
+        sessionId="session-live-1"
+        sessionStatus="running"
+        initialEvents={[
+          {
+            type: 'tool_execution',
+            sessionId: 'session-live-1',
+            tool_name: 'bash',
+            tool_args: { command: 'sleep 60' },
+            ts: new Date().toISOString(),
+          } as SessionEvent,
+        ]}
+        subscribeToSessionEvents={subscribeToSessionEvents}
+        queuedInstructions={queued()}
+      />
+    ));
+
+    await waitFor(() => {
+      expect(
+        document.querySelector('[data-testid="command-display"]'),
+        `log: ${logPath}`,
+      ).not.toBeNull();
+    });
+    const rows = () => [
+      ...document.querySelectorAll<HTMLElement>('[data-testid="activity-queued-instruction"]'),
+    ];
+    expect(
+      rows().map(row => row.textContent),
+      `log: ${logPath}`,
+    ).toEqual(['QueuedAlso update the changelog', 'QueuedThen commit']);
+    expect(rows().every(row => row.hasAttribute('data-pending'))).toBe(true);
+    // At the end of the feed: after its last row.
+    const lastFeedRow = document.querySelector('[data-testid="command-display"]')!;
+    expect(
+      lastFeedRow.compareDocumentPosition(rows()[0]!) & Node.DOCUMENT_POSITION_FOLLOWING,
+      `log: ${logPath}`,
+    ).toBeTruthy();
+
+    // The agent took the first: its row goes.
+    setQueued(current => current.slice(1));
+    expect(
+      rows().map(row => row.textContent),
+      `log: ${logPath}`,
+    ).toEqual(['QueuedThen commit']);
+    setQueued([]);
+    expect(rows(), `log: ${logPath}`).toHaveLength(0);
+  });
+
   it.each(['completed', 'failed', 'cancelled', 'stopped'] as const)(
     'does not subscribe or expose stop for a %s session with active-looking activity',
     async status => {

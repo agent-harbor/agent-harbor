@@ -421,6 +421,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     stopManagerComposing,
     reframed: reframedState,
     submitComposer,
+    composerAgentWorking,
+    queuedInstructions,
     showSnapshotBrowser,
     statusChips,
     contextBreakdown,
@@ -1653,6 +1655,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                                   answerQuestion,
                                 )}
                                 onHeroStop={handleStopFocusedSession}
+                                queuedInstructions={queuedInstructions()}
                                 onSessionTerminal={() =>
                                   setStreamTerminalSessionId(focusedSessionId() ?? null)
                                 }
@@ -1821,7 +1824,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                         onSubmit={text => void submitComposer(text)}
                         {...(composerAutocomplete ? { autocomplete: composerAutocomplete } : {})}
                         onStop={() => void handleStopFocusedSession()}
-                        isProcessing={false}
+                        isProcessing={composerAgentWorking()}
                         isForkMode={pendingBranchPoint() !== null}
                         onCancelFork={cancelPendingBranch}
                         forkEdge={inlineFork()?.edge()}

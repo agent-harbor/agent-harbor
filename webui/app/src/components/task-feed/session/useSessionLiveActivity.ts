@@ -15,6 +15,7 @@ import {
   initialActivityFromRecentEvents,
   isActiveStatus,
 } from '@agent-harbor/webui-shared/state/types/index';
+import { awaitingInputAfter } from '@agent-harbor/webui-shared/lib/queued-instructions';
 
 export const useSessionLiveActivity = (session: () => Session) => {
   // The page's event subscription (its services), or the app's.
@@ -67,18 +68,15 @@ export const useSessionLiveActivity = (session: () => Session) => {
           console.log(`[SessionCard ${session().id}] SSE event received:`, event);
         }
 
+        // The turn-end rules the task page's composer follows too (CARD-33).
+        const awaiting = setAwaitingInput(current => awaitingInputAfter(current, event));
         if (event.type === 'session_awaiting_input') {
-          setAwaitingInput(true);
           setAwaitingInputSource('request' in event ? String(event.request) : undefined);
-        } else if (
-          ['session_resumed', 'user_input', 'tool_use', 'tool_execution'].includes(event.type)
-        ) {
-          setAwaitingInput(false);
+        } else if (!awaiting) {
           setAwaitingInputSource(undefined);
         }
 
         if (event.type === 'status') {
-          if (!isActiveStatus(event.status as Session['status'])) setAwaitingInput(false);
           if (!import.meta.env.PROD) {
             console.log(`[SessionCard ${session().id}] Updating status to:`, event.status);
           }
