@@ -16,10 +16,13 @@
  * spec `session-search-box.spec.ts`.
  */
 
+import { appendFileSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { MetaProvider } from '@solidjs/meta';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/testing-library';
 import { createSignal } from 'solid-js';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { createStandInWorkspaceSidebarServices } from '../../../stand-ins/sidebar';
 import { createFixtureHomeApi } from '../../../stand-ins/home';
@@ -81,7 +84,57 @@ const rows = () => screen.queryAllByTestId('workspace-index-row');
 const press = (key: string) => fireEvent.keyDown(document, { key });
 const filterInput = () => screen.getByTestId('workspace-index-filter-input') as HTMLInputElement;
 
-afterEach(cleanup);
+// ---- per-test log file (the WSI-13 tests write what the page showed) ----------
+
+let logPath = '';
+let failed = false;
+
+function log(line: string): void {
+  appendFileSync(logPath, `${line}\n`);
+}
+
+beforeEach(context => {
+  logPath = join(
+    tmpdir(),
+    `ah-webui-workspace-index-${context.task.name.replace(/\W+/g, '-')}-${process.pid}.log`,
+  );
+  appendFileSync(logPath, '');
+  failed = false;
+  context.onTestFailed(() => {
+    failed = true;
+  });
+});
+
+afterEach(() => {
+  cleanup();
+  if (failed) console.error(`test log: ${logPath} (${statSync(logPath).size} bytes)`);
+});
+
+/** The daemon's index holds at most this many files of each kind (Agentic-Issue-Tracking.md). */
+const INDEX_LIMIT = 5000;
+
+/**
+ * The stand-in's issue list answered as an index that hit its limit: the
+ * repository's issues padded to {@link INDEX_LIMIT} with `nonconforming`
+ * ones, which the default filter hides, so only the live cards render.
+ */
+function issueListAnswer(truncated: boolean): WorkspaceIndexApi {
+  const api = standInWorkspaceIndexApi();
+  return {
+    ...api,
+    listIssues: async id => {
+      const list = await api.listIssues(id);
+      if (!truncated) return list;
+      const pad = list.items.find(i => i.status === 'nonconforming') ?? list.items[0]!;
+      const padding = Array.from({ length: INDEX_LIMIT - list.items.length }, (_, n) => ({
+        ...pad,
+        name: `zz-padding-${n}.org`,
+        status: 'nonconforming' as const,
+      }));
+      return { ...list, items: [...list.items, ...padding], truncated: true };
+    },
+  };
+}
 
 describe('workspace index page', () => {
   it('wsix_areq4_opens_on_the_live_issues_with_the_filter_written_out', async () => {
@@ -235,6 +288,28 @@ describe('workspace index page', () => {
     fireEvent.click(await screen.findByTestId('workspace-index-retry'));
     await waitFor(() => expect(rows().length).toBeGreaterThan(0));
     expect(screen.getByTestId('workspace-index-count').textContent).toMatch(/^\d+ of \d+ issues$/);
+  });
+
+  it.fails('a_truncated_issue_list_shows_the_index_limit', async () => {
+    renderPageWith(issueListAnswer(true));
+    await waitFor(() => expect(rows().length).toBeGreaterThan(0));
+    const live = AGENT_HARBOR_INDEX.issues.filter(i => i.status !== 'nonconforming').length;
+    const count = screen.getByTestId('workspace-index-count').textContent ?? '';
+    const notice = screen.queryByTestId('workspace-index-truncated');
+    log(`count: ${count}`);
+    log(`notice: ${notice?.textContent ?? '(none)'}`);
+    expect(rows()).toHaveLength(live);
+    expect(count).toBe(`${live} of the first 5,000 indexed issues`);
+    expect(notice?.textContent).toMatch(/other files are not indexed, so no filter can find them/);
+  });
+
+  it('an_untruncated_issue_list_shows_n_of_m_and_no_notice', async () => {
+    renderPageWith(issueListAnswer(false));
+    await waitFor(() => expect(rows().length).toBeGreaterThan(0));
+    const count = screen.getByTestId('workspace-index-count').textContent ?? '';
+    log(`count: ${count}`);
+    expect(count).toBe(`${rows().length} of ${AGENT_HARBOR_INDEX.issues.length} issues`);
+    expect(screen.queryByTestId('workspace-index-truncated')).toBeNull();
   });
 
   it('wsi_42_shows_card_skeletons_and_no_count_while_loading', async () => {
