@@ -9,9 +9,9 @@
 //! seeds `cli-config.json` in the managed home with `sandbox.mode =
 //! "disabled"`, and that key is Cursor's other source of the mode besides
 //! `--sandbox enabled|disabled` (`docs/research/Agent-Configuration-Survey-2026-12/Agent-Specific-Concepts.md`
-//! § Cursor CLI; which of the two wins was never measured). When the table
-//! sets the sandbox, the seeded mode must agree with the `--sandbox` argument
-//! the launch carries rather than contradict it
+//! § Cursor CLI; no measurement of which of the two wins is recorded).
+//! When the table sets the sandbox, the seeded mode must agree with the
+//! `--sandbox` argument the launch carries rather than contradict it
 //! (`issues/2026-12-10-the-cursor-cli-and-minimax-code-launchers-drop-the-agent-config-launch-arguments-the-report-calls-delivered.org`).
 //!
 //! The endpoint path copies Cursor's files from the real user home, so this
