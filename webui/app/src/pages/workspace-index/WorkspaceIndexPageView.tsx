@@ -61,6 +61,8 @@ const TAB_TITLES: Record<WorkspaceIndexTab, string> = { issues: 'Issues', areqs:
  * answer cut there says `truncated` (WSI-13).
  */
 const INDEX_FILE_LIMIT = 5000;
+/** A count as the WSI-13 example writes it: `5,000`. */
+const formatCount = (n: number) => n.toLocaleString('en-US');
 const NO_FACETS = emptyHistoryFacets();
 
 /** The status word in the shared `.chip`; `nonconforming` (a file that should not exist) is outlined. */
@@ -360,7 +362,8 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
             </For>
           </div>
           {/* No count while the listing loads or failed (WSI-12): never `0 of 0`.
-              Never truncated: below 1024 px the noun yields, the tab names it. */}
+              Never truncated: below 1024 px the noun yields, the tab names it, and
+              a cut list's count shortens to `N of M+` (the notice below says why). */}
           <span
             class="ml-auto flex-none whitespace-nowrap font-mono text-[11px] tabular-nums text-secondary"
             aria-live="polite"
@@ -368,7 +371,17 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
           >
             <Show when={listed()}>
               <Show when={truncated()} fallback={`${shown()} of ${total()}`}>
-                {shown()} of the first {INDEX_FILE_LIMIT.toLocaleString('en-US')} indexed
+                {formatCount(shown())}
+                <span aria-hidden="true" class="lg:hidden">
+                  {` of ${formatCount(total())}+`}
+                </span>
+                {/* The issue list stops at the limit's issue files; the AREQ list at
+                    the limit's spec files, which hold any number of AREQs. */}
+                <span class="max-lg:sr-only">
+                  {vm.tab() === 'issues'
+                    ? ` of the first ${formatCount(INDEX_FILE_LIMIT)} indexed`
+                    : ` of ${formatCount(total())} indexed`}
+                </span>
               </Show>
               <span class="max-lg:sr-only">
                 {' '}
@@ -428,8 +441,9 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
           role="note"
           data-testid="workspace-index-truncated"
         >
-          The index holds the first {INDEX_FILE_LIMIT.toLocaleString('en-US')} {noun()} files; this
-          workspace's other {noun()} files are not indexed, so no filter can find them.
+          {vm.tab() === 'issues'
+            ? `The index holds the first ${formatCount(INDEX_FILE_LIMIT)} issue files; this workspace's other issue files are not indexed, so no filter can find them.`
+            : `The index holds the first ${formatCount(INDEX_FILE_LIMIT)} spec files; AREQs in this workspace's other spec files are not indexed, so no filter can find them.`}
         </p>
       </Show>
 

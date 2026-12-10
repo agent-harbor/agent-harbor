@@ -250,6 +250,13 @@ describe('workspace index page', () => {
     expect(screen.getByTestId('workspace-index-count').textContent).toMatch(/^\d+ of \d+ issues$/);
   });
 
+  /** The count as a screen reader reads it: without its narrow-width short form. */
+  const spokenCount = () => {
+    const count = screen.getByTestId('workspace-index-count').cloneNode(true) as HTMLElement;
+    count.querySelectorAll('[aria-hidden="true"]').forEach(hidden => hidden.remove());
+    return count.textContent;
+  };
+
   it('a_truncated_issue_list_shows_the_index_limit', async () => {
     const logPath = writeTestLog(
       'workspace-index-truncated-list',
@@ -266,12 +273,30 @@ describe('workspace index page', () => {
     });
     await waitFor(() => expect(rows().length, `log: ${logPath}`).toBeGreaterThan(0));
     const shown = rows().length;
-    expect(screen.getByTestId('workspace-index-count').textContent, `log: ${logPath}`).toBe(
-      `${shown} of the first 5,000 indexed issues`,
+    expect(spokenCount(), `log: ${logPath}`).toBe(
+      `${shown.toLocaleString('en-US')} of the first 5,000 indexed issues`,
     );
     const notice = screen.getByTestId('workspace-index-truncated');
     expect(notice.textContent, `log: ${logPath}`).toMatch(/other issue files are not indexed/);
     expect(notice.textContent, `log: ${logPath}`).toMatch(/no filter can find them/);
+    cleanup();
+
+    // The AREQ list stops at the limit's spec files, not at a number of AREQs.
+    const areqTotal = (await api.listAreqs('ws-agent-harbor')).items.length;
+    renderPageWith({
+      ...api,
+      listAreqs: async id => ({ ...(await api.listAreqs(id)), truncated: true }),
+    });
+    await waitFor(() => expect(rows().length, `log: ${logPath}`).toBeGreaterThan(0));
+    fireEvent.click(screen.getByTestId('workspace-index-tab-areqs'));
+    await waitFor(() =>
+      expect(screen.queryByTestId('workspace-index-truncated'), `log: ${logPath}`).not.toBeNull(),
+    );
+    expect(spokenCount(), `log: ${logPath}`).toBe(`${rows().length} of ${areqTotal} indexed AREQs`);
+    const areqNotice = screen.getByTestId('workspace-index-truncated').textContent ?? '';
+    expect(areqNotice, `log: ${logPath}`).toMatch(/first 5,000 spec files/);
+    expect(areqNotice, `log: ${logPath}`).toMatch(/AREQs in this workspace's other spec files/);
+    expect(areqNotice, `log: ${logPath}`).not.toMatch(/AREQ files/);
     cleanup();
 
     // Control: the same answer, not truncated.
