@@ -31,6 +31,10 @@ pub struct VncClient<S: Read + Write> {
     /// Decodes every `FramebufferUpdate` of this connection; it carries the
     /// ZRLE zlib stream from one capture to the next.
     decoder: FramebufferDecoder,
+    /// Set when a framebuffer decode fails: the stream is then at an unknown
+    /// point, and every later capture fails with
+    /// [`RfbError::ConnectionBroken`] instead of misreading it.
+    broken: Option<String>,
 }
 
 impl<S: Read + Write> VncClient<S> {
@@ -41,6 +45,7 @@ impl<S: Read + Write> VncClient<S> {
             pixel_format: PixelFormat::rgba_32(),
             server_init: None,
             decoder: FramebufferDecoder::new(),
+            broken: None,
         }
     }
 
@@ -94,7 +99,15 @@ impl<S: Read + Write> VncClient<S> {
     ///
     /// Sends a non-incremental `FramebufferUpdateRequest` covering the whole
     /// desktop and decodes the resulting `FramebufferUpdate` (Raw or ZRLE).
+    ///
+    /// If a capture fails while reading or decoding the update, the
+    /// connection cannot be resynchronized: that capture returns the error,
+    /// and every later one returns [`RfbError::ConnectionBroken`] without
+    /// touching the stream. Reconnect to capture again.
     pub fn capture_framebuffer(&mut self) -> Result<Framebuffer> {
+        if let Some(reason) = &self.broken {
+            return Err(RfbError::ConnectionBroken(reason.clone()));
+        }
         let (width, height) = {
             let si = self.server_init.as_ref().ok_or_else(|| {
                 RfbError::Malformed("capture_framebuffer called before handshake".into())
@@ -106,8 +119,13 @@ impl<S: Read + Write> VncClient<S> {
         self.stream.flush()?;
 
         let mut fb = Framebuffer::new(width, height);
-        self.decoder
-            .read_framebuffer_update(&mut self.stream, &self.pixel_format, &mut fb)?;
+        if let Err(e) =
+            self.decoder
+                .read_framebuffer_update(&mut self.stream, &self.pixel_format, &mut fb)
+        {
+            self.broken = Some(e.to_string());
+            return Err(e);
+        }
         Ok(fb)
     }
 
@@ -353,6 +371,39 @@ mod tests {
             Err(RfbError::PasswordRequired) => {}
             other => panic!("expected PasswordRequired, got {other:?}"),
         }
+    }
+
+    /// After a capture fails mid-update, the connection's streams are out of
+    /// step; the next capture must fail too, without reading from the stream,
+    /// rather than decode leftover bytes into a wrong image.
+    #[test]
+    fn capture_after_a_decode_error_keeps_failing() {
+        let mut script = server_script_none_auth();
+        // Corrupt the FramebufferUpdate's encoding (last 8 bytes are the
+        // 4-byte Raw encoding then the pixel): ZRLE with a bad zlib header.
+        let n = script.len();
+        script[n - 8..n - 4].copy_from_slice(&16i32.to_be_bytes());
+        script.truncate(n - 4);
+        script.extend_from_slice(&4u32.to_be_bytes()); // zlib length
+        script.extend_from_slice(&[0x78, 0x02, 0, 0]); // fails FCHECK
+        // A well-formed Raw update follows; a client that ignored the error
+        // would now read from the middle of the stream.
+        script.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0]);
+        script.extend_from_slice(&[0, 255, 0, 0]);
+        let mut client = VncClient::new(DuplexMock {
+            server_to_client: Cursor::new(script),
+            client_to_server: Vec::new(),
+        });
+        client.handshake(None).unwrap();
+        assert!(client.capture_framebuffer().is_err());
+        match client.capture_framebuffer() {
+            Err(RfbError::ConnectionBroken(_)) => {}
+            other => panic!("expected ConnectionBroken, got {other:?}"),
+        }
+        // The second capture sent no FramebufferUpdateRequest.
+        let out = client.into_inner().client_to_server;
+        let requests = out.windows(2).filter(|w| *w == [3, 0]).count();
+        assert_eq!(requests, 1, "only the first capture reached the server");
     }
 
     #[test]

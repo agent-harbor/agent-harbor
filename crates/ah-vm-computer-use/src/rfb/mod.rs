@@ -550,18 +550,40 @@ impl FramebufferDecoder {
         }
         let _padding = read_u8(r)?;
         let num_rects = read_u16(r)?;
+        let area_limit = MAX_UPDATE_AREA_FACTOR * u64::from(fb.width) * u64::from(fb.height);
+        let mut area = 0u64;
         for _ in 0..num_rects {
             let header = read_rect_header(r)?;
+            // An encoding the client never advertised (a pseudo-encoding's
+            // x/y/w/h need not be a region) is reported as such first.
+            let encoding = Encoding::from_wire(header.encoding)
+                .ok_or(RfbError::UnsupportedEncoding(header.encoding))?;
             check_rect_inside(&header, fb)?;
-            match Encoding::from_wire(header.encoding) {
-                Some(Encoding::Raw) => decode_raw_rect(r, pf, &header, fb)?,
-                Some(Encoding::Zrle) => self.zrle.decode_rect(r, pf, &header, fb)?,
-                None => return Err(RfbError::UnsupportedEncoding(header.encoding)),
+            area += u64::from(header.width) * u64::from(header.height);
+            if area > area_limit {
+                return Err(RfbError::Malformed(format!(
+                    "FramebufferUpdate covers more than {MAX_UPDATE_AREA_FACTOR} framebuffers \
+                     ({area} pixels of a {}x{} framebuffer)",
+                    fb.width, fb.height
+                )));
+            }
+            match encoding {
+                Encoding::Raw => decode_raw_rect(r, pf, &header, fb)?,
+                Encoding::Zrle => self.zrle.decode_rect(r, pf, &header, fb)?,
             }
         }
         Ok(num_rects)
     }
 }
+
+/// The most pixels one `FramebufferUpdate` may cover, in framebuffers' worth.
+///
+/// An update normally covers each changed pixel once; a full-screen response
+/// covers the framebuffer once. Rectangles may overlap, so the bound is
+/// generous, but it must exist: the ZRLE zlib stream is shared, so a repeated
+/// full-frame rectangle costs a server a few dozen bytes on the wire and the
+/// client a full frame of decoding, and an update may hold 65535 of them.
+pub const MAX_UPDATE_AREA_FACTOR: u64 = 4;
 
 /// Reject a rectangle that does not lie inside the framebuffer.
 ///
@@ -569,7 +591,8 @@ impl FramebufferDecoder {
 /// (the client advertises no `DesktopSize` pseudo-encoding, so the size never
 /// changes). Checking the header up front keeps a hostile server from making
 /// the client decode work it can never display: a few KiB of solid ZRLE tiles
-/// can describe a 65535x65535 rectangle.
+/// can describe a 65535x65535 rectangle. (Many overlapping in-bounds
+/// rectangles are bounded by [`MAX_UPDATE_AREA_FACTOR`] instead.)
 fn check_rect_inside(header: &RectHeader, fb: &Framebuffer) -> Result<()> {
     let right = u32::from(header.x) + u32::from(header.width);
     let bottom = u32::from(header.y) + u32::from(header.height);
@@ -893,6 +916,86 @@ mod tests {
         ) {
             Err(RfbError::Malformed(m)) => assert!(m.contains("outside"), "{m}"),
             other => panic!("expected Malformed, got {other:?}"),
+        }
+    }
+
+    /// A rectangle header: x, y, w, h, encoding.
+    fn rect_header(wire: &mut Vec<u8>, x: u16, y: u16, w: u16, h: u16, encoding: i32) {
+        for v in [x, y, w, h] {
+            wire.extend_from_slice(&v.to_be_bytes());
+        }
+        wire.extend_from_slice(&encoding.to_be_bytes());
+    }
+
+    /// One row past the bottom edge is rejected, as one column past the right
+    /// edge is.
+    #[test]
+    fn rect_past_the_bottom_edge_is_rejected() {
+        let mut wire = vec![0u8, 0, 0, 1];
+        rect_header(&mut wire, 0, 1, 1, 1, 0);
+        wire.extend_from_slice(&[0u8; 4]);
+        let mut fb = Framebuffer::new(1, 1);
+        match FramebufferDecoder::new().read_framebuffer_update(
+            &mut Cursor::new(wire),
+            &PixelFormat::rgba_32(),
+            &mut fb,
+        ) {
+            Err(RfbError::Malformed(m)) => assert!(m.contains("outside"), "{m}"),
+            other => panic!("expected Malformed, got {other:?}"),
+        }
+    }
+
+    /// The rectangles of one update may cover at most
+    /// `MAX_UPDATE_AREA_FACTOR` framebuffers' worth of pixels: overlapping
+    /// in-bounds rectangles must not let a server make one update unbounded.
+    #[test]
+    fn update_covering_too_many_framebuffers_is_rejected() {
+        let pf = PixelFormat::rgba_32();
+        let full_frame_raw = |n: u16| {
+            let mut wire = vec![0u8, 0];
+            wire.extend_from_slice(&n.to_be_bytes());
+            for i in 0..n {
+                rect_header(&mut wire, 0, 0, 2, 1, 0);
+                // Pixel colour = rect index, in the blue channel.
+                wire.extend_from_slice(&[i as u8, 0, 0, 0, i as u8, 0, 0, 0]);
+            }
+            wire
+        };
+        // Exactly the cap: accepted, and the last rectangle wins.
+        let mut fb = Framebuffer::new(2, 1);
+        let n = MAX_UPDATE_AREA_FACTOR as u16;
+        FramebufferDecoder::new()
+            .read_framebuffer_update(&mut Cursor::new(full_frame_raw(n)), &pf, &mut fb)
+            .unwrap();
+        let last = (n - 1) as u8;
+        assert_eq!(fb.rgba, vec![0, 0, last, 255, 0, 0, last, 255]);
+        // One more full-frame rectangle: rejected from its header.
+        let mut fb = Framebuffer::new(2, 1);
+        match FramebufferDecoder::new().read_framebuffer_update(
+            &mut Cursor::new(full_frame_raw(n + 1)),
+            &pf,
+            &mut fb,
+        ) {
+            Err(RfbError::Malformed(m)) => assert!(m.contains("framebuffers"), "{m}"),
+            other => panic!("expected Malformed, got {other:?}"),
+        }
+    }
+
+    /// An encoding the client never advertised is reported as such, even when
+    /// its x/y/w/h are not a region (a `DesktopSize` pseudo-rectangle carries
+    /// the new size in w/h).
+    #[test]
+    fn unadvertised_pseudo_encoding_reported_before_bounds() {
+        let mut wire = vec![0u8, 0, 0, 1];
+        rect_header(&mut wire, 0, 0, 1024, 768, -223);
+        let mut fb = Framebuffer::new(1, 1);
+        match FramebufferDecoder::new().read_framebuffer_update(
+            &mut Cursor::new(wire),
+            &PixelFormat::rgba_32(),
+            &mut fb,
+        ) {
+            Err(RfbError::UnsupportedEncoding(-223)) => {}
+            other => panic!("expected UnsupportedEncoding(-223), got {other:?}"),
         }
     }
 

@@ -41,6 +41,12 @@ pub enum RfbError {
     #[error("unsupported framebuffer encoding on the wire: {0}")]
     UnsupportedEncoding(i32),
 
+    /// An earlier framebuffer decode on this connection failed, leaving the
+    /// RFB (and ZRLE zlib) stream at an unknown point; the client refuses to
+    /// read further. Reconnect. Carries the earlier error's message.
+    #[error("connection unusable after an earlier decode error: {0}")]
+    ConnectionBroken(String),
+
     /// A message was structurally malformed (bad type byte, impossible length…).
     #[error("malformed RFB message: {0}")]
     Malformed(String),
