@@ -286,20 +286,28 @@
    :END:
 
 *** Deliverables
-    - [ ] Below the width at which the even split would leave the centre under its 360 px minimum beside an open right sidebar of its 220 px minimum, the task page opens with the right sidebar collapsed (its toggle visible); opened, the sidebar takes what the centre leaves above 360 px and overlays the centre when that is under 220 px ([[file:../specs/Design-System/WebUI/task-details.md][task-details.md]] § 3.1, TDP-18). Today =TaskDetailsShell= opens it and only narrows it.
+    - [X] Below the width at which the even split would leave the centre under its 360 px minimum beside an open right sidebar of its 220 px minimum, the task page opens with the right sidebar collapsed (its toggle visible); opened, the sidebar takes what the centre leaves above 360 px and overlays the centre when that is under 220 px ([[file:../specs/Design-System/WebUI/task-details.md][task-details.md]] § 3.1, TDP-18). Today =TaskDetailsShell= opens it and only narrows it.
 
 *** Verification
     - test_name: the_task_page_opens_with_the_right_sidebar_collapsed_at_900
       file: webui/app/src/components/task-details/__tests__/TaskDetailsShell.test.tsx
       description: The shell at 900 px with no saved widths starts with the right sidebar collapsed and the centre at least 360 px; opening it gives a right sidebar of at least 220 px and a centre of at least 360 px. Control: at 1280 px both are open and the centre and right sidebar are equal within 1 px.
-      status: pending
+      status: passing 2026-12-10 on 8b3bc3938 (with its 1280 px control, the overlay case at 860 px and a shell without the task page's rule at 900 px); failing on agents (merged at 1839542c2) with "expected true to be false" (the right sidebar opens at 900 px), committed as =it.fails= in 1c426fe08.
+
+*** Implementation Details
+    - =ResizableShell= (=TaskDetailsShell.tsx=) takes =rightYieldsToCentre=, which =TaskDetailsPageView= sets: the rule is the task page's (task-details.md § 3.1), while the same shell frames the home page, the browse pages and the app shell, which keep WUI-SH-12's narrowing.
+    - At its first measurement, with no dragged width and both sidebars side by side (=sidebarPresentation=), the shell hides the right sidebar for the width (=onSidebarHide('right', 'layout')=: the user's choice is kept and nothing is saved) when an even split of the room beside the left sidebar would leave the centre under 360 px, i.e. below 288 + 4 + 2 × 360 + 4 = 1,016 px with the default left sidebar. Widening past that width shows it again (=onSidebarsFit=). A sidebar the user opens stays open.
+    - Opened, the right sidebar takes what the centre leaves above 360 px (=fitSidebarWidths=; 244 px at 900). Where that is under 220 px, it overlays the centre at 220 px (=absolute=, no resize handle, =data-overlays-centre=) instead of narrowing the left sidebar.
 
 *** Key Source Files
     - webui/shared/src/components/task-details/TaskDetailsShell.tsx - the default widths and the excess rule.
     - webui/shared/src/lib/shell-layout.ts - =SIDEBAR_MIN_WIDTH_PX=, =CENTER_MIN_WIDTH_PX=.
 
 *** Outstanding Tasks
-    - [ ] Write the test above first; it fails on today's shell, which opens the right sidebar at 900 px.
+    - [X] Write the test above first; it fails on today's shell, which opens the right sidebar at 900 px.
+    - [ ] Decision for the owner: TDP-18 gives the left sidebar a 240 px minimum, while the shell (=SIDEBAR_MIN_WIDTH_PX=, WUI-SH-5) uses 220 px for both sidebars. Which holds? Nothing was changed for it.
+    - [ ] Decision for the owner: should the home page and the browse pages, which share the shell, follow the task page's 900 px rule? Today they keep WUI-SH-12's narrowing.
+    - [ ] Not run here (fleet host or a dev shell with =ah=): the task page's own vitest files (=src/pages/__tests__/task-details-*.test.tsx=, among them =task-details-sidebar-state=) and the app shell's (=app-shell-layout=, =app-shell-rings=), which load recorded fixtures through =ah=; the task-details Storybook captures at 900, 1280, 1600 and 1920 px; the Playwright suites.
 
 ** WBG-M13: A queued instruction can be sent with the pointer while the agent works
    :PROPERTIES:
