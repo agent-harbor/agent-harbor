@@ -52,10 +52,13 @@
      they sent keys by hand through tmux, so none of them measures the runner's
      one write of the line and its Enter.
 
-  3. *Agents with no declaration.* Gemini CLI, Copilot, Cursor CLI, qwen,
-     goose and muse have resume recipes in =ah_recovery_capability= but no
-     live-upgrade declaration (the spec names none), so their recordings observe
-     nothing and are never replaced. Gemini's quit (=/quit=, alias =/exit=,
+  3. *Agents with no declaration.* Gemini CLI, Copilot, qwen, goose and muse
+     have resume recipes in =ah_recovery_capability= but no live-upgrade
+     declaration (the spec names none), so their recordings observe nothing and
+     are never replaced. Cursor CLI has a partial one since SAC-M8 (2026-12-10:
+     its composer's screen only, no quit and no tested version, so it is never
+     replaced either; =specs/3rd-Party-Agents/Cursor-CLI.md= § Live-upgrade
+     declaration). Gemini's quit (=/quit=, alias =/exit=,
      =packages/cli/src/ui/commands/quitCommand.ts=) and resume (=--resume <id>=,
      an exact id before a 1-based index, =packages/cli/src/utils/sessionUtils.ts=
      =findSession=) are in its source at =62bab5b23=; a declaration for it would
