@@ -846,6 +846,9 @@ export type {
   ModelRating,
   LeaderboardResponse,
   LeaderboardFilters,
+  LeaderboardTaskType,
+  LeaderboardQuestionComplexity,
+  LeaderboardResearchType,
   // User preferences types
   OpenIdePreference,
   VoiceAudioModePreference,

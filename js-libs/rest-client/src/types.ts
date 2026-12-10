@@ -6988,13 +6988,41 @@ export interface LeaderboardResponse {
  * Filters for querying leaderboard data.
  */
 export interface LeaderboardFilters {
-  /** Leaderboard category */
+  /** Leaderboard category; the read's path is `/leaderboard/:category`. */
   category: ArenaCategory;
-  /** Programming language filter (for coding category) */
+  /** Programming language filter (coding category); `all` is no filter. */
   language?: string;
-  /** Time range filter */
+  /** Task type filter (coding category); `all` is no filter. */
+  taskType?: LeaderboardTaskType;
+  /** Question complexity filter (chat category); `all` is no filter. */
+  questionComplexity?: LeaderboardQuestionComplexity;
+  /** Research type filter (research category); `all` is no filter. */
+  researchType?: LeaderboardResearchType;
+  /** Time range filter; `all` is no filter. */
   timeRange?: '7d' | '30d' | 'all';
 }
+
+/**
+ * The kinds of coding task a coding battle is filed under
+ * (specs/WebUI-PRD.md, "Coding Leaderboard"), `all` for every one.
+ */
+export type LeaderboardTaskType = 'all' | 'bug-fix' | 'feature' | 'refactor' | 'test-writing';
+
+/**
+ * How demanding a chat battle's question is
+ * (specs/WebUI-PRD.md, "Chat Leaderboard"), `all` for every one.
+ */
+export type LeaderboardQuestionComplexity = 'all' | 'simple-qa' | 'analysis' | 'creative';
+
+/**
+ * The kind of research a research battle asks for
+ * (specs/WebUI-PRD.md, "Research Leaderboard"), `all` for every one.
+ */
+export type LeaderboardResearchType =
+  | 'all'
+  | 'literature-review'
+  | 'technical-analysis'
+  | 'competitive-analysis';
 
 // =============================================================================
 // Executor Summary Types (M12)

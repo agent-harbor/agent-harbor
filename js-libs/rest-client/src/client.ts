@@ -6410,16 +6410,28 @@ export class ApiClient {
   /**
    * Gets leaderboard data for a category with optional filters.
    *
-   * @param filters - Category, optional language, and time range
+   * @param filters - Category, and the filters that category offers
    * @returns Leaderboard with ranked model ratings
    */
   async getLeaderboard(filters: LeaderboardFilters): Promise<LeaderboardResponse> {
+    // `GET /api/v1/leaderboard/:category` (specs/ArenaMode.md, "Platform
+    // API"). Each filter is a camelCase query parameter; a filter left out or
+    // set to `all` is no filter, so it is not sent.
     const params = new URLSearchParams();
-    params.set('category', filters.category);
-    if (filters.language) params.set('language', filters.language);
-    if (filters.timeRange) params.set('timeRange', filters.timeRange);
+    const filterParams: ReadonlyArray<[string, string | undefined]> = [
+      ['language', filters.language],
+      ['taskType', filters.taskType],
+      ['questionComplexity', filters.questionComplexity],
+      ['researchType', filters.researchType],
+      ['timeRange', filters.timeRange],
+    ];
+    for (const [name, value] of filterParams) {
+      if (value && value !== 'all') params.set(name, value);
+    }
+    const query = params.toString();
+    const path = `/leaderboard/${encodeURIComponent(filters.category)}`;
 
-    return this.request(`/arena/leaderboard?${params.toString()}`);
+    return this.request(query ? `${path}?${query}` : path);
   }
 
   /**
