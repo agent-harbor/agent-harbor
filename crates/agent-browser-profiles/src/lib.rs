@@ -731,14 +731,37 @@ mod tests {
     use super::*;
     use std::fs::File;
     use std::io::Write;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
     use tempfile::TempDir;
 
+    /// Serialises every test that reads or changes process environment
+    /// variables. The environment is shared by all of the parallel test
+    /// runner's threads, and `env::set_var` is not safe to call while another
+    /// thread reads it (<https://doc.rust-lang.org/std/env/fn.set_var.html>,
+    /// "Safety"); without this lock one test's [`EnvGuard`] overwrote or
+    /// restored another test's `ENV_BASE_DIR`/`HOME` while that test ran
+    /// (issues/2026-11-03-agent-browser-profiles-tests-race-on-process-environment-variables.org).
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Sets environment variables for the duration of a test and restores them
+    /// on drop. Every test that reads the variables the crate consults
+    /// (`ENV_BASE_DIR`, `ENV_DEFAULT_PROFILE`, `HOME`, `XDG_DATA_HOME`) must
+    /// hold one, even with an empty list, so that it runs under [`ENV_LOCK`].
     struct EnvGuard {
         previous: Vec<(String, Option<String>)>,
+        // Declared last and only released when the fields are dropped, which
+        // Rust does after `Drop::drop` has restored `previous`: the next holder
+        // never sees this guard's values.
+        _lock: MutexGuard<'static, ()>,
     }
 
     impl EnvGuard {
         fn set(vars: &[(&str, Option<&str>)]) -> Self {
+            // Lock before reading any variable, so `previous` records values no
+            // other guard is about to restore. A test that panicked while
+            // holding the lock poisons it, but its guard still restored the
+            // environment while unwinding, so the data is sound: keep going.
+            let lock = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
             let mut previous = Vec::with_capacity(vars.len());
             for (key, value) in vars {
                 previous.push((key.to_string(), env::var(key).ok()));
@@ -747,7 +770,10 @@ mod tests {
                     None => env::remove_var(key),
                 }
             }
-            Self { previous }
+            Self {
+                previous,
+                _lock: lock,
+            }
         }
     }
 
@@ -770,6 +796,51 @@ mod tests {
         let mut file = File::create(&path).expect("log file");
         writeln!(file, "test:{test_name} timestamp:{timestamp}").expect("write log");
         path
+    }
+
+    /// Regression test for
+    /// `issues/2026-11-03-agent-browser-profiles-tests-race-on-process-environment-variables.org`:
+    /// while one [`EnvGuard`] is alive, a second one (as another test thread of
+    /// the parallel runner would take) must not be able to change or read the
+    /// environment, and once the first guard is dropped the second must observe
+    /// the variables already restored. Before the fix the second guard got in at
+    /// once and recorded the first guard's value as the one to restore.
+    #[test]
+    fn env_guard_serialises_holders_and_restores_before_release() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let _log_path = write_log("env_guard_serialises_holders_and_restores_before_release");
+        // A variable no other test touches, so only the two guards below write it.
+        const PROBE: &str = "AGENT_BROWSER_PROFILES_TEST_ENV_GUARD_PROBE";
+        let first = EnvGuard::set(&[(PROBE, Some("first"))]);
+
+        let (acquired_tx, acquired_rx) = mpsc::channel();
+        let second = std::thread::spawn(move || {
+            let guard = EnvGuard::set(&[(PROBE, Some("second"))]);
+            // `previous` is what the second guard read on entry.
+            let seen_on_entry = guard.previous[0].1.clone();
+            acquired_tx.send(()).expect("main thread is waiting");
+            seen_on_entry
+        });
+
+        // With serialisation this always times out: the second guard cannot be
+        // acquired while `first` is alive, however long we wait.
+        assert!(
+            acquired_rx.recv_timeout(Duration::from_millis(250)).is_err(),
+            "a second EnvGuard was acquired while the first was still alive"
+        );
+        assert_eq!(env::var(PROBE).ok().as_deref(), Some("first"));
+
+        drop(first);
+        let seen_on_entry = second.join().expect("second guard thread");
+        assert_eq!(
+            seen_on_entry, None,
+            "the second EnvGuard ran before the first restored the environment"
+        );
+        // Read under a guard too, like every other environment read in here.
+        let _check = EnvGuard::set(&[]);
+        assert_eq!(env::var_os(PROBE), None, "both guards restored the probe");
     }
 
     fn sample_metadata(name: &str, origin: &str, username: &str) -> ProfileMetadata {
