@@ -4559,8 +4559,19 @@ where
         header_pairs(upstream_response.headers()),
     );
 
-    let response = create_response(&websocket_server_request(&request)?)
+    let mut response = create_response(&websocket_server_request(&request)?)
         .context("create websocket accept response")?;
+    // The subprotocol the upstream selected is the client's answer too: a
+    // client that offered subprotocols must find one of them in the 101, and
+    // fails the handshake when none comes back (Amp's thread socket offers
+    // `rivet, …`; RFC 6455 § 4.1 and § 11.3.4,
+    // <https://www.rfc-editor.org/rfc/rfc6455#section-11.3.4>). `create_response`
+    // builds the accept from the client's request alone, so it is copied over.
+    copy_selected_websocket_subprotocol(
+        &request.headers,
+        upstream_response.headers(),
+        &mut response,
+    );
     write_http_response_head(stream, &response).await?;
 
     let plaintext_exchange = match &context.plaintext_recorder {
@@ -5258,6 +5269,39 @@ fn upstream_websocket_request(
         request.headers_mut().insert(name, value);
     }
     Ok(request)
+}
+
+/// Copy the `Sec-WebSocket-Protocol` the upstream selected in its 101 into the
+/// 101 the relay answers its client with (see [`proxy_http11_websocket`]),
+/// only when it is one of the subprotocols the client offered in
+/// `client_headers` (RFC 6455 § 4.2.2: the server selects one of the
+/// client's values, <https://www.rfc-editor.org/rfc/rfc6455#section-4.2.2>).
+/// Anything else is left out, and a client that offered subprotocols then
+/// fails the handshake rather than speak one it never asked for.
+fn copy_selected_websocket_subprotocol(
+    client_headers: &[(String, String)],
+    upstream: &http::HeaderMap,
+    response: &mut http::Response<()>,
+) {
+    let Some(selected) = upstream.get(http::header::SEC_WEBSOCKET_PROTOCOL) else {
+        return;
+    };
+    let Ok(selected_text) = selected.to_str() else {
+        return;
+    };
+    let selected_text = selected_text.trim();
+    let offered = client_headers
+        .iter()
+        .filter(|(name, _)| {
+            name.eq_ignore_ascii_case(http::header::SEC_WEBSOCKET_PROTOCOL.as_str())
+        })
+        .flat_map(|(_, value)| value.split(','))
+        .any(|protocol| protocol.trim() == selected_text);
+    if offered {
+        response
+            .headers_mut()
+            .insert(http::header::SEC_WEBSOCKET_PROTOCOL, selected.clone());
+    }
 }
 
 fn should_forward_websocket_request_header(name: &str) -> bool {
@@ -12567,6 +12611,135 @@ mod tests {
                 String::from_utf8_lossy(&call.usage_facts.window_headers_json)
             );
         }
+    }
+
+    /// A client that offers WebSocket subprotocols gets the one the upstream
+    /// selected back in the relay's 101. Amp's thread socket offers `rivet,
+    /// …` and fails its handshake when the 101 names none (SAC-M8, 2026-12-09:
+    /// "WebSocket connection failed" through the capture); a tungstenite
+    /// client fails the same way, so the upgrade itself is the assertion.
+    #[allow(clippy::result_large_err)]
+    #[tokio::test]
+    async fn a_websocket_upgrade_carries_the_upstream_subprotocol() {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+        let mut log = TestLog::new("a_websocket_upgrade_carries_the_upstream_subprotocol");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind upstream");
+        let address = listener.local_addr().expect("upstream address");
+        tokio::spawn(async move {
+            let Ok((socket, _)) = listener.accept().await else {
+                return;
+            };
+            let answer = |request: &Request, mut response: Response| {
+                let offered = request
+                    .headers()
+                    .get("sec-websocket-protocol")
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or_default()
+                    .to_string();
+                if offered.split(',').any(|protocol| protocol.trim() == "rivet") {
+                    response
+                        .headers_mut()
+                        .insert("sec-websocket-protocol", HeaderValue::from_static("rivet"));
+                }
+                Ok(response)
+            };
+            if let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(socket, answer).await {
+                while let Some(Ok(message)) = ws.next().await {
+                    if message.is_text() && ws.send(message).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        let upstream = format!("http://{address}");
+        let mut context = plain_context();
+        context.routes = Arc::new(HashMap::from([(
+            "ampcode.com".to_string(),
+            MitmRoute {
+                upstream_base_url: upstream.clone(),
+                custom_backend_base_url: None,
+            },
+        )]));
+        let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
+        let server_task = tokio::spawn(async move {
+            let mut server_io = server_io;
+            handle_http11_connection(&mut server_io, context).await
+        });
+        let exchange = async move {
+            let mut request = "ws://ampcode.com/actors/gateway/threadActor/websocket/"
+                .into_client_request()
+                .expect("a client request");
+            request.headers_mut().insert(
+                "sec-websocket-protocol",
+                HeaderValue::from_static("rivet, rivet_encoding.bare"),
+            );
+            let (mut ws, response) = tokio_tungstenite::client_async(request, client_io)
+                .await
+                .expect("the client accepts the relay's 101");
+            let selected = response
+                .headers()
+                .get("sec-websocket-protocol")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            ws.send(WsMessage::Text("ping".into())).await.expect("send");
+            let echo = ws.next().await.expect("an echo").expect("read the echo");
+            ws.close(None).await.expect("close");
+            while ws.next().await.is_some() {}
+            (selected, echo)
+        };
+        let (selected, echo) = tokio::time::timeout(std::time::Duration::from_secs(15), exchange)
+            .await
+            .expect("the upgrade within 15 s");
+        log.record("selected", &selected);
+        assert_eq!(selected.as_deref(), Some("rivet"));
+        assert_eq!(echo.to_text().expect("text"), "ping");
+        let relay = tokio::time::timeout(std::time::Duration::from_secs(15), server_task)
+            .await
+            .expect("the relay ends with the socket")
+            .expect("relay task");
+        log.record("relay", &relay);
+    }
+
+    /// The relay echoes the upstream's subprotocol only when the client
+    /// offered it, in any of its `Sec-WebSocket-Protocol` lines.
+    #[test]
+    fn only_an_offered_websocket_subprotocol_is_echoed() {
+        let selected = |client: &[(&str, &str)], upstream: Option<&'static str>| {
+            let client: Vec<(String, String)> = client
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect();
+            let mut headers = http::HeaderMap::new();
+            if let Some(protocol) = upstream {
+                headers.insert(
+                    http::header::SEC_WEBSOCKET_PROTOCOL,
+                    HeaderValue::from_static(protocol),
+                );
+            }
+            let mut response = http::Response::new(());
+            copy_selected_websocket_subprotocol(&client, &headers, &mut response);
+            response
+                .headers()
+                .get(http::header::SEC_WEBSOCKET_PROTOCOL)
+                .map(|value| value.to_str().unwrap().to_string())
+        };
+        let offered = [("Sec-WebSocket-Protocol", "rivet, rivet_encoding.bare")];
+        assert_eq!(selected(&offered, Some("rivet")).as_deref(), Some("rivet"));
+        assert_eq!(
+            selected(
+                &[
+                    ("sec-websocket-protocol", "a"),
+                    ("Sec-WebSocket-Protocol", "rivet")
+                ],
+                Some("rivet")
+            )
+            .as_deref(),
+            Some("rivet")
+        );
+        assert_eq!(selected(&offered, Some("other")), None, "not offered");
+        assert_eq!(selected(&[], Some("rivet")), None, "nothing offered");
+        assert_eq!(selected(&offered, None), None, "nothing selected");
     }
 
     #[test]

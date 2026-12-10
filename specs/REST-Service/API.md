@@ -1952,7 +1952,11 @@ notifications`, and the full
   timeout counted from the hand-back, after which the deadline rule of
   "After a hand-back" applies.
 - `GET /api/v1/sessions/{id}/commands/{commandId}/pty` is the command's PTY
-  stream, the item's `command.pty`. Read-only; the keys route types.
+  stream, the item's `command.pty`. Read-only; the keys route types. Watching
+  never blocks typing: the recorder serves at most 16 streams per session and
+  counts them apart from the other routes, so open streams never take the
+  capacity the keys, kill and hand-back routes use (`503 too_many_watchers`
+  below).
 
 Both ids are single percent-encoded path segments. `{id}` takes a handle, as
 every `/sessions/{id}/…` route does. `{commandId}` is the `cmd-…` id of the
@@ -1980,6 +1984,13 @@ it.
 - `409 no_terminal`: the command has no pseudo-terminal to stream (`pty`).
 - `400 bad_request`: the keys body is not `{"data": "<base64>"}` with 1 to
   16384 bytes.
+- `503 too_many_watchers` (`pty`): the recorder already streams 16 terminals
+  of the session's commands, the limit it keeps for streams; `message` says
+  so. The stream is refused at once rather than queued. It opens again once
+  another stream of the session ends: its client goes away (the recorder
+  notices within a keep-alive, 5 seconds) or its command's terminal closes.
+  Streams are counted apart from every other request, so open streams never
+  make keys, kill or hand-back fail.
 - `503 recorder_unreachable`: no recorder of the session answers on this
   server's host: the session has not started a recorder or has ended, or it
   runs on another machine (an enrolled executor, a connected server). Also
@@ -4327,7 +4338,14 @@ Behavior:
     session and `rate_limit.session_messages_per_target_per_minute` (default 60) per target are
     taken (the server's settings). Beyond either the
     answer is `429` with `Retry-After`, and nothing is recorded: no operation exists, and a send
-    after the wait is a new one.
+    after the wait is a new one. "Nothing is recorded" covers the refused message only: each
+    authenticated message within the bounds takes a slot, including one whose delivery then fails
+    and a retry with the same `operationId`, so the bounds err toward the target;
+  - a message for a session this server relays (a fleet session, or a direct session through its
+    origin) leaves this server, and the server that delivers it cannot authenticate the sender. So
+    it is taken against the bounds here, and its text opens with the client claim tag naming the
+    sender from this server's record (`[agent message from <session name> (<host>), as the sending
+client says; not typed by the operator]`), never as an untagged operator turn.
   - A prompt presenting a credential that may not assert a sender kind is taken as the person it
     names, whatever its body or headers say, `x-ah-device-id` included. (A credential that may
     assert one, such as a channel bridge or the Manager's, keeps asserting it.) Its text may open
@@ -11219,16 +11237,42 @@ M6b's: a client reads a server that predates them with `""`, `""`, `""`, `standa
   [Fleet-Balance/Fleet-Summary.md → Data sources and gaps](../Fleet-Balance/Fleet-Summary.md#data-sources-and-gaps)
   (G1). Not implemented: a client treats `404` as "no history".
 
-- ☐ Proposed 2026-11-25 (with [Balance-Model.md](../Fleet-Balance/Balance-Model.md#interfaces),
-  awaiting the operator): `GET /api/v1/fleet/balance[?detail=accounts,executors]`
-  returns the balance snapshot
-  ([schema](../Schemas/fleet-balance-snapshot.v1.schema.json)), and
-  `GET /api/v1/fleet/events` is the fleet event stream (Server-Sent Events)
-  carrying the `balance` event, whose data is one snapshot without the detail
-  arrays. An unknown or repeated `detail` value is `400`. A server that does
-  not compute the balance answers both with `501`, which clients show as
-  unavailable; one that does answers the snapshot endpoint with `501` until
-  its first snapshot, while the stream stays open and sends it when computed.
+- **Fleet balance** (approved 2026-11-26 with
+  [Balance-Model.md → Interfaces](../Fleet-Balance/Balance-Model.md#interfaces);
+  FBAL-M3 of `milestones/2026-11-18-Fleet-Balance-Feed.milestones.org`).
+  `GET /api/v1/fleet/balance[?detail=accounts,executors]` returns the caller's
+  organization's current balance snapshot
+  ([schema](../Schemas/fleet-balance-snapshot.v1.schema.json)); `detail` adds
+  the per-account and per-executor arrays, and an unknown or repeated `detail`
+  value is `400` (`.../errors/fleet-balance/invalid-detail`).
+  `GET /api/v1/fleet/events` is the fleet event stream (Server-Sent Events). It
+  sends the current snapshot as a `balance` event on connect, then a `balance`
+  event on every state change and at most once per sample interval
+  (`sample_interval_seconds`) otherwise; a snapshot held back by the interval
+  is sent when the interval ends, so a client converges on the current one.
+  What counts as a state change is defined in
+  [Balance-Model.md → Interfaces](../Fleet-Balance/Balance-Model.md#interfaces).
+  The event's data is one snapshot without the detail arrays.
+  - A server that does not compute the balance answers both routes with `501`
+    (`.../errors/fleet-balance/not-computed`), which clients show as
+    unavailable; one that does answers the snapshot route with `501` until its
+    first snapshot, while the stream stays open and sends it when computed.
+  - Visibility follows `ah executor list`
+    ([Fleet-Capacity.md → Surfaces](../Fleet-Capacity.md#surfaces)): a caller
+    who may not see the organization's fleet gets `403` with a problem
+    document of type
+    `https://docs.agent-harbor.com/errors/fleet-balance/forbidden` that names
+    no executor, on both routes.
+  - Both routes are **data endpoints** of the `account-limits` source
+    (SDS-AREQ5, decided 2026-12-06 by agent-upgrades), authenticated as the
+    [Account Limits](#account-limits) routes are: a single-user daemon serves
+    them to its UI credentials, a REST credential or a session token granted
+    `account-limits`, answers a session token without that grant with `403`
+    `data-source-not-granted`, and anything else with `401`
+    `data-auth-required`.
+  - The tray tags its requests on these routes as tray traffic, so they do not
+    hold the daemon awake
+    ([Auto-Daemonization.md](../Auto-Daemonization.md)).
 
 - Tracing: provision → run → delivery spans with session id.
 
