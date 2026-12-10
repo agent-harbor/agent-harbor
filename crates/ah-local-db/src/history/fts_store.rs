@@ -444,12 +444,16 @@ impl Fts5HistoryStore {
         // carries the key (`specs/Encrypted-Chat-History-Database.md`).
         let options = crate::sqlcipher::keyed_any_connect_options(options);
         let hook_key = Arc::new(key);
-        let pool = AnyPoolOptions::new()
+        let pool_options = AnyPoolOptions::new()
             .max_connections(4)
             // A wrong key makes every connection fail to key; bound the retry
             // so an open with the wrong key fails closed promptly instead of
             // retrying for the default 30 seconds.
-            .acquire_timeout(std::time::Duration::from_secs(10))
+            .acquire_timeout(std::time::Duration::from_secs(10));
+        // The page-cache readings of the history pool's connections, and its
+        // own slow-acquire threshold, which labels its slow acquisitions
+        // `history` (`crate::db_status`).
+        let pool = crate::db_status::observed(pool_options, crate::db_status::Pool::History)
             .after_connect(move |conn, _meta| {
                 let hook_key = hook_key.clone();
                 Box::pin(async move {
