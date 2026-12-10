@@ -39,8 +39,10 @@ The database runs in **WAL mode** (`pragma journal_mode` → `wal`). While
 ZCode runs, recent rows may exist only in `db.sqlite-wal`; they are
 checkpointed into `db.sqlite` when the process exits. A reader must therefore
 open the database through SQLite (read-only, with the `-wal`/`-shm` files
-beside it) rather than parse the main file, and a copy for forking must copy
-all three files together or checkpoint first.
+beside it) rather than parse the main file, and a copy for forking must be
+taken through SQLite too, with the online backup API: files copied one after
+the other while ZCode runs can pair a `db.sqlite` and a `-wal` from different
+moments.
 
 ## Tables
 
@@ -184,11 +186,13 @@ enough for a fork; the session id stays the same in the copy. Writes must not
 target a session listed in `session_purge`, whose triggers abort them.
 
 The writer is `crates/ah-agents/src/zcode_session/` (campaign M10). It trims a
-copy of the recorded store (with its `-wal`): only the forked session is kept,
-and the parts and messages past the fork point are deleted. A store it
-synthesizes from a timeline is built on a **schema template**, which the
-binary makes itself: `zcode --resume <absent id> --prompt …` in an empty home
-migrates a store and exits with `Session not found` before any model request.
+copy of the recorded store, taken with the online backup API over a read-only
+connection (one state of the store, its `-wal` included, even while ZCode
+writes it): only the forked session is kept, and the parts and messages past
+the fork point are deleted. A store it synthesizes from a timeline is built on
+a **schema template**, which the binary makes itself:
+`zcode --resume <absent id> --prompt …` in an empty home migrates a store and
+exits with `Session not found` before any model request.
 Each model step is written as its own assistant message (`step-start`, its
 text, at most one `tool` part, `step-finish`). A synthesized session also needs
 its `runtime/model_selection` entry, with a reasoning level: a resume takes its

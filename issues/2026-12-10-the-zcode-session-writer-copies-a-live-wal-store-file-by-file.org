@@ -1,7 +1,7 @@
 #+TITLE: The ZCode session writer copies a live WAL-mode store file by file instead of with the SQLite backup API
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved -- the writer stages a recorded store with SQLite's online backup API, in one read transaction over a hardened read-only connection that creates no side file (crates/ah-agents/src/zcode_session/session_writer.rs: back_up_recorded_store)
   :recorded: 2026-12-10
   :observed_in: agent-harbor agents 0abed1535a29 (read, not run)
   :area: =specs/3rd-Party-Agents/Zai-ZCode.md= (§ Session storage); =with_staged_store= in =crates/ah-agents/src/zcode_session/session_writer.rs=
@@ -34,6 +34,44 @@
 
   Severity: low to medium (a corrupt or inconsistent fork seed under
   concurrent writes).
+
+* Fix
+
+  =with_staged_store= copies a recorded store with =back_up_recorded_store=:
+  a read-only connection to the store, opened as every reader of a
+  third-party agent's store is (=ForeignOpenOptions::without_side_files=:
+  hardened, =quick_check=, no file created or written beside the store),
+  one read transaction begun before the copy and held across it, and
+  =rusqlite::backup= copying every page within it in one step. The copy is
+  one state of the store, its =-wal= frames included, whatever ZCode writes
+  or checkpoints meanwhile. The staged copy is then opened with the
+  hardening and scanned, as before. =VACUUM INTO= does not fit: it attaches
+  its target, and the hardened connection allows no =ATTACH= ("too many
+  attached databases - max 0"). =export_session= in =zcode.rs= is unchanged.
+
+  A =-wal= whose =-shm= was deleted is not read: the hardened open then
+  reads the main file alone, as the watcher does. A running ZCode always has
+  its =-shm=.
+
+* Test
+
+  In =zcode_session::session_writer::tests=:
+
+  - =zcode_writer_stages_one_snapshot_of_a_store_written_meanwhile=: a live
+    store (WAL mode, three sessions only in the =-wal=, ZCode's connection
+    open). A test seam (=WHILE_STAGING=) has that connection insert a session
+    and run =PRAGMA wal_checkpoint(TRUNCATE)= in the middle of staging. The
+    staged copy must pass =PRAGMA integrity_check= and hold the sessions the
+    store held before that write or after it. Red with the file-by-file
+    copy, the seam between its two copies: the staged copy passed
+    =integrity_check= but held only the main file's session, none of the
+    three in the =-wal=.
+  - =zcode_writer_stages_a_live_store_with_its_wal_rows= (control): with no
+    write while staging, the staged copy holds the store's sessions, the
+    =-wal='s included, before the fix and after it.
+  - =zcode_writer_staging_leaves_the_recorded_store_untouched=: staging
+    creates or changes no file beside a closed store, or beside one with
+    stray empty =-wal= and =-shm= files.
 
 * Related
 

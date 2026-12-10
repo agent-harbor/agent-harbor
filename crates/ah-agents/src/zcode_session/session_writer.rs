@@ -41,9 +41,12 @@
 //! [`AgentSessionWriter::trim_session_file`] works on a **copy** of the
 //! recorded store, which keeps ZCode's own rows (runtime entries, prompt
 //! snapshot, migrations) intact: it keeps the forked session alone, then deletes
-//! the parts and messages past the fork point. Deleting a message cascades to
-//! its parts (`on delete cascade`, measured with `foreign_keys = on`). A resume
-//! of the same session id then continues from the cut (M4 measurement,
+//! the parts and messages past the fork point. The copy is taken with SQLite's
+//! online backup API over a read-only connection, so a store ZCode is still
+//! writing is copied as one state of it, `-wal` included
+//! (`ZcodeSessionWriter::back_up_recorded_store`). Deleting a message cascades
+//! to its parts (`on delete cascade`, measured with `foreign_keys = on`). A
+//! resume of the same session id then continues from the cut (M4 measurement,
 //! `docs/research/ZCode-Session-File-Format.md` § Trimming for forking).
 
 use std::path::{Path, PathBuf};
@@ -55,7 +58,8 @@ use ah_core::{
 use ah_foreign_sqlite::{
     ForeignOpenOptions, ForeignWriteOptions, open_foreign_sqlite, open_foreign_sqlite_read_write,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::backup::{Backup, StepResult};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -161,6 +165,30 @@ struct SessionRow<'a> {
 fn generic(context: &str, error: impl std::fmt::Display) -> ah_core::Error {
     ah_core::Error::generic(format!("{context}: {error}"))
 }
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam: a closure that the next copy of a recorded store on this
+    /// thread runs once it holds its snapshot of the store, before it copies a
+    /// page ([`ZcodeSessionWriter::back_up_recorded_store`]). There a running
+    /// ZCode's write and checkpoint would fall between the two files of a copy
+    /// taken file by file. A test runs that write there, deterministically,
+    /// instead of racing a writer thread.
+    static WHILE_STAGING: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Run the closure a test left in [`WHILE_STAGING`], once.
+#[cfg(test)]
+fn while_staging() {
+    if let Some(write) = WHILE_STAGING.with(std::cell::Cell::take) {
+        write();
+    }
+}
+
+/// Outside tests there is no seam.
+#[cfg(not(test))]
+fn while_staging() {}
 
 /// `<prefix>_<base-36 milliseconds>_<uuid>`, ZCode's message and part id form
 /// (`msg_mwv8exsk_4895f423-…`): ids sort by creation time.
@@ -591,10 +619,73 @@ impl ZcodeSessionWriter {
         .map_err(|e| generic("insert a ZCode part row", e))
     }
 
+    /// Copy the recorded store at `original` to the new file `staged` with
+    /// SQLite's online backup API (<https://www.sqlite.org/backup.html>), over
+    /// a read-only connection to `original`, as the spec requires: "WAL mode
+    /// implies readers must use a read-only connection and copies need the
+    /// SQLite backup API" (`specs/3rd-Party-Agents/Zai-ZCode.md`, "Where are
+    /// chat sessions stored?").
+    ///
+    /// The store may be live. A running ZCode keeps its recent rows in
+    /// `db.sqlite-wal` and checkpoints them into `db.sqlite` when it likes, so
+    /// copying the two files one after the other can pair a main file and a
+    /// `-wal` from different moments: a state the store never had, with rows
+    /// missing, or with pages of one moment pointing at pages of another. The
+    /// backup copies the pages that one read transaction sees, which are one
+    /// state of the store, its committed `-wal` frames included. ZCode can keep
+    /// writing meanwhile: its later frames are not in that snapshot, and no
+    /// checkpoint moves them into `db.sqlite`, or restarts the `-wal`, while the
+    /// snapshot is open (<https://www.sqlite.org/wal.html#concurrency>). The
+    /// read transaction is begun before the copy and held across it, so the
+    /// snapshot does not depend on how many steps the copy takes.
+    ///
+    /// The connection is the open every reader of a third-party agent's store
+    /// uses ([`ForeignOpenOptions::without_side_files`]): read-only, hardened
+    /// for an untrusted file and scanned with `quick_check`, and creating or
+    /// writing no file beside the store. It reads a live store's `-wal`
+    /// through ZCode's `-shm`, and a store ZCode closed (no `-wal`) as its main
+    /// file. A `-wal` whose `-shm` was deleted is not read: that open then reads
+    /// the main file alone ([`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`]).
+    /// The copy is opened with the same hardening, and scanned, before anything
+    /// parses it ([`Self::with_staged_store`]).
+    fn back_up_recorded_store(original: &Path, staged: &Path) -> AhResult<()> {
+        let context = || format!("back up the ZCode store {}", original.display());
+        let mut source =
+            open_foreign_sqlite(original, ForeignOpenOptions::new().without_side_files())
+                .map_err(|e| generic(&context(), e))?;
+        let mut copy =
+            Connection::open(staged).map_err(|e| generic("create the staged ZCode store", e))?;
+        // A deferred transaction reads nothing until its first statement: read
+        // the schema cookie, which takes the read transaction (the snapshot)
+        // and parses nothing.
+        let snapshot = source
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(|e| generic(&context(), e))?;
+        snapshot
+            .query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0))
+            .map_err(|e| generic(&context(), e))?;
+        while_staging();
+        // Every page in one step. A step copies within the read transaction
+        // its source connection holds, and opens none of its own
+        // (<https://www.sqlite.org/c3ref/backup_finish.html#sqlite3backupstep>).
+        let step = Backup::new(&snapshot, &mut copy)
+            .and_then(|backup| backup.step(-1))
+            .map_err(|e| generic(&context(), e))?;
+        if step != StepResult::Done {
+            return Err(generic(
+                &context(),
+                format!("the copy stopped before its last page ({step:?})"),
+            ));
+        }
+        // End the snapshot. It wrote nothing, so this changes nothing.
+        snapshot.rollback().map_err(|e| generic(&context(), e))
+    }
+
     /// Run `edit` on a private, writable store and return it as one
     /// self-contained file (write-ahead log folded in). `source` is the bytes
-    /// of a ZCode store, a recorded store on disk (copied with its `-wal`, where
-    /// recent rows live while ZCode runs), or nothing for a fresh database.
+    /// of a ZCode store, a recorded store on disk (copied as one state of the
+    /// store, `-wal` included, while ZCode may still be writing it:
+    /// [`Self::back_up_recorded_store`]), or nothing for a fresh database.
     fn with_staged_store(
         source: StoreSource<'_>,
         edit: impl FnOnce(&Connection) -> AhResult<()>,
@@ -607,15 +698,7 @@ impl ZcodeSessionWriter {
                 true
             }
             StoreSource::Recorded(original) => {
-                std::fs::copy(original, &path)
-                    .map_err(|e| generic(&format!("copy {}", original.display()), e))?;
-                let mut wal = original.as_os_str().to_owned();
-                wal.push("-wal");
-                let wal = PathBuf::from(wal);
-                if wal.is_file() {
-                    std::fs::copy(&wal, dir.path().join("db.sqlite-wal"))
-                        .map_err(|e| generic(&format!("copy {}", wal.display()), e))?;
-                }
+                Self::back_up_recorded_store(original, &path)?;
                 true
             }
             StoreSource::Fresh => false,
@@ -1253,6 +1336,192 @@ mod tests {
             full_history()
         );
         assert!(writer.trim_session_file(&store, timeline.len() + 1, &timeline).is_err());
+    }
+
+    /// Insert an empty session row with `id`, as another ZCode session would.
+    fn insert_other_session(conn: &Connection, id: &str) {
+        conn.execute(
+            "INSERT INTO session (id, project_id, slug, directory, title, version, \
+             time_created, time_updated) VALUES (?1, 'p', ?1, '/', 't', 'v', 0, 0)",
+            [id],
+        )
+        .expect("insert a session");
+    }
+
+    /// The ids of the sessions a store holds, in order.
+    fn session_ids(conn: &Connection) -> Vec<String> {
+        let mut statement = conn.prepare("SELECT id FROM session ORDER BY id").expect("prepare");
+        let ids = statement.query_map([], |row| row.get(0)).expect("query the sessions");
+        ids.collect::<Result<_, _>>().expect("a session id")
+    }
+
+    /// `PRAGMA integrity_check` (its rows joined) and the session ids of a
+    /// staged store.
+    fn integrity_and_sessions(bytes: &[u8]) -> (String, Vec<String>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("db.sqlite");
+        std::fs::write(&path, bytes).expect("write the staged store");
+        let conn = Connection::open(&path).expect("open the staged store");
+        let mut statement = conn.prepare("PRAGMA integrity_check").expect("prepare");
+        let rows = statement.query_map([], |row| row.get::<_, String>(0)).expect("integrity_check");
+        let integrity = rows.collect::<Result<Vec<_>, _>>().expect("a row").join("; ");
+        drop(statement);
+        (integrity, session_ids(&conn))
+    }
+
+    /// A recorded store as a running ZCode keeps it: WAL mode, automatic
+    /// checkpoints off, `wal_sessions` sessions committed only to the `-wal`,
+    /// and ZCode's connection still open (returned), so the `-wal` and `-shm`
+    /// stay beside the store. The connection does not wait on a busy lock: a
+    /// checkpoint a reader blocks returns at once.
+    fn live_store(dir: &Path, wal_sessions: usize) -> (PathBuf, Connection) {
+        let timeline = timeline(dir);
+        let full = ZcodeSessionWriter::new()
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate");
+        let store = dir.join("db.sqlite");
+        std::fs::write(&store, &full.bytes).expect("write the store");
+        let zcode = Connection::open(&store).expect("ZCode's connection");
+        let mode: String = zcode
+            .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
+            .expect("WAL mode");
+        assert_eq!(mode, "wal");
+        zcode
+            .query_row("PRAGMA wal_autocheckpoint = 0", [], |_| Ok(()))
+            .expect("no automatic checkpoints");
+        zcode.busy_timeout(std::time::Duration::ZERO).expect("no busy wait");
+        for index in 0..wal_sessions {
+            insert_other_session(&zcode, &format!("sess_wal_{index}"));
+        }
+        let mut wal = store.as_os_str().to_owned();
+        wal.push("-wal");
+        let wal_len = std::fs::metadata(PathBuf::from(wal)).map(|m| m.len()).unwrap_or(0);
+        assert!(wal_len > 0, "the new sessions live in the -wal");
+        (store, zcode)
+    }
+
+    /// A running ZCode writes a session and runs `PRAGMA
+    /// wal_checkpoint(TRUNCATE)` while its store is being staged (through the
+    /// [`WHILE_STAGING`] seam). The staged copy must still be one state the
+    /// store had: it passes `PRAGMA integrity_check`, and it holds the
+    /// sessions the store held either before that write or after it, those
+    /// still only in the `-wal` included.
+    ///
+    /// A copy taken file by file (`db.sqlite`, then `db.sqlite-wal`) gets the
+    /// main file from before the checkpoint and the `-wal` from after it, a
+    /// pair that never existed together: here, a main file without the rows
+    /// of the `-wal` and an empty `-wal`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn zcode_writer_stages_one_snapshot_of_a_store_written_meanwhile() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let log = test_log("zcode_writer_stages_one_snapshot_of_a_store_written_meanwhile");
+        let home = tempfile::tempdir().expect("tempdir");
+        let (store, zcode) = live_store(home.path(), 3);
+        let zcode = Rc::new(zcode);
+        let before = session_ids(&zcode);
+        type During = Option<(Vec<String>, (i64, i64, i64))>;
+        let during: Rc<RefCell<During>> = Rc::default();
+        {
+            let zcode = Rc::clone(&zcode);
+            let during = Rc::clone(&during);
+            let write = move || {
+                insert_other_session(&zcode, "sess_written_while_staging");
+                // (busy, frames in the -wal, frames checkpointed)
+                let checkpoint = zcode
+                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })
+                    .expect("checkpoint");
+                *during.borrow_mut() = Some((session_ids(&zcode), checkpoint));
+            };
+            WHILE_STAGING.with(|seam| seam.set(Some(Box::new(write))));
+        }
+        let staged =
+            ZcodeSessionWriter::with_staged_store(StoreSource::Recorded(&store), |_| Ok(()));
+        // Clear the seam even if staging never reached it.
+        WHILE_STAGING.with(|seam| seam.set(None));
+        let ran = during.borrow_mut().take();
+        let staged = staged.map(|bytes| integrity_and_sessions(&bytes));
+        std::fs::write(
+            &log,
+            format!(
+                "before: {before:?}\nwhile staging (sessions, (busy, log, checkpointed)): \
+                 {ran:?}\nstaged (integrity_check, sessions): {staged:?}\n"
+            ),
+        )
+        .expect("write test log");
+        let (after, _) = ran.expect("the write ran while the store was staged");
+        assert_ne!(
+            after,
+            before,
+            "the write added a session; log: {}",
+            log.display()
+        );
+        let (integrity, staged) = staged.expect("stage the store");
+        assert_eq!(integrity, "ok", "log: {}", log.display());
+        assert!(
+            staged == before || staged == after,
+            "the staged copy holds the sessions of no moment of the store: staged {staged:?}, \
+             before the write {before:?}, after it {after:?}; log: {}",
+            log.display()
+        );
+    }
+
+    /// The control of the test above: with no write while it is staged, the
+    /// staged copy of a live store holds the store's sessions, those still
+    /// only in its `-wal` included, and staging leaves the store as it was.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn zcode_writer_stages_a_live_store_with_its_wal_rows() {
+        let log = test_log("zcode_writer_stages_a_live_store_with_its_wal_rows");
+        let home = tempfile::tempdir().expect("tempdir");
+        let (store, zcode) = live_store(home.path(), 3);
+        let source = session_ids(&zcode);
+        let staged =
+            ZcodeSessionWriter::with_staged_store(StoreSource::Recorded(&store), |_| Ok(()))
+                .map(|bytes| integrity_and_sessions(&bytes));
+        let after = session_ids(&zcode);
+        std::fs::write(
+            &log,
+            format!("source: {source:?}\nstaged (integrity_check, sessions): {staged:?}\n"),
+        )
+        .expect("write test log");
+        let (integrity, staged) = staged.expect("stage the store");
+        assert_eq!(integrity, "ok", "log: {}", log.display());
+        assert_eq!(staged, source, "log: {}", log.display());
+        assert_eq!(
+            after,
+            source,
+            "staging changed the store; log: {}",
+            log.display()
+        );
+    }
+
+    /// Staging opens the recorded store read-only and creates or writes no
+    /// file beside it, whether ZCode closed it or left empty side files.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn zcode_writer_staging_leaves_the_recorded_store_untouched() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let timeline = timeline(home.path());
+        let writer = ZcodeSessionWriter::new();
+        let full = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate");
+        let store = home.path().join("db.sqlite");
+        std::fs::write(&store, &full.bytes).expect("write the store");
+        crate::test_support::assert_reads_leave_store_untouched(
+            "zcode_recorded_store",
+            &store,
+            |store| {
+                let trimmed =
+                    writer.trim_session_file(store, timeline.len(), &timeline).expect("trim");
+                assert_eq!(trimmed.native_session_id.as_deref(), Some(SESSION_ID));
+            },
+        );
     }
 
     /// An injected message is the session's last user prompt.
