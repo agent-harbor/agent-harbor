@@ -457,10 +457,25 @@ impl Hub {
         env: &[(&str, &str)],
     ) -> Self {
         let node = Node::new("al-hub-", "", accounts).await;
+        // The server refuses a key directory or key file that is not its
+        // user's alone (Self-Hosted-Fleet.md §3.3): 0700 and 0600, set
+        // explicitly since the umask decides the defaults.
+        use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
         let dir = node.home().join("api-keys");
-        std::fs::create_dir_all(&dir).expect("create the key directory");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .expect("create the key directory");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .expect("make the key directory private");
         for (client, key) in keys {
-            std::fs::write(dir.join(client), key).expect("write a key");
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(dir.join(client))
+                .expect("create a key file");
+            std::io::Write::write_all(&mut file, key.as_bytes()).expect("write a key");
         }
         let port = free_port();
         let mut hub = Self {

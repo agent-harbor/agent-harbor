@@ -223,6 +223,9 @@ fn scenario_list(now: i64, vectors: &[serde_json::Value]) -> AccountLimitsList {
         source: "provider_api".into(),
         device_id: "dev-al43-b".into(),
         confirmed: true,
+        banked_count: None,
+        expires_at_ms: None,
+        expiring_window: None,
     });
     accounts.push(codex);
     let mut stale = window("rolling_5h", Some(12.0), "ok", Some(now + 4 * HOUR), 18_000);
