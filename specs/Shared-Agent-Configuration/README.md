@@ -357,7 +357,12 @@ leaves the link in place together with what lies beyond it. Two kinds of link
 are removed instead, the link itself and never its target: a link standing at
 a delivered file's name, and a link in place of the session directory or
 anywhere in it. A link standing where delivery created a directory stays,
-because only an empty directory goes.
+because only an empty directory goes. A file teardown restores rather than
+removes (a settings file the session's values were merged into, and
+`info/exclude`) is reached the same way and read without following a link.
+Its new contents go into a new file renamed over its name, so nothing is
+written through a link, and a crash leaves either the old file or the new
+one. A link on its path is reported, and that restore is refused.
 
 A remote executor (devcontainer, VM, cloud) delivers nothing yet: its launch
 report lists every item that would have been delivered as `unsupported`

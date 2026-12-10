@@ -52,6 +52,24 @@
   test =teardown_and_delivery_refuse_a_symlinked_file=). =delivery.rs= had no
   such check.
 
+  The same teardown restores two files rather than removing them, and both
+  checked a path and then wrote through it (found by review, 2026-12-10):
+
+  - =KeyedRestore::restore= ran =refuse_unsafe=, read the settings file, and
+    rewrote it with =std::fs::write=, which truncates in place and follows a
+    link.
+  - =remove_exclude_block= read =info/exclude= and wrote it back with no
+    check at all.
+
+  A process racing teardown can swap the file, or the directory holding it,
+  for a link after the check. That process can be the agent, something it
+  left running, or another session's agent in the shared managed home.
+  Teardown then wrote the restored document, whose content the agent
+  controls, over the link's target. With a hook at that moment, the canary
+  outside the root was overwritten with the restored settings document, and
+  with the restored exclude file. A crash during the truncating write could
+  also leave the user's settings file half-written.
+
 * Expected
 
   README § Delivery says: "teardown removes only the files delivery created
@@ -90,8 +108,20 @@
   A link standing where delivery created a directory is reported and left,
   because only an empty directory goes, as before.
 
+  The two restores (a settings file, =info/exclude=) go through
+  =confined::update=. It walks the same way, from the managed home, or for
+  =info/exclude= from the workspace (the git directory when the file lies
+  outside it). It opens the file with =O_NOFOLLOW= and requires a regular
+  file. Just before replacing it, it checks that the name still holds the
+  file it read (device and inode), and reads again otherwise. The new
+  contents go into an =O_EXCL= file in the same directory, which is synced
+  and moved over the name with =renameat=. A file that delivery created and
+  the session alone filled is removed with =unlinkat=. A link met on the way
+  is reported and the restore refused.
+
   Windows has no =openat=. There, teardown checks each component with
-  =keyed_files::unsafe_location= right before it removes the entry by path.
+  =keyed_files::unsafe_location= right before it removes or rewrites the
+  entry by path.
 
   The spec says this now, in README § Delivery.
 
@@ -101,9 +131,16 @@
     inode) between delivery and teardown. A link put in place of the managed
     home or the workspace in between would therefore be followed. The agent
     can plant one there only if it can write the root's parent.
-  - =KeyedRestore::restore= still checks for a link and then rewrites the
-    settings file by path. A link planted between the check and the write is
-    not caught.
+  - The Extensions translator's teardown (=extensions_translate.rs=,
+    =teardown=) removes =SKILL.md= files, their directories and the MCP
+    configuration file by joined path. It is the same kind of defect, but
+    outside this task's module. It should be filed as a task of its own.
+  - A =.git= that is itself a link, set up by the user, is refused when
+    =info/exclude= is restored: the session's block then stays in the file.
+    The files it names are already gone by then.
+  - A second implementation of the same =openat= walk is on an unlanded
+    branch (=managed_home_files::sys=). Whichever lands second should fold
+    its walk into the other's.
   - Delivery's own writes (=create_dirs=, =create_new=) also resolve paths
     and are checked before they act. In a managed home that another running
     session of the same agent shares, they race that session.
@@ -145,6 +182,31 @@
   and =std::fs::remove_dir_all= on the joined path. The run exited 101 with
   the same five failures as at the base, and the control still passed. The
   change was then reverted.
+
+  Race tests (=agent_config::teardown_race_tests=). Each swaps a link in at
+  a test-only race point, between a check teardown makes and the call that
+  relies on it, and requires the canary outside the root to keep its bytes.
+  The command was =cargo test -p ah-agents --lib teardown_race_tests=.
+
+  - Red at scratch commit 4b22e78830 (not pushed): exit 101. That commit is
+    a21539113a plus the race points and the tests, with no other change.
+    Four tests failed: the settings file swapped, its directory swapped,
+    =info/exclude= swapped and =info/= swapped. Each canary was overwritten
+    (the first with ={"user": 1}=). The fifth test,
+    =removal_does_not_follow_a_directory_swapped_for_a_link=, passed, because
+    the walk of 1e7f147cba already refused that swap.
+  - Green at 5ed42b95a2: exit 0. The 5 race tests, the 6 keyed-file tests,
+    the =delivery= tests and the 6 integration tests all passed.
+  - Three falsifying mutations, each run once on 5ed42b95a2 and reverted:
+    - The settings restore reads and writes by path again: exit 101, its 2
+      tests failed.
+    - The =info/exclude= restore does the same: exit 101, its 2 tests
+      failed.
+    - The walk follows a link when it descends: exit 101, the removal race
+      test failed.
+  - In the next commit, the race points lost their =Before= prefix
+    (clippy's =enum_variant_names=). That is the only change to the test
+    file since these runs.
 
   These runs used a local tree that cannot be committed: the =llm-api-proxy=
   dev-dependency of =ah-agents= was dropped from =Cargo.toml= and
