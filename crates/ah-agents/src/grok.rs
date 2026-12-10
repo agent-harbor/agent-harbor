@@ -880,12 +880,18 @@ impl AgentExecutor for GrokAgent {
     async fn export_session(&self, home_dir: &Path) -> AgentResult<PathBuf> {
         let data_dir = self.state_dir(home_dir);
         let archive_path = home_dir.join("grok-session.tar.gz");
-        export_directory(&data_dir, &archive_path).await?;
+        export_directory(&data_dir, &archive_path, home_dir, &self.credential_paths()).await?;
         Ok(archive_path)
     }
 
     async fn import_session(&self, session_archive: &Path, home_dir: &Path) -> AgentResult<()> {
-        import_directory(session_archive, &self.state_dir(home_dir)).await
+        import_directory(
+            session_archive,
+            &self.state_dir(home_dir),
+            home_dir,
+            &self.credential_paths(),
+        )
+        .await
     }
 
     fn parse_output(&self, raw_output: &[u8]) -> AgentResult<Vec<AgentEvent>> {
@@ -1368,7 +1374,15 @@ exit 0
         let imported_config = import_home.path().join(".grok/config.toml");
         let imported_session =
             import_home.path().join(".grok/sessions/fixture-session/summary.json");
-        assert!(imported_config.exists());
+        // `config.toml` is in Grok's `credential_paths()`, and an archive
+        // leaves out every file that list names
+        // (how-to-add-support-for-new-agents.md § 5.2): it reaches a
+        // session only through credential copying.
+        assert!(credential_paths().contains(&PathBuf::from(".grok/config.toml")));
+        assert!(
+            !imported_config.exists(),
+            "the archive must not carry Grok's credential path .grok/config.toml"
+        );
         assert!(imported_session.exists());
     }
 

@@ -80,12 +80,12 @@ async fn test_session_export_import() {
 
     // Export to archive
     let archive_path = temp.path().join("session.tar.gz");
-    export_directory(&source_dir, &archive_path).await.unwrap();
+    export_directory(&source_dir, &archive_path, temp.path(), &[]).await.unwrap();
     assert!(archive_path.exists());
 
     // Import to new directory
     let dest_dir = temp.path().join("dest");
-    let result = import_directory(&archive_path, &dest_dir).await;
+    let result = import_directory(&archive_path, &dest_dir, temp.path(), &[]).await;
     assert!(result.is_ok());
     assert!(dest_dir.join("config.json").exists());
 

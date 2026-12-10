@@ -1285,7 +1285,7 @@ async fn import_native_session(
         return Ok(());
     }
     let archive = home.join(format!("{}-resume-session.tar.gz", executor.name()));
-    export_directory(&config_dir, &archive)
+    export_directory(&config_dir, &archive, home, &executor.credential_paths())
         .await
         .map_err(|e| RunningAgentError::Transport(format!("session export failed: {e}")))?;
     executor

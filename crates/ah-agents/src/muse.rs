@@ -1047,7 +1047,13 @@ impl AgentExecutor for MuseAgent {
         tokio::task::spawn_blocking(move || Self::archive_is_confined_to_muse_roots(&archive))
             .await
             .map_err(|e| AgentError::SessionImportFailed(format!("Import check failed: {e}")))??;
-        import_directory(session_archive, home_dir).await
+        import_directory(
+            session_archive,
+            home_dir,
+            home_dir,
+            &self.credential_paths(),
+        )
+        .await
     }
 
     /// Normalize `muse exec` output.

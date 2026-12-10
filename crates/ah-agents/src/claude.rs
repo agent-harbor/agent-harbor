@@ -1903,13 +1903,25 @@ impl AgentExecutor for ClaudeAgent {
         let config_dir = self.config_dir(home_dir);
         let archive_path = home_dir.join("claude-session.tar.gz");
 
-        export_directory(&config_dir, &archive_path).await?;
+        export_directory(
+            &config_dir,
+            &archive_path,
+            home_dir,
+            &self.credential_paths(),
+        )
+        .await?;
         Ok(archive_path)
     }
 
     async fn import_session(&self, session_archive: &Path, home_dir: &Path) -> AgentResult<()> {
         let config_dir = self.config_dir(home_dir);
-        import_directory(session_archive, &config_dir).await
+        import_directory(
+            session_archive,
+            &config_dir,
+            home_dir,
+            &self.credential_paths(),
+        )
+        .await
     }
 
     fn parse_output(&self, raw_output: &[u8]) -> AgentResult<Vec<AgentEvent>> {

@@ -2,20 +2,116 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 /// Session archive export/import functionality
+///
+/// Both helpers take the adapter's `credential_paths()` list. An export
+/// leaves those files out and an import refuses an archive that holds one:
+/// an archive is shared for debugging and collaboration, and credentials
+/// reach a session only through credential copying, never through an
+/// imported archive (docs/contributors/how-to-add-support-for-new-agents.md
+/// § 5.2).
 use crate::traits::{AgentError, AgentResult};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use std::fs::File;
-use std::path::{Component, Path};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
 use tar::{Archive, Builder, EntryType};
 use tracing::{debug, info, warn};
 
+/// Maps HOME-relative credential paths onto the directory being archived.
+///
+/// `credential_paths()` returns paths relative to the agent's HOME, while
+/// an archive holds paths relative to the directory it was made from (for
+/// Claude, `~/.claude`). A credential path under `archived_dir` becomes the
+/// path relative to it (`.claude/.credentials.json` → `.credentials.json`);
+/// one outside it is dropped, since the archive cannot reach it. When
+/// `archived_dir` itself lies inside a credential path, the result holds
+/// the empty path, which covers every entry.
+///
+/// The comparison is lexical: callers pass an `archived_dir` derived from
+/// `home_dir` (`config_dir(home)`, `state_dir(home)` or `home` itself).
+fn credential_paths_relative_to(
+    home_dir: &Path,
+    archived_dir: &Path,
+    credential_paths: &[PathBuf],
+) -> Vec<PathBuf> {
+    let archived_dir = normalize(archived_dir);
+    credential_paths
+        .iter()
+        .filter_map(|path| {
+            let absolute = normalize(&home_dir.join(path));
+            if let Ok(relative) = absolute.strip_prefix(&archived_dir) {
+                Some(relative.to_path_buf())
+            } else if archived_dir.starts_with(&absolute) {
+                Some(PathBuf::new())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Drops `.` components, so `./a/b` and `a/b` compare equal.
+fn normalize(path: &Path) -> PathBuf {
+    path.components().filter(|c| !matches!(c, Component::CurDir)).collect()
+}
+
+/// Whether `relative` (an archive path) is a credential path or lies under
+/// one; a credential path may name a directory.
+fn is_credential_path(relative: &Path, credential_paths: &[PathBuf]) -> bool {
+    let relative = normalize(relative);
+    credential_paths.iter().any(|credential| relative.starts_with(credential))
+}
+
+/// Appends `source_dir` to `tar` under `.`, leaving out every path in
+/// `excluded` (relative to `source_dir`) and, for a directory, all it holds.
+///
+/// It walks the tree the way `tar::Builder::append_dir_all` does with the
+/// builder's default `follow_symlinks(true)`: a symlink is archived as what
+/// it points to, and a symlink to a directory is descended into. That
+/// helper has no filter, so the walk is spelled out here.
+fn append_dir_excluding<W: Write>(
+    tar: &mut Builder<W>,
+    source_dir: &Path,
+    excluded: &[PathBuf],
+) -> std::io::Result<()> {
+    let mut stack = vec![source_dir.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let relative = path.strip_prefix(source_dir).map_err(std::io::Error::other)?;
+        if is_credential_path(relative, excluded) {
+            debug!(
+                "Leaving credential path {:?} out of the session archive",
+                relative
+            );
+            continue;
+        }
+        let name = Path::new(".").join(relative);
+        if path.is_dir() {
+            for entry in std::fs::read_dir(&path)? {
+                stack.push(entry?.path());
+            }
+            tar.append_dir(&name, &path)?;
+        } else {
+            tar.append_path_with_name(&path, &name)?;
+        }
+    }
+    Ok(())
+}
+
 /// Export a directory to a compressed tar.gz archive
 ///
-/// Creates an archive containing all files and subdirectories from `source_dir`.
+/// Creates an archive containing all files and subdirectories from `source_dir`,
+/// except the files `credential_paths` names. `credential_paths` is the
+/// adapter's `credential_paths()` list, relative to `home_dir`; entries that
+/// fall outside `source_dir` do not matter here.
 /// The archive will be created at `dest_path` with .tar.gz extension.
-pub async fn export_directory(source_dir: &Path, dest_path: &Path) -> AgentResult<()> {
+pub async fn export_directory(
+    source_dir: &Path,
+    dest_path: &Path,
+    home_dir: &Path,
+    credential_paths: &[PathBuf],
+) -> AgentResult<()> {
     info!("Exporting session from {:?} to {:?}", source_dir, dest_path);
 
     if !source_dir.exists() {
@@ -30,6 +126,8 @@ pub async fn export_directory(source_dir: &Path, dest_path: &Path) -> AgentResul
         tokio::fs::create_dir_all(parent).await?;
     }
 
+    let excluded = credential_paths_relative_to(home_dir, source_dir, credential_paths);
+
     // Use blocking IO for tar operations
     let source_dir = source_dir.to_path_buf();
     let dest_path = dest_path.to_path_buf();
@@ -42,8 +140,8 @@ pub async fn export_directory(source_dir: &Path, dest_path: &Path) -> AgentResul
         let encoder = GzEncoder::new(file, Compression::default());
         let mut tar = Builder::new(encoder);
 
-        // Add all files from source directory
-        tar.append_dir_all(".", &source_dir).map_err(|e| {
+        // Add all files from source directory except the credential files
+        append_dir_excluding(&mut tar, &source_dir, &excluded).map_err(|e| {
             AgentError::SessionExportFailed(format!("Failed to add files to archive: {}", e))
         })?;
 
@@ -62,7 +160,16 @@ pub async fn export_directory(source_dir: &Path, dest_path: &Path) -> AgentResul
 ///
 /// Extracts all files from the archive at `archive_path` into `dest_dir`.
 /// The destination directory will be created if it doesn't exist.
-pub async fn import_directory(archive_path: &Path, dest_dir: &Path) -> AgentResult<()> {
+/// `credential_paths` is the adapter's `credential_paths()` list, relative
+/// to `home_dir`: an archive that holds an entry at one of those paths is
+/// refused before that entry is written, so it cannot replace the session's
+/// credential.
+pub async fn import_directory(
+    archive_path: &Path,
+    dest_dir: &Path,
+    home_dir: &Path,
+    credential_paths: &[PathBuf],
+) -> AgentResult<()> {
     info!(
         "Importing session from {:?} to {:?}",
         archive_path, dest_dir
@@ -74,6 +181,8 @@ pub async fn import_directory(archive_path: &Path, dest_dir: &Path) -> AgentResu
             archive_path
         )));
     }
+
+    let refused = credential_paths_relative_to(home_dir, dest_dir, credential_paths);
 
     // Create destination directory
     tokio::fs::create_dir_all(dest_dir).await?;
@@ -151,6 +260,17 @@ pub async fn import_directory(archive_path: &Path, dest_dir: &Path) -> AgentResu
                 }
             }
 
+            // Credentials reach a session only through credential copying
+            // (how-to-add-support-for-new-agents.md § 5.2): refuse the
+            // archive before this entry can replace the session's own.
+            if is_credential_path(&raw_path, &refused) {
+                warn!("Refusing session archive entry at credential path {:?}", raw_path);
+                return Err(AgentError::SessionImportFailed(format!(
+                    "archive entry {:?} is at a credential path; session archives must not carry credentials",
+                    raw_path
+                )));
+            }
+
             // `unpack_in` performs its own containment check and refuses
             // to follow attacker-planted symlinks already present at the
             // destination — together with the component check above
@@ -191,12 +311,12 @@ mod tests {
 
         // Export to archive
         let archive_path = temp.path().join("session.tar.gz");
-        export_directory(&source_dir, &archive_path).await.unwrap();
+        export_directory(&source_dir, &archive_path, temp.path(), &[]).await.unwrap();
         assert!(archive_path.exists());
 
         // Import to new directory
         let dest_dir = temp.path().join("dest");
-        let result = import_directory(&archive_path, &dest_dir).await;
+        let result = import_directory(&archive_path, &dest_dir, temp.path(), &[]).await;
         assert!(result.is_ok());
 
         // Verify files were restored
@@ -260,7 +380,7 @@ mod tests {
         encoder.finish().unwrap();
 
         let dest_dir = temp.path().join("dest");
-        let result = import_directory(&archive_path, &dest_dir).await;
+        let result = import_directory(&archive_path, &dest_dir, temp.path(), &[]).await;
         assert!(
             result.is_err(),
             "import_directory must refuse parent-traversal entry"
@@ -311,7 +431,7 @@ mod tests {
         }
 
         let dest_dir = temp.path().join("dest_sym");
-        let result = import_directory(&archive_path, &dest_dir).await;
+        let result = import_directory(&archive_path, &dest_dir, temp.path(), &[]).await;
         assert!(
             result.is_err(),
             "import_directory must refuse symlink entry"
@@ -363,7 +483,9 @@ mod tests {
 
         let agent = ClaudeAgent::new();
         assert!(
-            agent.credential_paths().contains(&std::path::PathBuf::from(".claude/.credentials.json")),
+            agent
+                .credential_paths()
+                .contains(&std::path::PathBuf::from(".claude/.credentials.json")),
             "test premise: Claude names .claude/.credentials.json as a credential path"
         );
         let archive_path = agent.export_session(home).await.unwrap();
@@ -424,6 +546,80 @@ mod tests {
             fs::read_to_string(&credential).unwrap(),
             r#"{"secret":"original"}"#,
             "the destination's credential must be unchanged"
+        );
+    }
+
+    /// `credential_paths()` is HOME-relative, while archive paths are
+    /// relative to the archived directory: the helpers map one onto the
+    /// other, and match a credential directory with everything under it.
+    #[test]
+    fn session_credential_paths_map_onto_the_archived_directory() {
+        let home = Path::new("/home/user");
+        let paths = [
+            PathBuf::from(".claude.json"),
+            PathBuf::from(".claude/.credentials.json"),
+            PathBuf::from(".config/gcloud"),
+        ];
+        assert_eq!(
+            credential_paths_relative_to(home, &home.join(".claude"), &paths),
+            vec![PathBuf::from(".credentials.json")]
+        );
+        assert_eq!(
+            credential_paths_relative_to(home, home, &paths),
+            paths.to_vec()
+        );
+        assert_eq!(
+            credential_paths_relative_to(home, &home.join(".config/gcloud/logs"), &paths),
+            vec![PathBuf::new()],
+            "a directory inside a credential path is credential throughout"
+        );
+
+        let credential = [PathBuf::from(".credentials.json")];
+        assert!(is_credential_path(
+            Path::new("./.credentials.json"),
+            &credential
+        ));
+        assert!(!is_credential_path(
+            Path::new(".credentials.json.bak"),
+            &credential
+        ));
+        let directory = [PathBuf::from(".config/gcloud")];
+        assert!(is_credential_path(
+            Path::new("./.config/gcloud/token"),
+            &directory
+        ));
+        assert!(!is_credential_path(Path::new(".config"), &directory));
+    }
+
+    /// A credential path that names a directory is left out of an export
+    /// with everything under it; its siblings are still archived.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn session_export_leaves_out_a_credential_directory() {
+        let temp = TempDir::new().unwrap();
+        let home = temp.path().join("home");
+        fs::create_dir_all(home.join(".config/gcloud")).unwrap();
+        write(home.join(".config/gcloud/token"), "secret").unwrap();
+        write(home.join(".config/settings.json"), "{}").unwrap();
+
+        let archive_path = temp.path().join("session.tar.gz");
+        export_directory(
+            &home,
+            &archive_path,
+            &home,
+            &[PathBuf::from(".config/gcloud")],
+        )
+        .await
+        .unwrap();
+
+        let entries = archive_entry_paths(&archive_path);
+        assert!(
+            entries.contains(&PathBuf::from(".config/settings.json")),
+            "{entries:?}"
+        );
+        assert!(
+            !entries.iter().any(|e| e.starts_with(".config/gcloud")),
+            "export must leave out the credential directory; entries: {entries:?}"
         );
     }
 }
