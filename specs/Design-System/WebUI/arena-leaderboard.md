@@ -118,10 +118,22 @@ Users: power users comparing models blind, and anyone reading the rankings.
 
 - **ARENA-20 Header.** Title "Leaderboard" and category tabs (Coding / Chat /
   Deep Thinking / Research per spec) per SET-34.
-- **ARENA-21 Filters row.** Language (coding only), task type (coding),
-  time range; selects at 32 px (SET-15) with visible or
-  leading labels; the row is a toolbar above the table, 48–56 px, sharing the
-  left edge.
+- **ARENA-21 Filters row.** Each category's own filters, as
+  [WebUI-PRD.md](../../WebUI-PRD.md) "Leaderboard Pages" names them, then
+  the time range (All time / Last 30 days / Last 7 days), which every
+  category has:
+  - Coding: language (All / Rust / TypeScript / Python / Go / Java / C/C++ /
+    Ruby) and task type (All / Bug fix / Feature / Refactor / Test writing).
+  - Chat: question complexity (All / Simple Q&A / Analysis / Creative).
+  - Research: research type (All / Literature review / Technical analysis /
+    Competitive analysis).
+  - Deep Thinking: the time range only.
+
+  A category shows only its own filters, and choosing a category sets them
+  all back to All. Each filter is the same select with its own option list,
+  at 32 px (SET-15) with a visible or leading label; the row is a toolbar
+  above the table, 48–56 px, sharing the left edge.
+
 - **ARENA-22 Table.** Columns Rank, Model, Provider, ELO, Battles, Win rate,
   Trend; headers per SET-30 and sortable (clickable column headers,
   `aria-sort`, ELO descending by default; ties keep rank order); rows per
