@@ -17,8 +17,10 @@
 //! checks that they did not arrive while `PATH`, `HOME`, `TERM`, `LANG` and the
 //! agent's own credential still do. The parent's preload names, besides a
 //! foreign library, a file with the command-trace shim's own name in a
-//! directory Agent Harbor never resolves, and the parent sets the loader's
-//! and GTK's module paths: none of them may reach the agent either.
+//! directory Agent Harbor never resolves (on Linux a real library, loaded
+//! into the launching process as the parent's preload would load it), and
+//! the parent sets the loader's and GTK's module paths: none of them may
+//! reach the agent either.
 
 use ah_agents::fake_agent_cli::{FakeAgentCli, FakeAppendLog, FakeLogValue};
 use ah_agents::{AgentExecutor, AgentLaunchConfig, claude::ClaudeAgent, codex::CodexAgent};
@@ -95,7 +97,8 @@ struct ParentEnvironment {
     /// A library with the command-trace shim's file name, in a directory of
     /// its own that Agent Harbor never resolves a shim in: the parent's
     /// preload names it (with a foreign library), and it must not reach the
-    /// agent although its name is the shim's.
+    /// agent although its name is the shim's and, on Linux, this process has
+    /// it loaded ([`load_impostor`]).
     impostor: PathBuf,
     _preload_dir: TempDir,
 }
@@ -108,9 +111,11 @@ impl ParentEnvironment {
             "lib{}.so",
             ah_command_trace_proto::shim_artifact::SHIM_LIB_NAME
         ));
-        for library in [&foreign, &impostor] {
-            std::fs::write(library, b"").expect("create preload probe library");
-        }
+        std::fs::write(&foreign, b"").expect("create preload probe library");
+        #[cfg(target_os = "linux")]
+        load_impostor(&impostor);
+        #[cfg(not(target_os = "linux"))]
+        std::fs::write(&impostor, b"").expect("create preload probe library");
         let preload = format!("{}:{}", foreign.display(), impostor.display());
         let mut guards: Vec<EnvVarGuard> = LEAKS
             .iter()
@@ -151,6 +156,47 @@ impl ParentEnvironment {
             _preload_dir: preload_dir,
         }
     }
+}
+
+/// Make `impostor` a copy of a shared library this process has loaded
+/// already (`libgcc_s` or `libm`, which hold no state a second copy could
+/// upset) and load it with its symbols kept local, never to unload it: the
+/// library the parent's preload names is then one of the images this process
+/// has loaded, as a preload would make it. A launch that trusted what the
+/// launching process has loaded would keep it. Linux only: dyld serves the
+/// system libraries from its shared cache, where there is no file to copy.
+#[cfg(target_os = "linux")]
+fn load_impostor(impostor: &Path) {
+    use std::os::unix::ffi::OsStrExt as _;
+    let loaded = ah_command_trace_proto::shim_artifact::loaded_image_paths();
+    let library_named = |prefix: &str| {
+        loaded.iter().find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(prefix))
+        })
+    };
+    let source = library_named("libgcc_s.so")
+        .or_else(|| library_named("libm.so"))
+        .unwrap_or_else(|| panic!("no libgcc_s or libm among the loaded images {loaded:?}"));
+    std::fs::copy(source, impostor).expect("copy a loaded library");
+    let path = std::ffi::CString::new(impostor.as_os_str().as_bytes()).expect("a C path");
+    // SAFETY: `path` is a NUL-terminated path to a copy of a library this
+    // process already runs; it is loaded with its symbols kept local, so it
+    // interposes nothing, and the handle is never closed.
+    let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+    assert!(
+        !handle.is_null(),
+        "dlopen {} (a copy of {})",
+        impostor.display(),
+        source.display()
+    );
+    assert!(
+        ah_command_trace_proto::shim_artifact::loaded_image_paths()
+            .iter()
+            .any(|path| path == impostor),
+        "the impostor is not among the loaded images"
+    );
 }
 
 struct TestLog {
@@ -255,16 +301,21 @@ fn assert_cleared_environment(
     parent_path: &str,
     own_credential: (&str, &str),
 ) {
-    let impostor = parent.impostor.to_string_lossy();
+    let impostor = std::fs::canonicalize(&parent.impostor).expect("the impostor exists");
+    let is_impostor = |entry: &str| {
+        Path::new(entry) == parent.impostor
+            || std::fs::canonicalize(entry).is_ok_and(|file| file == impostor)
+    };
     for (name, value) in LEAKS {
         let got = received.get(name).map(String::as_str).unwrap_or_default();
         // A preload may come back as Agent Harbor's own command-trace shim
         // when the test runs under it (the shim re-injects itself into the
         // programs it sees started); nothing else may, least of all the
-        // parent's library that only borrows the shim's name.
+        // parent's library that only borrows the shim's name. Split as ld.so
+        // splits it, at colons and spaces.
         let foreign = if name == "LD_PRELOAD" {
-            got.split(|c: char| c == ':' || c.is_whitespace()).any(|entry| {
-                !entry.is_empty() && (entry == impostor || !is_command_trace_shim(entry))
+            got.split([':', ' ']).any(|entry| {
+                !entry.is_empty() && (is_impostor(entry) || !is_command_trace_shim(entry))
             })
         } else {
             !got.is_empty()
@@ -610,10 +661,12 @@ async fn codex_tool_commands_do_not_inherit_everything() {
     // What Shared Agent Configuration may add after the launcher's own
     // policy: none; a configured `tool-environment.exclude`, which must
     // extend the launcher's `exclude` and not replace it (fleet-review-1
-    // finding 2); and consented native overrides that would replace the
-    // whole table or widen `include_only`.
+    // finding 2); consented native overrides that would replace the whole
+    // table or widen `include_only`; and one that narrows `include_only`,
+    // which must still narrow it.
     const CONFIGURED_EXCLUDED: &str = "AH_LAUNCH_ENV_EXCLUDED_BY_CONFIG";
-    let configurations: [(&str, Vec<String>); 4] = [
+    const NARROWING: &str = "a narrowing include_only";
+    let configurations: [(&str, Vec<String>); 5] = [
         ("no configuration", Vec::new()),
         (
             "a configured exclude",
@@ -634,6 +687,13 @@ async fn codex_tool_commands_do_not_inherit_everything() {
             vec![
                 "-c".to_string(),
                 "shell_environment_policy.include_only=[\"*\"]".to_string(),
+            ],
+        ),
+        (
+            NARROWING,
+            vec![
+                "-c".to_string(),
+                "shell_environment_policy.include_only=[\"PATH\",\"HOME\"]".to_string(),
             ],
         ),
     ];
@@ -706,19 +766,29 @@ async fn codex_tool_commands_do_not_inherit_everything() {
                          {source} environment"
                     );
                 }
-                for name in [
-                    "PATH",
-                    "HOME",
-                    "TERM",
-                    "LANG",
-                    "AH_JWT",
-                    "AGENTHARBORFS_BRANCH_ID",
-                ] {
+                for name in ["PATH", "HOME"] {
                     assert_eq!(
                         tools.get(name),
                         vars.get(name),
                         "{case}: {name} in Codex's tool commands ({source})"
                     );
+                }
+                // The rest of the base allowlist arrives too, unless the
+                // configuration narrowed the policy to `PATH` and `HOME`.
+                for name in ["TERM", "LANG", "AH_JWT", "AGENTHARBORFS_BRANCH_ID"] {
+                    if *label == NARROWING {
+                        assert!(
+                            !tools.contains_key(name),
+                            "{case}: {name} reaches Codex's tool commands although the \
+                             configured include_only leaves it out ({source})"
+                        );
+                    } else {
+                        assert_eq!(
+                            tools.get(name),
+                            vars.get(name),
+                            "{case}: {name} in Codex's tool commands ({source})"
+                        );
+                    }
                 }
                 // The configured exclude still applies; without one the name
                 // passes, so its absence above is the exclude's doing.

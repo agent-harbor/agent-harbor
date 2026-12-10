@@ -329,21 +329,29 @@ process run its own code inside the agent. A launcher that needs one sets it.
 
 A loader preload (`LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`) is kept only as far
 as its entries name, by path, one of Agent Harbor's own injection libraries
-(the command-trace shim, the AgentHarborFS and sandbox interpose shims) that
-Agent Harbor resolves itself (`launch_env::trusted_injection_libraries`): one
-already loaded into the launching process (it runs under a session's shim),
-one installed beside the running `ah` (`<bin>/`, `<bin>/../`,
-`<bin>/../lib/`, `<bin>/../deps/`, the packaged layouts), or one in
-`/usr/local/lib` or `/run/current-system/sw/lib`. Entries are compared by
-the file they name, through any symlink, so recording and branch isolation
-keep working. Any other entry is dropped: a foreign library, a library that
-only carries a shim's file name in another directory, a bare name the loader
-would search for, and a relative path. The variables that name a shim
-explicitly (`AH_CMDTRACE_SHIM_PATH`, `AH_SANDBOX_TOOLS_DIR`) come from the
-same environment as the preload and vouch for nothing. Each list is split as
-its loader splits it: `LD_PRELOAD` at colons and white space,
-`DYLD_INSERT_LIBRARIES` at colons only, so a macOS path with a space in it
-stays one entry.
+(the command-trace shim, the AgentHarborFS and sandbox interpose shims)
+installed where Agent Harbor resolves them itself
+(`launch_env::trusted_injection_libraries`): beside the running `ah`
+(`<bin>/`, `<bin>/../`, `<bin>/../lib/`, `<bin>/../deps/`, the packaged
+layouts), or in `/usr/local/lib` or `/run/current-system/sw/lib`. Entries are
+compared by the file they name, through any symlink, and the agent is given
+that file's canonical path, so a symlink on the way cannot be pointed at
+another file afterwards. Any other entry is dropped: a foreign library, a
+library that only carries a shim's file name in another directory, a bare
+name the loader would search for, a relative path, and an entry with a `$`
+in it, which `ld.so` expands (`$ORIGIN`, `$LIB`, `$PLATFORM`) into another
+path than the one checked. Nothing the launching process's own environment
+decides vouches for a library: neither the variables that name a shim
+(`AH_CMDTRACE_SHIM_PATH`, `AH_SANDBOX_TOOLS_DIR`) nor the libraries already
+loaded into the launching process, which the loader took from the very
+preload being cut down. A session's shim loaded into the launching process
+reaches the agent all the same: it propagates itself onto every process the
+launching process starts ([Command-Execution-Tracing.md, "Several copies of
+the shim"](../Command-Execution-Tracing.md#several-copies-of-the-shim)), so
+recording and branch isolation keep working, with that one copy. Each list
+is split exactly as its loader splits it: `LD_PRELOAD` at colons and spaces
+(a tab or a no-break space stays inside an entry), `DYLD_INSERT_LIBRARIES`
+at colons only, so a macOS path with a space in it stays one entry.
 
 Every launcher's `prepare_launch` applies the clear last
 (`launch_env::clear_inherited_env`), so what the launcher set or removed
@@ -374,12 +382,22 @@ where a later write of a key replaces an earlier one and a write of the whole
 `shell_environment_policy` table replaces the table. Whenever they write the
 policy (a configured `tool-environment.exclude` or `inherit`, or a consented
 native override of any of its keys or of the whole table), the launcher
-writes its `include_only` again after them, and an `exclude` that is its own
-extended by the configured one (`launch_env::configured_codex_tool_exclude`):
-a configured `exclude` adds names and never drops
-`AH_CODEX_OPENAI_ACCESS_TOKEN`, a configured `include_only` is replaced by the
-launcher's, and `inherit` and `ignore_default_excludes` still apply. The
-operator's own arguments after `--` are passed as they are.
+writes its policy again after them (`launch_env::configured_codex_tool_policy`):
+an `exclude` that is its own extended by the configured one, so a configured
+`exclude` adds names and never drops `AH_CODEX_OPENAI_ACCESS_TOKEN`; and an
+`include_only` that is its own narrowed by a configured one to the names both
+keep (`launch_env::narrowed_include_only`; where two patterns only overlap in
+part, the overlap is left out), so `include_only = ["PATH", "HOME"]` still
+leaves a command only those, and `include_only = ["*"]` adds nothing.
+`inherit` and `ignore_default_excludes` still apply. The operator's own
+arguments after `--` are passed as they are. A `shell_environment_policy` in
+Codex's own `config.toml` (the session `CODEX_HOME` carries the operator's) is
+not merged: Codex applies command-line overrides after its configuration files,
+so the launcher's `include_only` and `exclude` replace the file's, the file's
+`inherit`, `set` and `ignore_default_excludes` still apply, and a `set` name
+outside the base allowlist is filtered out by `include_only`. A narrowing kept
+there no longer narrows the policy; Shared Agent Configuration's
+`tool-environment` or a consented native override does.
 
 An agent that needs a variable outside the base allowlist gets it the way
 configuration gives any variable: `agent-config.env` for a name on the
@@ -392,9 +410,14 @@ development shell and of a channel-based setup: `NIX_PATH` (which `nix-shell
 and the build variables `nix develop` exports, such as `CC`, `CXX`,
 `NIX_CFLAGS_COMPILE`, `NIX_LDFLAGS`, `PKG_CONFIG_PATH`,
 `PKG_CONFIG_PATH_FOR_TARGET`, `LIBCLANG_PATH`, `BINDGEN_EXTRA_CLANG_ARGS`,
-`RUSTFLAGS`, `RUSTC_WRAPPER` and `CARGO_BUILD_JOBS`. `__NIXOS_SET_ENVIRONMENT_DONE`
-is kept, so the agent's shell does not re-source the system environment
-either. An unsandboxed agent started from `nix develop` therefore builds
+`RUSTFLAGS`, `RUSTC_WRAPPER` and `CARGO_BUILD_JOBS`; and, being in
+`CODE_LOADING_PATH_ENV`, a development shell's `LD_LIBRARY_PATH` and the
+module paths a NixOS session sets for graphical programs (`GTK_PATH`,
+`QT_PLUGIN_PATH`, `GIO_EXTRA_MODULES` and the rest of that list), which the
+graphical Cursor and Antigravity agents no longer receive either; a program
+Nix packages usually sets the ones it needs in its own wrapper.
+`__NIXOS_SET_ENVIRONMENT_DONE` is kept, so the agent's shell does not
+re-source the system environment either. An unsandboxed agent started from `nix develop` therefore builds
 without the development shell unless it enters one itself (`nix develop -c
 …`), as an agent in the Linux sandbox already did.
 
@@ -409,7 +432,13 @@ without the development shell unless it enters one itself (`nix develop -c
   every name the launcher already set, and `ah agent start` seeds the
   command-trace path's preload from its own inherited `LD_PRELOAD` (and
   `--agent-flags KEY=VALUE` sets names directly), so a foreign entry there
-  still reaches the agent. That path belongs to `ah-cli`.
+  still reaches the agent. The shim that path adds is chosen
+  (`pty_running_agent::find_command_trace_shim`) by `AH_CMDTRACE_SHIM_PATH`
+  first and then by the shim loaded into the launching process, both of
+  which the launching process's environment decides, and the agent inherits
+  `AH_CMDTRACE_SHIM_PATH` and `AGENTHARBORFS_INTERPOSE_SHIM_PATH` (an `AH_`
+  name and an `AGENTHARBORFS_` one), so a nested `ah` it runs chooses the
+  same way. That path belongs to `ah-cli`.
 - **The removals are computed when the launch is prepared.** A variable the
   launching process adds to its own environment afterwards still reaches the
   agent; a literal `env_clear` at the final spawn would close this.

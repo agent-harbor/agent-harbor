@@ -2087,7 +2087,7 @@ impl AgentExecutor for CodexAgent {
         // policy again after it: see `agent_config_args` below).
         cmd.args(crate::launch_env::codex_tool_env_policy_args(
             &[HTTP_PROVIDER_TOKEN_ENV],
-            &[],
+            &crate::launch_env::ConfiguredToolPolicy::default(),
         ));
 
         // EP16: the compaction observer hooks, with the trust state Codex
@@ -2392,13 +2392,13 @@ impl AgentExecutor for CodexAgent {
         // tool policy after the launcher did (above), and on Codex's command
         // line a later write of a key replaces it, and a write of the whole
         // table replaces the table. Whenever they write it, the launcher
-        // writes its `include_only` again, and an `exclude` that is its own
-        // extended by the configured one: configuration narrows what a
-        // command the model runs receives and never hands it the provider's
-        // bearer token or a name outside the base allowlist
-        // (`crate::launch_env::configured_codex_tool_exclude`).
+        // writes its policy again: its `include_only`, narrowed by a
+        // configured one, and its `exclude`, extended by the configured one.
+        // Configuration narrows what a command the model runs receives and
+        // never hands it the provider's bearer token or a name outside the
+        // base allowlist (`crate::launch_env::configured_codex_tool_policy`).
         if let Some(configured) =
-            crate::launch_env::configured_codex_tool_exclude(&agent_config_args)
+            crate::launch_env::configured_codex_tool_policy(&agent_config_args)
         {
             cmd.args(crate::launch_env::codex_tool_env_policy_args(
                 &[HTTP_PROVIDER_TOKEN_ENV],
@@ -4907,8 +4907,10 @@ Options:
             "wrapped Codex argv should preserve exec mode; {}",
             log.failure_hint()
         );
-        let tool_policy =
-            crate::launch_env::codex_tool_env_policy_args(&[HTTP_PROVIDER_TOKEN_ENV], &[]);
+        let tool_policy = crate::launch_env::codex_tool_env_policy_args(
+            &[HTTP_PROVIDER_TOKEN_ENV],
+            &crate::launch_env::ConfiguredToolPolicy::default(),
+        );
         assert!(
             args.windows(tool_policy.len()).any(|window| window == tool_policy)
                 && !args.iter().any(|arg| arg.starts_with("shell_environment_policy.inherit")),

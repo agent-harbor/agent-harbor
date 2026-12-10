@@ -578,37 +578,39 @@ pub fn is_agent_harbor_injection(entry: &str) -> bool {
 const SYSTEM_INJECTION_DIRS: &[&str] = &["/usr/local/lib", "/run/current-system/sw/lib"];
 
 /// The files of Agent Harbor's own injection libraries that an inherited
-/// preload list ([`PRELOAD_ENV`]) may keep: the ones Agent Harbor itself
-/// resolves, never a file a preload merely names. Each is canonical, so an
-/// entry is compared by the file it names through any symlink.
+/// preload list ([`PRELOAD_ENV`]) may keep: the ones installed where Agent
+/// Harbor itself resolves them, never a file a preload merely names. Each is
+/// canonical, so an entry is compared by the file it names through any
+/// symlink.
 ///
-/// They are each such library already loaded into this process (the process
-/// that launches the agent runs under a session's shim, and the agent must
-/// load that one copy: `specs/Command-Execution-Tracing.md`, "Several copies
-/// of the shim"), each one installed beside the running executable, where
+/// They are each one installed beside the running executable, where
 /// `pty_running_agent::find_command_trace_shim` and `ah-cli`'s
 /// `find_command_trace_shim` and `find_shim_library` look (`<bin>/`,
 /// `<bin>/../`, `<bin>/../lib/`, `<bin>/../deps/`: the layouts of
 /// `nix/packages.nix`, `nix/macos-app.nix` and a Cargo build), and each one in
-/// [`SYSTEM_INJECTION_DIRS`]. The variables that name a shim explicitly
-/// (`AH_CMDTRACE_SHIM_PATH`, `AH_SANDBOX_TOOLS_DIR`) come from the same
-/// environment as the preload, so they vouch for nothing here.
+/// [`SYSTEM_INJECTION_DIRS`]. Nothing the launching process's own environment
+/// decides vouches for a library: not the variables that name a shim
+/// (`AH_CMDTRACE_SHIM_PATH`, `AH_SANDBOX_TOOLS_DIR`), and not the libraries
+/// loaded into this process, which the loader took from the very preload
+/// being cut down. A session's shim loaded into the launching process needs
+/// no inherited entry either: it propagates itself onto every process the
+/// launching process starts, the agent included, so a nested session's agent
+/// still loads that one copy (`specs/Command-Execution-Tracing.md`, "Several
+/// copies of the shim"; `stackable-hooks`' `auto_propagation`).
 #[must_use]
 pub fn trusted_injection_libraries() -> Vec<std::path::PathBuf> {
     trusted_injection_libraries_in(
         std::env::current_exe().ok().as_deref(),
-        ah_command_trace_proto::shim_artifact::loaded_image_paths(),
         SYSTEM_INJECTION_DIRS.iter().map(std::path::Path::new),
     )
 }
 
-/// [`trusted_injection_libraries`] for a given executable, set of loaded
-/// images and system directories: split out so the choice can be tested
-/// against an installation laid out in a temporary directory.
+/// [`trusted_injection_libraries`] for a given executable and system
+/// directories: split out so the choice can be tested against an
+/// installation laid out in a temporary directory.
 #[must_use]
 pub fn trusted_injection_libraries_in<'a>(
     exe: Option<&std::path::Path>,
-    loaded: impl IntoIterator<Item = std::path::PathBuf>,
     system_dirs: impl IntoIterator<Item = &'a std::path::Path>,
 ) -> Vec<std::path::PathBuf> {
     // The executable as it was started and as it resolves: a profile's
@@ -633,13 +635,10 @@ pub fn trusted_injection_libraries_in<'a>(
     dirs.extend(system_dirs.into_iter().map(std::path::Path::to_path_buf));
     dirs.sort();
     dirs.dedup();
-    let installed = dirs
+    let mut trusted: Vec<std::path::PathBuf> = dirs
         .iter()
         .filter_map(|dir| std::fs::read_dir(dir).ok())
-        .flat_map(|entries| entries.flatten().map(|entry| entry.path()));
-    let mut trusted: Vec<std::path::PathBuf> = loaded
-        .into_iter()
-        .chain(installed)
+        .flat_map(|entries| entries.flatten().map(|entry| entry.path()))
         .filter(|path| {
             path.file_name()
                 .and_then(|name| name.to_str())
@@ -653,14 +652,24 @@ pub fn trusted_injection_libraries_in<'a>(
     trusted
 }
 
-/// Whether a preload entry names, through any symlink, one of the `trusted`
-/// files ([`trusted_injection_libraries`]). An entry that is not an absolute
+/// The one of the `trusted` files ([`trusted_injection_libraries`]) a preload
+/// entry names through any symlink, if any. An entry that is not an absolute
 /// path never names a file by itself (the loader searches for a bare name,
 /// through `LD_LIBRARY_PATH` among others, and resolves a relative one
-/// against the agent's working directory), so it is never kept.
-fn is_trusted_injection(entry: &str, trusted: &[std::path::PathBuf]) -> bool {
+/// against the agent's working directory), and the loader reads an entry
+/// with a `$` in it as another path than the one checked here: glibc's
+/// `ld.so` expands `$ORIGIN`, `$LIB` and `$PLATFORM` in `LD_PRELOAD`
+/// (ld.so(8), "Dynamic string tokens"). Neither is ever kept.
+fn trusted_injection_file<'a>(
+    entry: &str,
+    trusted: &'a [std::path::PathBuf],
+) -> Option<&'a std::path::PathBuf> {
     let path = std::path::Path::new(entry);
-    path.is_absolute() && std::fs::canonicalize(path).is_ok_and(|file| trusted.contains(&file))
+    if entry.contains('$') || !path.is_absolute() {
+        return None;
+    }
+    let file = std::fs::canonicalize(path).ok()?;
+    trusted.iter().find(|trusted| **trusted == file)
 }
 
 /// Compare two variable names as the platform does: exactly on Unix, without
@@ -809,13 +818,25 @@ pub fn inherited_env_changes(
     changes
 }
 
-/// A preload list cut down to the entries that name a `trusted` file: `None`
-/// when every entry does (nothing to change), a removal when none does,
-/// otherwise the kept entries, joined with colons, which both loaders read.
-/// Each list is split as its loader splits it: `LD_PRELOAD` at colons and
-/// white space (<https://man7.org/linux/man-pages/man8/ld.so.8.html>),
+/// A preload list cut down to the `trusted` files its entries name, each
+/// written as that file's canonical path and once: `None` when that is the
+/// value as it stands (nothing to change), a removal when no entry names
+/// one, otherwise the kept files joined with colons, which both loaders read.
+///
+/// The agent's loader must read exactly the files checked here. Each list is
+/// therefore split as its loader splits it: `LD_PRELOAD` at colons and spaces
+/// only (glibc's `ld.so` splits with `strcspn(p, " :")`; ld.so(8),
+/// <https://man7.org/linux/man-pages/man8/ld.so.8.html>, and
+/// `stackable_hooks::latched_env::is_injection_separator`), so a tab or a
+/// no-break space stays inside an entry as it does for the loader;
 /// `DYLD_INSERT_LIBRARIES` at colons only (dyld(1)), so a macOS path with a
-/// space in it (`/Applications/Agent Harbor.app/…`) stays one entry.
+/// space in it (`/Applications/Agent Harbor.app/…`) stays one entry. An entry
+/// the loader would read as another path is refused
+/// ([`trusted_injection_file`]), and what is kept is the canonical path, not
+/// the entry's spelling, so no symlink along the entry's path can be pointed
+/// at another file between this check and any later load in the agent's
+/// process tree. A trusted file whose own path the loader would split or
+/// expand is not kept either.
 fn reduced_preload(
     name: &std::ffi::OsStr,
     value: &std::ffi::OsStr,
@@ -824,25 +845,25 @@ fn reduced_preload(
     let Some(text) = value.to_str() else {
         return Some(InheritedEnvChange::Remove(name.to_os_string()));
     };
-    let splits_at_white_space = name != "DYLD_INSERT_LIBRARIES";
-    let entries: Vec<&str> = text
-        .split(|c: char| c == ':' || (splits_at_white_space && c.is_whitespace()))
-        .filter(|e| !e.is_empty())
-        .collect();
-    let kept: Vec<&str> = entries
-        .iter()
-        .copied()
-        .filter(|entry| is_trusted_injection(entry, trusted))
-        .collect();
-    if kept.len() == entries.len() {
+    let splits_at_spaces = name != "DYLD_INSERT_LIBRARIES";
+    let separator = |c: char| c == ':' || (splits_at_spaces && c == ' ');
+    let mut kept: Vec<&str> = Vec::new();
+    for entry in text.split(separator).filter(|entry| !entry.is_empty()) {
+        let Some(file) = trusted_injection_file(entry, trusted).and_then(|file| file.to_str())
+        else {
+            continue;
+        };
+        if !file.contains(separator) && !file.contains('$') && !kept.contains(&file) {
+            kept.push(file);
+        }
+    }
+    let reduced = kept.join(":");
+    if reduced == text {
         None
     } else if kept.is_empty() {
         Some(InheritedEnvChange::Remove(name.to_os_string()))
     } else {
-        Some(InheritedEnvChange::Set(
-            name.to_os_string(),
-            kept.join(":").into(),
-        ))
+        Some(InheritedEnvChange::Set(name.to_os_string(), reduced.into()))
     }
 }
 
@@ -912,14 +933,38 @@ pub fn codex_tool_env_include_only() -> Vec<String> {
         .collect()
 }
 
+/// What the Codex configuration overrides among a launch's arguments leave in
+/// Codex's `shell_environment_policy` that the launcher combines with its own
+/// ([`configured_codex_tool_policy`], [`codex_tool_env_policy_args`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfiguredToolPolicy {
+    /// The configured `exclude` patterns, which extend the launcher's.
+    pub exclude: Vec<String>,
+    /// The configured `include_only` patterns, which narrow the launcher's;
+    /// empty when none is configured (Codex then filters nothing by it).
+    pub include_only: Vec<String>,
+}
+
+/// A pattern no variable's name matches, for an `include_only` that must keep
+/// nothing: Codex reads an empty `include_only` as no filter at all, and the
+/// empty pattern matches only an empty name, which no variable has. A name
+/// runs up to the first `=` after the first character of its entry, on Unix
+/// and on Windows alike (Rust's `std::env::vars`), so it is never empty. It
+/// can start with `=` (Windows names its per-drive directories `=C:` and the
+/// like) and even be `=` alone (an entry `==x`), which is why `=` is not this
+/// pattern.
+const NO_VARIABLE_PATTERN: &str = "";
+
 /// The `-c` overrides that set Codex's `shell_environment_policy` to the base
 /// allowlist ([`codex_tool_env_include_only`]) minus `private`, the names the
 /// Codex launcher passes Codex a credential in that the `AH_*` pattern would
 /// otherwise keep (the bearer token of its HTTP-only ChatGPT provider), and
-/// minus `configured`, the `exclude` list configuration gave the policy
-/// ([`configured_codex_tool_exclude`]): the exclusions extend each other.
-/// Codex applies `exclude` before `include_only`, whatever their order on the
-/// command line. `inherit` is left at Codex's
+/// combined with the policy configuration gave Codex
+/// ([`configured_codex_tool_policy`]): the configured `exclude` extends the
+/// launcher's, and a configured `include_only` narrows the launcher's to the
+/// names both keep ([`narrowed_include_only`]). Codex applies `exclude`
+/// before `include_only`, whatever their order on the command line.
+/// `inherit` is left at Codex's
 /// default (`all`) on purpose: Codex puts its own `apply_patch` alias
 /// directory on its `PATH` when it starts (`codex-rs/arg0`), and only an
 /// inherited `PATH` carries it to the commands it runs; `include_only` then
@@ -933,12 +978,21 @@ pub fn codex_tool_env_include_only() -> Vec<String> {
 /// and a write of the whole table replaces the table, so the launcher passes
 /// these again after the configured overrides whenever those write the
 /// policy: configuration can narrow what a command the model runs receives
-/// (`inherit`, `ignore_default_excludes`, more `exclude`), never widen it.
+/// (`inherit`, `ignore_default_excludes`, more `exclude`, a narrower
+/// `include_only`), never widen it.
 #[must_use]
-pub fn codex_tool_env_policy_args(private: &[&str], configured: &[String]) -> [String; 4] {
-    let include_only = codex_tool_env_include_only();
-    let mut exclude: Vec<&str> = Vec::with_capacity(private.len() + configured.len());
-    for name in private.iter().copied().chain(configured.iter().map(String::as_str)) {
+pub fn codex_tool_env_policy_args(
+    private: &[&str],
+    configured: &ConfiguredToolPolicy,
+) -> [String; 4] {
+    let launcher = codex_tool_env_include_only();
+    let include_only = if configured.include_only.is_empty() {
+        launcher
+    } else {
+        narrowed_include_only(&launcher, &configured.include_only)
+    };
+    let mut exclude: Vec<&str> = Vec::with_capacity(private.len() + configured.exclude.len());
+    for name in private.iter().copied().chain(configured.exclude.iter().map(String::as_str)) {
         if !exclude.contains(&name) {
             exclude.push(name);
         }
@@ -957,9 +1011,119 @@ pub fn codex_tool_env_policy_args(private: &[&str], configured: &[String]) -> [S
     ]
 }
 
-/// The `exclude` list Codex's `shell_environment_policy` holds after the
-/// Codex configuration overrides among `args` (`-c X`, `--config X`, `-cX`,
-/// `--config=X`), applied in order as Codex applies them
+/// The patterns of `launcher`, the launcher's `include_only`, narrowed to the
+/// names `configured`, a configured `include_only`, also keeps, as Codex
+/// matches them (`*` any run of characters, `?` any one, compared without
+/// case): one list whose names are the ones both keep, since Codex holds one
+/// `include_only`. A launcher name is kept when a configured pattern matches
+/// it; a launcher prefix pattern (`AH_*`) when a configured pattern matches
+/// every name it does (`*`, `A*`); a configured pattern when every name it
+/// matches is the launcher's (`AH_DEBUG*` under `AH_*`, or a launcher name).
+/// Where the two only overlap in part (`*_TOKEN` against `AH_*`) the overlap
+/// is left out, which narrows further and widens nothing; so is a launcher
+/// pattern with a wildcard anywhere but at its end, unless a configured
+/// pattern spells it or is all `*`. The launcher's patterns are kept as they
+/// are written (its `HTTP_PROXY` and `http_proxy` both), and a configured
+/// pattern one already kept spells, in any case, is not added again. When
+/// nothing is left, the list keeps nothing ([`NO_VARIABLE_PATTERN`]).
+#[must_use]
+pub fn narrowed_include_only(launcher: &[String], configured: &[String]) -> Vec<String> {
+    let is_glob = |pattern: &str| pattern.contains(['*', '?']);
+    // A pattern's leading run of plain characters: every name it matches
+    // starts with the run.
+    let literal_run =
+        |pattern: &str| pattern.split(['*', '?']).next().unwrap_or_default().to_string();
+    // A launcher prefix pattern (`AH_*`) as its prefix (`AH_`).
+    let prefix_of = |pattern: &str| -> Option<String> {
+        pattern.strip_suffix('*').filter(|prefix| !is_glob(*prefix)).map(str::to_string)
+    };
+    let launcher_prefixes: Vec<String> =
+        launcher.iter().filter_map(|pattern| prefix_of(pattern.as_str())).collect();
+    let mut narrowed: Vec<String> = launcher
+        .iter()
+        .filter(|ours| match prefix_of(ours.as_str()) {
+            // Kept whole when a configured pattern is a plain run and a
+            // single `*` that every name with this prefix matches.
+            Some(prefix) => configured.iter().any(|wanted| {
+                let run = literal_run(wanted.as_str());
+                wanted.len() == run.len() + 1
+                    && wanted.ends_with('*')
+                    && starts_with_ignoring_case(&prefix, &run)
+            }),
+            // Matching one pattern against another as if it were a name
+            // only holds for a name: `A?B` "matches" `A*B`, which keeps far
+            // more. Such a pattern is kept only where nothing is narrowed.
+            None if is_glob(ours.as_str()) => configured.iter().any(|wanted| {
+                wanted.eq_ignore_ascii_case(ours)
+                    || (!wanted.is_empty() && wanted.chars().all(|c| c == '*'))
+            }),
+            None => configured.iter().any(|wanted| codex_pattern_matches(wanted, ours)),
+        })
+        .cloned()
+        .collect();
+    for wanted in configured {
+        let within = if is_glob(wanted.as_str()) {
+            let run = literal_run(wanted.as_str());
+            launcher_prefixes.iter().any(|prefix| starts_with_ignoring_case(&run, prefix))
+        } else {
+            launcher.iter().any(|ours| codex_pattern_matches(ours, wanted))
+        };
+        if within && !narrowed.iter().any(|kept| kept.eq_ignore_ascii_case(wanted)) {
+            narrowed.push(wanted.clone());
+        }
+    }
+    if narrowed.is_empty() {
+        narrowed.push(NO_VARIABLE_PATTERN.to_string());
+    }
+    narrowed
+}
+
+/// Whether `text` starts with `prefix`, compared without ASCII case.
+fn starts_with_ignoring_case(text: &str, prefix: &str) -> bool {
+    text.len() >= prefix.len()
+        && text.is_char_boundary(prefix.len())
+        && text[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+/// Whether Codex's `shell_environment_policy` `pattern` matches the variable
+/// `name`: `*` matches any run of characters, `?` any one, and letters match
+/// without case (Codex's `EnvironmentVariablePattern`, a case-insensitive
+/// `wildmatch::WildMatchPattern<'*', '?'>`).
+fn codex_pattern_matches(pattern: &str, name: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let name: Vec<char> = name.chars().collect();
+    let same = |a: char, b: char| a == b || a.to_lowercase().eq(b.to_lowercase());
+    // The iterative glob match: on a mismatch, let the last `*` swallow one
+    // more character of the name and try again from there.
+    let (mut p, mut n) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while n < name.len() {
+        match pattern.get(p) {
+            Some('*') => {
+                star = Some((p, n));
+                p += 1;
+            }
+            Some(&c) if c == '?' || same(c, name[n]) => {
+                p += 1;
+                n += 1;
+            }
+            _ => match star {
+                Some((star_p, star_n)) => {
+                    p = star_p + 1;
+                    n = star_n + 1;
+                    star = Some((star_p, star_n + 1));
+                }
+                None => return false,
+            },
+        }
+    }
+    pattern[p..].iter().all(|c| *c == '*')
+}
+
+/// The `shell_environment_policy` the Codex configuration overrides among
+/// `args` (`-c X`, `--config X`, `-cX`, `--config=X`) leave for the launcher
+/// to combine with its own: its `exclude` and `include_only`, after the
+/// overrides are applied in order as Codex applies them
 /// (`codex-rs/common/src/config_override.rs`): a later write of a key
 /// replaces it, and a write of the whole `shell_environment_policy` table
 /// replaces the table. `None` when no override among `args` writes the policy
@@ -967,9 +1131,9 @@ pub fn codex_tool_env_policy_args(private: &[&str], configured: &[String]) -> [S
 /// A value that is not TOML, which Codex reads as a bare string and then
 /// refuses, contributes nothing.
 #[must_use]
-pub fn configured_codex_tool_exclude(args: &[String]) -> Option<Vec<String>> {
+pub fn configured_codex_tool_policy(args: &[String]) -> Option<ConfiguredToolPolicy> {
     let mut written = false;
-    let mut exclude = Vec::new();
+    let mut policy = ConfiguredToolPolicy::default();
     for text in codex_config_overrides(args) {
         let Some((path, raw)) = text.split_once('=') else {
             continue;
@@ -992,12 +1156,19 @@ pub fn configured_codex_tool_exclude(args: &[String]) -> Option<Vec<String>> {
                 .unwrap_or_default()
         };
         match &path[1..] {
-            [] => exclude = names(value.as_ref().and_then(|table| table.get("exclude"))),
-            ["exclude"] => exclude = names(value.as_ref()),
+            [] => {
+                let table = value.as_ref();
+                policy = ConfiguredToolPolicy {
+                    exclude: names(table.and_then(|table| table.get("exclude"))),
+                    include_only: names(table.and_then(|table| table.get("include_only"))),
+                };
+            }
+            ["exclude"] => policy.exclude = names(value.as_ref()),
+            ["include_only"] => policy.include_only = names(value.as_ref()),
             _ => {}
         }
     }
-    written.then_some(exclude)
+    written.then_some(policy)
 }
 
 /// The values of the Codex configuration overrides among `args`, in order.
@@ -1434,11 +1605,12 @@ mod tests {
         std::fs::canonicalize(path).expect("canonical path")
     }
 
-    /// The libraries Agent Harbor trusts are the ones it resolves itself:
-    /// installed beside the running executable (the package's `lib/`, the
-    /// executable's own directory), in a system library directory, or
-    /// already loaded into this process. A file with a shim's name anywhere
-    /// else, and any library that is not an injection library, is not.
+    /// The libraries Agent Harbor trusts are the ones installed where it
+    /// resolves them itself: beside the running executable (the package's
+    /// `lib/`, the executable's own directory) or in a system library
+    /// directory. A file with a shim's name anywhere else, and any library
+    /// that is not an injection library, is not. (Nor is a library loaded
+    /// into this process: `tests/launch_env_inheritance.rs` loads one.)
     #[test]
     fn trusted_injection_libraries_are_the_ones_agent_harbor_resolves() {
         let root = tempfile::tempdir().expect("temporary directory");
@@ -1449,25 +1621,24 @@ mod tests {
         let beside = touch(&root.join("pkg/bin/libah_sandbox_interpose_shim.so"));
         touch(&root.join("pkg/lib/libjemalloc.so"));
         let system_shim = touch(&root.join("system/lib/libah_command_trace_shim.so"));
-        let loaded = touch(&root.join("session/libah_command_trace_shim.so"));
+        touch(&root.join("session/libah_command_trace_shim.so"));
         touch(&root.join("elsewhere/libah_command_trace_shim.so"));
 
-        let trusted = trusted_injection_libraries_in(
-            Some(&exe),
-            [loaded.clone(), root.join("session/libc.so.6")],
-            [root.join("system/lib").as_path()],
-        );
-        let mut expected = vec![shim, interpose, beside, system_shim, loaded];
+        let trusted =
+            trusted_injection_libraries_in(Some(&exe), [root.join("system/lib").as_path()]);
+        let mut expected = vec![shim, interpose, beside, system_shim];
         expected.sort();
         assert_eq!(trusted, expected);
-        assert!(trusted_injection_libraries_in(None, [], []).is_empty());
+        assert!(trusted_injection_libraries_in(None, []).is_empty());
     }
 
-    /// A preload keeps exactly the entries that name a trusted file: a list
-    /// of only those is left as it is, a mixed one is cut down to them, and
-    /// one with none of them is removed. A library with a shim's file name
-    /// that Agent Harbor did not resolve is foreign, as is a bare name the
-    /// loader would search for.
+    /// A preload keeps exactly the trusted files its entries name: a list of
+    /// only those is left as it is, a mixed one is cut down to them, and one
+    /// with none of them is removed. A library with a shim's file name that
+    /// Agent Harbor did not resolve is foreign, as is a bare name the loader
+    /// would search for. What is kept is the file the loader will read: the
+    /// canonical path, split as the loader splits the list, never an entry
+    /// the loader would read as another path.
     #[test]
     fn a_preload_keeps_only_agent_harbors_own_libraries() {
         let root = tempfile::tempdir().expect("temporary directory");
@@ -1477,7 +1648,7 @@ mod tests {
         let interpose = touch(&root.join("pkg/lib/libagentharborfs_interpose_shim.so"));
         let impostor = touch(&root.join("tmp/x/libah_command_trace_shim.so"));
         let foreign = touch(&root.join("opt/libforeign.so"));
-        let trusted = trusted_injection_libraries_in(Some(&exe), [], []);
+        let trusted = trusted_injection_libraries_in(Some(&exe), []);
         let (ours, interpose, impostor, foreign) = (
             ours.to_str().expect("UTF-8"),
             interpose.to_str().expect("UTF-8"),
@@ -1518,13 +1689,55 @@ mod tests {
             removed(&changes("DYLD_INSERT_LIBRARIES", foreign)),
             ["DYLD_INSERT_LIBRARIES"]
         );
-        // A path that reaches the installed file through a symlink is that file.
+        // Each file once.
+        assert_eq!(
+            changes("LD_PRELOAD", &format!("{ours}:{ours}")),
+            [InheritedEnvChange::Set("LD_PRELOAD".into(), ours.into())]
+        );
+        // ld.so splits only at colons and spaces: a tab joins two paths into
+        // one entry, which names no file, as it does for the loader.
+        assert_eq!(
+            removed(&changes("LD_PRELOAD", &format!("{ours}\t{interpose}"))),
+            ["LD_PRELOAD"]
+        );
         #[cfg(unix)]
         {
+            let symlink = |target: &str, link: &std::path::Path| {
+                std::fs::create_dir_all(link.parent().expect("a parent"))
+                    .expect("create directory");
+                std::os::unix::fs::symlink(target, link).expect("symlink");
+            };
+            // A path that reaches the installed file through a symlink is that
+            // file, and the agent is given the file, not the link, which
+            // could be pointed elsewhere after this check.
             let link = root.join("profile/lib/libah_command_trace_shim.so");
-            std::fs::create_dir_all(link.parent().expect("a parent")).expect("create directory");
-            std::os::unix::fs::symlink(ours, &link).expect("symlink");
-            assert_eq!(changes("LD_PRELOAD", link.to_str().expect("UTF-8")), []);
+            symlink(ours, &link);
+            assert_eq!(
+                changes("LD_PRELOAD", link.to_str().expect("UTF-8")),
+                [InheritedEnvChange::Set("LD_PRELOAD".into(), ours.into())]
+            );
+            // The loader expands `$LIB` (to `lib64`, …): a directory literally
+            // named `$LIB` that leads to the installed file does not make the
+            // entry the loader reads that file.
+            let token_dir = root.join("t/$LIB");
+            symlink(root.join("pkg/lib").to_str().expect("UTF-8"), &token_dir);
+            let token_entry = token_dir.join("libah_command_trace_shim.so");
+            assert!(
+                std::fs::canonicalize(&token_entry)
+                    .is_ok_and(|file| file == std::path::Path::new(ours))
+            );
+            assert_eq!(
+                removed(&changes("LD_PRELOAD", token_entry.to_str().expect("UTF-8"))),
+                ["LD_PRELOAD"]
+            );
+            // A no-break space is not a separator for ld.so: two links to
+            // installed files joined by one are one path for the loader,
+            // here a library of the parent's own.
+            symlink(ours, &root.join("a/d"));
+            symlink(interpose, &root.join("b/x.so"));
+            let joined = format!("{}/a/d\u{a0}{}/b/x.so", root.display(), root.display());
+            touch(std::path::Path::new(&joined));
+            assert_eq!(removed(&changes("LD_PRELOAD", &joined)), ["LD_PRELOAD"]);
         }
 
         // dyld splits only at colons: the bundled shim's path, which has a
@@ -1534,7 +1747,7 @@ mod tests {
             &root.join("Agent Harbor.app/Contents/Resources/cli/libah_command_trace_shim.dylib"),
         );
         let bundled = bundled.to_str().expect("UTF-8");
-        let trusted = trusted_injection_libraries_in(Some(&app_exe), [], []);
+        let trusted = trusted_injection_libraries_in(Some(&app_exe), []);
         let dyld = |value: &str| {
             inherited_env_changes(
                 "claude",
@@ -1558,30 +1771,195 @@ mod tests {
     #[test]
     fn a_configured_codex_exclude_extends_the_launchers() {
         let private = "AH_CODEX_OPENAI_ACCESS_TOKEN";
-        let configured = vec!["FOO".to_string(), private.to_string(), "AWS_*".to_string()];
+        let configured = ConfiguredToolPolicy {
+            exclude: vec!["FOO".to_string(), private.to_string(), "AWS_*".to_string()],
+            include_only: Vec::new(),
+        };
         let [_, _, _, exclude] = codex_tool_env_policy_args(&[private], &configured);
         assert_eq!(
             exclude,
             r#"shell_environment_policy.exclude=["AH_CODEX_OPENAI_ACCESS_TOKEN","FOO","AWS_*"]"#
         );
         // A name that needs TOML escapes survives the round trip.
-        let odd = vec!["A\"B\\C\u{1}D é".to_string()];
-        let [_, _, _, exclude] = codex_tool_env_policy_args(&[], &odd);
+        let odd = "A\"B\\C\u{1}D é".to_string();
+        let configured = ConfiguredToolPolicy {
+            exclude: vec![odd.clone()],
+            include_only: Vec::new(),
+        };
+        let [_, _, _, exclude] = codex_tool_env_policy_args(&[], &configured);
         let (_, value) = exclude.split_once('=').expect("an override");
         let parsed: toml::Table = toml::from_str(&format!("v = {value}")).expect("TOML");
         assert_eq!(
             parsed["v"].as_array().expect("a list")[0].as_str(),
-            Some(odd[0].as_str())
+            Some(odd.as_str())
         );
     }
 
-    /// The `exclude` the configured overrides leave Codex's policy with,
-    /// applied in order as Codex applies them, in every spelling of the flag.
+    /// Codex's glob: `*` any run (an empty one too), `?` any one character,
+    /// letters without case.
     #[test]
-    fn the_configured_codex_exclude_follows_codex_override_order() {
+    fn codex_patterns_match_as_codex_matches_them() {
+        for (pattern, name, expected) in [
+            ("*", "ANYTHING", true),
+            ("*", "", true),
+            ("", "", true),
+            ("", "A", false),
+            ("AH_*", "AH_", true),
+            ("AH_*", "AH", false),
+            ("ah_*", "AH_JWT", true),
+            ("A?C", "abc", true),
+            ("A?C", "AC", false),
+            ("*_TOKEN", "AH_SESSION_TOKEN", true),
+            ("*_TOKEN", "AH_SESSION_TOKENS", false),
+            ("a*b*c", "aXbYc", true),
+            ("a*b*c", "aXbYcZ", false),
+            ("**", "", true),
+            ("PATH", "PATHEXT", false),
+        ] {
+            assert_eq!(
+                codex_pattern_matches(pattern, name),
+                expected,
+                "{pattern} against {name}"
+            );
+        }
+    }
+
+    /// A configured `include_only` narrows the launcher's to the names both
+    /// keep and never widens it: whatever the narrowed list keeps, both
+    /// lists keep.
+    #[test]
+    fn a_configured_codex_include_only_narrows_the_launchers() {
+        let launcher = codex_tool_env_include_only();
+        let strings = |items: &[&str]| -> Vec<String> {
+            items.iter().map(|item| (*item).to_string()).collect()
+        };
+        assert_eq!(
+            narrowed_include_only(&launcher, &strings(&["PATH", "HOME"])),
+            ["PATH", "HOME"]
+        );
+        assert_eq!(narrowed_include_only(&launcher, &strings(&["*"])), launcher);
+        assert_eq!(
+            narrowed_include_only(&launcher, &strings(&["AH_DEBUG*", "FOO", "path"])),
+            ["PATH", "AH_DEBUG*"]
+        );
+        // Nothing in common keeps nothing, which an empty list would not.
+        assert_eq!(
+            narrowed_include_only(&launcher, &strings(&["FOO"])),
+            [NO_VARIABLE_PATTERN]
+        );
+        assert!(!codex_pattern_matches(NO_VARIABLE_PATTERN, "="));
+        // A launcher pattern with a wildcard inside is not read as a name:
+        // `A?B` "matches" the text `A*B`, which keeps `AXXB` too.
+        assert_eq!(
+            narrowed_include_only(&strings(&["A*B"]), &strings(&["A?B"])),
+            [NO_VARIABLE_PATTERN]
+        );
+        assert_eq!(
+            narrowed_include_only(&strings(&["A?C"]), &strings(&["abc"])),
+            ["abc"]
+        );
+        assert_eq!(
+            narrowed_include_only(&strings(&["A?C"]), &strings(&["**"])),
+            ["A?C"]
+        );
+        assert_eq!(
+            narrowed_include_only(&strings(&["A?C"]), &strings(&["a?c"])),
+            ["A?C"]
+        );
+        let keeps = |patterns: &[String], name: &str| {
+            patterns.iter().any(|pattern| codex_pattern_matches(pattern, name))
+        };
+        let names = [
+            "PATH",
+            "HOME",
+            "path",
+            "LC_ALL",
+            "LC_PAPER",
+            "AH_JWT",
+            "AH_SESSION_TOKEN",
+            "AH_DEBUG_PROBE",
+            "AH_CODEX_OPENAI_ACCESS_TOKEN",
+            "AGENTHARBORFS_BRANCH_ID",
+            "OPENAI_API_KEY",
+            "GH_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "FOO",
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "=",
+        ];
+        for configured in [
+            strings(&["PATH", "HOME"]),
+            strings(&["*"]),
+            strings(&["*_TOKEN"]),
+            strings(&["A*", "L?_*"]),
+            strings(&["AH_DEBUG*", "FOO", "path", "LD_*"]),
+            strings(&["FOO"]),
+        ] {
+            let narrowed = narrowed_include_only(&launcher, &configured);
+            assert!(!narrowed.is_empty(), "{configured:?}");
+            for name in names {
+                if keeps(&narrowed, name) {
+                    assert!(
+                        keeps(&launcher, name) && keeps(&configured, name),
+                        "{configured:?} narrowed to {narrowed:?} keeps {name}"
+                    );
+                }
+            }
+        }
+        // Exact names both keep stay.
+        let narrowed = narrowed_include_only(&launcher, &strings(&["*_TOKEN"]));
+        assert!(keeps(&narrowed, "AH_SESSION_TOKEN"), "{narrowed:?}");
+        assert!(!keeps(&narrowed, "GH_TOKEN"), "{narrowed:?}");
+        // The configured policy reaches the overrides the launcher writes.
+        let configured = ConfiguredToolPolicy {
+            exclude: Vec::new(),
+            include_only: strings(&["PATH", "HOME"]),
+        };
+        let [_, include_only, _, _] = codex_tool_env_policy_args(&[], &configured);
+        assert_eq!(
+            include_only,
+            r#"shell_environment_policy.include_only=["PATH","HOME"]"#
+        );
+    }
+
+    /// The `exclude` and `include_only` the configured overrides leave
+    /// Codex's policy with, applied in order as Codex applies them, in every
+    /// spelling of the flag.
+    #[test]
+    fn the_configured_codex_policy_follows_codex_override_order() {
         let args = |items: &[&str]| -> Vec<String> {
             items.iter().map(|item| (*item).to_string()).collect()
         };
+        let configured_codex_tool_exclude =
+            |args: &[String]| configured_codex_tool_policy(args).map(|policy| policy.exclude);
+        let include_only =
+            |args: &[String]| configured_codex_tool_policy(args).map(|policy| policy.include_only);
+        assert_eq!(
+            include_only(&args(&[
+                "-c",
+                "shell_environment_policy.include_only=[\"PATH\"]",
+                "-c",
+                "shell_environment_policy.exclude=[\"A\"]"
+            ])),
+            Some(vec!["PATH".to_string()])
+        );
+        assert_eq!(
+            include_only(&args(&[
+                "-c",
+                "shell_environment_policy.include_only=[\"PATH\"]",
+                "-c",
+                "shell_environment_policy={inherit=\"core\"}"
+            ])),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            include_only(&args(&[
+                "-c",
+                "shell_environment_policy={include_only=[\"HOME\"]}"
+            ])),
+            Some(vec!["HOME".to_string()])
+        );
         assert_eq!(configured_codex_tool_exclude(&[]), None);
         assert_eq!(
             configured_codex_tool_exclude(&args(&["-c", "model=\"o3\"", "--sandbox", "read-only"])),
@@ -1749,7 +2127,8 @@ mod tests {
             assert!(!include_only.iter().any(|p| p == name), "{name}");
         }
         let private = "AH_CODEX_OPENAI_ACCESS_TOKEN";
-        let [flag, policy, exclude_flag, exclude] = codex_tool_env_policy_args(&[private], &[]);
+        let [flag, policy, exclude_flag, exclude] =
+            codex_tool_env_policy_args(&[private], &ConfiguredToolPolicy::default());
         assert_eq!([flag.as_str(), exclude_flag.as_str()], ["-c", "-c"]);
         let toml_list = |entry: &str, expected_path: &str| -> Vec<String> {
             let (path, value) = entry.split_once('=').expect("an override");
