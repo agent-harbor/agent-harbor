@@ -1215,7 +1215,12 @@ platform-provisioned host, and only the platform makes an executor one:
 
 3. **K3**: the executor generates its key and sends a CSR, so the server
    never holds or ships a private key; hardware-backed keys (TPM, cloud KMS)
-   where the host has them; key rotation.
+   where the host has them; key rotation. Under an untrusted hub, the key an
+   executor endorsement names is generated inside the attested boot and bound
+   to its attestation report; until K3 the SVID key the server generates is
+   never that key
+   ([Hub-Trust.md → Key binding](Hub-Trust.md#key-binding), Proposed
+   2026-12-10).
 4. **K4**: the Windows guest runtime; re-measuring an agent with `sudo` on a
    managed executor, and closing the issue. (The exposure report for
    personal, BYO and operator hosts moved forward to K2a: the session-root
