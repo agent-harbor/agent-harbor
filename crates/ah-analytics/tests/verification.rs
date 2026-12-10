@@ -20,7 +20,7 @@ use ah_analytics::pipeline::ingest_session;
 use ah_analytics::processor::{MetricProcessor, SessionContext};
 use ah_analytics::rollup::{ProjectMembership, roll_up, roll_up_activity};
 use ah_analytics::store::{AnalyticsStore, Metric, SamplePoint, Scope};
-use ah_analytics::wait_time::{RequestTiming, decompose, totals};
+use ah_analytics::wait_time::{RequestTiming, decompose, request_totals, totals};
 use ah_analytics::{SessionActivity, reconstruct};
 use ah_hang_diag::progress::ProgressSample;
 use ah_rest_api_contract::{
@@ -575,10 +575,17 @@ fn test_agent_wait_time_from_request_timing() {
     assert_eq!(a.latency_ms, b.latency_ms);
     assert_ne!(da.model_wait_ms, db.model_wait_ms);
 
-    // Totals aggregate across requests.
+    // Request-seconds are the plain sum across requests.
+    let r = request_totals(&[a, b]);
+    assert_eq!(r.proxy_wait_ms, 1000);
+    assert_eq!(r.model_wait_ms, 3000);
+
+    // Wall-clock wait is the union per category. A's model wait spans
+    // [1, 2001) ms; B's proxy recovery [5, 1005) ms and its model wait
+    // [1005, 2005) ms; so the model wait is [1, 2005) ms = 2004 ms.
     let t = totals(&[a, b]);
     assert_eq!(t.proxy_wait_ms, 1000);
-    assert_eq!(t.model_wait_ms, 3000);
+    assert_eq!(t.model_wait_ms, 2004);
 }
 
 // A tiny sanity check that the re-exported `SessionActivity`/`Interval` types

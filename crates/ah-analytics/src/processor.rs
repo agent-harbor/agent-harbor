@@ -220,7 +220,9 @@ impl Derivation for ContextOccupancyDerivation {
                 scope: Scope::Session(ctx.session_id.clone()),
                 metric: Metric::ContextOccupancy,
                 bucket,
-                timestamp: e.timestamp,
+                // `SamplePoint` times are Unix seconds; the event may carry
+                // milliseconds (current producers) or seconds (old builds).
+                timestamp: crate::activity::event_timestamp_ms(e.timestamp) / 1_000,
                 value: occupancy,
             });
         }
@@ -303,6 +305,30 @@ mod tests {
         assert_eq!(sample.bucket, "role=implementation;project=proj-a");
         assert_eq!(sample.value, 0.5);
         assert_eq!(sample.timestamp, 7);
+    }
+
+    #[test]
+    fn context_occupancy_sample_time_is_seconds_for_millisecond_events() {
+        // A turn stamped in milliseconds (current producers) is sampled at the
+        // same Unix second as one stamped in seconds (older builds), so the
+        // heatmap's time buckets do not scatter it a thousand times later.
+        let processor = MetricProcessor::with_default_generic_derivations();
+        let ctx = SessionContext::new("s1");
+        let mut store = AnalyticsStore::new();
+        processor.process(
+            &ctx,
+            &[
+                turn_complete(5, 1, 1_700_000_000_250),
+                turn_complete(5, 1, 1_700_000_000),
+            ],
+            &mut store,
+        );
+        let times: Vec<u64> = store
+            .samples()
+            .filter(|s| s.metric == Metric::ContextOccupancy)
+            .map(|s| s.timestamp)
+            .collect();
+        assert_eq!(times, vec![1_700_000_000, 1_700_000_000]);
     }
 
     #[test]

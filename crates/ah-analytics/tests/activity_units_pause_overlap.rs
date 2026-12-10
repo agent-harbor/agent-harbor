@@ -23,7 +23,7 @@ use ah_analytics::pipeline::ingest_session;
 use ah_analytics::processor::{MetricProcessor, SessionContext};
 use ah_analytics::reconstruct;
 use ah_analytics::store::{AnalyticsStore, Metric, Scope};
-use ah_analytics::wait_time::{RequestTiming, totals};
+use ah_analytics::wait_time::{RequestTiming, request_totals, totals};
 use ah_rest_api_contract::{
     SessionBudgetCircuitBreakerTrippedEvent, SessionDeliverer, SessionEndOutcome, SessionEvent,
 };
@@ -71,7 +71,7 @@ fn budget_tripped(tripped_at_ms: u64) -> SessionEvent {
 // 1. Units
 // ---------------------------------------------------------------------------
 
-/// The probe from `issues/2026-10-12-…`: two lifecycle events one second
+/// The probe from the 2026-10-12 issue record: two lifecycle events one second
 /// apart, stamped in milliseconds, are one second of activity (it was 1000).
 #[test]
 fn millisecond_lifecycle_events_measure_one_second_as_one_second() {
@@ -150,7 +150,7 @@ fn pipeline_writes_correct_metrics_from_millisecond_events() {
 // 2. Budget pause
 // ---------------------------------------------------------------------------
 
-/// The confirmation owed by `issues/2026-11-30-…`: a session that trips its
+/// The confirmation owed by the 2026-11-30 issue record: a session that trips its
 /// budget on Friday 18:00 and is approved on Monday 09:00 spent those 63
 /// hours idle, not working.
 #[test]
@@ -204,6 +204,28 @@ fn budget_pause_released_by_a_system_resume_is_idle() {
     assert_eq!(activity.turn_count(), 2);
 }
 
+/// A cap that trips while the session already waits on a question: the
+/// session went idle at the question, and the approval's resume ends both.
+#[test]
+fn budget_pause_during_a_pending_question_is_idle_from_the_question() {
+    let activity = reconstruct(&[
+        started(T0_MS),
+        awaiting(T0_MS + 10_000),
+        budget_tripped(T0_MS + 15_000),
+        resumed(SessionDeliverer::Human, T0_MS + 30_000),
+        ended(T0_MS + 40_000),
+    ]);
+    assert_eq!(
+        activity.idle,
+        vec![Interval {
+            start: T0_SECS + 10,
+            end: T0_SECS + 30
+        }]
+    );
+    assert_eq!(activity.non_idle_secs(), 20);
+    assert_eq!(activity.turn_count(), 2);
+}
+
 /// A pause still standing when the session ends is treated like a question
 /// never answered: the turn closes at the trip, and the unreleased pause is
 /// not counted as idle time (nor as active time).
@@ -254,7 +276,7 @@ fn model_request(start_secs: u64, latency_secs: u64) -> RequestTiming {
     }
 }
 
-/// The confirmation owed by `issues/2026-11-30-…`: two model requests from
+/// The confirmation owed by the 2026-11-30 issue record: two model requests from
 /// 0 s to 10 s and from 5 s to 15 s are 15 s of model wait, not 20.
 #[test]
 fn overlapping_model_requests_count_their_overlap_once() {
@@ -263,9 +285,20 @@ fn overlapping_model_requests_count_their_overlap_once() {
     assert_eq!(waits.proxy_wait_ms, 0);
 }
 
-/// Control: with a single request the union is the request's own latency.
+/// The plain sum of the same two requests is the separate request-seconds
+/// measure: 20 s.
+#[test]
+fn overlapping_model_requests_are_twenty_request_seconds() {
+    let requests = request_totals(&[model_request(0, 10), model_request(5, 10)]);
+    assert_eq!(requests.model_wait_ms, 20_000);
+    assert_eq!(requests.proxy_wait_ms, 0);
+}
+
+/// Control: with a single request the union is the request's own latency,
+/// and both measures agree.
 #[test]
 fn single_request_wait_is_its_latency() {
-    let waits = totals(&[model_request(0, 10)]);
-    assert_eq!(waits.model_wait_ms, 10_000);
+    let one = [model_request(0, 10)];
+    assert_eq!(totals(&one).model_wait_ms, 10_000);
+    assert_eq!(totals(&one), request_totals(&one));
 }
