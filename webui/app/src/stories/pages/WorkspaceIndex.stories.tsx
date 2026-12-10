@@ -62,9 +62,10 @@ function page(opts: PageOptions) {
       api: { ...standInWorkspaceIndexApi(), ...opts.api },
       navigate,
       menuSections: () => getAppMenuSections(LOCAL_CAPABILITIES),
-      // The crumb names the page's workspace (WSI-47).
+      // The selected workspace is this repository's; the crumb names the
+      // page's workspace, whichever it is (WSI-47, WSIX-AREQ8).
       workspaceSwitcher: createFakeWorkspaceSwitcher({
-        current: STORY_WORKSPACES.find(w => w.id === (opts.workspaceId ?? 'ws-agent-harbor'))!,
+        current: STORY_WORKSPACES.find(w => w.id === 'ws-agent-harbor')!,
       }),
       sidebar: createStandInWorkspaceSidebarServices({
         tree: createFixtureHomeApi(),

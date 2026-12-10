@@ -31,6 +31,11 @@ import { WorkspaceIndexPageView } from '../WorkspaceIndexPageView';
 import { createWorkspaceIndexPageVM } from '../workspace-index-page-vm';
 import type { WorkspaceIndexApi } from '../services';
 import { AGENT_HARBOR_INDEX, standInWorkspaceIndexApi } from '../../../stand-ins/workspace-index';
+import {
+  EMPTY_INDEX_SUMMARY,
+  STORY_WORKSPACES,
+  createFakeWorkspaceSwitcher,
+} from '../../../stand-ins/workspaces';
 import { isWorkspaceIndexTab, type WorkspaceIndexTab } from '../../../viewmodel/workspace-index-vm';
 
 function renderPage(
@@ -317,5 +322,128 @@ describe('workspace index page', () => {
     expect(await screen.findByTestId('workspace-index-loading')).toBeTruthy();
     expect(screen.getByTestId('workspace-index-count').textContent).toBe('');
     expect(screen.queryByText(/or move with j and k/)).toBeNull();
+  });
+});
+
+describe('the crumb of a workspace index page (WSIX-AREQ8, WSI-47)', () => {
+  const [A, B] = [STORY_WORKSPACES[0]!, STORY_WORKSPACES[1]!];
+  /** Each workspace's own live-issue count, so the crumb's counters say whose they are. */
+  const LIVE: Record<string, number> = { [A.id]: 7, [B.id]: 3 };
+  const summaryOf = (id: string) => ({
+    ...EMPTY_INDEX_SUMMARY,
+    workspaceId: id,
+    issues: { ...EMPTY_INDEX_SUMMARY.issues, live: LIVE[id] ?? 0 },
+  });
+
+  /** The page for `pageId` with A selected in the switcher; `pageId` can change (Back). */
+  function renderCrumbPage(
+    initialPage: string,
+    api: WorkspaceIndexApi = standInWorkspaceIndexApi(),
+  ) {
+    const [pageId, setPageId] = createSignal(initialPage);
+    const switches: string[] = [];
+    const switcher = createFakeWorkspaceSwitcher({
+      current: A,
+      loadIndexSummary: async workspace => summaryOf(workspace.id),
+    });
+    const onSwitch = switcher.onSwitch!;
+    render(() => {
+      const vm = createWorkspaceIndexPageVM(
+        {
+          api,
+          navigate: () => {},
+          workspaceSwitcher: {
+            ...switcher,
+            onSwitch: workspace => {
+              switches.push(workspace.id);
+              onSwitch(workspace);
+            },
+          },
+          sidebar: createStandInWorkspaceSidebarServices({
+            tree: createFixtureHomeApi(),
+            navigate: () => {},
+            pollMs: 0,
+          }),
+        },
+        { workspaceId: pageId, tab: () => 'issues', item: () => undefined },
+      );
+      return (
+        <MetaProvider>
+          <WorkspaceIndexPageView vm={vm} />
+        </MetaProvider>
+      );
+    });
+    return { setPageId, switches, selected: () => switcher.current!()!.id };
+  }
+
+  const crumbName = () => screen.getByTestId('workspace-switcher-name').textContent;
+  const crumbIssues = () =>
+    within(screen.getByTestId('workspace-crumb-counters')).getByTestId('workspace-counter-issues');
+  /** The popup's current row: the selected workspace. */
+  const popupCurrent = () => {
+    fireEvent.click(screen.getByTestId('workspace-switcher-trigger'));
+    const row = within(screen.getByTestId('workspace-switcher-popup'))
+      .getAllByRole('button')
+      .find(button => button.getAttribute('aria-current') === 'true');
+    const name = row?.textContent ?? '';
+    fireEvent.click(screen.getByTestId('workspace-switcher-trigger'));
+    return name;
+  };
+
+  it('a_workspace_index_page_names_its_own_workspace_in_the_crumb', async () => {
+    const log = `log: ${writeTestLog(
+      'workspace-index-crumb',
+      [
+        `selected=${A.id}; page=${B.id}, then Back to ${A.id}; then ${B.id} answering 404`,
+        "expected=the crumb names the page's workspace with its counters; the selection stays A",
+      ].join('\n'),
+    )}`;
+    const page = renderCrumbPage(B.id);
+    expect(crumbName(), log).toBe(B.name);
+    expect(screen.getByTestId('workspace-switcher-trigger').getAttribute('aria-label'), log).toBe(
+      `Workspace: ${B.name}`,
+    );
+    await waitFor(() =>
+      expect(crumbIssues().getAttribute('href'), log).toBe(`/workspaces/${B.id}/issues`),
+    );
+    expect(crumbIssues().textContent, log).toContain(String(LIVE[B.id]));
+    // The selection is unchanged: the popup's current row is A, and nothing switched.
+    expect(popupCurrent(), log).toContain(A.name);
+    expect(page.selected(), log).toBe(A.id);
+    expect(page.switches, log).toEqual([]);
+
+    // Back to A's page: A again, its counters.
+    page.setPageId(A.id);
+    expect(crumbName(), log).toBe(A.name);
+    await waitFor(() =>
+      expect(crumbIssues().getAttribute('href'), log).toBe(`/workspaces/${A.id}/issues`),
+    );
+    expect(crumbIssues().textContent, log).toContain(String(LIVE[A.id]));
+    expect(page.selected(), log).toBe(A.id);
+    cleanup();
+
+    // B's index answers 404: the page's unavailable state, the crumb still B's, A still selected.
+    const missing = Object.assign(new Error('Not Found'), { status: 404 });
+    const refused = renderCrumbPage(B.id, {
+      ...standInWorkspaceIndexApi(),
+      listIssues: async () => {
+        throw missing;
+      },
+    });
+    await waitFor(() =>
+      expect(screen.queryByTestId('workspace-index-unavailable'), log).not.toBeNull(),
+    );
+    expect(crumbName(), log).toBe(B.name);
+    expect(refused.selected(), log).toBe(A.id);
+    expect(refused.switches, log).toEqual([]);
+  });
+
+  it("the selected workspace's page names it (control)", async () => {
+    renderCrumbPage(A.id);
+    expect(crumbName()).toBe(A.name);
+    await waitFor(() =>
+      expect(crumbIssues().getAttribute('href')).toBe(`/workspaces/${A.id}/issues`),
+    );
+    expect(popupCurrent()).toContain(A.name);
   });
 });

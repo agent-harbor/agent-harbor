@@ -20,6 +20,7 @@ import type {
   WorkspaceIssue,
   WorkspaceIssueDetail,
   WorkspaceIssueList,
+  Workspace,
 } from '@agent-harbor/rest-client';
 import type { FilterCompletionLanguage } from '@agent-harbor/webui-shared/lib/history-completion';
 
@@ -176,6 +177,18 @@ export function createWorkspaceIndexPageVM(
     }
   };
 
+  const pageWorkspace = createMemo(
+    (): Workspace =>
+      services.workspaceSwitcher?.workspaces?.().find(w => w.id === opts.workspaceId()) ?? {
+        id: opts.workspaceId(),
+        name: opts.workspaceId(),
+        slug: opts.workspaceId(),
+        repoCount: 0,
+        createdAt: '',
+        isDefault: false,
+      },
+  );
+
   const vm = {
     workspaceId: opts.workspaceId,
     tab: opts.tab,
@@ -190,9 +203,13 @@ export function createWorkspaceIndexPageVM(
     /** Asks for the current tab's listing again (after a failed request). */
     retry: () => void (opts.tab() === 'issues' ? refetchIssues() : refetchAreqs()),
     /** The workspace's name, as the switcher knows it (the page's id otherwise). */
-    workspaceName: () =>
-      services.workspaceSwitcher?.workspaces?.().find(w => w.id === opts.workspaceId())?.name ??
-      opts.workspaceId(),
+    workspaceName: () => pageWorkspace().name,
+    /**
+     * The page's workspace, which the crumb names (WSIX-AREQ8): the switcher's
+     * entry for the page's id, else one named by the id (a workspace the
+     * switcher does not list). Opening the page never selects it.
+     */
+    workspace: pageWorkspace,
 
     filter,
     setFilter,

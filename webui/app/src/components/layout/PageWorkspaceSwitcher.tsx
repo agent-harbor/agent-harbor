@@ -9,10 +9,12 @@
  * (`WorkspaceSwitcherServices`); without any it shows the default workspace,
  * named after `fallbackName` when the page knows the workspace's name.
  * The crumb also shows the current workspace's issue and AREQ counters
- * (TOP-60).
+ * (TOP-60). A workspace's own pages name that workspace instead
+ * (`workspace`), leaving the selection as it is (WSIX-AREQ8).
  */
 
 import { Show, type JSX } from 'solid-js';
+import type { Workspace } from '@agent-harbor/rest-client';
 
 import { WorkspaceSwitcher } from './WorkspaceSwitcher';
 import {
@@ -24,6 +26,8 @@ export interface PageWorkspaceSwitcherProps {
   services?: WorkspaceSwitcherServices | undefined;
   /** The workspace's name as the page knows it (the task's workspace). */
   fallbackName?: string | undefined;
+  /** The page's own workspace, named in the crumb though it is not the selected one. */
+  workspace?: Workspace | undefined;
   /** Draws the chevron that leads to the next crumb. */
   separator?: boolean;
 }
@@ -36,6 +40,7 @@ export function PageWorkspaceSwitcher(props: PageWorkspaceSwitcherProps): JSX.El
         compact
         workspaces={resolved().workspaces}
         currentWorkspace={resolved().current}
+        shownWorkspace={props.workspace}
         {...(props.services?.onSwitch ? { onSwitch: props.services.onSwitch } : {})}
         {...(props.services?.templatePicker
           ? { templatePicker: props.services.templatePicker }
@@ -62,6 +67,8 @@ export function PageWorkspaceSwitcher(props: PageWorkspaceSwitcherProps): JSX.El
 
 export interface PageTitleCrumbsProps {
   services?: WorkspaceSwitcherServices | undefined;
+  /** The page's own workspace, when the page is about one (WSIX-AREQ8). */
+  workspace?: Workspace | undefined;
   /** The page's title, the crumb after the workspace (`h1`). */
   title: JSX.Element;
   /** What follows the title (metadata, a link), truncated with it. */
@@ -77,7 +84,7 @@ export function PageTitleCrumbs(props: PageTitleCrumbsProps): JSX.Element {
   return (
     <div class="flex min-w-0 items-center gap-2">
       <div class="flex flex-none items-center gap-1">
-        <PageWorkspaceSwitcher services={props.services} separator />
+        <PageWorkspaceSwitcher services={props.services} workspace={props.workspace} separator />
       </div>
       <h1 class="min-w-0 truncate text-sm font-semibold text-heading">{props.title}</h1>
       {props.children}
