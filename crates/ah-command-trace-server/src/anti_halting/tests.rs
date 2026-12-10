@@ -2444,6 +2444,7 @@ fn process_timeout_monitor_with_deadline(
     let mut monitor = AntiHaltingMonitor::with_engine(
         AntiHaltingConfig::default()
             .with_initial_timeout(deadline)
+            .with_progress_aware(false)
             .with_max_timeout_extensions(0)
             .with_evidence_dir(evidence)
             .with_process_timeouts(process_timeouts),

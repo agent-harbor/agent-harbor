@@ -4310,8 +4310,11 @@ mapped onto the monitor by `AntiHaltingSettings::to_monitor_config`. **Honoured:
   a warning;
 - `[anti_halting.timeouts]`: `base_timeout` is the deadline, but never before
   `min_runtime_before_stuck_check`; `extension_increment` how far a progressing command's
-  deadline moves; `max_extended_timeout` the last deadline it is extended to (the monitor counts
-  the `extension_increment`s in between); `sample_interval` how often a live monitor checks;
+  deadline moves; `max_extended_timeout` the deadline up to which a diagnosis ends early, with an
+  extension, at the first sign of progress (the monitor counts the `extension_increment`s in
+  between, none when it is not past the first deadline), after which each deadline runs the full
+  ladder and a command still progressing is extended again (`AAH-AREQ3`); `sample_interval` how
+  often a live monitor checks;
   `progress_threshold` the progress score at which a command is progressing, `stuck_threshold`
   the score below which it is diagnosed rather than given a short extension, `ewma_alpha` the
   score's smoothing, `stable_stack_samples` the identical stack samples a stable stack needs —

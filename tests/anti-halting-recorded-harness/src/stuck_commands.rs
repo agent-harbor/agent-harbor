@@ -574,12 +574,13 @@ fn shell_words_split(line: &str) -> Vec<String> {
 /// deadline so the ladder starts promptly, L1 diagnostics with a small
 /// budget, and the loop detector at the threshold the run asks for.
 fn write_config(dir: &Path, evidence: &Path, loop_threshold: usize, kind: StuckKind) -> PathBuf {
-    // A command that is **working** must be given its deadline extensions,
-    // or the progress-aware timeout is not being tested at all: with
-    // `max_extended_timeout == base_timeout` the monitor is allowed none and
-    // diagnoses everything still alive at one second, flood included. The
-    // hanging scenarios want the opposite — no extensions, so the ladder
-    // starts at once and the test is short.
+    // A command that is **working** must be given its deadline extensions
+    // at the first sign of progress, or that path of the progress-aware
+    // timeout is not being tested: with `max_extended_timeout ==
+    // base_timeout` no extension fits, and every deadline runs the full
+    // ladder, which still extends a working command (`AAH-AREQ3`) but only
+    // once the whole ladder has run. The hanging scenarios need no
+    // extensions: the ladder starts at one second and concludes them.
     let max_extended = if kind == StuckKind::Floods {
         "60s"
     } else {

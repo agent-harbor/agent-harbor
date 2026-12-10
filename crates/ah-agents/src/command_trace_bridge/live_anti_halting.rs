@@ -6459,6 +6459,7 @@ mod tests {
         let clock = ManualClock::new();
         let config = AntiHaltingConfig::default()
             .with_initial_timeout(Duration::from_millis(5))
+            .with_progress_aware(false)
             .with_max_timeout_extensions(0)
             .with_evidence_dir(evidence.path())
             .with_process_timeouts(
@@ -7413,6 +7414,7 @@ mod tests {
         let evidence = tempfile::tempdir().expect("evidence dir");
         let config = AntiHaltingConfig::default()
             .with_initial_timeout(Duration::from_millis(5))
+            .with_progress_aware(false)
             .with_max_timeout_extensions(0)
             .with_evidence_dir(evidence.path())
             .with_process_timeouts(
@@ -8108,6 +8110,7 @@ mod tests {
         ));
         let config = AntiHaltingConfig::default()
             .with_initial_timeout(Duration::from_millis(5))
+            .with_progress_aware(false)
             .with_max_timeout_extensions(0)
             .with_evidence_dir(repo.path().join(DEFAULT_EVIDENCE_DIR))
             .with_process_timeouts(

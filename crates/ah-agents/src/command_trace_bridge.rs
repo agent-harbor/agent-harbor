@@ -1428,11 +1428,13 @@ mod tests {
         }
 
         /// A monitor configuration that concludes a sleeping command fast:
-        /// a 300 ms deadline, no extensions (so the ladder concludes on the
-        /// first diagnosis), a 2 s diagnostic budget, checks every 50 ms.
+        /// a 300 ms deadline, no progress awareness and no extensions (so
+        /// the ladder concludes on the first diagnosis), a 2 s diagnostic
+        /// budget, checks every 50 ms.
         pub(super) fn fast_config(evidence: &Path) -> AntiHaltingConfig {
             AntiHaltingConfig::default()
                 .with_initial_timeout(Duration::from_millis(300))
+                .with_progress_aware(false)
                 .with_max_timeout_extensions(0)
                 .with_sampling_interval(Duration::from_millis(50))
                 .with_evidence_dir(evidence)
@@ -1897,8 +1899,10 @@ mod tests {
             let socket = sockets.path().join("b.sock");
             let (recorded_tx, mut recorded) = mpsc::unbounded_channel::<RecordedSessionEvent>();
             let (event_tx, _) = broadcast::channel(256);
-            // Progress extends a deadline here (up to 100 times).
+            // Progress extends a deadline here (progress awareness back on,
+            // up to 100 extensions at its first sign).
             let config = fast_config(evidence.path())
+                .with_progress_aware(true)
                 .with_max_timeout_extensions(100)
                 .with_extension_increment(Duration::from_millis(500));
             let setup = LiveAntiHaltingSetup::new(config, "ses_concurrent")
