@@ -15,7 +15,12 @@ bpp-answers-2026-11-21d.md, amended: agent-harbor-cli removed at once):
   `agent-harbor-ai-tools` of its own version;
 - the system dependencies in tiers: tmux and the Electron runtime libraries
   hard, the desktop-automation stack, nodejs and chromium soft (`Recommends`),
-  hard on Arch (nFPM writes no optdepends), and neither in the apk;
+  hard on Arch, and neither in the apk; the other soft dependencies are Arch
+  `optdepends` under their Arch names (every nFPM `recommends:` is one, with
+  nFPM's upstream fix c2b0995; approved by Zahary Karadjov, 2026-12-10);
+- ripgrep is soft in every format: Recommends in the .deb and .rpm, an Arch
+  optdepend, and not declared in the apk, which has no weak dependency;
+  bubblewrap stays hard (approved by Zahary Karadjov, 2026-12-10);
 - chromium is recommended where it is a real package (Debian, Fedora), and
   not on Ubuntu, whose `chromium` is only the unversioned Provides of the
   snap transitional `chromium-browser` (operator decision H3 (a), Zahary
@@ -117,6 +122,11 @@ DESKTOP_STACK = {
     "archlinux": {"sway", "wtype", "grim", "wf-recorder", "ffmpeg", "tesseract", "nodejs", "chromium"},
 }
 
+# The soft dependencies that are not hard on Arch, under their Arch names
+# (checked against archlinux.org's package search on 2026-12-10;
+# libayatana-appindicator replaces the retired libappindicator-gtk3).
+ARCH_OPTDEPENDS = {"xdg-utils", "libsecret", "libnotify", "libayatana-appindicator", "zellij", "xorg-server-xvfb"}
+
 
 def deb_field(package: Path, field: str) -> list[str]:
     """A .deb relation field, one entry per comma-separated item (alternatives kept)."""
@@ -161,10 +171,15 @@ def depends(packager: str, package: Path) -> list[str]:
 
 
 def recommends(packager: str, package: Path) -> list[str]:
+    """The soft dependencies: Recommends, or an Arch package's optdepends
+    (`name: description` or `name`, https://wiki.archlinux.org/title/.PKGINFO).
+    The apk format has none."""
     if packager == "deb":
         return names(deb_field(package, "Recommends"))
     if packager == "rpm":
         return names(rpm_tag(package, "--recommends"))
+    if packager == "archlinux":
+        return names([v.split(":", 1)[0] for k, v in pkginfo(package) if k == "optdepend"])
     return []
 
 
@@ -270,6 +285,23 @@ class PackageRelationsTest(unittest.TestCase):
                          "the .deb must recommend a real chromium, which Ubuntu's snap transitional cannot satisfy")
         # The RPM keeps Fedora's real chromium package, unversioned.
         self.assertIn("chromium", rpm_tag(self.packages[(FULL, "rpm")], "--recommends"))
+
+    def test_the_other_soft_dependencies_are_arch_optdepends_under_arch_names(self) -> None:
+        package = self.packages[(FULL, "archlinux")]
+        self.assertEqual(set(recommends("archlinux", package)), ARCH_OPTDEPENDS)
+        self.assertEqual(ARCH_OPTDEPENDS & set(names(depends("archlinux", package))), set())
+
+    def test_ripgrep_is_soft_in_every_format_and_bubblewrap_hard(self) -> None:
+        for packager in PACKAGERS:
+            package = self.packages[(AI_TOOLS, packager)]
+            hard = set(names(depends(packager, package)))
+            with self.subTest(packager=packager):
+                self.assertIn("bubblewrap", hard)
+                self.assertNotIn("ripgrep", hard, "ripgrep must not be a hard dependency")
+                if packager == "apk":
+                    self.assertEqual(recommends(packager, package), [])
+                else:
+                    self.assertIn("ripgrep", recommends(packager, package))
 
     def test_the_apk_declares_no_gui_library_or_desktop_stack(self) -> None:
         hard = set(names(depends("apk", self.packages[(FULL, "apk")])))
