@@ -36,7 +36,7 @@ import {
   ISSUE_SORTS,
   statusLabel,
   statusTone,
-  truncatedCount,
+  INDEX_FILE_LIMIT_TEXT,
   truncationNotice,
   type AreqSort,
   type IssueSort,
@@ -308,10 +308,7 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
   const issueByName = createMemo(() => new Map(vm.issues().map(i => [i.name, i])));
   const areqById = createMemo(() => new Map(vm.areqs().map(a => [a.id, a])));
   const shown = () => vm.keys().length;
-  const total = () =>
-    vm.tab() === 'issues'
-      ? (vm.issueList()?.items.length ?? 0)
-      : (vm.areqList()?.items.length ?? 0);
+  const total = () => vm.loaded()?.items.length ?? 0;
   const noun = () => (vm.tab() === 'issues' ? 'issue' : 'AREQ');
 
   const listing = (
@@ -348,14 +345,17 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
             </For>
           </div>
           {/* No count while the listing loads or failed (WSI-12): never `0 of 0`.
-              Never truncated: below 1024 px the noun yields, the tab names it. */}
+              Never truncated: below 1024 px the noun yields, the tab names it;
+              a truncated answer's words yield too (`809 of 5,000`), the notice
+              under the toolbar says the rest. */}
           <span
             class="ml-auto flex-none whitespace-nowrap font-mono text-[11px] tabular-nums text-secondary"
             aria-live="polite"
             data-testid="workspace-index-count"
           >
             <Show when={!vm.loading() && !vm.error()}>
-              {/* A truncated answer counts against the index's bound, not the files (WSI-13). */}
+              {/* A truncated answer counts against the index's bound (WSI-13):
+                  `809 of the first 5,000 indexed`. */}
               <Show
                 when={vm.truncated()}
                 fallback={
@@ -365,7 +365,8 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
                   </>
                 }
               >
-                {truncatedCount(shown())}
+                {shown()} of<span class="max-lg:sr-only"> the first</span> {INDEX_FILE_LIMIT_TEXT}
+                <span class="max-lg:sr-only"> indexed</span>
               </Show>
             </Show>
           </span>
@@ -417,13 +418,12 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
       {/*
         The index stopped at its bound (WSI-13): one line under the toolbar,
         on the toolbar's inset, in the notice style (12 px, secondary text
-        at ≥ 4.5:1, WSI-63); the full sentence is the tooltip when it is cut.
+        at ≥ 4.5:1, WSI-63). It wraps rather than clip its clause in a narrow
+        centre. The count's live region already announces the change.
       */}
       <Show when={!vm.loading() && !vm.error() && vm.truncated()}>
         <p
-          class="truncate border-b border-bdr-subtle px-inset-panel py-1.5 text-xs text-secondary"
-          role="status"
-          title={truncationNotice(vm.tab())}
+          class="border-b border-bdr-subtle px-inset-panel py-1.5 text-xs text-secondary"
           data-testid="workspace-index-truncated"
         >
           {truncationNotice(vm.tab())}

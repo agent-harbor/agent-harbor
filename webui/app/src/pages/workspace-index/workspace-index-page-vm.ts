@@ -76,6 +76,9 @@ export function createWorkspaceIndexPageVM(
   const areqsLoaded = (): WorkspaceAreqList | undefined =>
     areqList.error ? undefined : areqList();
   const list = () => (opts.tab() === 'issues' ? issueList : areqList);
+  /** The current tab's loaded answer; absent while it loads the first time or failed. */
+  const loaded = (): WorkspaceIssueList | WorkspaceAreqList | undefined =>
+    opts.tab() === 'issues' ? issuesLoaded() : areqsLoaded();
 
   // The task page's layout: the left sidebar is its task list, the right one
   // its files column, here the selected item's contents (browse-shell-vm.ts).
@@ -186,7 +189,9 @@ export function createWorkspaceIndexPageVM(
      * The current tab's list answer stopped at the index's bound
      * (`truncated`, WSI-13): other files of the workspace are not indexed.
      */
-    truncated: () => (opts.tab() === 'issues' ? issuesLoaded() : areqsLoaded())?.truncated === true,
+    truncated: () => loaded()?.truncated === true,
+    /** The current tab's loaded answer (its `items` are the count's total). */
+    loaded,
     loading: () => list().loading,
     error: () => (list().error ? message(list().error) : null),
     /** Why the listing is missing: the server does not host the checkout, or the request failed. */

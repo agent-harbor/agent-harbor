@@ -251,7 +251,9 @@ describe('workspace index page', () => {
       `${live} of the first 5,000 indexed`,
     );
     const notice = screen.getByTestId('workspace-index-truncated');
-    expect(notice.textContent).toMatch(/other files are not indexed/);
+    expect(notice.textContent).toBe(
+      'Only the first 5,000 issue files are indexed: no filter can find the others.',
+    );
     // Under the toolbar: after the filter box, before the card list.
     const filter = screen.getByTestId('workspace-index-filter');
     const list = screen.getByTestId('workspace-index-list');
@@ -278,8 +280,8 @@ describe('workspace index page', () => {
     expect(screen.getByTestId('workspace-index-count').textContent).toBe(
       `${rows().length} of the first 5,000 indexed`,
     );
-    expect(screen.getByTestId('workspace-index-truncated').textContent).toMatch(
-      /first 5,000 spec files/,
+    expect(screen.getByTestId('workspace-index-truncated').textContent).toBe(
+      'Only the first 5,000 spec files are indexed: no filter can find the others.',
     );
     // The issue list's answer is whole: its tab shows `N of M` and no notice.
     press('[');

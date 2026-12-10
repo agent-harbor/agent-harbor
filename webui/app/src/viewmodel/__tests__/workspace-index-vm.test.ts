@@ -24,8 +24,8 @@ import {
   sortAreqs,
   sortIssues,
   INDEX_FILE_LIMIT,
+  INDEX_FILE_LIMIT_TEXT,
   ISSUE_STATUS_ORDER,
-  truncatedCount,
   truncationNotice,
   workspaceIndexHref,
 } from '../workspace-index-vm';
@@ -93,13 +93,15 @@ describe('workspace index counters (WSIX-AREQ1, 2)', () => {
 });
 
 describe("the index's bound (WSI-13)", () => {
-  it('wsi_13_the_truncated_count_and_notice_name_the_bound', () => {
+  it('wsi_13_the_notice_names_the_bound_and_what_no_filter_finds', () => {
     expect(INDEX_FILE_LIMIT).toBe(5000);
-    expect(truncatedCount(809)).toBe('809 of the first 5,000 indexed');
+    expect(INDEX_FILE_LIMIT_TEXT).toBe('5,000');
     expect(truncationNotice('issues')).toBe(
-      "Only the first 5,000 issue files are indexed; the workspace's other files are not indexed, so no filter can find them.",
+      'Only the first 5,000 issue files are indexed: no filter can find the others.',
     );
-    expect(truncationNotice('areqs')).toMatch(/^Only the first 5,000 spec files are indexed;/);
+    expect(truncationNotice('areqs')).toBe(
+      'Only the first 5,000 spec files are indexed: no filter can find the others.',
+    );
   });
 });
 
