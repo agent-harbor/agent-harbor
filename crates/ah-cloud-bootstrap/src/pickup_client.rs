@@ -19,8 +19,11 @@
 //! 2. Pins the server's TLS leaf certificate to
 //!    `server_tls_pin_sha256` BEFORE sending any headers. The custom
 //!    [`PinnedCertVerifier`] rejects the handshake if the leaf's
-//!    SHA-256 thumbprint does not match — `Authorization: Bearer` is
-//!    therefore never written on a mismatched connection.
+//!    SHA-256 thumbprint does not match, or if the peer's handshake
+//!    signature does not verify against that leaf's public key (the
+//!    leaf is public; only its private key authenticates the server) —
+//!    `Authorization: Bearer` is therefore never written on a
+//!    mismatched connection.
 //! 3. POSTs to `pickup_url` with the bearer token; the AH server
 //!    responds with the full [`BootstrapPayload`] JSON document on
 //!    success.
@@ -38,6 +41,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use rustls::DigitallySignedStruct;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -126,21 +130,38 @@ impl PickupError {
 }
 
 /// rustls server-certificate verifier that accepts ONLY a leaf cert
-/// whose SHA-256 thumbprint matches `pin`.
+/// whose SHA-256 thumbprint matches `pin`, presented by a peer that
+/// proves possession of that cert's private key.
 ///
 /// The verifier intentionally skips all webpki / hostname / time
 /// checks — second-stage pickup ships its own TLS pin and the cloud-
 /// staged AH server may legitimately present a self-signed cert. The
 /// SHA-256 thumbprint is the sole trust anchor.
+///
+/// The leaf certificate itself is public, so the pin alone proves
+/// nothing: the handshake signatures (TLS 1.2 `ServerKeyExchange`, TLS
+/// 1.3 `CertificateVerify`) are verified against the pinned leaf's
+/// public key, so a peer replaying the genuine certificate with its own
+/// key pair is refused before the bearer token is sent
+/// (`Cloud-VM-Bootstrap-Wire.md` §2, §5 Stage 2). See
+/// <https://www.rfc-editor.org/rfc/rfc8446#section-4.4.3> and
+/// <https://www.rfc-editor.org/rfc/rfc5246#section-7.4.3>.
 #[derive(Debug)]
 struct PinnedCertVerifier {
     /// SHA-256 of the expected leaf cert DER, 32 bytes.
     pin: [u8; 32],
+    /// Supplies the signature algorithms the handshake signatures are
+    /// verified with.
+    provider: Arc<CryptoProvider>,
 }
 
 impl PinnedCertVerifier {
-    fn new(pin: [u8; 32]) -> Arc<Self> {
-        Arc::new(Self { pin })
+    fn new(pin: [u8; 32], provider: Arc<CryptoProvider>) -> Arc<Self> {
+        Arc::new(Self { pin, provider })
+    }
+
+    fn algorithms(&self) -> &WebPkiSupportedAlgorithms {
+        &self.provider.signature_verification_algorithms
     }
 }
 
@@ -164,37 +185,27 @@ impl ServerCertVerifier for PinnedCertVerifier {
 
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        // `cert` is the leaf `verify_server_cert` already matched
+        // against the pin; this proves the peer holds its key.
+        rustls::crypto::verify_tls12_signature(message, cert, dss, self.algorithms())
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls13_signature(message, cert, dss, self.algorithms())
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        use rustls::SignatureScheme::*;
-        vec![
-            RSA_PKCS1_SHA256,
-            RSA_PKCS1_SHA384,
-            RSA_PKCS1_SHA512,
-            ECDSA_NISTP256_SHA256,
-            ECDSA_NISTP384_SHA384,
-            ECDSA_NISTP521_SHA512,
-            RSA_PSS_SHA256,
-            RSA_PSS_SHA384,
-            RSA_PSS_SHA512,
-            ED25519,
-            ED448,
-        ]
+        // Offer only the schemes the two methods above can verify.
+        self.algorithms().supported_schemes()
     }
 }
 
@@ -281,7 +292,10 @@ fn build_pinned_client(pin: [u8; 32]) -> Result<reqwest::Client, PickupError> {
 
     let tls = rustls::ClientConfig::builder()
         .dangerous()
-        .with_custom_certificate_verifier(PinnedCertVerifier::new(pin))
+        .with_custom_certificate_verifier(PinnedCertVerifier::new(
+            pin,
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        ))
         .with_no_client_auth();
 
     reqwest::Client::builder()
