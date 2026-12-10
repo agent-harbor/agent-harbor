@@ -165,11 +165,13 @@ pass "all linked iterative-planning templates exist on disk"
 # operating principle headed "A failed sub-agent ...", and Phase F carries
 # the incomplete-session report; Phases C and E carry the not-clean rule
 # where the rounds run, and the Iteration log section lists the failure
-# among its entries. Markdown wraps sentences across lines, so
-# each section is flattened to one lower-case line with single spaces
-# before its phrases are matched.
+# among its entries. specs/Iterative-Planning.md § "Sub-agent failures"
+# states the retry cap and the N-mode rule the prompt follows. Markdown
+# wraps sentences across lines, so each section is flattened to one
+# lower-case line with single spaces before its phrases are matched.
 
 OUTER_AGENT="${ITER_DIR}/outer-agent.md"
+ITER_SPEC="${SPECS_PUBLIC}/Iterative-Planning.md"
 
 # Print the lines of the section of markdown file $1 whose heading line
 # matches the extended regex $2, up to (not including) the next heading.
@@ -189,9 +191,10 @@ flatten() {
 # Print one line per R5 requirement that outer-agent prompt file $1 does
 # not state; print nothing when it states them all.
 sub_agent_failure_gaps() {
-  local principle phase_c phase_e phase_f log phrase
+  local principle phase_c phase_d phase_e phase_f log phrase
   principle="$(md_section "$1" '^### [0-9]+[.] A failed sub-agent' | flatten)"
   phase_c="$(md_section "$1" '^### Phase C' | flatten)"
+  phase_d="$(md_section "$1" '^### Phase D' | flatten)"
   phase_e="$(md_section "$1" '^### Phase E' | flatten)"
   phase_f="$(md_section "$1" '^### Phase F' | flatten)"
   log="$(md_section "$1" '^## Iteration log' | flatten)"
@@ -200,7 +203,10 @@ sub_agent_failure_gaps() {
     return 0
   fi
   for phrase in \
-    'retry the failed dispatch' \
+    'retry the failed dispatch once, so two attempts in all' \
+    'if neither reviewer of a round survives its retry, stop and report the session as incomplete in phase f' \
+    'in `<n>` mode, a round with a failed reviewer is not one of the n iterations' \
+    'dispatch that round again as the same round' \
     "continue with the surviving reviewer's report" \
     'record the failure in the iteration log' \
     'never count a review round with a failed reviewer as a clean round' \
@@ -211,6 +217,8 @@ sub_agent_failure_gaps() {
   done
   [[ "${phase_c}" == *'a round with a failed reviewer is not a clean round'* ]] ||
     echo "Phase C does not say a round with a failed reviewer is not clean"
+  [[ "${phase_d}" == *'in `<n>` mode, a round with a failed reviewer does not increment it'* ]] ||
+    echo "Phase D does not keep a round with a failed reviewer out of the N count"
   [[ "${phase_e}" == *'a final review with a failed reviewer has not confirmed the file'* ]] ||
     echo "Phase E does not say a final review with a failed reviewer has not confirmed the file"
   [[ "${phase_e}" == *'whatever the surviving reviewer reported: record that in the "known issues" section'* ]] ||
@@ -223,6 +231,30 @@ sub_agent_failure_gaps() {
     echo "Phase F does not name rounds that were not clean because a reviewer failed"
 }
 
+# Print one line per sub-agent-failure rule that spec file $1 does not
+# state in its "Sub-agent failures" section; print nothing when it states
+# them all.
+spec_sub_agent_failure_gaps() {
+  local section phrase
+  section="$(md_section "$1" '^## Sub-agent failures' | flatten)"
+  if [[ -z "${section}" ]]; then
+    echo "no section headed 'Sub-agent failures'"
+    return 0
+  fi
+  for phrase in \
+    'one retry per failed dispatch, two attempts in all' \
+    "continues with the surviving reviewer's report" \
+    'records the failure in the iteration log' \
+    'a round with a failed reviewer is never a clean round' \
+    'in `n` mode, a round with a failed reviewer is not one of the n review-and-fix cycles' \
+    'dispatches that round again as the same round' \
+    'if no reviewer of a round survives its retry' \
+    'reports the session as incomplete'; do
+    [[ "${section}" == *"${phrase}"* ]] ||
+      echo "Sub-agent failures section does not say: ${phrase}"
+  done
+}
+
 # The IP-M15 Verification entry names this function (a shell pointer,
 # ah-lib/specs/Milestones-Files.md § Verification Pointer Forms).
 verify_outer_agent_prompt_covers_sub_agent_failure() {
@@ -233,6 +265,13 @@ verify_outer_agent_prompt_covers_sub_agent_failure() {
     fail "outer-agent.md does not cover a failed sub-agent (R5):
 ${gaps}"
   pass "outer-agent.md tells the agent how to handle a failed sub-agent (R5)"
+
+  [[ -f "${ITER_SPEC}" ]] || fail "missing file: ${ITER_SPEC}"
+  gaps="$(spec_sub_agent_failure_gaps "${ITER_SPEC}")"
+  [[ -z "${gaps}" ]] ||
+    fail "Iterative-Planning.md does not state the sub-agent failure rules:
+${gaps}"
+  pass "Iterative-Planning.md states the retry cap and the N-mode rule for a failed sub-agent"
 
   # Controls: the check must fail on the prompt without the principle, and
   # on the prompt without the sentence that a round with a failed reviewer
@@ -257,6 +296,24 @@ ${gaps}"
   [[ "${gaps}" == *'failed reviewer as a clean round'* ]] ||
     fail "control: the R5 check passes on outer-agent.md without its not-clean sentence"
   pass "control: the R5 check fails on outer-agent.md without its not-clean sentence"
+
+  perl -0pe 's/in\s+`<N>`\s+mode,\s+a\s+round\s+with\s+a\s+failed\s+reviewer\s+is\s+not\s+one\s+of\s+the\s+N\s+iterations//gi' \
+    "${OUTER_AGENT}" >"${CONTROL_DIR}/without-n-rule.md"
+  cmp -s "${OUTER_AGENT}" "${CONTROL_DIR}/without-n-rule.md" &&
+    fail "control: outer-agent.md has no N-mode sentence to remove"
+  gaps="$(sub_agent_failure_gaps "${CONTROL_DIR}/without-n-rule.md")"
+  [[ "${gaps}" == *'not one of the n iterations'* ]] ||
+    fail "control: the R5 check passes on outer-agent.md without its N-mode sentence"
+  pass "control: the R5 check fails on outer-agent.md without its N-mode sentence"
+
+  awk '
+    /^#+ / { skip = ($0 ~ /^## Sub-agent failures/) }
+    !skip { print }
+  ' "${ITER_SPEC}" >"${CONTROL_DIR}/spec-without-section.md"
+  gaps="$(spec_sub_agent_failure_gaps "${CONTROL_DIR}/spec-without-section.md")"
+  [[ -n "${gaps}" ]] ||
+    fail "control: the spec check passes on Iterative-Planning.md without its Sub-agent failures section"
+  pass "control: the spec check fails on Iterative-Planning.md without its Sub-agent failures section"
 }
 
 verify_outer_agent_prompt_covers_sub_agent_failure

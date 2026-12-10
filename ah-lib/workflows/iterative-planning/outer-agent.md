@@ -121,12 +121,13 @@ drops, the credentials expire mid-session, or the sub-agent ends without
 returning a report. A failure is yours to handle; do not abort the session
 on the first one, and do not carry on as if it had not happened.
 
-- Retry the failed dispatch; a transient failure often clears on
-  another attempt. If a reviewer in Phase C or Phase E still fails,
-  continue with the surviving reviewer's report: verify and apply its
-  findings as usual.
+- Retry the failed dispatch once, so two attempts in all; a transient
+  failure often clears on the second. If a reviewer in Phase C or Phase E
+  still fails, continue with the surviving reviewer's report: verify and
+  apply its findings as usual. If neither reviewer of a round survives its
+  retry, stop and report the session as incomplete in Phase F.
 - Record the failure in the iteration log: which sub-agent, in which
-  phase, what failed, how many times you retried, and how you continued.
+  phase, what failed, whether the retry failed too, and how you continued.
 - Never count a review round with a failed reviewer as a clean round. A
   reviewer that did not report has not agreed that the file is clean, so
   such a round cannot end the loop as a clean round and cannot confirm the
@@ -135,8 +136,12 @@ on the first one, and do not carry on as if it had not happened.
   bullet (further iteration would not improve the artifact) and record in
   the "Known issues" section that review did not complete with both
   reviewers.
+- In `<N>` mode, a round with a failed reviewer is not one of the N
+  iterations, because it did not deliver a full review: after applying the
+  surviving reviewer's findings, dispatch that round again as the same
+  round.
 - If Phase A's discovery or Phase B's draft does not complete (for
-  discovery, even after retrying its dispatch), the plan is not done:
+  discovery, even after its retry), the plan is not done:
   report the session as incomplete in Phase F, and do not present the
   milestone file as a finished plan.
 
@@ -242,6 +247,8 @@ Synthesise both reports. For each finding:
    reflect the current state.
 
 After applying fixes, increment the iteration counter and return to Phase C.
+In `<N>` mode, a round with a failed reviewer does not increment it
+(principle 7).
 
 ### Phase E — Final review (runs once at the end of modes `auto` and `<N>`)
 

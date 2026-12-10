@@ -249,6 +249,31 @@ Anything outside the happy path (the agent aborts mid-session, the
 produced milestone is incomplete, the lint pass fails) is the user's
 to inspect via the usual task-status surfaces.
 
+## Sub-agent failures
+
+Inside a generation session, the planning agent dispatches discovery and
+reviewer sub-agents. One can fail: the provider returns an error, the
+network drops, the credentials expire, or the sub-agent ends without a
+report. Such a failure is the agent's to handle, as the outer-agent prompt
+instructs; a failure to start the planning task itself is exit code `3`
+([Exit codes](#exit-codes)). The rules
+([Iterative-Planning-Risks.md](Iterative-Planning-Risks.md) R5):
+
+- The agent makes one retry per failed dispatch, two attempts in all.
+- A reviewer that fails its retry leaves the round to the other reviewer:
+  the agent continues with the surviving reviewer's report and records the
+  failure in the iteration log. A round with a failed reviewer is never a
+  clean round, and a final review with a failed reviewer has not confirmed
+  the file.
+- In `N` mode, a round with a failed reviewer is not one of the N
+  review-and-fix cycles, since it delivered less than a full review: the
+  agent applies the surviving reviewer's findings and dispatches that round
+  again as the same round.
+- If no reviewer of a round survives its retry, or discovery fails its
+  retry, or the draft does not complete, the agent stops and reports the
+  session as incomplete in its final summary, without presenting the
+  milestone file as a finished plan.
+
 ## Behaviour notes
 
 - **Idempotency**: re-running `ah plan` with the same goal and the same
