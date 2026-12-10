@@ -1,0 +1,43 @@
+#+TITLE: A scheduled run cancelled while its dispatch fails still records Failed as the schedule's last run state
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 77812d49b (read while fixing 2026-11-13-a-scheduled-run-ended-by-a-cancel-still-records-its-tasks-failed-as-the-schedules-last-run-state)
+  :area: crates/ah-scheduled-tasks-runtime/src/runner.rs (Runner::dispatch_claimed_run, Runner::fail_run)
+  :END:
+
+* Observed
+
+  =dispatch_claimed_run= claims a =Pending= run (=Running=), then either
+  fails to read its override (=with_run_extras=) or gets an error from
+  =FireDispatcher::dispatch=. Both arms call =fail_run= and then return
+  =RunState::Failed= unconditionally. =fail_run= now returns whether it
+  ended the run (=false= when a =Replace=, a =cancel-run= or the timeout
+  watcher ended it first, or when the =Failed= state could not be written),
+  but these two arms ignore it.
+
+  Their callers record the returned state on the task:
+  =process_due_row= and =dispatch_pending_runs= pass it to =record_fire=,
+  which writes =last_run_state=. A run cancelled or replaced while its
+  dispatch ran, whose dispatch then failed, keeps =Cancelled= / =Replaced=
+  on its own row while the schedule reads =Failed=. The successful arm
+  already handles this: when =record_run_dispatch= returns =Ok(false)= it
+  reads the run's state back (=read_run_state=) and returns that.
+
+* Expected
+
+  The schedule's last run state is the state its last run recorded
+  (specs/Scheduled-Tasks.md, =last_run_state=: "State of the most recent
+  run"); the first terminal state wins (=finish_running_run=).
+
+* Fix
+
+  In both failing arms of =dispatch_claimed_run=, return =RunState::Failed=
+  only when =fail_run= returned =true=; otherwise return the run's stored
+  state, as the =Ok(false)= arm of the dispatch does. Regression test in
+  crates/ah-scheduled-tasks-runtime/tests/scheduler_defects_integration.rs:
+  a dispatcher whose =dispatch= cancels the run (as =cancel_run= does)
+  and then returns an error; expect the run =Cancelled=, no
+  =ScheduledTaskFailed=, and =last_run_state= not =Failed=.
