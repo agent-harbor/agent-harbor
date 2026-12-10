@@ -1,0 +1,53 @@
+#+TITLE: ah browser doctor starts a second Electron on the profile of a live durable instance
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (code reading; not run). The cited paths are unchanged at 644311274d.
+  :area: =crates/ah-cli/src/browser.rs= (=DoctorArgs::run_report_with_canary_mode=, =check_profile_canary=, =run_electron_session_open_canary=), =electron-app/src/main/index.ts= (=clearStaleDevToolsActivePort=)
+  :spec: specs/Browser-Automation/Browser-Command.md § Instance Lifecycle, § The durable host and its page, § =ah browser doctor=
+  :kind: DIFFERS
+  :severity: medium (a "read-only" health check can disturb the instance an agent or person is using)
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-browsers
+  :END:
+
+* Expected
+
+  =specs/Browser-Automation/Browser-Command.md:111@e6e2e741a2=, § Instance Lifecycle, table row
+  "Concurrency rule": "*One alive instance per profile.* Chromium does not allow two processes to
+  share a user-data-dir [...]".
+
+  =Browser-Command.md:127@e6e2e741a2=, § The durable host and its page: "A command that cannot
+  reach the host fails; it never starts a second Electron on the profile, which could not see the
+  instance's page."
+
+  =Browser-Command.md:216@e6e2e741a2=, § =ah browser doctor=: "A read-only health check."
+
+* Observed
+
+  =DoctorArgs::run_report_with_canary_mode= (=crates/ah-cli/src/browser.rs:1065-1087@e6e2e741a2=, call at :1087, =resolve_target_instance= at :4125)
+  resolves the target instance with =resolve_target_instance= (so a live durable instance created
+  by =ah browser instance new= is picked by =--instance=, =AH_BROWSER_INSTANCE= or default
+  resolution) and then always runs =check_profile_canary= on that instance's profile (:1125). In
+  Electron mode, =run_electron_session_open_canary= (:4526-4553) spawns a fresh
+  =ElectronRpcClient= on the same =profile_root= and opens a session there; it never sends the
+  canary to the durable host. Electron's automation start-up deletes the profile's
+  =DevToolsActivePort= unconditionally (=clearStaleDevToolsActivePort=,
+  =electron-app/src/main/index.ts:231-242@e6e2e741a2=, called at :317-322).
+
+  The only guard is the comment on the =--new= branch (:1073-1074, "its instance must not hold one
+  open"), which creates a non-durable instance; nothing refuses or redirects the canary when the
+  resolved instance is durable and alive.
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor. Platform: Linux with the Electron host.
+  - =ah browser instance new --profile p --name keep=; =ah browser run-script --instance keep=
+    navigates to a fixture page; then =AH_BROWSER_INSTANCE=keep ah browser doctor=; then
+    =ah browser eval --instance keep 'location.href'=.
+  - Expected by the spec: doctor checks the instance through its host (or refuses), and the last
+    command still sees the fixture page. Expected today: a second Electron process runs on
+    =<profile>/browsers/chromium= during doctor (observe with =pgrep -f -- --profile-path=), and
+    the instance's state files are disturbed.
+  - Test home: =crates/ah-cli/tests/browser_durable_instance.rs=.

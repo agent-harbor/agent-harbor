@@ -1,0 +1,44 @@
+#+TITLE: ah browser --service does not pre-navigate to the service's entry URL
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (code reading; not run). The cited paths are unchanged at 644311274d.
+  :area: =crates/ah-cli/src/browser.rs= (=resolve_profile_seed=, =service_entry_url=, =prepare_browser_script=, =no_current_page_message=)
+  :spec: specs/Browser-Automation/Browser-Command.md § Subcommands › Common flags (=--service=)
+  :kind: DIFFERS
+  :severity: low-medium (the documented shortcut fails for the convenience commands and leaves scripts on =about:blank=)
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-browsers
+  :END:
+
+* Expected
+
+  =specs/Browser-Automation/Browser-Command.md:205@e6e2e741a2=, § Common flags, row =--service <SVC>=:
+  "Optional shortcut. [...] When set, the CLI resolves a profile that owns the canonical host for
+  that service, pre-navigates to its entry URL, and uses the service's preferred wait condition.
+  Fully overridden by an explicit =--url=."
+
+* Observed
+
+  =--service= is used for three things only: choosing the profile (=resolve_profile_seed=,
+  =crates/ah-cli/src/browser.rs:3626-3645@e6e2e741a2=, via =service_entry_url= :4615), the
+  doctor's reachability check (:4569-4613), and, for =run-script=, prepending the usage helper
+  runtime (=prepare_browser_script=, :3081-3104, called at :1227), which navigates only when one of
+  its helpers is called. No path navigates to the entry URL before the command runs and no
+  per-service wait condition exists.
+
+  So =ah browser screenshot --service claude --output x.png= (no =--url=) on a per-command instance
+  fails with "Pass --url, or create one with =ah browser instance new= [...]"
+  (=no_current_page_message=, :2455-2467), and a =run-script --service claude= script starts on
+  =about:blank=.
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor. Platform: Linux with the Electron host; point the service at a
+    loopback fixture with =AH_BROWSER_USAGE_BASE_URL= or a test override of =service_entry_url=.
+  - =ah browser run-script --service claude= with script =return location.href;=.
+    Expected by the spec: the entry URL. Expected today: =about:blank=.
+  - =ah browser screenshot --service claude --output x.png=: expected a PNG of the entry page;
+    today exit 1, "Pass --url".
+  - Test home: =crates/ah-cli/tests/browser_instance.rs=.

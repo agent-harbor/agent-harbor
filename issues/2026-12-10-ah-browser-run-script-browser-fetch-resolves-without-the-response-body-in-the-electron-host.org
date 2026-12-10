@@ -1,0 +1,59 @@
+#+TITLE: ah browser run-script: browser.fetch resolves without the response body in the Electron host
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (code reading; not run). The cited paths are unchanged at 644311274d.
+  :area: =crates/ah-cli/src/browser.rs= (=RunScriptArgs::run=, =BrowserScriptOptions=), =electron-app/src/main/automation-rpc.ts= (=createBrowserGlobal=), =electron-app/src/main/browser-automation/page-fetch.ts= (=pageFetchScript=)
+  :spec: specs/Browser-Automation/Browser-Command.md § The injected =browser= global
+  :kind: DIFFERS
+  :severity: medium (the documented way for a script to read a same-origin API answer returns nothing)
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-browsers
+  :END:
+
+* Expected
+
+  =specs/Browser-Automation/Browser-Command.md:346-350@e6e2e741a2=, § The injected =browser= global:
+
+  #+begin_src typescript
+  /** `fetch` from the page context, so cookies and same-origin policy match the loaded page. */
+  fetch(
+    url: string,
+    init?: RequestInit,
+  ): Promise<{ status: number; headers: Record<string, string>; body: string }>;
+  #+end_src
+
+  No sentence of the spec makes =body= conditional on a flag; =--include-body= is a flag of
+  =ah browser network= (=Browser-Command.md:284@e6e2e741a2=), not of =run-script=.
+
+* Observed
+
+  - =pageFetchScript(url, request, includeBody)= adds =body= only when =includeBody= is true
+    (=electron-app/src/main/browser-automation/page-fetch.ts:217-233@e6e2e741a2=).
+  - =createBrowserGlobal= passes =request.options?.includeBody === true=
+    (=electron-app/src/main/automation-rpc.ts:3214@e6e2e741a2=), used by the =fetch= method at
+    :4091.
+  - =RunScriptArgs::run= builds =BrowserScriptOptions::default()=
+    (=crates/ah-cli/src/browser.rs:1202@e6e2e741a2=), whose =include_body= is =false=
+    (=impl Default for BrowserScriptOptions=, :2145-2150), sent as ="includeBody"= by
+    =script_options_json= (:2010-2014). =run-script= has no flag that sets it; only =network=
+    (=include_body=, :776-778, used at :1793-1795) and the durable-instance request (:1305-1307)
+    carry one.
+
+  So in production (the Electron host) =await browser.fetch(url)= resolves to
+  ={status, headers}= and =.body= is =undefined=. The two test backends always return the body
+  (=crates/ah-cli/src/browser_local_runtime.js:530-533@e6e2e741a2=,
+  =crates/ah-cli/src/browser_playwright_runtime.js:254-256@e6e2e741a2=), which hides the gap from
+  the e2e tests that use them; the Electron-backed tests that call =browser.fetch= read only
+  =.status= (for example =crates/ah-cli/tests/browser_handoff.rs:2383-2384@e6e2e741a2=).
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor. Entry point: =ah browser run-script= with the real Electron host
+    (no =AH_BROWSER_SCRIPT_BACKEND=). Platform: Linux (and macOS).
+  - Serve a loopback fixture with =/page= (HTML) and =/api= (JSON ={"ok":true}=); script:
+    =await browser.goto(SITE + '/page'); return (await browser.fetch(SITE + '/api')).body;=
+  - Expected by the spec: =result.payload == '{"ok":true}'=. Expected today: =null= (the property
+    is missing).
+  - Test home: =crates/ah-cli/tests/browser_instance.rs= (Electron-backed e2e).

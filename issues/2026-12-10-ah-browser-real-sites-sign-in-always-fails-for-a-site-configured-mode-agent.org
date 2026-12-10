@@ -1,0 +1,53 @@
+#+TITLE: ah browser real-sites sign-in always fails for a site configured mode = "agent"
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (code reading; not run). The cited paths are unchanged at 644311274d.
+  :area: =crates/ah-cli/src/browser_real_sites.rs= (=sign_in_widened_site=, the sign-in subcommand), =crates/ah-cli/src/browser.rs= (=script_options_json=), =electron-app/src/main/browser-automation/site-modes.ts= (=personSignInSitePolicy=)
+  :spec: specs/Browser-Automation/Browser-Command.md § The real-site suite (suite file, Consoles)
+  :kind: DIFFERS
+  :severity: low-medium (a valid suite configuration cannot be signed in; the error names a cause the operator did not configure)
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-browsers
+  :END:
+
+* Expected
+
+  =specs/Browser-Automation/Browser-Command.md:1092@e6e2e741a2=, § The real-site suite, the
+  suite file: =mode = "read-only"   # read-only | agent: the site's profile mode=, and
+  :1101: =# sign_in_url = "https://shop.example/login"   # for `sign-in` only (a console)=. Both
+  modes are valid for any site, consoles included.
+
+  =Browser-Command.md:1161-1166@e6e2e741a2=: "The operator signs the site's suite profile
+  =real-sites-<id>= in once with =ah browser real-sites sign-in --site <id>=: it loads the site's
+  =sign_in_url= (a GET) and hands the page to the person with =ah.requestHumanAttention= [...]".
+  The widening that follows (:1167-1169) is described for a =read-only= entry; an =agent= site
+  needs none.
+
+* Observed
+
+  The sign-in always asks the Electron host to widen the site: =sign_in_widened_site= returns
+  =plan.site= whatever the mode (=crates/ah-cli/src/browser_real_sites.rs:1982-1984@e6e2e741a2=,
+  used at :2068), and =script_options_json= always sends =personSignIn: {site}= when it is set
+  (=crates/ah-cli/src/browser.rs:2019-2021@e6e2e741a2=). =personSignInSitePolicy= throws unless the
+  site's rule is =read-only= ("an =agent= site (nothing to widen) [is] refused",
+  =electron-app/src/main/browser-automation/site-modes.ts:420-441@e6e2e741a2=), and the host turns
+  that into an =InvalidParams= error before the page loads. No check in the sign-in subcommand
+  (:2030-2058) looks at =plan='s mode first. A console configured =mode = "agent"= with a
+  =sign_in_url= therefore fails every sign-in with "personSignIn.site '<site>' is not a read-only
+  site of this profile's site modes". The tests exercise only read-only consoles.
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor. Platform: Linux with the Electron host.
+  - Take the console fixture of the existing sign-in test in =crates/ah-cli/tests/browser_handoff.rs=
+    and set its site's =mode = "agent"=; run =ah browser real-sites sign-in --site <id>=.
+  - Expected by the spec: the sign-in page is handed to the person as for a read-only console.
+    Expected today: exit 1 with "is not a read-only site of this profile's site modes".
+  - Test home: =crates/ah-cli/tests/browser_handoff.rs=.
+
+* Owner decision
+
+  None needed for the defect; the fix is either to skip the widening for an =agent= site or to
+  refuse such a configuration up front with a clear message (and say so in the spec).

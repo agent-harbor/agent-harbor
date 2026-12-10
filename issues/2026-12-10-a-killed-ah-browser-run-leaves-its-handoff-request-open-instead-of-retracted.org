@@ -1,0 +1,57 @@
+#+TITLE: A killed ah browser run leaves its handoff request open instead of retracted
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (code reading; not run). The cited paths are unchanged at 644311274d.
+  :area: =crates/ah-cli/src/browser_handoff.rs= (=HandoffBroker::finalize=), =crates/ah-cli/src/browser.rs= (=finalize_handoffs=), =crates/ah-cli/src/browser_host.rs=
+  :spec: specs/Browser-Automation/Browser-Command.md § Handing the page to a person; BRW-AREQ2
+  :kind: DIFFERS
+  :severity: medium (a stale request and its view URL stay in the inbox; the BRW-AREQ2 measurements record a handoff that never ends)
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-browsers
+  :END:
+
+* Expected
+
+  =specs/Browser-Automation/Browser-Command.md:532-535@e6e2e741a2=, § Handing the page to a
+  person, step 4: "=ah browser= sees the response (in the store, or from the daemon), answers the
+  host, the view closes and the script's promise settles. If the run ends first (timeout, error,
+  killed), the request is withdrawn (=retracted=)."
+
+  =Browser-Command.md:824-826@e6e2e741a2=, § Who can answer: the view URL "leaves the store when
+  the handoff ends".
+
+* Observed
+
+  The one path that withdraws an unfinished request and scrubs its URL is
+  =HandoffBroker::finalize= (=crates/ah-cli/src/browser_handoff.rs:994@e6e2e741a2=). It runs from
+  =finalize_handoffs= (=crates/ah-cli/src/browser.rs:2833-2845@e6e2e741a2=) after the script run
+  returns, which covers a timeout or an error. A per-command =ah browser run-script= installs no
+  signal handler: the only =signal_hook= registration in =browser.rs= is the durable host's own
+  (:1868-1869), and =impl Drop for HandoffBroker= (=browser_handoff.rs:1057-1066@e6e2e741a2=) only
+  shuts its runtime down. On a durable instance the host answers the Electron side with
+  =HANDOFF_CANCELLED= when the caller disconnects (=crates/ah-cli/src/browser_host.rs:263-270@e6e2e741a2=,
+  =CallerLink::cancelled=) but does not touch the store, which the caller owns
+  (=Browser-Command.md:127=: "the host only relays"). Only daemon-hosted runs are swept
+  (=DaemonBrowserHosts::withdraw_handoffs=, =crates/ah-cli/src/browser_session.rs:1070@e6e2e741a2=).
+
+  A person's =ah browser run-script= killed (SIGTERM, SIGINT/Ctrl-C, SIGHUP) while a handoff waits
+  therefore leaves the inbox request open until its own expiry (300 s by default,
+  =DEFAULT_AWAIT_TIMEOUT=, =crates/ah-notification-routing/src/router.rs:155@e6e2e741a2=, or the
+  script's =expires_in_secs=), with =visual_handoff_url= still in the store and
+  =payload.extras.handoff= left =pending= with no end time, which =ah browser handoffs export=
+  then reports.
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor. Platform: Linux (and macOS) with the Electron host and a running
+    =ah daemon= store.
+  - Spawn =ah browser run-script= whose script calls
+    =ah.requestHumanAttention({kind:'captcha', title:'x', expires_in_secs: 600})=; wait for the
+    request to appear (=ah inbox list --kind browser_handoff --json=); send SIGTERM to the =ah=
+    process; wait 3 s.
+  - Expected by the spec: the request is =retracted=, its handoff outcome is =cancelled= and the
+    view URL is gone. Expected today: the request is still open, =outcome= =pending=, URL present.
+  - Test home: =crates/ah-cli/tests/browser_handoff.rs= (new test, e.g.
+    =a_killed_run_withdraws_its_handoff=).

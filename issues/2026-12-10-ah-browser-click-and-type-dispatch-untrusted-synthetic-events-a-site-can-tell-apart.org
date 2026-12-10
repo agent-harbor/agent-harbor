@@ -1,0 +1,58 @@
+#+TITLE: ah browser's click and type dispatch untrusted synthetic events a site can tell apart
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (code reading; not run). The cited paths are unchanged at 644311274d.
+  :area: =electron-app/src/main/automation-rpc.ts= (=createBrowserGlobal=: =click=, =type=)
+  :spec: specs/Browser-Automation/Browser-Command.md BRW-AREQ3, § The injected =browser= global
+  :kind: DIFFERS
+  :severity: medium (an automation tell an approved requirement calls a defect; React-style inputs also do not take the value)
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-browsers
+  :END:
+
+* Expected
+
+  =specs/Browser-Automation/Browser-Command.md:60-67@e6e2e741a2=, BRW-AREQ3 =[status:approved]=:
+  "Agent Harbor therefore removes every automation tell a site can observe [...] A site that still
+  tells our browser apart from a regular end-user browser is a defect to fix, not an accepted
+  limitation."
+
+  =Browser-Command.md:359-361@e6e2e741a2=, § The injected =browser= global:
+
+  #+begin_src typescript
+  click(selector: string, opts?: { timeout?: number }): Promise<void>;
+  type(selector: string, text: string, opts?: { delay?: number; timeout?: number }): Promise<void>;
+  #+end_src
+
+* Observed
+
+  In the Electron host, =browser.click= runs =document.querySelector(sel).click()= in the page and
+  =browser.type= sets =el.value = text= and dispatches one =new Event("input")=
+  (=electron-app/src/main/automation-rpc.ts:4102-4125@e6e2e741a2=). The page sees events with
+  =isTrusted === false=, no =pointerdown=/=mousedown=/=mouseup=, no =keydown=/=keypress=/=keyup=,
+  and no per-key timing; =opts.timeout= and =opts.delay= are ignored (the methods take no third
+  argument), so a selector that appears late fails at once with =SELECTOR_NOT_FOUND=. Setting
+  =value= directly also bypasses the value setter frameworks such as React track, so such inputs
+  keep their old state.
+
+  The remote view already replays a person's input through CDP =Input.dispatchMouseEvent= /
+  =Input.dispatchKeyEvent= (=specs/Browser-Automation/README.md:463-468@e6e2e741a2=), so trusted
+  input is available in the host. The Playwright test backend uses real =locator.click= and
+  =fill= (=crates/ah-cli/src/browser_playwright_runtime.js:282-300@e6e2e741a2=), so tests that use
+  it do not see the production behaviour.
+
+  Related, not the same defect: =issues/2026-11-18-sites-detect-and-block-the-electron-automation-browser-under-playwright.org=
+  (Electron/Playwright tells in general; it does not name synthetic DOM events).
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor. Platform: Linux with the Electron host.
+  - Fixture page records =event.isTrusted= and the event types on a button and an input; script:
+    =await browser.click('#b'); await browser.type('#i', 'ab'); return window.__events;=
+  - Expected by BRW-AREQ3: trusted pointer and key events. Expected today: a single untrusted
+    =click= and a single untrusted =input=.
+  - Second case: =setTimeout(() => add('#late'), 500)= then =browser.click('#late', {timeout:2000})=;
+    expected to succeed, today =SELECTOR_NOT_FOUND=.
+  - Test home: =crates/ah-cli/tests/browser_instance.rs=.

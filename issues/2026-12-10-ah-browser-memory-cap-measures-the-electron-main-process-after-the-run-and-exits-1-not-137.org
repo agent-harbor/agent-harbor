@@ -1,0 +1,39 @@
+#+TITLE: ah browser's memory cap measures the Electron main process after the run and exits 1, not 137
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (code reading; not run). The cited paths are unchanged at 644311274d.
+  :area: =electron-app/src/main/automation-rpc.ts= (=enforceMemoryGrowthCap=), =electron-app/src/main/browser-automation/script-sandbox.ts=, =crates/ah-cli/src/browser.rs= (exit-code mapping in the run envelope)
+  :spec: specs/Browser-Automation/Browser-Command.md § Sandboxing and safety
+  :kind: DIFFERS
+  :severity: low-medium (the documented resource bound does not bound the script, and the documented exit status never occurs)
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-browsers
+  :END:
+
+* Expected
+
+  =specs/Browser-Automation/Browser-Command.md:1581-1584@e6e2e741a2=, § Sandboxing and safety:
+  "The Electron host enforces a per-invocation maximum: [...] Up to *256 MiB* memory; the host
+  SIGTERMs itself on OOM and the CLI exits with status 137."
+
+* Observed
+
+  =enforceMemoryGrowthCap= compares =process.memoryUsage().rss= of the Electron *main* process
+  with a baseline and throws =browserError('INTERNAL', ...)= when it grew by more than the cap
+  (=electron-app/src/main/automation-rpc.ts:6153-6161@e6e2e741a2=). It is called before the run
+  (:3206) and once after it (:3249), never during it. The script itself runs in a separate
+  sandboxed renderer =BrowserWindow= (=electron-app/src/main/browser-automation/script-sandbox.ts:707-721@e6e2e741a2=),
+  whose memory the main process's RSS does not include. The host does not SIGTERM itself, and the
+  CLI maps any error code other than =TIMEOUT= to exit 1
+  (=crates/ah-cli/src/browser.rs:2410-2414@e6e2e741a2=); no path exits 137.
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor. Platform: Linux with the Electron host.
+  - =ah browser run-script= whose script allocates ~400 MiB in its own realm
+    (=const a = []; for (let i = 0; i < 400; i++) a.push(new Uint8Array(1 << 20).fill(1)); return a.length;=).
+  - Expected by the spec: the run is stopped and the CLI exits 137. Expected today: exit 0 with
+    =400= (or exit 1 =INTERNAL= only if the main process happened to grow).
+  - Test home: =crates/ah-cli/tests/browser_script_sandbox.rs=.
