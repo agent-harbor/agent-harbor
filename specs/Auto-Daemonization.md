@@ -3306,8 +3306,7 @@ under load. The tables read as follows:
   - cost lineage;
   - sub-session reporting;
   - the starting-point garbage collector's check of whether a session still
-    uses a starting point;
-  - the session-table reads of the command-line listings.
+    uses a starting point.
 
   Each asks the daemon for a named registry operation on the session-write
   request, which the daemon performs on its own store: the hub's database on
@@ -3358,6 +3357,13 @@ under load. The tables read as follows:
     detached runs. The workspace commands read the repository catalog, which
     is this host's own. The sudo broker's store is its own, in memory.
     (Amended 2026-12-10, hub-ha accepting the evidence.)
+  - The command-line listings already read sessions over REST. One command
+    wrote the registry itself: a local-mode `ah task create`, which records its
+    task, its session row and its launch parameters in the file. On such a
+    hub it refuses before it opens or writes anything, and its error names
+    the REST path: `--execution server` (this machine's server, the hub) or
+    `--remote-server`. A SQLite host is unchanged (operator, 2026-12-10,
+    relayed by agent-upgrades).
   - These operations give a caller nothing it could not already read or
     write. They are served on the same-user control socket, behind the
     session-write request's own gate, and a lookup by session id or by a list
