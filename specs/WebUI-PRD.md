@@ -834,7 +834,7 @@ a simple, task-focused design with two main areas:
 
   ###### NI-AREQ3: A session whose agent's login expired waits on the operator, and its wait goes to credential rotation
 
-  ☐ Proposed (cloud-mgr via fm-mgr, 2026-12-10), pending the operator's approval.
+  _Approved 2026-12-10 by ZK (login_expired)._ Relayed by fm-mgr.
 
   A turn that ends because the agent's login expired puts the session in
   `waiting_on_operator` with the wait reason `login_expired`. It is shown as
@@ -842,7 +842,8 @@ a simple, task-focused design with two main areas:
   Next stop on it, as for the other wait reasons (a question, a permission
   gate, a login request, an ended turn). It is never shown as `idle`, and it is
   not answered by typing a reply: its item is routed to credential rotation,
-  which renews or replaces the session's login and then resumes the session.
+  which renews or replaces the session's login and then resumes the session
+  by itself with a continuation prompt. A Manager may run the whole rotation.
   The detector recognises the expiry from the agent's own expired-login
   message and from the `401` the LLM proxy passed to the agent
   ([Session-Activity-States.md § An expired login](Session-Activity-States.md#an-expired-login)).

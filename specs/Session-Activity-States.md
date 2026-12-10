@@ -139,9 +139,8 @@ item until the session is deleted
 
 ### An expired login
 
-> ☐ Proposed (cloud-mgr via fm-mgr, 2026-12-10;
-> [NI-AREQ3](WebUI-PRD.md#needs-input-authoritative-requirements)), pending the
-> operator's approval.
+> _Approved 2026-12-10 by ZK (login_expired)._ Relayed by fm-mgr. Serves
+> [NI-AREQ3](WebUI-PRD.md#needs-input-authoritative-requirements).
 
 When a turn ends because the provider no longer accepts the agent's login, the
 session waits on the operator with the wait reason `login_expired`. This is a
@@ -206,9 +205,17 @@ it to credential rotation, which tries these remedies in order:
    [Credentials-Management.md](Credentials-Management.md#ah-credentials-reauth)).
    Where this needs a person, it raises a `login_request`.
 
-Once the session has a working login, rotation resumes it (`SessionResumed`)
-with a continuation prompt, so the interrupted turn runs again. When rotation
-cannot act, the item stays with the operator and offers the actions it has:
+Once the session has a working login, rotation resumes it automatically
+(`SessionResumed`) with a continuation prompt, so the interrupted turn runs
+again. No one confirms the resume (operator decision, 2026-12-10).
+
+A Manager may run the whole rotation on a session it manages: the switch to a
+permitted alternate account, and `ah credentials reauth`. A reauth that needs
+a person raises its `login_request` to the operator, as it does for any other
+caller (operator decision, 2026-12-10).
+
+When rotation cannot act, the item stays with the operator and offers the
+actions it has:
 
 - for an account that Agent Harbor does not hold, such as the agent's own
   login in the operator's home, it offers to send `/login` to the session,
