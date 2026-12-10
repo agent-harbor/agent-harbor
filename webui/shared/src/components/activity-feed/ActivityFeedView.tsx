@@ -125,6 +125,11 @@ interface Ctx {
   /** The text a row's file-path links index into, and the links (link_spans). */
   linked?: ((item: FeedItem) => LinkedText | undefined) | undefined;
   onOpenFileLink?: OpenFileLinkHandler | undefined;
+  /**
+   * The feed's scroll container, when the page gives one: the virtual list's
+   * viewport, which the windowed nested lists (FST-B-55) share.
+   */
+  scroller?: (() => HTMLElement | undefined) | undefined;
 }
 
 // =============================================================================
@@ -1487,7 +1492,7 @@ function GroupRow(props: { item: FeedItem; ctx: Ctx }) {
           when={sole()}
           fallback={
             <div class="af-members">
-              <RowList
+              <WindowedRowList
                 items={item().children}
                 ctx={groupKindsOf(item()) ? oneLineCtx(props.ctx) : props.ctx}
                 nested
@@ -1602,7 +1607,7 @@ function SubagentRow(props: { item: FeedItem; ctx: Ctx }) {
             }
           >
             <div class="af-members af-sub-steps">
-              <RowList items={item().children} ctx={props.ctx} nested />
+              <WindowedRowList items={item().children} ctx={props.ctx} nested />
             </div>
           </Show>
         </div>
@@ -1832,7 +1837,7 @@ function RowList(props: {
   items: FeedItem[];
   ctx: Ctx;
   nested?: boolean;
-  /** The virtual list's window over the visible rows (the top-level list only). */
+  /** The virtual list's window over the visible rows (WindowedRowList's, or the top level's). */
   window?: { start: number; end: number } | undefined;
   /** A rendered row's element, for the virtual list's measurement. */
   measure?: ((id: string, element: HTMLElement) => void) | undefined;
@@ -1868,6 +1873,65 @@ function RowList(props: {
 }
 
 /**
+ * From this many rows a list renders only the rows near the viewport: the
+ * top-level list, and each list of rows inside an expanded row (FST-B-55).
+ */
+const VIRTUAL_FROM = 150;
+
+/**
+ * FST-B-55: the rows inside an expanded row (the members of an open Compact
+ * group, the entries of an unfolded Executive turn, a sub-agent's steps) are
+ * windowed with the top-level rows: from {@link VIRTUAL_FROM} rows, only those
+ * near the viewport are in the DOM, between two spacers, measured as they
+ * render. The window is the same scroll container's viewport the top-level
+ * list uses (its own `createRowVirtualizer`, whose list starts at the top
+ * spacer), so the rows stay inside their parent row and the parent's header,
+ * above them, neither moves nor loses focus as they mount and unmount.
+ */
+function WindowedRowList(props: { items: FeedItem[]; ctx: Ctx; nested?: boolean }) {
+  const visible = createMemo(() => visibleIn(props.ctx, props.items));
+  const [top, setTop] = createSignal<HTMLElement>();
+  const container = () => props.ctx.scroller?.();
+  const windowed = () => container() !== undefined && visible().length > VIRTUAL_FROM;
+  const virtual = createRowVirtualizer({
+    keys: createMemo(() => visible().map(item => item.id)),
+    container,
+    // Row 0 starts where the top spacer starts (the spacer is as tall as the
+    // rows above the window).
+    list: top,
+    enabled: windowed,
+    // Most nested rows are one 24 px line (FST-B-18) plus their gap.
+    estimate: 28,
+  });
+  createEffect(() => {
+    const element = container();
+    if (!element || !windowed()) return;
+    const update = () => virtual.update();
+    element.addEventListener('scroll', update, { passive: true });
+    update();
+    onCleanup(() => element.removeEventListener('scroll', update));
+  });
+  return (
+    <>
+      <div
+        ref={setTop}
+        data-af-window={windowed() ? `${virtual.range().start}-${virtual.range().end}` : undefined}
+        style={{ height: `${virtual.topPad()}px` }}
+        aria-hidden="true"
+      />
+      <RowList
+        items={props.items}
+        ctx={props.ctx}
+        nested={props.nested ?? false}
+        window={windowed() ? virtual.range() : undefined}
+        measure={windowed() ? virtual.measure : undefined}
+      />
+      <div style={{ height: `${virtual.bottomPad()}px` }} aria-hidden="true" />
+    </>
+  );
+}
+
+/**
  * FST-B-19: the Executive placeholder that ends a finished agent turn — the
  * turn summary in the agent's prose styles with its model mark, then one
  * quiet row that reveals, in place and below it, the turn's entries in the
@@ -1888,7 +1952,7 @@ function ExecutiveSummary(props: {
           The entries are inside one conversation event (the turn), so no fork
           point stands between them (TDP-AREQ7): fork points are only between
           top-level rows. */}
-      <RowList
+      <WindowedRowList
         items={props.turn.entries}
         ctx={
           Object.create(props.ctx, {
@@ -1930,9 +1994,6 @@ function ExecutiveSummary(props: {
     </div>
   );
 }
-
-/** From this many top-level rows the list renders only the rows near the viewport. */
-const VIRTUAL_FROM = 150;
 
 /** What a row shows, as a string: equal signatures render the same (rows memo). */
 const signatures = new WeakMap<FeedItem, string>();
@@ -2117,6 +2178,9 @@ export function ActivityFeedView(props: ActivityFeedViewProps) {
     },
     get onOpenFileLink() {
       return props.onOpenFileLink;
+    },
+    get scroller() {
+      return props.scroller;
     },
     actions,
   };

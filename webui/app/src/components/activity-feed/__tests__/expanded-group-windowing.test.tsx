@@ -114,7 +114,7 @@ describe('fst_b_55 expanded rows are windowed with the top-level rows', () => {
   });
   afterEach(() => cleanup());
 
-  it.fails('expanding_a_three_thousand_call_group_keeps_the_dom_bounded', async () => {
+  it('expanding_a_three_thousand_call_group_keeps_the_dom_bounded', async () => {
     const { container } = feed(callsOnly(3000), 1);
     const group = await waitFor(() => {
       const row = container.querySelector<HTMLElement>('[data-group-kinds="command"]');
@@ -153,7 +153,7 @@ describe('fst_b_55 expanded rows are windowed with the top-level rows', () => {
     expect(members.textContent).not.toMatch(/echo c0(?!\d)/);
   });
 
-  it.fails('an unfolded Executive turn of thousands of entries keeps the DOM bounded', async () => {
+  it('an unfolded Executive turn of thousands of entries keeps the DOM bounded', async () => {
     const { container } = feed(oneLongTurn(3000), 0);
     const expand = await waitFor(() => {
       const button = container.querySelector<HTMLButtonElement>('[data-executive-expand]');
