@@ -28,13 +28,40 @@ fn sanitize_mount_dir_component(value: &str) -> String {
     ah_domain_types::zfs_clone_mount_component(value)
 }
 
+/// The directory ZFS clone mountpoints are staged in outside tests: the
+/// shared [`ah_domain_types::ZFS_CLONE_MOUNT_ROOT`], which no unprivileged
+/// user can create before the daemon does (see its documentation).
+#[cfg_attr(all(test, not(target_os = "linux")), allow(dead_code))]
+fn production_zfs_mount_root() -> PathBuf {
+    PathBuf::from(ah_domain_types::ZFS_CLONE_MOUNT_ROOT)
+}
+
+/// Where the daemon mounted ZFS clones before the root moved to
+/// [`ah_domain_types::ZFS_CLONE_MOUNT_ROOT`]. It is never created or used as
+/// a root again; it only identifies clones mounted there by an earlier
+/// daemon (see [`is_pre_move_clone_mountpoint`]).
+const PRE_MOVE_ZFS_CLONE_MOUNT_ROOT: &str = "/tmp/ah-zfs-clones";
+
+/// Whether `mountpoint` is exactly where a daemon from before the move
+/// mounted `clone` (`/tmp/ah-zfs-clones/<component>`). Such a clone is
+/// re-pointed under the current root when it is adopted, as a clone without
+/// a mountpoint is, instead of being refused: sessions created before the
+/// upgrade re-adopt their clones on resume. Any other mountpoint stays
+/// foreign.
+fn is_pre_move_clone_mountpoint(clone: &str, mountpoint: &str) -> bool {
+    Path::new(mountpoint)
+        == Path::new(PRE_MOVE_ZFS_CLONE_MOUNT_ROOT).join(sanitize_mount_dir_component(clone))
+}
+
+/// The directory ZFS clone mountpoints are staged in. Unit tests get a
+/// per-process directory instead, so they never touch the host's root.
 fn zfs_mount_root() -> PathBuf {
     #[cfg(test)]
     {
         std::env::temp_dir().join(format!("ah-zfs-clones-daemon-tests-{}", std::process::id()))
     }
     #[cfg(not(test))]
-    PathBuf::from("/tmp/ah-zfs-clones")
+    production_zfs_mount_root()
 }
 
 fn open_directory_nofollow(path: &Path) -> Result<std::fs::File, String> {
@@ -1450,7 +1477,13 @@ async fn usable_clone_response(clone: &str) -> Response {
                 )),
             }
         }
-        Ok(mountpoint) if matches!(mountpoint.trim(), "" | "-" | "none" | "legacy") => {
+        // No mountpoint yet, or the exact one a daemon from before the mount
+        // root left `/tmp` gave this clone: mount it under the current root
+        // (`zfs set mountpoint` moves a mounted clone there).
+        Ok(mountpoint)
+            if matches!(mountpoint.trim(), "" | "-" | "none" | "legacy")
+                || is_pre_move_clone_mountpoint(clone, mountpoint.trim()) =>
+        {
             match mount_zfs_dataset_at_temporary_mountpoint(clone).await {
                 Ok(mountpoint) => Response::success_with_mountpoint(mountpoint),
                 // This resource pre-existed the replay. A mount/control-plane
@@ -3338,6 +3371,71 @@ exit 1
         groups.into_iter().find(|gid| *gid != egid)
     }
 
+    /// SECURITY regression (tm-ah-sandbox unconfirmed lead
+    /// "/tmp/ah-zfs-clones"): no unprivileged local user may be able to
+    /// create the directory the daemon mounts ZFS clones in before the daemon
+    /// does. The daemon refuses a mount root it does not own
+    /// ([`validate_zfs_mount_root`]), so with the root at `/tmp/ah-zfs-clones`
+    /// any local user could create that name (or a symlink there) first and
+    /// make every clone mount fail until the entry was removed. Every ancestor
+    /// of the production root must therefore be a real directory owned by
+    /// root that neither its group nor others can write: then only root can
+    /// create the root, or rename an ancestor out from under it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn zfs_clone_mount_root_cannot_be_created_first_by_an_unprivileged_user() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = production_zfs_mount_root();
+        let root = root.as_path();
+        let ancestors = root
+            .ancestors()
+            .skip(1)
+            .map(|ancestor| match std::fs::symlink_metadata(ancestor) {
+                Ok(metadata) => format!(
+                    "{} uid={} mode={:o} symlink={} directory={}",
+                    ancestor.display(),
+                    metadata.uid(),
+                    metadata.mode() & 0o7777,
+                    metadata.file_type().is_symlink(),
+                    metadata.is_dir()
+                ),
+                Err(error) => format!("{}: {error}", ancestor.display()),
+            })
+            .collect::<Vec<_>>();
+        let log = write_zfs_operation_test_log(
+            "zfs-clone-mount-root-location",
+            &format!("root={}\n{}\n", root.display(), ancestors.join("\n")),
+        );
+        let _failure_log = FailureLog(&log);
+
+        assert!(
+            root.is_absolute() && root.parent().is_some(),
+            "the ZFS clone mount root must be an absolute path below /; log={}",
+            log.display()
+        );
+        for ancestor in root.ancestors().skip(1) {
+            let metadata = std::fs::symlink_metadata(ancestor).unwrap_or_else(|error| {
+                panic!(
+                    "cannot inspect {}, an ancestor of the ZFS clone mount root: {error}; log={}",
+                    ancestor.display(),
+                    log.display()
+                )
+            });
+            assert!(
+                !metadata.file_type().is_symlink()
+                    && metadata.is_dir()
+                    && metadata.uid() == 0
+                    && metadata.mode() & 0o022 == 0,
+                "{} is not a root-owned directory closed to group and other writes, so an \
+                 unprivileged user can create {} before the daemon does; log={}",
+                ancestor.display(),
+                root.display(),
+                log.display()
+            );
+        }
+    }
+
     /// The mount-root guard must key on *write authority* — daemon ownership
     /// plus a non-group/other-writable mode — and must not additionally demand
     /// that the root's group equal the daemon's effective gid. Directory group
@@ -3663,6 +3761,126 @@ exit 1
             "the exact original inode was not confused with its replacement; log={}",
             log.display()
         );
+    }
+
+    /// SECURITY regression follow-up (tm-ah-sandbox unconfirmed lead
+    /// "/tmp/ah-zfs-clones"): moving the clone mount root out of `/tmp` must
+    /// not strand the clones an earlier daemon mounted there. Resume
+    /// re-adopts a clone through `clone_zfs_owned`, and adoption refused any
+    /// mountpoint outside the current root, so every session created before
+    /// the upgrade would fail to resume. A clone at exactly
+    /// `/tmp/ah-zfs-clones/<component>` is moved under the current root
+    /// instead, and nothing is allocated or destroyed; any other mountpoint
+    /// is still refused.
+    #[test]
+    fn a_clone_mounted_below_the_old_tmp_root_moves_under_the_current_root_on_adoption() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = ZFS_TEST_ENV_LOCK.blocking_lock();
+        let clone = "pool/work-ah_branch_pre-move";
+        let _ = remove_temporary_zfs_mountpoint(clone);
+        let expected = zfs_mount_root().join(sanitize_mount_dir_component(clone));
+        let pre_move =
+            Path::new(PRE_MOVE_ZFS_CLONE_MOUNT_ROOT).join(sanitize_mount_dir_component(clone));
+        let temp = tempfile::tempdir().expect("create pre-move adoption tempdir");
+        let fake_bin = temp.path().join("bin");
+        let fake_zfs = fake_bin.join("zfs");
+        let state = temp.path().join("mountpoint");
+        std::fs::create_dir(&fake_bin).expect("create fake binary directory");
+        let log = write_zfs_operation_test_log(
+            "pre-move-clone-adoption",
+            "a clone mounted below /tmp/ah-zfs-clones moves under the current root\n",
+        );
+        let _failure_log = FailureLog(&log);
+        // The fake reports the pre-move mountpoint until a `set mountpoint=`
+        // stores a new one, and reports every clone as mounted.
+        std::fs::write(
+            &fake_zfs,
+            r#"#!/bin/sh
+printf 'zfs' >> "$AH_FAKE_ZFS_ARGV_LOG"
+for arg in "$@"; do printf '\t%s' "$arg" >> "$AH_FAKE_ZFS_ARGV_LOG"; done
+printf '\n' >> "$AH_FAKE_ZFS_ARGV_LOG"
+case "$1 $2" in
+  "set mountpoint="*) printf '%s\n' "${2#mountpoint=}" > "$AH_FAKE_ZFS_STATE"; exit 0 ;;
+esac
+case " $* " in
+  *" mountpoint "*)
+    if [ -e "$AH_FAKE_ZFS_STATE" ]; then cat "$AH_FAKE_ZFS_STATE"; else printf '%s\n' "$AH_PRE_MOVE_ZFS_MOUNTPOINT"; fi
+    exit 0 ;;
+  *" mounted "*) printf 'yes\n'; exit 0 ;;
+esac
+exit 99
+"#,
+        )
+        .expect("write fake zfs");
+        let mut permissions = std::fs::metadata(&fake_zfs).expect("stat fake zfs").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake_zfs, permissions).expect("make fake zfs executable");
+        let mut path = std::ffi::OsString::from(fake_bin.as_os_str());
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        let _path_guard = EnvVarGuard::set_os("PATH", path);
+        let _log_guard = EnvVarGuard::set_path("AH_FAKE_ZFS_ARGV_LOG", &log);
+        let _state_guard = EnvVarGuard::set_path("AH_FAKE_ZFS_STATE", &state);
+        let _pre_move_guard = EnvVarGuard::set_path("AH_PRE_MOVE_ZFS_MOUNTPOINT", &pre_move);
+
+        let adopted = tokio_test::block_on(usable_clone_response(clone));
+        // A mountpoint that only resembles the pre-move one stays foreign.
+        let _ = std::fs::remove_file(&state);
+        let elsewhere = Path::new(PRE_MOVE_ZFS_CLONE_MOUNT_ROOT).join("another-clone");
+        let _elsewhere_guard = EnvVarGuard::set_path("AH_PRE_MOVE_ZFS_MOUNTPOINT", &elsewhere);
+        let foreign = tokio_test::block_on(usable_clone_response(clone));
+        let argv = std::fs::read_to_string(&log).expect("read pre-move adoption log");
+        let describe = |response: &Response| match response {
+            Response::SuccessWithMountpoint(bytes) => {
+                format!("SuccessWithMountpoint({})", String::from_utf8_lossy(bytes))
+            }
+            Response::Error(bytes) => format!("Error({})", String::from_utf8_lossy(bytes)),
+            other => format!("{other:?}"),
+        };
+        let (adopted_text, foreign_text) = (describe(&adopted), describe(&foreign));
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .and_then(|mut file| {
+                use std::io::Write as _;
+                writeln!(
+                    file,
+                    "expected={}\npre_move={}\nadopted={adopted_text}\nforeign={foreign_text}",
+                    expected.display(),
+                    pre_move.display()
+                )
+            })
+            .expect("append pre-move adoption result");
+
+        let mountpoint_arg = format!("mountpoint={}", expected.display());
+        assert!(
+            matches!(&adopted, Response::SuccessWithMountpoint(mountpoint)
+                if Path::new(&*String::from_utf8_lossy(mountpoint)) == expected),
+            "a clone mounted below the pre-move root was not moved under the current root: \
+             {adopted_text}; log={}",
+            log.display()
+        );
+        assert!(
+            argv.lines().any(|line| line == format!("zfs\tset\t{mountpoint_arg}\t{clone}")),
+            "adoption did not re-point the clone with `zfs set {mountpoint_arg}`; log={}",
+            log.display()
+        );
+        assert!(
+            !argv.lines().any(|line| line.starts_with("zfs\tdestroy\t")
+                || line.starts_with("zfs\tclone\t")
+                || line.starts_with("zfs\tsnapshot\t")),
+            "adopting a pre-move clone must not allocate or destroy anything; log={}",
+            log.display()
+        );
+        assert!(
+            matches!(&foreign, Response::Error(message)
+                if String::from_utf8_lossy(message).contains("unauthorized mountpoint")),
+            "a mountpoint that is not this clone's pre-move one must stay refused: {foreign_text}; \
+             log={}",
+            log.display()
+        );
+        remove_temporary_zfs_mountpoint(clone).expect("remove adopted clone mountpoint");
     }
 
     #[test]

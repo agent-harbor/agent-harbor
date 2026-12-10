@@ -1,0 +1,83 @@
+#+TITLE: Any local user can squat the ZFS clone mount root in /tmp and stop every clone mount
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-12-10
+  :resolved: 2026-12-10
+  :observed_in: agent-harbor agents ae97cc910 (tm-ah-sandbox unconfirmed lead "/tmp/ah-zfs-clones"); confirmed by reading the code, the location property is checked by a test
+  :area: crates/ah-fs-snapshots-daemon/src/operations.rs (zfs_mount_root, harden_zfs_mount_root, validate_zfs_mount_root, usable_clone_response), crates/ah-fs-snapshots/src/zfs.rs (validate_daemon_clone_mountpoint), crates/ah-domain-types/src/workspace.rs
+  :severity: medium (denial of service of every ZFS-backed branch on the host by any local user; no privilege gain, the daemon refuses a root it does not own)
+  :END:
+
+* Observed
+
+  The root daemon mounts every ZFS clone in a directory below
+  ~/tmp/ah-zfs-clones~, which it creates on first use. ~/tmp~ is world
+  writable, so any local user can create that name first: as a directory
+  of their own, or as a symlink. The daemon then refuses the root, by
+  design (~validate_zfs_mount_root~ requires the daemon to own it and no
+  group or other write; ~open_directory_nofollow~ refuses a symlink), so
+  every clone mount on the host fails until someone removes the entry.
+  ~/tmp~ is emptied at boot, and the daemon creates the root lazily, so the
+  name is free again after every reboot.
+
+* Expected
+
+  The clone mount root lives where no unprivileged user can create it.
+
+* Fix and test
+
+  The root is ~ah_domain_types::ZFS_CLONE_MOUNT_ROOT~: ~/run/ah-zfs-clones~
+  on Linux, where ~/run~ is root-owned and admits new entries from root
+  only (~/private/var/run/ah-zfs-clones~ on macOS, ~/var/run/ah-zfs-clones~
+  elsewhere; neither is tested here). The daemon stages clone mountpoints
+  there, its legacy ~SetMountpointZfs~ authorizer (disabled at dispatch)
+  defaults to it, and the ZFS provider accepts a daemon clone mountpoint
+  only there.
+
+  A clone an earlier daemon mounted at exactly
+  ~/tmp/ah-zfs-clones/<component>~ is moved under the new root the next
+  time it is adopted (the resume path re-adopts clones through
+  ~clone_zfs_owned~), the way an unset or ~legacy~ mountpoint already is;
+  any other foreign mountpoint is still refused. Without this, every
+  dormant session created before the upgrade would fail to resume with
+  "unauthorized mountpoint".
+
+  Tests (crates/ah-fs-snapshots-daemon/src/operations.rs):
+  - ~zfs_clone_mount_root_cannot_be_created_first_by_an_unprivileged_user~
+    (Linux): every ancestor of the root the daemon uses in production must
+    be a real, root-owned directory without group or other write. Red with
+    the root at ~/tmp/ah-zfs-clones~ (~/tmp~ is 1777), green at
+    ~/run/ah-zfs-clones~; moving the root to ~/var/tmp/ah-zfs-clones~ turns
+    it red again.
+  - ~a_clone_mounted_below_the_old_tmp_root_moves_under_the_current_root_on_adoption~:
+    a fake ~zfs~ reports the old mountpoint; adoption must re-point the
+    clone under the current root, mount it there and destroy nothing. Red
+    against the old code ("unauthorized mountpoint").
+
+* The ah-cli fleet half (not done here: ah-cli is not built in this session)
+
+  - ~crates/ah-cli/src/agent/start.rs~ ~ISOLATION_PATH_PATTERNS~ lists
+    ~"/tmp/ah-zfs-clones/"~ to recognise a path inside a clone and skip a
+    second isolation. It must also list ~ZFS_CLONE_MOUNT_ROOT~ followed by
+    ~/~ (keep the old pattern while clones mounted there survive), and the
+    test that pins the list (~start_tests.rs~, "ah-zfs-clones") updated.
+  - ~crates/ah-cli/src/gc.rs~ ~AH_ZFS_TEMP_MOUNT_ROOT~ is the root the
+    garbage collector removes clone mountpoint directories from and sweeps
+    for orphans. It must use ~ZFS_CLONE_MOUNT_ROOT~, and sweep the old
+    root as well until no clone is mounted there.
+  - Clones nobody re-adopts keep the old mountpoint and are mounted there
+    again by ~zfs mount -a~ at boot; ~ah gc~ can re-point or destroy them.
+
+* Open points
+
+  - Visibility under ~host_view = full~: the private ~/tmp~ hid every
+    clone from a sandboxed agent in every posture. ~/run/ah-zfs-clones~ is
+    outside the readable paths of ~system~ and ~none~, but ~full~ exposes
+    the whole host tree read-only, so other branches' clones become
+    readable there. The sandbox could hide the root in every posture, as it
+    hides ~$XDG_RUNTIME_DIR~.
+  - Version skew: a new ZFS provider refuses a clone mountpoint below
+    ~/tmp/ah-zfs-clones~ returned by an old daemon (until the daemon is
+    replaced, which ~--idle-exit-after~ does within its idle period).

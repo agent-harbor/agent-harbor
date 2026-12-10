@@ -596,7 +596,7 @@ const RUN_ELEVATED_ARG0_ENV: &str = "AH_RUN_ELEVATED_ARG0";
 /// arguments. The default staging root [`DEFAULT_ZFS_MOUNT_ROOT`] is always
 /// implicitly included so legitimate clone mountpoint requests keep working.
 const ZFS_MOUNT_ROOTS_ENV: &str = "AH_FS_SNAPSHOTS_ZFS_MOUNT_ROOTS";
-const DEFAULT_ZFS_MOUNT_ROOT: &str = "/tmp/ah-zfs-clones";
+const DEFAULT_ZFS_MOUNT_ROOT: &str = ah_domain_types::ZFS_CLONE_MOUNT_ROOT;
 
 fn default_sandbox_chroot_staging_root() -> PathBuf {
     PathBuf::from("/tmp").join(SANDBOX_CHROOT_STAGING_DIR)

@@ -61,7 +61,7 @@ TimeoutStopSec=30
 # Hardening that does NOT create a private mount namespace.
 #
 # The daemon's whole job is to install mounts (ZFS clones under
-# /tmp/ah-zfs-clones, Btrfs snapshots) that the calling user's process must
+# /run/ah-zfs-clones, Btrfs snapshots) that the calling user's process must
 # see. Every filesystem-namespacing directive — ProtectSystem=, ProtectHome=,
 # PrivateTmp=, ReadWritePaths=, BindPaths=, PrivateMounts=yes — gives the
 # service its own mount namespace, and mounts made there never reach the

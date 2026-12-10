@@ -180,6 +180,28 @@ pub fn path_hash(path: &Path) -> String {
     format!("{:08x}", hash as u32)
 }
 
+/// The directory the privileged snapshot daemon mounts ZFS clones in, one
+/// [`zfs_clone_mount_component`] directory per clone. The daemon creates it
+/// and uses it only while it owns it; the ZFS provider accepts a clone
+/// mountpoint only under it.
+///
+/// SECURITY: it must live in a directory where no unprivileged user can
+/// create entries. It used to be `/tmp/ah-zfs-clones`: any local user could
+/// create that name (or a symlink there) before the daemon did, and the
+/// daemon, which refuses a root it does not own, then refused every clone
+/// mount until the squatted entry was removed. On Linux `/run` is root-owned
+/// and admits new entries from root only. The other platforms use their
+/// run-state directory without a symlink in the path (macOS `/var` is a
+/// symlink to `/private/var`); their permissions are not tested here.
+#[cfg(target_os = "linux")]
+pub const ZFS_CLONE_MOUNT_ROOT: &str = "/run/ah-zfs-clones";
+/// See the Linux definition.
+#[cfg(target_os = "macos")]
+pub const ZFS_CLONE_MOUNT_ROOT: &str = "/private/var/run/ah-zfs-clones";
+/// See the Linux definition.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub const ZFS_CLONE_MOUNT_ROOT: &str = "/var/run/ah-zfs-clones";
+
 /// Build the stable directory component used for daemon-owned ZFS clone mounts.
 ///
 /// The readable prefix is not an identity boundary: it is truncated and

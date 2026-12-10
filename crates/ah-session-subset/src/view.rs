@@ -1183,10 +1183,11 @@ mod tests {
     /// Operations whose instances live inside a larger clone, as a ZFS
     /// clone of a whole dataset does. `allowed_mocks`: it answers only the
     /// path query `hidden_paths` makes; nothing is created. The real ZFS
-    /// provider cannot place its clones outside the session sandbox's
-    /// private `/tmp` (the daemon mounts them below `/tmp/ah-zfs-clones`),
-    /// so the end-to-end tests cannot observe this hiding (NSP4 mutation
-    /// m4); this test pins it independently of where clones are mounted.
+    /// provider mounted its clones below `/tmp/ah-zfs-clones`, inside the
+    /// session sandbox's private `/tmp`, so the end-to-end tests could not
+    /// observe this hiding (NSP4 mutation m4); the daemon now mounts them
+    /// below `ah_domain_types::ZFS_CLONE_MOUNT_ROOT`, and this test pins the
+    /// hiding independently of where clones are mounted.
     struct NestedCloneOperations(PathBuf);
 
     impl SubsetOperations for NestedCloneOperations {
