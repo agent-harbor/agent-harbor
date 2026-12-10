@@ -1,0 +1,78 @@
+#+TITLE: The supervision formal model claims to check eventual terminal confirmation, but no property of it does
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, model reading; TLC not run)
+  :area: specs/Formal/Agent-Session-Supervision/AgentSessionSupervision.tla (temporal properties), the =*.cfg= files that list them, the model-check runner's case table
+  :spec: specs/Formal/Agent-Session-Supervision/README.md § Checked properties
+  :kind: missing
+  :severity: medium (a liveness guarantee the README presents as verified is not verified)
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p2
+  :END:
+
+* Expected
+
+  =specs/Formal/Agent-Session-Supervision/README.md:19,32-33@e6e2e741a2=
+  (§ Checked properties):
+
+  #+begin_quote
+  The positive model checks:
+  ...
+  - eventual AH confirmation after valid terminal evidence is durably available,
+    followed by resource and assignment cleanup for that terminal obligation; and
+  #+end_quote
+
+  and =README.md:43-44@e6e2e741a2=: "Only AH's fencing, confirmation, and
+  cleanup steps are weakly fair once the matching durable external evidence
+  exists."
+
+* Observed
+
+  The model has four leads-to properties and none of them goes from durable
+  terminal evidence to a confirmed terminal status:
+
+  - =EventuallyContinuity= (=AgentSessionSupervision.tla:1308-1312@e6e2e741a2=)
+    and =EventuallyAllOpenObligationsProgress= (=tla:1314-1319=) conclude
+    =ContinuitySatisfied(obligation)=, which
+    (=tla:1286-1289@e6e2e741a2=) is already true when
+    =obligations[obligation].desired # "progressing"=, i.e. as soon as the
+    desired state is ="terminal"=, before any confirmation;
+  - =EventuallyAcceptedContinuationResolves= (=tla:1321-1322=) is about
+    transition/fork operations;
+  - =EventuallyTerminalObligationsClean= (=tla:1324-1326@e6e2e741a2=) starts from
+    =TerminalCleanupPending=, which (=tla:1299-1306=) requires
+    =status = "terminal"=, i.e. only after confirmation.
+
+  So a run in which an obligation sits forever with =status = "open"=,
+  =desired = "terminal"= and =pendingTerminalEvidence # None= violates no
+  property any configuration lists (=CombinedFair.cfg:48-51@e6e2e741a2= lists
+  =EventuallyAllOpenObligationsProgress=, =EventuallyAcceptedContinuationResolves=,
+  =EventuallyTerminalObligationsClean=). The confirmation action
+  =ConfirmTerminal= (=tla:588@e6e2e741a2=) has a fairness condition, but
+  fairness without a property that needs it checks nothing: disabling the
+  action leaves every case green.
+
+  The governing spec states the property the README summarises
+  (=specs/Agent-Session-Supervision.md:2819@e6e2e741a2=, §12.3:
+  =AuthorizedTerminalRequested ~> SessionTerminal=); that document belongs to
+  another audit group and is cited only as context.
+
+* Reproduction / test idea
+
+  - Repository: agent-harbor. Entry point: the model-check runner
+    (=ModelSuite::CASES=, the =cargo run= command the README names), TLC on
+    =CombinedFair.cfg= and =ContinuationLiveness.cfg=.
+  - Provocation (mutation test): add =/\ FALSE= as the first conjunct of
+    =ConfirmTerminal(obligation)=, so AH never confirms terminal evidence.
+  - Expected failing output if the README held: TLC reports a temporal
+    property violation (a lasso where pending terminal evidence is never
+    confirmed). Expected today: every positive case still passes, and the
+    runner's report is green.
+  - Fix direction to confirm with the owner: a property such as
+    =\A o \in Obligations : (obligations[o].pendingTerminalEvidence # None /\ obligations[o].status = "open") ~> obligations[o].status = "terminal"=
+    in a fair configuration, plus a negative control that removes
+    =ConfirmTerminal='s fairness and must fail it.
+  - Test home: =specs/Formal/Agent-Session-Supervision/= (a new
+    =Negative*.cfg=) and the runner's case table; platform: any with Java.

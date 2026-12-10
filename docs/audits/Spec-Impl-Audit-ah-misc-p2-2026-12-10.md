@@ -29,6 +29,7 @@ lead to one defect, so a count can be higher than the number of issues.
 | specs/FS-Snapshots/FS-Snapshots-Overview.md, lines 1-405 | 67 | 57 / 9 / 0 / 7 / 2 (5 already recorded, 2 planned, 1 not checked) | 2 |
 | specs/FS-Snapshots/FS-Snapshots-Overview.md, lines 406-863 | 71 | 46 / 11 / 1 / 8 / 2 (6 already recorded, 1 not checked) | 3 |
 | specs/FS-Snapshots/Git-Based-Snapshots.md | 71 | 34 (+3 partial) / 25 / 6 / 8 / 3 (4 already recorded) | 3 |
+| specs/Formal/Agent-Session-Supervision/README.md | 63 | 54 / 2 / 1 / 4 / 1 | 1 |
 
 ## Issues filed
 
@@ -42,6 +43,7 @@ lead to one defect, so a count can be higher than the number of issues.
 | 6 | `issues/2026-12-10-the-systemd-socket-unit-creates-run-agentharborfsd-root-root-0750-so-agent-harbor-group-members-cannot-reach-the-snapshots-daemon.org` | DIFFERS, security-relevant (fails closed) | medium |
 | 7 | `issues/2026-12-10-native-linux-packages-and-the-portable-tarball-ship-the-snapshots-daemon-without-the-agentharborfs-fuse-host-it-spawns.org` | DIFFERS | medium |
 | 8 | `issues/2026-12-10-check-snapshot-daemon-units-sh-always-fails-since-the-installer-stopped-restating-the-units-so-just-check-is-red-and-the-mount-namespace-guard-is-hidden.org` | DIFFERS | low-medium |
+| 9 | `issues/2026-12-10-the-supervision-formal-model-claims-to-check-eventual-terminal-confirmation-but-no-property-of-it-does.org` | MISSING | medium |
 
 ## specs/FS-Snapshots/FS-Snapshots-Overview.md
 
@@ -149,6 +151,37 @@ result.
 | 116-157 | Session-end removal of task-session worktrees | — | existing: `issues/2026-11-13-a-stopped-or-interrupted-session-loses-its-git-worktree-at-session-end-and-at-daemon-restart.org`, `issues/2026-11-02-a-git-worktree-launched-through-ah-task-is-removed-by-nobody.org` |
 | 158-184 | Launch-owned worktree removal | — | existing: `issues/2026-11-02-the-macos-sandbox-stand-in-and-a-sandboxed-agent-start-still-leave-their-git-worktree-in-narrow-cases.org`, `issues/2026-11-18-a-git-snapshot-sandbox-runs-in-a-cached-worktree-the-repository-does-not-list.org` |
 
+## specs/Formal/Agent-Session-Supervision/README.md
+
+Checked against `AgentSessionSupervision.tla`, the 20 `*.cfg` files beside it,
+and the runner (`ModelSuite::CASES` and the `model_check` binary of the
+supervision crate; `m0_baseline.rs:1188-1222`, which compares the registered
+cases with the `.cfg` files on disk). TLC was not run: each Pass/Fail is
+checked structurally (the operator exists, the cfg lists it, the negative
+cfg flips the stated constant, a violating path is reachable by reading the
+actions). Matches: every named invariant and property exists and sits in the
+cfg the README names; each negative cfg flips its constant; the 15 expected
+outcomes in `ModelSuite::CASES` equal the README table; the runner's pinned
+`tla2tools` 1.7.2 hash equals the Nix `fetchurl` hash; exit codes 12/13, exact
+`Error:` lines, lasso check, isolated temp directories, per-case logs and the
+JSON report are as described; the `cargo run` commands and the stated bounds
+match; `specs/Public` is a symlink to `.`, so the runner's paths resolve.
+
+| Lines | Statement | Class | Record |
+|---|---|---|---|
+| 19, 32-33, 43-44 | "eventual AH confirmation after valid terminal evidence is durably available" is checked. No leads-to property goes from pending terminal evidence to `status = "terminal"` (`tla:1308-1326`); `ContinuitySatisfied` (`tla:1286-1289`) already holds once `desired` is terminal | MISSING | issue 9 |
+| 73-75, 104 | `NegativeDuplicateChild` "proves retry cannot allocate a second fork child". `CommitTargetIntent` sets `childCreations` to the constant 1 (`tla:873-874`) and only the mutation action `DuplicateChildCreation` (`tla:879-888`) makes it 2, so a real re-creation would leave `ForkCreatesAtMostOneChild` green (the same kind of tautology 2274fdce04 fixed for `ForkPreservesParent`) | DIFFERS | over the cap (low-medium) |
+| 79-81 vs 29 | Approval is never a fair internal action and no agent or recovering supervisor can create it. The weakly fair `CommitTargetIntent` (`tla:863-868`, fairness at `tla:1143`) creates the fork child as `ReadyObligation`, which already has `prerequisiteApproved`, a ready prerequisite and a lease (`tla:102-116`), also for an agent-initiated fork; `PrerequisitesGateExecution` is then vacuous for the child | CONTRADICTS | over the cap; owner question below (inherited approval may be intended) |
+| 28, 99 | "no accepted output from an invalid lease or epoch" is a checked property. `unauthorizedOutputAccepted` becomes TRUE only when `EnforceFencing` is FALSE (`AttemptPublish`, `tla:510-517`), so `NoUnauthorizedOutputAccepted` holds by construction in every positive configuration; removing the epoch check from `CanPublish` (`tla:182`) would keep the suite green | DIFFERS (weak) | over the cap (low) |
+
+Related records: the `Launch`-while-running guard (fixed 2e7a06e598, issue
+closed in 4958b04c6b); the `ForkPreservesParent` tautology (fixed 2274fdce04);
+the missing negative control for the `Launch` guard is planned
+(`milestones/Agent-Session-Supervision.milestones.org:2696`). Not checked: the
+Rust runtime's correspondence to the model's actions; the README claims no
+symbol-level mapping and the refinement map is planned
+(`milestones/Agent-Session-Supervision.milestones.org:3357`).
+
 ## Status-line corrections
 
 FS-Snapshots:
@@ -172,6 +205,17 @@ FS-Snapshots:
 - Issue record, not a spec: `issues/2026-11-20-ah-sandbox-ranks-snapshot-providers-with-its-own-cascade.org`
   is still `open`, but `crates/ah-cli/src/sandbox.rs:4931-4958` now uses the
   shared selection.
+
+Formal:
+
+- `milestones/Agent-Session-Supervision.milestones.org:330-331` says Java 21
+  and TLA+ Tools 1.7.2 are pinned in the Nix and Windows development
+  environments. `scripts/windows-devenv/` holds only `python-tools` and
+  `toolchain-versions.env`, `repro.nim` has no TLA+/Java, `m0_baseline.rs:1179-1187`
+  says the Windows half was deliberately not carried, and the Nix dev shell
+  uses an unversioned `pkgs.jre_headless` (`nix/devshell.nix:256`). The same
+  file's `:440` lists `scripts/windows-devenv` as the pinned Windows Java/TLA+
+  scripts; they are gone.
 
 ## Unspecified behaviour noticed
 
@@ -211,3 +255,18 @@ FS-Snapshots:
   `ah/git-shadows` on purpose, `crates/ah-cli/src/gc/agent_home_caches.rs:50-56`);
   cleanup derives the worktree path from the token and its own cache root, not
   from `--exec-path`; the commit message is `AH Snapshot: <label>`.
+
+Formal:
+
+- Initiators `manager` and `policy` (`tla:242, 825`) are not mentioned in the README.
+- Admitted continuations are checked for liveness only from a
+  developer-initiated initial state (`tla:298-307`).
+- The fork path reuses the operation state `source_prepared` although it
+  skips preparation (`tla:896-897`).
+- `ContinuationLiveness.cfg`'s bounds (`MaxEpoch 2`, `MaxFailures 0`) are not
+  described in the README's configuration section.
+- The runner honours `AH_TLA_JAVA` and an optional repository-root argument;
+  neither is documented.
+- An agent request with `requestedExpansion` that is never admitted leaves the
+  operation in `requested` for the rest of the run (`tla:820`); the README says
+  such requests are "rejected" and the model has no rejection state.
