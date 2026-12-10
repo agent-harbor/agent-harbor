@@ -1,0 +1,55 @@
+#+TITLE: The WebUI extension scope pickers offer workspace and repo scopes but never send =workspaceId= / =repoId=, so the server answers 400
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: webui/app/src/pages/settings/SettingsPageView.tsx, webui/app/src/components/marketplace/MarketplaceFramework.tsx, crates/ah-rest-server/src/handlers/extensions_defaults.rs
+  :kind: divergence
+  :severity: high
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =webui/app/src/pages/settings/SettingsPageView.tsx:1330, :1367@3f2dea326c=
+  and =webui/app/src/components/marketplace/MarketplaceFramework.tsx:127=
+  send the scope without its id; =resolve_scope=
+  (=crates/ah-rest-server/src/handlers/extensions_defaults.rs:103-115=)
+  requires the ids and answers 400 ("scope=workspace requires
+  workspaceId", "scope=repo requires repoId").
+
+  Severity: high. Per-workspace and per-repo defaults and installs cannot
+  work.
+
+* Expected
+
+  =specs/Extensions-Marketplace-WebUI.md= (:199-211@3f2dea326c): the
+  workspace and repo scopes edit that workspace's/repo's defaults.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only (re-checked by the section-8 reviewer: no =workspaceId= in
+  =SettingsPageView.tsx=). Audit item MW-2 in
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  - =issues/2026-12-10-there-is-no-put-extension-options-route-and-no-schema-driven-options-editor.org=
+    (MW-1: the options editor of the same settings surface).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test, beside
+  =webui/app/src/routes/(app)/__tests__/settings.extensions.defaults.test.tsx=:
+  choose the =workspace= scope (and then =repo=) in the per-scope editor,
+  add an Extension, and assert the request to
+  =/api/v1/extensions/defaults= carries the selected =workspaceId= (or
+  =repoId=). It fails today (the scope is sent alone). The same assertion
+  for the marketplace install's =setExtensionDefaults= call. Control: the
+  =org= scope, which needs no id and succeeds today.

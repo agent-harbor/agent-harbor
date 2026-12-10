@@ -1,0 +1,62 @@
+#+TITLE: Extension grants and per-plugin update policies live at other config paths than Extensions.md says (and the spec disagrees with itself)
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: crates/ah-extensions/src/grants.rs, crates/ah-rest-server/src/extension_install.rs, specs/Extensions.md
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :class: security
+  :END:
+
+* Observed
+
+  =crates/ah-extensions/src/grants.rs:11-22, :65-77@3f2dea326c=
+  (=GRANTS_KEY=, =UPDATE_POLICY_OVERRIDES_KEY=) store grants at
+  =extensions.<name>.grants.<part-type>.<part-id>= and per-plugin policies
+  at =extensions.<name>.update-policy-overrides.<part-type>.<part-id>=
+  (used by =crates/ah-rest-server/src/extension_install.rs:741=). Nothing
+  reads =extensions.<name>.plugins.*=. The repo-writable narrowing keys
+  =select-parts= / =deny-capabilities= the code honours are not in the
+  spec.
+
+  Severity: medium. An admin's documented pin or ceiling has no effect: an
+  absent administrator ceiling imposes no constraint (=GrantRole=), so a
+  ceiling written at the documented key leaves the owner's approvals
+  unbounded.
+
+* Expected
+
+  =specs/Extensions.md= :875-880, :975-979, :683@3f2dea326c:
+  =extensions.<name>.plugins.<part-type>.<part-id>.grants= and
+  =....update-policy=; but :578 says =extensions.<name>.grants=. The spec
+  should name the keys the code reads, once.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only.
+
+* Related
+
+  - =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, finding EXT-1.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A test in =crates/ah-extensions/tests/capability_grants.rs=: pin
+  =extensions.X.plugins.ui.p1.update-policy = "only-manual-update"= at org
+  scope with =auto-update-always= in the owner record; expected
+  =effective_update_policy= returns =only-manual-update= (fails today: it
+  returns =auto-update-always=). Control: the same pin under
+  =extensions.X.update-policy-overrides.ui.p1= is honoured today. A second
+  case writes an administrator ceiling at
+  =extensions.X.plugins.<part-type>.<part-id>.grants= and expects the
+  effective grant to be bounded by it. If the resolution is instead to
+  edit the spec to name the keys the code reads, the record is closed by
+  that edit, re-checked by a reader against =grants.rs=.

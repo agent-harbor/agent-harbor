@@ -1,0 +1,50 @@
+#+TITLE: The fleet orchestrator's Sync stage is a placeholder that always succeeds, so =sync=, =build= and =full= move no files
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: crates/ah-fleet-orchestrator/src/stage.rs
+  :kind: divergence
+  :severity: high
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =execute_sync=
+  (=crates/ah-fleet-orchestrator/src/stage.rs:481-516@3f2dea326c=): "For
+  now, we report success as a placeholder since the actual sync requires
+  MutagenProject", completing with "Sync stage completed (placeholder)";
+  the Build stage then skips the flush.
+
+  Severity: high. Existing-VM-Fleet-Setup M5A-M5H are all marked done.
+
+* Expected
+
+  =specs/Existing-VM-Fleet-Setup.md:349@3f2dea326c=: "Start/flush Mutagen
+  sync to all VMs".
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only. Audit item VF-1 in
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test, in =crates/ah-fleet-orchestrator/tests/=: run
+  =ah-fleet-orchestrator sync= against a one-VM fleet whose remote
+  workspace is empty (a local SSH target or the crate's mock remote) and
+  assert that the local workspace's files are present remotely after the
+  stage reports success. Today it exits 0 and the remote stays empty.
+  Control: a stage that genuinely fails (an unreachable host) is reported
+  as failed.

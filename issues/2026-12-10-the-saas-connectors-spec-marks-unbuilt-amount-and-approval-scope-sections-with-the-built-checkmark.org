@@ -5,10 +5,10 @@
   :status: provisional
   :recorded: 2026-12-10
   :observed_in: agent-harbor @ 3f2dea326c
-  :area: =specs/Department-SaaS-Connectors.md= status markers
+  :area: specs/Department-SaaS-Connectors.md
   :kind: contradiction
   :severity: low
-  :source: audit-ah-top-3, spec-vs-implementation audit (=docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, SAAS-3), 2026-12-10
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
   :END:
 
 * Observed
@@ -28,7 +28,7 @@
   The front matter says =status: Draft= and :11 "☐ Proposed" while the
   body marks many parts built, with amendments through 2026-12-05.
 
-  Severity: low. Spec defect.
+  Severity: low. Spec defect; the audit's verdict: contradicts.
 
 * Expected
 
@@ -40,7 +40,8 @@
 
   Found by reading code at 3f2dea326c; nothing was run.
 
-  Read only.
+  Read only. Audit item SAAS-3 in
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
 
 * Related
 
@@ -52,5 +53,13 @@
 
   Not yet confirmed.
 
-  Test idea: parse a manifest with the § Amounts rule; it is
-  refused at parse time with an unknown-field error.
+  No program run can demonstrate the marker's two meanings: it is two
+  uses of the same mark in one document that disagree. It is confirmed by
+  an independent reader re-checking the quotes in * Observed against the
+  cited code at the current tip, and closed by the edit to the document.
+
+  The § Amounts half has a check: parse a manifest carrying the § Amounts
+  rule (=amount = { unit = "minor", ... }=) with
+  =ExtensionManifest::from_str=. It is refused today with an
+  unknown-field error, which shows the section is not built while it
+  carries the "built" mark.
