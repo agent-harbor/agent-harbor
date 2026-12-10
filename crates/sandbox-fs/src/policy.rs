@@ -15,7 +15,8 @@
 //! The invariant it encodes: in static mode the set of writable paths is
 //! exactly [`WritePlan::writable`], and nothing on it can re-expose the host
 //! (`/` is never writable, overlays never shadow the workspace, hidden paths
-//! are applied after overlays).
+//! are applied after overlays). In every posture the host cgroupfs
+//! ([`CGROUPFS_DIR`]) is read-only.
 
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
@@ -80,6 +81,23 @@ pub const HOST_RUN_KEPT: &[&str] = &[
 pub const HOST_DAEMON_DIRS: &[&str] =
     &["/var/lib/incus", "/var/lib/lxd", "/var/snap/lxd/common/lxd"];
 
+/// The host's cgroup filesystem, read-only in every posture
+/// (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §5.4.1, §10, §11).
+///
+/// The sandbox's own delegated `sbx-<uuid>/` cgroup holds its limits
+/// (`memory.max`, `pids.max`, `cpu.max`, ...), and the launcher creates it,
+/// like the rest of its delegated scope, as the caller, whom the workload
+/// runs as. File permissions therefore do not stop the workload: with a
+/// writable cgroupfs it could lift its own limits, or write its PID into the
+/// `cgroup.procs` of another cgroup of the scope and leave its own. Static
+/// mode seals it with the rest of the tree; dynamic mode adds it to
+/// [`WritePlan::readonly_paths`] whatever read-only paths the caller asks
+/// for. Recursively: on a cgroup v1 or hybrid host the hierarchies are
+/// mounted below it. A sandbox that allows nesting gets a fresh, delegated
+/// `cgroup2` mounted over it once the tree is sealed (§31.2); that is a new
+/// mount, not this one re-opened.
+pub const CGROUPFS_DIR: &str = "/sys/fs/cgroup";
+
 /// Error produced when the policy inputs are inconsistent or unsafe.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PolicyError {
@@ -105,7 +123,8 @@ pub struct PolicyInputs {
     /// Requested copy-on-write overlays (`--overlay` plus the default tool
     /// caches). Only directories that exist should be passed.
     pub overlay_paths: Vec<PathBuf>,
-    /// Paths to seal read-only in dynamic mode.
+    /// Paths to seal read-only in dynamic mode. The plan seals
+    /// [`CGROUPFS_DIR`] as well, whether or not it is listed here.
     pub readonly_paths: Vec<PathBuf>,
     /// Paths to hide in static mode (`--blacklist`).
     pub blacklist_paths: Vec<PathBuf>,
@@ -140,7 +159,9 @@ pub enum OverlaySkip {
 pub struct WritePlan {
     /// Seal the entire mount tree read-only (static mode).
     pub seal_root: bool,
-    /// Individually sealed paths (dynamic mode `readonly_paths`).
+    /// Individually sealed paths, each recursively (dynamic mode: the
+    /// caller's `readonly_paths`, then [`CGROUPFS_DIR`]). Empty in static
+    /// mode, which seals the whole tree.
     pub readonly_paths: Vec<PathBuf>,
     /// Overlays to mount, outermost first.
     pub overlays: Vec<PathBuf>,
@@ -181,9 +202,11 @@ pub struct WritePlan {
 
 impl WritePlan {
     /// True when `path` is inside (or equal to) one of the writable areas.
+    /// Without [`Self::seal_root`] (dynamic mode) that is every path not
+    /// inside (or equal to) one of [`Self::readonly_paths`].
     pub fn allows_write(&self, path: &Path) -> bool {
         if !self.seal_root {
-            return true;
+            return !self.readonly_paths.iter().any(|r| path.starts_with(r));
         }
         self.writable.iter().any(|w| path.starts_with(w))
     }
@@ -324,8 +347,15 @@ pub fn plan_write_policy(inputs: &PolicyInputs) -> Result<WritePlan, PolicyError
     );
 
     if !inputs.static_mode {
+        // The host cgroupfs is sealed in this posture too, whatever the
+        // caller's list says (see [`CGROUPFS_DIR`]). `sandbox-core` seals the
+        // read-only paths after every bind it makes in this posture
+        // (`seal_tree`), and the plan re-opens nothing, so no workspace or
+        // `--mount-rw` at, above or below it makes it writable again.
+        let readonly_paths =
+            inputs.readonly_paths.iter().cloned().chain([PathBuf::from(CGROUPFS_DIR)]);
         return Ok(WritePlan {
-            readonly_paths: dedup_ordered(inputs.readonly_paths.iter().cloned()),
+            readonly_paths: dedup_ordered(readonly_paths),
             hidden_ipc_dirs,
             kept_host_paths,
             preserved_ipc_paths,
@@ -362,7 +392,7 @@ pub fn plan_write_policy(inputs: &PolicyInputs) -> Result<WritePlan, PolicyError
         writable.push(PathBuf::from("/tmp"));
         writable.push(PathBuf::from("/dev/shm"));
     }
-    // Deliberately absent: `/sys/fs/cgroup`. The delegated `sbx-*` directory
+    // Deliberately absent: [`CGROUPFS_DIR`]. The delegated `sbx-*` directory
     // holds the sandbox's own limits (`memory.max`, `pids.max`, ...) and is
     // owned by the caller, so a writable cgroupfs would let the workload lift
     // its limits or migrate out of its cgroup.
@@ -487,7 +517,8 @@ mod tests {
     }
 
     /// Dynamic mode never seals the root, and of the static-mode measures
-    /// carries only the readonly list (and the IPC hiding, see
+    /// carries only the readonly list, to which it adds the host cgroupfs
+    /// (see `every_posture_seals_cgroupfs`), and the IPC hiding (see
     /// `every_posture_hides_session_ipc`).
     #[test]
     fn dynamic_mode_only_applies_readonly_paths() {
@@ -500,12 +531,152 @@ mod tests {
         };
         let plan = plan_write_policy(&inputs).unwrap();
         assert!(!plan.seal_root);
-        assert_eq!(plan.readonly_paths, vec![p("/etc"), p("/usr")]);
+        assert_eq!(
+            plan.readonly_paths,
+            vec![p("/etc"), p("/usr"), p("/sys/fs/cgroup")]
+        );
         assert!(plan.overlays.is_empty());
         assert!(plan.hidden_paths.is_empty());
         assert!(plan.writable.is_empty());
         assert!(!plan.private_dev_shm);
         assert!(plan.allows_write(Path::new("/home/u/x")));
+        // A read-only path is not writable, nor is anything below it; a
+        // sibling that merely shares a name prefix is.
+        for sealed in ["/etc", "/etc/hosts", "/usr/bin/env"] {
+            assert!(
+                !plan.allows_write(Path::new(sealed)),
+                "{sealed} is writable"
+            );
+        }
+        assert!(plan.allows_write(Path::new("/etcetera/x")));
+    }
+
+    /// Files of the host cgroupfs that a sandbox workload must never write
+    /// (§5.4.1, §10, §11): the limits of the sandbox's own delegated
+    /// `sbx-<uuid>/` cgroup, and the `cgroup.procs` files through which it
+    /// could move itself out of it. Those of the delegated scope belong to
+    /// the caller, whom the workload runs as, so file permissions do not stop
+    /// the write; the last ones, above the scope, stand for the rest of the
+    /// hierarchy.
+    const CGROUP_FILES: &[&str] = &[
+        "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/ah-sandbox-7-u.scope/sbx-u/memory.max",
+        "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/ah-sandbox-7-u.scope/sbx-u/pids.max",
+        "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/ah-sandbox-7-u.scope/sbx-u/cpu.max",
+        "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/ah-sandbox-7-u.scope/sbx-u/cgroup.procs",
+        "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/ah-sandbox-7-u.scope/ah-supervisor/cgroup.procs",
+        "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/cgroup.procs",
+        "/sys/fs/cgroup/cgroup.procs",
+        "/sys/fs/cgroup",
+    ];
+
+    /// Asserts that `plan` keeps the host cgroupfs read-only: the plan seals
+    /// the whole tree or a read-only path at or above `/sys/fs/cgroup`, and
+    /// no area it makes writable again (a re-opened area, an overlay) lies
+    /// at, above or below it.
+    fn assert_cgroupfs_sealed(plan: &WritePlan, context: &str) {
+        let cgroupfs = Path::new("/sys/fs/cgroup");
+        assert!(
+            plan.seal_root || plan.readonly_paths.iter().any(|r| cgroupfs.starts_with(r)),
+            "{context}: nothing in the plan seals {}: {plan:?}",
+            cgroupfs.display()
+        );
+        for area in plan.writable.iter().chain(&plan.overlays) {
+            assert!(
+                !area.starts_with(cgroupfs) && !cgroupfs.starts_with(area),
+                "{context}: {} re-opens {}",
+                area.display(),
+                cgroupfs.display()
+            );
+        }
+        for file in CGROUP_FILES {
+            assert!(
+                !plan.allows_write(Path::new(file)),
+                "{context}: {file} must be sealed"
+            );
+        }
+    }
+
+    /// Issue 2026-12-10, "In the default dynamic mode a Linux sandbox
+    /// workload can lift its own cgroup limits and leave its cgroup, because
+    /// /sys/fs/cgroup stays writable": only the static plan sealed cgroupfs;
+    /// the dynamic plan, the default posture of `ah sandbox` and `ah agent
+    /// start`, sealed nothing but the caller's `readonly_paths` (by default
+    /// `/etc`, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`). Every posture
+    /// seals it, whatever `readonly_paths` the caller asks for.
+    #[test]
+    fn every_posture_seals_cgroupfs() {
+        let caller_readonly_paths = [
+            // `FilesystemConfig::default()`'s, which `ah sandbox` keeps.
+            ["/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64"].map(p).to_vec(),
+            Vec::new(),
+            vec![p("/opt/tools")],
+        ];
+        for static_mode in [true, false] {
+            for readonly_paths in &caller_readonly_paths {
+                let inputs = PolicyInputs {
+                    static_mode,
+                    readonly_paths: readonly_paths.clone(),
+                    ..static_inputs()
+                };
+                let plan = plan_write_policy(&inputs).unwrap();
+                assert_cgroupfs_sealed(
+                    &plan,
+                    &format!("static_mode={static_mode}, readonly_paths={readonly_paths:?}"),
+                );
+                if !static_mode {
+                    // The caller's paths are sealed as asked, in their order.
+                    assert_eq!(
+                        plan.readonly_paths[..readonly_paths.len()],
+                        readonly_paths[..],
+                        "the caller's read-only paths come first, unchanged"
+                    );
+                }
+            }
+        }
+    }
+
+    /// No input re-opens cgroupfs in dynamic mode: not a workspace or a
+    /// `--mount-rw` bind at, above or below it (dynamic mode seals its
+    /// read-only paths after every bind, `sandbox-core`'s `seal_tree`), not
+    /// an overlay (dynamic mode mounts none), not a caller list that already
+    /// names it or a path around it (sealed once, or both: harmless).
+    #[test]
+    fn no_dynamic_mode_input_re_opens_cgroupfs() {
+        let adversarial = [
+            PolicyInputs {
+                static_mode: false,
+                working_dir: Some(p("/sys/fs/cgroup/user.slice")),
+                bind_targets: vec![p("/sys/fs/cgroup"), p("/sys"), p("/sys/fs/cgroup/x")],
+                overlay_paths: vec![p("/sys/fs/cgroup"), p("/sys/fs"), p("/sys")],
+                ipc_endpoint_dirs: vec![p("/sys/fs/cgroup/ah")],
+                ..static_inputs()
+            },
+            PolicyInputs {
+                static_mode: false,
+                readonly_paths: vec![p("/sys/fs/cgroup"), p("/etc")],
+                ..static_inputs()
+            },
+            PolicyInputs {
+                static_mode: false,
+                readonly_paths: vec![p("/sys")],
+                ..static_inputs()
+            },
+        ];
+        for inputs in adversarial {
+            let plan = plan_write_policy(&inputs).unwrap();
+            assert_cgroupfs_sealed(&plan, &format!("{inputs:?}"));
+            assert!(!plan.seal_root);
+            assert!(plan.writable.is_empty() && plan.overlays.is_empty());
+            assert!(
+                plan.readonly_paths
+                    .iter()
+                    .filter(|r| r.as_path() == Path::new("/sys/fs/cgroup"))
+                    .count()
+                    <= 1,
+                "sealed once: {:?}",
+                plan.readonly_paths
+            );
+        }
     }
 
     /// Static mode hides the session runtime dirs and the system bus, and only
