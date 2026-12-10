@@ -2639,6 +2639,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - =specs/Manager-Agent.md= § The seed script: the format (agreed with FM20, 2026-11-24), assembly from the workspace, one launch configuration for S and its forks, and why the seeded launch may run inside a git repository.
     - =specs/CLI/manager.md=: =ah manager tui=, =ah manager journal=.
     - One account for S, the operator's fork and every event fork; sandboxed host-home launches choose, take =--account= and project like unsandboxed ones. _Approved 2026-12-07 by ZK (sandboxed host-home accounts, v2)._ (relayed by fm-mgr). Changed: =specs/Credentials-Management.md= § Stored accounts with the host HOME (the sandboxed host-home exception removed; carriers in and out of the sandbox, cleanup by the launcher, the hardened interposer option not taken), =specs/CLI/direct-launchers.md= (=--home-isolation host=), =specs/Manager-Agent.md= (=launchConfig.account=; § The seed script, "One account"), =specs/CLI/manager.md= (=ah manager tui --account/--accounts-strategy=). Cause (m4 step-0 smoke 6, 2026-12-07): S and the operator's fork ran sandboxed in the host home without =--account=, so =host_home_keeps_its_own_login= kept Claude Code's expired OAuth login although m4 held five stored accounts.
+    - One model for S, the operator's fork and every event fork: the workspace's =manager.model=. Operator ruling 2026-12-10 ("Pin Opus only"), relayed by fm-mgr. Changed: =specs/Manager-Agent.md= (=launchConfig.model=; § The seed script, "One model"; the =manager.model= bullet), =specs/CLI/manager.md= (=--print-seed= shows =model=). Cause (found by bridge-behaviour, 2026-12-10): =ah manager tui= ignored =manager.model=; the key was read only by the daemon's own Manager.
 
 *** Deliverables
     - [X] The format, agreed with FM20 (=specs/Manager-Agent.md= § The seed script). Its type, =ah_domain_types::manager_seed::SeedScript=, lands with FM20's branch.
@@ -2649,6 +2650,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - [ ] Watches armed in the operator's fork (v1: through its first message).
     - [X] One account: =launchConfig.account= (=ManagerLaunchConfig::account=), =--account= on S and the operator's fork, =agents[].settings.account= on every event fork's task request (=manager_task_request=); =ah manager tui --account/--accounts-strategy=; without =--account=, local mode chooses one account by the selection policy before S starts (=launch_credentials::choose_seeded_launch_account=), remote mode leaves it to the fleet proxy (Q119).
     - [X] Sandboxed host-home accounts: a sandboxed host-home launch selects and projects as an unsandboxed one (=host_home_keeps_its_own_login=, =project_host_home_account=); a directory carrier's own projection home is the one the sandbox exposes, writable, under the hidden projection root (=host_home_projection::sandbox_projection_exposure=; Linux binds, macOS Seatbelt re-open); the macOS stand-in releases the projection before =process::exit=.
+    - [X] One model: =ah manager tui= resolves =manager.model= from the workspace's precedence chain (=manager_seeded_launch::workspace_manager_model=), passes =--model= to S and the operator's fork, and registers =launchConfig.model= (=ManagerLaunchConfig::model=); an event fork's task request takes it as =agents[].model=, ahead of the host's own =manager.model= (=manager_task_request=); =--print-seed= shows =model=.
 
 *** Verification
     - test_name: seeded_launch_fork_runs_a_tool_on_the_launch_path
@@ -2695,6 +2697,22 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - test_name: a_dense_file_near_the_read_cap_is_split_conservatively
       file: crates/ah-cli/src/manager_seed_assembly_tests.rs
       description: A dense file near Claude Code's Read cap is read in ranges each under 20,000 tokens by a bytes/2 + 1-per-line estimate (step-0 smoke 7).
+      status: passing
+    - test_name: every_process_runs_the_launchs_one_model
+      file: crates/ah-cli/src/manager_seeded_launch_tests.rs
+      description: S and the operator's fork carry --model, the registration's launch configuration and --print-seed name it; without one, nothing names a model.
+      status: passing
+    - test_name: the_launch_reads_the_workspaces_manager_model
+      file: crates/ah-cli/src/manager_seeded_launch_tests.rs
+      description: The seeded launch reads [manager] model from the workspace's .agents/config.toml through the real loader, and finds none when unset.
+      status: passing
+    - test_name: a_launch_configurations_model_runs_every_event_fork
+      file: crates/ah-rest-server/src/manager_fresh_spawn.rs
+      description: An event fork's task request runs the launch configuration's model ahead of the host's; without one the host's choice stands.
+      status: passing
+    - test_name: a_launch_configuration_may_name_one_model
+      file: crates/ah-domain-types/src/manager_feed_launch.rs
+      description: launchConfig.model round-trips; an empty or non-string model is refused.
       status: passing
 
 ** FM22: The Manager on Any Server, Placed Like Any Session (Bridge Manager BRM1)

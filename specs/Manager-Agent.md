@@ -1924,7 +1924,10 @@ without executor selection: a resume or a fork finds the baseline's transcript o
 on the host and in the directory that wrote it), `sandbox` (`"local"`, the
 default, or `"none"`; § The seed script, "The sandbox") and `account` (the stored
 account every process runs on, as `--account` names it: the event forks' task
-requests carry it as `settings.account`; § The seed script, "One account"). Each part is optional. A malformed
+requests carry it as `settings.account`; § The seed script, "One account") and `model` (the
+model every process runs, as `--model` names it: the event forks' task requests carry it
+as `agents[].model`, ahead of the host's own `manager.model`; § The seed script, "One
+model"). Each part is optional. A malformed
 one fails the launch, naming the part
 (`ah_domain_types::manager_feed_launch::ManagerLaunchConfig`). Every launch that
 carries a launch configuration runs in the launching user's own home
@@ -2191,6 +2194,16 @@ served the conversation it continues (decision Q119 of
 so the launcher pins an account only when `--account` names one.
 
 _Approved 2026-12-07 by ZK (sandboxed host-home accounts, v2)._
+
+**One model** (operator ruling, 2026-12-10: "Pin Opus only"). S, the operator's
+fork and every event fork run the model `manager.model` names, resolved as `ah
+config show manager.model` resolves it in the workspace (the standard precedence
+chain, the workspace's `.agents/config.toml` included). The launcher passes
+`--model` to S and the operator's fork and registers the model in the launch
+configuration (`launchConfig.model`), so the host starts each event fork on it
+rather than on the host's own Manager model. `ah manager tui --print-seed` shows
+it (`model`). With `manager.model` unset, no process names a model and each runs
+the agent's default.
 
 <a id="the-seeded-launch-sandbox"></a>
 
@@ -4134,7 +4147,8 @@ was given, and so it does not schedule evaluations.
     Default: the model of that same `default-agents` entry, and when the entry
     names none, the agent's own default.
     Both take part in the standard precedence chain and are read by the server
-    and the daemon from the host's layers. With neither key set and no
+    and the daemon from the host's layers; `ah manager tui` reads
+    `manager.model` from the workspace's (§ The seed script, "One model"). With neither key set and no
     installed `default-agents` entry, there is no Manager and nothing is
     scheduled; the server logs why. The proposed `[fleet_manager] agent` and
     `model` keys are these two keys: the fleet manager is the Manager session

@@ -534,9 +534,16 @@ pub fn manager_task_request(
     settings: serde_json::Map<String, serde_json::Value>,
     parent: Option<&str>,
 ) -> serde_json::Value {
+    // A fork of a baseline launched from the command line runs the model its
+    // launch configuration names (the workspace's `manager.model`), as S
+    // does, rather than the host's own Manager model (Manager-Agent.md §
+    // The seed script, "One model").
+    let model = feed_launch(&settings)
+        .and_then(|launch| launch.model().map(String::from))
+        .or_else(|| choice.model.clone());
     let mut agent = serde_json::json!({
         "agent": { "software": choice.agent },
-        "model": choice.model.clone().unwrap_or_default(),
+        "model": model.unwrap_or_default(),
     });
     let executor = manager_executor(&settings, configured_executor);
     let (fixed_workdir, run_in_fixed_dir) = (fixed.path, fixed.unpinned_runs_here);
@@ -1416,5 +1423,56 @@ mod tests {
         assert_eq!(pinned["agents"][0]["settings"]["account"], "work_a");
         let unpinned = request(serde_json::json!({ "workdir": "/w" }));
         assert!(unpinned["agents"][0]["settings"].get("account").is_none());
+    }
+
+    /// Every event fork of a baseline whose launch configuration names a
+    /// model runs that model (`agents[].model`), whatever the host's own
+    /// Manager model is: S runs the workspace's `manager.model`, and its forks
+    /// must too (Manager-Agent.md § The seed script, "One model"). Without
+    /// one, the host's choice stands, and without that the agent's default.
+    #[test]
+    fn a_launch_configurations_model_runs_every_event_fork() {
+        let request = |host_model: Option<&str>, launch_config: serde_json::Value| {
+            let choice = ManagerAgentChoice {
+                agent: AgentSoftware::Claude,
+                model: host_model.map(String::from),
+            };
+            let mut settings = serde_json::Map::new();
+            settings.insert(
+                "managerFeed".to_string(),
+                serde_json::json!({
+                    "conversation": "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f",
+                    "launch": "fork",
+                    "stateDir": "/state",
+                    "launchConfig": launch_config,
+                }),
+            );
+            manager_task_request(
+                &choice,
+                FixedDir {
+                    path: "/var/lib/ah/manager-workdir",
+                    unpinned_runs_here: true,
+                },
+                None,
+                "evaluate".to_string(),
+                "evaluation",
+                settings,
+                None,
+            )
+        };
+        let named = request(
+            Some("sonnet"),
+            serde_json::json!({ "workdir": "/w", "model": "opus" }),
+        );
+        assert_eq!(named["agents"][0]["model"], "opus");
+        let named = request(
+            None,
+            serde_json::json!({ "workdir": "/w", "model": "opus" }),
+        );
+        assert_eq!(named["agents"][0]["model"], "opus");
+        let unnamed = request(Some("sonnet"), serde_json::json!({ "workdir": "/w" }));
+        assert_eq!(unnamed["agents"][0]["model"], "sonnet");
+        let neither = request(None, serde_json::json!({ "workdir": "/w" }));
+        assert_eq!(neither["agents"][0]["model"], "");
     }
 }
