@@ -153,7 +153,7 @@ describe('fst_b_55 expanded rows are windowed with the top-level rows', () => {
     expect(members.textContent).not.toMatch(/echo c0(?!\d)/);
   });
 
-  it('an unfolded Executive turn of thousands of entries keeps the DOM bounded', async () => {
+  it('an unfolded Executive turn of hundreds of entries keeps the DOM bounded', async () => {
     const { container } = feed(oneLongTurn(3000), 0);
     const expand = await waitFor(() => {
       const button = container.querySelector<HTMLButtonElement>('[data-executive-expand]');

@@ -1780,7 +1780,7 @@ function HiddenDivider(props: { item: FeedItem; ctx: Ctx }) {
       </div>
       <Show when={open()}>
         <div class="af-members">
-          <RowList items={props.item.children} ctx={props.ctx} nested />
+          <WindowedRowList items={props.item.children} ctx={props.ctx} nested />
         </div>
       </Show>
     </>
@@ -1880,7 +1880,8 @@ const VIRTUAL_FROM = 150;
 
 /**
  * FST-B-55: the rows inside an expanded row (the members of an open Compact
- * group, the entries of an unfolded Executive turn, a sub-agent's steps) are
+ * group, the entries of an unfolded Executive turn, a sub-agent's steps, an
+ * opened run of hidden events) are
  * windowed with the top-level rows: from {@link VIRTUAL_FROM} rows, only those
  * near the viewport are in the DOM, between two spacers, measured as they
  * render. The window is the same scroll container's viewport the top-level
@@ -1889,9 +1890,13 @@ const VIRTUAL_FROM = 150;
  * above them, neither moves nor loses focus as they mount and unmount.
  */
 function WindowedRowList(props: { items: FeedItem[]; ctx: Ctx; nested?: boolean }) {
-  const visible = createMemo(() => visibleIn(props.ctx, props.items));
+  // The context, read once under this component's owner: a caller may pass a
+  // getter that derives a context per read (`oneLineCtx`), and the scroll
+  // listener and the virtualizer's frame callback read it outside any owner.
+  const ctx = createMemo(() => props.ctx);
+  const visible = createMemo(() => visibleIn(ctx(), props.items));
   const [top, setTop] = createSignal<HTMLElement>();
-  const container = () => props.ctx.scroller?.();
+  const container = () => ctx().scroller?.();
   const windowed = () => container() !== undefined && visible().length > VIRTUAL_FROM;
   const virtual = createRowVirtualizer({
     keys: createMemo(() => visible().map(item => item.id)),
@@ -1921,10 +1926,13 @@ function WindowedRowList(props: { items: FeedItem[]; ctx: Ctx; nested?: boolean 
       />
       <RowList
         items={props.items}
-        ctx={props.ctx}
+        ctx={ctx()}
         nested={props.nested ?? false}
         window={windowed() ? virtual.range() : undefined}
-        measure={windowed() ? virtual.measure : undefined}
+        // Every row is measured while there is a viewport, so a list that
+        // grows past the threshold (a live session) already knows the heights
+        // of the rows it rendered whole.
+        measure={container() ? virtual.measure : undefined}
       />
       <div style={{ height: `${virtual.bottomPad()}px` }} aria-hidden="true" />
     </>
@@ -1946,7 +1954,7 @@ function ExecutiveSummary(props: {
   const n = () => props.turn.count;
   const events = () => `${n()} ${n() === 1 ? 'event' : 'events'}`;
   /** The turn's events unfold BELOW the expand row (the summary is read first and never moves). */
-  const entries = (
+  const entries = () => (
     <div class="af-exec-entries" aria-label={`This turn's ${events()}`}>
       {/* The summary carries the turn's mark; its entries do not repeat it.
           The entries are inside one conversation event (the turn), so no fork
@@ -1990,7 +1998,7 @@ function ExecutiveSummary(props: {
         </svg>
         {open() ? `Hide the turn's ${events()}` : `Show everything in this turn (${events()})`}
       </button>
-      <Show when={open()}>{entries}</Show>
+      <Show when={open()}>{entries()}</Show>
     </div>
   );
 }
