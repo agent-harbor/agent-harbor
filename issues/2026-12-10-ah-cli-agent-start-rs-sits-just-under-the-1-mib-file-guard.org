@@ -1,0 +1,39 @@
+#+TITLE: ah-cli's agent/start.rs sits just under the 1 MiB file guard
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =ee4e5fc29204= (found landing Halt-Discovery H7)
+  :area: =crates/ah-cli/src/agent/start.rs=, =scripts/hooks/check-added-large-files.py=
+  :END:
+
+* Observed
+
+  - Merging =origin/agents= into the Halt-Discovery H7 branch (merge
+    =8508322dec=) took =crates/ah-cli/src/agent/start.rs= to 1,048,601 bytes,
+    25 over the 1 MiB (1,048,576-byte) guard; the =check-added-large-files=
+    hook refused the commit. Shortening two comments brought it to 1,048,525
+    bytes, 51 under.
+  - On =agents= at =ee4e5fc29204= the file is 1,046,979 bytes, 1,597 under:
+    one ordinary change from refusal again.
+  - =record.rs= and =handlers/sessions.rs= hit the same guard earlier and were
+    split (=04d2e2e415a3= for =sessions.rs=); =start.rs= has had no split.
+
+* Expected
+
+  The 1 MiB ceiling the =check-added-large-files= hook enforces
+  (=.pre-commit-config.yaml=, see also
+  [[file:2026-10-30-the-1-mib-file-ceiling-is-not-enforced-on-every-push.org][the ceiling-enforcement issue]])
+  leaves room for normal work: a file that every agent-launch change touches
+  should not be one comment away from refusal, which pushes contributors to
+  trim comments instead of making the change.
+
+* Notes
+
+  - Likely fix: a move-only split of =start.rs= into submodules (its tests
+    and the sandbox environment tables, =SANDBOX_RUNTIME_PARENT_ENV_VARS= and
+    its neighbours, are the obvious candidates), as was done for
+    =sessions.rs=.
+  - The two comments shortened in =8508322dec= can be restored once the file
+    has room.

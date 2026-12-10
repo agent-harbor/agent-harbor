@@ -42,6 +42,14 @@ pub enum DraftSource {
     /// `Screen` does. Not measured against a real Claude Code: the
     /// suggestion's appearance is modelled on dim-SGR rendering.
     ScreenDimSuggestion,
+    /// As `Screen`, and the agent draws a placeholder in its empty composer,
+    /// which the terminal model gives like typed text: an input line that is
+    /// exactly the placeholder is an empty composer (Cursor CLI's
+    /// `Add a follow-up`, measured on 2026.11.10-731fb78; it draws the
+    /// placeholder and the prompt glyph before it dim, and typed text and the
+    /// glyph before it not dim, so a person who types the placeholder's exact
+    /// words reads as an empty composer, the one misreading this allows).
+    ScreenPlaceholder { placeholder: &'static str },
     /// The agent keeps its draft only in memory and draws no edge that shows
     /// where its composer ends (codex), so the screen cannot show a draft
     /// whole: an empty composer is readable, anything else is not. The
@@ -297,6 +305,44 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
         quirks: "the conversation store is <id>.db (1.3.5; earlier builds wrote a .pb trajectory). The title request precedes every first turn. run_command requires WaitMsBeforeAsync, toolSummary and toolAction (1.3.5). The SQLite 'disk I/O error: bad address' seen on 2026-11-03 under one lab host's shim did not reproduce on 2026-11-08 (nixos-ci-bare-002, tmpfs, shim 0.6.16).",
     },
     LiveUpgradeDeclaration {
+        agent: "cursor-cli",
+        // `cursor-agent --resume <chatId>` (specs/3rd-Party-Agents/Cursor-CLI.md
+        // § Session continuation); no lab has measured a resume, a quit or
+        // the keys that empty the composer, so it cannot be stopped for an
+        // upgrade.
+        resume_argv: "cursor-agent --resume {id}",
+        quit: None,
+        // Measured on 2026.11.10-731fb78 in the SAC-M8 harness (2026-12-10,
+        // `tests/fixtures/idle-prompts/cursor-after-turn.screen`,
+        // `cursor-slash-menu.screen`, `tests/fixtures/drafts/cursor-draft1.screen`,
+        // `tests/fixtures/dialogs/cursor-trust.screen`): the composer is a
+        // block of background colour, `  → Add a follow-up` between blank
+        // padding rows, and a typed line replaces the placeholder.
+        idle_prompt: "→ ",
+        prompt_frame: PromptFrame::Padded,
+        draft: DraftSource::ScreenPlaceholder {
+            placeholder: "Add a follow-up",
+        },
+        turn_end_report: Some("stop hook (~/.cursor/hooks.json)"),
+        sub_agent_report: None,
+        background_store: "unknown",
+        watcher_classes: "unknown",
+        observability: Observability {
+            tool_executions: false,
+            sub_agents: false,
+            watchers: false,
+            background: false,
+            schedules: false,
+            queued_input: false,
+        },
+        resume_behavior: Measured::Unmeasured,
+        // Only the composer's screen was measured (2026.11.10-731fb78, above);
+        // the resume behaviour, the quit and the activity classes were not, so
+        // no version is verified for a live upgrade.
+        tested_versions: &[],
+        quirks: "only the composer's screen is measured (2026.11.10-731fb78): the placeholder seen after a turn is `Add a follow-up`; the one before the first turn was not captured, so it reads as text until measured",
+    },
+    LiveUpgradeDeclaration {
         agent: "amp",
         resume_argv: "amp threads continue {id}",
         quit: None,
@@ -334,6 +380,10 @@ pub fn declaration_for_software(software: &str) -> Option<&'static LiveUpgradeDe
         "claude" | "claude-code" | "claude code" => "claude-code",
         "codex" => "codex",
         "grok" => "grok",
+        // `cursor-cli` is the launcher's name (`AgentSoftware::CursorCli`),
+        // `cursor-agent` the binary's; `cursor` parses to the CLI too. The
+        // Cursor editor (`cursor-gui`) is another agent.
+        "cursor-cli" | "cursor-agent" | "cursor" => "cursor-cli",
         "opencode" | "open-code" => "opencode",
         "agy" | "antigravity" | "anti-gravity" => "agy",
         "amp" => "amp",

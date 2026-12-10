@@ -431,9 +431,11 @@ def t_only_the_sessions_mcp_servers_reach_an_allow_listed_agent() -> int:
                             "model": MODEL_NAME},
             "output": {"format": "text", "flavor": "native", "nonInteractive": True},
             # The dynamic posture: the host stays writable where file permissions
-            # allow, so a planted server that starts can leave its marker.
-            "sandbox": {"allow-network": False, "allow-escape": False, "containers": False, "vm": False,
-                        "allow-kvm": False},
+            # allow, so a planted server that starts can leave its marker. Nesting
+            # stays at the local defaults: containers = false and vm = false had no
+            # effect in a Linux local sandbox and are refused there
+            # (sandbox_field_not_enforced, Sandbox-Spec.md § Backend admission).
+            "sandbox": {"allow-network": False, "allow-escape": False, "allow-kvm": False},
             "extensions": {"with": [EXTENSION]},
         }
         if case == "allowlisted":

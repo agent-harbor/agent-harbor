@@ -1,0 +1,55 @@
+#+TITLE: ah open refuses a shared link without host instead of opening it on the local WebUI
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 180492580f (spec-vs-implementation audit, code reading; not run)
+  :area: crates/ah-cli/src/session_join.rs (=classify_target=); crates/ah-cli/src/session_cmd.rs (=join_remote_share=)
+  :spec: specs/Handling-AH-URL-Scheme.md § URL shapes (=shared/=), § URL Forms and Validation
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-4b, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Found by reading code; nothing was run.
+
+  For =agent-harbor://shared/<id>?st=<t>= with no =host=, =classify_target=
+  sets =base_url= to the configured server (=--server=, =--remote-server=, or
+  the config's =remote-server=), else =None=. =join_remote_share= then fails
+  with "no server origin for the shared session: pass a full permalink or add
+  --server <URL>". It does not try the user's local daemon or WebUI. The test
+  =shared_link_without_resolvable_origin_reports_clear_error= asserts this
+  error.
+
+* Expected
+
+  Handling-AH-URL-Scheme.md § URL shapes: "When =host== is omitted the origin
+  defaults to the local WebUI, as before." § URL Forms and Validation: the
+  =host= parameter is optional, "defaulting to the local WebUI when omitted".
+  The desktop app does open such a link on its local WebUI
+  (=/shared/<id>?st=…=). Either the spec should state that =ah open= needs
+  =host= or a configured server, or =ah open= should fall back to the local
+  daemon's origin.
+
+* Evidence
+
+  At agents 180492580f:
+  - crates/ah-cli/src/session_join.rs:103 (=parsed.host.or_else(|| flags.server.clone())=).
+  - crates/ah-cli/src/session_cmd.rs:3290-3297 (=server= from flags or config only), 3430-3432 (the error).
+  - crates/ah-cli/tests/open_shared_routing.rs:78-93 (the test that expects the error).
+  - specs/Handling-AH-URL-Scheme.md:188-189, 967-977.
+
+* Related
+
+  - the draft about the desktop app dropping =host= (2026-12-10): the two handlers disagree in the opposite direction.
+
+* Confirmation
+
+  With a running local daemon that holds a share =<id>= with token =<t>= and no
+  =remote-server= configured, run =ah open 'agent-harbor://shared/<id>?st=<t>'=
+  in a terminal. Check: it joins against the local daemon's origin. Today it
+  exits with "no server origin". Negative control: the same link with
+  =&host=<local daemon origin>= joins.
