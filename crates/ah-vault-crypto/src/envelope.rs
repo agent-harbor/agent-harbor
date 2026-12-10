@@ -30,10 +30,11 @@
 //! open under the object's DEK wrap. When the version or the KEK changes but
 //! the content does not (a Team Key rewrap, a `409` retry),
 //! [`rebind_object_dek`] re-wraps the DEK and leaves the payload as it is.
-//! [`migrate_object`] re-seals a format-1 object at rest in format 2 during the
-//! explicit migration step of its vault, and refuses to once the vault's format
-//! marker ([`crate::vault_format`]) says the step has run; [`adopt_object`]
-//! takes a format-1 object over on its user's explicit request.
+//! [`migrate_object`] re-seals a format-1 object at rest in format 2 only while
+//! the explicit migration step of its vault runs (its format marker,
+//! [`crate::vault_format`], says so), and refuses on every other verdict;
+//! [`adopt_object`] takes a format-1 object over, one at a time, on its user's
+//! explicit request.
 //!
 //! The format-1 functions ([`seal_secret`], [`open_secret`], [`wrap_dek`],
 //! [`unwrap_dek`], [`seal_with_envelope`], [`open_envelope`]) bind only constant
@@ -300,10 +301,13 @@ pub enum Migration {
 
 /// Migrate one vault object **at rest** from format 1 to format 2,
 /// idempotently, as part of the explicit migration step of its vault
-/// (`specs/Platform-Login-and-Credential-Sync.md` § "Object binding"). The
-/// step re-seals every format-1 object the device holds and then writes the
-/// vault's format marker ([`crate::vault_format::seal_format_marker`]); it
-/// never runs on unlock or on sight of an object.
+/// (`specs/Platform-Login-and-Credential-Sync.md` § "Object binding", "The
+/// migration step"). The step writes the vault's running format marker
+/// ([`crate::vault_format::seal_format_marker`] with
+/// [`crate::vault_format::MigrationStep::Running`]) durably, re-seals every
+/// format-1 object the device holds, and then writes the completed marker once
+/// the re-sealed files and their ledger records are durable. It never runs on
+/// unlock or on sight of an object.
 ///
 /// `verdict` is what the device's format marker says about the vault
 /// ([`crate::vault_format::read_format_marker`]):
@@ -311,31 +315,39 @@ pub enum Migration {
 /// - Both blobs in format 2: [`Migration::Current`], without opening anything,
 ///   whatever the verdict. Each ordinary [`open_object`] checks the object
 ///   under the binding its reader expects.
-/// - Both blobs in format 1, on a vault the device has already migrated
-///   ([`MarkerVerdict::Migrated`]): [`CryptoError::FormatDowngrade`]. Nothing
-///   is opened, `binding_for` is not called and nothing is sealed: after the
-///   step, a format-1 object at rest was put there by something else (an
-///   older release, or a relay it pulled from) and is refused, so the vault
-///   never certifies it. Only [`adopt_object`] takes one over, on its user's
-///   explicit request.
-/// - Both blobs in format 1, on any other verdict (the step's first run, or a
-///   run again after it was interrupted or after the marker failed closed):
-///   the object is opened with the format-1 associated data, and
-///   `binding_for` is called once with the (authenticated) plaintext. It
-///   returns the binding to seal the object under, or an error, which the
-///   migration returns without sealing anything. The vault checks there that
-///   the payload names this object, and returns the vault id, the object id,
-///   the payload's tombstone flag and the version: the ledger's version + 1
-///   for an object the ledger holds, 0 for one it does not. The plaintext is
-///   then sealed afresh with [`seal_object_with`] (a fresh DEK wrapped to the
-///   same `kek`, and the payload's own AEAD backend), and zeroized.
+/// - Both blobs in format 1, while the step runs
+///   ([`MarkerVerdict::Migrating`]: the step's first run, or its resumption
+///   after an interruption): the object is opened with the format-1
+///   associated data, and `binding_for` is called once with the
+///   (authenticated) plaintext. It returns the binding to seal the object
+///   under, or an error, which the migration returns without sealing
+///   anything. The vault checks there that the payload names this object, and
+///   returns the vault id, the object id, the payload's tombstone flag and the
+///   version: the ledger's version + 1 for an object the ledger holds, 0 for
+///   one it does not. The plaintext is then sealed afresh with
+///   [`seal_object_with`] (a fresh DEK wrapped to the same `kek`, and the
+///   payload's own AEAD backend), and zeroized.
+/// - Both blobs in format 1, before the step has started
+///   ([`MarkerVerdict::NotMigrated`]): [`CryptoError::InvalidParameter`]. The
+///   step starts by writing its running marker, so that an interruption
+///   leaves the vault in format 2 rather than in a mix the device would still
+///   write format 1 to.
+/// - Both blobs in format 1, on every other verdict
+///   ([`MarkerVerdict::Migrated`], and the fail-closed
+///   [`MarkerVerdict::Missing`] and [`MarkerVerdict::Invalid`]):
+///   [`CryptoError::FormatDowngrade`]. Nothing is opened, `binding_for` is not
+///   called and nothing is sealed. After the step, or on a device that may
+///   have run it and lost its marker, a format-1 object at rest may have been
+///   put there by something else (an older release, or a relay it pulled
+///   from); re-running the step must not certify it. Only [`adopt_object`]
+///   takes one over, on its user's explicit request.
 /// - One blob in each format: [`CryptoError::Decryption`], as in
 ///   [`open_object`]; no object is written that way.
 ///
 /// The step certifies what it is given: a format-1 object carries no labels to
 /// check, so it ends up bound to whatever `binding_for` returns. That is why
-/// it runs only when its user asks, and why it is closed once the vault is
-/// migrated.
+/// it runs only when its user asks, and only while its running marker says it
+/// runs.
 pub fn migrate_object<'b>(
     kek: &SymmetricKey,
     wrapped_dek: &[u8],
@@ -345,28 +357,37 @@ pub fn migrate_object<'b>(
 ) -> Result<Migration> {
     match (wire_format(wrapped_dek)?, wire_format(sealed_secret)?) {
         (WireFormat::ObjectBound, WireFormat::ObjectBound) => Ok(Migration::Current),
-        (WireFormat::Generic, WireFormat::Generic) => {
-            if verdict == MarkerVerdict::Migrated {
-                return Err(CryptoError::FormatDowngrade);
+        (WireFormat::Generic, WireFormat::Generic) => match verdict {
+            MarkerVerdict::Migrating => {
+                reseal_format_1(kek, wrapped_dek, sealed_secret, binding_for)
+                    .map(Migration::Resealed)
             }
-            reseal_format_1(kek, wrapped_dek, sealed_secret, binding_for).map(Migration::Resealed)
-        }
+            MarkerVerdict::NotMigrated => Err(CryptoError::InvalidParameter(
+                "the migration step starts by writing its running format marker",
+            )),
+            MarkerVerdict::Migrated | MarkerVerdict::Missing | MarkerVerdict::Invalid => {
+                Err(CryptoError::FormatDowngrade)
+            }
+        },
         _ => Err(CryptoError::Decryption),
     }
 }
 
-/// Adopt a format-1 object that only the relay still holds, on its user's
-/// explicit request (`specs/Platform-Login-and-Credential-Sync.md`
-/// § "Object binding", "Adopting a format-1 object from the relay"): open it
-/// with the format-1 associated data, let `binding_for` check the plaintext
-/// and return the binding (the relay's version + 1, never below the floor),
-/// and seal it afresh in format 2, as [`migrate_object`] does.
+/// Adopt one format-1 object, on its user's explicit request
+/// (`specs/Platform-Login-and-Credential-Sync.md` § "Object binding",
+/// "Adopting a format-1 object"): open it with the format-1 associated data,
+/// let `binding_for` check the plaintext and return the binding, and seal it
+/// afresh in format 2, as [`migrate_object`] does. The object is one that
+/// only the relay still holds (bound at the relay's version + 1, never below
+/// the floor), or one found at rest after the migration step, including on a
+/// device whose marker fails closed (bound at the ledger's version + 1).
 ///
-/// It is the one path that takes a format-1 object over on a migrated vault,
-/// so the caller asks its user first, naming the object and the version the
-/// relay served. A pair already in format 2 is not adopted
-/// ([`CryptoError::InvalidParameter`]: open it with [`open_object`]), and a
-/// pair in two formats fails as [`CryptoError::Decryption`].
+/// It is the one path that takes a format-1 object over once the vault is
+/// migrated or treated as migrated, so the caller asks its user first, naming
+/// the object and the version it was found at, and logs each confirmation. A
+/// pair already in format 2 is not adopted ([`CryptoError::InvalidParameter`]:
+/// open it with [`open_object`]), and a pair in two formats fails as
+/// [`CryptoError::Decryption`].
 pub fn adopt_object<'b>(
     kek: &SymmetricKey,
     wrapped_dek: &[u8],

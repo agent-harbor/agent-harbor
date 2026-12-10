@@ -44,12 +44,17 @@ pub enum CryptoError {
     LegacyFormat,
 
     /// A vault object in format 1 reached the migration of a vault that the
-    /// device has already migrated to format 2 (its format marker opens,
-    /// [`crate::vault_format::MarkerVerdict::Migrated`]). It was neither opened
-    /// nor re-sealed: after the migration step, a format-1 object is refused
+    /// device has migrated to format 2, or treats as migrated: its format
+    /// marker says the step completed
+    /// ([`crate::vault_format::MarkerVerdict::Migrated`]), or fails closed
+    /// ([`crate::vault_format::MarkerVerdict::Missing`],
+    /// [`crate::vault_format::MarkerVerdict::Invalid`]). It was neither opened
+    /// nor re-sealed: outside the running step, a format-1 object is refused
     /// and alerted, and only an explicit adoption
     /// ([`crate::envelope::adopt_object`]) takes one over.
-    #[error("vault object is in format 1, but this device has migrated its vault to format 2")]
+    #[error(
+        "vault object is in format 1, but this device has migrated its vault to format 2 or treats it as migrated"
+    )]
     FormatDowngrade,
 
     /// An unknown or unsupported algorithm id appeared in a header.

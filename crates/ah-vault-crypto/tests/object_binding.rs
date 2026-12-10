@@ -22,8 +22,8 @@
 //! The controls show that honest objects still seal and open, that a version
 //! or KEK change re-wraps only the DEK, that a format-1 object is called one
 //! only once it opens, and that a format-1 object migrated by
-//! [`migrate_object`] opens under its binding (unless the vault refuses its
-//! payload).
+//! [`migrate_object`] while its vault's migration step runs opens under its
+//! binding (unless the vault refuses its payload).
 
 mod support;
 
@@ -434,7 +434,7 @@ fn object_binding_control_migration_reseals_legacy_objects_which_then_open() {
             &umk,
             &legacy_wrap,
             &legacy_payload,
-            MarkerVerdict::NotMigrated,
+            MarkerVerdict::Migrating,
             |plaintext| {
                 classified.push(plaintext.to_vec());
                 Ok(at_4)
@@ -480,7 +480,7 @@ fn object_binding_control_migration_reseals_legacy_objects_which_then_open() {
             &umk,
             &migrated.wrapped_dek,
             &migrated.sealed_secret,
-            MarkerVerdict::NotMigrated,
+            MarkerVerdict::Migrating,
             |_| panic!("a format-2 object was opened by the migration"),
         )
         .unwrap();
@@ -496,7 +496,7 @@ fn object_binding_control_migration_reseals_legacy_objects_which_then_open() {
             &umk,
             &gcm_wrap,
             &gcm_payload,
-            MarkerVerdict::NotMigrated,
+            MarkerVerdict::Migrating,
             |plaintext| {
                 // The vault reads the flag from the payload it owns.
                 let is_tombstone = plaintext.windows(16).any(|w| w == b"\"tombstone\":true");
@@ -532,7 +532,7 @@ fn object_binding_control_migration_reseals_legacy_objects_which_then_open() {
                 &stranger,
                 &legacy_wrap,
                 &legacy_payload,
-                MarkerVerdict::NotMigrated,
+                MarkerVerdict::Migrating,
                 |_| Ok(at_4)
             ),
             Err(CryptoError::Decryption)
@@ -544,7 +544,7 @@ fn object_binding_control_migration_reseals_legacy_objects_which_then_open() {
                 &umk,
                 &migrated.wrapped_dek,
                 &legacy_payload,
-                MarkerVerdict::NotMigrated,
+                MarkerVerdict::Migrating,
                 |_| Ok(at_4)
             ),
             Err(CryptoError::Decryption)
@@ -554,7 +554,7 @@ fn object_binding_control_migration_reseals_legacy_objects_which_then_open() {
                 &umk,
                 &legacy_wrap,
                 &migrated.sealed_secret,
-                MarkerVerdict::NotMigrated,
+                MarkerVerdict::Migrating,
                 |_| Ok(at_4)
             ),
             Err(CryptoError::Decryption)
@@ -600,7 +600,7 @@ fn object_binding_refuses_a_format_2_object_downgraded_to_format_1() {
             &umk,
             &downgraded.wrapped_dek,
             &downgraded.sealed_secret,
-            MarkerVerdict::NotMigrated,
+            MarkerVerdict::Migrating,
             |_| Ok(labels),
         );
         writeln!(log, "migration: {:?}", migrated.as_ref().map(|_| ())).unwrap();
@@ -857,7 +857,7 @@ fn object_binding_control_migration_seals_nothing_the_vault_refuses() {
             &umk,
             &legacy_wrap,
             &legacy_payload,
-            MarkerVerdict::NotMigrated,
+            MarkerVerdict::Migrating,
             |plaintext| {
                 seen.push(plaintext.to_vec());
                 Err(CryptoError::InvalidParameter(
@@ -885,7 +885,7 @@ fn object_binding_control_migration_seals_nothing_the_vault_refuses() {
             &umk,
             &legacy_wrap,
             &tampered,
-            MarkerVerdict::NotMigrated,
+            MarkerVerdict::Migrating,
             |_| panic!("the migration showed the vault a tampered payload"),
         );
         writeln!(log, "tampered payload: {:?}", outcome.as_ref().map(|_| ())).unwrap();
