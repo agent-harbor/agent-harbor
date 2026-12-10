@@ -1,0 +1,96 @@
+#+TITLE: The hourly ZFS reaper destroyed live branches whose leases had expired
+
+* Issue
+  :PROPERTIES:
+  :status: resolved -- a branch workspace is never selected on an expired lease alone: only --include-branch-clones selects one, and then only if the invoking user's catalog, read read-only, records its branch as deleted (crates/ah-cli/src/gc.rs: partition_zfs_gc_resources, recorded_branches_at); ah branch list and show flag a record whose ZFS workspace is not there (crates/ah-cli/src/rest_branch_cmd.rs: workspace_is_gone)
+  :recorded: 2026-12-10
+  :observed_in: nixos-ci-bare-003, system unit ah-reap-expired-zfs-resources (hourly; metacraft-labs/infra lib/agent-harbor-reap-script.nix), running infra's agent-harbor-fleet-server ah 0.6.22; journal of 2026-12-10 06:07 and 07:13 EET
+  :area: =crates/ah-cli/src/gc.rs= (=ah gc zfs-snapshots= selection), =crates/ah-cli/src/rest_branch_cmd.rs= (=ah branch list=, =ah branch show=)
+  :spec: =specs/Task-Resource-Management.md= ("Leases alone never destroy a branch"; an unattributed workspace is never destroyed by the GC), =specs/CLI/gc.md= § ah gc zfs-snapshots
+  :END:
+
+* Observed
+
+  DATA LOSS. The reaper runs =ah gc zfs-snapshots --apply
+  --include-session-snapshots --min-age-hours 25 --dataset-prefix
+  zfs_root/root/home=, and =--min-age-hours 0= when the pool has less than
+  100 GiB available. At 07:13 it had 94 GiB ("collecting every
+  expired-lease resource regardless of age") and destroyed six resources,
+  the clones and origin snapshots of three branches whose leases had
+  expired: =branch-23d6d7b5=, =branch-2b79e4f5= and =branch-c63067ea=
+  (2 GB clone, an uncommitted io-mon fix). =branch-3ef96c1f= (912 MB clone,
+  an unpushed reprobuild commit 38dd5ba485, intact on 2026-12-09 ~11:35)
+  went in an earlier run. Each selected resource was reported as "ZFS clone
+  dataset; lifecycle metadata decides eligibility"; the branches kept were
+  kept only because their leases had not expired yet. The report's note
+  still said "-ah_branch_ clone datasets are excluded by default; pass
+  --include-branch-clones ...", and the unit passed no such flag.
+
+  The leases had expired because the lanes restored after the 2026-12-09
+  power event came back without their branches, so nothing renewed them.
+
+  Afterwards the branches' records survived: =ah branch list= showed them
+  with "no owned resources" and their workspace path, with no sign that
+  their workspaces were gone.
+
+* Cause
+
+  a7de34b2f2 (2026-07-24, "fix(zfs): harden lifecycle cleanup boundaries")
+  removed the branch-clone exclusion of =ah gc zfs-snapshots= and made
+  =ah:lifecycle= the only authority: every =ephemeral-workspace= clone and
+  origin snapshot of this deployment was selected once its lease expired and
+  it passed the age guard. =--include-branch-clones= was kept "for CLI
+  compatibility" and read only by the report's note, and =specs/CLI/gc.md=
+  was changed to "accepted and ignored", contradicting
+  =specs/Task-Resource-Management.md=, which says an unattributed workspace
+  is never destroyed by the GC because nothing on it tells a finished
+  session's workspace from a persistent branch.
+
+* Expected
+
+  =specs/Task-Resource-Management.md=, "Leases alone never destroy a
+  branch": an expired lease never selects a branch workspace on its own,
+  whatever its age and the free space; only =--include-branch-clones= does,
+  and then only for a branch its owner deleted (the invoking user's catalog
+  records it deleted); a run as root, an unknown branch or an unreadable
+  catalog keeps it. A record whose workspace is not there says so.
+
+* Fix
+
+  - =partition_zfs_gc_resources= keeps an =ephemeral-workspace= resource
+    unless =--include-branch-clones= was given; with it, selects one only
+    when the invoking user's branch catalog records its =ah:branch= as
+    deleted and not live (=recorded_branches_at=: the =daemon.sqlite= =ah
+    branch list= reads, opened read-only with =open_sqlite_read_only=, never
+    created or migrated; a missing file or table is =Unread=), and a run as
+    root reads no catalog. Each kept one is listed with its reason.
+    (bg-packaging's review of the first version: reading the catalog through
+    =open_daemon_default= created and migrated an empty database for root,
+    whose empty catalog let every branch workspace be selected.)
+  - =ah branch list= / =show= print "its workspace is not there" under a ZFS
+    branch whose recorded path does not exist (a path that cannot be checked
+    is not reported), pointing at =zfs list=, and the JSON row carries
+    =workspace_gone=.
+  - The reaper's script (metacraft-labs/infra) needs no change: without the
+    flag it now keeps every branch workspace. It takes effect when infra's
+    pinned agent-harbor carries this fix (0.6.27); the timers stay stopped
+    until then.
+
+* Test
+
+  - =gc::tests::a_branch_workspace_whose_lease_expired_is_kept_under_min_age_zero=:
+    the reaper's flags (=--apply --include-session-snapshots
+    --min-age-hours 0=) on a branch's clone and origin snapshot with an
+    expired lease. Red on agents before the fix: both selected for
+    destruction. Green: both kept as "branch workspace", no destructive
+    command.
+  - =gc::tests::include_branch_clones_destroys_only_branches_their_owner_deleted=:
+    with the flag, a live branch, a branch the catalog does not know and an
+    unread catalog keep both; a branch recorded deleted has its clone and
+    snapshot destroyed, clone first (the control).
+  - =gc::tests::without_the_flag_a_deleted_branchs_closure_is_kept_too=.
+  - =gc::tests::the_branch_catalog_is_read_from_the_file_read_only_and_never_created=:
+    at the real SQLite file boundary, a missing file is =Unread= and is not
+    created, a file without the catalog table is =Unread=, a real catalog
+    gives its live and deleted branches.
+  - =rest_branch_cmd::tests::a_branch_whose_zfs_workspace_is_gone_says_so=.

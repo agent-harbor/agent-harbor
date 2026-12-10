@@ -1,0 +1,32 @@
+#+TITLE: The lightbox's arrows are 32 px, Close is about 28 px and side-by-side candidates sit 16 px apart
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/components/task-details/FeedbackFullScreen.tsx= (=navButton=, =controlShape=, =CANDIDATE_GAP_PX=)
+  :spec: =specs/Design-System/WebUI/feedback.md= FB-19, FB-33, FB-47
+  :severity: low -- three numbered sizes
+  :END:
+
+* Observed
+
+  =navButton= is =h-8 w-8= (webui/app/src/components/task-details/FeedbackFullScreen.tsx:110@0abed1535a); the Close control is the toolbar's =controlShape= =h-7 ... px-2=
+  holding "✕" (webui/app/src/components/task-details/FeedbackFullScreen.tsx:99, 405-413@0abed1535a); =CANDIDATE_GAP_PX = 16= (webui/app/src/components/task-details/FeedbackFullScreen.tsx:63@0abed1535a).
+
+* Expected
+
+  FB-19 (specs/Design-System/WebUI/feedback.md:190@0abed1535a): "40×40 px"; FB-47 (specs/Design-System/WebUI/feedback.md:350-351@0abed1535a): "lightbox arrows 40×40; Close ≥ 32×32"; FB-33 (specs/Design-System/WebUI/feedback.md:296@0abed1535a): "side-by-side gutters 24 px".
+
+* Evidence
+
+  Reads named above. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  vitest on =FeedbackFullScreen=: =feedback-fullscreen-prev= is 40×40, =feedback-fullscreen-close= ≥ 32×32, candidate gap 24 px.
+
+* Related
+
+  —

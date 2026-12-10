@@ -1,0 +1,43 @@
+#+TITLE: GitHub-Copilot-CLI.md maps --output-format=basic-text to -p/--prompt in one table and to the default interactive launch in the next
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (spec-vs-implementation audit ah-3p-b, code reading)
+  :area: =crates/ah-agents/src/copilot.rs= (=CopilotAgent::prepare_launch=, =OutputFormat::BasicText= arm)
+  :spec: =specs/3rd-Party-Agents/GitHub-Copilot-CLI.md= § Agent Harbor Output Options Mapping
+  :severity: low -- self-contradictory mapping; the code follows only one side
+  :classification: CONTRADICTS
+  :END:
+
+* Observed
+  crates/ah-agents/src/copilot.rs:553-557@0abed1535a adds no argument for basic-text:
+  #+begin_src rust
+  OutputFormat::BasicText => {
+      // Basic text output doesn't have a separate flag in Copilot CLI
+      // The -p flag handles non-interactive mode when a prompt is provided
+      debug!("BasicText output requested; Copilot CLI will use -p with prompt");
+  }
+  #+end_src
+  =--prompt= is chosen only by =!config.interactive= (copilot.rs:477-484); an interactive basic-text launch
+  gets =--interactive <prompt>=, i.e. the full TUI.
+
+* Expected
+  GitHub-Copilot-CLI.md:275@0abed1535a: "`--output-format=basic-text` | basic-text | `-p` / `--prompt` |
+  Line-by-line output without animations".
+  GitHub-Copilot-CLI.md:302@0abed1535a: "basic | text | native | ✓ | (default, interactive) | -", and :316
+  "In `basic` mode, Agent Harbor stays running for follow-up prompts" -- which a =-p= launch (exits after one
+  response, :278/:292) cannot do.
+
+* Evidence
+  =sed -n 268,320p specs/3rd-Party-Agents/GitHub-Copilot-CLI.md=; =sed -n 540,560p crates/ah-agents/src/copilot.rs=.
+  Inferred from code reading, not executed.
+
+* Reproduction / test idea
+  Decide one mapping, fix the other row, and pin it with a unit test in copilot.rs tests (next to
+  =test_prepare_launch_interactive_custom_provider_disables_streaming=) asserting the argv for an interactive
+  basic-text launch.
+
+* Related
+  specs/Output-Modes.md; 2026-12-10-strict-output-spec-is-parsed-but-never-read.org.

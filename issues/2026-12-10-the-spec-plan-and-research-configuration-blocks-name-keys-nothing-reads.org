@@ -1,0 +1,85 @@
+#+TITLE: The CONFIGURATION blocks of =ah spec=, =ah plan= and =ah research= name keys nothing reads (=[spec] mode=, =[spec] output-dir=, =[plan] default-milestones=, =[research] output-dir= for the catalog)
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/config.rs= (=Config= accessors), =crates/config-core/src/schema.rs= (=SchemaRoot=), =crates/ah-cli/src/plan.rs= (=PlanNewArgs::milestones=), =ah-lib/loops/rigid/research.ts=
+  :spec: =specs/CLI/ai-workflow.md= "ah spec" / "ah plan" / "ah research" CONFIGURATION, "ah plan" OPTIONS (new) =--milestones=
+  :kind: gap
+  :severity: medium
+  :source: audit-ah-cli-a, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - There is no =[spec]= or =[plan]= section anywhere in the configuration
+    model. =Config= has accessors for =ask()= (crates/ah-cli/src/config.rs:1239@0abed1535a),
+    =bundles()= (config.rs:1259) and =research()=, but none for =spec= or
+    =plan=. =grep -rn '"spec"\|"plan"\|default_milestones\|SpecConfig\|PlanConfig'
+    crates/ah-config-types/src crates/ah-cli/src/config.rs= finds nothing
+    relevant, and =SchemaRoot= (crates/config-core/src/schema.rs:19-22, which is
+    =#[serde(deny_unknown_fields)]=) has no =spec= or =plan= field.
+  - =ah plan new --milestones= has a hard default of 5
+    (crates/ah-cli/src/plan.rs:156-158@0abed1535a: =#[arg(long, default_value = "5")]=);
+    there is no "auto" and no config fallback.
+  - =ah spec new='s mode defaults to quick and its output root to ="specs"=
+    by clap alone (spec.rs:171-187@0abed1535a).
+  - =[research] output-dir= is read only by =ah ask --deep-research='s batch
+    output (crates/ah-cli/src/ask.rs:648-652@0abed1535a,
+    =research_config.output_dir=). =ah research new= ignores it: its catalog
+    directory is =--output-dir= or =specs/<Project>/features=
+    (ah-lib/loops/rigid/research.ts:196-198@0abed1535a).
+
+  So every key in those three blocks is silently ignored — or, given the
+  =deny_unknown_fields= schema root, may make the file fail to load (not
+  verified at runtime; see Evidence).
+
+* Expected
+
+  specs/CLI/ai-workflow.md:500-504@0abed1535a ("ah spec" CONFIGURATION):
+  #+begin_example
+  [spec]
+  mode = "quick"
+  output-dir = "specs/"
+  #+end_example
+  :607-610 ("ah plan" CONFIGURATION): =[plan] default-milestones = 5=, and
+  :569 (OPTIONS (new)): "=--milestones <N>= Target milestone count (default:
+  auto)".
+  :319-324 ("ah research" CONFIGURATION): =[research] ... output-dir = "specs/"=,
+  in a block about the feature catalog.
+
+  CONTRADICTS: specs/Configuration.md:1929-1940@0abed1535a documents
+  =[research] output-dir = "."= as "(new) Default output directory" for batch
+  output files ("=research.output-dir=: Directory for batch output files"),
+  i.e. =ah ask --deep-research='s files, not the catalog root; and
+  Configuration.md has no =[spec]= or =[plan]= section.
+
+  The same defect was fixed for =[implement]= by M32 (ai-workflow.md:854-864:
+  "there is no =[implement]= config section ... every key in it was silently
+  ignored ... Removed by M32 against the binary").
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading, not measured. Whether a user file containing
+  =[spec]= or =[plan]= is rejected by =loader::validate_against_schema=
+  (crates/config-core/src/loader.rs:55, compiled from =SchemaRoot=) was not
+  run; the schema root names neither section.
+
+* Related
+
+  - 2026-12-10-the-research-spec-and-plan-lifecycle-option-blocks-document-flags-the-binary-rejects-or-ignores.org
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Write =.agents/config.toml= with =[plan]\ndefault-milestones = 8=; run
+  =ah --repo . plan new --dry-run "x"= and check the planned count. Spec: 8;
+  today: 5 (or a load error). Likewise =[spec] mode = "deep"= with
+  =ah spec new --dry-run=. Resolution like M32's: implement the sections in
+  =ah-config-types= + Configuration.md, or remove them from ai-workflow.md and
+  fix =--milestones='s documented default.

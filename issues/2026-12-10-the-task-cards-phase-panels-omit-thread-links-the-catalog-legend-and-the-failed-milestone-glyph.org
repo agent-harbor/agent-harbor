@@ -1,0 +1,37 @@
+#+TITLE: The task card's phase panels omit thread links and tooltips, the catalog legend, and the failed milestone's ✕
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/shared/src/components/task-feed/session/TaskCard.tsx= (=ResearchPanel=, =FeatureCatalogPanel=, =MilestoneTimeline=)
+  :spec: =specs/Design-System/WebUI/dashboard.md= DASH-14, DASH-15, DASH-16, § 2.3 Task card
+  :severity: low -- three panel details of numbered requirements are missing
+  :END:
+
+* Observed
+
+  - =ResearchPanel= (webui/shared/src/components/task-feed/session/TaskCard.tsx:159-197@0abed1535a): each thread is a plain =<div>= with a truncated =<span>= and no
+    =title=, no click handler; =ResearchThread= has no session id.
+  - =FeatureCatalogPanel= (webui/shared/src/components/task-feed/session/TaskCard.tsx:199-261@0abed1535a): the stacked bar has no legend and no per-status counts;
+    only "N features" is printed.
+  - =MilestoneTimeline= (webui/shared/src/components/task-feed/session/TaskCard.tsx:263-292@0abed1535a): a =failed= milestone gets only the error-tone dot; no ✕ glyph.
+
+* Expected
+
+  DASH-14 (specs/Design-System/WebUI/dashboard.md:142-144@0abed1535a): "query truncated with tooltip, "+N more" line; clicking a thread opens its session."
+  DASH-15 (specs/Design-System/WebUI/dashboard.md:145-149@0abed1535a): "a stacked status bar ... with a legend or counts in text".
+  DASH-16 (specs/Design-System/WebUI/dashboard.md:150-152@0abed1535a): "failed red with a ✕ glyph".
+
+* Evidence
+
+  Read of webui/shared/src/components/task-feed/session/TaskCard.tsx:159-292@0abed1535a. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  Storybook play on =task-feed-taskcard--hero-research= / =--hero-planning= / =--hero-implementation= asserting a =title= on each thread, legend text, and a ✕ for a failed milestone.
+
+* Related
+
+  DASH-15's colour list is a separate spec contradiction (cyan for in-progress vs cyan reserved for feedback).

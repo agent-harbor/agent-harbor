@@ -1,0 +1,43 @@
+#+TITLE: Orchestration and LLM-request events render as generic technical lines, without their kind glyph, target-session link, model mark, token counts or Open in LLM
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =assets/activity-presentation.json= (=technical=), =webui/shared/src/components/activity-feed/ActivityFeedView.tsx= (=TechnicalLine=, =SystemDivider=), =gui-styles.ts= (=fromExchange=)
+  :spec: =specs/Design-System/WebUI/activity-feed.md= FEED-35, FEED-36, § 2.3 Row kinds
+  :severity: medium -- Manager sessions' orchestration rows cannot be followed to their target session; LLM rows lack their facts
+  :END:
+
+* Observed
+
+  =assets/activity-presentation.json:71-73@0abed1535a= lists =orchestration=,
+  =llm_request= and =llm_usage= as technical events (hidden below Full).
+  At Full they are =TechnicalLine= (=ActivityFeedView.tsx:1786-1803@0abed1535a=):
+  a =·= lead and =title · detail= in mono, no model mark, no link. A system
+  =other= row is =SystemDivider= (=:1805-1817=): a text label only.
+  =fromExchange= (=gui-styles.ts:468-471=) excludes =technical= kinds, so they
+  have no row menu and no "Open in LLM".
+
+* Expected
+
+  =activity-feed.md:327-331@0abed1535a= (FEED-35): "LLM requests … are one line:
+  model mark, =N in / M out=, duration, and "Open in LLM" as a hover action or
+  link (LTV-AREQ7)." =activity-feed.md:332-335= (FEED-36): "Orchestration and
+  harness events … are =system= rows (FEED-7) of one line each, with a plain
+  glyph per kind (no emoji) and the target session as a link."
+
+* Evidence
+
+  Inferred from code reading; =grep -n "href\|<a " ActivityFeedView.tsx= finds no link in =TechnicalLine= / =SystemDivider=.
+
+* Reproduction / test idea
+
+  Story at Full on a Manager recording: an =orchestration= =session_created=
+  row has a kind glyph and an =<a>= to the created session; an =llm_request=
+  row shows a model mark and "N in / M out".
+
+* Related
+
+  —

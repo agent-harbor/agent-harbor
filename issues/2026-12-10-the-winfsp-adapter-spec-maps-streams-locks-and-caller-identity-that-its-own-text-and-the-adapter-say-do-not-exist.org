@@ -1,0 +1,87 @@
+#+TITLE: The WinFsp adapter spec maps named streams, byte-range locks and caller identity that its own text and the adapter say do not exist, and still describes per-branch drive letters
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/agentharborfs-winfsp-host/src/main.rs= (=VolumeParams=, =convert_open_options=, =get_client_pid=, the host =FsConfig=)
+  :spec: =specs/AgentHarborFS/AgentHarborFS-WinFsp-Adapter.md= (GetVolumeInfo; GetStreamInfo; CreateEx/OverwriteEx/GetEa/SetEa; Share Modes and Locks; ADS; Branch Directory Model)
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - Streams: the adapter implements no =GetStreamInfo= and builds every
+    =OpenOptions= with =stream: None=
+    (=crates/agentharborfs-winfsp-host/src/main.rs:2504@3ea0520f05=, =:7068=,
+    =:8979=); =named_streams(true)= is kept only because it decides which names
+    WinFsp accepts (=:6276-6285=). It still configures the core with
+    =enable_ads = true= (=:5691=).
+  - Locks: =FSP_FILE_SYSTEM_INTERFACE= has no lock operation; byte-range locks on
+    a WinFsp volume are handled in the kernel driver, and the adapter has no
+    lock code (=rg -i 'lock_control|byte.range'= finds none).
+  - Caller identity: every operation runs as one identity, the host's own pid
+    registered with uid 0 / gid 0: =fn get_client_pid(&self) -> PID { let pid =
+    std::process::id(); self.core.register_process_identity_simple(pid, 0, 0) }=
+    (=main.rs:2357-2360=). Access checks are WinFsp's (=FspAccessCheckEx= against
+    the security =GetSecurityByName= reports), and the core's POSIX enforcement
+    is off by default (=SecurityPolicy::enforce_posix_permissions=,
+    =crates/agentharborfs-core/src/config.rs:856-868=).
+  - Isolation: the Windows sandbox redirects drive letters with a per-process
+    DOS device map (=specs/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md:141-143=,
+    "The implementation today uses the *per-process DOS device map*").
+
+  Severity: documentation; the dated, tested sections are accurate, the template
+  sections around them contradict them.
+
+* Expected
+
+  The same spec, =specs/AgentHarborFS/AgentHarborFS-WinFsp-Adapter.md@3ea0520f05=,
+  says both:
+
+  - =:37=: "the adapter does not implement streams (no =GetStreamInfo=;
+    =OpenOptions.stream= is always =None=)", against =:119-120= ("GetStreamInfo
+    ... =FsCore::streams_list(path)=; serialize as =FILE_STREAM_INFORMATION=
+    records") and =:143-145= ("For path =name:stream=, populate
+    =OpenOptions.stream= and forward to core. Enumerate via =GetStreamInfo=.").
+  - =:32= ("Only operations present in =FSP_FILE_SYSTEM_INTERFACE= are listed")
+    against =:141= ("Map =lock= operations via core byte‑range locks by
+    offset/length").
+  - =:171-174= ("Extract caller identity from request context for permission
+    checks") against the one-identity adapter above.
+  - =:176-180= ("Mount each branch as a separate drive letter ... Or use junction
+    points / symbolic links") against the device map the sandbox uses;
+    =Cygwin-Binary-Rebasing.md:17-20= also says the device-map work "is tracked in
+    [[AgentHarborFS-WinFsp-Adapter]]", which has no such item.
+  - =:135-136= ("If EA supported: map to xattr ... Otherwise return
+    =STATUS_NOT_IMPLEMENTED=") against =:65= ("EAs (=OverwriteEx='s buffer) are not
+    supported, as in =Create=") and no =get_ea= / =set_ea= in the adapter, so the
+    =winfsp= crate's default status is returned.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  Proposed: rewrite =GetStreamInfo=, the ADS section and =CreateEx/GetEa/SetEa= to
+  say what the adapter does (no streams, no EAs, the status returned), drop the
+  lock line (the driver owns locks), state the single-identity model and why it
+  is safe, and replace the drive-letter/junction bullets with a pointer to the
+  device-map design. Also decide whether =enable_ads = true= in the host's
+  config means anything.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Read side by side. A behavioural check needs Windows: =echo x >
+  file.txt:Zone.Identifier= in a branch directory of the volume — what the
+  adapter does with a stream name it never parses (a sibling file named
+  =file.txt:Zone.Identifier=, a refusal, or the main stream) is specified
+  nowhere.

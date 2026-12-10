@@ -1,0 +1,117 @@
+#+TITLE: The tenant isolation registry omits 51 tenant relations that ah-migrate converges
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 180492580f (spec-vs-implementation audit, code reading; not run)
+  :area: specs/Hosted-Tenant-Isolation.md (§ "Registry"); crates/ah-migrate/src/lib.rs (=REQUEST_SIGNED_TENANT_TABLES=, =UNSERVED_TENANT_TABLES=)
+  :spec: specs/Hosted-Tenant-Isolation.md § "Summary", § "Registry"
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-4b, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  ah-migrate converges 51 tenant-scoped relations (each has an =org_id=
+  column) that appear in no registry table of the spec, and one tenantless
+  relation the spec does not mention:
+
+  - class R, in =REQUEST_SIGNED_TENANT_TABLES= and (all but the first) in the
+    boot list =REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES=: =approval_front_ends=,
+    =person_passkeys=, =history_index_segments=, =history_index_words=,
+    =session_prompt_snapshots=, =chat_sessions=, =chat_blind_index=. The last
+    two are described in § "☐ Planned: tenant-scoped history" as staying "in
+    the registry above", but the registry above has no row for either.
+    =session_prompt_snapshots= is described in prose under § "Assembled
+    prompts" only;
+  - class L, in =HOSTED_SESSION_SUPERVISION_LEDGER_TABLES=:
+    =session_recovery_evidence= (the registry lists four supervision ledgers;
+    the code converges and boot-checks five);
+  - class U, in =UNSERVED_TENANT_TABLES= (58 entries; the registry has 15
+    class U rows): =account_credential_facts=, =account_limit_collector_state=,
+    =account_limit_device_rosters=, =account_limit_device_status=,
+    =account_limit_latest_bindings=, =account_limit_observations=,
+    =account_limit_sync_cursors=, =account_limit_sync_devices=,
+    =account_limit_windows=, =account_standings=, =cache_gap_samples=,
+    =chat_project_bindings=, =cloud_account_records=,
+    =cloud_event_sink_checkpoints=, =cloud_launches=, =cloud_session_events=,
+    =cloud_sessions=, =cloud_session_watch=, =credential_pool_claims=,
+    =direct_session_deletions=, =direct_sessions=, =email_agent_messages=,
+    =email_outbound_messages=, =email_suppressions=, =email_thread_replies=,
+    =email_threads=, =extension_owner_grants=, =inbox_cursors=,
+    =llm_proxy_registrations=, =llm_proxy_revoked_devices=,
+    =llm_proxy_tokens=, =llm_proxy_usage_bindings=, =llm_proxy_usage_records=,
+    =manager_item_evaluations=, =recording_summaries=, =session_deletions=,
+    =session_handles=, =session_responsibilities=, =session_wait_state=,
+    =spend_budget_overrides=, =spend_ledger_entries=, =spend_window_rollups=,
+    =workspace_breaker_states= (43);
+  - tenantless, in =UNSERVED_TENANTLESS_TABLES=: =chat_webhook_deliveries=,
+    whose posture (no role but the owner holds anything) is converged and
+    boot-checked; § "Control-plane relation without a tenant column" lists
+    =server_nodes= only.
+
+  The code's own comments explain each of these (the doc blocks above
+  =REQUEST_SIGNED_TENANT_TABLES= and =REAL_HOSTED_UNSERVED_TENANT_TABLES=),
+  so the code looks deliberate and the spec is stale. None of the 51 names
+  appears anywhere in the spec except the ones noted above.
+
+* Expected
+
+  § "Summary": "This spec is the *tenant isolation registry* for the whole
+  hosted catalog. For every relation that carries a tenant column it states
+  the column, the class, the privileges of each serving principal, the extra
+  policies and the SECURITY DEFINER resolvers."
+
+  § "Registry": "This is the posture a =full-current= migration converges,
+  as enumerated from the catalog".
+
+  § "Enforcement", mechanism 3: =validate_real_hosted_session_delivery_posture=
+  covers "the four supervision ledgers".
+
+  The spec seems to be the side to fix: a reviewer who checks a new
+  relation's class and grants against this registry cannot find these 51.
+
+* Evidence
+
+  - specs/Hosted-Tenant-Isolation.md at agents 180492580f: lines 23-27
+    (registry claim), 138-267 (the registry table), 390 and 451 (the FSA12
+    section: "stay in the registry above"), 553 ("four supervision
+    ledgers"), 1090-1092 (=session_prompt_snapshots= in prose).
+  - crates/ah-migrate/src/lib.rs at agents 180492580f: line 303
+    (=SESSION_SUPERVISION_LEDGER_TABLES: [&str; 5]=), 533-575
+    (=REQUEST_SIGNED_TENANT_TABLES=: lines 534, 538, 541, 559, 560, 571, 573
+    for the seven class R names), 952 (=UNSERVED_TENANT_TABLES: [&str; 58]=),
+    1029 (=UNSERVED_TENANTLESS_TABLES=).
+  - crates/ah-local-db/src/session_obligations.rs at agents 180492580f: lines
+    96-103 (=session_recovery_evidence= is the fifth ledger).
+  - crates/ah-rest-server/src/dependencies.rs at agents 180492580f: line 139
+    (the class R boot list), 261 (=REAL_HOSTED_UNSERVED_TENANT_TABLES=, the
+    same 58 names as ah-migrate), 328 (=REAL_HOSTED_UNSERVED_TENANTLESS_TABLES=),
+    2460 (the ledger boot loop over all five).
+  - Method: the backticked first-column names of spec lines 150-267 (115
+    rows) compared with the names in the ah-migrate constants; each missing
+    name then searched in the whole spec with =grep -n '`<name>`'=.
+
+* Related
+
+  - The companion draft
+    =2026-12-10-a-hosted-server-boots-with-a-drifted-approval-front-ends-posture-because-no-boot-check-lists-it-security.org=
+    (one of the omitted relations also lacks its boot check).
+  - The companion draft
+    =2026-12-10-the-tenant-isolation-registry-understates-the-request-roles-privileges-on-workspaces-and-fs-snapshots.org=.
+  - issues/2026-12-07-the-hosted-request-role-can-update-the-append-only-recovery-evidence-ledger.org
+    (the posture of =session_recovery_evidence=).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A spec-lint check: parse the first column of the registry tables in
+  specs/Hosted-Tenant-Isolation.md and compare it with the union of
+  =REQUEST_SIGNED_TENANT_TABLES=, =UNSERVED_TENANT_TABLES=,
+  =HOSTED_SESSION_SUPERVISION_LEDGER_TABLES=, =HOSTED_VAULT_RELATIONS=,
+  =HOSTED_BADGE_RELATIONS= and the other per-relation constants. Today it
+  reports the 51 names above. Negative control: =binding_budgets= (in both)
+  is not reported.

@@ -1,0 +1,55 @@
+#+TITLE: Qwen-Code.md and the capability record disagree on whether Qwen reads AGENTS.md by default
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 0abed1535a29 (spec-vs-implementation audit, code reading; not run)
+  :area: =specs/3rd-Party-Agents/Qwen-Code.md= (§ Configuration, instructions); Qwen's =instructions.agents-md= facet in =crates/ah-scenario-format/src/agent_question/config_facet_records.rs=; =specs/Shared-Agent-Configuration/Instructions-and-Rules.md=
+  :kind: contradiction
+  :severity: medium
+  :source: audit-ah-3p-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - =Qwen-Code.md=: "*Qwen also reads =AGENTS.md= by default*;
+    =context.fileName= changes the names."
+  - =config_facet_records.rs= (=QWEN_NO_SESSION_SETTINGS=): "Qwen Code reads
+    AGENTS.md only when its context.fileName setting lists it", and Qwen's
+    =instructions.agents-md= record is =Unsupported=.
+    =Instructions-and-Rules.md= treats Qwen's setting as Gemini's, where
+    =AGENTS.md= must be listed.
+
+  If the agent spec is right, Agent Harbor reports =agents-md= as
+  unsupported for an agent that reads it with no configuration (as it
+  reports goose, which does, as supported).
+
+* Expected
+
+  One measured answer for qwen 0.23.4 (the dev-shell version), recorded in
+  =Qwen-Code.md= and reflected in the facet record and its golden
+  (=crates/ah-agents/tests/golden/agent_config/session_settings/qwen.txt.golden=).
+  The spec's line cites vendor docs read on 2026-12-04 with no binary;
+  the code comment cites no measurement either.
+
+* Evidence
+
+  Inferred from reading at 0abed1535a29 (re-checked at 70a2eb2caeb7); nothing was run.
+
+  - =grep -n 'AGENTS.md' specs/3rd-Party-Agents/Qwen-Code.md=
+  - =grep -n -A4 'Qwen Code reads .AGENTS.md' crates/ah-scenario-format/src/agent_question/config_facet_records.rs=
+
+  Severity: medium (a capability is reported wrongly one way or the other).
+
+* Related
+
+  - =milestones/2026-12-04-Shared-Agent-Configuration.milestones.org=
+  - Audit ledger =docs/audits/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: a workspace with only =AGENTS.md= holding a marker and no
+  =context.fileName=; run qwen 0.23.4 against the mock LLM and check the
+  first request's system prompt for the marker.

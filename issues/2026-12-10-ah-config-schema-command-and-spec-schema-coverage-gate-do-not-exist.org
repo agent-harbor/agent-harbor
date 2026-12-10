@@ -1,0 +1,72 @@
+#+TITLE: `ah config schema --json` does not exist, and no `ah lint`/CI gate checks Configuration.md against the generated schema
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a29
+  :area: crates/ah-cli/src/config_commands.rs (ConfigCommands), crates/ah-cli/src/lint.rs, crates/config-core/build.rs + schema_gate.rs
+  :kind: gap
+  :severity: low
+  :source: audit-ah-top-2, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - The =ah config= subcommands (=crates/ah-cli/src/config_commands.rs:15-60@0abed1535a29=)
+    are =Show=, =Get=, =Set=, =Explain= and =Reload=. There is no =Schema= subcommand, and
+    =rg -n 'config schema' crates= finds no implementation. The only way to regenerate the file
+    is =just regen-config-schema= (=Justfile:3363=), i.e. =AH_UPDATE_GENERATED=1 cargo build -p config-core=.
+  - =ah lint= (=crates/ah-cli/src/lint.rs=, =lint/rules.rs=, =lint/status_gate.rs=) lints
+    milestone, status, plan, journal and issue files only. Nothing in it reads
+    =specs/Configuration.md= or =specs/config.schema.expected.json=.
+  - =config_core::schema_gate= (=crates/config-core/src/schema_gate.rs:1-60=) compares the
+    checked-in file with what =build.rs= generates. It does not compare either one with the spec.
+    No test under =crates/*/tests= or =scripts/= checks that each schema property is documented
+    in the spec, or that each spec key is in the schema.
+
+  Severity: developer/agent tooling; the documented command fails and the
+  documented drift guard does not exist.
+
+* Expected
+
+  =specs/Configuration.md:4836-4853@0abed1535a29= (§"Schema Export and Generation", §"Mutual Coverage
+  Gate (Spec ↔ Implementation)"):
+  #+begin_example
+  # Or export via CLI
+  ah config schema --json > specs/config.schema.expected.json
+  ...
+  - Implementation → Spec: Every top-level section and property generated in
+    specs/config.schema.expected.json MUST be documented in specs/Configuration.md.
+  - Spec → Implementation: Every configuration section or key defined in
+    specs/Configuration.md MUST exist in the code-generated schema.
+  - Verification: `ah lint` and CI gates assert bidirectional coverage ...
+  #+end_example
+
+* Evidence
+
+  Found by reading code at 0abed1535a29; nothing was run. Re-checked unchanged
+  at 3ea0520f0533.
+
+  - Read the =ConfigCommands= enum and grepped =crates/ah-cli/src/lint*= for =schema= and
+    =Configuration=. The only =schema= hits there are the milestone-file schemas.
+  - Spec → schema drift that such a gate would catch today: the checked-in schema has 48 root
+    properties and lacks =sandbox=, =credentials=, =secret-shielding=, =monitoring=, =session=,
+    =org=, =telemetry=, =notifications= and =default-agents=, all of which §Keys and later
+    sections document. That divergence is already recorded in
+    =issues/2026-10-05-the-checked-in-config-schema-describes-a-different-configuration-than-ah-validates-against.org=
+    and is not this issue.
+
+* Related
+
+  - issues/2026-10-05-the-checked-in-config-schema-describes-a-different-configuration-than-ah-validates-against.org (the schema content gap)
+  - specs/configuration-keys-inventory.md
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: =ah config schema --json | jq '.properties | keys'= equals the keys of
+  =schemars::schema_for!(config_core::schema::SchemaRoot)=. Add a lint rule, or a
+  config-core test, that fails for a root property with no heading or bullet in
+  Configuration.md.

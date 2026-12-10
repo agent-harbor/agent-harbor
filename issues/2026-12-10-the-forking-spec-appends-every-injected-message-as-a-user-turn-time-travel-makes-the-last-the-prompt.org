@@ -1,0 +1,61 @@
+#+TITLE: The forking spec appends every injected message as a user turn; Agent-Time-Travel makes the last one the launch prompt
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 0abed1535a29 (spec-vs-implementation audit, code reading; not run)
+  :area: =specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md= (§ Event Collection Strategies, reconstruction step 4); =specs/Agent-Time-Travel.md= (trimmed-session relaunch); =SessionForker::fork_session_in_place= / =fork_session= in =crates/ah-core/src/session_forker.rs=
+  :kind: contradiction
+  :severity: medium
+  :source: audit-ah-3p-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - The forking spec, reconstruction step 4: "Write the native session file
+    up to the fork point with the writer of the agent, and append each
+    injected message as its own user turn."
+  - =specs/Agent-Time-Travel.md= (checkpoint/resume flow): "The message is
+    the prompt the agent is launched with, not a user turn appended to the
+    trimmed session: a resumed agent does not act on a trailing user turn
+    … =AgentLaunchConfig::pending_turn= carries it; when several turns are
+    queued, the earlier ones are injected into the session and the last is
+    the prompt."
+
+  The code follows both. The snapshot fork (=fork_session=) splits off the
+  last turn as =pending_turn=. The in-place fork (=fork_session_in_place=)
+  injects all of them and returns a launch configuration with no pending
+  turn, so a headless resume of it (=claude -p --resume=, =codex exec
+  resume=) has no prompt and, per Agent-Time-Travel, refuses to start or
+  idles.
+
+* Expected
+
+  One rule, in both specs and both paths. Agent-Time-Travel gives the
+  reason (resumed agents ignore a trailing user turn), so step 4 should say
+  the same, and =fork_session_in_place= should return the last turn as
+  =pending_turn=.
+
+* Evidence
+
+  Inferred from reading at 0abed1535a29 (re-checked at 70a2eb2caeb7); nothing was run.
+
+  - =grep -n 'append each injected message' specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md=
+  - =grep -n 'not a user turn appended' specs/Agent-Time-Travel.md=
+  - =grep -n 'pending_turn\|for message in injected_messages' crates/ah-core/src/session_forker.rs=
+
+  Severity: medium for the spec conflict; the in-place path has no
+  production caller yet (=ForkMechanism::Reconstruction= is only selected).
+
+* Related
+
+  - =2026-12-10-claude-inject-message-on-an-empty-prefix-names-a-random-session-and-cwd-dot.org=
+  - Audit ledger =docs/audits/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: =fork_session_in_place= with one queued turn; assert
+  =launch_config.pending_turn= is =Some= and the file has no trailing user
+  turn.

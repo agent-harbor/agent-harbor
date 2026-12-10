@@ -1,0 +1,66 @@
+#+TITLE: The SaaS connectors spec's example manifest is refused by its own validation rules
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: =specs/Department-SaaS-Connectors.md= § "Extension Manifest Schema"; =crates/ah-extensions/src/schema.rs=
+  :kind: contradiction
+  :severity: medium
+  :source: audit-ah-top-3, spec-vs-implementation audit (=docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, SAAS-1), 2026-12-10
+  :END:
+
+* Observed
+
+  The canonical example in § "Extension Manifest Schema"
+  (=specs/Department-SaaS-Connectors.md:183-220@3f2dea326c=) writes:
+
+  - =read_only_tools = [ "stripe.balance.get", ... ]= (bare strings);
+  - =write_gated_tools = [ { tool = "stripe.refunds.create", approval_category = "spend.approve", ... } ]=;
+  - a =[[trigger_adapters]]= entry with no =capability=.
+
+  The same spec, § "Manifest Validation Rules" (:1846-1853), says: "A rule
+  naming =approval_category=, and a bare-string =read_only_tools= entry,
+  are refused with an error naming the form to use"; the trigger-adapter
+  amendment (:4392) makes =capability= required. The QuickBooks and
+  WordPress.com prose (:527, :654) also still describes rules "with
+  =approval_category = ...=".
+
+  The code agrees with the rules, not the example:
+
+  - =crates/ah-extensions/src/schema.rs:1179@3f2dea326c= (=ReadOnlyToolEntry= visitor, =visit_str=): "read_only_tools entry \"{tool}\" is a bare tool name; write it as a table ...".
+  - =schema.rs:1290-1301= (=WriteGatedToolRule= =TryFrom=): "approval_category is replaced by capability".
+  - =schema.rs:1659-1668= (=TriggerAdapterSpec.capability=): required, no serde default.
+
+  The shipped =ah-lib/extensions/stripe-finance/extension.toml= uses the
+  table and =capability= forms.
+
+  Severity: medium. Spec defect.
+
+* Expected
+
+  The spec's own normative rules (§ "Manifest Validation Rules",
+  amended 2026-11-28) decide it: the example, and the prose at :527 and
+  :654, should show ={ tool, capability }= entries and an adapter
+  =capability=, as the shipped Stripe manifest does.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only (no build).
+
+* Related
+
+  - The spec's "Inconsistencies found" item 7 notes the example's extra
+    adapter and shorter read list, not that it no longer parses.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: parse the example TOML with
+  =ExtensionManifest::from_str=; it fails at the bare read entry, then at
+  =approval_category=, then at the missing adapter =capability=. A doc test
+  that parses every =toml= block in the spec would keep it honest.

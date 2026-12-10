@@ -1,0 +1,36 @@
+#+TITLE: A verify-email link without a token is headlined "invalid or has expired" instead of saying the link is incomplete
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/shared/src/components/sign-in/VerifyEmailView.tsx= (=VerifyEmailView=), =js-libs/platform-contract/src/viewmodel/auth-vm.ts= (=submitVerifyEmail=)
+  :spec: =specs/Design-System/WebUI/auth.md= AUTH-53, § 2.6 Email verification
+  :severity: low -- copy names the wrong cause
+  :END:
+
+* Observed
+
+  With no =token=, =submitVerifyEmail= returns a validation error "No verification token found. Please use the
+  link from your email." (js-libs/platform-contract/src/viewmodel/auth-vm.ts:347-350@0abed1535a). The view has one
+  error state for every failure, titled "This verification link is invalid or has expired."
+  (webui/shared/src/components/sign-in/VerifyEmailView.tsx:52@0abed1535a), so a missing token is headlined as an
+  invalid/expired link with the token text as the detail line.
+
+* Expected
+
+  specs/Design-System/WebUI/auth.md:196@0abed1535a (AUTH-53): "Missing token: an error message saying the link is
+  incomplete." The invite page already does this ("This invitation link is incomplete.", InviteAcceptView.tsx).
+
+* Evidence
+
+  Read of both files. Inferred from code reading.
+
+* Reproduction / test idea
+
+  Story =pages-auth-verifyemail--missing-token=: expect the message title to say the link is incomplete, not "invalid or has expired".
+
+* Related
+
+  AUTH-52 (resend action, already recorded in spec-audit.md).

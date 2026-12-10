@@ -1,0 +1,47 @@
+#+TITLE: The device code field is 16 px text in a 40 px input with autocomplete=off, where AUTH-31 asks for 20–24 px in a 48 px one-time-code field
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/shared/src/components/sign-in/DeviceVerificationView.tsx= (=DeviceVerificationView=)
+  :spec: =specs/Design-System/WebUI/auth.md= AUTH-31, § 2.4 Device verification
+  :severity: medium -- visible deviation from a numbered requirement on the code the user must compare
+  :END:
+
+* Observed
+
+  =DeviceVerificationView= (webui/shared/src/components/sign-in/DeviceVerificationView.tsx:111-123@0abed1535a):
+
+  #+begin_src tsx
+  <label for="user-code" class="text-sm font-medium text-text-heading">Device code</label>
+  <input id="user-code" type="text" autocomplete="off" spellcheck={false} ...
+    class={`${SIGN_IN_INPUT_CLASS} text-center font-mono text-base tracking-[0.3em]`} />
+  #+end_src
+
+  =SIGN_IN_INPUT_CLASS= is ='input h-10 w-full rounded-lg px-3 text-sm'= (SignInParts.tsx:132), so the
+  field is 40 px tall and the code is =text-base= (16 px). The label is =text-sm= (14 px). There is no
+  =inputmode= and no uppercase transform (=normalizeUserCode= is applied only to the link's =user_code=, not to typed input:
+  webui/app/src/pages/auth/device-verification-page-vm.ts:57@0abed1535a; =setUserCode= is passed through unchanged).
+
+* Expected
+
+  specs/Design-System/WebUI/auth.md:131-134@0abed1535a (AUTH-31, § 2.4): "Label "Device code" (13 px 500 sentence
+  case, not mono uppercase), the code in JetBrains Mono 20–24 px, letter-spacing 0.2–0.3 em, centred, in a 48 px
+  input on the shared input surface (SET-11), editable; `autocomplete="one-time-code"`, `inputmode="text"`,
+  uppercase transform."
+
+  (Letter-spacing 0.3 em, centring, mono and sentence-case label are met.)
+
+* Evidence
+
+  Read of DeviceVerificationView.tsx and SignInParts.tsx at 0abed1535a; =grep -n "one-time-code\|inputmode\|uppercase" webui/shared/src/components/sign-in/DeviceVerificationView.tsx= finds nothing. Inferred from code reading.
+
+* Reproduction / test idea
+
+  vitest on =DeviceVerificationView=: expect =#user-code= to have =autocomplete="one-time-code"=, =inputmode="text"=, a class giving 48 px height (=h-12=) and 20–24 px font (=text-xl=/=text-2xl=), and typed "abcd" to display as "ABCD".
+
+* Related
+
+  specs/Design-System/WebUI/spec-audit.md (AUTH-31: the upstream Platform-Login spec covers only the API).

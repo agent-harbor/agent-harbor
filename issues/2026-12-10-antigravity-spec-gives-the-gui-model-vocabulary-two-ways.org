@@ -1,0 +1,50 @@
+#+TITLE: AntiGravity.md says =ah antigravity --model= takes agy display names and refuses =pro=/=flash=/=flash_lite=; the launcher spec and code use =flash_lite|flash|pro=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading in a spec-vs-implementation audit; not measured)
+  :area: crates/ah-agents/src/antigravity_gui.rs (=AntigravityGuiAgent::new_conversation=)
+  :spec: specs/3rd-Party-Agents/AntiGravity.md § Task start-up commands
+  :severity: medium -- the documented =--model= values for =ah antigravity= disagree; a user following one spec passes a value the GUI may refuse
+  :END:
+
+* Observed
+
+  =AntigravityGuiAgent::new_conversation= passes the model through to
+  =agy agentapi new-conversation --model=<value>= and documents the GUI vocabulary
+  (crates/ah-agents/src/antigravity_gui.rs:574-579@0abed1535a):
+
+  #+begin_example
+  // The GUI's model vocabulary (flash_lite|flash|pro) is disjoint
+  // from the CLI's `agy models` catalog; they are separate surfaces.
+  args.push(format!("--model={model}"));
+  #+end_example
+
+* Expected
+
+  specs/3rd-Party-Agents/AntiGravity.md:17-23@0abed1535a, under the =ah antigravity=
+  (GUI) examples: "=agy= takes a display name with an effort level ... =pro=, =flash= and
+  =flash_lite= are not accepted", example =ah antigravity --model "Gemini 4 Argon (High)"=.
+
+  specs/Antigravity-Launcher.md:150@0abed1535a:
+  =agentapi new-conversation [--model=<flash_lite|flash|pro>] ...=, and
+  docs/research/AntiGravity-Session-File-Format.md:903-907@0abed1535a: "the model vocabulary
+  here (=flash_lite|flash|pro=) is the GUI's, and is disjoint from the CLI's =agy models=
+  catalog".
+
+  The agy display-name rule belongs to =ah agy=; the GUI section applies it to
+  =ah antigravity=.
+
+* Evidence
+
+  Spec and code reading. Test idea: against a tested GUI version (2.2.1 or 2.3.0), run
+  =ah antigravity --model pro "hi"= and =ah antigravity --model "Gemini 4 Argon (High)" "hi"=
+  and record which one =agentapi new-conversation= accepts; correct the spec that is wrong
+  (likely AntiGravity.md:17-23, moving the display-name text to the =agy= section).
+
+* Related
+
+  issues/2026-10-25-agy-launches-without-a-native-model-choice-fail-on-the-antigravity-model-default.org
+  (agy model ids; different defect).

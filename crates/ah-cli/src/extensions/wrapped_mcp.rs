@@ -100,6 +100,15 @@ impl WrappedTools {
         matches!(self.lookup(tool), Lookup::Operation(_))
     }
 
+    /// Forgets the last assessment, so nothing is passed until a list is
+    /// assessed again. The gateway calls it when it withholds a `tools/list`
+    /// answer it cannot judge whole (a paginated list, a malformed one): the
+    /// agent never saw that list, and the tools the previous list allowed must
+    /// not stay callable on the strength of an older, cleaner answer.
+    pub fn forget(&self) {
+        self.state().assessment = None;
+    }
+
     /// What a `tools/call` of the vendor's `tool` is.
     pub fn lookup(&self, tool: &str) -> Lookup {
         match &self.state().assessment {
@@ -235,6 +244,28 @@ schema_digest = "{}"
             "acme-upstream".into(),
             ToolMap::for_server(&parsed.manifest, "acme-upstream"),
         )
+    }
+
+    #[test]
+    fn a_forgotten_assessment_passes_nothing_until_the_next_list() {
+        let list = vec![
+            tool("list_invoices", json!({})),
+            tool("create_refund", json!({})),
+        ];
+        let wrapped = state_for(&list);
+        assert!(wrapped.observe(&list).unwrap().is_none());
+        assert!(matches!(
+            wrapped.lookup("list_invoices"),
+            Lookup::Operation(_)
+        ));
+        wrapped.forget();
+        assert_eq!(wrapped.lookup("list_invoices"), Lookup::NotListed);
+        assert!(!wrapped.advertises("list_invoices"));
+        assert!(wrapped.observe(&list).unwrap().is_none());
+        assert!(matches!(
+            wrapped.lookup("list_invoices"),
+            Lookup::Operation(_)
+        ));
     }
 
     #[test]

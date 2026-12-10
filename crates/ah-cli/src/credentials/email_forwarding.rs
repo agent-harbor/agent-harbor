@@ -889,6 +889,31 @@ pub enum EmailForwardingCommands {
         #[command(flatten)]
         args: Box<super::email_login::ClaudeLoginArgs>,
     },
+    /// Find an account's Claude sign-in mail in Apple Mail (local and ssh
+    /// mail hosts) through the reader a sign-in uses, without taking it:
+    /// the link is wiped unread, never printed or opened, so no sign-in is
+    /// spent. Request the mail first and pass the request's time.
+    AppleMailCheck {
+        /// The account's sign-in address (the mail's `To:`).
+        #[arg(long)]
+        account_email: String,
+        /// Mail hosts: `local` (this host) and ssh hosts (default: `local`).
+        #[arg(
+            long = "mail-host",
+            value_name = "HOST",
+            env = "AH_APPLE_MAIL_HOSTS",
+            value_delimiter = ','
+        )]
+        mail_hosts: Vec<String>,
+        /// When the sign-in mail was requested (RFC 3339); mail received
+        /// before it (less 60 s of clock skew) is not considered. Default:
+        /// 10 minutes ago. At most 24 hours ago.
+        #[arg(long)]
+        since: Option<String>,
+        /// How long to wait for the mail (1-900 seconds; default 120).
+        #[arg(long, default_value_t = 120)]
+        wait_seconds: u64,
+    },
 }
 
 /// Set up `local`'s login mailbox on `client`'s server and record the server
@@ -1521,6 +1546,21 @@ pub async fn run_email_forwarding(
         EmailForwardingCommands::Login { account, args } => {
             super::email_login::run_login_command(config, credentials_config, &account, *args, json)
                 .await
+        }
+        EmailForwardingCommands::AppleMailCheck {
+            account_email,
+            mail_hosts,
+            since,
+            wait_seconds,
+        } => {
+            super::email_login::run_apple_mail_check(
+                &account_email,
+                &mail_hosts,
+                since.as_deref(),
+                wait_seconds,
+                json,
+            )
+            .await
         }
     }
 }

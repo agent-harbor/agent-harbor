@@ -1,0 +1,75 @@
+#+TITLE: The macOS and Windows sandbox specs list ah sandbox flags that neither the CLI nor sandbox.md has
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-cli/src/sandbox_selection.rs (=SandboxOverrideArgs=), crates/ah-cli/src/sandbox.rs (=SandboxRunArgs=)
+  :spec: specs/Sandboxing/Local-Sandboxing-on-macOS.md § 13; specs/Sandboxing/Local-Sandboxing-on-Windows.md § 13; specs/CLI/sandbox.md § Sandbox Profile Selection and Shared Flags
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-sandboxing, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The CLI implements the override flags =specs/CLI/sandbox.md= defines and
+  no others. Against it, the two platform specs' § 13 lists (spec flag →
+  what the CLI and =sandbox.md= have):
+
+  - =--no-debug= (both) → =--debug <BOOL>=.
+  - =--rw <PATH>= (both) → =--mount-rw <PATH>=.
+  - =--allow-network= as a bare switch (both) → =--allow-network <BOOL>=.
+  - =--network-strategy= with =fail=, =rewire-device=, =rewire-port= (macOS)
+    or =fail=, =rewire-port=, =rewire-loopback= (Windows) → none.
+  - =--listening-base-port=, =--listening-port-count=,
+    =--listening-loopback= (both) → none.
+  - =--allow-hyperv <yes/no>= (Windows) → none.
+  - =--appcontainer-mode <standard/strict>= (Windows) → none.
+
+  The two platform specs also disagree with each other on
+  =--network-strategy='s values (=rewire-device= vs =rewire-loopback=). The
+  Windows =--sandbox-mode= clash is filed separately. The environment each
+  spec says the workload gets (=LISTENING_BASE_PORT=,
+  =LISTENING_PORT_COUNT=, =LISTENING_LOOPBACK_DEVICE=) is set by no launch
+  path.
+
+* Expected
+
+  One option list. =specs/CLI/sandbox.md= says every launching command
+  "accepts one selection flag set and one override flag group, with the
+  same values and defaults". Either the platform § 13 lists cite it (and
+  mark the localhost-strategy and Hyper-V/AppContainer flags as not built),
+  or =sandbox.md= and the CLI gain them.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - crates/ah-cli/src/sandbox_selection.rs:154-223 (=SandboxOverrideArgs=:
+    =--debug=, =--mount-rw=, =--allow-network <BOOL>=; no strategy, listening,
+    Hyper-V or AppContainer flags); crates/ah-cli/src/sandbox.rs:1314-1440
+    (=SandboxRunArgs=, the same).
+  - =git grep LISTENING_ HEAD -- crates= finds nothing.
+  - specs/Sandboxing/Local-Sandboxing-on-macOS.md:750-775;
+    specs/Sandboxing/Local-Sandboxing-on-Windows.md:1805-1820;
+    specs/CLI/sandbox.md:91-110.
+
+* Related
+
+  - AppContainer mode cannot be selected, because =--sandbox-mode= is an
+    alias of the filesystem =--mode= flag (issue filed the same day).
+  - The Windows default localhost strategy is not applied (issue filed the
+    same day).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah sandbox --no-debug -- true=, =ah sandbox --rw /tmp -- true= and =ah
+  sandbox --network-strategy fail -- true= on any host. Check: accepted (or
+  the platform specs no longer list them). Today, by the code, clap rejects
+  each as an unknown argument. Negative control: =ah sandbox --debug no
+  --mount-rw /tmp -- true= is accepted.
