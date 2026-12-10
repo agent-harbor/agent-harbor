@@ -1,0 +1,45 @@
+#+TITLE: The harnesses' enriched read follows @dev-guide and @spec references outside the allowed roots
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor claude/agent-harnesses-m7 50b9996d0a (code reading and a scripted delegating-loop run during the review of Agent-Harnesses M7; the code is the same on agents c8c26f326c)
+  :area: =packages/coding-agent-harness/src/file-apis.ts= (=enrichedRead=), reached through =h.read()=, and through =d.read()= and =m.read()= when the host sets =includeFileApis=
+  :spec: =specs/Agent-Harnesses/Coding-Agent-Harness.md= § Path restrictions
+  :END:
+
+* Observed
+
+  =enrichedRead= checks the requested path against =allowedRoots=
+  (=resolvePath=), then parses the file's header comment for =@dev-guide=
+  and =@spec= references and reads each one with
+  =path.resolve(workspaceRoot, ref)=, with no allowed-roots check. A file
+  inside the workspace whose header names an absolute path, or a relative
+  one that climbs out of the workspace, therefore makes =read()= return the
+  contents of a file outside the allowed roots.
+
+  The model can write such a header itself: with =includeFileApis=, a
+  snippet that writes a file under the workspace carrying a =@dev-guide=
+  reference to a path outside it, and then reads that file, gets the
+  outside file's contents back. The reviewer of Agent-Harnesses M7
+  reproduced it through =runDelegatingAgentLoop({ includeFileApis: true })=.
+
+  Related: =resolvePath= and the harnesses' =_resolvePath= compare paths
+  lexically, so a symlink inside an allowed root that points outside it is
+  followed by =read=, =write= and =ls=.
+
+* Expected
+
+  Coding-Agent-Harness.md § Path restrictions: file operations are confined
+  to the allowed roots, and paths outside them throw. A guide or spec
+  reference outside the allowed roots is skipped (or reported), not read.
+
+* Fix
+
+  Not done. Pass each =@dev-guide= / =@spec= path through the same
+  allowed-roots check as the requested path, and skip the ones outside it;
+  consider resolving symlinks (=fs.realpath= of the deepest existing
+  ancestor) before the check. The regression test that demonstrates the
+  escape belongs with this issue as a patch, per the rule for tests that
+  demonstrate a security weakness; the owner decides how it ships.

@@ -130,7 +130,7 @@ describe('ManagerHarnessImpl file APIs', () => {
 
       await expect(m.write!(escape, 'overwritten')).rejects.toThrow(/outside allowed roots/);
       await expect(m.ls!(outside)).rejects.toThrow(/outside allowed roots/);
-      await expect(m.read!(escape)).rejects.toThrow();
+      await expect(m.read!(escape)).rejects.toThrow(/outside allowed roots/);
       expect(await fs.readFile(path.join(outside, 'secret.txt'), 'utf-8')).toBe('secret');
     } finally {
       await fs.rm(outside, { recursive: true, force: true });

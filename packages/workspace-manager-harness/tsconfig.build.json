@@ -1,7 +1,10 @@
-// Emit configuration. tsconfig.json type-checks the package together with the
-// coding-agent-harness sources that its `paths` alias reaches, which lie
-// outside `src`; the emit keeps `rootDir: src` so that dist/ mirrors src/,
-// and leaves the tests out of dist/.
+// Emit configuration, for the `build` and `watch` scripts. tsconfig.json
+// type-checks the package together with the coding-agent-harness sources that
+// its `paths` alias reaches, which lie outside `src`. This configuration adds
+// `rootDir: src` back and leaves the tests out of dist/. It does not make the
+// emit work: tsc still reports TS6059 for those sources and writes their output
+// next to them, until the coding-agent-harness is consumed as a built package
+// or a project reference.
 {
   "extends": "./tsconfig.json",
   "compilerOptions": {

@@ -148,7 +148,7 @@ describe('DelegatingHarnessImpl file APIs', () => {
 
       await expect(d.write!(escape, 'overwritten')).rejects.toThrow(/outside allowed roots/);
       await expect(d.ls!(outside)).rejects.toThrow(/outside allowed roots/);
-      await expect(d.read!(escape)).rejects.toThrow();
+      await expect(d.read!(escape)).rejects.toThrow(/outside allowed roots/);
       expect(await fs.readFile(path.join(outside, 'secret.txt'), 'utf-8')).toBe('secret');
     } finally {
       await fs.rm(outside, { recursive: true, force: true });
