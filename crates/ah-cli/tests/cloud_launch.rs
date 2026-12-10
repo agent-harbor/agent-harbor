@@ -611,7 +611,14 @@ async fn preflight_then_launch_records_the_session_and_gates_the_next() {
             &mut log,
         )
         .await;
-    assert_eq!(other.json()["refusal"], "repo_not_preflighted");
+    // The launch checks it now (CLD-M6); the fixture does not know it.
+    assert_eq!(
+        other.json()["refusal"],
+        "repo_access_failed",
+        "{}",
+        other.stdout
+    );
+    assert!(other.stdout.contains("cloud-canary"), "{}", other.stdout);
     let none = env
         .run(
             &server,
@@ -961,5 +968,83 @@ async fn launch_past_the_container_limit_is_capacity_refused() {
         record.state_detail.contains("org_container_limit"),
         "{}",
         record.state_detail
+    );
+}
+
+/// CLD-M6 (cloud-drain's first live launch, 2026-12-10): the account's
+/// preflight checked one repository, and a task in another was refused as
+/// `repo_not_preflighted`. A launch now checks a repository its account's
+/// fresh, passing preflight did not cover (the `repo-access` check, the call
+/// `claude --cloud` itself makes), records the preflight again with it, and
+/// launches; the next launch there needs no check.
+#[tokio::test]
+async fn a_repository_is_preflighted_on_its_first_launch() {
+    let mut log = TestLog::new("launch-new-repo");
+    let env = Env::new();
+    env.configure(Some(CANARY), "1s", 100_000.0);
+    let mut routes = routes("github_auth_connected.json");
+    routes.push(Route::get(
+        &format!("/api/oauth/organizations/{ORG}/code/repos/example-org/cloud-canary"),
+        200,
+        fixture("repo_access_installed.json"),
+    ));
+    let server = FixtureServer::start(routes).await;
+    let preflight = env
+        .run(
+            &server,
+            &[
+                "--json",
+                "preflight",
+                "--account",
+                ACCOUNT,
+                "--repos",
+                DEMO,
+                "--poll-interval-ms",
+                "50",
+            ],
+            &mut log,
+        )
+        .await;
+    assert_eq!(
+        preflight.status, 0,
+        "{}\n{}",
+        preflight.stdout, preflight.stderr
+    );
+    let checked_at = env.registry().await.preflights(ACCOUNT).await.unwrap()[0].checked_at_ms;
+
+    let run = env
+        .run(
+            &server,
+            &[
+                "--json",
+                "launch",
+                "--account",
+                ACCOUNT,
+                "--repo",
+                CANARY_URL,
+                "--prompt",
+                "Fix it",
+                "--batch",
+                "b1",
+                "--task-key",
+                "issue-1",
+            ],
+            &mut log,
+        )
+        .await;
+    assert_eq!(run.status, 0, "{}\n{}", run.stdout, run.stderr);
+    let preflights = env.registry().await.preflights(ACCOUNT).await.unwrap();
+    let newest = preflights.iter().max_by_key(|p| p.checked_at_ms).unwrap();
+    assert!(newest.passed);
+    assert!(
+        newest.repos.contains(&"github.com/example-org/cloud-canary".to_owned())
+            && newest.repos.contains(&"github.com/example-org/demo-repo".to_owned()),
+        "{:?}",
+        newest.repos
+    );
+    assert_eq!(
+        newest.checked_at_ms,
+        checked_at + 1,
+        "the preflight's age is kept"
     );
 }

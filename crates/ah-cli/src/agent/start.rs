@@ -4878,6 +4878,12 @@ const SANDBOX_RUNTIME_PARENT_ENV_VARS: &[&str] = &[
     // frames (`ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV`):
     // the capture inside the sandbox sends them only where it is declared.
     "AH_NOTIFICATION_USAGE_TIMING",
+    // The same for the capture's overload notices (HD-AREQ6,
+    // `ah_core::expected_events_client::NOTIFICATION_OVERLOAD_HOLD_ENV`).
+    "AH_NOTIFICATION_OVERLOAD_HOLD",
+    // Its cap on one turn's total overload hold, read by the capture
+    // (HD-AREQ7, `ah_domain_types::overload_timing::OVERLOAD_MAX_TURN_HOLD_ENV`).
+    "AH_OVERLOAD_MAX_TURN_HOLD_MS",
     // The same declaration for the capture's absorbed-hold reason frames
     // (`ah_core::expected_events_client::NOTIFICATION_HOLD_REASON_ENV`).
     "AH_NOTIFICATION_HOLD_REASON",
@@ -5827,19 +5833,18 @@ impl AgentStartArgs {
     /// rather than an endpoint of its own.
     fn request_capture_should_wrap_agent(&self, agent_software: AgentSoftware) -> bool {
         use ah_agents::request_capture::{
-            CaptureLaunch, process_env, provider_endpoint_overridden_in_env,
-            transparent_request_capture_enabled_in_process_env,
+            CaptureLaunch, transparent_request_capture_enabled_in_process_env,
         };
         let capture_is_the_route = self.custom_llm_api_capture_backend(agent_software).is_some();
         let flag_is_set =
             |value: &Option<String>| value.as_deref().is_some_and(|value| !value.trim().is_empty());
-        let endpoint_overridden = (!capture_is_the_route && flag_is_set(&self.llm_api))
-            || flag_is_set(&self.llm_api_proxy_url)
-            || provider_endpoint_overridden_in_env(agent_software, process_env);
+        // An endpoint of the launch's own (`--llm-api`, a base-URL variable)
+        // is captured and forwarded to (HL24); only an Agent Harbor proxy,
+        // which captures itself, leaves the launch unwrapped.
         transparent_request_capture_enabled_in_process_env(CaptureLaunch {
             monitoring_enabled: !self.no_monitoring,
             capture_is_the_route,
-            endpoint_overridden,
+            endpoint_is_agent_harbor_proxy: flag_is_set(&self.llm_api_proxy_url),
         })
     }
 
@@ -6519,6 +6524,9 @@ impl AgentStartArgs {
             Some(version) => version,
             None => probe_agent_version(agent, AGENT_VERSION_PROBE_TIMEOUT).await,
         };
+        // HL24: the capture forwards to the launch's own endpoint.
+        let own_endpoint =
+            crate::agent_launchers::launch_own_endpoint(agent_software, prepared.as_std());
         let wrapped = crate::agent_launchers::wrap_command_with_transparent_request_capture_backend(
             agent_software,
             child_program,
@@ -6526,6 +6534,7 @@ impl AgentStartArgs {
             &session_id,
             agent_version.as_deref(),
             self.custom_llm_api_capture_backend(agent_software),
+            own_endpoint.as_deref(),
             codex_auth,
             // The Linux sandbox arm runs this command (the wrapper) inside the
             // namespace sandbox, as it does the remote relay above, and the

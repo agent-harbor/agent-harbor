@@ -147,9 +147,12 @@ summary, with no header, footer, note id or prose around it:
 <harness-warning>thinking.stall: no workspace change for 10m</harness-warning>
 ```
 
-A replacement or a withdrawal is one such element too. Text from a model, a
-tool, a file or an event still cannot become a message Agent Harbor treats as
-its own, and an event quoting an outside source stays marked untrusted.
+A replacement or a withdrawal is one such element too. The idle backstop's
+element (ANC-AREQ7) alone carries one attribute, the event's id, so the agent
+can pair it with the same event on its `ah agent notifications` stream. Text
+from a model, a tool, a file or an event still cannot become a message Agent
+Harbor treats as its own, and an event quoting an outside source stays marked
+untrusted.
 
 Rationale: ANC-AREQ4's prompt explains the messages once, so each carries only
 its event.
@@ -217,16 +220,26 @@ _Approved 2026-12-09 by ZK (relayed by agent-upgrades)._
   `proxy-inject` (§ "Tiers"). TUI injection (`inject-next-turn`) is not an
   active channel: it is the fallback below. One function answers this
   question for every caller.
-- **A channel that cannot wake the agent has a backstop** (amendment
-  approved 2026-12-09 by ZK, relayed by agent-upgrades). `native-hook` delivers at
-  the agent's next tool call or model step, and `proxy-inject` at its next
-  request, so neither reaches an agent idle at its prompt. Only the session's
-  own `ah agent notifications` and TUI injection start a turn by themselves.
-  On those two tiers, a `session.messaged` event that none of the session's
-  delivering readers has passed when the agent reaches its prompt is typed
-  there by TUI injection. It claims the event through the shared reader
-  cursors (`agent_session_reader_cursors`), as the proxy note and the monitor
-  do, so the agent receives it once.
+- **Every channel has an idle backstop** (amendment approved 2026-12-10 by
+  ZK, relayed by agent-upgrades; it replaces the backstop approved
+  2026-12-09). `native-hook` delivers at the agent's next tool call or model
+  step, and `proxy-inject` at its next request, so neither reaches an agent
+  idle at its prompt; an attached `ah agent notifications` reaches it only
+  when its harness runs it under a tool that starts a turn on output.
+  An attached `ah agent notifications` is an active channel whether or not
+  its harness wakes the agent on its output; an idle agent is reached by the
+  backstop either way. When a session is idle at its prompt and no turn has
+  started since a `session.messaged` event was appended, for
+  `notifications.idle-backstop` (default 10 seconds), TUI injection types
+  the event once. It types through the same gate as the fallback: only into
+  an empty composer, never over the operator's typing. The typed text
+  carries the event's id (ANC-AREQ5's `id` attribute). A monitor that already wrote the event shows it
+  again on the agent's next read, with the same id, so the agent can tell it
+  is one message. A session with no recorder has no TUI injection and so no
+  backstop; the channel diagnostic (M18) lists it as a session whose channel
+  cannot wake its agent. Limit: a turn that starts for another reason ends
+  the wait, so an event a non-waking monitor wrote, which that turn did not
+  surface, is not retyped; the diagnostic (M18) flags such sessions.
 - **The channel is the primary route for messages between agents**
   (amendment approved 2026-12-09 by ZK, relayed by agent-upgrades, after the operator's words
   "the primary inter-agent delivery mechanism"). A message addressed to a
@@ -309,9 +322,9 @@ says; not typed by the operator]`. Nothing checks it; it is worded as
     fallback, like the fleet tooling, guarantees who the first line names,
     not the text; the forged-marker guarantee above belongs to the channel's
     framed event.
-  - The backstop's typing of a channel event on an idle `native-hook` or
-    `proxy-inject` session is not this fallback: it types the event in the
-    channel's own frame, with no tag.
+  - The backstop's typing of a channel event on an idle session is not this
+    fallback: it types the event in the channel's own frame, with its id and
+    no tag.
 - **The sender sees whether the message arrived.** `accepted` when Agent
   Harbor has recorded the message. `delivered` when the session's reader has
   written the event into the agent, or the fallback's submit was verified.
@@ -335,9 +348,11 @@ Observed when it holds:
   arrives as one `session.messaged` element, with no keystrokes typed into
   its terminal.
 - A human's prompt to the same session is typed and submitted as a turn.
-- An agent's message to a `native-hook` or `proxy-inject` session idle at its
-  prompt is typed there once, as the event, and starts a turn; one the hook
-  delivered first is not typed.
+- An agent's message to a session idle at its prompt, on any channel
+  (`native-hook`, `proxy-inject`, or an attached `ah agent notifications`
+  that does not wake the agent), is typed there once after
+  `notifications.idle-backstop`, as the event with its id, and starts a
+  turn. A turn that starts before the wait ends cancels the typing.
 - A message from another session arrives with its text inline, inside a
   frame that names the sending session's id, name and host. A text that
   contains a forged header or end marker stays inside the frame, prefixed.
@@ -500,16 +515,20 @@ defined by the halt rather than by the monitor. One of its kinds comes from the
 safety-prompt acceptance gate ([Agent-Safety-Prompts.md](Agent-Safety-Prompts.md)):
 a session stopped on a confirmation screen Agent Harbor has just decided it must
 not answer is as halted as one stopped on a stalled command, and the substrate
-knows it with certainty rather than by diagnosis.
+knows it with certainty rather than by diagnosis. Another comes from the
+recorder's overload resume (`overload.resume.exhausted`): a session a provider
+overload stopped, which Agent Harbor retried on its schedule until its attempts
+ran out, is halted with the same certainty.
 
-| Kind                      | Detected by                                                                                                                                                                                                         | Why it beats silence                                                                                                                                                                                                   |
-| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `stall.concluded`         | the Anti-Halting Monitor concluding a stall and persisting its evidence bundle (`conclude_stall`, or its ladder exhausting its deadline extensions)                                                                 | A stalled command keeps every cheap signal green; only the monitor can tell, and only once it has concluded                                                                                                            |
-| `process.timeout`         | the monitor re-diagnosing a concluded command that is **still running** when its `[anti_halting.process_timeouts]` reminder is due (`remind_stall`)                                                                 | A stream reader's cursor has moved past the conclusion; without a reminder an agent that chose to wait, or was busy, is left silent while the command stays stuck                                                      |
-| `loop.detected`           | the **agent loop detector** concluding that the agent keeps repeating itself — the same command, the same file read, the same test failing (`ah-loop-detector`, through `AntiHaltingMonitor::check_loop_detection`) | Every command exits cleanly and every signal stays green; the agent cannot see that it has run this one four times, because each turn only shows it the last                                                           |
-| `thinking.stall`          | the **thinking-stall detector** concluding that no meaningful change has happened for `[anti_halting.thinking_stall] stall_timeout` (`ah-stall-detector`, through `AntiHaltingMonitor::check_stall_detection`)      | Deliberation looks exactly like work from outside and from inside: no process is stuck, no command failed, and the agent's own sense of elapsed time is the one thing it does not have                                 |
-| `safety.prompt.parked`    | the safety-prompt recognizer matching a destructive-removal confirmation whose acceptance gate was not met, so Agent Harbor parks it as an Input-Required question                                                  | The agent will not leave the prompt, nothing in the substrate will answer it, and the agent's own deadline (two minutes on Claude Code 2.1.300) then denies the call and clears the screen                             |
-| `session.memory_pressure` | the session's own recorder crossing its memory guard's soft limit, once per crossing ([Process-Memory-Bounds.md](Process-Memory-Bounds.md) PMB-AREQ6; ☐ not implemented yet)                                        | Only the recorder knows its footprint, and the agent's own very large terminal output is what drives it toward the cap; past the cap the recorder sheds, restarts and finally detaches, leaving the session unrecorded |
+| Kind                        | Detected by                                                                                                                                                                                                                                                                                                                      | Why it beats silence                                                                                                                                                                                                   |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `stall.concluded`           | the Anti-Halting Monitor concluding a stall and persisting its evidence bundle (`conclude_stall`, or its ladder exhausting its deadline extensions)                                                                                                                                                                              | A stalled command keeps every cheap signal green; only the monitor can tell, and only once it has concluded                                                                                                            |
+| `process.timeout`           | the monitor re-diagnosing a concluded command that is **still running** when its `[anti_halting.process_timeouts]` reminder is due (`remind_stall`)                                                                                                                                                                              | A stream reader's cursor has moved past the conclusion; without a reminder an agent that chose to wait, or was busy, is left silent while the command stays stuck                                                      |
+| `loop.detected`             | the **agent loop detector** concluding that the agent keeps repeating itself — the same command, the same file read, the same test failing (`ah-loop-detector`, through `AntiHaltingMonitor::check_loop_detection`)                                                                                                              | Every command exits cleanly and every signal stays green; the agent cannot see that it has run this one four times, because each turn only shows it the last                                                           |
+| `thinking.stall`            | the **thinking-stall detector** concluding that no meaningful change has happened for `[anti_halting.thinking_stall] stall_timeout` (`ah-stall-detector`, through `AntiHaltingMonitor::check_stall_detection`)                                                                                                                   | Deliberation looks exactly like work from outside and from inside: no process is stuck, no command failed, and the agent's own sense of elapsed time is the one thing it does not have                                 |
+| `safety.prompt.parked`      | the safety-prompt recognizer matching a destructive-removal confirmation whose acceptance gate was not met, so Agent Harbor parks it as an Input-Required question                                                                                                                                                               | The agent will not leave the prompt, nothing in the substrate will answer it, and the agent's own deadline (two minutes on Claude Code 2.1.300) then denies the call and clears the screen                             |
+| `session.memory_pressure`   | the session's own recorder crossing its memory guard's soft limit, once per crossing ([Process-Memory-Bounds.md](Process-Memory-Bounds.md) PMB-AREQ6; ☐ not implemented yet)                                                                                                                                                     | Only the recorder knows its footprint, and the agent's own very large terminal output is what drives it toward the cap; past the cap the recorder sheds, restarts and finally detaches, leaving the session unrecorded |
+| `overload.resume.exhausted` | the recorder's overload-resume rule closing an episode as `attempts_exhausted`: a provider overload the proxy could not absorb stopped the session's turn, and every scheduled resume attempt failed ([Halt-Discovery.md](Halt-Discovery.md) § "The recorder resumes the session" → Stop; one line per episode, never retracted) | The session sits at its composer like an idle one, and the substrate has stopped trying it again: without the line nothing says the halt is now nobody's to resolve but the reader's                                   |
 
 `session.memory_pressure` joined this class by the operator's decision of
 2026-12-08 (Process-Memory-Bounds PMB-AREQ6, relayed by agent-upgrades). It is
@@ -3018,6 +3037,16 @@ elements (§ "TUI injection"), rendered by the same function
   own summary, which names a queue event id the elements never show. A
   replacement is an ordinary element: its condition still holds, and its
   summary restates it (§ "The sink").
+- An element has no attributes, except the one TUI injection types as the
+  idle backstop (ANC-AREQ7): it carries `id="<event id>"`, the same id as the
+  `"id"` of that event's line on the `ah agent notifications` stream, so the
+  agent can tell the two are one message. The id is digits only, so it cannot
+  end the tag. The note and next-turn injection carry no id.
+
+  ```text
+  <harness-info id="42">session.messaged (untrusted): …</harness-info>
+  ```
+
 - The source and the follow-up command are not shown. Events beyond the batch
   arrive with a later response, in the same form, so the note does not count
   them.

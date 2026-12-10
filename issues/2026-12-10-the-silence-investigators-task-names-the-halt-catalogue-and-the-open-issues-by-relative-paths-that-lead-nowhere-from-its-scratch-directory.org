@@ -1,0 +1,80 @@
+#+TITLE: The silence investigator's task names the halt catalogue and the open issues by relative paths that lead nowhere from its scratch directory
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 180492580f (spec-vs-implementation audit, code reading; not run)
+  :area: crates/ah-tui/src/silence_investigation.rs (=investigation_prompt=, =run_investigation=)
+  :spec: specs/Halt-Discovery.md § "Investigation of silent sessions" → "What it can see", § "Halt mechanism catalogue"
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-4b, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =investigation_prompt= points to two of its evidence sources without a
+  location:
+
+  #+begin_example
+  - The halt mechanism catalogue: `specs/Halt-Mechanisms.md` in the Agent Harbor repository. It is the closed list your verdict is judged against.
+  - The repository's open issues: its `issues/` directory.
+  #+end_example
+
+  =run_investigation= starts the agent with the scratch directory
+  (=<ah_run_dir>/investigations/<session>/<incident>=) as its working
+  directory, and that directory holds neither =specs/= nor =issues/=. The
+  brief carries no repository path. The only repository path the task ever
+  names is =issue_repository=, and only in the filing paragraph, which is
+  printed only when one is configured.
+
+  With the default, an empty =issue_repository=, the investigator is told
+  to judge against a catalogue it has no path to. A =known= verdict is
+  still checked against the catalogue compiled into =ah=
+  (=VerdictReport::validate=), so an agent that cannot find the file can
+  only guess an id, and a wrong guess is refused, or settle for =novel= or
+  =inconclusive=. No =ah= subcommand prints the catalogue:
+  =rg -n -i 'halt.mechanisms' crates/ah-cli/src= finds it only in
+  =silence-verdict='s help text. With a configured =issue_repository= that
+  is not an Agent Harbor checkout, the catalogue is likewise unreachable.
+
+* Expected
+
+  Halt-Discovery.md § "What it can see": the investigator gets read access
+  to "the halt mechanism catalogue and the repository's open issues".
+  § "Halt mechanism catalogue": "The investigator judges 'novel' against a
+  single list of the mechanisms Agent Harbor covers."
+
+  Read access is only usable with a location. A verdict judged against the
+  catalogue needs a catalogue the agent can open, or a command that prints
+  it.
+
+* Evidence
+
+  - specs/Halt-Discovery.md at agents 180492580f: lines 334-335 and lines 510-511.
+  - crates/ah-tui/src/silence_investigation.rs at agents 180492580f: lines
+    921-925 (the two relative names), line 438 (=current_dir(scratch)= in
+    =run_investigation=), lines 948-958 (the only repository path, printed only when
+    =issue_repository= is set), lines 660-676 (=investigation_scratch_dir=).
+  - =rg -n -i 'halt.mechanisms' crates/ah-cli/src= at agents 180492580f:
+    only =crates/ah-cli/src/agent/silence_verdict.rs= lines 46 and 162 (help
+    text and a test).
+
+* Related
+
+  issues/2026-12-10-a-known-verdict-whose-detector-failed-to-fire-files-no-defect-against-that-detector.org
+  (drafted in the same audit; the same task text).
+
+* Confirmation
+
+  Setup: =InvestigatorSettings::default()= (no issue repository). A
+  scripted investigator that runs =test -r specs/Halt-Mechanisms.md= and
+  =test -d issues= in its working directory and records the results.
+
+  Check: both tests fail, and the task text contains no absolute path to
+  either.
+
+  Negative control: the same script with =cd= into an Agent Harbor checkout
+  first. Both tests succeed, so the failure comes from the missing
+  location, not from the sandbox.

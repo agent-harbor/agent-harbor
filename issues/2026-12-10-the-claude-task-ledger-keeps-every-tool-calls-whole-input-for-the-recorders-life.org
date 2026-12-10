@@ -1,0 +1,51 @@
+#+TITLE: The Claude task ledger keeps every tool call's whole input for the recorder's life
+
+* Issue
+  :PROPERTIES:
+  :status: resolved -- the ledger keeps a call's =command=, =task_id= and =shell_id= only, and forgets the call when its result is read (crates/ah-agent-activity/src/claude_ledger.rs: CALL_INPUT_FIELDS, ClaudeTaskLedger::user)
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 9f250772ad (code reading while mapping the recorder's memory for PMB-AREQ6; not measured in a process)
+  :area: =crates/ah-agent-activity/src/claude_ledger.rs= (=ClaudeTaskLedger::calls=), owned by the recorder's =SessionStateFeed= (=crates/ah-tui/src/record.rs=)
+  :spec: =specs/Process-Memory-Bounds.md= PMB-AREQ1, § Other structures
+  :END:
+
+* Observed
+
+  =ClaudeTaskLedger= reads Claude Code's transcript to derive the session's
+  activity signals. For each =tool_use= it stored the tool's name and its
+  whole =input= in =calls=, by =tool_use= id, and on the result it read the
+  entry (=calls.get(..).cloned()=) but never removed it. A =Write= call's
+  input holds the whole file it writes and an =Edit= call's the old and new
+  text, so the ledger held the content of every file the agent wrote or
+  edited, once more for each time, for as long as the recorder ran.
+
+  The recorder of a long session whose agent writes and edits much (a
+  building agent) grows by the volume of that content. Recorders at
+  gigabytes during builds were reported on 2026-12-04 and again on
+  2026-12-09 on bare-001 (4.78 GB, the issue
+  =2026-12-04-the-recorders-memory-guard-ends-the-whole-agent-session-when-its-agent-builds.org=);
+  whether this accounts for them was not measured.
+
+* Expected
+
+  PMB-AREQ1: no structure of the recorder grows with the volume of input it
+  has processed. The ledger needs a call only until its result is read, and
+  of its input only what reading the result uses.
+
+* Fix
+
+  The ledger keeps of a call's input only =CALL_INPUT_FIELDS= (=command=,
+  =task_id=, =shell_id=: what =ClaudeTaskLedger::result= reads), and
+  removes the call when its result is read, including a result that records
+  an interrupt. A call that never gets a result stays, as before, so a
+  result read after its agent process ended (=process_ended=) still names
+  its tool.
+
+* Test
+
+  =claude_ledger::memory_tests::a_finished_call_leaves_nothing_and_a_waiting_one_only_what_its_result_reads=:
+  200 =Write= calls of 64 KiB each, each with its result, then a waiting
+  Monitor whose input has 4 KiB besides its command. Red: 200 calls held
+  (12.8 MiB of input). Green: none held after their results; the waiting
+  Monitor keeps under 256 bytes, and its result read after =process_ended=
+  still describes the watcher by its command.

@@ -1419,3 +1419,82 @@ async fn vcp_1e_call_records_outlive_a_restart() {
     log.line(format!("after: {}", Value::Array(after.clone())));
     assert_eq!(after, before, "the records outlive the restart");
 }
+
+/// The user's "was this urgent?" mark of the urgent call `id`.
+async fn mark(hub: &Hub, id: &str, value: &str) -> (StatusCode, Value) {
+    hub.post(
+        &format!("/manager/urgent-calls/{id}/mark"),
+        json!({ "mark": value }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn vcp_1e_an_urgent_call_is_marked_and_listed_apart() {
+    let (engine_addr, _engine) = scripted_engine_with(Script::KeepsOpenAfterVerdict).await;
+    let hub = Hub::start(&format!("ws://{engine_addr}/engine")).await;
+    let (status, body) = hub
+        .post(
+            "/manager/call-requests",
+            json!({ "title": "Which branch to promote", "situation": "Two branches are ready." }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let request = body["requestId"].as_str().expect("request id").to_string();
+    let urgent = hub.urgent_call().await;
+
+    // Marked while it rings, then declined: the decline's write keeps the mark.
+    let (status, body) = mark(&hub, &urgent, "no").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["urgentMark"], "no");
+    let (status, body) = hub
+        .post(
+            &format!("/manager/urgent-calls/{urgent}/respond"),
+            json!({ "response": "decline", "surface": { "id": "phone", "label": "phone" } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = mark(&hub, &request, "yes").await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "a call request has no mark: {body}"
+    );
+    let (status, body) = mark(&hub, &urgent, "maybe").await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "yes or no only: {body}"
+    );
+
+    let records = call_records_until(&hub, |records| {
+        records.len() == 2 && records.iter().any(|r| r["outcome"] == "declined")
+    })
+    .await;
+    let by_id = |id: &str| records.iter().find(|r| r["recordId"] == id).cloned().expect(id);
+    let declined = by_id(&urgent);
+    assert_eq!(
+        declined["urgentMark"], "no",
+        "kept through the decline's write: {declined}"
+    );
+    assert_eq!(declined["reason"], "irreversible_soon");
+    assert_eq!(declined["urgency"], "critical");
+    assert_eq!(declined["whyNow"], "It starts in ten minutes.");
+    assert_eq!(
+        declined["situation"],
+        "A session is about to force-push dev."
+    );
+    assert_eq!(by_id(&request)["situation"], "Two branches are ready.");
+    assert!(by_id(&request)["urgentMark"].is_null());
+
+    let (status, body) = hub.get("/manager/urgent-calls").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let ids: Vec<&str> = body["records"]
+        .as_array()
+        .expect("records")
+        .iter()
+        .filter_map(|r| r["recordId"].as_str())
+        .collect();
+    assert_eq!(ids, [urgent.as_str()], "only the urgent calls: {body}");
+}

@@ -489,9 +489,9 @@ records):
   it as the leaf's coarse source, so a dashboard grouping by source keeps working:
   `proxy.rotation` → `proxy_credential_rotation`; `proxy.rate_limit` and
   `proxy.overload` → `proxy_rate_limit_absorb`; `proxy.overload_resume` →
-  `proxy_overload_resume` (once that leaf is counted); `loop.dispatcher_restart` →
-  `dispatcher_restart`; `manager.answer` and `manager.continue` → `manager_reply`;
-  every `stall.*` leaf and `safety.prompt` → `anti_halting_resume`
+  `proxy_overload_resume`; `loop.dispatcher_restart` → `dispatcher_restart`;
+  `manager.answer` and `manager.continue` → `manager_reply`; every `stall.*` leaf
+  and `safety.prompt` → `anti_halting_resume`
   (`recovery_source` in `crates/ah-analytics/src/prevented_halts.rs`). `ah.role` is
   added when known.
   The same count is the session span's `ah.anti_halting.recoveries`.
