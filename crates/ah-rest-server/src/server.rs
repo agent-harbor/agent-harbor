@@ -118,6 +118,7 @@ mod task_names {
         "named starting-point maintenance worker";
     pub(super) const FEEDBACK_DELIVERY_RECOVERY: &str = "feedback delivery recovery";
     pub(super) const INBOX_CACHE_EXPIRY_NOTIFIER: &str = "inbox cache-expiry notifier";
+    pub(super) const CALL_RECORDER: &str = "call recorder";
     pub(super) const FLEET_BALANCE_AGGREGATOR: &str = "fleet balance aggregator";
     pub(super) const AREQ_LEDGER_REFRESHER: &str = "AREQ ledger refresher";
     pub(super) const CONVERSATION_SUMMARY_SWEEPER: &str = "conversation summary sweeper";
@@ -607,6 +608,15 @@ impl Server {
                 notifier.abort_handle(),
             );
         }
+
+        // The call records (Voice-Channel.md § Records): every call request's
+        // and urgent call's record, written to the store on each change so the
+        // call history outlives a restart.
+        let recorder = crate::call_records::spawn_recorder(
+            std::sync::Arc::clone(&state.db),
+            std::sync::Arc::clone(&state.voice_rings),
+        );
+        dependency_tasks.push(task_names::CALL_RECORDER, recorder.abort_handle());
 
         // FBAL-M2: the fleet balance, sampled on its interval and on relevant
         // changes, when a computed source is installed (the daemon and the
@@ -1563,6 +1573,10 @@ impl Server {
                 post(handlers::voice_rings::respond_urgent_call),
             )
             .route("/voice/rings", get(handlers::voice_rings::list_rings))
+            .route(
+                "/voice/call-records",
+                get(handlers::voice_rings::list_call_records),
+            )
             .route(
                 "/voice/rings/events",
                 get(handlers::voice_rings::stream_ring_events),

@@ -528,11 +528,9 @@ within `[spend] breaker_escalation_after_secs` (default 30 minutes) is
 escalated to the next person of the chain bound to an account, and so on
 down to the human of last resort (same section, item 10, "Escalation"; its
 implementation details are pending the operator's review). The operator
-also decided (M7-2 (a)) that any workspace with a breaker ceiling and no
-reachable `spend.approve` (or `default`) chain is to be refused, which
-widens the zero-human rule below. That rule is this campaign's to specify
-and build
-(`issues/2026-11-29-a-capped-workspace-with-no-reachable-spend-approve-chain-is-not-refused.org`).
+also decided (M7-2 (a)) that a workspace with a breaker ceiling and no
+reachable `spend.approve` (or `default`) chain is refused, whatever its
+autonomy mode, which widens the zero-human rule below.
 
 _Amended 2026-12-04 by Spend Circuit-Breakers M7 (round I):_ carrying out
 the operator's answer of 2026-11-24 (M6-2 (a)), the alert now carries the
@@ -544,9 +542,28 @@ rules are unchanged.
 
 Loading is fail-closed: an unknown autonomy or question-automation mode, a
 negative or non-numeric ceiling, a `min_review_vendors` below `1`, a `zero-human`
-workspace whose `question_automation.mode` is not `oracle-consensus`, and a
-`zero-human` workspace with no `spend.approve` (or `default`) escalation chain
-are errors, because a tripped breaker would otherwise have nobody to page.
+workspace whose `question_automation.mode` is not `oracle-consensus`, a
+`zero-human` workspace with no `spend.approve` (or `default`) escalation chain,
+and a workspace of either autonomy mode with a ceiling (a
+`daily_spend_cap_usd` or `monthly_spend_cap_usd` option, or the `[org.spend]`
+envelope that stands in for the monthly one) and nobody reachable on its
+`spend.approve` (or `default`) chain are errors, because a tripped breaker
+would otherwise have nobody to page. A person is reachable when they hold a
+role of the chain and are bound to an account (`ah-user-ids`): that is the
+person the trip page is delivered to ("first reachable wins",
+`OrgContext::circuit_breaker_first_reachable`). A template declares roles,
+not people, so a workspace whose template sets a ceiling resolves only once
+a person bound to an account holds a role of its `spend.approve` (or
+`default`) chain; until then its org-chart answers `422` and every dispatch
+into it `500`.
+
+_Pending the operator's review (Workspace Templates M4 Spec Changes):_ the
+ceiling rule's error is at `org.escalation.spend.approve` and names which of
+its three cases applies: there is no chain, no person in `[[org.people]]`
+holds a role of the chain, or nobody holding one is bound to an account.
+Whether `ah workspace init --template` and the template apply seat or ask for
+such a person, and how an existing workspace that this rule refuses is told
+or migrated, are not decided.
 
 `question_automation.mode = "oracle-consensus"` is consumed by the task
 submission path: the mode travels on the task request
