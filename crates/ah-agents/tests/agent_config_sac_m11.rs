@@ -540,6 +540,350 @@ strict = true
     assert!(!writable.fails_launch(), "{writable:?}");
 }
 
+/// The report layer of a value no configuration layer set
+/// (`ah_agents::agent_config::report::DEFAULT_LAYER`; spelled out so the
+/// test also builds against a tree without it).
+const DEFAULT_LAYER: &str = "default";
+
+/// A present table that leaves `network` unset.
+const SANDBOX_NETWORK_UNSET: &str = r#"
+[agent-config.agent-sandbox]
+enabled = true
+"#;
+
+/// The `--sandbox-network` arguments a Muse plan passes.
+fn sandbox_network_args(plan: &AgentConfigPlan) -> Vec<&str> {
+    let args = &plan.delivery.launch_args;
+    args.windows(2)
+        .filter(|pair| pair[0] == "--sandbox-network")
+        .map(|pair| pair[1].as_str())
+        .collect()
+}
+
+/// `Agent-Sandbox.md` § Keys: `network` "Default `off`". A table that turns
+/// the sandbox on and leaves `network` unset delivers `off` (Claude Code:
+/// every host denied, none prompted for), and each agent's report has a
+/// `network` line attributed to the default: the `off` mapping, or why it is
+/// lost. `issues/2026-12-10-an-agent-sandbox-table-that-leaves-network-unset-does-not-deliver-the-spec-default-off.org`.
+#[test]
+fn sac_m11_agent_sandbox_network_unset_delivers_default_off() {
+    let mut log = TestLog::new("sac_m11_agent_sandbox_network_unset_delivers_default_off");
+    let resolution = resolve_user(SANDBOX_NETWORK_UNSET);
+    assert!(
+        resolution.agent_sandbox.network.is_none(),
+        "no layer sets `network`: {:?}",
+        resolution.agent_sandbox
+    );
+
+    // Claude Code: an empty allow-list made strict, so an unlisted host is
+    // denied instead of prompted for (2.1.322's settings schema).
+    let claude = Launch::new().plan(&resolution, AgentSoftware::Claude);
+    log.record("claude", &claude.report);
+    let settings = flag_document(&claude, "--settings");
+    log.record("claude --settings", &settings);
+    assert_eq!(settings["sandbox"]["enabled"], true);
+    assert_eq!(settings["sandbox"]["allowUnsandboxedCommands"], false);
+    assert_eq!(
+        settings["sandbox"]["network"]["allowedDomains"],
+        serde_json::json!([]),
+        "{settings:#}"
+    );
+    assert_eq!(
+        settings["sandbox"]["network"]["strictAllowlist"], true,
+        "{settings:#}"
+    );
+    let network = line(&claude, "agent-sandbox.network");
+    assert_eq!(network.result, ReportResult::Delivered, "{network:?}");
+    assert_eq!(network.layer, DEFAULT_LAYER, "{network:?}");
+    assert_eq!(network.key, "agent-config.agent-sandbox.network");
+    assert!(
+        network.detail.contains("`sandbox.network.allowedDomains` = []")
+            && network.detail.contains("`strictAllowlist` = true")
+            && network.detail.contains("default `off`"),
+        "the line says every host is denied, by default: {network:?}"
+    );
+
+    // Codex: no network in its workspace-write sandbox.
+    let codex = Launch::new().plan(&resolution, AgentSoftware::Codex);
+    log.record("codex", &codex.report);
+    let args = &codex.delivery.launch_args;
+    assert!(has_pair(args, "--sandbox", "workspace-write"), "{args:?}");
+    assert!(
+        has_pair(args, "-c", "sandbox_workspace_write.network_access=false"),
+        "{args:?}"
+    );
+    assert_eq!(
+        line(&codex, "agent-sandbox.network").result,
+        ReportResult::Delivered
+    );
+    // With no Codex sandbox (`full-access` is `danger-full-access`) nothing
+    // restricts the network, so the default is lost: a weakening.
+    let full_access = resolve_user(
+        "[agent-config.agent-sandbox]\nenabled = true\nfilesystem = \"full-access\"\n",
+    );
+    let codex = Launch::new().plan(&full_access, AgentSoftware::Codex);
+    log.record("codex full-access", &codex.report);
+    let args = &codex.delivery.launch_args;
+    assert!(
+        has_pair(args, "--sandbox", "danger-full-access"),
+        "{args:?}"
+    );
+    assert!(
+        !args.iter().any(|arg| arg.starts_with("sandbox_workspace_write.network_access")),
+        "{args:?}"
+    );
+    let network = line(&codex, "agent-sandbox.network");
+    assert_eq!(network.result, ReportResult::Unsupported, "{network:?}");
+    assert!(network.detail.starts_with("weakening:"), "{network:?}");
+    assert_eq!(network.layer, DEFAULT_LAYER, "{network:?}");
+
+    // Gemini CLI: its sandbox's network off.
+    let gemini = Launch::new().plan(&resolution, AgentSoftware::Gemini);
+    log.record("gemini", &gemini.report);
+    let system = env_file_document(&gemini, "GEMINI_CLI_SYSTEM_SETTINGS_PATH");
+    assert_eq!(system["tools"]["sandbox"], true);
+    assert_eq!(system["tools"]["sandboxNetworkAccess"], false, "{system:#}");
+    assert_eq!(
+        line(&gemini, "agent-sandbox.network").result,
+        ReportResult::Delivered
+    );
+
+    // Copilot CLI: no outbound connections.
+    let copilot = Launch::new().plan(&resolution, AgentSoftware::Copilot);
+    log.record("copilot", &copilot.report);
+    let values = keyed(&copilot, ".copilot/settings.json");
+    assert_eq!(
+        values["sandbox"]["userPolicy"]["network"]["allowOutbound"], false,
+        "{values:#}"
+    );
+    assert_eq!(
+        line(&copilot, "agent-sandbox.network").result,
+        ReportResult::Delivered
+    );
+
+    // Qwen Code: the execution sandbox's network closed.
+    let qwen = Launch::new().plan(&resolution, AgentSoftware::Qwen);
+    log.record("qwen", &qwen.report);
+    let values = keyed(&qwen, ".qwen/settings.json");
+    assert_eq!(
+        values["tools"]["executionSandbox"]["network"], "closed",
+        "{values:#}"
+    );
+
+    // Grok Build: the generated profile restricts the network, and the file
+    // that defines the profile `config.toml` selects is written.
+    for table in [
+        SANDBOX_NETWORK_UNSET,
+        "[agent-config.agent-sandbox]\nenabled = true\nfilesystem = \"read-only\"\n",
+        "[agent-config.agent-sandbox]\nenabled = true\ndenied-domains = [\"tracker.example\"]\n",
+    ] {
+        let grok = Launch::new().plan(&resolve_user(table), AgentSoftware::Grok);
+        log.record("grok", &grok.report);
+        assert_eq!(
+            keyed(&grok, ".grok/config.toml")["sandbox"]["profile"],
+            "agent-harbor",
+            "{table}"
+        );
+        let profile = file_text(&grok, ".grok/sandbox.toml");
+        assert!(profile.contains("[profiles.agent-harbor]"), "{profile}");
+        assert!(profile.contains("restrict_network = true"), "{profile}");
+        let network = line(&grok, "agent-sandbox.network");
+        assert_eq!(network.result, ReportResult::Partial, "{network:?}");
+    }
+
+    // Muse: `--sandbox-network restricted`, once.
+    let muse = Launch::new().plan(&resolution, AgentSoftware::Muse);
+    log.record("muse", &muse.report);
+    assert_eq!(sandbox_network_args(&muse), ["restricted"]);
+    assert_eq!(
+        line(&muse, "agent-sandbox.network").result,
+        ReportResult::Delivered
+    );
+
+    // Every agent reports the default, delivered or not: Cursor CLI (its
+    // launcher allows all hosts), Antigravity CLI (unverified), MiniMax Code
+    // (no session-private settings) and the agents with no sandbox of their
+    // own say why, a weakening where it is refused here.
+    for (agent, _) in AGENTS {
+        let plan = Launch::new().plan(&resolution, *agent);
+        log.record(agent.cli_arg(), &plan.report);
+        let network = line(&plan, "agent-sandbox.network");
+        assert_eq!(network.layer, DEFAULT_LAYER, "{agent:?}: {network:?}");
+        // MiniMax Code's line is refused after planning (no location for its
+        // settings), with that reason in place of the detail.
+        if *agent != AgentSoftware::MinimaxCode {
+            assert!(
+                network.detail.contains("default `off`"),
+                "{agent:?}: {network:?}"
+            );
+        }
+        if !network.result.reached_agent() {
+            assert_eq!(
+                network.result,
+                ReportResult::Unsupported,
+                "{agent:?}: {network:?}"
+            );
+        }
+    }
+    for agent in [
+        AgentSoftware::CursorCli,
+        AgentSoftware::AntiGravity,
+        AgentSoftware::Opencode,
+        AgentSoftware::Amp,
+        AgentSoftware::Goose,
+        AgentSoftware::Zcode,
+    ] {
+        let plan = Launch::new().plan(&resolution, agent);
+        let network = line(&plan, "agent-sandbox.network");
+        assert_eq!(
+            network.result,
+            ReportResult::Unsupported,
+            "{agent:?}: {network:?}"
+        );
+        assert!(
+            network.detail.starts_with("weakening:"),
+            "{agent:?}: {network:?}"
+        );
+    }
+    let minimax = Launch::new().plan(&resolution, AgentSoftware::MinimaxCode);
+    assert_eq!(
+        line(&minimax, "agent-sandbox.network").result,
+        ReportResult::Unsupported
+    );
+
+    // The default weighs like a set value: with `strict = true` an agent
+    // that cannot deny the network fails the launch; Claude Code does not.
+    let strict = resolve_user(
+        r#"
+[agent-config.agent-sandbox]
+enabled = true
+strict = true
+"#,
+    );
+    let cursor = Launch::new().plan(&strict, AgentSoftware::CursorCli);
+    log.record("strict cursor", &cursor.report);
+    assert!(
+        line(&cursor, "agent-sandbox.network").fails_launch(),
+        "{:#?}",
+        cursor.report
+    );
+    let claude = Launch::new().plan(&strict, AgentSoftware::Claude);
+    assert!(
+        claude.report.launch_failures().is_empty(),
+        "{:#?}",
+        claude.report
+    );
+
+    // A repository's looser `network = "on"`, not consented, is withheld,
+    // so no value is in effect: the default `off` is.
+    let withheld = resolve(
+        &[
+            user(SANDBOX_NETWORK_UNSET),
+            repo("[agent-config.agent-sandbox]\nnetwork = \"on\"\n"),
+        ],
+        &HashSet::new(),
+    );
+    assert!(
+        withheld_keys(&withheld).contains(&"agent-config.agent-sandbox.network".to_string()),
+        "{:?}",
+        withheld_keys(&withheld)
+    );
+    let claude = Launch::new().plan(&withheld, AgentSoftware::Claude);
+    log.record("claude, network withheld", &claude.report);
+    let settings = flag_document(&claude, "--settings");
+    assert_eq!(
+        settings["sandbox"]["network"]["allowedDomains"],
+        serde_json::json!([]),
+        "{settings:#}"
+    );
+    assert_eq!(
+        settings["sandbox"]["network"]["strictAllowlist"], true,
+        "{settings:#}"
+    );
+    assert!(
+        claude.report.lines.iter().any(|line| line.name == "agent-sandbox.network"
+            && line.layer == DEFAULT_LAYER
+            && line.result == ReportResult::Delivered),
+        "{:#?}",
+        claude.report
+    );
+}
+
+/// The controls of the default: an explicit `network` keeps its own value
+/// and layer (`on` is still every host), and a table that does not turn the
+/// sandbox on (`enabled = false`, or `enabled` absent) gets no network
+/// default.
+#[test]
+fn sac_m11_agent_sandbox_network_default_controls() {
+    let mut log = TestLog::new("sac_m11_agent_sandbox_network_default_controls");
+
+    // `on`: every host, from the user layer.
+    let on = resolve_user("[agent-config.agent-sandbox]\nenabled = true\nnetwork = \"on\"\n");
+    let claude = Launch::new().plan(&on, AgentSoftware::Claude);
+    log.record("on", &claude.report);
+    let settings = flag_document(&claude, "--settings");
+    assert_eq!(
+        settings["sandbox"]["network"]["allowedDomains"],
+        serde_json::json!(["*"]),
+        "{settings:#}"
+    );
+    assert!(
+        settings["sandbox"]["network"]["strictAllowlist"].is_null(),
+        "{settings:#}"
+    );
+    let network = line(&claude, "agent-sandbox.network");
+    assert_eq!(network.result, ReportResult::Delivered);
+    assert_eq!(network.layer, "user layer", "{network:?}");
+    let muse = Launch::new().plan(&on, AgentSoftware::Muse);
+    assert_eq!(sandbox_network_args(&muse), ["enabled"]);
+
+    // An explicit `off`: what the default delivers, from the user layer.
+    let off = resolve_user("[agent-config.agent-sandbox]\nenabled = true\nnetwork = \"off\"\n");
+    let claude = Launch::new().plan(&off, AgentSoftware::Claude);
+    log.record("off", &claude.report);
+    let settings = flag_document(&claude, "--settings");
+    assert_eq!(
+        settings["sandbox"]["network"]["allowedDomains"],
+        serde_json::json!([])
+    );
+    assert_eq!(settings["sandbox"]["network"]["strictAllowlist"], true);
+    let network = line(&claude, "agent-sandbox.network");
+    assert_eq!(network.layer, "user layer", "{network:?}");
+    assert!(!network.detail.contains("default"), "{network:?}");
+
+    // `enabled = false`: nothing is sandboxed, so no network default. With
+    // `enabled` absent what the table means is not specified (the issue's
+    // open question), so no network default either.
+    let disabled = resolve_user("[agent-config.agent-sandbox]\nenabled = false\n");
+    let absent = resolve_user("[agent-config.agent-sandbox]\ndenied-paths = [\"**/.env\"]\n");
+    for (label, resolution) in [("enabled = false", &disabled), ("enabled absent", &absent)] {
+        for agent in [
+            AgentSoftware::Claude,
+            AgentSoftware::Codex,
+            AgentSoftware::Grok,
+            AgentSoftware::Muse,
+            AgentSoftware::CursorCli,
+        ] {
+            let plan = Launch::new().plan(resolution, agent);
+            log.record(&format!("{label} {}", agent.cli_arg()), &plan.report);
+            assert!(
+                !plan.report.lines.iter().any(|line| line.name == "agent-sandbox.network"),
+                "{label}, {agent:?}: {:#?}",
+                plan.report
+            );
+        }
+        let muse = Launch::new().plan(resolution, AgentSoftware::Muse);
+        assert!(sandbox_network_args(&muse).is_empty(), "{label}");
+    }
+    let claude = Launch::new().plan(&disabled, AgentSoftware::Claude);
+    let settings = flag_document(&claude, "--settings");
+    assert_eq!(settings["sandbox"]["enabled"], false);
+    assert!(settings["sandbox"]["network"].is_null(), "{settings:#}");
+    let muse = Launch::new().plan(&disabled, AgentSoftware::Muse);
+    assert!(sandbox_network_args(&muse).is_empty());
+    assert!(muse.delivery.launch_args.iter().any(|arg| arg == "--disable-sandbox"));
+}
+
 // ---------------------------------------------------------------------------
 // Language servers
 // ---------------------------------------------------------------------------

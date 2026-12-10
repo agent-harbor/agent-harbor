@@ -22,12 +22,23 @@
 //! loosens (a writable path, an allowed domain, `enabled = false`) and has no
 //! form leaves the agent stricter than asked: `unsupported`, never a
 //! weakening.
+//!
+//! Defaults (`Agent-Sandbox.md` § Keys: `network` "Default `off`"): the
+//! resolver carries only the values in effect, so a table that turns the
+//! sandbox on (`enabled = true`) and has no `network` in effect (none set,
+//! or a looser one withheld for consent) is planned as `network = "off"`
+//! (`with_defaults`). The agent gets what an explicit `off` delivers (in
+//! Claude Code an empty `allowedDomains` with `strictAllowlist`, where its
+//! own default prompts for any host), or the line reports why it cannot; the
+//! line names [`DEFAULT_LAYER`] as its layer.
 
 use std::path::PathBuf;
 
 use ah_config_types::agent_config::{
     AgentConfigResolution, LayerRef, ResolvedAgentSandbox, SandboxFilesystem, SandboxNetwork,
+    Sourced,
 };
+use ah_config_types::policy_floor::{ConfigScopeTier, ScopeRef};
 use ah_scenario_format::agent_question::config_facet::ConfigSupport;
 use ah_scenario_format::agent_question::config_facet::promoted::{
     AGENT_SANDBOX, PromotedForm, SandboxShape,
@@ -37,7 +48,7 @@ use serde_json::{Value, json};
 
 use super::delivery::NativeSites;
 use super::promoted_forms::{PlanContext, promoted_form, toml_inline};
-use super::report::ReportResult;
+use super::report::{DEFAULT_LAYER, ReportResult};
 use super::session_settings::{Effect, Facets, Outputs, doc_label, dotted};
 
 /// One field's plan: its effects, how the report names them, and its loss.
@@ -121,21 +132,27 @@ fn lost(reason: impl Into<String>, weakening: bool) -> Planned {
     })
 }
 
-fn values(list: &[ah_config_types::agent_config::Sourced<String>]) -> Vec<String> {
+fn values(list: &[Sourced<String>]) -> Vec<String> {
     list.iter().map(|value| value.value.clone()).collect()
 }
 
-/// Plan the agent sandbox, one line per field set.
+/// Plan the agent sandbox: one line per field a layer set, and one per field
+/// that gets its spec default ([`with_defaults`]).
 pub(super) fn plan(
     resolution: &AgentConfigResolution,
     facets: &Facets<'_>,
     context: &PlanContext,
     out: &mut Outputs,
 ) {
-    let sandbox = &resolution.agent_sandbox;
-    if sandbox.is_empty() {
+    if resolution.agent_sandbox.is_empty() {
         return;
     }
+    // Every shape plans from the table in effect, so a defaulted field is
+    // rendered, weighed (`narrows`) and made `required` by `strict` exactly
+    // as the same value set by a layer would be.
+    let (effective, defaulted) = with_defaults(&resolution.agent_sandbox);
+    let sandbox = &effective;
+    let first_line = out.planned.len();
     let facet = facets.get(AGENT_SANDBOX);
     let shape = promoted_form(&facet).and_then(|form| match form {
         PromotedForm::Sandbox(shape) => Ok(shape),
@@ -186,6 +203,7 @@ pub(super) fn plan(
             }
         }
     }
+    attribute_defaults(out, first_line, &defaulted);
     if let Some(value) = &sandbox.strict {
         out.deliver(
             "agent-config.agent-sandbox.strict".to_string(),
@@ -205,6 +223,70 @@ pub(super) fn plan(
     }
 }
 
+/// `network`'s spec default (`Agent-Sandbox.md` § Keys: "Default `off`").
+const NETWORK_DEFAULT: SandboxNetwork = SandboxNetwork::Off;
+
+/// A field with no value in effect that gets the spec's default: the field,
+/// as [`set_fields`] names it, and the default's spelling.
+type Defaulted = (&'static str, &'static str);
+
+/// The table in effect: `sandbox` with the spec's default in place of each
+/// field that has no value in effect, and the fields so filled.
+///
+/// `network` is filled with `off` only when the table turns the sandbox on
+/// (`enabled = true`). With `enabled = false` no command is sandboxed, so
+/// there is no egress for the default to limit. With `enabled` absent, what
+/// the table means is not specified: Claude Code, Gemini CLI, Copilot CLI
+/// and Qwen Code then get no `enabled` key, so a network default would be
+/// reported delivered while their sandbox stays off, and in Muse and Grok
+/// Build the default's own line would turn the sandbox on. `filesystem`'s
+/// default (`workspace-write`) is not filled: an agent with no form for the
+/// mode (Gemini CLI, Antigravity CLI) would report it as a weakening,
+/// although whether its sandbox already writes only the workspace was not
+/// measured.
+fn with_defaults(sandbox: &ResolvedAgentSandbox) -> (ResolvedAgentSandbox, Vec<Defaulted>) {
+    let mut effective = sandbox.clone();
+    let mut defaulted = Vec::new();
+    let turned_on = sandbox.enabled.as_ref().is_some_and(|value| value.value);
+    if effective.network.is_none() && turned_on {
+        effective.network = Some(Sourced {
+            value: NETWORK_DEFAULT,
+            layer: default_layer(),
+        });
+        defaulted.push(("network", network_id(NETWORK_DEFAULT)));
+    }
+    (effective, defaulted)
+}
+
+/// The layer a defaulted value carries while it is planned. Only report
+/// lines name a layer here, and [`attribute_defaults`] replaces it there with
+/// [`DEFAULT_LAYER`]; the tier is never read.
+fn default_layer() -> LayerRef {
+    LayerRef {
+        scope: ScopeRef::new(DEFAULT_LAYER, ConfigScopeTier::Configured),
+        origin: None,
+    }
+}
+
+/// Name the spec, not a configuration layer, as the source of each
+/// defaulted field's line (planned from `from` on): its layer becomes
+/// [`DEFAULT_LAYER`], and its detail says which default it delivers. The
+/// detail is extended, not prefixed, so a refusal still starts with
+/// `weakening:`.
+fn attribute_defaults(out: &mut Outputs, from: usize, defaulted: &[Defaulted]) {
+    for planned in out.planned.iter_mut().skip(from) {
+        let line_field = planned.line.key.strip_prefix("agent-config.agent-sandbox.");
+        let Some((field, value)) = defaulted.iter().find(|(name, _)| line_field == Some(*name))
+        else {
+            continue;
+        };
+        planned.line.layer = DEFAULT_LAYER.to_string();
+        planned.line.detail.push_str(&format!(
+            "; no value of `{field}` is in effect, so it is the spec's default `{value}`"
+        ));
+    }
+}
+
 /// With `strict = true`, a weakening line fails the launch.
 fn mark_required(out: &mut Outputs, required: bool) {
     if required {
@@ -215,7 +297,8 @@ fn mark_required(out: &mut Outputs, required: bool) {
     }
 }
 
-/// The fields the resolution sets, in the spec's order, with their layers.
+/// The fields the table in effect sets (by a layer, or by a spec default:
+/// [`with_defaults`]), in the spec's order, with their layers.
 fn set_fields(sandbox: &ResolvedAgentSandbox) -> Vec<(&'static str, LayerRef)> {
     let mut fields = Vec::new();
     let mut push = |field: &'static str, layer: Option<&LayerRef>| {
@@ -282,7 +365,15 @@ fn filesystem(sandbox: &ResolvedAgentSandbox) -> SandboxFilesystem {
 }
 
 fn network(sandbox: &ResolvedAgentSandbox) -> SandboxNetwork {
-    sandbox.network.as_ref().map_or(SandboxNetwork::Off, |v| v.value)
+    sandbox.network.as_ref().map_or(NETWORK_DEFAULT, |v| v.value)
+}
+
+fn network_id(value: SandboxNetwork) -> &'static str {
+    match value {
+        SandboxNetwork::Off => "off",
+        SandboxNetwork::AllowList => "allow-list",
+        SandboxNetwork::On => "on",
+    }
 }
 
 fn in_doc(doc: SettingsDoc, what: &str) -> String {
@@ -490,6 +581,21 @@ fn codex(field: &str, sandbox: &ResolvedAgentSandbox) -> Planned {
             )
         }
         "network" => {
+            // Codex reads `sandbox_workspace_write` only in `workspace-write`.
+            // `danger-full-access` (`enabled = false` or `full-access`) is no
+            // sandbox, so nothing restricts the network (as with Grok's `off`
+            // profile): an `off` or `allow-list` is lost, a weakening.
+            if codex_mode(sandbox) == "danger-full-access" {
+                return if narrows(sandbox, field) {
+                    lost(
+                        "`--sandbox danger-full-access` restricts no network: Codex reads \
+                         `sandbox_workspace_write.network_access` only in `workspace-write`",
+                        true,
+                    )
+                } else {
+                    holds("`--sandbox danger-full-access` restricts no network")
+                };
+            }
             let (access, loss) = match network(sandbox) {
                 SandboxNetwork::On => (true, None),
                 SandboxNetwork::Off => (false, None),
@@ -924,6 +1030,9 @@ fn muse(field: &str, sandbox: &ResolvedAgentSandbox) -> Planned {
             }
             // An explicit network mode keeps the launcher from passing its
             // own `--disable-sandbox` (`muse.rs`); `off` is the default.
+            // `plan` does not reach this: it fills `network` with that
+            // default for an `enabled = true` table (`with_defaults`). Kept so
+            // this line still keeps the sandbox on, restricted, if it did not.
             ok(
                 vec![Effect::Args(vec![
                     "--sandbox-network".to_string(),

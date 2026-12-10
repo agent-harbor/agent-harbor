@@ -58,6 +58,12 @@ impl ReportResult {
     }
 }
 
+/// The [`ReportLine::layer`] of a line whose value no configuration layer
+/// set: Agent Harbor delivers the spec's default for it (`instructions.rs`
+/// for `agents-md`, `agent_sandbox.rs` for a `network` with no value in
+/// effect).
+pub const DEFAULT_LAYER: &str = "default";
+
 /// One line of the report.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReportLine {

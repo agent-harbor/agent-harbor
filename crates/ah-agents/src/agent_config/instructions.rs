@@ -42,7 +42,7 @@ use ah_scenario_format::agent_question::config_facet_records::{
 };
 
 use super::delivery::{AgentHome, DeliveryPlanner, NativeSites, Placement};
-use super::report::{LaunchReport, ReportLine, ReportResult};
+use super::report::{DEFAULT_LAYER, LaunchReport, ReportLine, ReportResult};
 use super::rules::{self, RulesOutcome};
 use super::{
     AgentConfigInputs, ConceptEmitter, ItemSource, TargetAgent, read_file_reference, shadow,
@@ -235,7 +235,10 @@ fn plan_agents_md(
         result: ReportResult::Unsupported,
         detail: String::new(),
         native_name: None,
-        layer: explicit.map_or_else(|| "default".to_string(), |value| value.layer.to_string()),
+        layer: explicit.map_or_else(
+            || DEFAULT_LAYER.to_string(),
+            |value| value.layer.to_string(),
+        ),
         required: false,
     };
     let mut finish = |mut line: ReportLine, result, detail: String, always: bool| {
