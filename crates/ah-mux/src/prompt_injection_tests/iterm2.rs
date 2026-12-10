@@ -234,6 +234,7 @@ fn a_task_prompt_reaches_the_agent_byte_for_byte_through_iterm2_split_pane() {
                 )
             });
         let line = written_line(&fixture, label, &writing_script(&fixture, label));
+        fixture.assert_typable(label, &line);
         run_written_line(&fixture, label, &line);
         fixture.assert_agent_got(label, prompt, false, None);
     });
@@ -265,6 +266,7 @@ fn a_task_prompt_reaches_the_agent_byte_for_byte_through_iterm2_run_command() {
             )
         });
         let line = written_line(&fixture, label, &writing_script(&fixture, label));
+        fixture.assert_typable(label, &line);
         run_written_line(&fixture, label, &line);
         fixture.assert_agent_got(label, prompt, false, None);
     });
@@ -307,6 +309,7 @@ fn a_working_directory_reaches_cd_as_one_word_through_iterm2() {
                 )
             });
             let line = written_line(&fixture, label, &writing_script(&fixture, label));
+            fixture.assert_typable(label, &line);
             run_written_line(&fixture, label, &line);
             assert!(
                 !injected.exists(),
@@ -362,6 +365,7 @@ fn a_working_directory_reaches_cd_as_one_word_through_iterm2() {
             )
         });
         let line = written_line(&fixture, label, &writing_script(&fixture, label));
+        fixture.assert_typable(label, &line);
         let pwd_record = fixture.dir().join("session-pwd");
         let records = fixture.dir().display();
         run_written_line(

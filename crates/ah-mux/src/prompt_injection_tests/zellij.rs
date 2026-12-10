@@ -239,7 +239,110 @@ fn a_task_prompt_reaches_the_agent_byte_for_byte_through_zellij_run_command() {
             fixture.log_status()
         );
         let typed = write_chars[4].clone();
+        fixture.assert_typable(label, &typed);
         fixture.run_pane(label, &["sh".to_string(), "-c".to_string(), typed], &[]);
         fixture.assert_agent_got(label, prompt, false, None);
     });
+}
+
+/// A stand-in `zellij` for `start_session` from outside Zellij: it lists the
+/// session only once `attach --create-background` has created it (the file
+/// `created`); every other call succeeds and prints nothing.
+fn fake_zellij_creating_sessions(created: &std::path::Path) -> String {
+    let created = created.display();
+    format!(
+        "case \"$1\" in\n\
+         \x20 list-sessions) if [ -e '{created}' ]; then printf '%s\\n' '{SESSION}'; fi ;;\n\
+         \x20 attach) if [ \"$2\" = --create-background ]; then : > '{created}'; fi ;;\n\
+         esac\n\
+         exit 0"
+    )
+}
+
+/// Start a session with the agent's command line as its first command, for
+/// each hostile prompt, from inside Zellij (`inside_zellij`:
+/// `$ZELLIJ_SESSION_NAME` set, where the backend types the line into the
+/// current pane) or from outside (where it creates the session in the
+/// background, types the line into it, then attaches, to the stand-in,
+/// which returns at once). The test runs the typed line the way the pane's
+/// shell parses it.
+fn check_zellij_start_session(backend: &'static str, inside_zellij: bool) {
+    let fixture = InjectionFixture::new(backend);
+    let created = fixture.dir().join("zellij-session-created");
+    let _env = fixture.install_fake_cli("zellij", &fake_zellij_creating_sessions(&created));
+    let mux = ZellijMultiplexer;
+    if inside_zellij {
+        std::env::set_var("ZELLIJ_SESSION_NAME", SESSION);
+    } else {
+        std::env::remove_var("ZELLIJ_SESSION_NAME");
+    }
+
+    fixture.for_each_prompt(|label, prompt| {
+        let _ = std::fs::remove_file(&created);
+        let command = fixture.agent_command(prompt);
+        mux.start_session(SESSION, Some(&command), &WindowOptions::default())
+            .unwrap_or_else(|error| {
+                panic!(
+                    "{label}: start_session failed: {error}; {}",
+                    fixture.log_status()
+                )
+            });
+
+        let calls = fixture.cli_calls();
+        assert_eq!(
+            calls.iter().any(|call| call.iter().any(|word| word == "--create-background")),
+            !inside_zellij,
+            "{label}: a session must be created exactly when the caller is outside Zellij; {}",
+            fixture.log_status()
+        );
+        let typed: Vec<&Vec<String>> = calls
+            .iter()
+            .filter(|call| call.iter().any(|word| word == "write-chars"))
+            .collect();
+        assert_eq!(
+            typed.len(),
+            1,
+            "{label}: the command line must be typed by one `write-chars` call; {}",
+            fixture.log_status()
+        );
+        let call = typed[0];
+        let position = call.iter().position(|word| word == "write-chars").unwrap_or(0);
+        assert_eq!(
+            call.len(),
+            position + 2,
+            "{label}: `write-chars` must type exactly one argument; {}",
+            fixture.log_status()
+        );
+        let line = call[position + 1].clone();
+        assert!(
+            line.ends_with('\n'),
+            "{label}: the typed line is never submitted: {line:?}; {}",
+            fixture.log_status()
+        );
+        fixture.assert_typable(label, &line);
+        fixture.run_pane(label, &["sh".to_string(), "-c".to_string(), line], &[]);
+        fixture.assert_agent_got(label, prompt, false, None);
+    });
+}
+
+/// `start_session` from inside Zellij types the agent's command line into
+/// the current pane (see [`check_zellij_start_session`]).
+///
+/// Red before the fix: the command line was typed as it is, so a prompt's
+/// DEL or Ctrl-U reached the shell's line editor, which erases the quoting
+/// around the prompt.
+#[test]
+#[serial_test::serial(env)]
+fn a_task_prompt_reaches_the_agent_byte_for_byte_through_zellij_start_session_inside_zellij() {
+    check_zellij_start_session("zellij-start-inside", true);
+}
+
+/// `start_session` from outside Zellij creates the session, then types the
+/// agent's command line into it (see [`check_zellij_start_session`]).
+///
+/// Red before the fix, as from inside Zellij.
+#[test]
+#[serial_test::serial(env)]
+fn a_task_prompt_reaches_the_agent_byte_for_byte_through_zellij_start_session_new_session() {
+    check_zellij_start_session("zellij-start-new", false);
 }

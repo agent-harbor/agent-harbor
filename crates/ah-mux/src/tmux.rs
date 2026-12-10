@@ -8,6 +8,7 @@
 
 #[cfg(not(windows))]
 use crate::pane_env::{LaunchPlan, PaneEnvLauncher, Word};
+use crate::utils::typed_command_line;
 use crate::utils::{TimedCommandError, command_output_with_timeout};
 use ah_mux_core::TestMultiplexer;
 use ah_mux_core::*;
@@ -450,6 +451,19 @@ enum TmuxPaneCommand<'a> {
 /// so a session created as `-s a##b` is found again as `-t a#b`.
 fn tmux_format_literal(value: &str) -> String {
     value.replace('#', "##")
+}
+
+/// `text` as one argument of a command given to tmux on its command line,
+/// so that tmux hands the command exactly `text`. tmux reads an argument
+/// that ends in `;` as the end of a command and drops the `;`, and reads a
+/// final `\;` as a literal `;` (tmux(1), "COMMAND PARSING AND EXECUTION";
+/// `cmd_parse_from_arguments` in tmux's cmd-parse.c), so a final `;` is
+/// written `\;`.
+fn tmux_argument(text: &str) -> String {
+    match text.strip_suffix(';') {
+        Some(head) => format!("{head}\\;"),
+        None => text.to_string(),
+    }
 }
 
 /// The launcher that gives a new tmux pane the environment `env_vars` and
@@ -955,6 +969,21 @@ impl TmuxMultiplexer {
     #[instrument(fields(component = "ah_mux", operation = "cleanup_stale_sockets"))]
     fn cleanup_stale_tmux_sockets() {
         debug!("Skipping stale tmux socket cleanup on non-Unix platform");
+    }
+
+    /// Type the command line `cmd` into the shell of `target` (a pane, or a
+    /// session, meaning its active pane) and submit it with Enter.
+    ///
+    /// The line is typed as printable ASCII only ([`typed_command_line`]),
+    /// so no key in the data reaches the shell's line editor; with `-l`, so
+    /// tmux sends it as characters and never looks it up as a key name;
+    /// after `--`, so a line that starts with `-` is not an option; and as a
+    /// tmux argument ([`tmux_argument`]). Enter (`C-m`) follows on its own.
+    fn type_command_line(&self, target: &str, cmd: &str) -> Result<(), MuxError> {
+        let typed = tmux_argument(&typed_command_line(cmd)?);
+        self.run_tmux_command(&["send-keys", "-t", target, "-l", "--", &typed])?;
+        self.run_tmux_command(&["send-keys", "-t", target, "C-m"])?;
+        Ok(())
     }
 
     fn ensure_pane_exists(&self, pane: &PaneId) -> Result<(), MuxError> {
@@ -1493,9 +1522,7 @@ impl Multiplexer for TmuxMultiplexer {
         _opts: &CommandOptions,
     ) -> Result<(), MuxError> {
         self.ensure_pane_exists(pane)?;
-        // Send the command followed by Enter (C-m)
-        self.run_tmux_command(&["send-keys", "-t", pane, cmd, "C-m"])?;
-        Ok(())
+        self.type_command_line(pane, cmd)
     }
 
     fn send_text(&self, pane: &PaneId, text: &str) -> Result<(), MuxError> {
@@ -1676,7 +1703,7 @@ impl Multiplexer for TmuxMultiplexer {
                 // *different* tmux session), sending will fail.  That is not
                 // fatal – the caller's primary intent is "ensure I'm inside
                 // tmux", which is already satisfied, so we log and move on.
-                match self.run_tmux_command(&["send-keys", "-t", session_name, cmd, "C-m"]) {
+                match self.type_command_line(session_name, cmd) {
                     Ok(_) => {}
                     Err(e) => {
                         warn!(
@@ -1754,7 +1781,7 @@ impl Multiplexer for TmuxMultiplexer {
             // first window via send-keys so the session shell runs it.
             if let Some(cmd) = command {
                 debug!(command = %cmd, "Sending initial command to session");
-                self.run_tmux_command(&["send-keys", "-t", session_name, cmd, "C-m"])?;
+                self.type_command_line(session_name, cmd)?;
             }
         } else {
             // ── Case 2: session exists – just attach ────────────────

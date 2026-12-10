@@ -211,7 +211,7 @@ impl InjectionFixture {
         );
         let log = std::env::temp_dir().join(format!("ah-mux-injection-{unique}.log"));
         let pwned: Vec<PathBuf> =
-            (0..10).map(|n| PathBuf::from(format!("/tmp/PWNED_{unique}_{n}"))).collect();
+            (0..12).map(|n| PathBuf::from(format!("/tmp/PWNED_{unique}_{n}"))).collect();
         for path in &pwned {
             let _ = std::fs::remove_file(path);
         }
@@ -241,6 +241,18 @@ impl InjectionFixture {
                 p(8),
                 p(9)
             ),
+            // Keys a shell's line editor acts on, for the backends that type
+            // the command line into a pane's shell. DEL erases the quote
+            // before it, so the rest of the line is a command.
+            format!("\u{7f}; touch {}; #", p(10)),
+            // Ctrl-U erases the line typed so far, and the newline submits
+            // what follows it.
+            format!("x\u{15}touch {}\n", p(11)),
+            // Tab completes, ESC starts a key sequence, Ctrl-W erases a
+            // word, and readline reads a byte with the eighth bit set as a
+            // Meta key in an ASCII locale (UTF-8 encodes U+0085 as C2 85,
+            // Meta-Ctrl-E: shell-expand-line).
+            "tab\there, esc\u{1b}[A, ctrl-w\u{17}, é ✓ \u{85}".to_string(),
         ];
         let env_value = format!(
             "two words 'single' \"double\" $(touch {}) `touch {}`; \\ end",
@@ -323,6 +335,26 @@ impl InjectionFixture {
             self.prompts.len() + extra.len(),
             failures.join("\n")
         );
+    }
+
+    /// Assert that `typed`, the text a backend types into a pane's shell to
+    /// run a command, is printable ASCII (U+0020 to U+007E) up to the one
+    /// line end that submits it. A line editor inserts such characters as
+    /// they are, so the shell parses exactly the typed text, which is what
+    /// the tests then run with `sh -c`. Any other character is a key the
+    /// editor may act on whatever the quoting (DEL, Ctrl-U, Tab, ESC, a
+    /// newline, a byte with the eighth bit set), so `sh -c` would not show
+    /// what the pane's shell runs.
+    pub(crate) fn assert_typable(&self, label: &str, typed: &str) {
+        let line = typed.strip_suffix('\n').or_else(|| typed.strip_suffix('\r')).unwrap_or(typed);
+        if let Some(key) = line.chars().find(|c| !(' '..='~').contains(c)) {
+            panic!(
+                "[{}] {label}: the typed line holds {key:?}, a key the shell's line editor acts \
+                 on: {line:?}; {}",
+                self.backend,
+                self.log_status()
+            );
+        }
     }
 
     /// An environment value with blanks, quotes, `$(…)` and a backtick.

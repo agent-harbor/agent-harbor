@@ -241,6 +241,7 @@ fn split_and_run(fixture: &InjectionFixture, label: &str, opts: &CommandOptions,
             )
         });
     let typed = stuffed_text(fixture, label);
+    fixture.assert_typable(label, &typed);
     run_typed_text(fixture, label, typed);
 }
 
@@ -348,6 +349,7 @@ fn a_task_prompt_reaches_the_agent_byte_for_byte_through_screen_run_command() {
                 )
             });
         let typed = stuffed_text(&fixture, label);
+        fixture.assert_typable(label, &typed);
         run_typed_text(&fixture, label, typed);
         fixture.assert_agent_got(label, prompt, false, None);
     });
@@ -438,6 +440,7 @@ fn a_task_prompt_reaches_the_agent_byte_for_byte_through_screen_start_session() 
                 )
             });
             let typed = stuffed_text(&fixture, &label);
+            fixture.assert_typable(&label, &typed);
             run_typed_text(&fixture, &label, typed);
             fixture.assert_agent_got(&label, prompt, false, None);
         }

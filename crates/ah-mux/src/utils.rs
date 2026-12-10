@@ -104,6 +104,13 @@ fn receive_pipe_output(
 // what this rules out: it inverts the caller's quoting, so a `$(…)`, a
 // backtick or a `;` in a task prompt runs in the host shell before the
 // agent's sandbox exists.
+//
+// A backend that can only type a command into a pane's shell (`stuff`,
+// `send-keys`, `send-text`, `write text`) types [`typed_command_line`]: the
+// line passes the shell's line editor before its parser, and the editor acts
+// on keys whatever the quoting (DEL erases the quote before it), so only
+// printable ASCII is typed. A directory goes into such a line through
+// [`cd_command`].
 
 /// Quote `word` so that a POSIX shell reads it back as exactly one word with
 /// exactly these bytes, whatever it contains.
@@ -154,6 +161,56 @@ pub fn command_line_in_dir(dir: Option<&Path>, cmd: &str) -> String {
         Some(dir) => format!("{} && {cmd}", cd_command(dir)),
         None => cmd.to_string(),
     }
+}
+
+/// The text to type into a pane's interactive shell to run the command
+/// line `cmd`: `cmd` itself when that is plain printable ASCII, otherwise a
+/// line of printable ASCII that makes the shell run exactly `cmd`.
+///
+/// Typed text reaches the shell's line editor (readline, zle, or the
+/// terminal driver in canonical mode) before the shell's parser, and the
+/// editor acts on keys whatever the quoting: DEL erases the character
+/// before it, Ctrl-U the line so far, Ctrl-W a word, Tab completes (and
+/// can close an open quote), ESC starts a key sequence, a newline submits
+/// the line; in an ASCII locale readline reads a byte with the eighth bit
+/// set as a Meta key (`convert-meta`). A prompt holding such a byte could
+/// erase the quote around it and have the rest of the line run, although
+/// the command line itself is quoted correctly. See the GNU Readline
+/// manual, "Commands For Killing" and `convert-meta`:
+/// <https://tiswww.case.edu/php/chet/readline/readline.html>.
+///
+/// A command line made only of printable ASCII (U+0020 to U+007E), with no
+/// `!` (history expansion) and not starting with `^` (quick substitution),
+/// is typed as it is, so the pane shows the command readably. Any other is
+/// typed as `eval "$(printf '%b' 'TEXT')"`, where TEXT is `cmd` with every
+/// byte that is not printable ASCII, and every `'`, `\` and `!`, written as
+/// a `\0NNN` octal escape. Only printable ASCII is typed, so the editor
+/// inserts it as it is; `printf`'s `%b` turns the escapes back into
+/// exactly the bytes of `cmd` (POSIX.1-2017 XCU `printf`:
+/// <https://pubs.opengroup.org/onlinepubs/9699919799/utilities/printf.html>),
+/// and `eval` runs them in the shell as the typed command would have run.
+/// Command substitution drops trailing newlines, which `eval` ignores.
+///
+/// Refuses a command line holding a NUL byte, which no shell can be handed.
+pub fn typed_command_line(cmd: &str) -> Result<String, ah_mux_core::MuxError> {
+    if cmd.contains('\0') {
+        return Err(ah_mux_core::MuxError::ConfigurationError(
+            "a command line cannot hold a NUL byte".to_string(),
+        ));
+    }
+    let printable = |byte: u8| (b' '..=b'~').contains(&byte);
+    if !cmd.starts_with('^') && cmd.bytes().all(|byte| printable(byte) && byte != b'!') {
+        return Ok(cmd.to_string());
+    }
+    let mut escaped = String::with_capacity(cmd.len() * 2);
+    for byte in cmd.bytes() {
+        if printable(byte) && !matches!(byte, b'\'' | b'\\' | b'!') {
+            escaped.push(char::from(byte));
+        } else {
+            escaped.push_str(&format!("\\0{byte:03o}"));
+        }
+    }
+    Ok(format!("eval \"$(printf '%b' '{escaped}')\""))
 }
 
 /// The inverse of [`shell_join`] for its own output, used to redact a joined
@@ -846,6 +903,51 @@ mod tests {
         assert!(!output.status.success(), "{output:?}");
         assert!(output.stdout.is_empty(), "{output:?}");
         assert_eq!(command_line_in_dir(None, "echo x"), "echo x");
+    }
+
+    /// Words with the keys a line editor acts on: DEL, Ctrl-U, Ctrl-W, Tab,
+    /// ESC, line breaks, a byte with the eighth bit set as UTF-8 encodes
+    /// U+0085, history expansion and quick substitution.
+    const KEY_WORDS: &[&str] = &[
+        "\u{7f}; touch /tmp/never; #",
+        "x\u{15}touch /tmp/never\n",
+        "a\u{17}b\tc\u{1b}[A\u{3}\u{4}\u{1a}",
+        "line one\nline two\r\n",
+        "é ü 😀 \u{85} \u{a0}",
+        "!! !$ !-1",
+        "^old^new",
+    ];
+
+    /// `typed_command_line` types only printable ASCII, leaves a plain
+    /// command line as it is, and makes a shell run exactly the command
+    /// line it was given, whatever bytes that holds.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn typed_command_line_types_printable_ascii_that_runs_the_same_command() {
+        for plain in ["ah run 'it'\\''s' --x=1", "cd -- '/tmp/a b' && agent 'p'"] {
+            assert_eq!(typed_command_line(plain).expect("plain"), plain);
+        }
+        assert!(typed_command_line("a\0b").is_err());
+        for word in AWKWARD_WORDS.iter().chain(KEY_WORDS) {
+            let command = format!("printf '%s\\0' {}", shell_quote(word));
+            let typed = typed_command_line(&command).expect("typed command line");
+            assert!(
+                typed.bytes().all(|byte| (b' '..=b'~').contains(&byte)),
+                "{word:?} typed as {typed:?}"
+            );
+            for shell in ["sh", "bash"] {
+                let output = Command::new(shell)
+                    .arg("-c")
+                    .arg(&typed)
+                    .reliable_output()
+                    .expect("run the shell");
+                assert!(output.status.success(), "{shell} {word:?}: {output:?}");
+                let mut expected = word.as_bytes().to_vec();
+                expected.push(0);
+                assert_eq!(output.stdout, expected, "{shell} {word:?} typed as {typed}");
+            }
+        }
     }
 
     /// The argv puts `env`, then this process's PATH, then each variable

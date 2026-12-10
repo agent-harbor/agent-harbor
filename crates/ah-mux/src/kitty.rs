@@ -39,6 +39,7 @@
 use crate::pane_env::{LaunchPlan, PaneEnvLauncher, Word, path_then};
 use crate::utils::{
     TimedCommandError, command_line_in_dir, command_output_with_timeout, sanitize_args_for_logging,
+    typed_command_line,
 };
 use ah_mux_core::TestMultiplexer;
 use ah_mux_core::*;
@@ -935,7 +936,9 @@ impl Multiplexer for KittyMultiplexer {
         // is, after a `cd` to the working directory quoted as one word.
         let full_cmd = command_line_in_dir(opts.cwd, cmd);
 
-        let text = format!("{}\r", full_cmd); // \r is carriage return (Enter key)
+        // Typed as printable ASCII only, so no key in the data reaches the
+        // shell's line editor; \r is carriage return (Enter key).
+        let text = format!("{}\r", typed_command_line(&full_cmd)?);
 
         std::thread::sleep(std::time::Duration::from_millis(100));
 
