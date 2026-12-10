@@ -101,6 +101,11 @@
     control broke (signed for A, the floor phase read =[]=, its own insert
     was refused by row-level security, and its own update and delete
     touched 0 rows). Reverted, it was green again.
+  - The platform's own suite, pinned at 863cec96bb and without the platform
+    patch below, passes against the fix: =migration_pg=, 34 of 34 at
+    b2acf293fd (=--test-threads=1=, 99 s), its catalog guardrail included.
+    So the fix lands on its own, and the guardrail, red on =agents= since
+    427c47d67d, turns green.
 
   Still open:
 
