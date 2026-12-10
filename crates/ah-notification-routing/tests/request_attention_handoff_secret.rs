@@ -14,12 +14,13 @@
 //! with routes that select every kind of sink besides the inbox: the chat
 //! session (an agent's context), email and SMS (they leave the machine) and a
 //! third-party pager (`SinkKind::Custom`, which pages with whatever it is
-//! handed). It then reads the request back through the daemon's REST handlers
-//! with and without the person's credential, and checks every log line the
-//! test binary emitted meanwhile. The URL must reach none of them but the
-//! person's. The inbox delivery and the credentialed read are the controls:
-//! they still carry it, so its absence elsewhere is not the artefact of a
-//! request that never carried one.
+//! handed). It then reads the request back through every read the daemon's
+//! REST handlers serve (the inbox listing, the request, its deliveries and its
+//! correlated requests) without the person's credential, and checks every log
+//! line the test binary emitted meanwhile. The URL must reach none of them.
+//! The inbox delivery and the reads made with the person's credential are the
+//! controls: they still carry it, so its absence elsewhere is not the artefact
+//! of a request that never carried one.
 //!
 //! Each test writes what it examined to its own log file
 //! (`support::TestLog`), whose path is printed when the test fails.
@@ -443,8 +444,9 @@ async fn assert_reaches_only_the_person(
     let (person, person_server) = harness.serve(true).await;
     let list = format!("/notifications?recipient_user={PERSON}");
     let one = format!("/notifications/{id}");
+    let deliveries = format!("/notifications/{id}/deliveries");
     let correlated = format!("/notifications/{id}/correlated");
-    for path in [&list, &one, &correlated] {
+    for path in [&list, &one, &deliveries, &correlated] {
         let body = get(&client, &plain, path).await;
         log.record(format!(
             "read without the person's credential, {path}: {body}"

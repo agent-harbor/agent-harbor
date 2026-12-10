@@ -1946,7 +1946,7 @@ mod tests {
 
         for sink_id in NON_PERSON_SINK_IDS {
             assert!(
-                !names_it(&*notification_for_sink(&notification, sink_id)),
+                !names_it(&notification_for_sink(&notification, sink_id)),
                 "sink {sink_id} would be handed the handoff URL"
             );
         }
