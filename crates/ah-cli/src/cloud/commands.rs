@@ -239,6 +239,12 @@ pub struct SendArgs {
     pub id: String,
     /// The message, or `-` to read it from stdin
     pub text: String,
+    /// Send even while the session waits on an approval (a message
+    /// supersedes the pending request, and the session may ask again); by
+    /// default such a send is refused (exit 15) so the approval is answered
+    /// first with `ah cloud approve`
+    #[arg(long)]
+    pub supersede_approval: bool,
 }
 
 fn parse_state(value: &str) -> Result<CloudSessionState, String> {
@@ -289,7 +295,8 @@ impl CloudCommandFailed {
     /// `not_found`, 6 `device_bound_session`, 7 `session_archived`, 8
     /// `policy_refused`, 9 `no_pending_approval`, 10 `land_refused`, 11
     /// `trusted_device_required`, 12 `preflight_failed`, 13 `launch_refused`,
-    /// 14 `aws_incomplete` and 1 `aws_doctor_failed` (`ah cloud aws`,
+    /// 14 `aws_incomplete`, 15 `approval_pending` (`send` to a session
+    /// waiting on an approval) and 1 `aws_doctor_failed` (`ah cloud aws`,
     /// `specs/CLI/cloud-aws.md`), and 5
     /// for every other API, transport, git or registry error.
     pub fn exit_status(&self) -> i32 {
@@ -307,6 +314,7 @@ impl CloudCommandFailed {
             "launch_refused" => 13,
             "aws_incomplete" => 14,
             "aws_doctor_failed" => 1,
+            "approval_pending" => 15,
             _ => 5,
         }
     }
@@ -1070,6 +1078,30 @@ async fn send(ctx: &Ctx, args: &SendArgs) -> CmdResult<()> {
         return Err(ctx.fail_cloud(&CloudError::SessionArchived {
             session_id: args.id.clone(),
         }));
+    }
+    // A pending approval wins (spec § Commands, `send`): a message posted
+    // while a request waits supersedes it, and the session may ask again.
+    if !args.supersede_approval
+        && matches!(
+            derived.state,
+            ah_claude_cloud::CloudState::WaitingApproval
+                | ah_claude_cloud::CloudState::WaitingGithub
+        )
+    {
+        let pending = state_detail(&derived);
+        return Err(CloudCommandFailed::new(
+            "approval_pending",
+            format!(
+                "session {} waits on an approval{}; answer it with `ah cloud approve` first, or pass --supersede-approval",
+                args.id,
+                if pending.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({pending})")
+                }
+            ),
+            ctx.json,
+        ));
     }
     let outcome = client
         .post_user_message(&args.id, &text)

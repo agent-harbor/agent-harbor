@@ -5,8 +5,8 @@
 //! § Fields the state mapping reads).
 //!
 //! [`derive_state`] is the one place the state table lives; it is pure.
-//! [`is_repository_attach_approval`] is the one place the provisional
-//! repository-attach rule (rule 3) lives. [`EventFacts::from_events`]
+//! [`is_repository_attach_approval`] is the one place the repository-attach
+//! rule (rule 3) lives. [`EventFacts::from_events`]
 //! extracts, from a list of events, what `status` passes in: the newest
 //! `rate_limit_event` and the newest unanswered `can_use_tool`
 //! `control_request` (no other `control_request` subtype is an approval).
@@ -60,7 +60,7 @@ impl CloudState {
         }
     }
 
-    /// The state the spec table's row `rule` (1 to 10) gives.
+    /// The state the spec table's row `rule` (1 to 11) gives.
     pub fn of_rule(rule: u8) -> Option<Self> {
         Some(match rule {
             1 => Self::Archived,
@@ -72,6 +72,7 @@ impl CloudState {
             8 => Self::Finished,
             9 => Self::Idle,
             10 => Self::Unknown,
+            11 => Self::Running,
             _ => return None,
         })
     }
@@ -166,6 +167,14 @@ pub struct PendingControlRequest {
 pub struct EventFacts {
     pub latest_rate_limit: Option<RateLimitReading>,
     pub pending_control_request: Option<PendingControlRequest>,
+    /// Background tasks of the session (`system` `task_started`) that no
+    /// later `task_notification` of the same `task_id` ended, by their
+    /// description (else their task id). Rule 11.
+    pub open_background_tasks: Vec<String>,
+    /// Whether the newest assistant message of the events read is a final
+    /// report (it has text and calls no tool); `None` when the events read
+    /// hold no assistant message. Rule 11.
+    pub final_report: Option<bool>,
 }
 
 const KNOWN_STATUS: [&str; 4] = ["active", "archived", "paused", "failed"];
@@ -192,7 +201,7 @@ pub const NEED_INPUT: &str = "need_input";
 /// | 5 | `worker_status = running` | `running` |
 /// | 6 | `worker_status` absent or `WORKER_STATUS_UNSPECIFIED`, with `status` `active` | `running` |
 /// | 7 | `worker_status = idle` and the rate-limit `status` is `rejected` | `waiting-limit` |
-/// | 8 | `worker_status = idle` and `current_branches` is not empty | `finished` |
+/// | 8 | `worker_status = idle` and `current_branches` is not empty, or `status_bucket = review_ready` | `finished` |
 /// | 9 | `worker_status = idle` (`status` `active` or `paused`); with `status_bucket = blocked` the state detail is `post_turn_summary.status_category`, else `need_input` | `idle` |
 /// | 10 | anything else | `unknown` |
 ///
@@ -229,7 +238,7 @@ pub fn derive_state(session: &Session, events: &EventFacts) -> DerivedState {
     let rate_status = rate_limit_status(session, events);
 
     let decided = |rule: u8, cause: Option<UnknownCause>| DerivedState {
-        // `of_rule` covers 1..=10, the only values passed below.
+        // `of_rule` covers 1..=11, the only values passed below.
         state: CloudState::of_rule(rule).unwrap_or(CloudState::Unknown),
         rule,
         pending_action: pending.clone(),
@@ -270,7 +279,20 @@ pub fn derive_state(session: &Session, events: &EventFacts) -> DerivedState {
             return decided(7, None);
         }
         if rate_allowed {
-            if session.external_metadata.has_branches() {
+            // Delivered: a pushed branch, or the session marked its work
+            // ready for review (`status_bucket = review_ready`, seen live
+            // on 2026-12-10) ...
+            if session.external_metadata.has_branches() || bucket == Some("review_ready") {
+                // ... unless the events read show it still on its own work
+                // (rule 11, live 2026-12-10: `review_ready` while "tests
+                // still running"): a background task not ended, or a newest
+                // assistant message that calls a tool instead of reporting.
+                if let Some(detail) = own_work_detail(events) {
+                    return DerivedState {
+                        state_detail: Some(detail),
+                        ..decided(11, None)
+                    };
+                }
                 return decided(8, None);
             }
             if matches!(status, Some("active" | "paused")) {
@@ -300,13 +322,38 @@ pub fn derive_state(session: &Session, events: &EventFacts) -> DerivedState {
     decided(10, why)
 }
 
-/// Whether a pending approval is the repository-attach approval (rule 3).
-///
-/// **Provisional** (spec § States, "Open"): the approval has not been
-/// captured, so until it is, an approval counts as repository-attach when its
-/// tool name or request text mentions attaching a repository or push access.
-/// This function is the one place that rule lives.
+/// The state detail of rule 11, when the events read show the session still
+/// on its own work.
+fn own_work_detail(events: &EventFacts) -> Option<String> {
+    if !events.open_background_tasks.is_empty() {
+        let n = events.open_background_tasks.len();
+        return Some(format!(
+            "{OWN_WORK}: {n} background task{} running ({})",
+            if n == 1 { "" } else { "s" },
+            events.open_background_tasks.join("; ")
+        ));
+    }
+    (events.final_report == Some(false)).then(|| format!("{OWN_WORK}: no final report yet"))
+}
+
+/// The state-detail prefix of rule 11.
+pub const OWN_WORK: &str = "waiting-on-own-work";
+
+/// The tool whose approval attaches a further repository to a session,
+/// captured live on 2026-12-10 (spec § States, rule 3).
+pub const ADD_REPO_TOOL: &str = "mcp__claude-code-remote__add_repo";
+
+/// Whether a pending approval is the repository-attach approval (rule 3):
+/// the [`ADD_REPO_TOOL`] approval, as captured live (any MCP server prefix:
+/// a tool named `…__add_repo`); otherwise, for a wording not captured yet,
+/// an approval whose tool name or request text mentions attaching a
+/// repository or push access. This function is the one place that rule
+/// lives.
 pub fn is_repository_attach_approval(pending: &PendingAction) -> bool {
+    let tool = pending.tool_name.as_deref().unwrap_or_default();
+    if tool == ADD_REPO_TOOL || tool.ends_with("__add_repo") {
+        return true;
+    }
     let text = format!(
         "{} {}",
         pending.tool_name.as_deref().unwrap_or_default(),
@@ -335,6 +382,8 @@ impl EventFacts {
         }
 
         let mut facts = EventFacts::default();
+        // task_id -> description, in start order.
+        let mut tasks: Vec<(String, String)> = Vec::new();
         // Every unanswered `can_use_tool` request, oldest first, so answering
         // the newest one exposes an older one still open.
         let mut open: Vec<PendingControlRequest> = Vec::new();
@@ -355,6 +404,38 @@ impl EventFacts {
                         open.push(control_request(event, request));
                     }
                 }
+                Some("system") => {
+                    let payload = &event.payload;
+                    let task = payload.get("task_id").and_then(Value::as_str);
+                    match (payload.get("subtype").and_then(Value::as_str), task) {
+                        (Some("task_started"), Some(task)) => {
+                            let label = payload
+                                .get("description")
+                                .and_then(Value::as_str)
+                                .filter(|d| !d.is_empty())
+                                .unwrap_or(task);
+                            tasks.push((task.to_owned(), label.to_owned()));
+                        }
+                        (Some("task_notification"), Some(task)) => {
+                            tasks.retain(|(id, _)| id != task);
+                        }
+                        _ => {}
+                    }
+                }
+                Some("assistant") => {
+                    let blocks =
+                        event.payload.pointer("/message/content").and_then(Value::as_array);
+                    if let Some(blocks) = blocks {
+                        let kind = |k: &str| {
+                            blocks.iter().any(|b| b.get("type").and_then(Value::as_str) == Some(k))
+                        };
+                        if kind("tool_use") {
+                            facts.final_report = Some(false);
+                        } else if kind("text") {
+                            facts.final_report = Some(true);
+                        }
+                    }
+                }
                 Some("control_response" | "control_cancel_request") => {
                     // A request without an id cannot be answered, so it
                     // stays open.
@@ -366,6 +447,7 @@ impl EventFacts {
             }
         }
         facts.pending_control_request = open.pop();
+        facts.open_background_tasks = tasks.into_iter().map(|(_, label)| label).collect();
         facts
     }
 }
@@ -518,11 +600,11 @@ mod tests {
 
     #[test]
     fn every_rule_has_a_state_and_states_serialise_kebab_case() {
-        for rule in 1..=10 {
+        for rule in 1..=11 {
             assert!(CloudState::of_rule(rule).is_some());
         }
         assert_eq!(CloudState::of_rule(0), None);
-        assert_eq!(CloudState::of_rule(11), None);
+        assert_eq!(CloudState::of_rule(12), None);
         for s in CloudState::ALL {
             assert_eq!(
                 serde_json::to_value(s).unwrap(),
@@ -546,5 +628,33 @@ mod tests {
         assert!(is_repository_attach_approval(&p("x", "needs push access")));
         assert!(!is_repository_attach_approval(&p("Bash", "Run tests")));
         assert!(!is_repository_attach_approval(&p("Edit", "repo file")));
+    }
+
+    /// The attach approval as captured live (2026-12-10): a tool approval of
+    /// `mcp__claude-code-remote__add_repo`, which makes the session
+    /// `waiting-github`; `…__get_environment` is an ordinary approval.
+    #[test]
+    fn add_repo_tool_approval_is_waiting_github() {
+        let p = |tool: &str| PendingAction {
+            tool_name: Some(tool.into()),
+            request_id: Some("req_1".into()),
+            ..PendingAction::default()
+        };
+        assert!(is_repository_attach_approval(&p(ADD_REPO_TOOL)));
+        assert!(is_repository_attach_approval(&p("mcp__other__add_repo")));
+        assert!(!is_repository_attach_approval(&p(
+            "mcp__claude-code-remote__get_environment"
+        )));
+        let session: Session = serde_json::from_value(serde_json::json!({
+            "id": "session_01X", "status": "active", "worker_status": "requires_action",
+            "external_metadata": {"pending_action": {"tool_name": ADD_REPO_TOOL, "request_id": "req_1"}}
+        }))
+        .unwrap();
+        let derived = derive_state(&session, &EventFacts::default());
+        assert_eq!(derived.state, CloudState::WaitingGithub);
+        assert_eq!(
+            derived.pending_action.unwrap().request_id.as_deref(),
+            Some("req_1")
+        );
     }
 }

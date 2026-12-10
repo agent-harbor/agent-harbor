@@ -125,6 +125,42 @@ pub enum AcpAgentProvider {
     Chat(crate::chat_acp_agent::ChatArgs),
 }
 
+/// Whether an `--acp-agent-cmd` runs one of Agent Harbor's provider-session
+/// adapters (`ah acp agent <provider>`), after any `env` prefix (`env
+/// [-i] [-u NAME] [NAME=VALUE]…`): a program whose name starts with `ah`
+/// (`ah`, a renamed copy such as `ah-acp`) followed by `acp agent`.
+///
+/// Such an adapter's agent runs in the provider's cloud, not in an Agent
+/// Harbor environment, so `ah agent start` gives it neither the base
+/// prompt nor the notification section (`specs/3rd-Party-Agents/Claude-Code-Web.md`
+/// § "Design: cloud sessions as an ACP agent (CLD-M13)", "Prompts and the
+/// sandbox"; cloud-mgr's decision of 2026-12-10).
+pub fn is_provider_session_adapter(acp_agent_cmd: &str) -> bool {
+    let Ok(words) = shell_words::split(acp_agent_cmd) else {
+        return false;
+    };
+    let mut rest = words.iter().map(String::as_str).peekable();
+    let is_env = |w: &str| Path::new(w).file_name().and_then(|n| n.to_str()) == Some("env");
+    if rest.peek().is_some_and(|w| is_env(w)) {
+        rest.next();
+        while let Some(word) = rest.peek() {
+            if *word == "-u" {
+                rest.next();
+                rest.next();
+            } else if word.starts_with('-') || word.contains('=') {
+                rest.next();
+            } else {
+                break;
+            }
+        }
+    }
+    let Some(program) = rest.next() else {
+        return false;
+    };
+    let name = Path::new(program).file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    name.starts_with("ah") && rest.next() == Some("acp") && rest.next() == Some("agent")
+}
+
 impl AcpAgentArgs {
     pub async fn run(self, config: &crate::config::Config) -> Result<()> {
         match self.provider {
@@ -391,6 +427,28 @@ mod tests {
 
     #[test]
     #[serial_test::parallel(env)]
+    fn provider_session_adapters_are_recognised_through_an_env_prefix() {
+        assert!(super::is_provider_session_adapter(
+            "ah acp agent claude-web --account auto"
+        ));
+        assert!(super::is_provider_session_adapter(
+            "env AH_HOME=/x PATH=/bin /nix/store/abc-ah/bin/ah acp agent chat --service chatgpt"
+        ));
+        assert!(super::is_provider_session_adapter(
+            "/opt/bin/ah-acp acp agent claude-web"
+        ));
+        assert!(super::is_provider_session_adapter(
+            "env -u FOO -i ah acp agent claude-web"
+        ));
+        assert!(!super::is_provider_session_adapter("claude-agent-acp"));
+        assert!(!super::is_provider_session_adapter(
+            "ah acp client --acp-agent-cmd x"
+        ));
+        assert!(!super::is_provider_session_adapter("mock-agent acp agent"));
+        assert!(!super::is_provider_session_adapter("ah acp"));
+    }
+
+    #[test]
     fn acp_client_accepts_named_prompt_before_agent_command() {
         #[derive(clap::Parser, Debug)]
         struct Wrapper {

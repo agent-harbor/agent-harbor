@@ -487,6 +487,23 @@
     - test_name: acp_client_bridge_drives_the_cloud_agent_end_to_end
       description: ah acp client drives the adapter through a whole session against the fixture server
       status: pending
+    - test_name: acp_limit_event_surfaces_as_an_update
+      description: a rejected rate_limit_event arrives as a session_info_update and the turn ends waiting-limit
+      status: pending
+    - test_name: acp_prompt_answers_a_pending_approval_before_posting
+      description: a prompt to a session waiting on the add_repo approval answers it (asking the client) before it posts the message
+      status: pending
+    - test_name: send_refuses_while_an_approval_is_pending
+      description: ah cloud send to a session waiting on an approval exits 15 and posts nothing; --supersede-approval sends
+      status: pending
+    - test_name: add_repo_tool_approval_is_waiting_github
+      description: the add_repo tool approval (captured live 2026-12-10) maps to waiting-github with its request id
+      status: pending
+
+*** Notes
+    - Follow-up (cloud-mgr, 2026-12-10): a sandbox policy for provider-session adapters that allows exactly the adapter's network to its provider origin and its own state (credential dir, registry, launcher slots and clones). Until it exists the adapter runs under =ah acp client --no-sandbox=; the egress allowlist is enforced on Linux only, and the live checks run on macOS (Claude-Code-Web.md § "Prompts and the sandbox").
+    - Follow-up (cloud-mgr, 2026-12-10): =waiting-on-own-work= as a state of its own instead of a =running= state detail (rule 11) needs a new registry value, migrations on both backends and a hub upgrade.
+    - The exemption of provider-session adapters from ANC-AREQ4's base prompt is cloud-mgr's decision of 2026-12-10; ANC-AREQ4 (Agent-Notification-Channel.md) is approved, so the exemption awaits the operator's approval there.
 
 ** CLD-M14: WebUI chat providers as ACP agents
    :PROPERTIES:

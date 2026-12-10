@@ -1148,9 +1148,15 @@ async fn acp_limit_event_surfaces_as_an_update() {
 /// session: it launches, the tool call and the permission request come
 /// through, the client's (headless) allow is posted, and the turn ends.
 ///
-/// Falsifying mutation: make `ClaudeWeb::answer_open_asks` return
+/// The launch prompt is the adapter's `--preamble-file` and the client's
+/// text, without Agent Harbor's base prompt (cloud-mgr's decision of
+/// 2026-12-10).
+///
+/// Falsifying mutations: make `ClaudeWeb::answer_open_asks` return
 /// `Ok(true)` without asking — no `control_response` is posted and the
-/// session never finishes, so the client times out.
+/// session never finishes, so the client times out; drop the
+/// `provider_session_adapter()` return in `resolve_prompt_snapshot_uncached`
+/// — the launch prompt starts with the base prompt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acp_client_bridge_drives_the_cloud_agent_end_to_end() {
     let log = TestLog::new("bridge");
@@ -1185,19 +1191,27 @@ async fn acp_client_bridge_drives_the_cloud_agent_end_to_end() {
     // other than the HOME-derived default is given it in its own command,
     // as an operator with a custom `AH_HOME` gives it (spec § Shape).
     let root = env.root();
+    let preamble = root.join("campaign-rules.md");
+    std::fs::write(
+        &preamble,
+        "Campaign rules: push only your claude/* branch.\n",
+    )
+    .expect("preamble");
     let mut path = vec![root.join("bin")];
     if let Some(p) = std::env::var_os("PATH") {
         path.extend(std::env::split_paths(&p));
     }
     let adapter_cmd = format!(
         "env AH_HOME={} AH_CLAUDE_CLOUD_BASE_URL={} GIT_CONFIG_GLOBAL={} FAKE_CLAUDE_HOME={} PATH={} \
-         {} acp agent claude-web --account {ACCOUNT} --repo {DEMO} --poll-interval-ms 100",
+         {} acp agent claude-web --account {ACCOUNT} --repo {DEMO} --poll-interval-ms 100 \
+         --preamble-file {}",
         root.join("ah").display(),
         base.as_str().trim_end_matches('/'),
         root.join("gitconfig").display(),
         root.display(),
         std::env::join_paths(path).expect("PATH").to_string_lossy(),
-        env!("CARGO_BIN_EXE_ah")
+        env!("CARGO_BIN_EXE_ah"),
+        preamble.display(),
     );
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_ah"));
     command
@@ -1228,13 +1242,18 @@ async fn acp_client_bridge_drives_the_cloud_agent_end_to_end() {
         String::from_utf8_lossy(&output.stderr)
     ));
     assert!(output.status.success(), "ah acp client failed; see the log");
-    // One launch, carrying the client's prompt. `ah acp client` prepends
-    // Agent Harbor's base system prompt to an ACP agent's first prompt
-    // (ANC-AREQ4), so the launch prompt ends with the client's text rather
-    // than being it (spec § Shape, "Open").
+    // One launch, whose prompt is exactly the adapter's preamble and the
+    // client's text: `ah agent start` gives a provider-session adapter no
+    // base prompt (ANC-AREQ4's exemption, spec § "Prompts and the sandbox").
     let calls = std::fs::read_to_string(env.root().join("claude-calls.log")).unwrap_or_default();
     assert_eq!(calls.matches("call=").count(), 1, "{calls}");
-    assert!(calls.contains("Run the tests\n--end--"), "{calls}");
+    assert!(
+        calls.contains(
+            "prompt=Campaign rules: push only your claude/* branch.\n\nRun the tests\n--end--"
+        ),
+        "{calls}"
+    );
+    assert!(!calls.contains("Agent Harbor Environment"), "{calls}");
     let posted = cloud.posted(LAUNCHED);
     assert_eq!(posted.len(), 1, "{posted:?}");
     assert_eq!(
@@ -1245,4 +1264,99 @@ async fn acp_client_bridge_drives_the_cloud_agent_end_to_end() {
         posted[0]["events"][0]["payload"]["response"]["response"]["behavior"],
         "allow"
     );
+}
+
+/// A pending approval wins over a new prompt: a session waiting on the
+/// repository-attach approval (`mcp__claude-code-remote__add_repo`, as
+/// captured live) is `waiting-github`; a prompt to it first asks the client
+/// (allow offered under a rule naming the tool), posts the answer, and only
+/// then posts the message, so the message never supersedes the request.
+///
+/// Falsifying mutation: in `ClaudeWeb::prompt`, drop the
+/// `answer_open_asks` call before `post_user_message` — the user message is
+/// posted first (or alone) and the order assertion fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_prompt_answers_a_pending_approval_before_posting() {
+    let log = TestLog::new("approval-before-prompt");
+    let env = Env::new(
+        "[[cloud.approval.rules]]\nrepo = \"github.com/example-org/demo-repo\"\n\
+         tools = [\"mcp__claude-code-remote__add_repo\"]\n",
+    );
+    let cloud = Cloud::default();
+    let mut sim = Sim::new("cse_01AddRepo", "requires_action");
+    sim.push(payload::user_text("u-old", "Change both repositories"));
+    sim.push(payload::assistant_text("I need the second repository."));
+    sim.push(json!({"type": "control_request", "request_id": "req_add",
+        "request": {"subtype": "can_use_tool", "tool_name": "mcp__claude-code-remote__add_repo",
+                    "tool_use_id": "toolu_add",
+                    "input": {"repo": "example-org/other-repo"}}}));
+    let react: React = Arc::new(
+        |sim: &mut Sim, event: &Value| match event["type"].as_str() {
+            Some("control_response") => {
+                sim.push(payload::tool_result("toolu_add", "attached"));
+                sim.worker = "running".to_owned();
+            }
+            Some("user") => {
+                let text = event["message"]["content"].as_str().unwrap_or_default().to_owned();
+                sim.push(payload::assistant_text(&format!("Reply to: {text}")));
+                sim.push(payload::result());
+                sim.worker = "idle".to_owned();
+            }
+            _ => {}
+        },
+    );
+    cloud.add(sim, react);
+    let (base, _server) = cloud.serve().await;
+
+    local(async {
+        let adapter = Adapter::start(&env, &base, &[], Some("allow"), &log).await;
+        let id = acp::SessionId("cse_01AddRepo".into());
+        adapter
+            .conn
+            .load_session(acp::LoadSessionRequest {
+                session_id: id.clone(),
+                cwd: std::env::temp_dir(),
+                mcp_servers: Vec::new(),
+                meta: Some(json!({"agent.harbor": {"cloud": {"account": ACCOUNT}}})),
+            })
+            .await
+            .expect("load");
+        assert!(
+            adapter.cloud_infos().iter().any(|i| i["state"] == "waiting-github"),
+            "{:?}",
+            adapter.cloud_infos()
+        );
+
+        let end = adapter.prompt(&id, "Go on").await;
+        assert_eq!(end.stop_reason, acp::StopReason::EndTurn);
+        {
+            let seen = adapter.seen.borrow();
+            assert_eq!(seen.permissions.len(), 1);
+            let ids: Vec<&str> =
+                seen.permissions[0].options.iter().map(|o| o.id.0.as_ref()).collect();
+            assert_eq!(ids, vec!["allow", "deny"]);
+        }
+        let kinds: Vec<String> = cloud
+            .posted("cse_01AddRepo")
+            .iter()
+            .map(|p| p["events"][0]["payload"]["type"].as_str().unwrap_or_default().to_owned())
+            .collect();
+        assert_eq!(
+            kinds,
+            vec!["control_response", "user"],
+            "the approval is answered first"
+        );
+        let posted = cloud.posted("cse_01AddRepo");
+        assert_eq!(
+            posted[0]["events"][0]["payload"]["response"]["request_id"],
+            "req_add"
+        );
+        assert_eq!(
+            posted[0]["events"][0]["payload"]["response"]["response"]["behavior"],
+            "allow"
+        );
+        assert!(adapter.agent_texts().contains(&"Reply to: Go on".to_owned()));
+        adapter.stop().await;
+    })
+    .await;
 }

@@ -320,7 +320,13 @@ struct Planned {
 /// The pending request's answerable facts, when the session waits on an
 /// approval that has a request id.
 fn answerable(derived: &DerivedState) -> Option<(&PendingAction, &str)> {
-    if derived.state != CloudState::WaitingApproval {
+    // The repository-attach approval (`waiting-github`) is a tool approval
+    // like any other since it was captured live (`add_repo`, 2026-12-10), so
+    // it is answered under the policy too.
+    if !matches!(
+        derived.state,
+        CloudState::WaitingApproval | CloudState::WaitingGithub
+    ) {
         return None;
     }
     let pending = derived.pending_action.as_ref()?;
@@ -1051,12 +1057,6 @@ pub(super) async fn approve(ctx: &Ctx, args: &ApproveArgs) -> CmdResult<()> {
 
     let not_pending =
         |message: String| CloudCommandFailed::new("no_pending_approval", message, ctx.json);
-    if derived.state == CloudState::WaitingGithub {
-        return Err(not_pending(
-            "the pending request is the repository-attach approval, which is answered in the web UI"
-                .to_owned(),
-        ));
-    }
     let Some((pending, request_id)) = answerable(&derived) else {
         return Err(not_pending(format!(
             "session {} has no pending tool approval with a request id (state {})",

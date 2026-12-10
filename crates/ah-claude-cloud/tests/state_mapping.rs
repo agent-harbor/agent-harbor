@@ -94,7 +94,7 @@ fn state_mapping_table() {
     // Every row is exercised, and each row maps to exactly one state.
     assert_eq!(
         states_of_rule.keys().copied().collect::<Vec<_>>(),
-        (1..=10).collect::<Vec<u8>>()
+        (1..=11).collect::<Vec<u8>>()
     );
     for (rule, states) in &states_of_rule {
         assert_eq!(states.len(), 1, "rule {rule} gives {states:?}");

@@ -58,6 +58,10 @@ pub struct ChatArgs {
     #[arg(long, value_name = "SECS", default_value_t = DEFAULT_TURN_TIMEOUT_SECS,
           value_parser = clap::value_parser!(u64).range(1..))]
     pub turn_timeout: u64,
+    /// A file whose text goes in front of the first message of each
+    /// conversation the adapter starts
+    #[arg(long, value_name = "PATH")]
+    pub preamble_file: Option<PathBuf>,
 }
 
 /// One ACP session: one provider conversation.
@@ -72,6 +76,7 @@ struct ChatSession {
 
 struct Chat {
     args: ChatArgs,
+    preamble: Option<String>,
     sessions: RefCell<HashMap<String, Rc<tokio::sync::Mutex<ChatSession>>>>,
     /// The automation host's process group of each running turn, so
     /// `session/cancel` can end it.
@@ -101,7 +106,9 @@ fn service_name(service: ChatService) -> &'static str {
 
 /// Runs the adapter on stdin/stdout until the client closes its end.
 pub async fn run(args: ChatArgs) -> anyhow::Result<()> {
+    let preamble = crate::cloud::acp_agent::read_preamble(args.preamble_file.as_deref())?;
     let backend = Chat {
+        preamble,
         args,
         sessions: RefCell::new(HashMap::new()),
         hosts: Arc::new(Mutex::new(HashMap::new())),
@@ -250,6 +257,12 @@ impl ProviderBackend for Chat {
             continue_session: false,
         };
         let key = session_id.to_owned();
+        // A conversation's first message carries the preamble.
+        let text = if st.conversation_id.is_none() {
+            crate::cloud::acp_agent::with_preamble(self.preamble.as_deref(), text)
+        } else {
+            text
+        };
         let mut worker = tokio::task::spawn_blocking(move || {
             let mut on_spawn = |pid: u32| {
                 if let Ok(mut h) = hosts.lock() {

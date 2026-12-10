@@ -92,6 +92,33 @@ pub struct ClaudeWebArgs {
     #[arg(long, value_name = "MS", default_value_t = DEFAULT_POLL_INTERVAL_MS,
           value_parser = clap::value_parser!(u64).range(50..))]
     pub poll_interval_ms: u64,
+    /// A file whose text goes in front of a new session's first message and
+    /// of every message posted to a loaded session (campaign rules, such as
+    /// the git rules CLD-AREQ11 names); the base prompt of Agent Harbor's
+    /// own agents is not sent to a cloud session
+    #[arg(long, value_name = "PATH")]
+    pub preamble_file: Option<std::path::PathBuf>,
+}
+
+/// The preamble of `--preamble-file`, read once at start: a file that
+/// cannot be read, or holds no text, stops the adapter before it serves.
+pub(crate) fn read_preamble(path: Option<&std::path::Path>) -> anyhow::Result<Option<String>> {
+    let Some(path) = path else { return Ok(None) };
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| anyhow::anyhow!("--preamble-file {}: {e}", path.display()))?;
+    let text = text.trim();
+    if text.is_empty() {
+        anyhow::bail!("--preamble-file {} holds no text", path.display());
+    }
+    Ok(Some(text.to_owned()))
+}
+
+/// `text` behind `preamble`, separated by a blank line.
+pub(crate) fn with_preamble(preamble: Option<&str>, text: String) -> String {
+    match preamble {
+        Some(preamble) => format!("{preamble}\n\n{text}"),
+        None => text,
+    }
 }
 
 /// Runs the adapter on stdin/stdout with `config`'s `[cloud]` settings
@@ -113,7 +140,9 @@ pub(super) async fn run(args: ClaudeWebArgs, ctx: Ctx) -> anyhow::Result<()> {
     let launcher = Launcher::open(&ctx)
         .await
         .map_err(|e| anyhow::anyhow!("{}: {}", e.code, e.message))?;
-    let backend = ClaudeWeb::new(args, ctx, launcher);
+    let preamble = read_preamble(args.preamble_file.as_deref())?;
+    let mut backend = ClaudeWeb::new(args, ctx, launcher);
+    backend.preamble = preamble;
     ah_provider_acp::serve_stdio(backend).await.map_err(|e| anyhow::anyhow!(e))
 }
 
@@ -141,10 +170,14 @@ struct CloudSession {
     /// The info last sent, so only changes are sent.
     last_info: Option<CloudInfo>,
     rate_limit: Option<Value>,
+    /// Attached by `session/load`: every message posted to it carries the
+    /// preamble.
+    loaded: bool,
 }
 
 struct ClaudeWeb {
     args: ClaudeWebArgs,
+    preamble: Option<String>,
     ctx: Ctx,
     launcher: Launcher,
     sessions: RefCell<HashMap<String, Rc<tokio::sync::Mutex<CloudSession>>>>,
@@ -205,6 +238,7 @@ impl ClaudeWeb {
     fn new(args: ClaudeWebArgs, ctx: Ctx, launcher: Launcher) -> Self {
         Self {
             args,
+            preamble: None,
             ctx,
             launcher,
             sessions: RefCell::new(HashMap::new()),
@@ -469,8 +503,8 @@ impl ClaudeWeb {
             let (result, activity) = self.read_events(st, &client, cloud_id, floor, turn).await?;
             active |= activity;
             let observed = self.observe(st, &client, cloud_id, turn).await?;
-            if let Some((session, derived)) = &observed {
-                if !st.open_asks.is_empty() && derived.state != CloudState::WaitingGithub {
+            if let Some((session, _)) = &observed {
+                if !st.open_asks.is_empty() {
                     if !self.answer_open_asks(st, &client, session, turn).await? {
                         return Ok(TurnEnd::cancelled());
                     }
@@ -506,7 +540,7 @@ impl ClaudeWeb {
                             format!("cloud session {cloud_id} failed"),
                         ));
                     }
-                    CloudState::Archived | CloudState::WaitingLimit | CloudState::WaitingGithub => {
+                    CloudState::Archived | CloudState::WaitingLimit => {
                         return Ok(TurnEnd::end_turn(state_meta(json!({}))));
                     }
                     CloudState::Idle | CloudState::Finished if active => {
@@ -592,6 +626,7 @@ impl ProviderBackend for ClaudeWeb {
             answered: HashSet::new(),
             last_info: None,
             rate_limit: None,
+            loaded: false,
         };
         self.sessions
             .borrow_mut()
@@ -649,6 +684,7 @@ impl ProviderBackend for ClaudeWeb {
             answered: HashSet::new(),
             last_info: None,
             rate_limit: None,
+            loaded: true,
         };
         let client = self.client(&st.account)?;
         // 404 and a lost login fail the load before anything is replayed.
@@ -682,7 +718,7 @@ impl ProviderBackend for ClaudeWeb {
                         &st.account,
                         LaunchSpec {
                             repos: &st.repos,
-                            prompt: text,
+                            prompt: with_preamble(self.preamble.as_deref(), text),
                             batch_id: st.batch_id.clone(),
                             task_key: st.task_key.clone(),
                             issue: st.issue.as_deref(),
@@ -711,13 +747,37 @@ impl ProviderBackend for ClaudeWeb {
             }
             Some(cloud_id) => {
                 let client = self.client(&st.account)?;
-                let current = client.get_session(&cloud_id).await.map_err(|e| cloud_error(&e))?;
+                // A pending approval wins over the new message (spec §
+                // "Pending approvals and new messages"): a message posted
+                // while a request waits supersedes it, and the session may
+                // ask again. So the events since the last read are read,
+                // and every open request is answered (the client is asked)
+                // before the message is posted.
+                let floor = st.last_seq;
+                self.read_events(&mut st, &client, &cloud_id, floor, turn).await?;
+                let Some((current, _)) = self.observe(&mut st, &client, &cloud_id, turn).await?
+                else {
+                    return Err(ProviderError::provider(
+                        "api_unavailable",
+                        format!("cloud session {cloud_id} could not be read"),
+                    ));
+                };
                 if current.status.as_deref() == Some("archived") {
                     return Err(ProviderError::provider(
                         "session_archived",
                         format!("cloud session {cloud_id} is archived"),
                     ));
                 }
+                if !st.open_asks.is_empty()
+                    && !self.answer_open_asks(&mut st, &client, &current, turn).await?
+                {
+                    return Ok(TurnEnd::cancelled());
+                }
+                let text = if st.loaded {
+                    with_preamble(self.preamble.as_deref(), text)
+                } else {
+                    text
+                };
                 let sent = client
                     .post_user_message(&cloud_id, &text)
                     .await
