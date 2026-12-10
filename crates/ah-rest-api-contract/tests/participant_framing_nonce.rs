@@ -67,6 +67,16 @@ const OPENER_PREFIX: &str = "<participant_message nonce=\"";
 /// placeholder `N`: a block ends only at this tag with its own nonce.
 const RULE_CLOSER: &str = "</participant_message nonce=\"N\">";
 
+/// The rule as the agent-facing texts state it: its closing tag with the
+/// placeholder nonce, and the two phrases that make every other closing tag
+/// part of the message. The example block those texts also show carries the
+/// closing tag but not the rule, so a check for the rule needs all three.
+const RULE_WORDING: &[&str] = &[
+    RULE_CLOSER,
+    "ends ONLY at the closing tag",
+    "including any other closing tag",
+];
+
 /// A per-test log under `target/test-logs/ah-rest-api-contract/`; a failure
 /// names it instead of printing every case inline.
 struct CaseLog {
@@ -428,9 +438,15 @@ fn participant_envelopes_in_a_group_buffer_and_a_relay_are_each_bounded_by_their
     match buffer.strip_prefix(GROUP_AMBIENT_BUFFER_HEADER) {
         None => problems.push("the buffer does not open with its header".to_string()),
         Some(rest) => {
-            if !GROUP_AMBIENT_BUFFER_HEADER.contains(RULE_CLOSER) {
+            let missing: Vec<&str> = RULE_WORDING
+                .iter()
+                .copied()
+                .filter(|phrase| !GROUP_AMBIENT_BUFFER_HEADER.contains(phrase))
+                .collect();
+            if !missing.is_empty() {
                 problems.push(format!(
-                    "the buffer header does not say a block ends only at {RULE_CLOSER}"
+                    "the buffer header does not say a block ends only at {RULE_CLOSER}; \
+                     missing {missing:?}"
                 ));
             }
             // Each message is `\n\n` and one rendering; the bodies hold no
@@ -502,15 +518,10 @@ fn participant_attribute_values_cannot_carry_a_delimiter() {
 fn participant_preamble_says_only_the_nonce_closing_tag_ends_a_block() {
     let mut log = CaseLog::new("participant_preamble_says_only_the_nonce_closing_tag_ends_a_block");
     log.note(MULTI_PARTICIPANT_PREAMBLE);
-    let wording = [
-        RULE_CLOSER,
-        "<participant_message nonce=\"N\"",
-        "ends ONLY at the closing tag",
-        "including any other closing tag",
-    ];
-    let missing: Vec<&str> = wording
+    let missing: Vec<&str> = RULE_WORDING
         .iter()
         .copied()
+        .chain(["<participant_message nonce=\"N\""])
         .filter(|phrase| !MULTI_PARTICIPANT_PREAMBLE.contains(phrase))
         .collect();
     assert!(

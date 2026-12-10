@@ -53,6 +53,21 @@ const PLANTED_CLOSERS: &[&str] = &[
 /// placeholder `N`.
 const RULE_CLOSER: &str = "</participant_message nonce=\"N\">";
 
+/// The rule as the agent-facing texts state it: its closing tag with the
+/// placeholder nonce, and the two phrases that make every other closing tag
+/// part of the message. The example block those texts also show carries the
+/// closing tag but not the rule, so a check for the rule needs all three.
+const RULE_WORDING: &[&str] = &[
+    RULE_CLOSER,
+    "ends ONLY at the closing tag",
+    "including any other closing tag",
+];
+
+/// The phrases of [`RULE_WORDING`] that `text` lacks.
+fn missing_rule_wording(text: &str) -> Vec<&'static str> {
+    RULE_WORDING.iter().copied().filter(|phrase| !text.contains(phrase)).collect()
+}
+
 /// A per-test log under `target/test-logs/ah-running-agent/`.
 struct CaseLog {
     file: std::fs::File,
@@ -232,9 +247,11 @@ async fn untrusted_participant_cannot_close_its_envelope_through_deliver_as() {
     let parts =
         delivered_envelope(&received[1]).unwrap_or_else(|why| panic!("{why}; {}", log.hint()));
     assert_eq!(parts.body, body, "the body changed; {}", log.hint());
+    let missing = missing_rule_wording(parts.before);
     assert!(
-        parts.before.contains(RULE_CLOSER),
-        "the agent is not told before the envelope that it ends only at {RULE_CLOSER}; {}",
+        missing.is_empty(),
+        "the agent is not told before the envelope that it ends only at {RULE_CLOSER}; \
+         missing {missing:?}; {}",
         log.hint()
     );
 }
@@ -254,9 +271,11 @@ async fn untrusted_first_sender_is_told_how_its_envelope_ends() {
     let parts =
         delivered_envelope(&received[0]).unwrap_or_else(|why| panic!("{why}; {}", log.hint()));
     assert_eq!(parts.body, body, "the body changed; {}", log.hint());
+    let missing = missing_rule_wording(parts.before);
     assert!(
-        parts.before.contains(RULE_CLOSER),
-        "the first envelope arrives without the rule that it ends only at {RULE_CLOSER}; {}",
+        missing.is_empty(),
+        "the first envelope arrives without the rule that it ends only at {RULE_CLOSER}; \
+         missing {missing:?}; {}",
         log.hint()
     );
 }
