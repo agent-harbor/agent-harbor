@@ -997,14 +997,29 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// * `chat_project_bindings`: each forge project's binding to an
 ///   organization's workspace.
 ///
+/// The hub pre-warmer's warm-key claims (Durable-Execution-State-and-HA.md
+/// § 10, FHA-AREQ8; migration `20261210100200_singleton_and_inventory_leases`,
+/// FHA-M8), which only the predictive pre-warmer of a single-owner hub reads
+/// and writes, on the hub's own database (`ah_local_db::PrewarmClaimStore`).
+/// No hosted path pre-warms, so none reads or writes them. Until they were
+/// listed here, nothing revoked the platform's schema-wide request grant on
+/// them or forced their floor, so any request transaction read and rewrote
+/// every organization's claims
+/// (issues/2026-12-10-the-hosted-request-login-reads-and-writes-every-organizations-prewarm-claims.org):
+///
+/// * `prewarm_claims`: one row per warm key (a scheduled task's fire) with
+///   the organization of that task. Its text key has no sequence.
+///
 /// The feed log itself, `workspace_feed_events`, has hosted writers and is
 /// converged separately (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]),
 /// as are the commit sweep's own tables (see
 /// [`WORKSPACE_FEED_SWEEP_PRIVILEGES`]).
 ///
 /// The real-hosted boot posture check in
-/// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 58] = [
+/// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture,
+/// except for `prewarm_claims`, which its list does not name yet: that change
+/// is in `ah-rest-server` and is recorded in the issue above.
+const UNSERVED_TENANT_TABLES: [&str; 59] = [
     "agents",
     "runtimes",
     "operations",
@@ -1063,6 +1078,7 @@ const UNSERVED_TENANT_TABLES: [&str; 58] = [
     "extension_owner_grants",
     "inbox_cursors",
     "chat_project_bindings",
+    "prewarm_claims",
 ];
 
 /// Product relations with no tenant column that no hosted serving path reads
@@ -3916,6 +3932,10 @@ mod tests {
     /// The tenant isolation registry of specs/Hosted-Tenant-Isolation.md
     /// checked against the grants this crate converges.
     mod tenant_isolation_registry;
+
+    /// `prewarm_claims` under the hosted request login, through
+    /// [`run_migration`] with the platform's half emulated.
+    mod prewarm_claims_tenant_isolation;
 
     const TEST_ORG_CONTEXT_KEY_HEX: &str =
         "abababababababababababababababababababababababababababababababab";

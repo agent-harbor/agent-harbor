@@ -1,0 +1,114 @@
+#+TITLE: The hosted request login reads and writes every organization's prewarm_claims
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agents e7c6710207 (confirmed on PostgreSQL 16.15; see Confirmation)
+  :introduced_in: 427c47d67d (Merge hub-ha-replica-wip): migration 20261210100200_singleton_and_inventory_leases, FHA-M8
+  :area: crates/ah-migrate/src/lib.rs (=UNSERVED_TENANT_TABLES=); crates/ah-rest-server/src/dependencies.rs (=REAL_HOSTED_UNSERVED_TENANT_TABLES=); specs/Hosted-Tenant-Isolation.md § "Registry"
+  :spec: specs/Hosted-Tenant-Isolation.md § "What counts as a tenant table", § "Classes" (class U)
+  :kind: security
+  :security: true
+  :blocking: no
+  :END:
+
+* Expected
+
+  specs/Hosted-Tenant-Isolation.md § "What counts as a tenant table": every
+  relation in the hosted =public= schema with an =org_id= column is under the
+  forced tenant floor or reviewed as unreachable by the request login, and a
+  new one "cannot ship without its convergence, a boot posture check, its
+  guardrail classification and a cross-tenant negative test through the real
+  request login".
+
+* Observed
+
+  Migration =20261210100200_singleton_and_inventory_leases= (FHA-M8, landed
+  with 427c47d67d) creates =prewarm_claims (warm_key TEXT PRIMARY KEY, org_id
+  TEXT NOT NULL, claimed_at TEXT NOT NULL)= on both backends. Its only reader
+  and writer is the predictive pre-warmer of a single-owner hub
+  (=ah_local_db::PrewarmClaimStore=, driven by =crates/ah-cli/src/agent/prewarm.rs=
+  on the daemon's hub database). No hosted serving path touches it.
+
+  ah-migrate did not converge it: it was in none of its lists, the spec's
+  registry had no row for it, and the real-hosted boot check did not name it.
+  The platform migration grants the request login SELECT, INSERT, UPDATE and
+  DELETE on every table in =public= (=platform/crates/ah-platform-api/src/schema/rls.sql=
+  line 124, plus default privileges), and nothing took that back or enabled
+  row-level security. So any request transaction, signed for any organization
+  or for none, read every organization's claims and inserted, updated, moved
+  and deleted claims of other organizations.
+
+  No hosted path writes the table, so on a hosted database it should hold no
+  rows today: the exposure is the posture (cross-tenant DML on a tenant
+  relation, and a hosted accessor added later would start cross-tenant). The
+  platform's catalog guardrail
+  (=every_tenant_column_table_is_forced_rls_or_a_reviewed_known_gap=) has
+  been red on =agents= since 427c47d67d because of it.
+
+* Confirmation
+
+  On PostgreSQL 16.15, a throwaway cluster run as a non-root OS user, at
+  =agents= e7c6710207:
+
+  - Real harness: =platform/crates/ah-migrate-hosted/tests/migration_pg.rs=
+    (platform 863cec96bb, the real hosted migrator).
+    =every_tenant_column_table_is_forced_rls_or_a_reviewed_known_gap= failed
+    with exactly one violation:
+    =UNCOVERED `prewarm_claims (relkind=r columns=org_id rls=false
+    forced=false ah_tenant_isolation=false request_privileges=["SELECT",
+    "INSERT", "UPDATE", "DELETE"] request_column_access=true)`=.
+    With =prewarm_claims= added to that file's =UNSERVED_TENANT_TABLES=,
+    =migrator_forces_tenant_isolation_on_unserved_tenant_tables= showed the
+    real request login, signed for organization B with the platform's MAC,
+    reading both organizations' claims (=select=ok:[two keys]=), updating and
+    deleting both (=update=ok:2 delete=ok:2=) and locking both
+    (=SELECT … FOR UPDATE=); unsigned, it read both.
+  - Seam in this repository:
+    =request_login_cannot_reach_another_orgs_prewarm_claims=
+    (=crates/ah-migrate/src/tests/prewarm_claims_tenant_isolation.rs=), which
+    runs =run_migration= with the platform's half emulated, failed with the
+    real request login signed for organization A reading
+    =["warm-a", "warm-b"]=, and =insert(other)=, =update(other)=,
+    =move(own->other)= and =delete(other)= each =ok:1=; the same unsigned.
+
+* Fix (2026-12-10)
+
+  =prewarm_claims= is class U, like the other tenant relations only a
+  single-owner hub or daemon uses:
+
+  - =crates/ah-migrate/src/lib.rs=: =prewarm_claims= joins
+    =UNSERVED_TENANT_TABLES=. The post-platform convergence revokes its
+    complete ACL (the request login's schema-wide DML included), enables and
+    forces row-level security, creates the =ah_tenant_isolation= policy on
+    =org_id= (=org_id::text = ah_security.current_org_id()=, USING and WITH
+    CHECK) and the gated =ah_maintenance_read=, and grants maintenance its
+    gated SELECT. Its text key owns no sequence.
+  - =specs/Hosted-Tenant-Isolation.md= § "Registry": a class U row, which
+    =registry_lists_every_relation_ah_migrate_converges= now requires.
+  - Test: =request_login_cannot_reach_another_orgs_prewarm_claims=. Through
+    the real request login it is refused every read and write of
+    =prewarm_claims=, signed or not. Under a transient, rolled-back grant of
+    request CRUD, the floor alone keeps a request role signed for
+    organization A to A's own claims (it still reads, inserts, updates and
+    deletes them: the control) and refuses B's; unsigned, it sees and inserts
+    nothing. Maintenance reads only inside its gated context. Red at
+    e7c6710207, green with the fix.
+
+  Still open:
+
+  - The boot check. =REAL_HOSTED_UNSERVED_TENANT_TABLES= in
+    =crates/ah-rest-server/src/dependencies.rs= does not name
+    =prewarm_claims=, so a hosted server boots with a drifted
+    =prewarm_claims= posture. The task that fixed the convergence was not
+    allowed to build =ah-rest-server=.
+  - The real cross-tenant negative test. =UNSERVED_TENANT_TABLES= of
+    =platform/crates/ah-migrate-hosted/tests/migration_pg.rs= does not list
+    =prewarm_claims=; with it added and the fix, that file's 34 tests passed
+    (platform 863cec96bb).
+  - The two other relations of the same migration, =singleton_leases= and
+    =inventory_leases=, have no tenant column, so the guardrail does not see
+    them. Only the hub's daemon uses them, yet the platform's schema-wide
+    grant gives the request login DML on both; =UNSERVED_TENANTLESS_TABLES=
+    would take it away. Not changed here.
