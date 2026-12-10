@@ -1799,9 +1799,8 @@ interval-seconds = 900
     /// child resolves against. Its presence is what puts the test in child mode.
     const RELATIVE_STORAGE_CHILD_BASE_ENV: &str = "_AH_TEST_RELATIVE_STORAGE_PATH_CHILD_BASE";
 
-    /// The prefix the child prints its resolved storage directory after, so
-    /// the parent can find it among libtest's own output.
-    const RELATIVE_STORAGE_CHILD_MARKER: &str = "resolved-storage-dir=";
+    /// The file the child writes the storage directory it resolved to.
+    const RELATIVE_STORAGE_CHILD_OUT_ENV: &str = "_AH_TEST_RELATIVE_STORAGE_PATH_CHILD_OUT";
 
     /// `specs/Credentials-Management.md` § Credential Storage Settings: a
     /// relative `storage-path` (the spec's own example is `"credentials"`)
@@ -1816,7 +1815,12 @@ interval-seconds = 900
     /// different working directories, and compares what each child resolved.
     #[test]
     fn relative_storage_path_resolves_against_the_config_dir_from_any_cwd() {
-        if let Some(base) = std::env::var_os(RELATIVE_STORAGE_CHILD_BASE_ENV) {
+        use ah_process_output::ReliableOutput as _;
+
+        if let (Some(base), Some(out)) = (
+            std::env::var_os(RELATIVE_STORAGE_CHILD_BASE_ENV),
+            std::env::var_os(RELATIVE_STORAGE_CHILD_OUT_ENV),
+        ) {
             // Child mode: resolve the spec's example through the same path
             // every `ah` command takes, and report the result.
             let resolved = serde_json::json!({ "credentials": { "storage-path": "credentials" } });
@@ -1827,7 +1831,8 @@ interval-seconds = 900
             )
             .expect("the configuration resolves");
             let storage_dir = config.storage_dir().expect("the storage directory resolves");
-            println!("{RELATIVE_STORAGE_CHILD_MARKER}{}", storage_dir.display());
+            std::fs::write(out, storage_dir.as_os_str().as_encoded_bytes())
+                .expect("write the resolved storage directory");
             return;
         }
 
@@ -1838,28 +1843,37 @@ interval-seconds = 900
         for dir in [&config_dir, &cwd_a, &cwd_b] {
             std::fs::create_dir_all(dir).expect("create a test directory");
         }
-        let log_path = scratch.path().join("relative-storage-path.log");
+        // Outside `scratch`, which is removed when a failed assertion unwinds,
+        // so the path a failure prints still names a file; removed on success.
+        let log_path = std::env::temp_dir().join(format!(
+            "ah-credentials-relative-storage-path-{}.log",
+            std::process::id()
+        ));
         let mut log = String::new();
 
         let exe = std::env::current_exe().expect("locate this test binary");
         let resolve_from = |cwd: &std::path::Path, log: &mut String| -> PathBuf {
+            let out = scratch.path().join(format!(
+                "resolved-from-{}",
+                cwd.file_name().and_then(|name| name.to_str()).unwrap_or("cwd")
+            ));
             let output = std::process::Command::new(&exe)
                 .args([
                     "--exact",
                     "config::tests::relative_storage_path_resolves_against_the_config_dir_from_any_cwd",
-                    "--nocapture",
                     "--test-threads=1",
                 ])
                 .current_dir(cwd)
                 .env(RELATIVE_STORAGE_CHILD_BASE_ENV, &config_dir)
-                .output()
+                .env(RELATIVE_STORAGE_CHILD_OUT_ENV, &out)
+                .reliable_output()
                 .expect("re-execute this test binary");
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
             log.push_str(&format!(
-                "cwd: {}\nstatus: {}\nstdout:\n{stdout}\nstderr:\n{stderr}\n",
+                "cwd: {}\nstatus: {}\nstdout:\n{}\nstderr:\n{}\n",
                 cwd.display(),
-                output.status
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
             ));
             std::fs::write(&log_path, log.as_bytes()).expect("write the test log");
             assert!(
@@ -1868,18 +1882,13 @@ interval-seconds = 900
                 cwd.display(),
                 log_path.display()
             );
-            let line = stdout
-                .lines()
-                // libtest prints `test <name> ... ` before the child's own
-                // output on the same line, so the marker is not at its start.
-                .find_map(|line| line.split_once(RELATIVE_STORAGE_CHILD_MARKER).map(|(_, dir)| dir))
-                .unwrap_or_else(|| {
-                    panic!(
-                        "the child printed no storage directory; log: {}",
-                        log_path.display()
-                    )
-                });
-            PathBuf::from(line)
+            let resolved = std::fs::read_to_string(&out).unwrap_or_else(|error| {
+                panic!(
+                    "the child wrote no storage directory ({error}); log: {}",
+                    log_path.display()
+                )
+            });
+            PathBuf::from(resolved)
         };
 
         let from_a = resolve_from(&cwd_a, &mut log);
@@ -1900,6 +1909,8 @@ interval-seconds = 900
             cwd_b.display(),
             log_path.display()
         );
+
+        let _ = std::fs::remove_file(&log_path);
 
         // An absolute storage-path is still used as written.
         let absolute = scratch.path().join("elsewhere");
