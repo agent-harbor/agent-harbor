@@ -296,7 +296,7 @@ describe('PortalApiKeyManager create (PORT-14)', () => {
 
   // A gateway's 502: it got no valid answer from the server behind it
   // (RFC 9110 § 15.6.3), which may have created the key.
-  it.fails('a_create_whose_answer_is_lost_bad_gateway_reloads_the_list_and_warns', async () => {
+  it('a_create_whose_answer_is_lost_bad_gateway_reloads_the_list_and_warns', async () => {
     const server = stubPortalServer([EXISTING_KEY], 'bad-gateway');
     mountManager();
     await screen.findByText('ah_prod_');
@@ -328,44 +328,41 @@ describe('PortalApiKeyManager create (PORT-14)', () => {
     expect(server.listReads()).toBe(1);
   });
 
-  it.fails(
-    'a_create_with_no_answer_whose_reload_fails_offers_retry_until_the_list_loads',
-    async () => {
-      const server = stubPortalServer([EXISTING_KEY], 'no-answer', 'fails-once');
-      mountManager();
-      await screen.findByText('ah_prod_');
+  it('a_create_with_no_answer_whose_reload_fails_offers_retry_until_the_list_loads', async () => {
+    const server = stubPortalServer([EXISTING_KEY], 'no-answer', 'fails-once');
+    mountManager();
+    await screen.findByText('ah_prod_');
 
-      await createKey('Lost answer');
+    await createKey('Lost answer');
 
-      // The reload failed: the warning stays, with Retry, and the table shows
-      // its error state instead of the rows read before the create.
-      await waitFor(() =>
-        expect(screen.getByRole('alert').textContent).toContain('The key list did not reload'),
-      );
-      expect(server.listReads()).toBe(2);
-      const banner = screen.getByRole('alert');
-      log(`banner after the failed reload: ${banner.textContent ?? ''}`);
-      expect(banner.textContent).toContain(MAY_HAVE_BEEN_CREATED);
-      const listError = screen.getByTestId('api-keys-list-error');
-      log(`table: ${listError.textContent ?? ''}`);
-      expect(screen.queryByText('ah_prod_')).toBeNull();
-      expect(screen.queryByText('No API keys')).toBeNull();
+    // The reload failed: the warning stays, with Retry, and the table shows
+    // its error state instead of the rows read before the create.
+    await waitFor(() =>
+      expect(screen.getByRole('alert').textContent).toContain('The key list did not reload'),
+    );
+    expect(server.listReads()).toBe(2);
+    const banner = screen.getByRole('alert');
+    log(`banner after the failed reload: ${banner.textContent ?? ''}`);
+    expect(banner.textContent).toContain(MAY_HAVE_BEEN_CREATED);
+    const listError = screen.getByTestId('api-keys-list-error');
+    log(`table: ${listError.textContent ?? ''}`);
+    expect(screen.queryByText('ah_prod_')).toBeNull();
+    expect(screen.queryByText('No API keys')).toBeNull();
 
-      fireEvent.click(within(banner).getByRole('button', { name: 'Retry' }));
+    fireEvent.click(within(banner).getByRole('button', { name: 'Retry' }));
 
-      // The list loads: its rows are back, the lost key among them, and the
-      // warning stays, since the user must still check the list.
-      await screen.findByText('Lost answer');
-      expect(server.listReads()).toBe(3);
-      expect(screen.getByText('ah_prod_')).toBeTruthy();
-      expect(screen.queryByTestId('api-keys-list-error')).toBeNull();
-      const after = screen.getByRole('alert');
-      log(`banner after Retry: ${after.textContent ?? ''}`);
-      expect(after.textContent).toContain(MAY_HAVE_BEEN_CREATED);
-      expect(after.textContent).not.toContain('did not reload');
-      expect(within(after).queryByRole('button', { name: 'Retry' })).toBeNull();
-    },
-  );
+    // The list loads: its rows are back, the lost key among them, and the
+    // warning stays, since the user must still check the list.
+    await screen.findByText('Lost answer');
+    expect(server.listReads()).toBe(3);
+    expect(screen.getByText('ah_prod_')).toBeTruthy();
+    expect(screen.queryByTestId('api-keys-list-error')).toBeNull();
+    const after = screen.getByRole('alert');
+    log(`banner after Retry: ${after.textContent ?? ''}`);
+    expect(after.textContent).toContain(MAY_HAVE_BEEN_CREATED);
+    expect(after.textContent).not.toContain('did not reload');
+    expect(within(after).queryByRole('button', { name: 'Retry' })).toBeNull();
+  });
 
   it('a_create_with_no_answer_whose_reload_fails_still_warns', async () => {
     const server = stubPortalServer([EXISTING_KEY], 'no-answer', 'fails');

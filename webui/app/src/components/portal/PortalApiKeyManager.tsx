@@ -30,6 +30,15 @@ import { usePortalApi } from '~/services/portal/context';
 const KEY_MAY_HAVE_BEEN_CREATED =
   'The key may have been created. Check the list and revoke any key you did not get.';
 
+/**
+ * The warning, and why the list it asks the user to check did not reload.
+ * The warning is never replaced by the list's own error (PORT-14).
+ */
+const keyMayHaveBeenCreated = (loadError: string | null): string =>
+  loadError
+    ? `${KEY_MAY_HAVE_BEEN_CREATED} The key list did not reload: ${loadError}`
+    : KEY_MAY_HAVE_BEEN_CREATED;
+
 /** A key's state in the Status column (PORT-11). */
 type KeyStatus = 'active' | 'expired' | 'revoked';
 
@@ -50,6 +59,9 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
   const [keys, setKeys] = createSignal<PortalApiKey[]>(props.initialData?.keys ?? []);
   const [loading, setLoading] = createSignal(!props.initialData);
   const [error, setError] = createSignal<string | null>(null);
+  // Why the last read of the key list failed; while set, the table shows its
+  // error state, not the rows of an older read (PORT-14).
+  const [listError, setListError] = createSignal<string | null>(null);
 
   // Create key form state
   const [showCreateForm, setShowCreateForm] = createSignal(false);
@@ -77,15 +89,31 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
     try {
       const response = await api.listApiKeys();
       setKeys(response.keys);
+      setListError(null);
       return null;
     } catch (err) {
       console.error('Failed to fetch API keys:', err);
       const reason = err instanceof Error ? err.message : 'Failed to load API keys';
+      setListError(reason);
       if (!options.keepBanner) setError(reason);
       return reason;
     } finally {
       setLoading(false);
     }
+  }
+
+  /**
+   * Read the key list again after a failed read. The banner keeps the
+   * may-have-been-created warning (without the old reason once the list
+   * loads); a banner that was the read's own error follows the new read.
+   */
+  async function retryKeys() {
+    const shown = error();
+    const loadError = await fetchKeys({ keepBanner: true });
+    // Another action replaced the banner meanwhile: leave it.
+    if (error() !== shown) return;
+    if (shown?.startsWith(KEY_MAY_HAVE_BEEN_CREATED)) setError(keyMayHaveBeenCreated(loadError));
+    else setError(loadError);
   }
 
   // Load keys on mount
@@ -133,7 +161,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
         // A reload that failed is named, since the list cannot be checked;
         // unless another action has replaced the warning meanwhile.
         if (loadError && error() === KEY_MAY_HAVE_BEEN_CREATED) {
-          setError(`${KEY_MAY_HAVE_BEEN_CREATED} The key list did not reload: ${loadError}`);
+          setError(keyMayHaveBeenCreated(loadError));
         }
         return;
       }
@@ -288,6 +316,16 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
           role="alert"
         >
           {error()}
+          {/* The list did not load: read it again from here (PORT-14). */}
+          <Show when={listError() && !loading()}>
+            <button
+              type="button"
+              onClick={() => void retryKeys()}
+              class="ml-2 text-status-error-text underline"
+            >
+              Retry
+            </button>
+          </Show>
           <button onClick={() => setError(null)} class="ml-2 text-status-error-text underline">
             Dismiss
           </button>
@@ -485,7 +523,27 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
       </Show>
 
       {/* Keys List */}
-      <Show when={!loading() && keys().length > 0}>
+      {/* The list did not load: no rows of an older read, and no empty state.
+          Retry is the banner's; dismissed, the banner leaves it here. */}
+      <Show when={!loading() && listError()}>
+        <div
+          class={`rounded-lg border p-6 text-center text-sm text-secondary ${SESSION_CARD_SURFACE}`}
+          data-testid="api-keys-list-error"
+        >
+          The key list is not loaded.
+          <Show when={!error()}>
+            <button
+              type="button"
+              onClick={() => void retryKeys()}
+              class="ml-2 text-status-error-text underline"
+            >
+              Retry
+            </button>
+          </Show>
+        </div>
+      </Show>
+
+      <Show when={!loading() && !listError() && keys().length > 0}>
         <div class={`overflow-hidden rounded-lg border ${SESSION_CARD_SURFACE}`}>
           <table class="min-w-full divide-y divide-bdr-subtle">
             <thead class="bg-surface-hover">
@@ -571,7 +629,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
       </Show>
 
       {/* Empty State */}
-      <Show when={!loading() && keys().length === 0}>
+      <Show when={!loading() && !listError() && keys().length === 0}>
         <div class="rounded-xl border-2 border-dashed border-bdr/60 p-12 text-center">
           <svg
             class="mx-auto h-12 w-12 text-secondary"

@@ -62,8 +62,11 @@ export class PortalApiError extends Error {
  * - `fetch` rejects: the connection failed or was lost (a `TypeError`), or
  *   the request was aborted or timed out (an `AbortError` or `TimeoutError`
  *   `DOMException`); see https://fetch.spec.whatwg.org/#fetch-method;
- * - a proxy answers 504 Gateway Timeout: the server did not answer it in
- *   time (https://www.rfc-editor.org/rfc/rfc9110#name-504-gateway-timeout);
+ * - a gateway answers 502 Bad Gateway (it got no valid answer from the
+ *   server behind it, https://www.rfc-editor.org/rfc/rfc9110#name-502-bad-gateway)
+ *   or 504 Gateway Timeout (the server did not answer it in time,
+ *   https://www.rfc-editor.org/rfc/rfc9110#name-504-gateway-timeout). Other
+ *   5xx statuses are the server's own answers, and stay `PortalApiError`s;
  * - the server answered with a success status and its body was lost on the
  *   way or cannot be read.
  */
@@ -76,8 +79,14 @@ export class PortalNoAnswerError extends Error {
   }
 }
 
-/** A proxy's answer that the server did not answer in time (RFC 9110 § 15.6.5). */
-const GATEWAY_TIMEOUT = 504;
+/**
+ * A gateway's answers that the server behind it gave none: 502 Bad Gateway
+ * (RFC 9110 § 15.6.3) and 504 Gateway Timeout (§ 15.6.5).
+ */
+const GATEWAY_NO_ANSWER: ReadonlyMap<number, string> = new Map([
+  [502, 'The server behind the gateway did not answer.'],
+  [504, 'The server did not answer in time.'],
+]);
 
 /**
  * Portal API client configuration.
@@ -165,11 +174,9 @@ export function createPortalApiClient(config: PortalApiClientConfig = {}) {
       return undefined as T;
     }
 
-    if (response.status === GATEWAY_TIMEOUT) {
-      throw new PortalNoAnswerError(
-        new Error(`HTTP ${response.status}`),
-        'The server did not answer in time.',
-      );
+    const gatewayNoAnswer = GATEWAY_NO_ANSWER.get(response.status);
+    if (gatewayNoAnswer !== undefined) {
+      throw new PortalNoAnswerError(new Error(`HTTP ${response.status}`), gatewayNoAnswer);
     }
 
     let data: unknown;
