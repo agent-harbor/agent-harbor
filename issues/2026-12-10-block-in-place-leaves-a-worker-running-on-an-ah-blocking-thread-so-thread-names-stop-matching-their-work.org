@@ -1,0 +1,54 @@
+#+TITLE: block_in_place leaves a worker running on an ah-blocking thread, so thread names stop matching their work
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =claude/fix-718-runtime-thread-naming= at cb12eda63 (GitHub #718's fix), by reading tokio 1.52.3 (the =blocksense-network/tokio= fork the workspace pins); not reproduced at runtime
+  :area: =crates/ah-hub-metrics/src/runtime.rs= (=multi_thread_builder=, =RuntimeBuilder::build=); every =tokio::task::block_in_place= caller (22 files under =crates/=, among them =crates/ah-cli/src/daemon/activate.rs=)
+  :kind: limitation
+  :END:
+
+* Observed
+
+  GitHub #718's fix makes =RuntimeBuilder::build= return only once every
+  worker runs on a thread named =ah-worker-*=, so at startup each thread's
+  name matches its work. =tokio::task::block_in_place= then undoes that, by
+  Tokio's design (=scheduler/multi_thread/worker.rs=, =block_in_place= and
+  its =Reset= guard):
+
+  1. The calling worker hands its scheduler core to a new job on the
+     blocking pool (=spawn_blocking_scheduler_worker=). A pool thread, named
+     =ah-blocking-*= when it started, takes it and runs as that worker.
+  2. The =ah-worker-*= thread runs the blocking closure.
+  3. When the closure returns, =Reset= tries to take the core back. If the
+     =ah-blocking-*= thread is still running it, the =ah-worker-*= thread
+     finishes its task without a core, leaves the scheduler and goes back to
+     the blocking pool as an idle thread. From then on it runs blocking jobs
+     under a worker's name, and the =ah-blocking-*= thread runs the worker
+     until shutdown.
+
+  So after a =block_in_place=, a stack capture, =top -H=, a panic message,
+  the watchdog's =thread== field (=report_blocked_worker= in
+  =crates/ah-hub-metrics/src/context.rs=) and tests that check
+  =std::thread::current().name()= can all name a thread for the wrong kind
+  of work, possibly for good.
+
+* Expected
+
+  A thread's name tells which pool it serves for as long as it serves it,
+  or the places that report a thread's kind do not rely on its name alone.
+
+* Next
+
+  A Rust thread's name cannot change after the thread starts, so a fix
+  cannot rename threads. Options for the owner:
+
+  - change the OS thread name (=pthread_setname_np=, seen by =/proc= and
+    =top -H=) from =on_thread_park= / =on_thread_unpark=, which run on
+    workers only, and give the watchdog and the tests a role lookup instead
+    of =std::thread::current().name()=;
+  - or replace =block_in_place= in the callers with =spawn_blocking=, where
+    the work allows it, and document the rest as known.
+
+  Out of #718's scope; recorded at the manager's request.
