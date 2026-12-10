@@ -573,29 +573,26 @@ impl UsageHeaders {
     /// record reads.
     pub fn keep(request: &[(String, String)], response: &[(String, String)]) -> Self {
         use ah_llm_cost::live_usage::{
-            ANTHROPIC_BETA_HEADER, CLAUDE_AGENT_ID_HEADER, CLAUDE_CODE_APP_HEADER,
-            CLAUDE_REQUEST_CLASS_HEADER, CODEX_SUBAGENT_HEADER,
+            ANTHROPIC_BETA_HEADER, CLAUDE_CODE_APP_HEADER, ROLE_HEADERS,
         };
         let request = request
             .iter()
             .filter(|(name, _)| {
-                [
-                    CLAUDE_REQUEST_CLASS_HEADER,
-                    CLAUDE_AGENT_ID_HEADER,
-                    CODEX_SUBAGENT_HEADER,
-                    // Which agent sent it: the side-call catalogue matches a
-                    // request's side calls by its agent and version
-                    // (`classify_request_role`, LRC-AREQ1).
-                    "user-agent",
-                    CLAUDE_CODE_APP_HEADER,
-                    // A request's ask for the 1M window
-                    // (`ah_llm_cost::occupancy::effective_context_window`) and
-                    // the beta set the context breakdown reports (M4). Not a
-                    // credential.
-                    ANTHROPIC_BETA_HEADER,
-                ]
-                .iter()
-                .any(|kept| name.eq_ignore_ascii_case(kept))
+                // The headers the role is decided by (the agents' own word,
+                // Codex's turn metadata, and the user agent the side-call
+                // catalogue matches by; `classify_request_role`, LRC-AREQ1),
+                // then the rest a usage record reads.
+                ROLE_HEADERS
+                    .iter()
+                    .chain(&[
+                        CLAUDE_CODE_APP_HEADER,
+                        // A request's ask for the 1M window
+                        // (`ah_llm_cost::occupancy::effective_context_window`)
+                        // and the beta set the context breakdown reports (M4).
+                        // Not a credential.
+                        ANTHROPIC_BETA_HEADER,
+                    ])
+                    .any(|kept| name.eq_ignore_ascii_case(kept))
             })
             .cloned()
             .collect();
@@ -911,6 +908,8 @@ impl MitmInterceptor {
                 upstream_hooks: None,
                 collection_mode: config.collection_mode,
                 overload_policy: crate::overload::OverloadPolicy::default(),
+                overload_sequences: crate::overload_sequence::OverloadHoldSequences::default(),
+                agent_overload_timing: None,
                 manager_feed: None,
                 prefix_normalization: None,
                 monitors: crate::traffic_capture::ExchangeMonitors::default(),
@@ -998,6 +997,8 @@ impl MitmInterceptor {
                 upstream_hooks: None,
                 collection_mode: config.collection_mode,
                 overload_policy: crate::overload::OverloadPolicy::default(),
+                overload_sequences: crate::overload_sequence::OverloadHoldSequences::default(),
+                agent_overload_timing: None,
                 manager_feed: None,
                 prefix_normalization: None,
                 monitors: crate::traffic_capture::ExchangeMonitors::default(),
@@ -1018,6 +1019,26 @@ impl MitmInterceptor {
     #[must_use]
     pub(crate) fn with_overload_policy(mut self, policy: crate::overload::OverloadPolicy) -> Self {
         self.context.overload_policy = policy;
+        self
+    }
+
+    /// Bound the Responses WebSocket's overload hold by the session's agent
+    /// overload timing record ([`TlsMitmProxy::with_agent_overload_timing`]).
+    #[must_use]
+    pub(crate) fn with_agent_overload_timing(
+        mut self,
+        timing: Option<Arc<ah_domain_types::overload_timing::AgentOverloadTimingSpec>>,
+    ) -> Self {
+        self.context.agent_overload_timing = timing;
+        self
+    }
+
+    /// Keep this interceptor's held overload sequences in `sequences`.
+    pub(crate) fn with_overload_sequences(
+        mut self,
+        sequences: crate::overload_sequence::OverloadHoldSequences,
+    ) -> Self {
+        self.context.overload_sequences = sequences;
         self
     }
 
@@ -1224,6 +1245,36 @@ impl TlsMitmProxy {
     #[must_use]
     pub fn with_overload_policy(mut self, policy: crate::overload::OverloadPolicy) -> Self {
         self.interceptor = self.interceptor.with_overload_policy(policy);
+        self
+    }
+
+    /// Take the agent's timers from the session's agent overload timing
+    /// record, which the launcher resolved from the agent capability record
+    /// (`ah_domain_types::overload_timing`): on the Responses WebSocket the
+    /// overload hold ends a margin before the record's stream-idle timer,
+    /// for a connection whose `User-Agent` names a version the record
+    /// measured; any other connection keeps the configured deadline
+    /// (`specs/Halt-Discovery.md` → "The deadline").
+    #[must_use]
+    pub fn with_agent_overload_timing(
+        mut self,
+        timing: Option<Arc<ah_domain_types::overload_timing::AgentOverloadTimingSpec>>,
+    ) -> Self {
+        self.interceptor = self.interceptor.with_agent_overload_timing(timing);
+        self
+    }
+
+    /// Keep this listener's held overload sequences
+    /// (`crate::overload_sequence`) in `sequences`, which the notification
+    /// socket's provider prober reads too
+    /// ([`crate::overload_probe::OverloadProber`]): the socket is bound
+    /// before the listener, so the two share sequences made beforehand.
+    #[must_use]
+    pub fn with_overload_sequences(
+        mut self,
+        sequences: crate::overload_sequence::OverloadHoldSequences,
+    ) -> Self {
+        self.interceptor = self.interceptor.with_overload_sequences(sequences);
         self
     }
 
@@ -1820,6 +1871,17 @@ struct MitmProxyContext {
     /// ([`crate::overload`]; `specs/Halt-Discovery.md` § "Provider overload
     /// absorption").
     overload_policy: crate::overload::OverloadPolicy,
+    /// The session's held overload sequences (`crate::overload_sequence`):
+    /// the hand-offs this listener delivered and the answer that ends them,
+    /// shared by every connection, since the agent re-sends a handed-back
+    /// request on a new one.
+    overload_sequences: crate::overload_sequence::OverloadHoldSequences,
+    /// The session's agent overload timing, resolved by the launcher from
+    /// the agent capability record (`--agent-overload-timing`,
+    /// [`crate::overload::OverloadPolicy::for_agent`]): on the Responses
+    /// WebSocket the hold's deadline follows the record's stream-idle timer
+    /// for a version it measured. `None` keeps the configured deadline.
+    agent_overload_timing: Option<Arc<ah_domain_types::overload_timing::AgentOverloadTimingSpec>>,
     /// What observes every exchange of this listener: the session's full LLM
     /// traffic capture (HD-AREQ5, `[monitoring] record-llm-traffic-in-ahr`)
     /// and the session-silence watch (HD-AREQ2,
@@ -2565,11 +2627,19 @@ struct MitmOverloadOutcome {
     waits: Vec<crate::metrics::WaitInterval>,
     /// The overload was handed to the agent at the end of the budget: it
     /// reached the agent, so nothing of this request was a prevented halt.
-    handed_off: bool,
+    /// What was handed over, for the held sequence's notice
+    /// (`crate::overload_sequence`).
+    handoff: Option<crate::overload_sequence::HandOff>,
+    /// The request is a Responses inference call, the traffic a held
+    /// overload sequence is made of.
+    responses_inference: bool,
     /// Overload failures rewritten after output was forwarded, so the agent
     /// retries itself. Shared with the response body stream, which counts
     /// them as it forwards, and read once the stream has ended.
     rewritten_after_output: Arc<std::sync::atomic::AtomicU32>,
+    /// With [`Self::handoff`], the request to probe the provider with
+    /// ([`mitm_probe_template`]), kept for the held sequence.
+    probe: Option<crate::overload_probe::ProbeTemplate>,
 }
 
 impl MitmOverloadOutcome {
@@ -2581,7 +2651,7 @@ impl MitmOverloadOutcome {
     /// (`specs/Prevented-Halts-Metric.md`), matching the request-rewriting
     /// path, which publishes nothing for a request that failed.
     fn absorbed(&self, status: u16) -> u32 {
-        if self.handed_off || !(200..300).contains(&status) {
+        if self.handoff.is_some() || !(200..300).contains(&status) {
             return 0;
         }
         self.retries
@@ -2594,8 +2664,9 @@ enum OverloadInspection {
     /// Forward this answer (possibly rebuilt around held or rewritten bytes).
     PassOn(reqwest::Response),
     /// Forward this answer: the overload the proxy stopped absorbing, recoded
-    /// as a retryable error with a retry delay (the hand-off).
-    HandOff(reqwest::Response),
+    /// as a retryable error with a retry delay (the hand-off), and that
+    /// delay in seconds.
+    HandOff(reqwest::Response, u64),
     /// The answer was an overload nothing of which reached the agent: wait
     /// this long and send the request again.
     Retry(std::time::Duration),
@@ -2629,7 +2700,10 @@ async fn send_upstream_absorbing_overload(
     what: &'static str,
     responses_inference: bool,
 ) -> Result<(UpstreamSend, MitmOverloadOutcome)> {
-    let mut outcome = MitmOverloadOutcome::default();
+    let mut outcome = MitmOverloadOutcome {
+        responses_inference,
+        ..MitmOverloadOutcome::default()
+    };
     let mut sent = send_upstream_with_replays(
         context,
         origin_host,
@@ -2644,7 +2718,14 @@ async fn send_upstream_absorbing_overload(
     if !responses_inference {
         return Ok((sent, outcome));
     }
-    let mut retry = crate::overload::OverloadRetry::new(context.overload_policy);
+    // The request may be a re-send of a turn the proxy already handed back:
+    // the cap on the turn's total hold counts from the turn's first
+    // overload (HD-AREQ7).
+    let mut retry = crate::overload::OverloadRetry::new(context.overload_policy)
+        .in_turn_held_since(context.overload_sequences.held_since(
+            context.cost_capture.attribution.ah_session_id.as_deref().unwrap_or_default(),
+            agent_headers,
+        ));
     loop {
         let UpstreamSend::Response {
             response,
@@ -2674,8 +2755,13 @@ async fn send_upstream_absorbing_overload(
                     outcome,
                 ));
             }
-            OverloadInspection::HandOff(response) => {
-                outcome.handed_off = true;
+            OverloadInspection::HandOff(response, retry_after_secs) => {
+                outcome.handoff = Some(crate::overload_sequence::HandOff::of(
+                    &retry,
+                    retry_after_secs,
+                ));
+                outcome.probe =
+                    mitm_probe_template(context, upstream_url, &forwarded_headers, request_body);
                 return Ok((
                     UpstreamSend::Response {
                         response,
@@ -2771,7 +2857,10 @@ async fn inspect_responses_answer(
             retry_after_secs = secs,
             "Overload retry budget exhausted; handing the overload to the agent as a retryable error with Retry-After"
         );
-        return Ok(OverloadInspection::HandOff(reqwest::Response::from(handed)));
+        return Ok(OverloadInspection::HandOff(
+            reqwest::Response::from(handed),
+            secs,
+        ));
     }
     if !status.is_success() || !response_is_event_stream(response.headers()) {
         return Ok(OverloadInspection::PassOn(response));
@@ -2819,7 +2908,7 @@ async fn inspect_responses_answer(
     *rebuilt.headers_mut() = headers;
     let rebuilt = reqwest::Response::from(rebuilt);
     Ok(if handoff {
-        OverloadInspection::HandOff(rebuilt)
+        OverloadInspection::HandOff(rebuilt, retry_after_secs)
     } else {
         OverloadInspection::PassOn(rebuilt)
     })
@@ -2920,6 +3009,110 @@ fn emit_overload_absorbed(
         outcome.absorbed(capture.status),
         outcome.waited,
     );
+}
+
+/// Report what one MITM HTTP Responses inference request delivered to the
+/// session's held overload sequence (`crate::overload_sequence`), once its
+/// answer was written to the agent: a hand-off, an answer, or an overload the
+/// agent re-sends itself.
+fn emit_overload_hold(
+    context: &MitmProxyContext,
+    capture: &MitmCapture,
+    outcome: &MitmOverloadOutcome,
+) {
+    if !outcome.responses_inference {
+        return;
+    }
+    use crate::overload_sequence::Delivered;
+    let session = context.cost_capture.attribution.ah_session_id.as_deref().unwrap_or_default();
+    if let (Some(_), Some(template)) = (outcome.handoff, outcome.probe.clone()) {
+        context.overload_sequences.refresh_probe_template(
+            session,
+            &capture.usage_headers.request,
+            template,
+        );
+    }
+    let delivered = if let Some(handoff) = outcome.handoff {
+        Delivered::HandOff(handoff)
+    } else if outcome.rewritten_after_output.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+        Delivered::RewrittenAfterOutput
+    } else if (200..300).contains(&capture.status) {
+        Delivered::Answered
+    } else {
+        Delivered::Failed
+    };
+    context.overload_sequences.publish(
+        context.event_tx.as_ref(),
+        session,
+        &capture.usage_headers.request,
+        crate::notification_socket::overload_hold_transports::MITM_HTTP,
+        delivered,
+    );
+}
+
+/// The largest request body (decoded) a probe template is made from: the
+/// whole conversation is read to keep its model and instructions.
+const MAX_PROBE_SOURCE_BYTES: usize = 64 * 1024 * 1024;
+
+/// The probe template (`crate::overload_probe`) of a Responses request whose
+/// overload is handed back to the agent: `request_body` (decoded from the
+/// `Content-Encoding` it went with), reduced to a probe, to be sent to
+/// `upstream_url` with `forwarded_headers`, the headers it went upstream
+/// with (the session's own credential among them), through the credential
+/// broker when the session has one, as [`upstream_request_builder`] sends
+/// it. For a WebSocket turn, `request_body` is its `response.create` and
+/// `forwarded_headers` the upgrade's: the probe is an HTTPS request to the
+/// same URL, so the handshake's own headers, the Responses WebSocket's beta
+/// among them, are dropped
+/// ([`crate::proxy::http_header_from_websocket_handshake`]). `None` when the
+/// body is not a JSON request naming a model, or the broker refuses the URL.
+fn mitm_probe_template(
+    context: &MitmProxyContext,
+    upstream_url: &reqwest::Url,
+    forwarded_headers: &[(String, String)],
+    request_body: &[u8],
+) -> Option<crate::overload_probe::ProbeTemplate> {
+    let coding = forwarded_headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
+        .map(|(_, value)| value.as_str());
+    let decoded =
+        crate::content_coding::decode_content_coding(coding, request_body, MAX_PROBE_SOURCE_BYTES)?;
+    let request: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
+    let (target, relay_headers) = match context.credential_broker.as_ref() {
+        None => (upstream_url.clone(), Vec::new()),
+        Some(relay) => relay.rewrite(upstream_url).ok()?,
+    };
+    let mut headers = reqwest::header::HeaderMap::new();
+    let header = |name: &str, value: &str| {
+        Some((
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()).ok()?,
+            reqwest::header::HeaderValue::from_str(value).ok()?,
+        ))
+    };
+    for (name, value) in forwarded_headers {
+        if !should_forward_request_header(name) {
+            continue;
+        }
+        let Some(value) = crate::proxy::http_header_from_websocket_handshake(name, value) else {
+            continue;
+        };
+        if let Some((name, value)) = header(name, &value) {
+            headers.append(name, value);
+        }
+    }
+    // Last, as `upstream_request_builder` adds them.
+    for (name, value) in relay_headers {
+        if let Some((name, value)) = header(name, &value) {
+            headers.insert(name, value);
+        }
+    }
+    crate::overload_probe::ProbeTemplate::new(
+        context.http_client.clone(),
+        target,
+        headers,
+        &request,
+    )
 }
 
 /// Publish one request's (or WebSocket turn's) absorbed-overload episode:
@@ -3847,6 +4040,7 @@ where
         },
     );
     emit_overload_absorbed(&context, &capture, &overload);
+    emit_overload_hold(&context, &capture, &overload);
     // Account Limits Dashboard AL8: an agent's own usage call.
     record_account_usage_body(
         &context,
@@ -4332,6 +4526,7 @@ async fn handle_h2_request(
         },
     );
     emit_overload_absorbed(&context, &capture, &overload);
+    emit_overload_hold(&context, &capture, &overload);
     // Account Limits Dashboard AL8: an agent's own usage call.
     record_account_usage_body(
         &context,
@@ -4623,10 +4818,25 @@ where
     // `response.create` armed, if any (`WebSocketNoter`).
     let mut ws_note: Option<WebSocketNoter> = None;
     // Overload absorption state of the turn in flight (see the upstream arm).
-    let mut ws_hold_back =
-        crate::overload::FrameHoldBack::idle(context.overload_policy.hold_back_bytes);
-    let mut ws_retry = crate::overload::OverloadRetry::new(context.overload_policy);
+    // The socket's agent names its version in the upgrade's `User-Agent`;
+    // the hold's deadline follows the session's agent overload timing record
+    // for a version the record measured, and the configured deadline
+    // otherwise (`specs/Halt-Discovery.md` → "The deadline").
+    let ws_overload_policy = context.overload_policy.for_agent(
+        context.agent_overload_timing.as_deref(),
+        request
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+            .map(|(_, value)| value.as_str()),
+    );
+    let mut ws_hold_back = crate::overload::FrameHoldBack::idle(ws_overload_policy.hold_back_bytes);
+    let mut ws_retry = crate::overload::OverloadRetry::new(ws_overload_policy);
     let mut ws_turn_create: Option<WsMessage> = None;
+    // The overload whose `response.create` the proxy re-sent and whose answer
+    // it is still waiting for: what Codex is handed if the agent deadline
+    // comes first (see the upstream arm).
+    let mut ws_resent_overload: Option<WsMessage> = None;
     let mut ws_absorbed: u32 = 0;
     let mut ws_waited = std::time::Duration::ZERO;
     // HD-AREQ5: the turn in flight, captured as one exchange (its
@@ -4792,7 +5002,30 @@ where
                     if inference_endpoint {
                         ws_turn_create = Some(message.clone());
                         ws_hold_back.start_turn();
-                        ws_retry = crate::overload::OverloadRetry::new(context.overload_policy);
+                        // Codex's stream-idle timer for this turn starts as
+                        // it sends `response.create`, and nothing of the turn
+                        // reaches it while the turn is held back, so the
+                        // overload hold is bounded by the agent's deadline
+                        // from now (`specs/Halt-Discovery.md` § "The proxy
+                        // gives up before the agent does").
+                        // A `response.create` re-sent after a hand-off
+                        // belongs to the turn already held: the cap on the
+                        // turn's total hold counts from its first overload
+                        // (HD-AREQ7).
+                        ws_retry = crate::overload::OverloadRetry::with_agent_timer(
+                            ws_overload_policy,
+                            std::time::Instant::now(),
+                        )
+                        .in_turn_held_since(context.overload_sequences.held_since(
+                            context
+                                .cost_capture
+                                .attribution
+                                .ah_session_id
+                                .as_deref()
+                                .unwrap_or_default(),
+                            &request.headers,
+                        ));
+                        ws_resent_overload = None;
                         // A new turn: retries of an earlier turn that never
                         // completed (handed over, or abandoned) are not
                         // carried into this one's episode.
@@ -4817,91 +5050,135 @@ where
                     break;
                 }
             }
-            upstream = upstream_ws.next() => {
+            upstream = next_frame_before(
+                &mut upstream_ws,
+                // The agent deadline bounds a re-sent `response.create` still
+                // awaiting the provider's answer, not only the backoff before
+                // it: the hold ends by the deadline however slowly the
+                // provider answers (`specs/Halt-Discovery.md` § "The proxy
+                // gives up before the agent does").
+                ws_resent_overload
+                    .as_ref()
+                    .filter(|_| ws_hold_back.is_holding())
+                    .and_then(|_| ws_retry.agent_deadline_at()),
+            ) => {
                 let message = match upstream {
-                    Some(Ok(message)) => message,
-                    Some(Err(err)) => {
+                    Ok(Some(Ok(message))) => Some(message),
+                    Ok(Some(Err(err))) => {
                         tracing::debug!(error = %err, "upstream websocket read ended");
                         let _ = downstream_ws.close(None).await;
                         break;
                     }
-                    None => {
+                    Ok(None) => {
                         let _ = downstream_ws.close(None).await;
                         break;
                     }
+                    Err(_deadline) => None,
                 };
+                // The agent deadline passed before the provider answered the
+                // re-sent `response.create`: hand Codex the overload that
+                // re-send answered, as the budget's hand-off does, and then
+                // end the relay. The abandoned attempt's answer must not reach
+                // Codex as part of a later turn, and Codex retires a socket on
+                // a stream error anyway (`responses_websocket.rs` drops the
+                // socket when the response stream fails), so closing the
+                // upstream socket also stops the provider generating an
+                // answer nobody reads.
+                let deadline_handoff = message.is_none();
                 // Overload absorption on the Responses-over-WebSocket
                 // transport (`specs/Halt-Discovery.md` § "Provider overload
                 // absorption"): hold the turn's frames until its first output,
                 // re-send its `response.create` on an overload before that,
                 // and give a later overload a retry delay.
                 let mut ws_rewrites: u32 = 0;
-                let frames: Vec<WsMessage> = if !inference_endpoint {
-                    vec![message]
-                } else {
-                    let kind = websocket_payload_json(&message)
-                        .as_ref()
-                        .map(crate::overload::classify_responses_event_value)
-                        .unwrap_or(crate::overload::ResponsesEventKind::Other);
-                    let len = websocket_payload_bytes(&message).len();
-                    match ws_hold_back.push(message, len, kind) {
-                        crate::overload::FrameDecision::Hold => Vec::new(),
-                        crate::overload::FrameDecision::Forward(frames) => frames
-                            .into_iter()
-                            .map(|frame| {
-                                match websocket_overload_with_retry_after(
-                                    &frame,
-                                    ws_retry.handoff_retry_after_secs(),
-                                ) {
-                                    Some(rewritten) => {
-                                        ws_rewrites += 1;
-                                        rewritten
-                                    }
-                                    None => frame,
-                                }
-                            })
-                            .collect(),
-                        crate::overload::FrameDecision::OverloadBeforeOutput(frame) => {
-                            match (ws_turn_create.clone(), ws_retry.next_wait()) {
-                                (Some(create), Some(wait)) => {
-                                    ws_hold_back.discard();
-                                    tracing::warn!(
-                                        origin_host = %origin_host,
-                                        attempt = ws_retry.attempts(),
-                                        wait_ms = wait.as_millis(),
-                                        "Provider overloaded (server_is_overloaded) on the WebSocket; re-sending response.create"
-                                    );
-                                    if let Some(turn) = ws_otel.as_mut() {
-                                        turn.waits.push(crate::metrics::WaitInterval::starting_now(
-                                            crate::metrics::WaitPhase::RateLimit,
-                                            wait,
-                                        ));
-                                    }
-                                    tokio::time::sleep(wait).await;
-                                    ws_absorbed += 1;
-                                    ws_waited = ws_waited.saturating_add(wait);
-                                    if let Err(err) = upstream_ws.send(create).await {
-                                        tracing::debug!(error = %err, "upstream websocket write ended");
-                                        break 'relay;
-                                    }
-                                    Vec::new()
-                                }
-                                _ => {
-                                    tracing::warn!(
-                                        origin_host = %origin_host,
-                                        attempts = ws_retry.attempts(),
-                                        "Overload retry budget exhausted; handing the WebSocket overload to the agent with a retry delay"
-                                    );
-                                    // The overload reaches the agent: this turn's
-                                    // retries prevented no halt.
-                                    ws_absorbed = 0;
-                                    ws_waited = std::time::Duration::ZERO;
-                                    let handed = websocket_overload_with_retry_after(
+                // What this batch delivers to the session's held overload
+                // sequence (`crate::overload_sequence`), published once the
+                // batch has reached Codex.
+                let mut ws_delivered: Option<crate::overload_sequence::Delivered> = None;
+                let frames: Vec<WsMessage> = match message {
+                    // The deadline is armed only while a re-sent overload is
+                    // held, so there is always one to hand over.
+                    None => match ws_resent_overload.take() {
+                        None => Vec::new(),
+                        Some(overload) => {
+                            tracing::warn!(
+                                origin_host = %origin_host,
+                                attempts = ws_retry.attempts(),
+                                waited_ms = ws_retry.waited().as_millis(),
+                                "Overload hold reached the agent's stream-idle deadline before the provider answered the re-sent response.create; handing the WebSocket overload to the agent with a retry delay"
+                            );
+                            // Nothing of the abandoned attempt goes to Codex.
+                            ws_hold_back.discard();
+                            ws_absorbed = 0;
+                            ws_waited = std::time::Duration::ZERO;
+                            ws_delivered = Some(websocket_handoff_delivered(&ws_retry));
+                            websocket_overload_handoff(&mut ws_hold_back, overload, &ws_retry)
+                        }
+                    },
+                    Some(message) if !inference_endpoint => vec![message],
+                    Some(message) => {
+                        let kind = websocket_payload_json(&message)
+                            .as_ref()
+                            .map(crate::overload::classify_responses_event_value)
+                            .unwrap_or(crate::overload::ResponsesEventKind::Other);
+                        let len = websocket_payload_bytes(&message).len();
+                        match ws_hold_back.push(message, len, kind) {
+                            crate::overload::FrameDecision::Hold => Vec::new(),
+                            crate::overload::FrameDecision::Forward(frames) => frames
+                                .into_iter()
+                                .map(|frame| {
+                                    match websocket_overload_with_retry_after(
                                         &frame,
                                         ws_retry.handoff_retry_after_secs(),
-                                    )
-                                    .unwrap_or(frame);
-                                    ws_hold_back.release(handed)
+                                    ) {
+                                        Some(rewritten) => {
+                                            ws_rewrites += 1;
+                                            rewritten
+                                        }
+                                        None => frame,
+                                    }
+                                })
+                                .collect(),
+                            crate::overload::FrameDecision::OverloadBeforeOutput(frame) => {
+                                match (ws_turn_create.clone(), ws_retry.next_wait()) {
+                                    (Some(create), Some(wait)) => {
+                                        ws_hold_back.discard();
+                                        tracing::warn!(
+                                            origin_host = %origin_host,
+                                            attempt = ws_retry.attempts(),
+                                            wait_ms = wait.as_millis(),
+                                            "Provider overloaded (server_is_overloaded) on the WebSocket; re-sending response.create"
+                                        );
+                                        if let Some(turn) = ws_otel.as_mut() {
+                                            turn.waits.push(crate::metrics::WaitInterval::starting_now(
+                                                crate::metrics::WaitPhase::RateLimit,
+                                                wait,
+                                            ));
+                                        }
+                                        tokio::time::sleep(wait).await;
+                                        ws_absorbed += 1;
+                                        ws_waited = ws_waited.saturating_add(wait);
+                                        if let Err(err) = upstream_ws.send(create).await {
+                                            tracing::debug!(error = %err, "upstream websocket write ended");
+                                            break 'relay;
+                                        }
+                                        ws_resent_overload = Some(frame);
+                                        Vec::new()
+                                    }
+                                    _ => {
+                                        tracing::warn!(
+                                            origin_host = %origin_host,
+                                            attempts = ws_retry.attempts(),
+                                            waited_ms = ws_retry.waited().as_millis(),
+                                            "Overload hold ended (retry budget, attempt cap or the agent's stream-idle deadline); handing the WebSocket overload to the agent with a retry delay"
+                                        );
+                                        // The overload reaches the agent: this turn's
+                                        // retries prevented no halt.
+                                        ws_absorbed = 0;
+                                        ws_waited = std::time::Duration::ZERO;
+                                        ws_delivered = Some(websocket_handoff_delivered(&ws_retry));
+                                        websocket_overload_handoff(&mut ws_hold_back, frame, &ws_retry)
+                                    }
                                 }
                             }
                         }
@@ -5075,6 +5352,24 @@ where
                             }
                         }
                     }
+                    // The answer that ends a held sequence: a billed turn
+                    // (not Codex's warm-up), or another turn-ending error. A
+                    // hand-off, or an overload rewritten after output, is
+                    // already this batch's delivery.
+                    if inference_endpoint && ws_delivered.is_none() && ws_rewrites == 0 {
+                        let turn_request: &[u8] = if latest_request_payload.is_empty() {
+                            &request_summary
+                        } else {
+                            &latest_request_payload
+                        };
+                        if websocket_response_billed(&message) {
+                            if !websocket_create_is_warmup(turn_request) {
+                                ws_delivered = Some(crate::overload_sequence::Delivered::Answered);
+                            }
+                        } else if websocket_turn_ended(&message) {
+                            ws_delivered = Some(crate::overload_sequence::Delivered::Failed);
+                        }
+                    }
                     let turn_ended = ws_traffic.is_some() && websocket_turn_ended(&message);
                     let is_close = message.is_close();
                     if let Err(err) = downstream_ws.send(message).await {
@@ -5089,6 +5384,43 @@ where
                     if is_close {
                         break 'relay;
                     }
+                }
+                // Every frame of the batch reached Codex.
+                if ws_rewrites > 0 {
+                    ws_delivered = Some(crate::overload_sequence::Delivered::RewrittenAfterOutput);
+                }
+                if let Some(delivered) = ws_delivered {
+                    if matches!(delivered, crate::overload_sequence::Delivered::HandOff(_)) {
+                        if let Some(template) = mitm_probe_template(
+                            &context,
+                            &upstream_url,
+                            &forwarded_headers,
+                            &latest_request_payload,
+                        ) {
+                            context.overload_sequences.refresh_probe_template(
+                                context
+                                    .cost_capture
+                                    .attribution
+                                    .ah_session_id
+                                    .as_deref()
+                                    .unwrap_or_default(),
+                                &ws_usage_headers.request,
+                                template,
+                            );
+                        }
+                    }
+                    context.overload_sequences.publish(
+                        context.event_tx.as_ref(),
+                        context.cost_capture.attribution.ah_session_id.as_deref().unwrap_or_default(),
+                        &ws_usage_headers.request,
+                        crate::notification_socket::overload_hold_transports::MITM_WEBSOCKET,
+                        delivered,
+                    );
+                }
+                if deadline_handoff {
+                    let _ = upstream_ws.close(None).await;
+                    let _ = downstream_ws.close(None).await;
+                    break 'relay;
                 }
             }
         }
@@ -5151,6 +5483,46 @@ where
     };
     publish_capture(&context, &capture, None);
     Ok(())
+}
+
+/// The next frame of `upstream`, or `Err` once `deadline`, when given, passes
+/// first. Cancel-safe, as `StreamExt::next` is, so it can be a `select!` arm.
+async fn next_frame_before<S>(
+    upstream: &mut S,
+    deadline: Option<std::time::Instant>,
+) -> std::result::Result<Option<S::Item>, tokio::time::error::Elapsed>
+where
+    S: futures::Stream + Unpin,
+{
+    match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline.into(), upstream.next()).await,
+        None => Ok(upstream.next().await),
+    }
+}
+
+/// The held-sequence delivery of a WebSocket turn's overload hand-off, with
+/// the retry delay [`websocket_overload_handoff`] gives it.
+fn websocket_handoff_delivered(
+    retry: &crate::overload::OverloadRetry,
+) -> crate::overload_sequence::Delivered {
+    crate::overload_sequence::Delivered::HandOff(crate::overload_sequence::HandOff::of(
+        retry,
+        retry.handoff_retry_after_secs(),
+    ))
+}
+
+/// Hand a WebSocket turn's overload to the agent once the proxy stops
+/// absorbing it: the frames `hold_back` still holds, then `overload` with the
+/// retry delay [`crate::overload::OverloadRetry::handoff_retry_after_secs`]
+/// names (`specs/Halt-Discovery.md` § "Provider overload absorption").
+fn websocket_overload_handoff(
+    hold_back: &mut crate::overload::FrameHoldBack<WsMessage>,
+    overload: WsMessage,
+    retry: &crate::overload::OverloadRetry,
+) -> Vec<WsMessage> {
+    let handed = websocket_overload_with_retry_after(&overload, retry.handoff_retry_after_secs())
+        .unwrap_or(overload);
+    hold_back.release(handed)
 }
 
 async fn write_websocket_plaintext_payload(
@@ -10491,6 +10863,8 @@ mod tests {
             upstream_hooks: None,
             collection_mode: None,
             overload_policy: crate::overload::OverloadPolicy::default(),
+            overload_sequences: crate::overload_sequence::OverloadHoldSequences::default(),
+            agent_overload_timing: None,
             monitors: crate::traffic_capture::ExchangeMonitors::default(),
             context_holder: None,
         };
@@ -10737,6 +11111,8 @@ mod tests {
             upstream_hooks: None,
             collection_mode: None,
             overload_policy: crate::overload::OverloadPolicy::default(),
+            overload_sequences: crate::overload_sequence::OverloadHoldSequences::default(),
+            agent_overload_timing: None,
             monitors: crate::traffic_capture::ExchangeMonitors::default(),
             context_holder: None,
         };
@@ -12168,6 +12544,48 @@ mod tests {
             windows,
             serde_json::json!({"anthropic-ratelimit-unified-5h-utilization": "0.4"})
         );
+    }
+
+    /// HD-AREQ6 and LRC-AREQ1: Codex's TUI title call is marked only by the
+    /// `thread_source` of its `x-codex-turn-metadata` (`system` on 0.154.0,
+    /// `thread_title` on 0.167.1). The MITM keeps that header with the
+    /// usage headers, so the call's usage record and the held overload
+    /// sequence both see it as a side call; the main turn stays `main`.
+    #[test]
+    fn codex_turn_metadata_reaches_the_role_decision() {
+        let title = vec![
+            ("authorization".to_string(), "Bearer not-kept".to_string()),
+            (
+                "user-agent".to_string(),
+                "codex-tui/0.154.0 (NixOS 26.5.0; x86_64) xterm-256color (codex-tui; 0.154.0)"
+                    .to_string(),
+            ),
+            (
+                "x-codex-turn-metadata".to_string(),
+                r#"{"session_id":"01a24a75-7908-7c83-99ca-90fd5a2a5119","request_kind":"turn","thread_source":"system"}"#
+                    .to_string(),
+            ),
+        ];
+        let kept = UsageHeaders::keep(&title, &[]);
+        assert!(
+            kept.request.iter().all(|(name, _)| name != "authorization"),
+            "no credential is kept: {kept:?}"
+        );
+        assert!(
+            !crate::overload_sequence::takes_part(&kept.request),
+            "the title call does not take part in the held sequence: {kept:?}"
+        );
+        let capture = MitmCapture {
+            usage_headers: kept,
+            ..test_capture()
+        };
+        let call = llm_api_call_data(&capture, br#"{"model":"gpt-5.1-codex","input":[]}"#, b"");
+        assert_eq!(call.usage_facts.role, b"auxiliary");
+        let mut main = title.clone();
+        main[2].1 = r#"{"request_kind":"turn","thread_source":"user"}"#.to_string();
+        assert!(crate::overload_sequence::takes_part(
+            &UsageHeaders::keep(&main, &[]).request
+        ));
     }
 
     /// EP16: the MITM routes Codex's remote compaction endpoint like any
@@ -13799,6 +14217,8 @@ data: [DONE]
             upstream_hooks: None,
             collection_mode: None,
             overload_policy: crate::overload::OverloadPolicy::default(),
+            overload_sequences: crate::overload_sequence::OverloadHoldSequences::default(),
+            agent_overload_timing: None,
             monitors: crate::traffic_capture::ExchangeMonitors::default(),
             context_holder: None,
         }

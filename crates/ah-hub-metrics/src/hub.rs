@@ -124,6 +124,10 @@ pub struct HubMetrics {
     pub ended_cards_dropped_total: Family<Counter>,
     pub ended_cards_unchanged_writes_total: Family<Counter>,
     pub ended_cards_entries: Family<Gauge>,
+    // The account limits' in-memory view (R4; 0.6.18 HF-al-view).
+    pub account_limits_view_rebuilds_total: Family<Counter>,
+    pub account_limits_view_wait_seconds: Family<Histogram>,
+    pub account_limits_view_probes_total: Family<Counter>,
     // The cache-warmth tracker's size (0.6.18 HF-warmth2).
     pub cache_warmth_tracked_sessions: Family<Gauge>,
     pub cache_warmth_tracked_requests: Family<Gauge>,
@@ -473,6 +477,28 @@ impl HubMetrics {
                 &[],
                 Gauge::default,
             ),
+            account_limits_view_rebuilds_total: Family::new(
+                "ah_hub_account_limits_view_rebuilds_total",
+                "Rebuilds of the account limits' in-memory view, by kind (full: every \
+                 account's history read; targeted: the written accounts' only; discarded: a \
+                 background rebuild a newer one overtook).",
+                &["kind"],
+                Counter::default,
+            ),
+            account_limits_view_wait_seconds: Family::new(
+                "ah_hub_account_limits_view_wait_seconds",
+                "Time a read of the account limits waited for their in-memory view.",
+                &[],
+                || Histogram::new(ACQUIRE_BOUNDS),
+            ),
+            account_limits_view_probes_total: Family::new(
+                "ah_hub_account_limits_view_probes_total",
+                "SQLite freshness probes of the account-limit tables' fingerprint, by result \
+                 (unchanged; explained: moved by this process's announced writes; external: \
+                 moved by another connection, a background rebuild follows; failed).",
+                &["result"],
+                Counter::default,
+            ),
             session_event_cache_sessions: Family::new(
                 "ah_hub_session_event_cache_sessions",
                 "Sessions whose event history the session store keeps in memory.",
@@ -591,6 +617,9 @@ impl HubMetrics {
             &self.topic_history_only_total,
             &self.topic_renumbers_total,
             &self.topic_lagged_subscriptions_total,
+            &self.account_limits_view_rebuilds_total,
+            &self.account_limits_view_wait_seconds,
+            &self.account_limits_view_probes_total,
             &self.roster_seed_fallbacks_total,
             &self.wait_facts_dropped_total,
             &self.wait_facts_watched,

@@ -34,8 +34,9 @@ use crate::cloud_session::MAX_FACT_CHARS;
 pub const CLOUD_ACCOUNT_MAX_RECORDS: usize = 500;
 /// The most characters of an account label.
 pub const MAX_ACCOUNT_LABEL_CHARS: usize = 64;
-/// The most repositories one preflight lists.
-pub const MAX_PREFLIGHT_REPOS: usize = 64;
+/// The most repositories one preflight lists (an account's queue spanned
+/// about 60 repositories on 2026-12-10; 64 refused it).
+pub const MAX_PREFLIGHT_REPOS: usize = 512;
 /// The most checks one preflight lists.
 pub const MAX_PREFLIGHT_CHECKS: usize = 16;
 /// The most characters of a check's detail.

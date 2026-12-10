@@ -53,7 +53,7 @@ Known gaps in the Linux realization, stated here rather than left to be discover
 
 ## Authoritative Requirements
 
-Stated and confirmed by the developer on 2026-10-09.
+Stated and confirmed by the developer on 2026-10-09 (SBP-AREQ1 to SBP-AREQ6); SBP-AREQ7 is the operator's decision of 2026-12-09.
 
 ### SBP-AREQ1: Define a sandbox configuration once, reuse it by name
 
@@ -107,6 +107,48 @@ still named by a spec or milestone is something to remove, not to implement.
 Rationale: the native sandbox is purpose-built for this threat model, and
 external, often setuid, tools add dependencies and attack surface. Observed: no
 such kind in the schema or code.
+
+### SBP-AREQ7: Whether a sandboxed process may use Agent Harbor's own surfaces is a permission of its profile
+
+The operator's decision of 2026-12-09 (relayed by ah-status-row): "I'm not
+fully sure that agents should be restricted. Giving them the right to fully
+interact with agent harbor may be desirable. I think these security settings
+belong in the named sandbox profiles that we allow the user to configure and
+maintain. The user may restrict implementer agents one way while allowing more
+freedom for the manager agent, etc. We should ship reasonable defaults, but the
+system should remain flexible through the configurable sandbox profiles."
+☐ Planned: milestone M9k of the status-row plan.
+
+- **A profile setting, on every platform.** Whether a process that runs under a
+  sandbox may register with the user's daemon as a session viewer or a
+  dashboard, and so receive the popups, account switches and intents delivered
+  to viewers and dashboards, is the profile's `agent-harbor-ui` field
+  ([catalog](Sandboxing/Sandbox-Profile-Catalog.md#configuration-representation)):
+  `allowed` or `refused`. It is the same rule on Linux, macOS and Windows.
+- **Unsandboxed peers of the user are allowed**, as today.
+- **The daemon knows the profile from the launcher, not from the peer.** The
+  process that starts a sandbox (the recorder, `ah agent start`, the task
+  runner) tells the daemon, on its attested connection, the profile the
+  sandbox runs under and how to recognize its processes: on Linux its PID
+  namespace, on macOS its root process, on Windows its job object (the
+  launcher names it `ah-sandbox-<session>`). The daemon attributes a peer to
+  the sandbox those identify. Platform evidence (on Windows: the token's user,
+  AppContainer, restricted and integrity marks and the interpose DLL) is kept
+  as corroboration; a peer the evidence shows sandboxed but no launcher
+  claimed is treated as running under a profile whose `agent-harbor-ui` is
+  `refused`.
+- **Defaults.** Agent Harbor's built-in profiles keep today's refusal:
+  `agent-harbor-ui = "refused"` in `local`, `devcontainer`, `vm`,
+  `default-tight` and `third_party_native_minimal_v1` (the policy floor pins it
+  there), so a profile the user did not write changes nothing. A user profile
+  allows it by writing `agent-harbor-ui = "allowed"`, for example for a manager
+  agent. `allowed` → `refused` is the tightening direction.
+
+Rationale: an agent's use of Agent Harbor is a property of the work it does, so
+the user decides it once per profile instead of the product deciding it once
+for all. Observed: a session launched under a profile with
+`agent-harbor-ui = "allowed"` registers its viewer and receives a popup; the
+same session under a built-in profile is refused `not-authorized`, as before.
 
 ## Vocabulary
 
