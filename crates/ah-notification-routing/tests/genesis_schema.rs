@@ -631,6 +631,180 @@ async fn concurrent_notification_migrations_wait_and_both_succeed() {
     log.record("two blocked startup migrations serialized and both reached current schema");
 }
 
+/// The adversary of [`a_migration_waits_whichever_acquisition_a_concurrent_writer_lands_at`]:
+/// a concurrent migration that holds the migration lock table uncommitted
+/// until the store's `armed_at`-th pool acquisition, then commits it and lets
+/// a second writer take the database's write lock.
+struct ConcurrentWriter {
+    /// The pool of the concurrent writers: a different pool on the same
+    /// file, so the store under test never acquires their connections.
+    writers: sqlx::SqlitePool,
+    /// The uncommitted `CREATE TABLE ah_notification_migration_lock` of the
+    /// concurrent migration; taken when it commits.
+    blocker: tokio::sync::Mutex<Option<sqlx::pool::PoolConnection<sqlx::Sqlite>>>,
+    /// The store's pool acquisitions since the scenario was armed (0: not
+    /// armed yet, so the warm-up acquisition is not counted).
+    acquisitions: std::sync::atomic::AtomicUsize,
+    armed: std::sync::atomic::AtomicBool,
+    armed_at: usize,
+    /// The second writer's task: it holds the write lock for a while and
+    /// then commits.
+    holder: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl ConcurrentWriter {
+    /// Commit the concurrent migration's lock table, if it has not been
+    /// committed yet. Returns whether this call committed it.
+    async fn release_blocker(&self) -> bool {
+        let Some(mut blocker) = self.blocker.lock().await.take() else {
+            return false;
+        };
+        sqlx::query("COMMIT")
+            .execute(&mut *blocker)
+            .await
+            .expect("commit the concurrent migration's lock table");
+        true
+    }
+
+    /// The store is about to be handed `connection` (its `before_acquire`).
+    /// At the `armed_at`-th acquisition: commit the lock table, have that
+    /// connection read the schema now holding it (as a connection that ran
+    /// a statement since the commit has), and start a second writer that
+    /// holds the write lock for 300 ms.
+    async fn on_acquire(&self, connection: &mut sqlx::SqliteConnection) -> Result<(), sqlx::Error> {
+        use std::sync::atomic::Ordering;
+        if !self.armed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let acquisition = self.acquisitions.fetch_add(1, Ordering::SeqCst) + 1;
+        if acquisition != self.armed_at || !self.release_blocker().await {
+            return Ok(());
+        }
+        sqlx::query("SELECT COUNT(*) FROM sqlite_master")
+            .execute(&mut *connection)
+            .await?;
+        let mut holder = self.writers.acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *holder).await?;
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            sqlx::query("COMMIT")
+                .execute(&mut *holder)
+                .await
+                .expect("release the second writer's write lock");
+        });
+        *self.holder.lock().expect("holder lock") = Some(task);
+        Ok(())
+    }
+}
+
+/// A migration started while a concurrent migration holds the (uncommitted)
+/// lock table waits for the database's writer and succeeds, wherever among
+/// the migration's pool acquisitions that concurrent migration commits and
+/// another writer takes the write lock.
+///
+/// The interleaving is the one behind
+/// `concurrent_notification_migrations_wait_and_both_succeed`'s rare
+/// "database is locked" (issue of 2026-11-26), made deterministic: a
+/// migration that saw the lock table absent, then began a deferred
+/// transaction on a connection whose schema already held the table, ran
+/// `CREATE TABLE IF NOT EXISTS` as a READ, held a read snapshot, and had its
+/// `INSERT`'s lock upgrade refused at once with `SQLITE_BUSY` while another
+/// writer held the lock (<https://www.sqlite.org/lang_transaction.html>).
+/// The migration's transaction must start with `BEGIN IMMEDIATE`, which
+/// waits through the busy handler (`specs/State-Persistence.md`
+/// § Concurrency and Locking).
+#[tokio::test]
+async fn a_migration_waits_whichever_acquisition_a_concurrent_writer_lands_at() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let mut log = TestLog::new("notification-migration-adversarial-acquisitions");
+    // More acquisitions than any migration path makes: past the last one,
+    // the test releases the lock table itself and the migration must still
+    // have waited for it.
+    for armed_at in 1..=4 {
+        let temp = tempfile::tempdir().expect("create notification migration tempdir");
+        let path = temp.path().join("adversarial.sqlite");
+        let writers = open_pool(&path).await;
+        let mut blocker = writers.acquire().await.expect("acquire the concurrent migration");
+        blocker
+            .execute(
+                r#"
+                BEGIN IMMEDIATE;
+                CREATE TABLE ah_notification_migration_lock (
+                    id INTEGER PRIMARY KEY CHECK (id = 1)
+                );
+                INSERT INTO ah_notification_migration_lock (id) VALUES (1);
+                "#,
+            )
+            .await
+            .expect("hold the uncommitted migration lock table");
+
+        let adversary = Arc::new(ConcurrentWriter {
+            writers: writers.clone(),
+            blocker: tokio::sync::Mutex::new(Some(blocker)),
+            acquisitions: AtomicUsize::new(0),
+            armed: AtomicBool::new(false),
+            armed_at,
+            holder: std::sync::Mutex::new(None),
+        });
+        let hook = Arc::clone(&adversary);
+        // One connection, opened before the scenario is armed: sqlx runs
+        // `before_acquire` only on a connection that was idle, so every
+        // acquisition of the migration goes through the hook.
+        let store_pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .min_connections(1)
+            .before_acquire(move |connection, _| {
+                let hook = Arc::clone(&hook);
+                Box::pin(async move {
+                    hook.on_acquire(connection).await?;
+                    Ok(true)
+                })
+            })
+            .connect_with(
+                SqliteConnectOptions::from_str(&format!("sqlite:{}", path.display()))
+                    .expect("parse notification SQLite URL")
+                    .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+                    .busy_timeout(Duration::from_secs(5))
+                    .foreign_keys(true),
+            )
+            .await
+            .expect("open the store's pool");
+        drop(store_pool.acquire().await.expect("warm the store's connection"));
+        adversary.armed.store(true, Ordering::SeqCst);
+
+        let store = NotificationStore::new(store_pool.clone());
+        let migration = tokio::spawn(async move { store.run_migrations().await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let released_by_test = adversary.release_blocker().await;
+
+        let outcome = migration.await.expect("migration task panicked");
+        let holder = adversary.holder.lock().expect("holder lock").take();
+        if let Some(holder) = holder {
+            holder.await.expect("second writer panicked");
+        }
+        log.record(format!(
+            "armed_at={armed_at} acquisitions={} released_by_test={released_by_test} \
+             outcome={outcome:?}",
+            adversary.acquisitions.load(Ordering::SeqCst)
+        ));
+        outcome.unwrap_or_else(|error| {
+            panic!("migration with a concurrent writer at acquisition {armed_at} failed: {error:?}")
+        });
+        assert_current_schema(&writers).await;
+        let lock_rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM ah_notification_migration_lock")
+                .fetch_one(&writers)
+                .await
+                .expect("inspect the migration lock row");
+        assert_eq!(lock_rows, 1, "the migration created extra lock rows");
+        store_pool.close().await;
+        writers.close().await;
+    }
+    log.record("the migration waited for the writer at every acquisition");
+}
+
 /// Opening the store over an ALREADY-MIGRATED database succeeds while another
 /// connection holds the write lock, rather than failing with `SQLITE_BUSY`.
 /// The open takes no write lock at all when the schema is current, so it does

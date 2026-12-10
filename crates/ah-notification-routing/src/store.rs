@@ -43,7 +43,7 @@ use crate::model::{
 };
 use chrono::{DateTime, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::{ConnectOptions as _, Row, Sqlite, SqlitePool, Transaction};
+use sqlx::{ConnectOptions as _, Row, Sqlite, SqliteConnection, SqlitePool};
 use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -321,21 +321,16 @@ type SchemaState = (i64, i64, i64, i64, i64, i64, i64, i64, i64);
 
 const CURRENT_SCHEMA_STATE: SchemaState = (0, 1, 0, 1, 1, 1, 1, 1, 1);
 
-/// Whether the migration lock table exists — probed before the migration
-/// transaction opens. See [`NotificationStore::run_migrations`].
-const MIGRATION_LOCK_TABLE_EXISTS_SQL: &str = "SELECT EXISTS(SELECT 1 FROM sqlite_master \
-     WHERE type = 'table' AND name = 'ah_notification_migration_lock')";
-
-/// The table the migration lock row lives in. Run inside the migration
-/// transaction only when the table is absent, where it is a write.
+/// The table the migration lock row lives in, created inside the migration's
+/// `BEGIN IMMEDIATE` transaction (see [`NotificationStore::run_migrations`]).
 const MIGRATION_LOCK_TABLE_SQL: &str = r#"
     CREATE TABLE IF NOT EXISTS ah_notification_migration_lock (
         id INTEGER PRIMARY KEY CHECK (id = 1)
     )
 "#;
 
-/// The migration transaction's first statement: a write, so the transaction
-/// takes SQLite's writer lock before it has read anything.
+/// The migration lock row, written in the migration's `BEGIN IMMEDIATE`
+/// transaction before it reads the schema state.
 const MIGRATION_LOCK_SQL: &str = r#"
     INSERT INTO ah_notification_migration_lock (id)
     VALUES (1)
@@ -557,13 +552,13 @@ fn migration_schema_error(message: impl Into<String>) -> StoreError {
 }
 
 async fn validate_table_columns(
-    transaction: &mut Transaction<'_, Sqlite>,
+    connection: &mut SqliteConnection,
     table: &str,
     expected: &[&str],
     expected_primary_key: &[&str],
 ) -> Result<(), StoreError> {
     let rows = sqlx::query(&format!("PRAGMA table_info(\"{table}\")"))
-        .fetch_all(&mut **transaction)
+        .fetch_all(&mut *connection)
         .await?;
     let actual: Vec<String> = rows.iter().map(|row| row.get("name")).collect();
     if actual != expected {
@@ -623,20 +618,18 @@ async fn ensure_wal(pool: &SqlitePool) -> Result<(), StoreError> {
     Ok(())
 }
 
-async fn validate_notification_schema(
-    transaction: &mut Transaction<'_, Sqlite>,
-) -> Result<(), StoreError> {
-    validate_table_columns(transaction, "notifications", NOTIFICATION_COLUMNS, &["id"]).await?;
+async fn validate_notification_schema(connection: &mut SqliteConnection) -> Result<(), StoreError> {
+    validate_table_columns(connection, "notifications", NOTIFICATION_COLUMNS, &["id"]).await?;
     validate_table_columns(
-        transaction,
+        connection,
         "notification_deliveries",
         DELIVERY_COLUMNS,
         &["id"],
     )
     .await?;
-    validate_table_columns(transaction, "notification_routes", ROUTE_COLUMNS, &["id"]).await?;
+    validate_table_columns(connection, "notification_routes", ROUTE_COLUMNS, &["id"]).await?;
     validate_table_columns(
-        transaction,
+        connection,
         "agent_session_events",
         AGENT_SESSION_EVENT_COLUMNS,
         // Composite: the id is monotonic *per session of one organization*,
@@ -647,7 +640,7 @@ async fn validate_notification_schema(
     )
     .await?;
     validate_table_columns(
-        transaction,
+        connection,
         "agent_session_reader_cursors",
         AGENT_SESSION_READER_CURSOR_COLUMNS,
         // A cursor belongs to one reader of one session of one organization;
@@ -657,28 +650,28 @@ async fn validate_notification_schema(
     )
     .await?;
     validate_table_columns(
-        transaction,
+        connection,
         "push_subscriptions",
         PUSH_SUBSCRIPTION_COLUMNS,
         &["id"],
     )
     .await?;
     validate_table_columns(
-        transaction,
+        connection,
         "notification_escalations",
         ESCALATION_COLUMNS,
         &["notification_id"],
     )
     .await?;
     validate_table_columns(
-        transaction,
+        connection,
         "notification_preferences",
         PREFERENCE_COLUMNS,
         &["org_id", "user_id"],
     )
     .await?;
     validate_table_columns(
-        transaction,
+        connection,
         "notification_source_tokens",
         SOURCE_TOKEN_COLUMNS,
         &["id"],
@@ -690,7 +683,7 @@ async fn validate_notification_schema(
             "SELECT tbl_name, sql FROM sqlite_master WHERE type = 'index' AND name = ?",
         )
         .bind(index)
-        .fetch_optional(&mut **transaction)
+        .fetch_optional(&mut *connection)
         .await?;
         let Some((actual_table, definition)) = metadata else {
             return Err(migration_schema_error(format!(
@@ -704,7 +697,7 @@ async fn validate_notification_schema(
         }
 
         let index_rows = sqlx::query(&format!("PRAGMA index_info(\"{index}\")"))
-            .fetch_all(&mut **transaction)
+            .fetch_all(&mut *connection)
             .await?;
         let actual_columns: Vec<String> = index_rows.iter().map(|row| row.get("name")).collect();
         if actual_columns != expected_columns {
@@ -718,7 +711,7 @@ async fn validate_notification_schema(
             "SELECT \"unique\", partial FROM pragma_index_list(\"{table}\") WHERE name = ?"
         ))
         .bind(index)
-        .fetch_one(&mut **transaction)
+        .fetch_one(&mut *connection)
         .await?;
         if (index_flags.0 != 0, index_flags.1 != 0) != (expected_unique, expected_partial) {
             return Err(migration_schema_error(format!(
@@ -738,7 +731,7 @@ async fn validate_notification_schema(
         "SELECT \"table\", \"from\", \"to\", on_delete \
          FROM pragma_foreign_key_list('notification_deliveries') ORDER BY id, seq",
     )
-    .fetch_all(&mut **transaction)
+    .fetch_all(&mut *connection)
     .await?;
     let expected_foreign_keys = vec![(
         "notifications".to_string(),
@@ -754,6 +747,121 @@ async fn validate_notification_schema(
     }
 
     Ok(())
+}
+
+/// The migration's work inside its `BEGIN IMMEDIATE` transaction (see
+/// [`NotificationStore::run_migrations`], which commits or rolls it back):
+/// take the migration lock, apply the forward migrations the schema state
+/// calls for, and validate the resulting catalog.
+async fn apply_pending_migrations(connection: &mut SqliteConnection) -> Result<(), StoreError> {
+    use sqlx::Executor;
+
+    // The transaction already holds the writer lock (`BEGIN IMMEDIATE`), so
+    // whether `CREATE TABLE IF NOT EXISTS` finds the table or creates it,
+    // nothing here has to promote a read snapshot to a writer.
+    connection.execute(MIGRATION_LOCK_TABLE_SQL).await?;
+    connection.execute(MIGRATION_LOCK_SQL).await?;
+    let state: SchemaState =
+        sqlx::query_as(MIGRATION_STATE_SQL).fetch_one(&mut *connection).await?;
+
+    match state {
+        // Fresh database: create the genesis schema, then every
+        // migration appended after it.
+        (0, 0, 0, 0, 0, 0, 0, 0, 0) => {
+            connection.execute(MIGRATION_SQL).await?;
+            connection.execute(MIGRATION_0002_SQL).await?;
+            connection.execute(MIGRATION_0003_SQL).await?;
+            connection.execute(MIGRATION_0004_SQL).await?;
+            connection.execute(MIGRATION_0005_SQL).await?;
+            connection.execute(MIGRATION_0006_SQL).await?;
+        }
+        // Genesis-only database, written by a binary that predates
+        // 0002: apply the pending forward migrations.  `ALTER TABLE ADD
+        // COLUMN` is not idempotent, which is why the pending set is
+        // decided by the schema probe above rather than by re-running
+        // the files and ignoring errors.
+        (0, 1, 0, 1, 0, 0, 0, 0, 0) => {
+            connection.execute(MIGRATION_0002_SQL).await?;
+            connection.execute(MIGRATION_0003_SQL).await?;
+            connection.execute(MIGRATION_0004_SQL).await?;
+            connection.execute(MIGRATION_0005_SQL).await?;
+            connection.execute(MIGRATION_0006_SQL).await?;
+        }
+        // Written by a binary that had 0002 but not 0003.
+        (0, 1, 0, 1, 1, 0, 0, 0, 0) => {
+            connection.execute(MIGRATION_0003_SQL).await?;
+            connection.execute(MIGRATION_0004_SQL).await?;
+            connection.execute(MIGRATION_0005_SQL).await?;
+            connection.execute(MIGRATION_0006_SQL).await?;
+        }
+        // Written by a binary that had 0003 but not 0004 (the hook
+        // reader's cursor table).
+        (0, 1, 0, 1, 1, 1, 0, 0, 0) => {
+            connection.execute(MIGRATION_0004_SQL).await?;
+            connection.execute(MIGRATION_0005_SQL).await?;
+            connection.execute(MIGRATION_0006_SQL).await?;
+        }
+        // Written by a binary that had 0004 but not 0005 (the A.10
+        // push, escalation and preference tables).
+        (0, 1, 0, 1, 1, 1, 1, 0, 0) => {
+            connection.execute(MIGRATION_0005_SQL).await?;
+            connection.execute(MIGRATION_0006_SQL).await?;
+        }
+        // Written by a binary that had 0005 but not 0006 (the source
+        // tokens).
+        (0, 1, 0, 1, 1, 1, 1, 1, 0) => {
+            connection.execute(MIGRATION_0006_SQL).await?;
+        }
+        // Current database: nothing to apply; the exact validation below
+        // still refuses a catalog that drifted (a dropped index, say)
+        // rather than quietly recreating parts of it.
+        (0, 1, 0, 1, 1, 1, 1, 1, 1) => {}
+        (1, 0, 1, 0, _, _, _, _, _) => {
+            return Err(StoreError::Db(sqlx::Error::Protocol(
+                "legacy notification schema: the notification tables still use the \
+                 pre-genesis `tenant_id` column. This database predates the genesis \
+                 schema and cannot be upgraded in place; delete it so it is recreated \
+                 (the ah-local-db daemon database does this automatically)"
+                    .to_string(),
+            )));
+        }
+        other => {
+            return Err(StoreError::Db(sqlx::Error::Protocol(format!(
+                "inconsistent notification isolation schema: \
+                 notifications(tenant_id={}, org_id={}, trust={}), \
+                 notification_routes(tenant_id={}, org_id={}), \
+                 agent_session_events(supersedes={}), \
+                 agent_session_reader_cursors(present={}), \
+                 push_subscriptions(present={}), \
+                 notification_source_tokens(present={})",
+                other.0, other.1, other.4, other.2, other.3, other.5, other.6, other.7, other.8
+            ))));
+        }
+    }
+
+    let migrated_state: SchemaState =
+        sqlx::query_as(MIGRATION_STATE_SQL).fetch_one(&mut *connection).await?;
+    if migrated_state != CURRENT_SCHEMA_STATE {
+        return Err(StoreError::Db(sqlx::Error::Protocol(format!(
+            "notification schema finished in unexpected state: \
+             notifications(tenant_id={}, org_id={}, trust={}), \
+             notification_routes(tenant_id={}, org_id={}), \
+             agent_session_events(supersedes={}), \
+             agent_session_reader_cursors(present={}), \
+             push_subscriptions(present={}), \
+             notification_source_tokens(present={})",
+            migrated_state.0,
+            migrated_state.1,
+            migrated_state.4,
+            migrated_state.2,
+            migrated_state.3,
+            migrated_state.5,
+            migrated_state.6,
+            migrated_state.7,
+            migrated_state.8
+        ))));
+    }
+    validate_notification_schema(connection).await
 }
 
 /// A process-wide adjustment of the connect options
@@ -1265,8 +1373,6 @@ impl NotificationStore {
     /// a standalone or hand-copied legacy file from being half-upgraded here
     /// while its other tables are not.
     pub async fn run_migrations(&self) -> Result<(), StoreError> {
-        use sqlx::Executor;
-
         // A store already at the current schema needs no migration, and takes
         // no write lock to find that out: the daemon writes this file
         // constantly, and a launch that queued behind it would start late.
@@ -1274,143 +1380,35 @@ impl NotificationStore {
             return Ok(());
         }
 
-        // The lock table is created INSIDE the transaction only when it does
-        // not exist yet. It must not otherwise be the transaction's first
-        // statement: on a database where the table already exists — every
-        // database after its first open, and in particular the daemon's own
-        // ledger, which CLI producers open while the daemon writes to it —
-        // `CREATE TABLE IF NOT EXISTS` only READS the schema, so the
-        // transaction would begin with a read snapshot and have to promote it
-        // for the `INSERT` below. SQLite refuses that promotion immediately
-        // while another connection holds the writer lock (or has committed
-        // since the snapshot), WITHOUT consulting the busy handler
-        // (<https://www.sqlite.org/isolation.html>): a producer opening its
-        // store under a busy daemon failed with "database is locked" well
-        // inside its busy timeout, and published nothing. Where the table is
-        // absent the `CREATE` is itself a write, so either way the
-        // transaction's first statement takes the writer lock through the busy
-        // handler. (The probe runs outside the transaction and writes nothing,
-        // so a refused migration still leaves the database untouched.)
-        let lock_table_exists: bool = sqlx::query_scalar(MIGRATION_LOCK_TABLE_EXISTS_SQL)
-            .fetch_one(&self.pool)
-            .await?;
-
-        let mut tx = self.pool.begin().await?;
-        if !lock_table_exists {
-            tx.execute(MIGRATION_LOCK_TABLE_SQL).await?;
-        }
-        // Take the SQLite write reservation before inspecting the schema: the
-        // transaction's first statement is a write, so it acquires the writer
-        // lock through the busy handler, before any read snapshot exists. A
-        // deferred transaction that reads first would let concurrent server
-        // startups both observe the empty state, and the loser would fail
-        // immediately when upgrading its read lock instead of honoring the
-        // configured busy timeout. Keeping this write inside an ordinary SQLx
-        // transaction also preserves cancellation-safe rollback.
-        tx.execute(MIGRATION_LOCK_SQL).await?;
-        let state: SchemaState = sqlx::query_as(MIGRATION_STATE_SQL).fetch_one(&mut *tx).await?;
-
-        match state {
-            // Fresh database: create the genesis schema, then every
-            // migration appended after it.
-            (0, 0, 0, 0, 0, 0, 0, 0, 0) => {
-                tx.execute(MIGRATION_SQL).await?;
-                tx.execute(MIGRATION_0002_SQL).await?;
-                tx.execute(MIGRATION_0003_SQL).await?;
-                tx.execute(MIGRATION_0004_SQL).await?;
-                tx.execute(MIGRATION_0005_SQL).await?;
-                tx.execute(MIGRATION_0006_SQL).await?;
-            }
-            // Genesis-only database, written by a binary that predates
-            // 0002: apply the pending forward migrations.  `ALTER TABLE ADD
-            // COLUMN` is not idempotent, which is why the pending set is
-            // decided by the schema probe above rather than by re-running
-            // the files and ignoring errors.
-            (0, 1, 0, 1, 0, 0, 0, 0, 0) => {
-                tx.execute(MIGRATION_0002_SQL).await?;
-                tx.execute(MIGRATION_0003_SQL).await?;
-                tx.execute(MIGRATION_0004_SQL).await?;
-                tx.execute(MIGRATION_0005_SQL).await?;
-                tx.execute(MIGRATION_0006_SQL).await?;
-            }
-            // Written by a binary that had 0002 but not 0003.
-            (0, 1, 0, 1, 1, 0, 0, 0, 0) => {
-                tx.execute(MIGRATION_0003_SQL).await?;
-                tx.execute(MIGRATION_0004_SQL).await?;
-                tx.execute(MIGRATION_0005_SQL).await?;
-                tx.execute(MIGRATION_0006_SQL).await?;
-            }
-            // Written by a binary that had 0003 but not 0004 (the hook
-            // reader's cursor table).
-            (0, 1, 0, 1, 1, 1, 0, 0, 0) => {
-                tx.execute(MIGRATION_0004_SQL).await?;
-                tx.execute(MIGRATION_0005_SQL).await?;
-                tx.execute(MIGRATION_0006_SQL).await?;
-            }
-            // Written by a binary that had 0004 but not 0005 (the A.10
-            // push, escalation and preference tables).
-            (0, 1, 0, 1, 1, 1, 1, 0, 0) => {
-                tx.execute(MIGRATION_0005_SQL).await?;
-                tx.execute(MIGRATION_0006_SQL).await?;
-            }
-            // Written by a binary that had 0005 but not 0006 (the source
-            // tokens).
-            (0, 1, 0, 1, 1, 1, 1, 1, 0) => {
-                tx.execute(MIGRATION_0006_SQL).await?;
-            }
-            // Current database: nothing to apply; the exact validation below
-            // still refuses a catalog that drifted (a dropped index, say)
-            // rather than quietly recreating parts of it.
-            (0, 1, 0, 1, 1, 1, 1, 1, 1) => {}
-            (1, 0, 1, 0, _, _, _, _, _) => {
-                return Err(StoreError::Db(sqlx::Error::Protocol(
-                    "legacy notification schema: the notification tables still use the \
-                     pre-genesis `tenant_id` column. This database predates the genesis \
-                     schema and cannot be upgraded in place; delete it so it is recreated \
-                     (the ah-local-db daemon database does this automatically)"
-                        .to_string(),
-                )));
-            }
-            other => {
-                return Err(StoreError::Db(sqlx::Error::Protocol(format!(
-                    "inconsistent notification isolation schema: \
-                     notifications(tenant_id={}, org_id={}, trust={}), \
-                     notification_routes(tenant_id={}, org_id={}), \
-                     agent_session_events(supersedes={}), \
-                     agent_session_reader_cursors(present={}), \
-                     push_subscriptions(present={}), \
-                     notification_source_tokens(present={})",
-                    other.0, other.1, other.4, other.2, other.3, other.5, other.6, other.7, other.8
-                ))));
+        // The migration transaction writes, so it opens with `BEGIN
+        // IMMEDIATE` (`specs/State-Persistence.md` § Concurrency and
+        // Locking): it takes the database's writer lock up front, waiting for
+        // it through the busy handler, before it has read anything.
+        //
+        // A deferred `BEGIN` cannot promise that. Its first statement here,
+        // `CREATE TABLE IF NOT EXISTS`, is a write only on a connection whose
+        // schema lacks the lock table; on one that has already seen another
+        // connection create it, the statement only READS the schema, the
+        // transaction holds a read snapshot, and the `INSERT` must promote it.
+        // SQLite refuses that promotion at once with `SQLITE_BUSY` while
+        // another connection holds the writer lock, whatever the busy timeout
+        // (<https://www.sqlite.org/lang_transaction.html>). Probing for the
+        // table before the transaction did not close that: another migration
+        // could create it between the probe and the `CREATE`, and the second
+        // of two concurrent migrations failed with "database is locked"
+        // (issue of 2026-11-26).
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        match apply_pending_migrations(tx.conn()).await {
+            Ok(()) => tx.commit().await,
+            Err(error) => {
+                // A refused schema (legacy or mixed) and a failed migration
+                // both leave the file as it was: everything this transaction
+                // wrote, the lock row included, is rolled back here, and the
+                // connection goes back to the pool with no transaction open.
+                tx.rollback().await;
+                Err(error)
             }
         }
-
-        let migrated_state: SchemaState =
-            sqlx::query_as(MIGRATION_STATE_SQL).fetch_one(&mut *tx).await?;
-        if migrated_state != CURRENT_SCHEMA_STATE {
-            return Err(StoreError::Db(sqlx::Error::Protocol(format!(
-                "notification schema finished in unexpected state: \
-                 notifications(tenant_id={}, org_id={}, trust={}), \
-                 notification_routes(tenant_id={}, org_id={}), \
-                 agent_session_events(supersedes={}), \
-                 agent_session_reader_cursors(present={}), \
-                 push_subscriptions(present={}), \
-                 notification_source_tokens(present={})",
-                migrated_state.0,
-                migrated_state.1,
-                migrated_state.4,
-                migrated_state.2,
-                migrated_state.3,
-                migrated_state.5,
-                migrated_state.6,
-                migrated_state.7,
-                migrated_state.8
-            ))));
-        }
-        validate_notification_schema(&mut tx).await?;
-
-        tx.commit().await?;
-        Ok(())
     }
 
     // ====================================================================
