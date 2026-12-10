@@ -682,15 +682,23 @@ which the detector also needs). **All five are security-critical**: `on_silence`
 ladder; the other four read from trusted scopes only, under both spellings of the table
 (`[anti_halting]` and its `[anti-halting]` alias), so a repository can neither switch
 detection off nor turn it on or shorten the threshold (since 2026-12-10; Configuration.md
-§"`[anti_halting.proxy_silence]` Section"). The launcher reads the four through
+§"`[anti_halting.proxy_silence]` Section"). Under a third-party grant only a configured
+scope may set the four: the invoking user's own input (command line, `--config`, the
+environment, the managed file) and an untrusted layer are refused with the launch
+(`third_party_silence_detection_forbidden`); outside a grant the user's own input may still
+switch detection off. The floor decides the four today, and `ah agent start` refuses a launch
+it refuses, but the launcher and the stall monitor still read them from the merged table, so
+a repository's value still reaches them and one that breaks the table's deserialization
+reads as the defaults. Reading them through
 `ah_config_types::silence_detection::SilenceDetectionSettings::from_floor`, never from the
-parsed merged table. The subsection's underscore spelling is the only one accepted, because
-the policy floor matches the literal dotted path:
+parsed merged table, is planned (task D). The subsection's underscore spelling is the only
+one accepted, because the policy floor matches the literal dotted path:
 
 - `anti_halting.enabled` (boolean, default `true`) - The `[anti_halting]` table's switch:
   live command execution is monitored, and the session watched for silence, only while it
-  is on. **Security-critical**: trusted scopes only, for the stall monitor as for the
-  detector
+  is on. **Security-critical**: trusted scopes only, and under a grant configured scopes
+  only, for the stall monitor as for the detector (the floor decides it; the monitor reading
+  the floored value is planned, task D)
   - **Sources**: Agent-Anti-Halting.md §"Configuration", Configuration.md
     §"`[anti_halting.proxy_silence]` Section"
 - `anti_halting.proxy_silence.enabled` (boolean, default `false`) - Watch the session for
