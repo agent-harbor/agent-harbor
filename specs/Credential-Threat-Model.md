@@ -172,6 +172,13 @@ rotating it everywhere.
      floors, for the relay vault it names; its first pass reports it
      (`SyncReport::fresh_relay`), and the floors left behind apply again when
      the configuration returns to them.
+   - **Switching back.** A put asks for the version after the one this relay
+     vault last acknowledged, with that version as its base, never the local
+     ledger version, which another relay's counter may have set. After the
+     vault synced with another relay, a push back on the first one whose base
+     is older than what that relay holds now is refused as stale (`409`) and
+     goes through conflict resolution, so it never overwrites another device's
+     newer copy.
    - **Open limits.**
      - _Per device, trust on first use._ Floors and the recorded token identity
        are kept per device and start empty: on a new device, on a device that
@@ -184,6 +191,11 @@ rotating it everywhere.
        ciphertext under a version at or above the floor, or under another
        object id, and no floor detects it (task
        `1-ahsec-vault-aead-bind-id-version`).
+     - _Pulling back._ A pull installs a copy listed above the local ledger
+       version without comparing freshness, and the ledger version follows the
+       relay the vault last synced with. Back on a relay after syncing with
+       another, a pull can therefore replace a fresher local copy with that
+       relay's copy; the fresher one stays on the other relay.
      - _The CLI._ `ah credentials sync` and the daemon report an identity
        refusal as the error it is, but do not yet list the alerts of a pass,
        fail closed on them, or offer the two acceptances, so an object refused

@@ -494,9 +494,10 @@ async fn test_an_unchanged_object_is_not_pushed_again() {
     // it at version 2 is a relay deletion (Credential-Threat-Model control
     // 8): the pass refuses it with an alert and uploads nothing, until the
     // user accepts the loss. Then it is pushed again, although it has not
-    // changed here: refused at its local version (the empty relay wants
-    // version 1), then stored at version 1 by the conflict path. A rare
-    // case, worth two requests once.
+    // changed here, in one request: a put presents the version after the one
+    // this relay last acknowledged, and after the accepted loss it
+    // acknowledged none, so the put is version 1 on base 0, which the empty
+    // relay stores.
     mock.state.objects.lock().expect("lock").clear();
     let refused = client
         .sync_once(&mut vault, SyncDirection::Both)
@@ -522,10 +523,14 @@ async fn test_an_unchanged_object_is_not_pushed_again() {
         .sync_once(&mut vault, SyncDirection::Both)
         .await
         .expect("pass after the accepted reset");
-    assert_eq!(mock.puts(), 4, "the platform's missing object is pushed");
+    assert_eq!(
+        mock.puts(),
+        3,
+        "the platform's missing object is pushed once"
+    );
     assert_eq!(platform_version(&mock, &id), 1, "and stored again");
     client.sync_once(&mut vault, SyncDirection::Both).await.expect("quiet pass");
-    assert_eq!(mock.puts(), 4, "and then left alone");
+    assert_eq!(mock.puts(), 3, "and then left alone");
     mock.stop().await;
 }
 

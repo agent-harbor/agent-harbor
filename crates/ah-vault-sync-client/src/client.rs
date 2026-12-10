@@ -44,8 +44,12 @@
 //! anything else the relay sends). Only a configuration change starts fresh
 //! floors, reported in [`SyncReport::fresh_relay`]; a token that names another
 //! org or user than the one recorded for the configured relay vault refuses
-//! the pass ([`SyncError::RelayIdentityChanged`]) with the floors kept. An
-//! acknowledgement is recorded, in
+//! the pass ([`SyncError::RelayIdentityChanged`]) with the floors kept. A push
+//! presents, as its base, the version this relay last acknowledged to this
+//! device, so a relay copy this device never saw (another device's, after the
+//! vault synced with another relay meanwhile) is never overwritten: the relay
+//! refuses the put as stale, and the conflict is resolved. An acknowledgement
+//! is recorded, in
 //! the vault and as the floor, under the floor store's lock and only when it
 //! is not below the floor recorded meanwhile: a floor only rises, and an
 //! answer that arrives after another pass of the same vault recorded a newer
@@ -384,6 +388,31 @@ impl VaultSyncClient {
         }
     }
 
+    /// The version and base a push of an object presents to this relay:
+    /// the version after its `floor` (the version this relay last acknowledged
+    /// to this device), over that floor as the base. A relay copy this device
+    /// never saw (another device's, written while this vault synced with
+    /// another relay, whose counter the ledger version followed) is therefore
+    /// never overwritten: the relay refuses the put as stale and the conflict
+    /// is resolved. An object whose local version is the acknowledged one
+    /// (nothing new to upload: `ah credentials sync` puts every object)
+    /// presents that version again over the one below it, which a relay still
+    /// holding it refuses: resolved as unchanged, without a version bump.
+    fn put_slot(id: &str, local_version: u64, floor: Option<u64>) -> Result<(i64, i64)> {
+        let floor = floor.unwrap_or(0);
+        let (version, base) = if local_version >= 1 && local_version == floor {
+            (local_version, local_version - 1)
+        } else {
+            (floor.saturating_add(1), floor)
+        };
+        match (i64::try_from(version), i64::try_from(base)) {
+            (Ok(version), Ok(base)) => Ok((version, base)),
+            _ => Err(SyncError::Malformed(format!(
+                "{id}: version {version} is beyond the relay's version range"
+            ))),
+        }
+    }
+
     /// The floor of `id` at this relay vault, read as [`Self::floors`] is.
     fn floor(&self, vault: &Vault, id: &str) -> Result<Option<u64>> {
         Ok(self.floors(vault)?.remove(id))
@@ -632,13 +661,12 @@ impl VaultSyncClient {
             let local_version = Self::local_version(vault, &id)?;
             let ciphertext = objectkind::encode(&wire)?;
 
-            // First attempt: write at the version that advances the local copy.
-            // For a never-pushed object local_version is 1 (first seal) and the
-            // server expects version 1 with base 0; for replacements we present
-            // local_version with base local_version-1.
-            let target_version = local_version.max(1) as i64;
-            let base = (target_version - 1).max(0);
+            // First attempt: the version after the one this relay last
+            // acknowledged, over that one as the base (`put_slot`), so a copy
+            // the relay holds that this device never saw is a conflict to
+            // resolve, never overwritten.
             let floor = self.floor(vault, &id)?;
+            let (target_version, base) = Self::put_slot(&id, local_version, floor)?;
             match self
                 .transport
                 .put_object(&id, ciphertext.clone(), target_version, Some(base))

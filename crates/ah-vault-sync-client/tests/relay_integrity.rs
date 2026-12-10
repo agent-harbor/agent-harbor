@@ -28,6 +28,9 @@
 //! - A renewed token naming another org or user under the same configured
 //!   server keeps the floors and refuses the pass, and a relay that presents
 //!   itself as reset or as another vault is still held to its floors.
+//! - A push back on a relay the vault left presents the version that relay
+//!   last acknowledged as its base: a newer copy another device put there
+//!   meanwhile is resolved as a conflict, never overwritten.
 //! - Two overlapping passes of one vault never lower a floor: an answer that
 //!   arrives after the other pass recorded a newer version is dropped.
 //! - A forward pull is applied as before (the control).
@@ -698,5 +701,63 @@ async fn a_relay_presenting_itself_as_reset_still_alerts_on_lower_and_missing_ob
         device.local(&object()),
         ("second".to_string(), 2, Some(2)),
         "the local copy stays"
+    );
+}
+
+/// After the vault synced with another relay, its ledger versions follow
+/// that relay's counter. Back on the first relay, which another device of the
+/// vault advanced meanwhile, the local copy must not be put over the newer
+/// copy because its ledger version happens to be the next one there: the put
+/// presents the version this relay last acknowledged as its base, the relay
+/// refuses it as stale, and the conflict is resolved (here the other device's
+/// copy is the fresher one, and stays).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_push_after_switching_back_never_overwrites_a_newer_copy() {
+    let log = TestLog::new("a_push_after_switching_back_never_overwrites_a_newer_copy");
+    let (url_a, relay_a) = start_relay().await;
+    let (url_b, _relay_b) = start_relay().await;
+    let (mut device, _) = acknowledged_at_two(&url_a, &relay_a).await;
+    let mut other_device = device.copy(&url_a);
+
+    // A while on relay B: three changes, the ledger following B's counter.
+    device.client = client(&url_b);
+    device.sync(SyncDirection::Both).await.expect("the first pass on relay B");
+    for month in ["01", "02", "03"] {
+        device.seal_refreshed(
+            &object(),
+            &format!("on-b-{month}"),
+            &format!("2026-{month}-01T00:00:00Z"),
+        );
+        device.sync(SyncDirection::Both).await.expect("a pass on relay B");
+    }
+    assert_eq!(device.local(&object()), ("on-b-03".to_string(), 4, Some(4)));
+
+    // Meanwhile the other device puts a fresher copy on relay A, version 3:
+    // the version after the device's ledger version 4 is not free there.
+    other_device.seal_refreshed(&object(), "newer-on-a", "2026-06-01T00:00:00Z");
+    other_device
+        .sync(SyncDirection::Push)
+        .await
+        .expect("the other device pushes version 3");
+    let newer = relay_a.get(&object()).expect("stored");
+    assert_eq!(newer.0, 3);
+
+    device.client = client(&url_a);
+    let back = device.sync(SyncDirection::Both).await;
+    log.line(format!("pass back on relay A: {back:?}"));
+    let back = back.expect("a pass back on relay A");
+    assert_eq!(
+        relay_a.get(&object()),
+        Some(newer),
+        "the newer copy on relay A is not overwritten"
+    );
+    assert!(
+        back.conflicts.contains(&object()),
+        "the stale put goes through conflict resolution: {back:?}"
+    );
+    assert_eq!(
+        device.local(&object()),
+        ("newer-on-a".to_string(), 3, Some(3)),
+        "the fresher copy won the conflict"
     );
 }
