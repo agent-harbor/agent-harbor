@@ -71,6 +71,11 @@ const PARTITIONED_TABLES: [&str; 5] = [
     "audit_events",
 ];
 
+/// The columns a parent may be `LIST`-partitioned on: the two names the
+/// tenant column has in use. A parent keyed on any other column would get
+/// partitions that do not isolate tenants, so it is refused.
+const TENANT_PARTITION_KEYS: [&str; 2] = ["tenant_id", "org_id"];
+
 /// Validate `org_id` as a UUID and return it in canonical form (lowercase,
 /// hyphenated), so the partition names and bounds derived from it are the
 /// same whichever form of the UUID the caller holds.
@@ -130,7 +135,8 @@ pub fn partition_name_for_tenant(org_id: &TenantId, table_name: &str) -> String 
 /// - `audit_events`
 ///
 /// No migration partitions these tables today; the call is for a deployment
-/// that has made them `PARTITION BY LIST` on the tenant column. All five
+/// that has made them `PARTITION BY LIST` on the tenant column (`tenant_id`
+/// or `org_id`). All five
 /// partitions are created in one transaction: the call either provisions
 /// every one of them or none.
 ///
@@ -139,7 +145,7 @@ pub fn partition_name_for_tenant(org_id: &TenantId, table_name: &str) -> String 
 /// Returns an error, and creates nothing, if:
 /// - The tenant ID is not a UUID (checked before any SQL runs)
 /// - A parent table is missing from `public`, or is not partitioned by
-///   `LIST` on one column (the error names the parent)
+///   `LIST` on `tenant_id` or `org_id` alone (the error names the parent)
 /// - A relation with a partition's name exists that is not that tenant's
 ///   partition of the parent (the error names it)
 /// - The database connection fails or SQL execution fails
@@ -184,16 +190,22 @@ pub async fn create_tenant_partition(pool: &PgPool, org_id: &TenantId) -> crate:
             ))
         };
 
-        // The parent must exist in `public` and be list-partitioned on one
-        // column; anything else is a deployment the call cannot serve.
+        // The parent must exist in `public` and be list-partitioned on the
+        // tenant column alone; anything else is a deployment the call cannot
+        // serve. `partattrs[0]` is 0 for an expression key, which matches
+        // no column and is refused with the rest.
         let partitioned: Option<bool> = sqlx::query_scalar(
-            "SELECT COALESCE(p.partstrat = 'l' AND p.partnatts = 1, false)
+            "SELECT COALESCE(
+                        p.partstrat = 'l' AND p.partnatts = 1 AND a.attname = ANY($2::text[]),
+                        false)
                FROM pg_class c
                JOIN pg_namespace n ON n.oid = c.relnamespace
                LEFT JOIN pg_partitioned_table p ON p.partrelid = c.oid
+               LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = p.partattrs[0]
               WHERE n.nspname = 'public' AND c.relname = $1",
         )
         .bind(table)
+        .bind(&TENANT_PARTITION_KEYS[..])
         .fetch_optional(&mut *tx)
         .await
         .map_err(failed)?;
@@ -206,7 +218,8 @@ pub async fn create_tenant_partition(pool: &PgPool, org_id: &TenantId) -> crate:
             Some(false) => {
                 return Err(crate::Error::generic(format!(
                     "Cannot create tenant partitions: parent table public.{table} \
-                     is not partitioned by LIST on one column"
+                     is not partitioned by LIST on {} alone",
+                    TENANT_PARTITION_KEYS.join(" or ")
                 )));
             }
             Some(true) => {}

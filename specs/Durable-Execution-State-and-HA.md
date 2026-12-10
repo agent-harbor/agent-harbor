@@ -1299,14 +1299,15 @@ production database requirements are therefore explicit:
   create a schema/partition per tenant by default — only for very large or
   regulated tenants once workload justifies it.
   Where a tenant is given its own partitions, the partition DDL is built
-  from the validated tenant UUID inside one typed function call
-  (`SELECT provision_tenant_partitions($1::uuid)`): table names with
-  `format('%I', …)` from an allowlist of parent tables, the partition bound
-  with `format('%L', …)` of the UUID. The value never reaches the DDL as a
-  bind parameter, which neither a `DO` block nor a partition bound accepts.
-  The call succeeds only when every listed parent exists, is partitioned
-  by tenant, and has the tenant's partition afterwards; a missing or
-  unpartitioned parent fails the call and names the parent.
+  from the validated tenant UUID in one transaction whose statements
+  PostgreSQL's `format()` builds: table names with `format('%I', …)` from
+  an allowlist of parent tables, the partition bound with `format('%L', …)`
+  of the UUID. The value never reaches the DDL as a bind parameter, which
+  neither a `DO` block nor a partition bound accepts. The call succeeds
+  only when every listed parent exists, is partitioned by `LIST` on the
+  tenant column (`tenant_id` or `org_id`) alone, and has the tenant's
+  partition afterwards; a missing or unpartitioned parent fails the call,
+  names the parent, and leaves no partition behind.
 
 The shared primary is the **single largest failure domain**: every replica,
 shard/gateway lease, operations worker, command poller, billing reporter,
