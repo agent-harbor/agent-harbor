@@ -1,0 +1,51 @@
+#+TITLE: The home tree's handle test still expects a handle without its name and qualifier
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 078c640e1 (the WBG-M3 branch, merged with origin/agents 77812d49b); fails on origin/agents without that branch's changes too
+  :area: webui/app/src/pages/home/__tests__/home-tree.test.ts, webui/app/src/pages/home/types.ts
+  :END:
+
+* Expected
+
+  =yarn workspace ah-webui-ssr-sidecar run test:run src/pages/home/__tests__/home-tree.test.ts=
+  passes: =sessionToTreeSession > carries the handle the server sent, as sent
+  (WSID-AREQ1)= checks the tree node's =handle= against what the tree carries
+  today.
+
+* Observed
+
+  The test fails (1 failed, 22 passed, about 2 s):
+
+  #+begin_example
+  AssertionError: expected { text: 'ci-1:oauth', …(3) } to deeply equal { Object (text, superseded) }
+  + "name": "oauth",
+  + "qualifier": "ci-1",
+    "superseded": true,
+    "text": "ci-1:oauth",
+   ❯ src/pages/home/__tests__/home-tree.test.ts:489:25
+  #+end_example
+
+  9397509ba (2026-12-03, "title sessions by their handle (SH-AREQ6, WSID-AREQ1
+  amended)") added =name= and =qualifier= to the tree session's =handle=
+  (=webui/app/src/pages/home/types.ts=, line 132), so =sessionToTreeSession=
+  now carries them; the test's =toEqual= still lists only =text= and
+  =superseded=. The code looks right, and the test's expectation looks stale.
+
+* Reproduction
+
+  In =webui/app=, after the three lib builds:
+
+  #+begin_src sh
+  timeout 900 yarn vitest run src/pages/home/__tests__/home-tree.test.ts
+  #+end_src
+
+* Notes
+
+  Found while working on WBG-M3 (=milestones/2026-11-30-WebUI-Brief-Gaps.milestones.org=),
+  whose change does not touch the home tree. Left unfixed there as out of
+  scope. The likely fix is to expect =name: 'oauth'= and =qualifier: 'ci-1'=
+  as well, which keeps the test's point (the handle is carried as the server
+  sent it).
