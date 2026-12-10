@@ -944,6 +944,10 @@ Configuration keys:
 - `supervision.report-spool-retention` (duration, default `7d`; scope `host`; no flag) - Age
   after which rehydration removes an undelivered spool of a terminal session (manager
   decision 2026-11-26, not yet seen by the operator)
+- `supervision.retain-one-off-keys` (boolean, default `true`; scope `host`; no flag) - The permit
+  to hold a launch's one-off provider key in the vault for recovery; admin-pinnable (operator
+  decision 2026-12-10; Agent-Session-Supervision.md §3.1 rule 3). Not yet read by any crate
+  (M4 deliverable 10)
 
 Tests of the `host` keys: `runner_settings::tests` (defaults, each key, `ah config set` strings,
 bounds, the flag round trip) and `ah-cli` `daemon::supervision_settings::tests`. Not a key: the
