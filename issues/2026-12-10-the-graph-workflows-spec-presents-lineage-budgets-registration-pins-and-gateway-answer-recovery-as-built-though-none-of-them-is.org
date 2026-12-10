@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: provisional
+  :status: resolved -- specs/Graph-Workflows.md carries a "☐ Not built" note saying what the code does today, linking GW13, GW14 or GW15, in each passage that states lineage budgets, whole-registration pins or gateway-answer recovery
   :recorded: 2026-12-10
   :observed_in: agent-harbor agents @ 180492580f (spec-vs-implementation audit, code reading; not run)
   :area: specs/Graph-Workflows.md (status markers of § Shared operation API, § Operation executions on an organization's executor, § Workflow runs); code in crates/ah-rest-server/src/handlers/workflow_runs.rs (=start_workflow_run=), crates/ah-rest-server/src/operation_registry.rs (=RegisteredWorkflowCommand::pin=, =operation_program_feature=), crates/ah-rest-server/src/operation_effects.rs (=send=)

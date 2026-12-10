@@ -158,7 +158,10 @@ const result = await sdk.waitOperation(operation);
   program digest, interpreter, fixed arguments, input/output schemas,
   `idempotent` and `timeoutSeconds` — is pinned when the operation is created
   (`OperationRecord.pinned`), and a registration changed since in any of these
-  is `asset_unavailable` at execution. Both run as EXECUTION sessions of the
+  is `asset_unavailable` at execution. ☐ Not built: today the pin is the
+  program file's digest alone, so only a changed program is `asset_unavailable`
+  ([GW14](../milestones/2026-10-06-Graph-Workflows-and-Triggers.milestones.org)).
+  Both run as EXECUTION sessions of the
   task (server-owned `sdk.execution` label, roles `script`/`workflow` that no
   SDK route can mint, no model-token reservation), admitted through
   `create_sub_session` like any sub-session and claimed by the task executor
@@ -206,7 +209,12 @@ const result = await sdk.waitOperation(operation);
   `effect_performed` receipt; any other answer is `execution_failed`, never
   retried, except `502`, `503` and `504`, which are a gateway's or proxy's
   and do not show whether the receiver acted, so they are a lost answer; a
-  request that never connected is `dispatch_failed`. An effect whose answer
+  request that never connected is `dispatch_failed`. ☐ Not built: today a
+  task integration's `502`, `503` or `504` answer is `execution_failed` like
+  any other non-`2xx` answer; only a connector proposal recovers it as a lost
+  answer
+  ([GW15](../milestones/2026-10-06-Graph-Workflows-and-Triggers.milestones.org)).
+  An effect whose answer
   was lost — the sender timed out, stopped holding the claim, or got a
   gateway answer — is recovered only as the registration declares: re-sent
   under the same key to an idempotent receiver, or looked up through a
@@ -436,7 +444,11 @@ the same containment, lease and ambiguity rules as a server's own executor.
   interpreters on the `PATH` its executions run with (`interpreters`, GW4;
   `[operations] execution-path` of its `operations-config`, else its own
   `PATH`): a `script` execution is placed only on an executor listing its
-  pinned interpreter. An executor that does
+  pinned interpreter. ☐ Not built: today `workflowCommands` carries no fixed
+  arguments, and each `workflowPins` entry pins the program file's digest
+  alone
+  ([GW14](../milestones/2026-10-06-Graph-Workflows-and-Triggers.milestones.org)).
+  An executor that does
   not advertise the feature is never handed an execution: placement requires
   it, so a fleet mixing old and new executors places executions only on the
   new ones. `GET /sdk` offers `script` and `workflow` for a task only while
@@ -459,7 +471,10 @@ the same containment, lease and ambiguity rules as a server's own executor.
   on, else from another executor of the fleet that registers it. A command no
   reachable executor registers is `not_registered`, and the operation's
   execution is placed only on an executor whose `workflowPins` contains
-  exactly the pinned `<name>@<registration digest>`.
+  exactly the pinned `<name>@<registration digest>`. ☐ Not built: today the
+  pin, and the `workflowPins` entry that placement matches, hold the program
+  file's digest alone
+  ([GW14](../milestones/2026-10-06-Graph-Workflows-and-Triggers.milestones.org)).
 - **The command.** Placement records an `ExecuteOperation` command for the
   chosen executor ([Executor Enrollment §6.3](Executor-Enrollment.md#executeoperation--canceloperation-server--executor)):
   the session, task, operation id, key and attempt, the program — a script's
@@ -833,6 +848,10 @@ and every step signed for the run's organization).
   canonical JSON (re-verified against its digest on every read) and its asset
   bundle; a `workflow` node and a command gate run the registered command at
   the registration digest they pin (GW14); drafts and migration are GW11.
+  ☐ Not built: today a `workflow` node pins the program file's digest alone,
+  and a gate is pinned only when its operation is created, as the body
+  completes
+  ([GW14](../milestones/2026-10-06-Graph-Workflows-and-Triggers.milestones.org)).
 - Parallelism does not imply filesystem independence. Require isolation or
   declared serial/resource constraints for conflicting writes.
   [status:implemented] (GW4): two nodes that run in the task's workspace and
@@ -928,12 +947,18 @@ of these:
   programs;
 - every `workflow` node invokes a registered workflow command AT the revision
   it pins — the command's registration digest (`sha256:…`) — else
-  `asset_unavailable` (or `not_registered`); a registry revision of a graph is
-  resolved through the registry (GW7);
+  `asset_unavailable` (or `not_registered`); ☐ not built: today that revision
+  is the program file's digest alone
+  ([GW14](../milestones/2026-10-06-Graph-Workflows-and-Triggers.milestones.org));
+  a registry revision of a graph is resolved through the registry (GW7);
 - a `commandGate` other than the built-in `review` names a registered workflow
   command (`not_registered`), and its registration digest is pinned on the run
   at admission: the gate operation created when the body completes runs that
   pin, so the gate that judges a run is the one it was admitted with;
+  ☐ not built: today admission checks that the gate is registered without
+  pinning it, and the gate operation runs whatever is registered under its
+  name when the body completes
+  ([GW14](../milestones/2026-10-06-Graph-Workflows-and-Triggers.milestones.org));
 - workspace isolation of nodes that may run at once (above);
 - the input satisfies the definition's `inputSchema`;
 - the **nested-workflow path**, derived from the AUTHENTICATED ORIGINATOR of
@@ -970,7 +995,10 @@ of these:
   may run another writer is refused (`policy_violation`) unless that
   ancestor is serial or the writers are isolated. Cancelling a run cancels
   every run its executions started, and a run frozen by `budget_exhausted`
-  freezes its descendants.
+  freezes its descendants. ☐ Not built: today each run's limits, budgets and
+  workspace isolation are checked against that run alone, and cancelling or
+  freezing it leaves the runs its executions started running
+  ([GW13](../milestones/2026-10-06-Graph-Workflows-and-Triggers.milestones.org)).
 - **what an execution's token can do.** It is scoped to the task and carries
   the role its operation was created under — the run's starter's for a run's
   node, the creating caller's otherwise — so it acts with no more authority
