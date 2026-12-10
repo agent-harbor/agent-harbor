@@ -1,0 +1,54 @@
+#+TITLE: The Claude Code session writer drops thinking blocks that the forking spec says it writes
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 0abed1535a29 (spec-vs-implementation audit, code reading; not run)
+  :area: =specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md= (§ the Claude Code writer's entry list); =ClaudeCodeSessionWriter::generate_session_file= in =crates/ah-agents/src/claude_code/session_writer.rs=
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-3p-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The spec's Claude Code writer emits "a thinking block for an
+  =AgentMessage= with =is_thinking=". The writer at 0abed1535a29 skips
+  every =AgentMessage { is_thinking: true }= ("Skip thinking messages for
+  session reconstruction (they are typically not stored in session
+  files)"), and declares it: =ClaudeCodeSessionWriter::HISTORY_LOSSES=
+  lists =WriterLoss::Thinking=.
+
+  The skip is deliberate, so this is a spec that says the opposite of a
+  recorded trade-off, not an accident. Claude Code itself does store
+  thinking blocks (with signatures) in its session JSONL, so the comment's
+  reason is also doubtful; the 3p-a audit's claim on
+  =Claude-Code-Recording-Notes.md= notes that the watcher now emits
+  =is_thinking: true=.
+
+* Expected
+
+  The spec and the code agree. Either the writer emits the thinking block
+  (if a resumed Claude Code accepts unsigned or re-signed thinking), or the
+  spec lists thinking among the writer's declared losses and says why.
+
+* Evidence
+
+  Inferred from reading at 0abed1535a29 (re-checked at 70a2eb2caeb7); nothing was run.
+
+  - =grep -n 'thinking' specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md=
+  - =grep -n -B2 -A8 'is_thinking' crates/ah-agents/src/claude_code/session_writer.rs=
+
+  Severity: low (a declared fidelity loss; the spec misdescribes it).
+
+* Related
+
+  - Audit ledger =docs/audits/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: =generate_session_file= over a timeline with an
+  =AgentMessage { is_thinking: true }= and assert a ="thinking"= content
+  block is present (it is absent today).

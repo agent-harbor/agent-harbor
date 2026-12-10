@@ -1,0 +1,82 @@
+#+TITLE: =POST /api/onboard/select-tools= without a multiplexer writes =multiplexer = ""= and is refused with 409 when an administrator pinned the multiplexer, so a GUI user there cannot pass Agent Setup
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f0
+  :area: crates/ah-rest-server/src/handlers/onboard.rs (=select_tools=, =select_tools_refusal=), crates/ah-core/src/onboard/config.rs (=persist_selections_at=, =enforced_selection_keys=)
+  :spec: specs/User-Onboarding.md § Configuration File Format (=multiplexer=), § Admin-enforced (pinned) values, § REST API (=POST /api/onboard/select-tools=)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The Desktop App's Agent Setup step saves its selection with
+  =POST /api/onboard/select-tools=, passing the multiplexer only when the saved
+  configuration already named one (=selectedMultiplexer=,
+  =electron-app/src/main/onboarding-wizard/wizard-state.ts:304=; a fresh GUI
+  user sends none). The handler turns a missing multiplexer into an empty string
+  (=crates/ah-rest-server/src/handlers/onboard.rs:781-785@3ea0520f0=):
+
+  #+begin_example
+  let selections = UserSelections {
+      multiplexer: req.multiplexer.unwrap_or_default(),
+      agents: req.agents,
+  };
+  #+end_example
+
+  Two things follow:
+  1. =select_tools_refusal= checks both selection keys against the pins whatever
+     the request carried (=onboard.rs:793-794,810-820=, through
+     =enforced_selection_keys=, =crates/ah-core/src/onboard/config.rs:228-233@3ea0520f0=).
+     When an administrator pinned =multiplexer= below the user scope, every
+     select-tools call is refused with 409 "Cannot save 'multiplexer' in user
+     scope ...", including one that names no multiplexer. The GUI shows the
+     error and stays on Agent Setup
+     (=electron-app/src/renderer/onboarding/agent-setup-screen.tsx:126-135=), so
+     that user cannot finish the wizard.
+  2. With no pin, =persist_selections_at= writes =general.multiplexer = ""=
+     (=config.rs:306,319-325@3ea0520f0=). An empty string is no multiplexer
+     anyone can choose; the TUI reads it as "auto" (it does not parse), and a
+     later =ah onboard= finds no previous choice to pre-select.
+
+* Expected
+
+  =specs/User-Onboarding.md:2745@3ea0520f0=: "=multiplexer=: String (="tmux"=,
+  ="zellij"=, ="screen"=) or null for GUI users"; the select-tools example
+  sends ="multiplexer": "tmux", // null for GUI-only users=
+  (=specs/User-Onboarding.md:575=). TOML has no null, so "null" means the key is
+  left alone.
+
+  =specs/User-Onboarding.md:1284-1287@3ea0520f0=: "=POST /api/onboard/select-tools=
+  refuses a pinned selection with =409 Conflict=". A request that makes no
+  multiplexer selection makes no pinned selection.
+
+* Evidence
+
+  Found by reading code at 3ea0520f0; nothing was run.
+
+  - Code read: =select_tools=, =select_tools_refusal=, =enforced_selection_keys=,
+    =persist_selections_at=, the GUI's =wizard:save-agents= and Agent Setup.
+  - Inferred from code, not measured.
+
+* Related
+
+  - issues/2026-12-10-the-desktop-app-never-re-offers-a-wizard-abandoned-after-its-agent-step.org (the same mid-wizard save)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Reproduction: with a system configuration holding =enforced = ["multiplexer"]=
+  (and a multiplexer value), post ={"agents": ["codex"]}= to
+  =/api/onboard/select-tools=: 409. Without the pin, the same request leaves
+  =multiplexer = ""= under =[general]= in =config.toml=.
+
+  Test idea: extend =select_tools_refuses_a_pinned_selection_with_conflict=
+  (=onboard.rs:1142=) with a request that has no multiplexer under a
+  multiplexer pin (accepted, only =agents= written), and assert that a request
+  with no multiplexer leaves =general.multiplexer= untouched.

@@ -1,0 +1,42 @@
+#+TITLE: The approved build-tool monitor blessing (=REPRO_MONITOR_BLESSED_DAEMON=) is not implemented on =agents=, though the spec describes it as shipped with tests
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a29
+  :area: crates/ah-command-trace-proto (monitor_blessing), crates/stackable-hooks (latched_env), crates/ah-core/src/session_shim_environment.rs, crates/ah-recorder (PTY spawn), every shim launcher
+  :kind: gap
+  :severity: medium
+  :source: audit-ah-top-2, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  No source on =agents= sets or reads =REPRO_MONITOR_BLESSED_DAEMON= or =AH_CMDTRACE_MONITOR_BLESSING_WITHHELD=: =rg -l 'REPRO_MONITOR_BLESSED_DAEMON|monitor_blessing'= over the checkout matches only =specs/Command-Execution-Tracing.md=, =specs/Stackable-Hooks-Coordination-ABI.md= and one issue. =crates/ah-command-trace-proto/src/= has no =monitor_blessing= module (files: agent_launch, command_relay, command_selection, exec_veto, lib, messages, shim_artifact, windows_command_line). =stackable-hooks= has no =latched_env= module. =remove_session_shim_environment= (=crates/ah-core/src/session_shim_environment.rs:80@0abed1535a29=) removes the trace variables but sets no withheld marker. None of the named tests or files exist: =monitor_blessing::tests::*=, =latched_env::tests::*=, =crates/ah-command-trace-e2e-tests/tests/monitor_blessing.rs=, =crates/ah-recorder/tests/pty_monitor_blessing.rs=, =crates/sandbox-core/tests/monitor_blessing_e2e.rs=, =drop_privs_exec_blessing.rs=, =PtyRecorderConfig::blessing_known_libraries=, =monitor_blessing::SHIM_PATH_ENVS= / =WITHHELD_ENV=.
+  =issues/2026-11-08-the-command-trace-shim-follows-a-process-started-without-the-session-environment.org:143@0abed1535a29= says the work is on branch =rq-ahsbx/monitor-blessed-daemon-v2= "(pending landing)".
+
+  Severity: an approved [status:approved] requirement set "by default in every
+  launch" is absent; reprobuild users get the shim's connection counted as
+  command input (cache misses), and the spec misstates what ships.
+
+* Expected
+
+  =specs/Command-Execution-Tracing.md:334@0abed1535a29= § "Build-tool monitors beside the shim" =[status:approved]= (approved 2026-12-04, re-injection confirmed 2026-12-06): "Every launcher that gives a process the command-trace shim also gives it: REPRO_MONITOR_BLESSED_DAEMON=endpoint=unix:<…>;client=<…>" (line 385), built only by =ah_command_trace_proto::monitor_blessing::value= / =decide=, withheld with =AH_CMDTRACE_MONITOR_BLESSING_WITHHELD=1=, declared overridable in =latched_env=, with the tests listed at lines 512-546. The section is written in the present tense as implemented ("Amended … during implementation").
+
+* Evidence
+
+  Found by reading code at 0abed1535a29; nothing was run. Re-checked unchanged
+  at 3ea0520f0533.
+
+  rg over crates/, tests/, scripts/ for each symbol and test name in lines 434-546 of the spec: zero hits. Not run.
+
+* Related
+
+  specs/Stackable-Hooks-Coordination-ABI.md § Interaction with build-tool monitors (line 642); issues/2026-11-08-the-command-trace-shim-follows-a-process-started-without-the-session-environment.org. Either land the branch or mark the spec section as not yet on =agents=.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Reproduction: in a traced session, =sh -c 'printenv REPRO_MONITOR_BLESSED_DAEMON'= prints nothing (spec's own e2e =monitor_blessing.rs= asserts it prints the launch's value).

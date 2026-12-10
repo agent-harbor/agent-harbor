@@ -1,0 +1,67 @@
+#+TITLE: The fleet manager's economics guide tells it to run ah fleet commands that do not exist
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: ah-lib/guides/Fleet-Economics-For-Managers.md; crates/ah-cli/src/fleet (enrollment only); crates/ah-fleet-balance/src/balance.rs (=operator_block=)
+  :spec: specs/Fleet-Balance/Fleet-Balance.md § Objective and the end state (the ah-lib guide); specs/CLI/fleet.md (status)
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-fb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =ah-lib/guides/Fleet-Economics-For-Managers.md= lines 83-90 tell the fleet
+  manager to read the server with =ah fleet balance=, =ah fleet balance
+  --history 30d=, =ah fleet remedy list=, =ah fleet remedy show <ID>=, =ah fleet
+  economics --period 90d= and =ah fleet away --span 7d=, and lines 73-79 say
+  "The server reports this as =near-practical-limit=". None of those commands
+  exists: =crates/ah-cli/src/fleet/= is daemon enrollment only, and
+  CLI/fleet.md says "☐ Proposed, 2026-11-09. Nothing here is implemented". The
+  snapshot never carries =operator.near_limit= (=operator_block= sets it to
+  =None=). The one surface that does exist, =GET /api/v1/fleet/balance= with
+  =?detail=accounts,executors= (and =GET /api/v1/fleet/events=), is not named,
+  so a manager following the guide runs commands the binary refuses and does
+  not learn where the balance is.
+
+* Expected
+
+  Fleet-Balance.md lines 66-69: the guide is "the agent-facing summary" of the
+  suite; "where the guide and a spec differ, the spec governs and the guide is
+  corrected". CLI/fleet.md marks the commands proposed, so the guide marks
+  them planned too and says what to read meanwhile (the REST snapshot), and
+  does not promise =near-practical-limit= until FBAL-M4 computes it.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - =ah-lib/guides/Fleet-Economics-For-Managers.md=: lines 73-79 (the end state), 83-90 (the commands), 94-100 (decisions read from them)
+  - =specs/Fleet-Balance/Fleet-Balance.md=: lines 66-69
+  - =specs/CLI/fleet.md=: lines 7-10 (status)
+  - =crates/ah-cli/src/fleet/mod.rs=: lines 1-10 (the module is Fleet Connect enrollment)
+  - =crates/ah-fleet-balance/src/balance.rs=: line 663 (=near_limit: None=)
+  - =crates/ah-rest-server/src/server.rs=: lines 3991-3992 (the routes that exist)
+
+* Related
+
+  None found (searched issues/ for Fleet-Economics-For-Managers, ah fleet balance, ah fleet remedy, ah fleet economics).
+  =ah-lib/guides/Away-Hours-Work.md= (lines 24-26) and =ah-lib/guides/Issue-Hunting-Triggers.md=
+  (lines 22-23) also prescribe =ah fleet away=, =ah fleet hunt list= and =ah fleet balance --history=.
+  They are not part of this issue: each opens "You are reading this because" the =operator.away_work=
+  or =backlog.hunt= remedy or the =fleet.backlog_low= alert sent the manager there, and none of those
+  is built yet (FBAL-M4, FBAL-M7). This guide is the suite's general agent-facing summary.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A check over =ah-lib/guides/*.md=, in the manner of
+  =crates/ah-cli/tests/cli_doc_flag_parity.rs=: every =ah …= command line in a
+  fenced block either succeeds with =--help= or is marked planned. Today the
+  six =ah fleet= lines of this guide fail it. Negative control: a guide line
+  naming an existing command (=ah executor list=) passes.

@@ -1,0 +1,57 @@
+#+TITLE: An AntiGravity snapshot fork is written under the parent's conversation id, and over any file already there
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 0abed1535a29 (spec-vs-implementation audit, code reading; not run)
+  :area: =specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md= (§ Event Collection Strategies, reconstruction steps 3-4); =fork_session_metadata= and =SessionForker::fork_session= in =crates/ah-core/src/session_forker.rs=
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-3p-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Step 3: "Allocate the fork's identity first: a new session id … Everything
+  the writer emits names the fork, never the parent." Step 4: "The file is
+  new … it is never written over an existing session file, the parent's
+  included."
+
+  At 0abed1535a29, =fork_session_metadata= returns =None= for
+  =AgentType::AntiGravity= ("write it with the recorded session's own"), and
+  =fork_session= passes no fork id for it, so the session path's
+  =fork_session_id.unwrap_or(session_metadata.session_id)= is the parent's
+  conversation id: =.gemini/antigravity-cli/brain/<parent-id>/.system_generated/logs/transcript_full.jsonl=.
+  The snapshot path then writes with =std::fs::write=, which overwrites; the
+  in-place path uses =create_new=.
+
+  AntiGravity restores by replay, and =agy= resumes from its own
+  =conversations/<id>.db=, so the effect is on AH's readers: the fork's
+  transcript is filed as the parent's conversation, and a branch that
+  contains the parent's transcript has it replaced.
+
+* Expected
+
+  Steps 3 and 4 as written: a fresh conversation id for the fork, and a
+  =create_new= write (as the in-place path does).
+
+* Evidence
+
+  Inferred from reading at 0abed1535a29 (re-checked at 70a2eb2caeb7); nothing was run.
+
+  - =grep -n -A25 'AgentType::AntiGravity => {' crates/ah-core/src/session_forker.rs=
+  - =grep -n -A18 'fn fork_session_metadata' crates/ah-core/src/session_forker.rs=
+
+  Severity: low.
+
+* Related
+
+  - Audit ledger =docs/audits/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: fork an AntiGravity timeline from a snapshot and assert the
+  written path's conversation id differs from the parent's, and that a
+  pre-existing file at the parent's path is untouched.

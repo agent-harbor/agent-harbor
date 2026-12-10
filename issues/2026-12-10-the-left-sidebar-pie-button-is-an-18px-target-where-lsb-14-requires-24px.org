@@ -1,0 +1,45 @@
+#+TITLE: The left sidebar's pie button is an 18 px target where LSB-14 requires at least 24 x 24 px
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/components/sidebar/WorkspaceSidebar.tsx= (=ProgressPie=)
+  :spec: =specs/Design-System/WebUI/left-sidebar.md= LSB-14, LSB-45, § 2.3 Rows
+  :severity: medium -- visible deviation from a numbered requirement (the spec itself notes "today ≈ 18 px"; still unchanged)
+  :END:
+
+* Observed
+
+  =ProgressPie= (WorkspaceSidebar.tsx:230-257@0abed1535a) wraps the 10 px =ProgressDot= in a
+  button with =-m-1 ... p-1= (WorkspaceSidebar.tsx:241@0abed1535a):
+
+  : class="relative z-10 -m-1 flex flex-none cursor-pointer items-center justify-center rounded p-1 hover:bg-surface-hover focus-ring"
+
+  4 px padding on each side of a 10 px ring gives an 18 x 18 px hit area. The sub-session count
+  next to it was fixed to 24 px (=SubSessionCount=, =h-6 min-w-6=, WorkspaceSidebar.tsx:272@0abed1535a);
+  the pie was not.
+
+* Expected
+
+  left-sidebar.md:206-208@0abed1535a, LSB-14: "The pie is a button with a ≥ 24 × 24 px hit area
+  (padding around the 10 px ring, not a bigger ring; today ≈ 18 px), a hover tint and a
+  focus-visible ring". LSB-45 (left-sidebar.md:385-386@0abed1535a): "pie, count, tags, dismiss and
+  Retry ≥ 24 × 24 px hit areas". LSB-14 is not a hard gate but §8 lists "A pie or count that is a 16 px target".
+
+* Evidence
+
+  Read of =ProgressPie=; ring size from =ProgressDot= default =size ?? 10=
+  (webui/shared/src/components/task-details/ProgressDot.tsx:142@0abed1535a). Inferred from code reading.
+
+* Reproduction / test idea
+
+  In =workspace-sidebar.test.tsx= or a =Components/WorkspaceSidebar Default= play function: for each
+  =[data-testid=initiative-progress-dot]= / =campaign-progress-dot= / =session-progress-dot=, take
+  =closest('button').getBoundingClientRect()= and assert width and height >= 24. Fix with
+  =p-[7px] -m-[7px]= (or a =::after= hit extension) so the row height stays 32 px.
+
+* Related
+
+  LSB-15 (count, fixed), spec-audit.md "LSB-14, LSB-15" (spec wording only), WUI-HF-7.

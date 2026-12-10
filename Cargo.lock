@@ -1016,6 +1016,7 @@ dependencies = [
  "ah-static-inject",
  "ah-test-paths",
  "ah-test-process-tree",
+ "ah-world-data",
  "anyhow",
  "async-trait",
  "axum 0.7.9",

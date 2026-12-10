@@ -58,6 +58,8 @@
 
 * Confirmation
 
+  Not yet confirmed.
+
   Setup: Linux desktop with =ah-url-handler register= done and no app
   installed (=AH_DESKTOP_APP=none=), a reachable share on a test server. Run
   =xdg-open 'agent-harbor://shared/<id>?st=<t>&host=<origin>'=. Check:

@@ -1,0 +1,51 @@
+#+TITLE: Extensions.md says the monotonic floor was replaced by pins, and also that it still refuses launches
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: specs/Extensions.md, crates/ah-cli/src/agent/extensions_launch.rs
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =specs/Extensions.md:1006-1008, :1062-1063@3f2dea326c= say the floor is
+  now generalized pins and enforcement is not a post-merge clamp; :524-529
+  says a launch refuses a privileged Extension only an untrusted layer
+  enables (the monotonic floor). The code matches :524:
+  =resolve_launch_enablement=
+  (=crates/ah-cli/src/agent/extensions_launch.rs:279-316=) runs
+  =compose_layered_default_with_floor_in= and
+  =clamp_untrusted_enablement_keys= after the merge and bails "refusing to
+  launch".
+
+  Severity: low. The spec contradicts itself.
+
+* Expected
+
+  Edit :1006 and :1062 to match.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only. The line numbers were corrected in the format pass (the
+  record first cited :549-556, :1003-1005 and :1064-1066, which do not
+  hold these passages at 3f2dea326c).
+
+* Related
+
+  - =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, finding EXT-4.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate this: two statements in the project's
+  documents disagree. It is confirmed by an independent reader re-checking
+  the quotes in * Observed against both passages at the current tip, and
+  closed by the edit that makes them agree.

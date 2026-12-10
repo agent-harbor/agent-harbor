@@ -1,0 +1,35 @@
+#+TITLE: dashboard.md still specifies the removed HeroCard, its docked variant and its stories
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =specs/Design-System/WebUI/dashboard.md= (DASH-43, § Surfaces covered, § 9 =components=)
+  :spec: =specs/Design-System/WebUI/dashboard.md= DASH-43, § 9 "components"
+  :severity: low -- spec text and the capture list name a component deleted on 2026-11-24
+  :END:
+
+* Observed
+
+  =HeroCard.tsx= was deleted in 854d849a9d (2026-11-24, "delete the activity timeline's card view ...");
+  the running session's Stop is now the =activity-running= strip at the feed's end
+  (=webui/app/src/components/task-details/ActivityFeed.tsx:1024-1038@0abed1535a=), elapsed and Stop always visible.
+  No docked variant exists. =grep -rln HeroCard webui/app/src/components webui/shared/src/components= finds
+  only =ActivityFeed.tsx= (the VM import).
+
+* Expected
+
+  specs/Design-System/WebUI/dashboard.md:278-281@0abed1535a (DASH-43): "docked variant pinned to the bottom with the popup/elevated surface and a 1 px border"; specs/Design-System/WebUI/dashboard.md:465-466@0abed1535a lists =task-details-herocard--running=, =--docked-running=, ... captures; specs/Design-System/WebUI/dashboard.md:30-32@0abed1535a lists =HeroCard= as a covered surface.
+
+* Evidence
+
+  =git log --diff-filter=D -- 'webui/*HeroCard*'=. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  Spec fix: retarget DASH-43 to the =activity-running= strip (or drop it) and remove the =task-details-herocard--*= captures.
+
+* Related
+
+  activity-feed.md:50, 223, 703 carry the same stale references (activity-feed auditor's area).

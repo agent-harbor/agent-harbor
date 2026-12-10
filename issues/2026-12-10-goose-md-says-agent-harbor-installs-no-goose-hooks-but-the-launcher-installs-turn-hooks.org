@@ -1,0 +1,37 @@
+#+TITLE: Goose.md says Agent Harbor does not install Goose hooks yet, but the launcher installs UserPromptSubmit/Stop turn hooks as a Goose plugin
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (spec-vs-implementation audit ah-3p-b, code reading)
+  :area: =crates/ah-agents/src/notification_capability/tui.rs= (=TurnHookFormat::Goose=, =install_turn_hooks=); =crates/ah-agents/src/goose/mod.rs= (=prepare_launch=)
+  :spec: =specs/3rd-Party-Agents/Goose.md= § Support for custom hooks
+  :severity: low -- stale spec statement; misleads anyone debugging files AH writes into the Goose home
+  :classification: DIFFERS
+  :END:
+
+* Observed
+  The Goose launcher calls =config.apply_turn_hooks(TurnHookFormat::Goose, &mut cmd)=
+  (crates/ah-agents/src/goose/mod.rs:617-622@0abed1535a). For that format,
+  crates/ah-agents/src/notification_capability/tui.rs:198-208@0abed1535a writes
+  =<home>/.agents/plugins/agent-harbor-turns/hooks/hooks.json= with Claude-style
+  =UserPromptSubmit= and =Stop= command hooks (timeout =HOOK_TIMEOUT_SECS= = 5).
+  capability.rs:540-550 registers goose 1.50.1 as =TuiTurnSignal::Install(TurnHookFormat::Goose)=.
+
+* Expected
+  Goose.md:116-117@0abed1535a: "Agent Harbor does not install Goose hooks yet; its Time Travel integration
+  for Goose observes the session externally." (GitHub-Copilot-CLI.md:97, by contrast, documents its
+  =TurnHookFormat::Copilot= hooks.)
+
+* Evidence
+  =rg -n 'TurnHookFormat::Goose' crates/ah-agents/src=; =sed -n 198,208p crates/ah-agents/src/notification_capability/tui.rs=.
+  Inferred from code reading, not executed.
+
+* Reproduction / test idea
+  Update Goose.md § Support for custom hooks to name the turn-boundary plugin
+  (=.agents/plugins/agent-harbor-turns/hooks/hooks.json=, when TUI injection is armed), as Copilot's spec does.
+  Existing coverage of the install: tests in =crates/ah-agents/src/notification_capability/tui.rs= (around :536).
+
+* Related
+  specs/Agent-Notification-Channel (M6 TUI injection); GitHub-Copilot-CLI.md:97.

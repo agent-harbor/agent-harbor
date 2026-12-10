@@ -450,6 +450,24 @@ and destroying it is data loss. `ah health` reports such objects instead, and
 `ah branch rm` or `ah gc zfs-snapshots` removes them on an operator's decision.
 A clone carrying the retained-snapshot lifecycle is never selected either.
 
+**Leases alone never destroy a branch.** The lease-expiry collector
+(`ah gc zfs-snapshots`, which hosts run hourly as root) holds to the same rule:
+an expired lease never selects a branch workspace (an `ephemeral-workspace`
+clone or its origin snapshot) on its own, whatever its age and whatever free
+space the host has. A lease expires whenever its renewer is gone, and a lane
+restored without its branch (2026-12-09, after a power event) left live
+branches with unsaved work behind expired leases; the reaper destroyed them
+the next time the disk fell below its floor. Only an operator's explicit
+`--include-branch-clones` makes them candidates, and even then only those whose
+branch the invoking user's own catalog records as deleted (`ah branch rm` ran):
+the owner's decision, never the absence of a record. Only that user's catalog
+is consulted, read-only; a branch it does not know (another user's) is kept,
+and a run as root, which owns no user's catalog, or one whose catalog cannot be
+read keeps every branch workspace ([CLI/gc.md](CLI/gc.md#ah-gc-zfs-snapshots)).
+A branch record whose ZFS workspace is not there (unmounted, or destroyed
+outside `ah branch rm`) says so in `ah branch list` and `ah branch show`,
+rather than listing the branch as if nothing had happened.
+
 Destruction goes through the privileged snapshots daemon's exact operations
 (which re-check the AH properties under the daemon's mutation fence), so the
 GC works for an unprivileged user wherever `ah branch rm` does. A snapshot whose

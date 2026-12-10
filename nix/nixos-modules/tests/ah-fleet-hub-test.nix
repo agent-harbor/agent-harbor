@@ -215,6 +215,17 @@ pkgs.testers.runNixOSTest {
     with subtest("the REST API requires a key and accepts the named one"):
         hub.fail(f"curl -fsS {REST}/api/v1/executors")
         hub.succeed(f'curl -fsS -H "{KEY_HEADER}" {REST}/api/v1/executors')
+        # The server refuses a named key directory or key file that is not
+        # its user's alone (Self-Hosted-Fleet.md section 3.3), so the hub
+        # having started is itself the check; this names what it accepted.
+        keys_dir = hub.succeed(
+            "stat -c '%U %a' /run/agent-harbor-hub/api-keys"
+        ).strip()
+        assert keys_dir == "ah-hub 700", f"named key directory is {keys_dir}"
+        named_key = hub.succeed(
+            "stat -c '%U %a' /run/agent-harbor-hub/api-keys/operator"
+        ).strip()
+        assert named_key == "ah-hub 600", f"named key file is {named_key}"
 
     with subtest("the shared key, a root-owned credential, is accepted"):
         hub.succeed(f'curl -fsS -H "{SHARED_KEY_HEADER}" {REST}/api/v1/executors')

@@ -1,0 +1,68 @@
+#+TITLE: The speech event schema differs from the normalized schema the accessibility-testing spec defines
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: crates/ah-domain-types/src/speech_events.rs (=SpeechEvent=, =SpeechEventKind=), fixtures/computer-use/speech-dispatcher/ah-agent-harbor.py, fixtures/computer-use/speech-provider/ah_speech_provider.m, specs/Computer-Use/Accessibility-Testing.md
+  :spec: specs/Computer-Use/Accessibility-Testing.md § Unified Speech Event Schema
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =SpeechEvent= has =text=, =kind=, =source=, =timestamp= and =seq=. There is no =ssml= and no
+  =metadata= field. =SpeechEventKind= is
+  ={navigation, announcement, alert, read_all, label, state}= (serde =snake_case=). The Linux tap
+  assigns =kind= with a keyword heuristic (=_classify_kind=): a text containing "error" or
+  "warning" is =alert=, one containing "focused", "selected", "checked" or "expanded" is =state=,
+  and one containing "button", "label", "link" or "heading" is =label=. It then serializes those
+  strings. =desktop_sr_get_speech= offers =kind= as a filter over the same six values.
+
+* Expected
+
+  Accessibility-Testing.md § Unified Speech Event Schema: "All platform speech taps emit events
+  conforming to this normalized schema":
+  ={ "timestamp", "text", "kind": "focus|announcement|alert|status|other", "source":
+  "orca|nvda|voiceover", "ssml": "optional", "metadata": {} }=, with =text= mandatory and "the
+  only field used by portable assertions".
+
+  Only =announcement= and =alert= appear in both vocabularies. A consumer that follows the spec
+  and filters on =focus=, =status= or =other= gets nothing. One that reads the implementation's
+  =navigation=, =read_all=, =label= or =state= has no spec for them. =seq=, which the code
+  documents as the ordering key for the Appium concurrency contract, is not in the spec.
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  At agents 3ea0520f:
+  - =specs/Computer-Use/Accessibility-Testing.md=: lines 96-111.
+  - =crates/ah-domain-types/src/speech_events.rs=: lines 14-42.
+  - =fixtures/computer-use/speech-dispatcher/ah-agent-harbor.py=: =_emit_event= (lines 65-77),
+    =_classify_kind= (lines 101-110).
+  - =crates/ah-cli/src/use_cmd/desktop/mcp_tools.rs=: line 436 (=kind= filter values).
+
+* Suggested direction
+
+  Pick one vocabulary. The spec's is coarser and easier to keep portable across Orca, NVDA and
+  VoiceOver. The code's =navigation=, =label= and =state= carry more information, but on Linux
+  they come from a keyword heuristic over the text, not from the screen reader. Add =seq= to the
+  spec, or drop it in favour of =timestamp=, and add the optional =ssml= and =metadata= fields
+  where a tap has them.
+
+* Related
+
+  - =issues/2026-12-10-the-linux-speech-tap-is-a-python-stand-in-that-misreads-the-speech-dispatcher-module-protocol.org=
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A schema test that parses each tap's emitted line (the Linux module's =_emit_event= output and
+  the macOS provider's) and validates it against the spec's schema, with =kind= in
+  ={focus, announcement, alert, status, other}=. Today the Linux module emits =kind: "label"= for
+  "Submit, button" and fails. Negative control: "Saved" (=kind: "announcement"=) validates.

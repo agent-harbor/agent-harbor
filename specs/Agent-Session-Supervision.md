@@ -591,6 +591,38 @@ refuse the launch before any allocation. A supervised direct launch can name
 an account once the request carries `--account`, which §3.2 "The CLI" still
 refuses (milestone M4, deliverable 2).
 
+### SS-17: A native launch fixes and records its native session id before the spawn
+
+_Operator decision 2026-12-09 (milestone M5a, Q2); this text approved by the
+operator on 2026-12-09._ When a supervised session runs a native CLI whose
+selected capability entry declares a launch option that fixes the native
+session id (`DiscoveryMethod::FixedAtLaunch`, section 6), the daemon chooses
+that id itself and records it before anything starts. Rationale: §3 requires
+the obligation to hold the native session identity, and SS-4 requires
+recovery to reuse a proven one; an id that only the lost process knew cannot
+be resumed, and one AH chose and recorded first can. Satisfaction is observed
+in the obligation of a supervised native launch, which names the native
+session id before its launch fence is consumed, and in the argv the agent
+was started with, which passes that same id.
+
+- **Chosen by the daemon.** The daemon generates a fresh random UUID for the
+  launch, in the format the entry's identity accepts.
+- **Recorded before the spawn.** The id is committed as the obligation's
+  native session id (`native_session_id`) before the one-shot launch fence is
+  consumed (§3.1 rule 4, SS-1), so a crash at any later point leaves the id
+  with the recoverable intent.
+- **Passed with the entry's option.** The launch passes the recorded id with
+  the option the entry declares (`claude --session-id <uuid>` for Claude
+  Code). The capsule's arguments are the arguments actually passed, so they
+  name the same id.
+- **Write-once.** A recorded native session id is never replaced. Recording
+  the same value again changes nothing; recording a different value is
+  refused, and the recorded value stays.
+- **No fixed-id option, no recorded-id resume.** An entry that declares no
+  such option is not recoverable by resuming a recorded native id. Learning
+  the id after the launch (from a hook, the native store or an output
+  stream) is not specified here.
+
 ### 3.2 The daemon launches supervised sessions
 
 _Operator decision 2026-11-25._ The operator's words: "It is fine if we rely on
@@ -994,6 +1026,29 @@ sequence:
     session identity and current epoch, persist the new execution identity, and
     only then report the session as live.
 
+**When the supervisor runs.** _Operator decision 2026-12-09 (milestone M5a,
+Q6); this text approved by the operator on 2026-12-09._ Besides its pass at
+startup, the daemon runs a supervisor pass whenever it stores an `ended`
+runner report (§3.3), and a periodic pass every `supervision.reconcile-interval`
+([Configuration.md § `[supervision]` Section](Configuration.md#supervision-section);
+default 30 s, from 5 s to 10 min). The triggers of §10 that start an
+immediate eligible reconciliation are additional to these.
+
+**No snapshot restore after a confirmed local loss.** _Operator decision
+2026-12-09 (milestone M5a, Q4); this text approved by the operator on
+2026-12-09._ Step 8's restore of the last fenced branch snapshot is not
+required when step 6 confirmed the old execution gone through the
+session-cgroup tier (§3.4 rule 3) and the session's workspace is a local
+working copy on the host where that confirmation was made. Recovery then
+resumes on the workspace as it is, with the durable session history.
+Rationale: after that confirmation no process of the old execution exists to
+write to the workspace, so there is no stale write after the fence to
+discard. Any other confirmation tier, and any workspace that is not such a
+local working copy (on another host or inside a VM, for example), still
+restores as step 8 states. Satisfaction is
+observed in a recovery after a session-cgroup confirmation, whose relaunch
+runs on the unchanged workspace with no snapshot selected or restored.
+
 A surviving current-epoch runner may be adopted without launching a process or
 rerunning a prerequisite command. Its readiness is reconciled independently;
 any later replacement remains gated on a current ready proof.
@@ -1138,6 +1193,34 @@ No replacement may run while a previous execution can still mutate shared
 state or produce authoritative output. This is the same epoch fencing plus
 STONITH rule defined by [Task & Branch Resource Management](Task-Resource-Management.md#8-actor-liveness-fencing-and-split-brain-safe-restart).
 
+### SS-18: A relaunched execution is verified as the expected session before it is live
+
+_Operator decision 2026-12-09 (milestone M5a, Q3); this text approved by the
+operator on 2026-12-09._ Step 12's "the recovered actor represents the
+expected session identity and current epoch" is established, for a native
+CLI execution that resumed a recorded native session id (SS-17), by all of
+the following:
+
+- the runner's verified process identity (§3.1 rule 5) is reported at the new
+  execution epoch the recovery claim advanced to;
+- the argv rendered for the relaunch, from the entry recovery selected (SS-8),
+  names the recorded native session id in the entry's resume operation; and
+- where the capability entry declares a hook that reports the agent's own
+  session id, that report, received from the relaunched execution, names the
+  recorded id. Whether an entry declares such a hook is recorded per entry in
+  the capability registry (section 6). Where it declares none, the first two
+  suffice.
+
+Until all that apply hold, the execution identity is not persisted as the
+obligation's and the session is not reported live; a check that fails is a
+failed recovery attempt (SS-19). Rationale: a process at the right epoch
+running the right argv may still have started a fresh native session (for
+example when the native store of the id was missing), and only the agent's
+own report can show that; an entry without such a report gives no stronger
+evidence than its argv. Satisfaction is observed in a relaunch whose hook
+report names another id, which is refused and never reported live, and in
+one whose checks all hold, which is.
+
 ## 5. Recovery classification and continuation input
 
 The supervisor selects one action from durable and substrate evidence.
@@ -1164,6 +1247,14 @@ reboot, maintenance) resumes with the binaries
 selects: the recorded agent executable under `new-sessions`, the current one
 under `eager`. A planned daemon upgrade with a surviving execution changes no
 binary in the runner.
+
+**The OOM row's resource policy is the backoff.** _Operator decision
+2026-12-09 (milestone M5a, Q9); this text approved by the operator on
+2026-12-09._ "Apply resource/backoff policy" in the OOM row means the
+recovery backoff of SS-19 and nothing else: the relaunch keeps the launch
+capsule as recorded, its resource settings included. Giving a relaunch other
+resources (a memory limit, for example) changes the capsule, and needs a
+requirement of its own before any recovery does it.
 
 OOM-specific wording is forbidden without authoritative OOM evidence. A host
 boot change is durable evidence of restart, not of OOM. Planned-maintenance
@@ -1342,6 +1433,14 @@ safe-checkpoint definition are specified once, for upgrades and recoveries
 alike, in
 [Live-Upgrades.md § Session Activity, Checkpoints and Restart Capture](Live-Upgrades.md#session-activity-checkpoints-and-restart-capture)
 (LU-AREQ8, LU-AREQ9).
+
+**Known gap: no restart capture yet.** _Operator decision 2026-12-09
+(milestone M5a, Q8); this text approved by the operator on 2026-12-09._ No
+producer of the capture exists until Live-Upgrades' capture (LU-AREQ8) is
+implemented. Until then recovery passes no restart capture to the recovery
+decision (`decide_recovery`), so no capture forces an instruction or adds a
+summary to one. The requirement above is unchanged: it is unmet until the
+capture exists, and every recovery then passes it.
 
 ### SS-10: A recovery instruction is a typed, versioned, system-attributed record
 
@@ -1607,6 +1706,8 @@ Resume support is a property of the exact agent integration and version, not a
 timeless Boolean on an agent enum. A versioned `RecoveryCapability` defines:
 
 - durable identity kind and discovery method;
+- whether a hook of the agent reports its own session id, which recovery
+  verification checks (SS-18);
 - native-state export/import or provider-query method;
 - resume, attach, and request-status operations;
 - `WakeBehavior`: `AttachOnly`, `NativeAutoContinue`,
@@ -2709,6 +2810,42 @@ AH exposes, without secrets:
 - current attempt, next retry, blocking reason, and message disposition; and
 - an append-only timeline of claim, fence, stop, restore, attach/launch,
   instruction, adoption, completion, and terminal actions.
+
+### SS-19: Automatic recovery attempts are limited per session and backed off
+
+_Operator decision 2026-12-09 (milestone M5a, Q5); this text approved by the
+operator on 2026-12-09._ The bounded exponential backoff with jitter above
+has these numbers, each a `host` configuration key of
+[Configuration.md § `[supervision]` Section](Configuration.md#supervision-section):
+
+- **Attempt limit.** A session makes at most
+  `supervision.recovery-max-attempts` automatic recovery attempts in a row
+  (default 3).
+- **Delay.** After the n-th failed attempt in a row, the next attempt is
+  scheduled no earlier than a delay drawn uniformly from zero to
+  min(`supervision.recovery-backoff-max`,
+  `supervision.recovery-backoff-initial` × 2^(n−1)): doubling from the
+  initial delay (default 5 s), capped at the maximum (default 5 min), with
+  full jitter
+  ([Exponential Backoff And Jitter](https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/)).
+  The scheduled time is the decision's `backoff_not_before_ms`.
+- **Failed attempt.** An attempt fails when its launch fails, when its
+  relaunched execution is not verified as the expected session (SS-18), or
+  when that execution is lost again before the count resets.
+- **Reset.** The count returns to zero once a recovered execution has stayed
+  live for `supervision.recovery-backoff-max`. It counts attempts for the
+  backoff only: the recovery generation (SS-12) never resets.
+- **Exhaustion.** When an attempt fails and no attempt remains, the
+  supervisor records `recovery_blocked` with the cause of the failure and
+  `automatic_attempts_exhausted` set, and schedules no further automatic
+  attempt. The obligation stays open and non-terminal (SS-3).
+
+Rationale: a session whose recovery keeps failing, for example one that
+exhausts its memory again on every resume, must not relaunch in a tight
+loop, and it must not close either: SS-3 makes an exhausted budget a visible
+block, not an end. Satisfaction is observed in the scheduled times of
+successive failed attempts, which stay within the bounds above, and in the
+block recorded after the last attempt with the obligation still open.
 
 ### 10.1 Canonical product events
 

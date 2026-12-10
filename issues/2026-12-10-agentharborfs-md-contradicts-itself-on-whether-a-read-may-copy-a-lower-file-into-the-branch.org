@@ -1,0 +1,88 @@
+#+TITLE: AgentHarborFS.md contradicts itself on whether reading a lower file may copy it into the branch, and the non-branch open path copies it up too
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =specs/AgentHarborFS/AgentHarborFS.md=; =crates/agentharborfs-core/src/vfs.rs= (=FsCore::open=, =copy_up_from_lower_in_branch=); callers =crates/agentharborfs-fuse-host/src/adapter.rs= (=branch_open=), =crates/agentharborfs-ffi/src/c_api.rs= (=af_open=)
+  :spec: =specs/AgentHarborFS/AgentHarborFS.md= (§ Branch Isolation Guarantees vs § Key Capabilities "KBP Read path", § Overlay & Pass-through, § Functional Requirements); =AgentHarborFS-Core-Testing.md= (T1, U7)
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - The overview spec gives two rules for a read of a file the branch has
+    not changed:
+    - =specs/AgentHarborFS/AgentHarborFS.md:130@3ea0520f05= (Branch Isolation
+      Guarantees, "default lazy mode"): "Once a file is read or written in a
+      branch, subsequent accesses use the branched copy." So a read
+      materializes a branch copy that later lower changes no longer reach.
+    - =:62=: "If a path has *no upper entry*, the adapter opens a *read-only
+      lower handle* ... (no branch state is created by reads)". =:112=:
+      "The adapter must not materialize an upper object for pure reads."
+      =:131=: "No branch state is created by reads alone." =:257=: "Reads
+      *must* be serviced from the lower layer until copy-up is required."
+      T1 and U7 (=AgentHarborFS-Core-Testing.md:12=, =:109-113=) test the
+      second rule.
+  - The code implements the first rule. The companion issue records this
+    for =open_in_branch=. The non-branch =FsCore::open=, which the FUSE
+    adapter uses for paths outside =/branches/<id>/= (=adapter.rs:973-978=)
+    and =af_open= uses for non-branch paths (=c_api.rs:1325-1331=), does the
+    same:
+
+    #+begin_example
+    vfs.rs:9234-9244@3ea0520f05
+      Err(FsError::NotFound) => {
+          // No upper entry — check lower filesystem in overlay mode.
+          if self.lower_visible(pid, path) { ... if lower_fs.stat(path).is_ok() {
+              self.copy_up_from_lower(pid, path)?;
+              return self.open(pid, path, opts);
+    #+end_example
+
+    It also ignores =opts.write=.
+  - Without a reflink, that copy reads the whole lower file into memory
+    before writing it to the backstore (=read_to_end= into a =Vec=,
+    =vfs.rs:2973-2984=). A read-only open of a multi-gigabyte workspace file
+    therefore allocates its full size in the host process. AgentHarborFS.md's
+    case for KBP is exactly that the adapter must not hold file contents in
+    heap memory (=:310=).
+
+  Severity: a contradiction in the overview spec that decides which way the
+  companion copy-up-on-read defect gets fixed, plus one open path the companion
+  issue does not list.
+
+* Expected
+
+  One rule. Lines 62/112/131/257, Core.md:28-31 and T1/U7 agree that reads
+  pass through. If that is the intent, line 130 should say a branch
+  "uses its own copy once the file is *written*". The streamed copy-up
+  then also matters for writes.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  - Interpose FD forwarding is the deliberate exception (eager upperization
+    on any open, AgentHarborFS-Core.md:55-60, 106-116). See the Unix ladder
+    draft for its own memory and bound problems.
+
+* Related
+
+  - Complements issues/2026-12-10-a-read-only-open-of-a-lower-only-file-through-a-branch-copies-it-up-into-the-branch-and-re-owns-it-to-the-reader.org.
+    That issue covers =open_in_branch=, the re-owning and the FsKit-Adapter.md
+    wording. This one adds the AgentHarborFS.md self-contradiction, the
+    non-branch =FsCore::open= path and the in-memory copy. Fix them
+    together.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Doc: the sentences at =AgentHarborFS.md:130= and =:131= cannot both hold;
+  =rg -n "Once a file is read or written" specs/AgentHarborFS/=.
+  Code: U7 against the non-branch path. An overlay core over a lower =/x=:
+  =open(pid, "/x", read-only)=, read, close. Then =resolve_path(pid, "/x")=
+  must still be =NotFound=. Today it resolves to a copied-up node.

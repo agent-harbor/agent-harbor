@@ -1,0 +1,84 @@
+#+TITLE: REST snapshot content is materialized without modes or mtimes, so manifests describe the server's copy: imported branches and full AHRs lose executable bits, and identical trees get a new =ah1s= id at every capture
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/agentharborfs-core/src/vfs.rs= (=export_node_materialized=); =crates/ah-rest-server/src/agentharborfs_snapshots.rs= (=persist_snapshot_content=, =collect_manifest_entries_inner=, =hash_persisted_metadata=, =copy_dir_all=)
+  :spec: =specs/AgentHarborFS/Cross-Machine-Branch-Sharing.md= (§Snapshot Merkle structure, inode node; §Initial import; §Full — =full-snapshot=; §Prefetch and warm-up)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - Each REST snapshot is persisted by exporting the core snapshot into
+    =storage_root/contents/<id>= (=agentharborfs_snapshots.rs:877-909@3ea0520f05=,
+    =export_snapshot_materialized=). The export writes every file with
+    =File::create(destination)= and every directory with =fs::create_dir_all=, and it
+    never applies the node's mode, owner or times
+    (=crates/agentharborfs-core/src/vfs.rs:6837-6853@3ea0520f05=). On the copy:
+    - files get mode =0666 & ~umask= (no =x= bit);
+    - every mtime is the export time;
+    - the owner is the server's uid/gid.
+  - Manifests read their metadata from that copy: =collect_manifest_entries_inner=
+    takes =mode=, =uid=, =gid= and =mtimeNanos= from =fs::symlink_metadata= of the
+    persisted path (=agentharborfs_snapshots.rs:5067-5072,5110-5119=).
+  - The receiver applies those values:
+    - FUSE imports present =perm = entry.mode & 0o7777= (=4307=).
+    - The static (macOS / no-FUSE) materialization uses =readonly_file_mode(entry.mode)=
+      (=3381-3384=).
+    So an imported script or binary is not executable, including after a
+    =--include-snapshot=full= round trip, which the spec calls the "exact workspace
+    state".
+  - The content id hashes the copy's metadata, including =mtime= and =mtime_nsec=
+    (=hash_persisted_metadata=, =4973-4982=, used by =hash_persisted_snapshot_node=).
+    Two captures of an unchanged workspace therefore get different =ah1s:b3:= ids.
+    BranchFS mutations recopy the tree with =fs::copy= (=copy_dir_all=, =5747-5786=),
+    which keeps permissions but not mtimes, so after any one-file edit every entry's
+    mtime changes.
+  - Prefetch's "top 200 most-recently-modified" list sorts by those export-time
+    mtimes (=3889-3895=).
+
+  Severity: wrong data on the main sharing path. A shared or AHR-carried
+  workspace arrives with every file non-executable and every mtime set to the
+  capture time. The content id is not a function of content, and prefetch's
+  "most recently modified" set is meaningless.
+
+* Expected
+
+  - Spec line 91: the inode node hashes "=kind || mode || uid || gid || mtime ...="
+    of the snapshot's entries, i.e. the workspace's metadata, not that of a server
+    copy.
+  - Lines 66-67: the id is "Stable: any party computing it from the same content
+    arrives at the same string".
+  - Line 283: a full AHR lets the recipient see "the exact workspace state the agent
+    operated in".
+  - Line 229: prefetch takes "the top 200 most-recently-modified files".
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  - The M33 full-AHR test compares file bytes only, so it misses this.
+  - Suggested fix: apply node metadata in =export_node_materialized= (mode always;
+    mtime via =filetime=/=utimensat=; owner where privileged), or take manifest
+    metadata from the core nodes rather than from the copy.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  1. In the source workspace, create =run.sh= with mode 0755. Snapshot, create a
+     branch, and import it on a second daemon (or export with
+     =--include-snapshot=full= and import that).
+  2. Read =mode= from the manifest and run =stat= on the mount. Today both show
+     0644/0444 and the mtime of the capture. Expected: 0755 and the original mtime.
+  3. Take two snapshots of the unchanged workspace a second apart. Today the
+     =contentId= values differ. Expected: they are equal.

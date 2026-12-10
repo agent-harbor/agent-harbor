@@ -65,9 +65,7 @@ use std::cmp::Ordering;
 use serde::{Deserialize, Serialize};
 
 use crate::five_hour_limit::FiveHourLimitState;
-use crate::model::{
-    FIVE_HOURS_SECONDS, RESET_CREDITS_SCOPE, SEVEN_DAYS_SECONDS, WindowKind, WindowStatus,
-};
+use crate::model::{FIVE_HOURS_SECONDS, SEVEN_DAYS_SECONDS, WindowKind, WindowStatus};
 
 /// The floor of the elapsed time the score divides by: one minute. Without
 /// it a request in the first seconds of a window would score near +infinity
@@ -106,7 +104,7 @@ impl PacingWindow<'_> {
     /// Whether this is the banked-reset row (milestone AL27), whose
     /// `reset_at_ms` is the next reset's availability, not a limit reset.
     fn is_reset_credits_row(&self) -> bool {
-        self.kind == WindowKind::Credits && self.scope == RESET_CREDITS_SCOPE
+        crate::model::is_reset_credits_window(self.kind, self.scope)
     }
 }
 
@@ -630,6 +628,7 @@ pub fn provider_member_order(a: &DepletionKey, b: &DepletionKey) -> Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::RESET_CREDITS_SCOPE;
 
     const MINUTE: i64 = 60_000;
     const HOUR: i64 = 60 * MINUTE;

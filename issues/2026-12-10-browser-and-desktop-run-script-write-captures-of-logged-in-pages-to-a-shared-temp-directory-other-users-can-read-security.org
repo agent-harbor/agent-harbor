@@ -1,0 +1,109 @@
+#+TITLE: ah browser and ah desktop run-script write captures of logged-in pages to a shared temp directory other users can read
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ b52caa772a
+  :area: crates/ah-cli/src/browser.rs, crates/ah-cli/src/use_cmd/desktop/script_runner.rs
+  :kind: gap
+  :severity: medium
+  :source: tm-ah-browser, threat-model audit, 2026-12-10
+  :class: security
+  :spec: specs/Browser-Automation/Browser-Command.md § run-script options, docs/Security-Review-Threat-Model.md § Threat Actors
+  :END:
+
+* Observed
+
+  - =ah browser run-script= without =--output-dir= writes its artifacts to a
+    fresh uuid-named directory under =std::env::temp_dir()=
+    (=default_artifact_output_dir=, =crates/ah-cli/src/browser.rs:3113-3118=).
+    That is the default at =:1230= and on the VM path at =:1397=.
+    =materialize_artifacts= (=:3154-3176=) creates the directory with
+    =fs::create_dir_all= and each file with =fs::write=, with no mode, so a
+    typical umask leaves both readable by other users. =ah= sets no umask, and
+    gives a per-user =TMPDIR= only to sandboxed launches.
+  - The artifacts are what the script records from the profile's signed-in
+    pages: =browser.screenshot= images and =browser.artifact= bodies (page
+    text, scraped account data, or whatever a script collects with
+    =browser.cookies()= or =browser.evaluate=).
+  - =ah desktop run-script= defaults to a fixed, predictable directory in the
+    shared temp directory (=RunScriptArgs::output_dir=,
+    =crates/ah-cli/src/use_cmd/desktop/script_runner.rs:26=), which ignores
+    =TMPDIR= on every platform, macOS included. It is created with
+    =create_dir_all= (=:674=), which accepts a directory that already exists
+    whoever owns it, and written by Node's =fs.writeFileSync= (=:414=), which
+    follows symbolic links. So a directory another local user created first
+    stays theirs: they read every desktop screenshot (which shows whatever is
+    on the operator's screen) and control what each write lands on. The
+    directory is not sticky, so =protected_symlinks= does not apply.
+  - The code knows the browser half: the real-site suite re-restricts the
+    same run-script output, "The run-script child wrote the captures with the
+    default umask" (=crates/ah-cli/src/browser_real_sites.rs:1265=, then
+    =restrict_tree=).
+
+  Actor: another local user on a shared Linux host (any platform for the
+  desktop default). Live today for terminal runs. Not affected: in-sandbox
+  runs (private temp directory), the daemon's =internal-run= (which writes no
+  artifacts to disk), and macOS for =ah browser= (per-user =TMPDIR=).
+
+* Expected
+
+  - docs/Security-Review-Threat-Model.md:73-74 names the "unauthenticated
+    local attacker able to … create files/symlinks in a shared workspace, or
+    read permissive artifacts". The same model's objective 2 (:28) says
+    secrets are never "written outside their intended store".
+  - Browser-Command.md:211: the default is "a fresh temp directory whose path
+    is printed". Nothing asks for it to be readable by others. Elsewhere the
+    specs keep captured session material owner-only
+    (specs/Browser-Session-Migration.md:252-260, "0700 / 0600 owner-only").
+  - specs/Credential-Threat-Model.md control 11 ("Display is disclosure")
+    treats screen content as sensitive. Desktop screenshots in a directory
+    another user can own defeat that.
+
+* Evidence
+
+  Found by reading code at b52caa772a; nothing was run.
+
+  Read at b52caa772a; the cited lines are unchanged at the =agents= tip:
+  - crates/ah-cli/src/browser.rs:1230, 1397, 3113-3118, 3154-3176.
+  - crates/ah-cli/src/use_cmd/desktop/script_runner.rs:20-30, 109, 413-414,
+    674; substrate_runner.rs uses the same =RunScriptArgs= default.
+    =crates/ah-cli/src/use_cmd/desktop/webdriver.rs:29= declares the same
+    fixed default for its artifact directory.
+  - crates/ah-cli/src/browser_real_sites.rs:629, 649, 1260-1266.
+  - The desktop session metadata in the same shared temp directory is
+    already filed (see * Related). This issue covers the two artifact
+    directories, which that one does not.
+  - Confirmed by an independent second reader at the same sha.
+
+* Suggested direction
+
+  Create the default output directory as a fresh owner-only directory:
+  =tempfile::Builder= (0700), or a directory under the per-user runtime dir.
+  Write artifacts 0600 with =O_NOFOLLOW= / =create_new=. Make the desktop
+  default per-user and fresh per run, and refuse a pre-existing directory
+  the user does not own. Move =restrict_tree= from the real-site suite into
+  =materialize_artifacts= so every caller gets it.
+
+* Related
+
+  - issues/2026-12-10-desktop-session-metadata-and-guiassert-state-default-to-a-shared-tmp-directory-that-is-used-whoever-created-it-security.org:
+    the desktop session metadata half of the same shared-directory defect.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test (fails today, passes when fixed): on Linux with =TMPDIR= unset and
+  umask 022, run =ah browser run-script= without =--output-dir= on a script
+  that saves one screenshot, and assert the printed directory has no group
+  or other permission bits and the screenshot file is owner-only. Control:
+  the same run with =--output-dir= naming a fresh owner-only directory
+  passes the same assertions.
+
+  For =ah desktop run-script=: in a test, make the default output directory
+  exist beforehand owned by a different uid, run the script without
+  =--output-dir=, and assert the run refuses that directory and writes
+  nothing. Control: with no pre-existing directory the run succeeds and the
+  directory it creates is owner-only.

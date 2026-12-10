@@ -1,0 +1,121 @@
+#+TITLE: Hub Trust endorses an enrollment key the untrusted hub generates, and nothing binds it to the attested boot
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ e7c6710207
+  :area: specs/Hub-Trust.md, specs/Fleet-Balance/Compute-Remedies.md, crates/ah-rest-server/src/enrollment/svid.rs, crates/ah-rest-server/src/handlers/executor_enrollment.rs
+  :kind: design
+  :severity: medium
+  :source: review-review-ah-p4, spec deep review of planned specs, 2026-12-10
+  :spec: specs/Hub-Trust.md § Executor endorsement
+  :class: security
+  :END:
+
+* Observed
+
+  - Hub-Trust § Executor endorsement: =executor_key   SHA-256 of the
+    executor's enrollment public key=; "=credentials.relay= lets vault
+    clients and the LLM proxy seal credentials and leases to
+    =executor_key=."
+  - § Verification by the daemon, step 2: the report's data "binds the
+    nonce and =executor_key=". Step 5: "It lapses when the executor restarts
+    or rotates its key."
+  - Compute-Remedies § Attestation: "The report must bind the verifier's
+    nonce and the executor's enrollment key ... Attestation is repeated on
+    every boot, when the enrollment key rotates".
+  - The enrollment key is the executor's mTLS/SVID key. Today the hub
+    generates it and sends the private half to the executor:
+    =svid.rs= =let leaf_key = KeyPair::generate()=, then
+    =key_pem = leaf_key.serialize_pem()= in the =IssuedSvid=, returned as
+    =key_pem= in the enroll response (=handlers/executor_enrollment.rs=) and
+    again on renewal. Executor-Enrollment.md K3 (planned) moves generation
+    to the executor, but does not require it inside the attested guest or
+    out of storage the host can read.
+  - No other spec seals to an enrollment key. Existing executor sealing is
+    =Vault::seal_projection= "under the UMK, then under a fresh key wrapped
+    only to the executor's X25519 key" (Self-Hosted-Fleet.md § 3.6.5),
+    which requires the executor to be a vault device; PLCS § Executor
+    identity: "the mTLS identity model is still entirely separate from the
+    user's vault keys". Hub-Trust names no sealing public key or algorithm;
+    =executor_key= is a digest.
+  - The endorsement has no boot or instance field, and the parties that
+    release secrets check only key, hub, grant and expiry (§ Executor
+    endorsement, "Who checks"). Re-attestation after a restart is started
+    by the hub's =verify_executor= request (§ Verification step 1), i.e. by
+    the party Hub-Trust distrusts.
+
+  Trigger: the commercial (untrusted) hub boots managed executor E under
+  SEV-SNP; the user's daemon endorses E's key K for 24 h. The hub stops E,
+  boots the same disk without SNP (or another image), reusing K, and sends
+  no =verify_executor=. Vault clients and the LLM proxy see a valid
+  endorsement naming K and seal credentials and leases to K, which the hub
+  already holds (it generated K).
+
+  Built or live: none of this is built. Hub-Trust's status banner reads
+  "Proposed, 2026-11-09. Nothing here is implemented.", and =crates/= has no
+  endorsement type, no =verify_executor= request and no
+  =credentials.relay= grant. What is live is the hub-generated SVID key,
+  which is correct under today's model, where the hub is trusted. The
+  defect is in the design for an untrusted hub, and no credential is
+  sealed to an enrollment key anywhere today.
+
+* Expected
+
+  HTRUST-AREQ2 (stated by the operator on 2026-11-09): under an untrusted
+  hub, "an executor whose attestation no user device has verified receives
+  no session and no credential". Not specified. Proposed: the attestation
+  report binds a sealing key generated inside the guest for that boot and
+  kept in guest memory (or sealed to the measurement); the endorsement
+  names that key and a boot identifier; credentials and leases are sealed
+  to it by a named scheme; a restart without re-attestation is detectable
+  by every releasing party. Make the same change in Compute-Remedies
+  § Attestation. Hub-Trust is Proposed, so the change is for the operator
+  to approve.
+
+* Evidence
+
+  Inferred from reading; nothing was run. Read at agents 6f500b6726,
+  re-read at e7c6710207 (unchanged):
+  - specs/Hub-Trust.md lines 86-100 (the endorsement), 102-104
+    (=credentials.relay=), 106-113 (who checks), 118-136 (verification,
+    lapse on restart).
+  - specs/Fleet-Balance/Compute-Remedies.md lines 147-152.
+  - specs/Self-Hosted-Fleet.md lines 1250-1263; specs/Platform-Login-and-Credential-Sync.md
+    lines 175-178; specs/Executor-Enrollment.md lines 1216-1218 (K3),
+    1528-1534 (ECDSA P-256 renewal proof).
+  - =crates/ah-rest-server/src/enrollment/svid.rs= lines 246-259;
+    =crates/ah-rest-server/src/handlers/executor_enrollment.rs= line 2376
+    (=key_pem= in the enroll response) and line 1763 (in the renewal
+    response).
+  - =git grep -i 'verify_executor\|ExecutorEndorsement\|credentials\.relay'=
+    over =crates/= at e7c6710207: no Hub-Trust code (the only hits are the
+    unrelated =verify_executor_gateway_database=).
+  - An independent checker (separate sub-agent) upheld the finding and
+    strengthened it with the code facts above (the hub generates and ships
+    the key today); it rated it medium because Hub-Trust is Proposed and
+    managed executors are not in production.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. Owner: agent-harbor. Two assertions, each encoding
+  the expected behaviour:
+  1. In the REST server's enrollment tests (=crates/ah-rest-server=), enroll
+     an executor and assert that the enroll response carries no private
+     key (no =key_pem=), i.e. the key an endorsement would bind is not
+     known to the hub (Executor-Enrollment.md K3: "the server never holds
+     or ships a private key"). It fails today: the response carries the
+     =key_pem= the server generated.
+  2. Once the endorsement type exists, a unit test builds an endorsement
+     for key K, simulates a restart (a new boot with the same K and no new
+     report), and asserts that the releasing-party check refuses to seal to
+     K. As specified today it accepts, because the endorsement has no boot
+     field. Control: the same check before the restart accepts.
+  Exact comparison; platform-independent. As a security finding, the
+  test stays out of any publicly readable repository until the fix ships
+  (ah-lib/guides/Provisional-Issues.md § "Where the failing test lives").

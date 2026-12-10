@@ -1,0 +1,40 @@
+#+TITLE: Command-Execution-Tracing claims the recorder deduplicates =CommandStart= by PID/executable; its own Future Work and the code say it does not
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a29
+  :area: crates/ah-command-trace-server/src/lib.rs, crates/ah-agents/src/command_trace_bridge.rs
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-top-2, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The trace server stores every =Request::CommandStart= it receives (=crates/ah-command-trace-server/src/lib.rs:469@0abed1535a29= =command_starts=, :623). No deduplication by PID/executable was found in the server, the =CommandTraceBridge= (=crates/ah-agents/src/command_trace_bridge.rs=, =command_placement.rs=) or =crates/ah-recorder/src/event_fusion.rs= (grep for dedup/duplicate/already).
+
+  Severity: consumers may assume one start per process while parent spawn hooks
+  and self-reports both send one.
+
+* Expected
+
+  =specs/Command-Execution-Tracing.md:569@0abed1535a29= (§ 1 Self-Reporting Shim Initialization): "Self-reporting is idempotent; the recorder deduplicates =CommandStart= messages with identical PID/executable pairs." versus =:1057= (§ Future Work, Command deduplication): "The server currently treats every =CommandStart= as authoritative. Long term we should merge parent- and child-reported metadata".
+
+* Evidence
+
+  Found by reading code at 0abed1535a29; nothing was run. Re-checked unchanged
+  at 3ea0520f0533.
+
+  Read both passages and grepped the consumers. Inferred that no consumer dedups; a consumer-specific keyed map might exist under another name.
+
+* Related
+
+  § 6 Process Identity in =command_id= (pairs by id, not by dedup).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: an e2e in =ah-command-trace-e2e-tests= that =posix_spawn=s a traced child and asserts how many =CommandStart= with that child's =command_id= the server records (one, if § 1 is right).

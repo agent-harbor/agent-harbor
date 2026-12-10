@@ -1,0 +1,40 @@
+#+TITLE: "The Manager is working on it…" is a 12 px italic muted line, not a feed row with the Manager's avatar and a 3-cycle activity mark
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/pages/home/HomePageView.tsx= (=HomePageView=, =home-awaiting-reply=)
+  :spec: =specs/Design-System/WebUI/home.md= HOME-18, § 2.3 Manager conversation
+  :severity: medium -- the spec names the current style ("12 px italic muted") as the failing one; the waiting state has no visual activity cue
+  :END:
+
+* Observed
+
+  HomePageView.tsx:546-553@0abed1535a:
+
+  : <div class="px-3 py-2 text-xs text-muted italic" data-testid="home-awaiting-reply">The Manager is working on it…</div>
+
+  Outside the =ConversationFeed= (a sibling after it), no avatar, no activity mark.
+
+* Expected
+
+  home.md:145-148@0abed1535a, HOME-18: "Awaiting a reply: "The Manager is working on it…" as a feed row with
+  the Manager's avatar and a 3-cycle (not infinite) activity mark (PLB-AREQ9); 12–13 px secondary text,
+  not 12 px italic muted (2.6:1 in dark today)." §8 (home.md:299): "italic muted status lines below 4.5:1".
+
+* Evidence
+
+  Read of the block above. (Dark =--text-muted= is now #8190b5, app.css:270, so the contrast half may pass;
+  the italic muted style, the missing avatar and the missing mark remain.) Inferred from code reading.
+
+* Reproduction / test idea
+
+  Add =pages-home--awaiting-reply= (needed, home.md:332): assert =home-awaiting-reply= is inside the feed
+  (=closest('[data-testid=activity-feed]')= or the feed's row container), contains the Manager avatar,
+  has computed =font-style: normal= and =color= = =--text-secondary=, and its animation iteration count is 3.
+
+* Related
+
+  PLB-AREQ9; activity-feed.md.

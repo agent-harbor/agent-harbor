@@ -1,0 +1,63 @@
+#+TITLE: =ah shell-completion install= for zsh does not ensure =fpath= contains =~/.zsh/completions=, so the installed =_ah= is never loaded
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/completions.rs= (=run_shell_completion=, =default_completion_dir=)
+  :spec: =specs/CLI/completion.md= § "ah shell-completion install", DEFAULT INSTALL LOCATIONS
+  :kind: gap
+  :severity: medium
+  :source: audit-ah-cli-a, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The install arm creates the directory, writes the script and prints its
+  path; nothing else (crates/ah-cli/src/completions.rs:76-95@0abed1535a,
+  =run_shell_completion=):
+
+  #+begin_src rust
+  let dest = dest.clone().unwrap_or_else(|| default_completion_dir(shell));
+  std::fs::create_dir_all(&dest)...;
+  let file = dest.join(completion_filename(shell));
+  ...
+  std::fs::write(&file, buf)...;
+  writeln!(std::io::stdout(), "{}", file.display())...;
+  #+end_src
+
+  For zsh the directory is =~/.zsh/completions= (completions.rs:144,
+  =default_completion_dir=), which is not on zsh's default =fpath=. No code
+  edits =~/.zshrc=, checks =fpath=, or prints the line the user must add.
+
+* Expected
+
+  specs/CLI/completion.md:25@0abed1535a: "zsh: ~/.zsh/completions/\_ah
+  (ensures fpath contains ~/.zsh/completions)". The manual recipe in the same
+  page (completion.md:54-57) appends
+  =fpath=(~/.zsh/completions $fpath); autoload -U compinit && compinit= to
+  =~/.zshrc=, which is the step =install= is documented to take care of.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading, not measured.
+  =grep -rn 'fpath\|zshrc' crates/ah-cli/src= finds only a doc comment
+  (completions.rs:14). The tests in completions.rs check only that a script is
+  generated and that the directory stays inside an isolated home.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  In a fresh =HOME= with an empty =~/.zshrc=: =SHELL=/bin/zsh ah shell-completion install=,
+  then =zsh -ic 'print -l $fpath | grep -c .zsh/completions'= prints 0 and
+  =ah <TAB>= does not complete. A test: run install with zsh into a temp home
+  and assert =.zshrc= gains the =fpath= line (idempotently) — or, if editing
+  the rc file is unwanted, change the spec to say install prints the line to add.

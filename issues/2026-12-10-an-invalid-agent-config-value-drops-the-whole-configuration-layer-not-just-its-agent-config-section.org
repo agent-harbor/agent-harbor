@@ -1,0 +1,81 @@
+#+TITLE: An invalid agent-config value drops the whole configuration layer, not just its agent-config section
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: crates/config-core/src/loader.rs (=parse_layer=, =agent_config_faults=), crates/config-core/src/lib.rs (=load_file_layer=), crates/ah-agents/src/agent_config/mod.rs (=report_resolution_outcomes=), specs/Shared-Agent-Configuration/Session-Settings.md, specs/Shared-Agent-Configuration/README.md
+  :spec: specs/Shared-Agent-Configuration/Session-Settings.md § Session environment; specs/Shared-Agent-Configuration/README.md § Capability facets and the launch report; specs/Configuration.md § A layer that does not load, § [agent-config] Section
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The configuration loader runs =agent_config_faults= (=validate::layer_faults=) inside
+  =parse_layer= together with the schema check, and any fault makes the layer invalid.
+  =load_file_layer= then skips a discovered layer (system, user, workspace file, repository)
+  whole, with a warning on standard error, and refuses a =--config= layer. So one
+  =[agent-config.env] ANTHROPIC_BASE_URL = "…"= in a user's =config.toml= drops every key of
+  that file (its =[sandbox]=, =[credentials]= and the rest) on every =ah= invocation.
+
+  The resolver never receives that layer, so the launch report has no line for it. The
+  resolver's own handling of a faulty section (=resolve_agent_config= skips only the section and
+  records an =AgentConfigFault=, which =report_resolution_outcomes= reports as an =ignored= line
+  "the layer's [agent-config] section was dropped: …") is reached only by layers that do not go
+  through =parse_layer=. The test =sac_m7_launch_refuses_a_launcher_owned_variable= checks
+  standard error (the loader's warning) and not the report.
+
+* Expected
+
+  The pages disagree:
+  - Session-Settings.md § Session environment: "The refusal is a validation fault of the
+    layer, so the layer's =[agent-config]= section is dropped and the launch report names the
+    variable and the launcher."
+  - README § Capability facets and the launch report: a line is =ignored= when it is, among
+    others, "a layer whose section did not validate".
+  - Configuration.md § A layer that does not load: "A configuration layer is
+    *all-or-nothing*: a file that does not parse as TOML, or that does not validate against the
+    configuration schema, contributes nothing"; § =[agent-config]= Section, Validation: "a fault
+    names its key, and the layer is reported as a layer that does not load".
+
+  Not specified which holds. Proposed: keep Configuration.md's all-or-nothing rule, which the
+  loader implements, and state it in Session-Settings.md and README (a section fault drops the
+  layer, and the loader's warning, not the launch report, names it); or, if only the section
+  should go, the loader drops the =[agent-config]= section of a layer whose only faults are in
+  it and the launch report names them, as the SAC pages say.
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  Inferred from reading at agents 3ea0520f; nothing was run.
+  - =specs/Shared-Agent-Configuration/Session-Settings.md=: lines 165-170.
+  - =specs/Shared-Agent-Configuration/README.md=: lines 404-408.
+  - =specs/Configuration.md=: lines 535-543, 556-575, 2250-2253.
+  - =crates/config-core/src/loader.rs=: lines 183-221 (=parse_layer=; =agent_config_faults= at
+    214), 306-320.
+  - =crates/config-core/src/lib.rs=: lines 568-623 (=load_file_layer=: a discovered invalid layer
+    is recorded and skipped, an explicit one refused).
+  - =crates/ah-config-types/src/agent_config/resolve.rs=: lines 647-685 (=resolve_agent_config=:
+    the section-level skip).
+  - =crates/ah-agents/src/agent_config/mod.rs=: lines 424-470 (=report_resolution_outcomes=:
+    the =ignored= line for a dropped section).
+  - =crates/ah-cli/tests/agent_config_sac_m7.rs=: lines 387-411.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. A check over the documents: Session-Settings.md § Session environment and
+  Configuration.md § A layer that does not load agree on what an invalid =[agent-config]= value
+  drops. Against the code, in =crates/config-core/tests/=: load a user file holding
+  =[agent-config.env] ANTHROPIC_BASE_URL = "x"= and an unrelated valid key (=[tui]= or
+  =[general]=) with the lenient policy; today the unrelated key is not in the resolved
+  configuration and a =LayerLoadError= names the user file; under the SAC pages' reading the
+  unrelated key stays and only the section goes. Negative control: the same file without the
+  =env= entry loads whole.

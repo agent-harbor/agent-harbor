@@ -1,0 +1,81 @@
+#+TITLE: An enabled-only entry of an agent-specific keyed map replaces the definition it should restore
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: crates/ah-config-types/src/agent_config/resolve.rs (=Resolver::apply_specific=), crates/ah-agents/src/agent_config/agent_specific.rs (=opencode_formatter=)
+  :spec: specs/Shared-Agent-Configuration/Agent-Specific.md § The agent table (Merge); specs/Shared-Agent-Configuration/README.md § The model
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =Resolver::apply_specific= reads the keyed maps of the agent-specific keys
+  (=agents.opencode.formatters.<name>=, =agents.gemini.model-aliases.<name>=) entry by entry:
+  - an entry that is exactly ={enabled = false}= removes the lower layers' definition from the
+    agent's slot (it is not kept as a disabled definition);
+  - every other entry, ={enabled = true}= alone included, is stored as the entry's whole
+    definition, replacing the lower one; for the security-critical =formatters= it is first
+    consent-gated with ={"enabled":true}= as its text.
+
+  So a higher layer's =enabled = true= (to undo a middle layer's =false=, or written again
+  over a definition) replaces the formatter with ={"enabled": true}=, which =opencode_formatter=
+  renders as =formatter.<name> = {}= in the session's OpenCode configuration: the =command= and
+  =extensions= are gone and the report line says =delivered=. A lone =enabled = true= that no
+  lower definition backs is stored and delivered the same way, not ignored. The validator
+  treats ={enabled}= alone as a toggle (=specific_faults= skips the command check for it), so
+  nothing refuses it. OpenCode's =formatters= record is =supported= (measured on 1.19.5).
+
+* Expected
+
+  Agent-Specific.md § The agent table, Merge: "A keyed map (=formatters.<name>=,
+  =model-aliases.<name>=) follows the named-item rules of README § The model." README § The
+  model: "A table that sets only =enabled= is a *toggle*: it removes the definition a lower
+  layer made (=false=) or restores one a lower toggle removed (=true=). … A toggle
+  =enabled = true= that no lower layer's definition backs is ignored and reported."
+
+  So with a user-layer definition of =formatters.fmt=, a repository layer's =enabled = false=
+  and a =--config= layer's =enabled = true=, the user's definition is delivered; and a lone
+  =enabled = true= is an =ignored= value.
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  Inferred from reading at agents 3ea0520f; nothing was run.
+  - =specs/Shared-Agent-Configuration/Agent-Specific.md=: lines 106-108, 362.
+  - =specs/Shared-Agent-Configuration/README.md=: lines 163-180.
+  - =crates/ah-config-types/src/agent_config/resolve.rs=: lines 1531-1572 (the keyed branch of
+    =apply_specific=; the removal at 1542, the store at 1562), 2119-2216 (=apply_named= and
+    =finish_slot=, the toggle rules the named items follow).
+  - =crates/ah-config-types/src/agent_config/validate.rs=: lines 700-714 (=specific_faults=: an
+    ={enabled}=-only formatter is a toggle).
+  - =crates/ah-agents/src/agent_config/agent_specific.rs=: lines 195-215 (the =Keyed= form),
+    281-295 (=opencode_formatter=: =enabled = true= is dropped, leaving ={}=).
+  - =crates/ah-scenario-format/src/agent_question/config_facet/agent_specific.rs=: the
+    =agents.opencode.formatters= record (=measured_specific=, 1.19.5).
+
+* Suggested direction
+
+  Read the keyed maps through the same =Slot= logic as the named items (definition, replaced
+  definitions, toggle), keeping a disabled definition so a later =enabled = true= restores it,
+  and recording an unbacked =enabled = true= as an =IgnoredValue=.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. A unit test in =crates/ah-config-types/src/agent_config/resolve.rs=: a
+  user layer defining =[agent-config.agents.opencode.formatters.fmt]= with
+  =command = ["fmt", "$FILE"]= and =extensions = [".x"]=, a =repo= layer with only
+  =enabled = false= and a =cli-config= layer with only =enabled = true=. Assert that the
+  resolved =agents["opencode"].specific["formatters.fmt"]= is the user's definition (today it is
+  ={"enabled": true}=), and that a lone =enabled = true= with no definition below yields an
+  =IgnoredValue= and no entry. Negative control: =enabled = false= alone over the definition
+  removes it (it does today).

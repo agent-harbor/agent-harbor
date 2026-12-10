@@ -1,0 +1,52 @@
+#+TITLE: ETS-AREQ2 (brand-tinted) and FST-B-43 (text 9%, accent 14% when shown) give the style box different tints
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: specs/Executive-Turn-Summary.md, specs/Design-System/WebUI/activity-feed-gui.md, webui/app/src/components/task-details/gui-style-control.css
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  ETS-AREQ2 (=specs/Executive-Turn-Summary.md:115-117@3f2dea326c=) says
+  brand-tinted; FST-B-43
+  (=specs/Design-System/WebUI/activity-feed-gui.md:721@3f2dea326c=) says
+  text at 9% and accent at 14% when shown. The code follows FST-B-43
+  (=webui/app/src/components/task-details/gui-style-control.css:34=).
+
+  Severity: low. The two specs contradict each other.
+
+* Expected
+
+  One rule.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only (the section-7 reviewer's report).
+
+* Related
+
+  - =issues/2026-12-10-executive-turn-summary-and-fst-b-18-word-the-search-count-differently.org= (the same two specs disagree on the search wording).
+  - =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, finding ETS-8.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate this: two statements in the project's
+  documents disagree. It is confirmed by an independent reader re-checking
+  the quotes in * Observed against both documents at the current tip, and
+  closed by the edit that makes them agree.
+
+* Decision needed
+
+  Is the style box brand-tinted (ETS-AREQ2) or text-tinted, with the
+  accent only on the shown choice (FST-B-43, and the code today)? The
+  answer edits the other spec, and the CSS if ETS-AREQ2 wins.

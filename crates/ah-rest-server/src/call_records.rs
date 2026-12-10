@@ -37,6 +37,9 @@ use tokio::sync::broadcast::error::RecvError;
 use crate::voice_engine::{CallFrame, VoiceCalls};
 use crate::voice_rings::{CallOrigin, RingEvent, RingKind, RingOutcome};
 
+/// The most spoken turns a record keeps; a longer call keeps its first ones.
+const MAX_TURNS: usize = 2000;
+
 /// How long the recorder waits for the engine to bind an answered call.
 const BIND_WAIT: Duration = Duration::from_secs(10);
 
@@ -95,6 +98,7 @@ pub fn spawn_recorder(
                 RingEvent::RingStarted { ring } => {
                     let now = records.tick();
                     let origin = calls.rings.origin(&tenant, &ring.ring_id);
+                    let brief = calls.rings.brief(&tenant, &ring.ring_id);
                     let record = StoredCallRecord {
                         org_id: tenant.clone(),
                         record_id: ring.ring_id.clone(),
@@ -107,8 +111,9 @@ pub fn spawn_recorder(
                         origin_json: origin.as_ref().map(|origin| origin_json(origin).to_string()),
                         decisions_json: "[]".to_string(),
                         verdicts_json: "[]".to_string(),
-                        details_json: details_json(&ring).to_string(),
+                        details_json: details_json(&ring, brief.as_deref()).to_string(),
                         urgent_mark: None,
+                        transcript_json: "[]".to_string(),
                         rang_at_ms: now,
                         answered_at_ms: None,
                         ended_at_ms: None,
@@ -205,6 +210,28 @@ async fn apply(database: &Database, records: &Records, key: &Key, frame: &CallFr
             decisions.push(frame.data.clone());
             record.decisions_json = Value::Array(decisions).to_string();
         }),
+        "transcript" => {
+            let (Some(role), Some(turn)) =
+                (frame.data["role"].as_str(), frame.data["turn"].as_u64())
+            else {
+                return;
+            };
+            let mut kept =
+                json!({ "role": role, "turn": turn, "text": frame.data["text"].clone() });
+            if let Some(kind) = frame.data["kind"].as_str() {
+                kept["kind"] = json!(kind);
+            }
+            records.change(key, |record| {
+                let mut turns = json_array(&record.transcript_json);
+                // A turn the engine sends again (a correction) replaces the first.
+                match turns.iter().position(|t| t["role"] == role && t["turn"] == turn) {
+                    Some(at) => turns[at] = kept,
+                    None if turns.len() < MAX_TURNS => turns.push(kept),
+                    None => return,
+                }
+                record.transcript_json = Value::Array(turns).to_string();
+            })
+        }
         "ended" => records.change(key, |record| {
             record.end_reason = frame.data["reason"].as_str().map(str::to_string);
             record.ended_at_ms = Some(at);
@@ -213,12 +240,19 @@ async fn apply(database: &Database, records: &Records, key: &Key, frame: &CallFr
             let Some(n) = frame.data["n"].as_u64() else {
                 return;
             };
-            let state = frame.data["state"].clone();
+            // Its number, state, text and confidence: what the call's page shows.
+            let mut kept = serde_json::Map::new();
+            for field in ["n", "state", "text", "confidence"] {
+                if !frame.data[field].is_null() {
+                    kept.insert(field.into(), frame.data[field].clone());
+                }
+            }
+            let kept = Value::Object(kept);
             records.change(key, |record| {
                 let mut verdicts = json_array(&record.verdicts_json);
                 match verdicts.iter_mut().find(|verdict| verdict["n"] == n) {
-                    Some(verdict) => verdict["state"] = state,
-                    None => verdicts.push(json!({ "n": n, "state": state })),
+                    Some(verdict) => *verdict = kept,
+                    None => verdicts.push(kept),
                 }
                 verdicts.sort_by_key(|verdict| verdict["n"].as_u64());
                 record.verdicts_json = Value::Array(verdicts).to_string();
@@ -261,11 +295,15 @@ fn outcome_name(outcome: RingOutcome) -> &'static str {
     }
 }
 
-/// The ring's details the history shows: its situation, and an urgent call's
-/// reason, urgency and Why now; absent ones are left out.
-fn details_json(ring: &crate::voice_rings::Ring) -> Value {
+/// The ring's details the history and the call's page show: its situation,
+/// its brief, and an urgent call's reason, urgency and Why now; absent ones are
+/// left out.
+fn details_json(ring: &crate::voice_rings::Ring, brief: Option<&str>) -> Value {
     let mut details = serde_json::Map::new();
     details.insert("situation".into(), json!(ring.situation));
+    if let Some(brief) = brief {
+        details.insert("brief".into(), json!(brief));
+    }
     for (key, value) in [
         ("reason", &ring.reason),
         ("urgency", &ring.urgency),
@@ -307,6 +345,8 @@ pub fn record_json(record: &StoredCallRecord) -> Value {
         "origin": parsed(&record.origin_json),
         "decisions": json_array(&record.decisions_json),
         "verdicts": json_array(&record.verdicts_json),
+        "transcript": json_array(&record.transcript_json),
+        "brief": details.get("brief"),
         "rangAt": time(record.rang_at_ms),
         "answeredAt": record.answered_at_ms.and_then(time),
         "endedAt": record.ended_at_ms.and_then(time),

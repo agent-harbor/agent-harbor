@@ -1,0 +1,35 @@
+#+TITLE: left-sidebar.md LSB-46 asks for a 2 px focus ring where the Design System focus ring is 3 px (--focus-ring-width)
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =specs/Design-System/WebUI/left-sidebar.md= (LSB-46)
+  :spec: =specs/Design-System/WebUI/left-sidebar.md= LSB-46, § 6 Interaction states
+  :severity: low -- stale number in the brief; the code follows the newer token
+  :END:
+
+* Observed
+
+  Rows use =focus-ring-after= (WorkspaceSidebar.tsx:198@0abed1535a), which draws
+  =box-shadow: 0 0 0 var(--focus-ring-width) var(--border-active)= (webui/app/src/app.css:231-237@0abed1535a),
+  and =--focus-ring-width: 3px= (app.css:187-189@0abed1535a; operator decision 2026-11-30, app.css:179-185).
+
+* Expected
+
+  left-sidebar.md:387-389@0abed1535a, LSB-46: "the row's title button shows a 2 px `--border-active` ring around
+  the whole row". WebUI-Design-Brief.md:413@0abed1535a: "the focus ring (`focus-ring`: 3 px `--focus-ring-width`,
+  6 px in large-screen mode, `--border-active`, ≥ 3:1)". Proposed: LSB-46 says "the focus ring (3 px `--focus-ring-width`)".
+
+* Evidence
+
+  Read of both specs and app.css. Inferred from code reading.
+
+* Reproduction / test idea
+
+  Spec edit only (=architecture/focus-ring-utility.test.ts= already pins 3 px).
+
+* Related
+
+  dashboard.md DASH-24, workspace-index.md WSI-66 (already 3 px).

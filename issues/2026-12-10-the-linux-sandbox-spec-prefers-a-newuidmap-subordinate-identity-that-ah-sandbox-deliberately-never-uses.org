@@ -1,0 +1,64 @@
+#+TITLE: The Linux sandbox spec prefers a newuidmap subordinate identity that ah sandbox deliberately never uses
+# cspell:words newuidmap newgidmap subuid subgid
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-cli/src/sandbox.rs (=create_sandbox=)
+  :spec: specs/Sandboxing/Local-Sandboxing-on-Linux.md § 10 Privilege model & hardening ("Devcontainer‑style user identity"), § 16 step 1, § Implementation Status, § 23.1
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-sandboxing, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  § 10 says to "Prefer =newuidmap/newgidmap= with =/etc/subuid= +
+  =/etc/subgid= to map namespace UID 0 → subordinate UID while mapping the
+  *real UID/GID → themselves*", then drop from UID 0 to the real ids, and to
+  fall back to single-UID mapping only when subordinate ranges or the helpers
+  are missing ("process may appear as UID 0 inside"). § 16 step 1 also writes
+  the maps "using =newuidmap/newgidmap= if required".
+
+  =create_sandbox= does the opposite on purpose: it always writes a single
+  identity line (=uid_map = "<uid> <uid> 1"=, the same for the gid), never
+  calls =newuidmap=, and explains why the subordinate mapping breaks
+  =ah sandbox= (a workspace under a mode-0700 =$HOME= is not traversable by
+  the subordinate id) and why the workload must see its real uid rather than 0.
+
+  The rest of the spec agrees with the code, not with § 10: the
+  Implementation Status says no "=newuidmap= or other setuid helper is
+  needed"; § 23.1 says "=ah sandbox= maps one id, the caller's uid to itself
+  (=create_sandbox=)"; § 29 writes the maps directly ("no =newuidmap=").
+
+* Expected
+
+  One identity model in the spec. § 10 and § 16 step 1 should describe the
+  identity mapping =create_sandbox= uses (and keep the subordinate slice of
+  § 23.1 as the only place a subordinate range is mapped), or the code should
+  prefer the subordinate mapping as § 10 says.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - crates/ah-cli/src/sandbox.rs:5492-5545 (=create_sandbox=: the comment and
+    =uid_map: Some(format!("{} {} 1", real_uid, real_uid))=).
+  - specs/Sandboxing/Local-Sandboxing-on-Linux.md:16, 536, 650, 928-931, 1311.
+
+* Related
+
+  - None found.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah sandbox -- cat /proc/self/uid_map= prints exactly one line, =<uid>
+  <uid> 1=, on a host whose =/etc/subuid= gives the user a range and has
+  =newuidmap=; § 10 expects a second line mapping 0 to the subordinate range.
+  Negative control: =ah sandbox -- id -u= prints the caller's uid, as both the
+  code and § 10's end state require.

@@ -1,0 +1,99 @@
+#+TITLE: In the default dynamic mode a Linux sandbox workload can lift its own cgroup limits and leave its cgroup, because /sys/fs/cgroup stays writable
+# cspell:words cgroupfs nsdelegate
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/sandbox-fs/src/policy.rs (=plan_write_policy=); crates/sandbox-fs/src/lib.rs (=FilesystemConfig::default=); crates/sandbox-core/src/process/fs_policy.rs (=seal_tree=); crates/ah-cli/src/sandbox.rs (=create_sandbox=)
+  :spec: specs/Sandboxing/Local-Sandboxing-on-Linux.md § 10 Privilege model & hardening, § 11 Resource governance & quotas, § 5.4.1 Static-mode write policy
+  :kind: divergence
+  :severity: high
+  :class: security
+  :source: audit-ah-sandboxing, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Only the static posture makes =/sys= read-only. =plan_write_policy= returns,
+  for dynamic mode, a plan that seals only =readonly_paths=, and
+  =create_sandbox= takes those from =FilesystemConfig::default()=: =/etc=,
+  =/usr=, =/bin=, =/sbin=, =/lib=, =/lib64=. =seal_tree= then seals exactly
+  those. Nothing else in sandbox-core remounts =/sys=, and the sandbox creates
+  no cgroup namespace unless nesting is allowed. So in dynamic mode the
+  workload sees the host's cgroup2 mount at =/sys/fs/cgroup= read-write, with
+  its full path in =/proc/self/cgroup=.
+
+  Dynamic is the default posture of =ah sandbox= and =ah agent start=: the
+  =[sandbox]= =mode= defaults to =Dynamic=, the =local= built-in profile sets
+  no mode, and =ah agent start= takes the mode from the resolved spec.
+
+  The static-mode plan explains why that matters (=plan_write_policy=, beside
+  the writable list): "The delegated =sbx-*= directory holds the sandbox's own
+  limits (=memory.max=, =pids.max=, ...) and is owned by the caller, so a
+  writable cgroupfs would let the workload lift its limits or migrate out of
+  its cgroup." The workload runs as the caller's own uid (=create_sandbox=
+  maps the real uid to itself). It can therefore:
+
+  - write =max= to =pids.max=, =memory.max= or =cpu.max= of the
+    =sbx-<uuid>/= cgroup it runs in, which the launcher created as the caller;
+  - move itself into =ah-supervisor/= or another cgroup of the user's
+    delegated subtree, whose common ancestor's =cgroup.procs= systemd hands to
+    the user (=Delegate=yes=). Without a cgroup namespace, =nsdelegate= does
+    not restrict the move.
+
+  After either step the workload runs without the limits the launch set and
+  verified, so a fork bomb or a runaway build is no longer contained.
+
+* Expected
+
+  specs/Sandboxing/Local-Sandboxing-on-Linux.md § 10: "=/sys= and
+  =/proc/sys=: not mounted or mounted RO; kernel tunables not writable from
+  inside."
+
+  § 11: "AH fails closed before starting the workload when delegation or any
+  requested controller is unavailable; it never falls back to an unconstrained
+  process." § 21 describes the =sbx-<uuid>/= limits as the enforcement.
+
+  § 5.4.1 gives the reason for static mode: "a writable cgroupfs would let the
+  workload raise =memory.max=/=pids.max= or migrate itself out of its cgroup."
+  Its last paragraph says dynamic mode keeps user-writable host paths
+  writable, but nothing exempts dynamic mode from § 10 or § 11.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - crates/sandbox-fs/src/policy.rs:326-335 (the dynamic plan: only
+    =readonly_paths=), 365-368 (the static plan's comment on cgroupfs).
+  - crates/sandbox-fs/src/lib.rs:86-93 (=FilesystemConfig::default= read-only
+    paths).
+  - crates/ah-cli/src/sandbox.rs:5533-5543 (identity uid map, no cgroup
+    namespace), 5596-5603 (=fs_config= keeps the default =readonly_paths=).
+  - crates/sandbox-core/src/process/fs_policy.rs:855-904 (=seal_tree=: the
+    whole tree only when =seal_root=, else the listed paths).
+  - crates/ah-config-types/src/sandbox.rs:72-77 (=SandboxMode= default
+    =Dynamic=); crates/ah-cli/src/agent/start_sandbox.rs:55-62
+    (=sandbox_mode=).
+  - specs/Sandboxing/Local-Sandboxing-on-Linux.md:158, 195, 540, 555-558,
+    778-781.
+  - =cgroupfs_sealed_and_blacklist_hidden= (sandbox-fs policy tests) covers
+    the static plan only; no test writes a cgroup file from a dynamic sandbox.
+
+* Related
+
+  - issues/2026-12-09-ah-cli-never-compiles-its-seccomp-setup-so-debug-no-and-dynamic-mode-install-no-filter.org
+    (dynamic mode also runs without its seccomp gate).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Run, with no mode configured:
+  =ah sandbox -- sh -c 'cg=/sys/fs/cgroup$(sed -n "s/^0:://p" /proc/self/cgroup); echo max > $cg/pids.max && cat $cg/pids.max; echo 0 > $(dirname $cg)/ah-supervisor/cgroup.procs && cat /proc/self/cgroup'=.
+  Check: both writes fail (=EROFS=) and the cgroup does not change. Today, by
+  the reading above, =pids.max= reads =max= and the process lands in
+  =ah-supervisor/=. Negative control: the same command with =--mode static=
+  fails with =EROFS= on the first write.
