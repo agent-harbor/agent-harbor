@@ -515,6 +515,9 @@ impl Fixture {
                 headless: true,
                 agent_software: Some(fake.agent().to_string()),
                 no_monitoring: true,
+                // The fake agent reads its terminal in raw mode; a piped
+                // stdin would be handed to it in place of the terminal.
+                null_stdin: true,
                 session_id: Some(session_id.to_string()),
                 env_remove: INHERITED_SESSION_VARIABLES
                     .iter()

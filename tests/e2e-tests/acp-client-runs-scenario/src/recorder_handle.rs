@@ -455,6 +455,15 @@ pub struct RecorderOptions {
     /// is INDEPENDENT of monitoring, so it stays fully functional.
     pub no_monitoring: bool,
 
+    /// Give the recorder `/dev/null` as its stdin instead of a pipe. A
+    /// recorder hands a piped stdin to the agent it records
+    /// (`specs/CLI/direct-launchers.md`, "the agent gets the pipe itself"), so
+    /// an agent that needs its terminal on fd 0 (a TUI that reads it in raw
+    /// mode) must not get the pipe; `/dev/null` keeps the terminal. A test that
+    /// sets this types only through the session socket, never
+    /// [`RecorderHandle::send_stdin`].
+    pub null_stdin: bool,
+
     /// The session id passed to `ah agent record --session-id`: the session
     /// the recording belongs to (the recorder hosts TUI injection only for a
     /// session of its own, Agent Notification Channel M6).
@@ -703,7 +712,11 @@ impl RecorderHandle {
         ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, working_dir);
 
         // Configure stdio
-        cmd.stdin(Stdio::piped());
+        cmd.stdin(if options.null_stdin {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        });
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
         cmd.kill_on_drop(true);
