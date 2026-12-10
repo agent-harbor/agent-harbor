@@ -1,0 +1,48 @@
+#+TITLE: Any peer can register an elevation decision token for itself, and RunElevated then runs its command without Seatbelt
+
+* Issue
+  :PROPERTIES:
+  :status: open (awaiting decision)
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 91f9e53ae1 (read from the source while reviewing the Seatbelt opt-out fix); not exercised
+  :area: crates/ah-fs-snapshots-daemon/src/server.rs (dispatch of RegisterDecisionToken and RunElevated, handle_run_elevated)
+  :severity: medium, provisional (Seatbelt escape for a workload that can reach the privileged daemon's socket; no uid change)
+  :END:
+
+* Observed
+
+  The dispatcher gates ~RegisterDecisionToken~ with
+  ~refuse_unauthorized_identity~ alone. Its comment says "only a peer that
+  is the daemon's own euid ... or a root peer may register elevation
+  capabilities", but the identity rule lets any peer name its own uid and a
+  gid it holds, so any peer that can open the socket can register a token
+  bound to a command of its choice and its own identity. ~RunElevated~
+  checks the token and runs the command; ~handle_run_elevated~'s
+  documentation says it does so "WITHOUT the seatbelt/chroot sandboxing".
+
+  A workload confined by Seatbelt that can reach the daemon's socket can
+  therefore register a token for itself and have the daemon run any command
+  as itself, outside its profile: the escape
+  ~issues/2026-12-10-a-macos-sandbox-launch-request-can-turn-seatbelt-off.org~
+  closes for ~LaunchAgentHarborFsSandbox~, by another request.
+
+  The specs disagree on whether this daemon should carry these requests at
+  all: ~specs/Sandboxing/Sudo-Broker.md~ (Sudo-Broker M7) has the broker
+  register the token with it and send ~RunElevated~, while
+  ~specs/Privileged-Session-Prerequisites.md~ says the filesystem daemon's
+  public protocol "MUST NOT expose ~RunElevated~, ~RegisterDecisionToken~,
+  or another generic command-execution request".
+
+* Expected
+
+  Only the broker, outside every sandbox, can mint a capability, as the
+  dispatcher comment and Sudo-Broker.md describe.
+
+* Decision needed
+
+  - Which spec holds for ~ah-fs-snapshots-daemon~: does it keep
+    ~RunElevated~ and ~RegisterDecisionToken~?
+  - If it keeps them, how the daemon tells the broker from other peers (an
+    authenticated broker channel, or refusing sandboxed peers, as in
+    ~issues/2026-12-10-a-sandbox-launch-request-chooses-its-own-seatbelt-profile.org~),
+    and whether the dispatcher comment or the code is the intended rule.

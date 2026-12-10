@@ -1,0 +1,47 @@
+#+TITLE: A sandbox launch request chooses its own Seatbelt profile, so it can ask the root daemon for one that allows everything
+
+* Issue
+  :PROPERTIES:
+  :status: open (awaiting decision)
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 91f9e53ae1 (read from the source while reviewing the Seatbelt opt-out fix); not exercised
+  :area: crates/ah-fs-snapshots-daemon/src/server.rs (handle_launch_agentharborfs_sandbox, the two SbplBuilder blocks of the pre_exec closures)
+  :severity: medium, provisional (Seatbelt escape for a workload that can reach the privileged daemon's socket; no uid change)
+  :END:
+
+* Observed
+
+  ~LaunchAgentHarborFsSandbox~ no longer honours ~apply_seatbelt: false~
+  unless the daemon was started with ~--allow-seatbelt-opt-out~
+  (~issues/2026-12-10-a-macos-sandbox-launch-request-can-turn-seatbelt-off.org~).
+  With ~apply_seatbelt: true~, though, the macOS handler builds the SBPL
+  profile only from the request's own lists and flags: ~allow_read~,
+  ~allow_write~, ~allow_exec~, ~deny_read~, ~allow_unix_sockets~,
+  ~allow_network~, ~allow_file_map~, ~mmap_exec_policy~ and
+  ~harden_process~ (the ~SbplBuilder::new()~ blocks in both ~pre_exec~
+  closures). The daemon adds no minimum of its own, and ~apply_chroot:
+  false~ is honoured too. A request naming its own uid, with
+  ~allow_read~/~allow_write~/~allow_exec~ of ~/~, ~allow_network: true~ and
+  no denies, gets a profile that confines nothing.
+
+  The threat is the one the opt-out fix addresses: a workload confined by
+  Seatbelt that can reach the daemon's socket has the root daemon start a
+  fresh process for it, which does not inherit the caller's profile. The
+  hidden-state set of ~ah~'s profiles names the AH daemon's endpoints, not
+  this daemon's socket (~agent_harbor_hidden_state_paths~ in
+  ~crates/ah-cli/src/sandbox.rs~), so nothing known keeps such a workload
+  from connecting when the socket's mode admits its uid. Not checked on
+  macOS.
+
+* Expected
+
+  A process the daemon starts is not less confined than the process that
+  asked for it, whatever the request says.
+
+* Decision needed
+
+  - Refuse a launch from a sandboxed peer (on macOS, the private
+    ~sandbox_check()~ call on the peer's pid from ~LOCAL_PEERPID~), or
+  - hide the daemon's socket from every profile ~ah~ builds, or
+  - have the daemon impose a minimum profile (the hidden-state denies at
+    least) on top of the request's lists.

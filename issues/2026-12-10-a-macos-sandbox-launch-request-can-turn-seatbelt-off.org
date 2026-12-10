@@ -50,7 +50,8 @@
     ~--allow-seatbelt-opt-out~ startup flag (~DaemonState::with_sandbox_launch_config~);
     every ~DaemonState~ constructor denies the opt-out, ~--unrestricted~
     and dev mode included. The daemon logs a warning once at startup when
-    the flag is set, and for each launch it then runs without Seatbelt.
+    the flag is set, and for each launch request it then lets through
+    without Seatbelt (at dispatch, before the handler validates it).
     There is no dev/test daemon build feature on ~agents~ to tie it to, so
     it is a startup flag.
   - The dispatcher applies it after the identity check and before the
@@ -66,7 +67,8 @@
     (dispatch level, an unprivileged peer naming its own identity): failed
     at 6b7148259 on Linux, because the request passed the dispatcher and
     stopped only at "macOS launcher not available on this platform" (on
-    macOS it reaches the spawn); passes after the fix. The control
+    macOS it reaches the handler, which runs a non-empty argv unconfined);
+    passes after the fix. The control
     ~seatbelt_on_request_passes_the_dispatchers_seatbelt_gate~ passed at
     both.
   - ~seatbelt_opt_out_is_refused_without_the_daemons_trusted_opt_out~,
@@ -76,10 +78,31 @@
     and ~seatbelt_opt_out_passes_the_dispatcher_when_the_daemon_allows_it~
     use the new API, so they did not compile at 6b7148259.
   - Falsification: with ~seatbelt_opt_out_allowed~ returning ~Ok(())~
-    unconditionally, both refusal tests fail and the five controls pass.
+    unconditionally, both refusal tests fail and the other five (the four
+    controls and the constructor test) pass.
+  - Every test sends an empty argv, so none can start a workload on any
+    platform even if the rule regresses: past the dispatcher, the macOS
+    handler stops at "argv is empty" before it chroots, drops privileges or
+    spawns.
 
   Not verified: macOS. The handler's own check is in macOS-only code that
-  was neither compiled nor run, and no launch reached a real Seatbelt.
+  was neither compiled nor run, and no launch reached a real Seatbelt. On
+  macOS the dispatcher's and the handler's refusals carry the same text, so
+  there only the Linux run shows that the dispatcher refuses.
+
+* Residuals (same threat, other requests; not fixed here)
+
+  This closes the explicit opt-out only. A client that reaches the socket
+  can still have a workload run outside its own profile in two ways, each
+  recorded on its own:
+  - The daemon builds the Seatbelt profile from the request's own allow
+    and deny lists and adds no minimum, so a request with
+    ~apply_seatbelt: true~ can ask for a profile that allows everything
+    (~issues/2026-12-10-a-sandbox-launch-request-chooses-its-own-seatbelt-profile.org~).
+  - ~RegisterDecisionToken~ is gated by the identity rule only, so any peer
+    can register a token for itself, and ~RunElevated~ then runs the bound
+    command without Seatbelt or chroot
+    (~issues/2026-12-10-any-peer-can-register-a-decision-token-for-itself-and-run-it-without-seatbelt.org~).
 
 * Remaining (ah-cli half)
 

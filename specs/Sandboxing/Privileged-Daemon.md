@@ -125,15 +125,25 @@ The dispatcher applies it after the identity check and before the handler, on
 every platform, so a refused request chroots nothing, drops no privilege and
 spawns nothing. The macOS handler checks again before it does any of these.
 The daemon logs a warning once at startup when the flag is set, and again for
-each launch it runs without Seatbelt. The flag is a debugging aid for the PTY
-and control transport on a development host. The installed LaunchDaemon never
-passes it.
+each launch request it lets through without Seatbelt. The flag is a debugging
+aid for the PTY and control transport on a development host. The installed
+LaunchDaemon never passes it.
 
 Before 2026-12-10 the daemon honoured `apply_seatbelt: false` from any request.
 `ah` still sends it when the user sets `AH_MACOS_DISABLE_SEATBELT`; the daemon
 now refuses such a launch unless it allows the opt-out, and `ah` then runs the
 command with its local launcher, as for any refusal
 (`issues/2026-12-10-a-macos-sandbox-launch-request-can-turn-seatbelt-off.org`).
+
+This rule closes the explicit opt-out only. A client that reaches the socket
+still has two other ways to have a workload run outside its own profile, and
+both are open. First, the daemon builds the Seatbelt profile from the
+request's own allow and deny lists and adds no minimum of its own, so a request
+can ask for a profile that allows everything
+(`issues/2026-12-10-a-sandbox-launch-request-chooses-its-own-seatbelt-profile.org`).
+Second, `RunElevated` runs a command without Seatbelt or chroot for any peer
+that registered a decision token for its own identity
+(`issues/2026-12-10-any-peer-can-register-a-decision-token-for-itself-and-run-it-without-seatbelt.org`).
 
 ---
 

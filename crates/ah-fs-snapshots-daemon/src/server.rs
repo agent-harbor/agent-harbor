@@ -562,7 +562,7 @@ pub struct SandboxLaunchConfig {
 /// dispatcher applies it (`refuse_seatbelt_opt_out`) before the macOS handler
 /// chroots, drops privileges or spawns anything, and the handler applies it
 /// again before it does any of these.
-pub fn seatbelt_opt_out_allowed(
+pub(crate) fn seatbelt_opt_out_allowed(
     request_wants_off: bool,
     config: &SandboxLaunchConfig,
 ) -> std::result::Result<(), String> {
@@ -581,8 +581,10 @@ pub fn seatbelt_opt_out_allowed(
 /// Apply [`seatbelt_opt_out_allowed`] to a `LaunchAgentHarborFsSandbox` request
 /// in the dispatcher. Returns the error response to send when the request
 /// turns Seatbelt off on a daemon that does not allow the opt-out, `None` when
-/// it may proceed. Logs the refusal, and also a launch the daemon's opt-out
-/// lets run without Seatbelt, so neither goes unrecorded.
+/// it may proceed. Logs the refusal, and also each request the daemon's
+/// opt-out lets through without Seatbelt, so neither goes unrecorded. That
+/// second log is written here, at dispatch, before the handler validates the
+/// request: it records a request let through, not a workload started.
 fn refuse_seatbelt_opt_out(
     apply_seatbelt: bool,
     config: &SandboxLaunchConfig,
@@ -595,8 +597,8 @@ fn refuse_seatbelt_opt_out(
                     operation = "seatbelt_opt_out_granted",
                     peer_uid = ?peer_cred.map(|c| c.uid),
                     peer_gid = ?peer_cred.map(|c| c.gid),
-                    "Launching a sandbox workload WITHOUT Seatbelt: the request opted out and \
-                     this daemon was started with --allow-seatbelt-opt-out"
+                    "Letting a sandbox launch request through WITHOUT Seatbelt: the request \
+                     opted out and this daemon was started with --allow-seatbelt-opt-out"
                 );
             }
             None
@@ -1075,12 +1077,12 @@ impl DaemonServer {
         // a local privilege escalation: any user account could send a
         // `LaunchAgentHarborFsSandbox{ uid: 0, apply_seatbelt: false,
         // apply_chroot: false, argv: [...] }` request and have the
-        // root daemon execute it. The dispatcher now refuses both halves
-        // of that shape as well: a uid the peer does not hold
-        // (`authorize_requested_identity`) and `apply_seatbelt: false` on a
+        // root daemon execute it. The dispatcher now also refuses two parts
+        // of that shape: a uid the peer does not hold
+        // (`authorize_requested_identity`), and `apply_seatbelt: false` on a
         // daemon not started with `--allow-seatbelt-opt-out`
-        // (`seatbelt_opt_out_allowed`). The socket mode stays the first
-        // line of defence.
+        // (`seatbelt_opt_out_allowed`). `apply_chroot: false` is still
+        // honoured. The socket mode stays the first line of defence.
         //
         // 0o660 keeps the legitimate "tests/clients run as the same
         // user as the daemon" workflow (the previous justification for
@@ -6463,17 +6465,14 @@ exit 99
     /// A launch request naming the attacker peer's own identity, so that the
     /// identity rule passes it and only the Seatbelt rule can refuse it.
     ///
-    /// The controls pass an empty `argv`: a request that clears every
-    /// dispatcher check then fails in the macOS handler's argv validation
-    /// ("argv is empty") before it chroots, drops privileges or spawns
-    /// anything, and elsewhere at "macOS launcher not available". No test
-    /// here starts a workload on any platform.
-    fn seatbelt_launch_request(
-        apply_seatbelt: bool,
-        argv: Vec<Vec<u8>>,
-    ) -> crate::types::MacosLaunchRequest {
+    /// Its `argv` is empty. A request that clears every dispatcher check then
+    /// fails in the macOS handler's argv validation ("argv is empty") before
+    /// it chroots, drops privileges or spawns anything, and elsewhere at
+    /// "macOS launcher not available". So no test here can start a workload
+    /// on any platform, even if the Seatbelt rule regresses.
+    fn seatbelt_launch_request(apply_seatbelt: bool) -> crate::types::MacosLaunchRequest {
         crate::types::MacosLaunchRequest {
-            argv,
+            argv: Vec::new(),
             env: Vec::new(),
             workdir: b"/".to_vec(),
             chroot: Vec::new(),
@@ -6573,8 +6572,9 @@ exit 99
     fn seatbelt_opt_out_is_off_in_every_daemon_state_constructor() {
         let log_path = write_zfs_security_test_log(
             "seatbelt-opt-out-off-by-default",
-            "Every DaemonState constructor, --unrestricted and dev mode included, must deny the \
-             Seatbelt opt-out until the daemon's own startup configuration allows it.\n",
+            "Every DaemonState constructor, with or without --unrestricted (which dev mode \
+             implies), must deny the Seatbelt opt-out until the daemon's own startup \
+             configuration allows it.\n",
         );
         let _failure_log = FailureLog(log_path.clone());
         assert!(
@@ -6662,13 +6662,8 @@ exit 99
         );
         let _failure_log = FailureLog(log_path.clone());
         let state = state_with_allowlist(vec![], vec![], true);
-        let argv = vec![
-            b"/bin/sh".to_vec(),
-            b"-c".to_vec(),
-            b"echo unconfined".to_vec(),
-        ];
         let response =
-            dispatch_seatbelt_launch(&state, seatbelt_launch_request(false, argv), &log_path).await;
+            dispatch_seatbelt_launch(&state, seatbelt_launch_request(false), &log_path).await;
         let Response::Error(message) = response else {
             panic!(
                 "a request turning Seatbelt off was accepted by a daemon that does not allow \
@@ -6694,8 +6689,7 @@ exit 99
         let _failure_log = FailureLog(log_path.clone());
         let state = state_with_allowlist(vec![], vec![], false);
         let response =
-            dispatch_seatbelt_launch(&state, seatbelt_launch_request(true, Vec::new()), &log_path)
-                .await;
+            dispatch_seatbelt_launch(&state, seatbelt_launch_request(true), &log_path).await;
         expect_past_the_seatbelt_gate(response, "apply_seatbelt: true", &log_path);
     }
 
@@ -6712,12 +6706,8 @@ exit 99
                 allow_seatbelt_opt_out: true,
             },
         );
-        let response = dispatch_seatbelt_launch(
-            &state,
-            seatbelt_launch_request(false, Vec::new()),
-            &log_path,
-        )
-        .await;
+        let response =
+            dispatch_seatbelt_launch(&state, seatbelt_launch_request(false), &log_path).await;
         expect_past_the_seatbelt_gate(
             response,
             "apply_seatbelt: false with --allow-seatbelt-opt-out",
