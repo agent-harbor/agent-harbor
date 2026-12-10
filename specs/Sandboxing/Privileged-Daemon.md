@@ -37,7 +37,7 @@ The daemon must run as `root` (checked via `geteuid() == 0`). When not running a
 ### Modes of operation
 
 - **Socket mode** (default): Listens on a Unix domain socket for client requests.
-- **Stdin mode**: Reads requests from stdin (used for testing and debugging).
+- **Stdin mode**: Reads requests from stdin (used for testing and debugging). It has no peer credentials, so it can neither register nor redeem an elevation decision token.
 - **macOS subcommands**: `install` / `uninstall` / `status` for LaunchDaemon system service management.
 
 ### Graceful shutdown
@@ -65,7 +65,7 @@ The socket file is currently set to `0o666` (world‑readable/writable) after bi
 
 ### Client authentication
 
-Access to the daemon is gated by Unix file permissions on the socket: any process that can open the socket can send requests. The daemon does not authenticate clients beyond that, but it reads each connection's peer credentials once, when it accepts the connection — `SO_PEERCRED` plus the supplementary groups from `SO_PEERGROUPS` on Linux, `getpeereid(2)` on macOS — and uses them to authorise every request that names an identity (below) and as the owner of the results it creates for the caller.
+Access to the daemon is gated by Unix file permissions on the socket: any process that can open the socket can send requests. The daemon does not authenticate clients beyond that, but it reads each connection's peer credentials once, when it accepts the connection — `SO_PEERCRED` plus the supplementary groups from `SO_PEERGROUPS` on Linux, `getpeereid(2)` on macOS — and uses them to authorise every request that names an identity (below), as the owner of the results it creates for the caller, and to bind an elevation decision token to the process that registered it (the peer pid: `SO_PEERCRED` on Linux, `LOCAL_PEERPID` on macOS).
 
 Future hardening option: restrict the socket to a specific group.
 
@@ -89,7 +89,7 @@ The rule applies to these requests, which are every `Request` variant whose payl
 | `MountAgentHarborFsInterpose`          | `uid`, `gid`               | Chowns the runtime directory and runs `agentharborfs-daemon` as the identity.                                               |
 | `MountAgentHarborFsInterposeWithHints` | `uid`, `gid`               | As `MountAgentHarborFsInterpose`.                                                                                           |
 
-`RunElevated` also carries `run_as_uid`/`run_as_gid`. It is authorised by its single-use decision token, which must bind exactly that identity; the token's registration is the request that passes the rule above, so `RunElevated` cannot reach an identity its registrant could not name. The other requests carry no caller-chosen identity: the owned ZFS requests (`CreateZfsOwned`, `SnapshotZfsOwned`, `CloneZfsOwned`, …) carry a `ZfsResourceIdentity` of ownership labels, not a uid or gid, and the requests that chown a result back to the caller (`CreateZfsOwned`, `CloneBtrfs`, `SnapshotBtrfs`) use the peer credentials themselves.
+`RunElevated` also carries `run_as_uid`/`run_as_gid`. It is authorised by its single-use decision token, which must bind exactly that identity; the token's registration is the request that passes the rule above, so `RunElevated` cannot reach an identity its registrant could not name. The token is bound as well to the process that registered it: a `RunElevated` is refused unless it comes from the same peer uid and pid, and once 60 s have passed since the registration. A registration from a peer whose uid and pid the daemon cannot read is refused, and a pid of 0 (a peer in a pid namespace the daemon cannot see) counts as unread. Neither request's token bytes, nor `RunElevated`'s environment values, appear in the daemon's log. The other requests carry no caller-chosen identity: the owned ZFS requests (`CreateZfsOwned`, `SnapshotZfsOwned`, `CloneZfsOwned`, …) carry a `ZfsResourceIdentity` of ownership labels, not a uid or gid, and the requests that chown a result back to the caller (`CreateZfsOwned`, `CloneBtrfs`, `SnapshotBtrfs`) use the peer credentials themselves.
 
 This is the rule the daemon has always stated for sandbox launches. Before 2026-12-01 it was applied only to `LaunchAgentHarborFsSandbox` and (uid only) `RegisterDecisionToken`; the FUSE and interpose mounts used the requested identity unchecked, so a peer able to open the socket could have the root daemon run a FUSE host as root or an interpose daemon as another user (`issues/2026-12-01-the-snapshot-daemon-runs-fuse-and-interpose-hosts-as-whatever-uid-the-request-names.org`).
 

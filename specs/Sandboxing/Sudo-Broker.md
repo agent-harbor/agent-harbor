@@ -395,6 +395,13 @@ Request::RegisterDecisionToken(DecisionTokenRegistration)  // mint/bind (broker 
 The broker mints a random `decision_token`, `RegisterDecisionToken`s it (binding
 it to the canonical command + identity), and only then sends `RunElevated`. The
 daemon validates **and consumes** the token (single-use; see Open Question 2).
+The daemon also binds the token to the process that registered it, by the peer
+uid and pid it reads from the socket: a `RunElevated` from any other process,
+or from a peer without credentials (stdin mode), is refused, as is one that
+arrives more than 60 s after the registration (`DECISION_TOKEN_TTL`); both
+requests come from the same broker process, one straight after the other. The
+daemon never logs a token's bytes or an environment value: the requests'
+`Debug` prints the token's length and the environment's variable names only.
 
 Behavior mirrors `LaunchAgentHarborFsSandbox` **without the privilege-drop step**:
 the daemon does _not_ `setuid` away from root when the target identity is root;
@@ -695,8 +702,9 @@ These are added to `configuration-keys-inventory.md` and the config JSON schema.
   preventing `sudo sh -c '<allowed>; <evil>'`.
 - **Peer verification**: every socket/pipe request is checked with
   `SO_PEERCRED` / `getpeereid` / Windows token SID; the daemon additionally
-  requires a broker-minted single-use `decision_token`, so a stray client that
-  can reach the socket still cannot run privileged commands.
+  requires a broker-minted single-use `decision_token`, presented by the
+  process that registered it, so a stray client that can reach the socket
+  still cannot run privileged commands, even one that learned a token.
 - **Credential handling**: the broker never persists a password; the fallback
   backend holds only an OS sudo timestamp, dropped on disarm. With a root
   daemon, no credential is transmitted at all.
@@ -730,10 +738,17 @@ These are added to `configuration-keys-inventory.md` and the config JSON schema.
    table** keyed by token, with no shared secret. After policy + approval the
    broker mints a 32-byte random token and sends a `RegisterDecisionToken`
    request that binds the token to the canonical command and the requested
-   identity; the daemon stores it in `DecisionTokenTable` and, on the matching
+   identity; the daemon stores it in `DecisionTokenTable` with the registering
+   process (peer uid and pid) and the registration time and, on the matching
    `RunElevated`, `validate_and_consume`s it — removing the entry on any lookup
    so it is strictly single-use and replay-proof, and refusing a command or
-   identity that does not match the binding. Registration is itself authorized
+   identity that does not match the binding, a presenter other than the
+   registering process or without peer credentials, and a token older than
+   60 s. Expired entries are also dropped (and logged with the registering
+   process) whenever the table is read, so a token whose broker died between
+   the two requests stops holding the daemon's idle exit after a minute.
+   A registration from a peer whose uid and pid the daemon cannot read is
+   refused. Registration is itself authorized
    (root or own-uid only, mirroring `authorize_sandbox_launch`), and the daemon
    additionally refuses to assume an identity it cannot reach (a non-root daemon
    may only run as its own euid). The HMAC-with-shared-key alternative was

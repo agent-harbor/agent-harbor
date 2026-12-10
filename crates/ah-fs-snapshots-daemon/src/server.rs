@@ -192,12 +192,17 @@ fn chown_socket_path_to_parent_owner(socket_path: &Path) -> std::io::Result<Opti
 /// clone to chown the result back to the requesting user instead of
 /// leaving root-owned files that the sandbox's user namespace would
 /// see as `nobody`, and by [`authorize_requested_identity`] to decide
-/// which identity a request may name.
+/// which identity a request may name, and by [`DecisionTokenTable`] to bind
+/// an elevation decision token to the process that registered it.
 #[derive(Debug, Clone, Copy)]
 pub struct PeerCred {
     pub uid: u32,
     /// The peer's effective (primary) gid.
     pub gid: u32,
+    /// The peer's process id as the kernel recorded it when the peer
+    /// connected (Linux `SO_PEERCRED`, macOS `LOCAL_PEERPID`), or `None`
+    /// when it reported none usable (see [`reported_peer_pid`]).
+    pub pid: Option<u32>,
     /// The peer's supplementary groups, where the platform reports them
     /// (Linux `SO_PEERGROUPS`); empty otherwise.
     pub supplementary_gids: PeerGroups,
@@ -209,8 +214,16 @@ impl PeerCred {
         Self {
             uid,
             gid,
+            pid: None,
             supplementary_gids: PeerGroups::EMPTY,
         }
+    }
+
+    /// The same peer, known to be the process `pid` (`None`: the platform
+    /// reported no pid for it).
+    pub fn with_pid(mut self, pid: Option<u32>) -> Self {
+        self.pid = pid;
+        self
     }
 
     /// The same peer, additionally holding `groups` as supplementary groups.
@@ -327,6 +340,19 @@ fn peer_supplementary_groups(fd: std::os::unix::io::RawFd) -> Option<PeerGroups>
     Some(PeerGroups::from_slice(&all[..count]))
 }
 
+/// The pid the kernel reported for a socket peer, or `None` when the report
+/// names no process: Linux reports 0 for a peer in a pid namespace the
+/// daemon cannot see (`pid_namespaces(7)`,
+/// <https://man7.org/linux/man-pages/man7/pid_namespaces.7.html>), and no
+/// process has pid 0 or a negative one. A peer without a pid can register no
+/// decision token ([`PeerProcess::of`]).
+// Only Linux and macOS read the peer pid from the socket; elsewhere only the
+// tests call it.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+fn reported_peer_pid(raw: libc::pid_t) -> Option<u32> {
+    u32::try_from(raw).ok().filter(|&pid| pid != 0)
+}
+
 /// Whether the daemon process itself holds `gid`, as its effective gid or a
 /// supplementary group (`getgroups(2)`).
 fn daemon_holds_gid(gid: u32) -> bool {
@@ -345,12 +371,62 @@ fn daemon_holds_gid(gid: u32) -> bool {
     filled > 0 && groups[..filled as usize].contains(&gid)
 }
 
+/// How long a registered decision token stays redeemable, counted from its
+/// registration.
+///
+/// The broker registers a token only once policy and the human approval have
+/// settled the run, and sends the `RunElevated` that redeems it straight
+/// after, from the same process (`ah-sudo-broker`, `pty_exec::run_via_daemon`:
+/// register, bind the exit-status socket, send), so a legitimate redemption
+/// follows within milliseconds. A minute leaves that run a wide margin on a
+/// host stalled by load or swap, and bounds two things a token that is never
+/// redeemed would otherwise keep forever: the time a leaked token can be
+/// redeemed, and the time a token whose broker died or failed between the two
+/// requests holds the daemon's idle exit and binary replacement
+/// ([`DaemonState::has_live_work`]; the resolved issue
+/// `issues/2026-11-25-elevation-decision-tokens-never-expire-so-an-abandoned-one-holds-the-snapshot-daemon-on-its-old-binary.org`,
+/// in git history).
+/// A run that misses it fails closed: the broker gets a refusal and the
+/// command needs a new approval.
+///
+/// It is measured on the monotonic clock, so changing the wall clock neither
+/// extends nor shortens it.
+pub(crate) const DECISION_TOKEN_TTL: Duration = Duration::from_secs(60);
+
+/// The process at the other end of a daemon connection, by uid and pid: what
+/// a decision token is bound to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PeerProcess {
+    pub uid: u32,
+    pub pid: u32,
+}
+
+impl PeerProcess {
+    /// The process `peer` is, or `None` when the daemon cannot tell: no peer
+    /// credentials (stdin mode, or a platform that reports none), or no pid
+    /// reported for the peer.
+    pub(crate) fn of(peer: Option<PeerCred>) -> Option<Self> {
+        let peer = peer?;
+        Some(Self {
+            uid: peer.uid,
+            pid: peer.pid?,
+        })
+    }
+}
+
+/// The clock a [`DecisionTokenTable`] reads registration and redemption times
+/// from. The daemon uses [`std::time::Instant::now`]; tests substitute a
+/// clock they move by hand.
+pub(crate) type TokenClock = Arc<dyn Fn() -> std::time::Instant + Send + Sync>;
+
 /// A single-use elevation capability registered by the broker (Sudo-Broker M7).
 ///
 /// The broker mints a random `decision_token` after policy + human approval and
-/// registers it here, bound to the exact canonical command and target identity.
-/// A later `RunElevated` request that presents the same token is authorized only
-/// if its command + identity match the binding; the token is then consumed
+/// registers it here, bound to the exact canonical command and target identity,
+/// and to the process that registers it. A later `RunElevated` request that
+/// presents the same token is authorized only if it comes from that process
+/// and its command + identity match the binding, within
+/// [`DECISION_TOKEN_TTL`] of the registration; the token is then consumed
 /// (removed) so it can never authorize a second run. This resolves Open
 /// Question 2 in `Sudo-Broker.md`: an in-daemon capability table keyed by token,
 /// with no shared secret between broker and daemon.
@@ -359,77 +435,209 @@ pub(crate) struct ElevationCapability {
     pub canonical_command: Vec<u8>,
     pub run_as_uid: u32,
     pub run_as_gid: u32,
+    /// The process that registered the token; only the same process (uid
+    /// and pid) may redeem it. The broker registers and redeems from one
+    /// process, while any other process that learned the token (from a log,
+    /// or by reading the broker's memory) must not be able to run it, a
+    /// sandboxed agent running as the broker's own uid included: a binding to
+    /// the uid alone would not stop that one.
+    pub registered_by: PeerProcess,
+    /// When the token was registered, by the table's clock.
+    pub registered_at: std::time::Instant,
 }
 
+impl ElevationCapability {
+    /// Whether the token can no longer be redeemed at `now`.
+    fn is_expired(&self, now: std::time::Instant) -> bool {
+        now.saturating_duration_since(self.registered_at) >= DECISION_TOKEN_TTL
+    }
+}
+
+type DecisionTokenEntries = std::collections::HashMap<Vec<u8>, ElevationCapability>;
+
 /// In-memory, single-use capability table mapping a `decision_token` to the
-/// elevation it authorizes. Validation consumes the matching entry.
-#[derive(Default)]
+/// elevation it authorizes. Validation consumes the matching entry, and every
+/// access drops the entries that have expired.
 pub(crate) struct DecisionTokenTable {
-    entries: std::sync::Mutex<std::collections::HashMap<Vec<u8>, ElevationCapability>>,
+    entries: std::sync::Mutex<DecisionTokenEntries>,
+    clock: TokenClock,
+}
+
+impl Default for DecisionTokenTable {
+    fn default() -> Self {
+        Self::with_clock(Arc::new(std::time::Instant::now))
+    }
 }
 
 impl DecisionTokenTable {
-    /// Whether any registered token is still unconsumed. Tokens live only in
-    /// memory, so a daemon that exits while one is outstanding would make the
-    /// approved elevation impossible to run; the idle-exit predicate waits for
-    /// it. A poisoned lock answers `true`, so the daemon errs toward staying
-    /// up.
+    /// An empty table reading time from `clock`.
+    pub(crate) fn with_clock(clock: TokenClock) -> Self {
+        Self {
+            entries: std::sync::Mutex::new(DecisionTokenEntries::new()),
+            clock,
+        }
+    }
+
+    /// Whether any registered token is still unconsumed and unexpired. Tokens
+    /// live only in memory, so a daemon that exits while one is outstanding
+    /// would make the approved elevation impossible to run; the idle-exit
+    /// predicate waits for it, but no longer than [`DECISION_TOKEN_TTL`],
+    /// after which nobody can run it. A poisoned lock answers `true`, so the
+    /// daemon errs toward staying up.
     pub(crate) fn has_unconsumed(&self) -> bool {
         self.unconsumed_count() > 0
     }
 
-    /// How many registered tokens are unconsumed. A poisoned lock counts as
-    /// one, so [`Self::has_unconsumed`] keeps erring toward staying up.
+    /// How many registered tokens are unconsumed and unexpired. Expired ones
+    /// are dropped (and logged) on the way. A poisoned lock counts as one, so
+    /// [`Self::has_unconsumed`] keeps erring toward staying up.
     pub(crate) fn unconsumed_count(&self) -> usize {
-        self.entries.lock().map(|map| map.len()).unwrap_or(1)
+        let now = (self.clock)();
+        let Ok(mut map) = self.entries.lock() else {
+            return 1;
+        };
+        let expired = drain_expired(&mut map, now);
+        let live = map.len();
+        drop(map);
+        log_expired(&expired, now);
+        live
     }
 
-    /// Register (or overwrite) a token binding.
-    pub(crate) fn register(&self, token: Vec<u8>, cap: ElevationCapability) {
-        if let Ok(mut map) = self.entries.lock() {
-            map.insert(token, cap);
-        }
+    /// Register (or overwrite) a token binding: the command and identity it
+    /// authorizes and the process registering it, stamped with the table's
+    /// clock.
+    pub(crate) fn register(
+        &self,
+        token: Vec<u8>,
+        canonical_command: Vec<u8>,
+        run_as_uid: u32,
+        run_as_gid: u32,
+        registered_by: PeerProcess,
+    ) {
+        let now = (self.clock)();
+        let expired = match self.entries.lock() {
+            Ok(mut map) => {
+                let expired = drain_expired(&mut map, now);
+                map.insert(
+                    token,
+                    ElevationCapability {
+                        canonical_command,
+                        run_as_uid,
+                        run_as_gid,
+                        registered_by,
+                        registered_at: now,
+                    },
+                );
+                expired
+            }
+            Err(_) => Vec::new(),
+        };
+        log_expired(&expired, now);
     }
 
-    /// Validate and CONSUME a token. Returns `Ok(())` only when the token is
-    /// present and its binding matches the presented command + identity; the
-    /// entry is removed on any lookup so a token is single-use even when the
-    /// command/identity mismatch (defense against replay probing).
+    /// Validate and CONSUME a token presented by `peer`. Returns `Ok(())` only
+    /// when the token is present and unexpired, `peer` is the process that
+    /// registered it, and its binding matches the presented command +
+    /// identity. The entry is removed on any lookup, so a token is single-use
+    /// even when the check fails (defense against replay probing), and the
+    /// other expired entries are dropped on the way.
     pub(crate) fn validate_and_consume(
         &self,
         token: &[u8],
         canonical_command: &[u8],
         run_as_uid: u32,
         run_as_gid: u32,
+        peer: Option<PeerCred>,
     ) -> std::result::Result<(), String> {
         if token.is_empty() {
             return Err("RunElevated refused: empty decision_token".to_string());
         }
-        let cap = {
+        let now = (self.clock)();
+        let (cap, mut expired) = {
             let mut map =
                 self.entries.lock().map_err(|_| "decision-token table poisoned".to_string())?;
-            map.remove(token)
+            let cap = map.remove(token);
+            (cap, drain_expired(&mut map, now))
         };
-        match cap {
-            None => {
-                Err("RunElevated refused: unknown or already-consumed decision_token".to_string())
-            }
-            Some(cap) => {
-                if cap.canonical_command != canonical_command {
-                    return Err(
-                        "RunElevated refused: decision_token does not authorize this command"
-                            .to_string(),
-                    );
-                }
-                if cap.run_as_uid != run_as_uid || cap.run_as_gid != run_as_gid {
-                    return Err(
-                        "RunElevated refused: decision_token does not authorize this identity"
-                            .to_string(),
-                    );
-                }
-                Ok(())
-            }
+        let Some(cap) = cap else {
+            log_expired(&expired, now);
+            return Err(
+                "RunElevated refused: unknown or already-consumed decision_token".to_string(),
+            );
+        };
+        if cap.is_expired(now) {
+            expired.push(cap);
+            log_expired(&expired, now);
+            return Err(format!(
+                "RunElevated refused: decision_token expired (a token is redeemable for {} s \
+                 after its registration)",
+                DECISION_TOKEN_TTL.as_secs()
+            ));
         }
+        log_expired(&expired, now);
+        match PeerProcess::of(peer) {
+            None => {
+                return Err(
+                    "RunElevated refused: the presenting process is unknown (no peer \
+                            uid and pid), and a decision_token is redeemable only by the \
+                            process that registered it"
+                        .to_string(),
+                );
+            }
+            Some(presenter) if presenter != cap.registered_by => {
+                return Err(
+                    "RunElevated refused: decision_token was registered by another process"
+                        .to_string(),
+                );
+            }
+            Some(_) => {}
+        }
+        if cap.canonical_command != canonical_command {
+            return Err(
+                "RunElevated refused: decision_token does not authorize this command".to_string(),
+            );
+        }
+        if cap.run_as_uid != run_as_uid || cap.run_as_gid != run_as_gid {
+            return Err(
+                "RunElevated refused: decision_token does not authorize this identity".to_string(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Remove and return the entries of `map` that have expired at `now`.
+fn drain_expired(
+    map: &mut DecisionTokenEntries,
+    now: std::time::Instant,
+) -> Vec<ElevationCapability> {
+    let mut expired = Vec::new();
+    map.retain(|_, cap| {
+        if cap.is_expired(now) {
+            expired.push(cap.clone());
+            false
+        } else {
+            true
+        }
+    });
+    expired
+}
+
+/// Report tokens dropped unredeemed, by the process that registered them
+/// (never by the token): each is an approval whose run never arrived, from a
+/// broker that died or failed between registering and running.
+fn log_expired(expired: &[ElevationCapability], now: std::time::Instant) {
+    for cap in expired {
+        warn!(
+            operation = "decision_token_expired",
+            registered_by_uid = cap.registered_by.uid,
+            registered_by_pid = cap.registered_by.pid,
+            run_as_uid = cap.run_as_uid,
+            run_as_gid = cap.run_as_gid,
+            age_ms = now.saturating_duration_since(cap.registered_at).as_millis() as u64,
+            ttl_s = DECISION_TOKEN_TTL.as_secs(),
+            "Dropped an elevation decision token that was not redeemed within its lifetime"
+        );
     }
 }
 
@@ -1496,7 +1704,10 @@ async fn handle_client(
                     "Captured peer credentials from socket"
                 );
                 use std::os::unix::io::AsRawFd;
-                let peer = PeerCred::new(cred.uid(), cred.gid());
+                // The pid binds a decision token to the process that
+                // registered it (`DecisionTokenTable`).
+                let peer =
+                    PeerCred::new(cred.uid(), cred.gid()).with_pid(reported_peer_pid(cred.pid()));
                 // Without the supplementary groups only the primary gid
                 // authorises a group, which refuses more, never less.
                 Some(match peer_supplementary_groups(socket.as_raw_fd()) {
@@ -1532,15 +1743,23 @@ async fn handle_client(
         // params; we only read them on success.
         let rc = unsafe { libc::getpeereid(fd, &mut peer_uid as *mut _, &mut peer_gid as *mut _) };
         if rc == 0 {
+            // The pid binds a decision token to the process that registered
+            // it (`DecisionTokenTable`). `LOCAL_PEERPID` (`<sys/un.h>`, macOS
+            // 10.8+) reports the pid recorded when the peer connected.
+            let peer_pid = {
+                use nix::sys::socket::{getsockopt, sockopt};
+                getsockopt(&socket, sockopt::LocalPeerPid).ok().and_then(reported_peer_pid)
+            };
             debug!(
                 operation = "handle_client_peer_cred",
                 session_id = %session_id,
                 peer_uid = peer_uid,
                 peer_gid = peer_gid,
+                peer_pid = ?peer_pid,
                 "Captured peer credentials from socket"
             );
             // getpeereid(2) reports no supplementary groups.
-            Some(PeerCred::new(peer_uid, peer_gid))
+            Some(PeerCred::new(peer_uid, peer_gid).with_pid(peer_pid))
         } else {
             let err = std::io::Error::last_os_error();
             warn!(
@@ -2472,20 +2691,38 @@ impl DaemonState {
                 ) {
                     return refusal;
                 }
+                // SECURITY: the token is bound to the registering process
+                // (uid and pid), so that only it can redeem the token. A peer
+                // the daemon cannot identify (stdin mode, no pid reported)
+                // gets no token at all rather than one anybody could redeem.
+                let Some(registered_by) = PeerProcess::of(peer_cred) else {
+                    let msg = "RegisterDecisionToken refused: the registering process is unknown \
+                               (no peer uid and pid), and a decision_token is bound to the \
+                               process that registers it"
+                        .to_string();
+                    warn!(
+                        operation = "decision_token_registration_denied",
+                        peer_uid = ?peer_cred.map(|c| c.uid),
+                        peer_pid = ?peer_cred.and_then(|c| c.pid),
+                        reason = %msg,
+                        "Rejected RegisterDecisionToken: no peer process to bind the token to"
+                    );
+                    return Response::error(msg);
+                };
                 self.decision_tokens.register(
                     reg.decision_token,
-                    ElevationCapability {
-                        canonical_command: reg.canonical_command,
-                        run_as_uid: reg.run_as_uid,
-                        run_as_gid: reg.run_as_gid,
-                    },
+                    reg.canonical_command,
+                    reg.run_as_uid,
+                    reg.run_as_gid,
+                    registered_by,
                 );
                 Response::success()
             }
             Request::RunElevated(req) => {
                 // Authorize by the broker-minted single-use decision_token, not
                 // the raw peer uid: the broker owns sudo policy. The token must
-                // already be registered (RegisterDecisionToken) and bound to
+                // already be registered (RegisterDecisionToken), unexpired,
+                // presented by the process that registered it, and bound to
                 // the exact command + identity; validation consumes it.
                 //
                 // SECURITY: derive the canonical command from the argv the
@@ -2521,10 +2758,13 @@ impl DaemonState {
                     &actual_canonical,
                     req.run_as_uid,
                     req.run_as_gid,
+                    peer_cred,
                 ) {
                     warn!(
                         operation = "run_elevated_denied",
                         requested_uid = req.run_as_uid,
+                        peer_uid = ?peer_cred.map(|c| c.uid),
+                        peer_pid = ?peer_cred.and_then(|c| c.pid),
                         reason = %msg,
                         "Rejected RunElevated: decision_token validation failed"
                     );
@@ -6474,10 +6714,12 @@ mod idle_exit_tests {
         let state = test_state(temp.path());
         state.decision_tokens.register(
             b"token".to_vec(),
-            ElevationCapability {
-                canonical_command: b"true".to_vec(),
-                run_as_uid: 0,
-                run_as_gid: 0,
+            b"true".to_vec(),
+            0,
+            0,
+            PeerProcess {
+                uid: 0,
+                pid: std::process::id(),
             },
         );
         let (mut server, _socket, _kept) = socket_activated(temp.path(), state);
@@ -6642,17 +6884,23 @@ mod idle_reexec_tests {
     async fn replacement_waits_for_unconsumed_token() {
         let temp = tempfile::tempdir().expect("tempdir");
         let state = test_state(temp.path());
-        state.decision_tokens.register(
-            b"token".to_vec(),
-            ElevationCapability {
-                canonical_command: b"true".to_vec(),
-                run_as_uid: 0,
-                run_as_gid: 0,
-            },
-        );
+        let registrant = PeerProcess {
+            uid: 0,
+            pid: std::process::id(),
+        };
+        state
+            .decision_tokens
+            .register(b"token".to_vec(), b"true".to_vec(), 0, 0, registrant);
         let (server, _socket, request) = self_bound(temp.path(), state.clone());
         assert_waits_for(server, request, move || {
-            let _ = state.decision_tokens.validate_and_consume(b"token", b"true", 0, 0);
+            let presenter = PeerCred::new(registrant.uid, 0).with_pid(Some(registrant.pid));
+            let _ = state.decision_tokens.validate_and_consume(
+                b"token",
+                b"true",
+                0,
+                0,
+                Some(presenter),
+            );
         })
         .await;
     }
@@ -6797,5 +7045,773 @@ mod idle_reexec_tests {
         let server = DaemonServer::from_listener(listener, socket, test_state(temp.path()))
             .with_replacement(Some(ReplacementRequest::new()));
         assert!(server.replacement_request().is_none());
+    }
+}
+
+/// Elevation decision tokens (Sudo-Broker M7) reach no log line, are
+/// redeemable only by the process that registered them, and expire
+/// [`DECISION_TOKEN_TTL`] after their registration.
+#[cfg(test)]
+mod decision_token_tests {
+    use super::*;
+    use crate::types::{DecisionTokenRegistration, RunElevatedRequest, leaked_forms};
+    use std::sync::Mutex as StdMutex;
+
+    // Adapters over the token table's API. The tests below reach the table
+    // only through these, so their bodies run unchanged against the table as
+    // it was before tokens were bound to a peer and given a lifetime.
+
+    /// A peer as the kernel reports it: uid, primary gid and pid.
+    fn peer(uid: u32, gid: u32, pid: u32) -> Option<PeerCred> {
+        Some(PeerCred::new(uid, gid).with_pid(Some(pid)))
+    }
+
+    /// An empty token table reading `clock`.
+    fn table_on(clock: &ManualClock) -> DecisionTokenTable {
+        let clock = clock.clone();
+        DecisionTokenTable::with_clock(Arc::new(move || clock.now()))
+    }
+
+    /// A daemon state whose token table reads `clock`.
+    fn state_on(log_directory: &Path, clock: &ManualClock) -> DaemonState {
+        let mut state = DaemonState::new_with_options(
+            "info".to_string(),
+            false,
+            log_directory.to_path_buf(),
+            vec![],
+            vec![],
+            true,
+        );
+        state.decision_tokens = table_on(clock);
+        state
+    }
+
+    fn register(
+        table: &DecisionTokenTable,
+        token: &[u8],
+        command: &[u8],
+        run_as: (u32, u32),
+        by: Option<PeerCred>,
+    ) {
+        let registrant = PeerProcess::of(by).expect("the registering process");
+        table.register(
+            token.to_vec(),
+            command.to_vec(),
+            run_as.0,
+            run_as.1,
+            registrant,
+        );
+    }
+
+    fn redeem(
+        table: &DecisionTokenTable,
+        token: &[u8],
+        command: &[u8],
+        run_as: (u32, u32),
+        by: Option<PeerCred>,
+    ) -> std::result::Result<(), String> {
+        table.validate_and_consume(token, command, run_as.0, run_as.1, by)
+    }
+
+    // End of the adapters.
+
+    /// A clock the test moves by hand.
+    #[derive(Clone)]
+    struct ManualClock(Arc<StdMutex<std::time::Instant>>);
+
+    impl ManualClock {
+        fn new() -> Self {
+            Self(Arc::new(StdMutex::new(std::time::Instant::now())))
+        }
+
+        fn now(&self) -> std::time::Instant {
+            *self.0.lock().expect("clock lock")
+        }
+
+        fn advance(&self, by: Duration) {
+            *self.0.lock().expect("clock lock") += by;
+        }
+    }
+
+    /// The test's own log file, whose path and size are printed if the test
+    /// fails.
+    struct TestLog(PathBuf);
+
+    impl TestLog {
+        fn new(test: &str) -> Self {
+            let dir = PathBuf::from("target/test-logs/ah-fs-snapshots-daemon");
+            std::fs::create_dir_all(&dir).expect("create test log directory");
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system time after the epoch")
+                .as_nanos();
+            let path = dir.join(format!("{test}-{}-{nanos}.log", std::process::id()));
+            std::fs::write(&path, format!("{test}\n")).expect("write test log");
+            Self(path)
+        }
+
+        fn write(&self, contents: &str) {
+            std::fs::write(&self.0, contents).expect("write test log");
+        }
+    }
+
+    impl std::fmt::Display for TestLog {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{}", self.0.display())
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                use std::io::Write as _;
+
+                let size = std::fs::metadata(&self.0).map(|meta| meta.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({size} bytes)",
+                    self.0.display()
+                );
+            }
+        }
+    }
+
+    /// Everything this process logs, at every level, once
+    /// [`Self::install_globally`] has run.
+    #[derive(Clone, Default)]
+    struct LogCapture(Arc<StdMutex<Vec<u8>>>);
+
+    impl std::io::Write for LogCapture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("capture lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl LogCapture {
+        /// Capture every thread's events, not only this one's: a line logged
+        /// from a thread the dispatcher hands work to counts as much as one
+        /// logged here. Only [`alone_in_a_fresh_process`] may call it.
+        fn install_globally(&self) {
+            let writer = self.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            tracing::subscriber::set_global_default(subscriber)
+                .expect("no subscriber is installed yet in a process running one test");
+        }
+
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().expect("capture lock")).into_owned()
+        }
+    }
+
+    /// Run the test `test` of this module again, alone, in a fresh process of
+    /// this test binary, and answer whether the caller is that process (and
+    /// should run the test's body). In the original process it asserts that
+    /// the run passed and answers `false`.
+    ///
+    /// A capture of log lines must not share its process with other tests:
+    /// when another test thread registers a `tracing` callsite at the moment
+    /// a subscriber is installed, the callsite's cached interest can miss the
+    /// new subscriber, and its lines are then silently not captured (seen
+    /// here: a `warn!` of the dispatcher went missing). A miss would hide
+    /// exactly the leak the capture looks for.
+    fn alone_in_a_fresh_process(test: &str, test_log: &TestLog) -> bool {
+        const ALONE: &str = "AH_DECISION_TOKEN_TEST_ALONE";
+        if std::env::var_os(ALONE).is_some() {
+            return true;
+        }
+        // libtest names a test by its path without the crate name.
+        let module = module_path!().split_once("::").map_or(module_path!(), |(_, module)| module);
+        let name = format!("{module}::{test}");
+        let output = std::fs::File::create(&test_log.0).expect("open test log");
+        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", &name, "--test-threads=1"])
+            .env(ALONE, "1")
+            .stdout(output.try_clone().expect("duplicate test log"))
+            .stderr(output)
+            .status()
+            .expect("run the test alone");
+        let report = std::fs::read_to_string(&test_log.0).unwrap_or_default();
+        assert!(
+            status.success() && report.contains("test result: ok. 1 passed"),
+            "{name}, run alone, did not pass ({status}); log={test_log}"
+        );
+        false
+    }
+
+    const SECRET_ENV_KEY: &str = "AH_TEST_DECISION_SECRET";
+    const SECRET_ENV_VALUE: &[u8] = b"env-SECRET-8b31e6c0f47a92d5";
+
+    /// A recognisable decision token, distinct per `n`.
+    fn secret_token(n: u32) -> Vec<u8> {
+        format!("tok-SECRET-5d2f9a71c3e84b06-{n:02}").into_bytes()
+    }
+
+    fn own_identity() -> (u32, u32) {
+        // SAFETY: geteuid/getegid have no preconditions and cannot fail.
+        unsafe { (libc::geteuid(), libc::getegid()) }
+    }
+
+    /// This test process, as the registering peer.
+    fn me() -> Option<PeerCred> {
+        let (uid, gid) = own_identity();
+        peer(uid, gid, std::process::id())
+    }
+
+    /// Another process of the same user.
+    fn sibling() -> Option<PeerCred> {
+        let (uid, gid) = own_identity();
+        peer(uid, gid, std::process::id().wrapping_add(1).max(2))
+    }
+
+    /// A process of another, unprivileged user, with this process's pid.
+    fn stranger() -> Option<PeerCred> {
+        let other = if own_identity().0 == 4242 { 4243 } else { 4242 };
+        peer(other, other, std::process::id())
+    }
+
+    /// A `RunElevated` of `/bin/sh -c script` as this process's own identity
+    /// (no privilege needed), carrying a secret in its environment.
+    fn run_request(script: &str, token: &[u8]) -> RunElevatedRequest {
+        let argv = vec![
+            b"/bin/sh".to_vec(),
+            b"-c".to_vec(),
+            script.as_bytes().to_vec(),
+        ];
+        let canonical_command =
+            canonical_command_from_argv_bytes(&argv).expect("canonical command");
+        let (uid, gid) = own_identity();
+        RunElevatedRequest {
+            argv,
+            env: vec![
+                (b"PATH".to_vec(), b"/usr/bin:/bin".to_vec()),
+                (
+                    SECRET_ENV_KEY.as_bytes().to_vec(),
+                    SECRET_ENV_VALUE.to_vec(),
+                ),
+            ],
+            workdir: b"/".to_vec(),
+            run_as_uid: uid,
+            run_as_gid: gid,
+            decision_token: token.to_vec(),
+            canonical_command,
+            stdio_mode: 0,
+            fd_count: 0,
+            session_socket: vec![],
+        }
+    }
+
+    /// The registration `request` needs.
+    fn registration_for(request: &RunElevatedRequest) -> Request {
+        Request::RegisterDecisionToken(DecisionTokenRegistration {
+            decision_token: request.decision_token.clone(),
+            canonical_command: request.canonical_command.clone(),
+            run_as_uid: request.run_as_uid,
+            run_as_gid: request.run_as_gid,
+        })
+    }
+
+    async fn dispatch(state: &DaemonState, request: Request, peer: Option<PeerCred>) -> Response {
+        state
+            .process_request(
+                request,
+                "decision-token-test".to_string(),
+                Vec::new(),
+                ActiveSessions::new(),
+                peer,
+            )
+            .await
+    }
+
+    /// Whether `path` exists within `patience` (an elevated child writes it).
+    async fn appears_within(path: &Path, patience: Duration) -> bool {
+        let deadline = std::time::Instant::now() + patience;
+        while std::time::Instant::now() < deadline {
+            if path.exists() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        path.exists()
+    }
+
+    fn refusal_text(response: &Response) -> Option<String> {
+        match response {
+            Response::Error(message) => Some(String::from_utf8_lossy(message).into_owned()),
+            _ => None,
+        }
+    }
+
+    /// The bytes of a decision token and the values of a `RunElevated`
+    /// environment reach no log line, at any level, on any path through the
+    /// two requests: a registration and a run that succeed, a sweep of an
+    /// expired token, and every refusal (`warn!`) of either request. The
+    /// operation, the request kinds and the environment's variable names
+    /// still do.
+    ///
+    /// The trampoline's `append_log` telemetry belongs to the macOS-only
+    /// `LaunchAgentHarborFsSandbox` handler, which this platform does not
+    /// run; `RunElevated` writes no `append_log` line.
+    #[tokio::test]
+    async fn decision_token_and_env_values_never_reach_a_log_line() {
+        const TEST: &str = "decision_token_and_env_values_never_reach_a_log_line";
+        let run_log = TestLog::new(TEST);
+        if !alone_in_a_fresh_process(TEST, &run_log) {
+            return;
+        }
+        let test_log = TestLog::new(&format!("{TEST}-captured"));
+        let capture = LogCapture::default();
+        capture.install_globally();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let clock = ManualClock::new();
+        let state = state_on(temp.path(), &clock);
+        let (_, gid) = own_identity();
+        let mut tokens = Vec::new();
+        let mut next_token = || {
+            let token = secret_token(tokens.len() as u32);
+            tokens.push(token.clone());
+            token
+        };
+
+        // A registration and a run that succeed.
+        let run = run_request("true", &next_token());
+        let response = dispatch(&state, registration_for(&run), me()).await;
+        assert!(
+            matches!(response, Response::Success(_)),
+            "registration: {response:?}; log={test_log}"
+        );
+        let response = dispatch(&state, Request::RunElevated(run.clone()), me()).await;
+        assert!(
+            matches!(response, Response::ElevatedResult(_)),
+            "run: {response:?}; log={test_log}"
+        );
+        // Replaying the consumed token.
+        dispatch(&state, Request::RunElevated(run), me()).await;
+        // A token nobody registered.
+        dispatch(
+            &state,
+            Request::RunElevated(run_request("true", &next_token())),
+            me(),
+        )
+        .await;
+        // A label that does not match argv, and an argv that is not UTF-8.
+        let mut mislabelled = run_request("true", &next_token());
+        dispatch(&state, registration_for(&mislabelled), me()).await;
+        mislabelled.canonical_command = b"false".to_vec();
+        dispatch(&state, Request::RunElevated(mislabelled), me()).await;
+        let mut not_utf8 = run_request("true", &next_token());
+        not_utf8.argv.push(vec![0xff, 0xfe]);
+        dispatch(&state, Request::RunElevated(not_utf8), me()).await;
+        // A command and an identity the token does not authorize.
+        let registered = run_request("true", &next_token());
+        dispatch(&state, registration_for(&registered), me()).await;
+        let other_command = run_request("false", &registered.decision_token);
+        dispatch(&state, Request::RunElevated(other_command), me()).await;
+        let registered = run_request("true", &next_token());
+        dispatch(&state, registration_for(&registered), me()).await;
+        let mut other_identity = registered.clone();
+        other_identity.run_as_gid = gid.wrapping_add(1);
+        dispatch(&state, Request::RunElevated(other_identity), me()).await;
+        // Presented by another process, another user, and nobody known.
+        for presenter in [sibling(), stranger(), None] {
+            let run = run_request("true", &next_token());
+            dispatch(&state, registration_for(&run), me()).await;
+            dispatch(&state, Request::RunElevated(run), presenter).await;
+        }
+        // Presented after it expired.
+        let late = run_request("true", &next_token());
+        dispatch(&state, registration_for(&late), me()).await;
+        clock.advance(DECISION_TOKEN_TTL + Duration::from_secs(1));
+        dispatch(&state, Request::RunElevated(late), me()).await;
+        // Swept unredeemed after it expired.
+        let abandoned = run_request("true", &next_token());
+        dispatch(&state, registration_for(&abandoned), me()).await;
+        clock.advance(DECISION_TOKEN_TTL + Duration::from_secs(1));
+        let _ = state.has_live_work().await;
+        // Registrations naming an identity the peer does not hold, and from
+        // a peer the daemon cannot identify.
+        let foreign = run_request("true", &next_token());
+        dispatch(&state, registration_for(&foreign), stranger()).await;
+        let anonymous = run_request("true", &next_token());
+        dispatch(&state, registration_for(&anonymous), None).await;
+
+        let log = capture.text();
+        test_log.write(&log);
+
+        for (index, token) in tokens.iter().enumerate() {
+            let forms = leaked_forms(&log, token);
+            assert!(
+                forms.is_empty(),
+                "decision token {index} reached a log line ({forms:?}); log={test_log}"
+            );
+        }
+        let forms = leaked_forms(&log, SECRET_ENV_VALUE);
+        assert!(
+            forms.is_empty(),
+            "an env value reached a log line ({forms:?}); log={test_log}"
+        );
+
+        // The control: the lines are still there and still say what happened.
+        for expected in [
+            "process_request",
+            "RegisterDecisionToken",
+            "RunElevated",
+            "run_elevated_spawn",
+            "run_elevated_denied",
+            "requested_identity_denied",
+            "decision_token_registration_denied",
+            "decision_token_expired",
+            SECRET_ENV_KEY,
+            "<redacted, ",
+        ] {
+            assert!(
+                log.contains(expected),
+                "the log no longer shows {expected:?}; log={test_log}"
+            );
+        }
+    }
+
+    /// A token registered by one process is refused to a process of another
+    /// user (with the registrant's pid), and the refusal consumes it. The
+    /// control: the registering process redeems a token, once.
+    #[test]
+    fn decision_token_is_refused_to_another_user() {
+        let test_log = TestLog::new("decision_token_is_refused_to_another_user");
+        let clock = ManualClock::new();
+        let table = table_on(&clock);
+        let registrant = peer(1000, 1000, 4100);
+
+        register(&table, b"tok-control", b"cmd", (0, 0), registrant);
+        assert_eq!(
+            redeem(&table, b"tok-control", b"cmd", (0, 0), registrant),
+            Ok(()),
+            "control: the registering process must redeem its token; log={test_log}"
+        );
+        assert!(
+            redeem(&table, b"tok-control", b"cmd", (0, 0), registrant).is_err(),
+            "control: a token is single-use; log={test_log}"
+        );
+
+        register(&table, b"tok-a", b"cmd", (0, 0), registrant);
+        let refusal = redeem(&table, b"tok-a", b"cmd", (0, 0), peer(1001, 1000, 4100));
+        assert!(
+            refusal.is_err(),
+            "a process of another user redeemed the token; log={test_log}"
+        );
+        assert!(
+            redeem(&table, b"tok-a", b"cmd", (0, 0), registrant).is_err(),
+            "the refusal did not consume the token; log={test_log}"
+        );
+        assert_eq!(table.unconsumed_count(), 0, "log={test_log}");
+    }
+
+    /// A token registered by one process is refused to another process of
+    /// the same user, the case a binding to the uid alone would miss (a
+    /// sandboxed agent runs as the broker's own user), and the refusal
+    /// consumes it. The control: the registering process redeems a token.
+    #[test]
+    fn decision_token_is_refused_to_another_process_of_the_same_user() {
+        let test_log =
+            TestLog::new("decision_token_is_refused_to_another_process_of_the_same_user");
+        let clock = ManualClock::new();
+        let table = table_on(&clock);
+        let registrant = peer(1000, 1000, 4100);
+
+        register(&table, b"tok-control", b"cmd", (0, 0), registrant);
+        assert_eq!(
+            redeem(&table, b"tok-control", b"cmd", (0, 0), registrant),
+            Ok(()),
+            "control: the registering process must redeem its token; log={test_log}"
+        );
+
+        register(&table, b"tok-a", b"cmd", (0, 0), registrant);
+        let refusal = redeem(&table, b"tok-a", b"cmd", (0, 0), peer(1000, 1000, 4101));
+        assert!(
+            refusal.is_err(),
+            "another process of the same user redeemed the token; log={test_log}"
+        );
+        assert!(
+            redeem(&table, b"tok-a", b"cmd", (0, 0), registrant).is_err(),
+            "the refusal did not consume the token; log={test_log}"
+        );
+        assert_eq!(table.unconsumed_count(), 0, "log={test_log}");
+    }
+
+    /// A request without peer credentials (stdin mode, or a platform that
+    /// reports none) cannot redeem a token, and the refusal consumes it. The
+    /// control: the registering process redeems a token.
+    #[test]
+    fn decision_token_is_refused_without_peer_credentials() {
+        let test_log = TestLog::new("decision_token_is_refused_without_peer_credentials");
+        let clock = ManualClock::new();
+        let table = table_on(&clock);
+        let registrant = peer(1000, 1000, 4100);
+
+        register(&table, b"tok-control", b"cmd", (0, 0), registrant);
+        assert_eq!(
+            redeem(&table, b"tok-control", b"cmd", (0, 0), registrant),
+            Ok(()),
+            "control: the registering process must redeem its token; log={test_log}"
+        );
+
+        register(&table, b"tok-a", b"cmd", (0, 0), registrant);
+        assert!(
+            redeem(&table, b"tok-a", b"cmd", (0, 0), None).is_err(),
+            "a request without peer credentials redeemed the token; log={test_log}"
+        );
+        assert!(
+            redeem(&table, b"tok-a", b"cmd", (0, 0), registrant).is_err(),
+            "the refusal did not consume the token; log={test_log}"
+        );
+    }
+
+    /// A token presented after its lifetime is refused and gone: presenting
+    /// it again finds nothing. The control: a token presented just inside
+    /// its lifetime is redeemed.
+    #[test]
+    fn decision_token_expires_after_its_ttl() {
+        let test_log = TestLog::new("decision_token_expires_after_its_ttl");
+        let clock = ManualClock::new();
+        let table = table_on(&clock);
+        let registrant = peer(1000, 1000, 4100);
+
+        register(&table, b"tok-control", b"cmd", (0, 0), registrant);
+        clock.advance(DECISION_TOKEN_TTL - Duration::from_millis(1));
+        assert_eq!(
+            redeem(&table, b"tok-control", b"cmd", (0, 0), registrant),
+            Ok(()),
+            "control: a token is redeemable until its lifetime ends; log={test_log}"
+        );
+
+        register(&table, b"tok-late", b"cmd", (0, 0), registrant);
+        clock.advance(DECISION_TOKEN_TTL + Duration::from_millis(1));
+        let refusal = redeem(&table, b"tok-late", b"cmd", (0, 0), registrant);
+        assert!(
+            refusal.as_ref().is_err_and(|message| message.contains("expired")),
+            "a token past its lifetime was not refused as expired: {refusal:?}; log={test_log}"
+        );
+        let again = redeem(&table, b"tok-late", b"cmd", (0, 0), registrant);
+        assert!(
+            again
+                .as_ref()
+                .is_err_and(|message| message.contains("unknown or already-consumed")),
+            "the expired token was not purged: {again:?}; log={test_log}"
+        );
+        assert_eq!(table.unconsumed_count(), 0, "log={test_log}");
+    }
+
+    /// `unconsumed_count`/`has_unconsumed` count a token only within its
+    /// lifetime and purge it after: an abandoned token no longer holds the
+    /// daemon. The control: unexpired tokens are counted.
+    #[test]
+    fn decision_token_count_ignores_and_purges_expired_tokens() {
+        let test_log = TestLog::new("decision_token_count_ignores_and_purges_expired_tokens");
+        let clock = ManualClock::new();
+        let table = table_on(&clock);
+        let registrant = peer(1000, 1000, 4100);
+        let half = DECISION_TOKEN_TTL / 2;
+
+        register(&table, b"tok-first", b"cmd", (0, 0), registrant);
+        clock.advance(half);
+        register(&table, b"tok-second", b"cmd", (0, 0), registrant);
+        assert_eq!(
+            table.unconsumed_count(),
+            2,
+            "control: unexpired tokens count; log={test_log}"
+        );
+        assert!(table.has_unconsumed(), "log={test_log}");
+
+        clock.advance(half + Duration::from_millis(1));
+        assert_eq!(
+            table.unconsumed_count(),
+            1,
+            "the first token expired but still counts; log={test_log}"
+        );
+
+        clock.advance(half);
+        assert_eq!(
+            table.unconsumed_count(),
+            0,
+            "both tokens expired but still count; log={test_log}"
+        );
+        assert!(!table.has_unconsumed(), "log={test_log}");
+        let purged = redeem(&table, b"tok-second", b"cmd", (0, 0), registrant);
+        assert!(
+            purged
+                .as_ref()
+                .is_err_and(|message| message.contains("unknown or already-consumed")),
+            "the count did not purge the expired token: {purged:?}; log={test_log}"
+        );
+    }
+
+    /// Through the dispatcher: a token registered by this process does not
+    /// run its command for another process of the same user, a process of
+    /// another user, or a peer without credentials. The control: it runs for
+    /// the process that registered it.
+    #[tokio::test]
+    async fn decision_token_runs_its_command_only_for_the_registering_process() {
+        let test_log =
+            TestLog::new("decision_token_runs_its_command_only_for_the_registering_process");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let clock = ManualClock::new();
+        let state = state_on(temp.path(), &clock);
+
+        for (index, (who, presenter)) in [
+            ("another process of the same user", sibling()),
+            ("a process of another user", stranger()),
+            ("a peer without credentials", None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let marker = temp.path().join(format!("ran-{index}"));
+            let run = run_request(
+                &format!("printf ran > '{}'", marker.display()),
+                &secret_token(index as u32),
+            );
+            let response = dispatch(&state, registration_for(&run), me()).await;
+            assert!(
+                matches!(response, Response::Success(_)),
+                "{who}: registration: {response:?}; log={test_log}"
+            );
+            let response = dispatch(&state, Request::RunElevated(run), presenter).await;
+            assert!(
+                refusal_text(&response).is_some(),
+                "{who} redeemed a token it did not register: {response:?}; log={test_log}"
+            );
+            assert!(
+                !appears_within(&marker, Duration::from_millis(300)).await,
+                "{who}: the elevated command ran; log={test_log}"
+            );
+        }
+
+        let marker = temp.path().join("ran-registrant");
+        let run = run_request(
+            &format!("printf ran > '{}'", marker.display()),
+            &secret_token(9),
+        );
+        let response = dispatch(&state, registration_for(&run), me()).await;
+        assert!(
+            matches!(response, Response::Success(_)),
+            "control: registration: {response:?}; log={test_log}"
+        );
+        let response = dispatch(&state, Request::RunElevated(run), me()).await;
+        assert!(
+            matches!(response, Response::ElevatedResult(_)),
+            "control: the registering process's run was refused: {response:?}; log={test_log}"
+        );
+        assert!(
+            appears_within(&marker, Duration::from_secs(10)).await,
+            "control: the registering process's command did not run; log={test_log}"
+        );
+    }
+
+    /// A registration from a peer the daemon cannot identify as a process
+    /// (stdin mode: no credentials; or no pid reported) is refused and
+    /// registers nothing, so no token exists that nobody could be bound to.
+    /// The control: a peer with a pid registers.
+    #[tokio::test]
+    async fn decision_token_registration_requires_a_known_peer_process() {
+        let test_log = TestLog::new("decision_token_registration_requires_a_known_peer_process");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let clock = ManualClock::new();
+        let state = state_on(temp.path(), &clock);
+        let (uid, gid) = own_identity();
+
+        for (who, registrant) in [
+            ("no peer credentials (stdin mode)", None),
+            ("a peer without a pid", Some(PeerCred::new(uid, gid))),
+        ] {
+            let run = run_request("true", &secret_token(1));
+            let response = dispatch(&state, registration_for(&run), registrant).await;
+            assert!(
+                refusal_text(&response).is_some(),
+                "{who}: the registration was accepted: {response:?}; log={test_log}"
+            );
+            assert_eq!(
+                state.decision_tokens.unconsumed_count(),
+                0,
+                "{who}: a refused registration left a token; log={test_log}"
+            );
+        }
+
+        let run = run_request("true", &secret_token(2));
+        let response = dispatch(&state, registration_for(&run), me()).await;
+        assert!(
+            matches!(response, Response::Success(_)),
+            "control: registration: {response:?}; log={test_log}"
+        );
+        assert_eq!(
+            state.decision_tokens.unconsumed_count(),
+            1,
+            "log={test_log}"
+        );
+    }
+
+    /// The hold the 2026-11-25 issue records: an unredeemed token keeps
+    /// `has_live_work` true, and with it the daemon's idle exit and binary
+    /// replacement, but only for the token's lifetime. After it the daemon
+    /// idle-exits. The control: an unexpired token holds it.
+    #[tokio::test]
+    async fn decision_token_expiry_releases_the_idle_exit_hold() {
+        const IDLE: Duration = Duration::from_millis(200);
+        const PATIENCE: Duration = Duration::from_secs(3);
+
+        let test_log = TestLog::new("decision_token_expiry_releases_the_idle_exit_hold");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let clock = ManualClock::new();
+        let state = state_on(temp.path(), &clock);
+        register(&state.decision_tokens, b"tok-held", b"true", (0, 0), me());
+        assert!(
+            state.has_live_work().await,
+            "control: an unexpired token must hold the daemon; log={test_log}"
+        );
+
+        clock.advance(DECISION_TOKEN_TTL + Duration::from_millis(1));
+        assert!(
+            !state.has_live_work().await,
+            "an expired token still holds the daemon; log={test_log}"
+        );
+
+        let socket_path = temp.path().join("daemon.sock");
+        let std_listener =
+            std::os::unix::net::UnixListener::bind(&socket_path).expect("bind test socket");
+        std_listener.set_nonblocking(true).expect("nonblocking listener");
+        let listener = UnixListener::from_std(std_listener).expect("tokio listener");
+        let mut server = DaemonServer::from_listener(listener, socket_path, Arc::new(state))
+            .with_idle_exit_after(Some(IDLE));
+        let result = timeout(PATIENCE, server.run()).await;
+        assert!(
+            matches!(result, Ok(Ok(()))),
+            "the daemon did not exit while only an expired token remained: {result:?}; \
+             log={test_log}"
+        );
+        assert!(server.exited_idle(), "log={test_log}");
+    }
+
+    /// The pid a kernel reports names a process only when it is positive: 0
+    /// is a peer in a pid namespace the daemon cannot see.
+    #[test]
+    fn decision_token_peer_pid_is_taken_only_when_it_names_a_process() {
+        assert_eq!(reported_peer_pid(4100), Some(4100));
+        assert_eq!(reported_peer_pid(0), None);
+        assert_eq!(reported_peer_pid(-1), None);
+        assert_eq!(PeerProcess::of(None), None);
+        assert_eq!(PeerProcess::of(Some(PeerCred::new(1000, 1000))), None);
+        assert_eq!(
+            PeerProcess::of(peer(1000, 1000, 4100)),
+            Some(PeerProcess {
+                uid: 1000,
+                pid: 4100
+            })
+        );
     }
 }

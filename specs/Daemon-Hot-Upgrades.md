@@ -1956,7 +1956,8 @@ upgrade-time restart unit and over both combined. -->
 ([Packaging.md](Packaging.md#packaged-component-upgrade-stance)). Package
 upgrades never stop it, because it holds live work in memory: AgentHarborFS
 FUSE mount hosts and interpose supervisors, the sandbox and elevated child
-processes it spawned, and single-use elevation decision tokens. ZFS leases are
+processes it spawned, and single-use elevation decision tokens (each for at most
+its 60 s lifetime). ZFS leases are
 not in that list; they live in ZFS user properties and survive any restart.
 
 The daemon is replaced by **idle exit**. When it runs under socket activation,
@@ -1981,7 +1982,9 @@ Rules:
   - no client connection is open;
   - no sandbox or elevated child process it spawned is still registered;
   - no AgentHarborFS FUSE mount host or interpose supervisor is live;
-  - no decision token is registered and unconsumed;
+  - no decision token is registered, unconsumed and unexpired (a token expires
+    60 s after its registration, so one its broker abandoned holds the daemon
+    no longer than that);
   - the daemon is not already shutting down.
 
   Any change that breaks the predicate restarts the idle clock.
@@ -2015,7 +2018,8 @@ Tests:
   daemon alive;
 - integration-test a daemon started with an inherited listener: it exits with
   status 0 after the idle period; it does not exit while a client connection,
-  a registered child, a live mount host or an unconsumed token exists; and a
+  a registered child, a live mount host or an unconsumed token exists, while an
+  expired token does not keep it; and a
   connection queued while it exits is served by the next instance;
 - integration-test that a self-bound daemon ignores the flag;
 - NixOS VM test: switch the package while a client holds a connection, check

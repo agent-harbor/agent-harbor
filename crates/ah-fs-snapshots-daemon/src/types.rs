@@ -289,7 +289,10 @@ pub enum Response {
 /// (Sudo-Broker M7). The broker mints the token after policy + approval and
 /// binds it to the canonical command and requested identity; the daemon stores
 /// it and validates+consumes it when the matching `RunElevated` arrives.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+///
+/// `Debug` is written by hand so the token never reaches a log: see
+/// [`RedactedLen`].
+#[derive(Clone, PartialEq, Eq, Encode, Decode)]
 pub struct DecisionTokenRegistration {
     /// Opaque single-use token bytes (broker-generated random nonce).
     pub decision_token: Vec<u8>,
@@ -305,8 +308,12 @@ pub struct DecisionTokenRegistration {
 /// Request to run an approved privileged command (Sudo-Broker M7). Mirrors
 /// `MacosLaunchRequest` minus the seatbelt/chroot fields — there is no
 /// privilege-drop sandboxing here; the command runs *elevated* as the requested
-/// identity. Authorization is by the single-use `decision_token`, not peer uid.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+/// identity. Authorization is by the single-use `decision_token`, bound to the
+/// peer process that registered it.
+///
+/// `Debug` is written by hand so neither the token nor an environment value
+/// reaches a log: see [`RedactedLen`] and [`EnvKeys`].
+#[derive(Clone, PartialEq, Eq, Encode, Decode)]
 pub struct RunElevatedRequest {
     /// argv (program + args), each entry is UTF-8 bytes.
     pub argv: Vec<Vec<u8>>,
@@ -361,7 +368,10 @@ pub struct ResetFskitRequest {
 pub struct RecoverAgentHarborFsWedgeRequest {}
 
 /// macOS privileged launch request (trampoline).
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+///
+/// `Debug` is written by hand so no environment value (the workload's
+/// environment carries its credentials) reaches a log: see [`EnvKeys`].
+#[derive(Clone, PartialEq, Eq, Encode, Decode)]
 pub struct MacosLaunchRequest {
     /// argv (program + args), each entry is UTF-8 bytes.
     pub argv: Vec<Vec<u8>>,
@@ -403,6 +413,135 @@ pub struct MacosLaunchRequest {
     pub fd_count: u8,
     /// Whether to enter the provided chroot (testing-only escape hatch).
     pub apply_chroot: bool,
+}
+
+/// Formats a secret as its length only: `<redacted, N bytes>`.
+///
+/// The daemon logs every request it decodes at `info` (`process_request`), and
+/// a request's `Debug` is what that line prints. A decision token is a bearer
+/// capability until it is consumed, and an environment value can be a
+/// credential, so neither may appear in a log in any form: raw, hex, or the
+/// byte list a derived `Debug` prints for a `Vec<u8>`
+/// (`specs/Logging-Guidelines.md`: never log tokens or other secrets).
+pub struct RedactedLen(pub usize);
+
+impl std::fmt::Debug for RedactedLen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "<redacted, {} bytes>", self.0)
+    }
+}
+
+/// Formats an environment as its variable names only; every value is left
+/// out, because any of them can be a credential.
+pub struct EnvKeys<'a>(pub &'a [(Vec<u8>, Vec<u8>)]);
+
+impl std::fmt::Debug for EnvKeys<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list()
+            .entries(self.0.iter().map(|(key, _)| String::from_utf8_lossy(key)))
+            .finish()
+    }
+}
+
+// The three impls below destructure `self` exhaustively, so a field added to
+// one of these requests fails to compile until its author decides how the
+// field is printed, instead of being printed raw by default.
+
+impl std::fmt::Debug for DecisionTokenRegistration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            decision_token,
+            canonical_command,
+            run_as_uid,
+            run_as_gid,
+        } = self;
+        f.debug_struct("DecisionTokenRegistration")
+            .field("decision_token", &RedactedLen(decision_token.len()))
+            .field("canonical_command", canonical_command)
+            .field("run_as_uid", run_as_uid)
+            .field("run_as_gid", run_as_gid)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for RunElevatedRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            argv,
+            env,
+            workdir,
+            run_as_uid,
+            run_as_gid,
+            decision_token,
+            canonical_command,
+            stdio_mode,
+            fd_count,
+            session_socket,
+        } = self;
+        f.debug_struct("RunElevatedRequest")
+            .field("argv", argv)
+            .field("env_keys", &EnvKeys(env))
+            .field("workdir", workdir)
+            .field("run_as_uid", run_as_uid)
+            .field("run_as_gid", run_as_gid)
+            .field("decision_token", &RedactedLen(decision_token.len()))
+            .field("canonical_command", canonical_command)
+            .field("stdio_mode", stdio_mode)
+            .field("fd_count", fd_count)
+            .field("session_socket", session_socket)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for MacosLaunchRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            argv,
+            env,
+            workdir,
+            chroot,
+            uid,
+            gid,
+            allow_read,
+            allow_write,
+            allow_exec,
+            deny_read,
+            allow_unix_sockets,
+            allow_network,
+            allow_file_map,
+            mmap_exec_policy,
+            mmap_exec_allowlist,
+            harden_process,
+            apply_seatbelt,
+            session_socket,
+            stdio_mode,
+            fd_count,
+            apply_chroot,
+        } = self;
+        f.debug_struct("MacosLaunchRequest")
+            .field("argv", argv)
+            .field("env_keys", &EnvKeys(env))
+            .field("workdir", workdir)
+            .field("chroot", chroot)
+            .field("uid", uid)
+            .field("gid", gid)
+            .field("allow_read", allow_read)
+            .field("allow_write", allow_write)
+            .field("allow_exec", allow_exec)
+            .field("deny_read", deny_read)
+            .field("allow_unix_sockets", allow_unix_sockets)
+            .field("allow_network", allow_network)
+            .field("allow_file_map", allow_file_map)
+            .field("mmap_exec_policy", mmap_exec_policy)
+            .field("mmap_exec_allowlist", mmap_exec_allowlist)
+            .field("harden_process", harden_process)
+            .field("apply_seatbelt", apply_seatbelt)
+            .field("session_socket", session_socket)
+            .field("stdio_mode", stdio_mode)
+            .field("fd_count", fd_count)
+            .field("apply_chroot", apply_chroot)
+            .finish()
+    }
 }
 
 /// Result of a daemon-launched macOS sandbox process.
@@ -911,6 +1050,34 @@ impl Response {
 /// evidence that the owned resource exists, as opposed to any other refusal.
 pub const ZFS_TARGET_REMAINS_PRESENT: &str = "remains present after exact cleanup";
 
+/// The forms in which `secret` appears in `text`: raw, hex, or as the byte
+/// list a derived `Debug` prints for a `Vec<u8>` (compared with whitespace
+/// removed, which also catches the pretty-printed `{:#?}` list). Empty when it
+/// appears in none of them.
+#[cfg(test)]
+pub(crate) fn leaked_forms(text: &str, secret: &[u8]) -> Vec<&'static str> {
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    // The list without its brackets, so a list split across lines or nested
+    // in a larger one is still found.
+    let byte_list: String = format!("{secret:?}")
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '[' && *c != ']')
+        .collect();
+    let hex_lower: String = secret.iter().map(|byte| format!("{byte:02x}")).collect();
+    let hex_upper = hex_lower.to_uppercase();
+    let mut forms = Vec::new();
+    if text.contains(String::from_utf8_lossy(secret).as_ref()) {
+        forms.push("raw");
+    }
+    if text.contains(&hex_lower) || text.contains(&hex_upper) {
+        forms.push("hex");
+    }
+    if compact.contains(&byte_list) {
+        forms.push("{:?} byte list");
+    }
+    forms
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1219,5 +1386,109 @@ mod tests {
             Request::from_ssz_bytes(&encoded).expect("decode exact absence request"),
             confirm
         );
+    }
+
+    /// A decision token and the values of an environment never appear in a
+    /// request's `Debug`, which is the form the daemon logs every request in
+    /// (`process_request`), compact or pretty; the token's length, the
+    /// variable names and the request kinds do.
+    #[test]
+    fn decision_token_and_env_values_are_redacted_from_debug() {
+        let log = std::env::temp_dir().join(format!(
+            "ah-test-decision-token-debug-{}-{}.log",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock after UNIX_EPOCH")
+                .as_nanos()
+        ));
+        std::fs::write(
+            &log,
+            "decision token and env values are redacted from Debug\n",
+        )
+        .expect("write test log");
+        let _failure_log = FailureLog(&log);
+
+        let token = b"tok-SECRET-0a1b2c3d4e5f".to_vec();
+        let value = b"env-SECRET-6a7b8c9d".to_vec();
+        let env = vec![
+            (b"PATH".to_vec(), b"/usr/bin:/bin".to_vec()),
+            (b"AH_TEST_SECRET".to_vec(), value.clone()),
+        ];
+        let registration = Request::RegisterDecisionToken(DecisionTokenRegistration {
+            decision_token: token.clone(),
+            canonical_command: b"true".to_vec(),
+            run_as_uid: 0,
+            run_as_gid: 0,
+        });
+        let run = Request::RunElevated(RunElevatedRequest {
+            argv: vec![b"true".to_vec()],
+            env: env.clone(),
+            workdir: b"/".to_vec(),
+            run_as_uid: 0,
+            run_as_gid: 0,
+            decision_token: token.clone(),
+            canonical_command: b"true".to_vec(),
+            stdio_mode: 1,
+            fd_count: 3,
+            session_socket: vec![],
+        });
+        let launch = Request::LaunchAgentHarborFsSandbox(MacosLaunchRequest {
+            argv: vec![b"true".to_vec()],
+            env,
+            workdir: b"/".to_vec(),
+            chroot: vec![],
+            uid: 0,
+            gid: 0,
+            allow_read: vec![],
+            allow_write: vec![],
+            allow_exec: vec![],
+            deny_read: vec![],
+            allow_unix_sockets: vec![],
+            allow_network: false,
+            allow_file_map: false,
+            mmap_exec_policy: 0,
+            mmap_exec_allowlist: vec![],
+            harden_process: false,
+            apply_seatbelt: false,
+            session_socket: vec![],
+            stdio_mode: 0,
+            fd_count: 0,
+            apply_chroot: false,
+        });
+
+        for (request, carries_token) in [(&registration, true), (&run, true), (&launch, false)] {
+            for rendering in [format!("{request:?}"), format!("{request:#?}")] {
+                for (secret, what) in [(&token, "the decision token"), (&value, "an env value")] {
+                    let forms = leaked_forms(&rendering, secret);
+                    assert!(
+                        forms.is_empty(),
+                        "{what} is in a request's Debug ({forms:?}): {rendering}; log={}",
+                        log.display()
+                    );
+                }
+                assert!(
+                    rendering.contains(request.kind()),
+                    "the request kind is gone from its Debug: {rendering}; log={}",
+                    log.display()
+                );
+                if carries_token {
+                    assert!(
+                        rendering.contains("decision_token: <redacted, 23 bytes>"),
+                        "the token's place and length are gone from its Debug: {rendering}; \
+                         log={}",
+                        log.display()
+                    );
+                }
+                if !matches!(request, Request::RegisterDecisionToken(_)) {
+                    assert!(
+                        rendering.contains("\"PATH\"") && rendering.contains("\"AH_TEST_SECRET\""),
+                        "the environment's variable names are gone from its Debug: {rendering}; \
+                         log={}",
+                        log.display()
+                    );
+                }
+            }
+        }
     }
 }
