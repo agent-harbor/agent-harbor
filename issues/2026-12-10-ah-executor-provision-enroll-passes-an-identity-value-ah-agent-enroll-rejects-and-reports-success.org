@@ -1,0 +1,59 @@
+#+TITLE: ah executor provision --enroll runs ah agent enroll --identity insecure, which ah agent enroll rejects, and still reports success
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a (spec-vs-implementation audit, code and spec reading; not run)
+  :area: crates/ah-cli/src/executor/provision.rs (=enroll_executor=), crates/ah-cli/src/agent/enroll.rs (=IdentityProvider=, =EnrollArgs::identity=)
+  :spec: specs/VM-Orchestration/VM-Orchestration-Overview.md § "1. Remote Provisioning via =ah="
+  :kind: differs
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p7
+  :END:
+
+  Status: provisional, needs a confirmation test.
+
+* Expected
+
+  =specs/VM-Orchestration/VM-Orchestration-Overview.md:350-351@e6e2e741a= (§ "1. Remote
+  Provisioning via =ah="): "# Install AH on a remote machine and enroll it as an executor /
+  =ah executor provision --host user@192.168.1.50 --enroll --access-point https://ah.example.com=",
+  and =:366@e6e2e741a=: "Optionally enrolls the machine as an executor with an access point".
+
+* Observed
+
+  - =enroll_executor= (=crates/ah-cli/src/executor/provision.rs:968-1012@e6e2e741a=) runs on the
+    remote host =nohup ah agent enroll --remote-server '<url>' --identity insecure >
+    /tmp/ah-enroll.log 2>&1 &= (:978; the comment at :975 calls =insecure= the provisioning
+    identity).
+  - =ah agent enroll='s =--identity= is a clap =ValueEnum= =IdentityProvider= with the values
+    =spiffe=, =files=, =vault=, =exec= only (=crates/ah-cli/src/agent/enroll.rs:76-101@e6e2e741a=;
+    =EnrollArgs::identity=, :150-154, default =spiffe=). =insecure= is refused at argument
+    parsing ("invalid value 'insecure' for '--identity <IDENTITY>'"), so the backgrounded
+    enroll exits at once and the machine is never enrolled.
+  - =enroll_executor= returns =Ok(())= on every path: a non-zero shell status only warns, and
+    a failed liveness check (=sleep 2 && pgrep -f 'ah agent enroll'=) only warns and prints
+    "Enrollment command sent. Verify with: ...". =provision= continues as if enrolled.
+
+  =milestones/Session-Starting-Points.plan.org= (M41) lists proving enrollment against a real
+  access point as outstanding, but not this defect.
+
+* Reproduction / test idea
+
+  - Repository: agent-harbor. Entry point: =ah agent enroll --remote-server https://ap.example
+    --identity insecure= on any host (the command provision sends).
+  - Expected failing output today: clap's =invalid value 'insecure' for '--identity
+    <IDENTITY>'= (exit 2); =ah executor provision --enroll --access-point <url>= still ends
+    without an error.
+  - Test (any platform, =crates/ah-cli/src/executor/provision.rs= tests): take the command
+    =enroll_executor= sends, strip =nohup= and the redirections, and parse it with the real =ah=
+    clap parser; assert success. A second test: with a mock transport whose liveness check
+    fails, =enroll_executor= returns =Err=.
+
+* Notes
+
+  Which identity provider provisioning should use (and whether it should enroll through
+  =ah agent enroll= or =ah login=, which =specs/Executor-Enrollment.md= documents with
+  =--identity-provider=) is for the owner; any valid value plus a failing exit when the
+  enrollment does not start meets the spec.

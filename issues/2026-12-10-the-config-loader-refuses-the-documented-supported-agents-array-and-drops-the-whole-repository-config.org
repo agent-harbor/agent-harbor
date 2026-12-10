@@ -1,0 +1,71 @@
+#+TITLE: The config loader refuses the documented repo.supported-agents array, so the whole repository config layer fails
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a (spec-vs-implementation audit, code and spec reading; not run)
+  :area: crates/ah-config-types/src/repo.rs (=SupportedAgents=), crates/config-core/build.rs (its schema mirror), crates/config-core/src/loader.rs (=validate_against_schema=)
+  :spec: specs/Schemas/config.schema.json =$defs/SupportedAgents=
+  :kind: differs
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p7
+  :END:
+
+  Status: provisional, needs a confirmation test.
+
+* Expected
+
+  =specs/Schemas/config.schema.json:31-36@e6e2e741a= (=$defs/SupportedAgents=):
+
+  #+begin_example
+  "SupportedAgents": {
+    "oneOf": [
+      { "type": "string", "const": "all" },
+      { "type": "array", "items": { "$ref": "#/$defs/AgentName" }, "uniqueItems": true }
+    ]
+  },
+  #+end_example
+
+  referenced by the =repo= section (=:167=). =specs/Configuration.md:5883@e6e2e741a= documents
+  the same: =supported-agents = "all" # or ["codex","claude","grok","cursor"]=.
+
+* Observed
+
+  =SupportedAgents= (=crates/ah-config-types/src/repo.rs:110-115@e6e2e741a=, and its mirror in
+  =crates/config-core/build.rs:156-161=) is
+
+  #+begin_example
+  #[serde(rename_all = "kebab-case")]
+  pub enum SupportedAgents { All, List(Vec<String>) }
+  #+end_example
+
+  an externally tagged serde enum: it reads ="all"= or a table ={ list = [...] }=, never a
+  bare array. The loader validates each configuration file against the schema generated from
+  these types (=crates/config-core/src/loader.rs:22-47=, =schema_json= from
+  =schemars::schema_for!(crate::schema::SchemaRoot)=; =validate_against_schema=, :55-62), so a
+  repository config holding =supported-agents = ["codex", "claude"]= fails "Config schema
+  validation failed" and the whole layer is refused, with every other key in that file.
+  The only tests use ="all"= (=crates/config-core/src/lib.rs:1723,1911,2319=).
+
+  Nothing reads =specs/Schemas/config.schema.json= at run time; =scripts/conf-schema-validate.sh=
+  only compiles it, so the disagreement is not caught.
+
+* Reproduction / test idea
+
+  - Repository: agent-harbor. Entry point: the config loader (=config-core=), e.g. a test
+    beside =crates/config-core/src/lib.rs:1723=, or =ah config show= in a repository whose
+    =.agents/config.toml= (repo scope) holds the array.
+  - Provocation: =[repo]= with =supported-agents = ["codex", "claude"]=.
+  - Expected failing output today: a layer fault "Config schema validation failed" naming
+    =repo.supported-agents=, and the repository layer's other keys missing from the resolved
+    configuration. Per the specs: the array is accepted.
+  - Platform: any.
+
+* Notes
+
+  Either give =SupportedAgents= an untagged representation (string ="all"= or an array), or
+  change both specs to the table form. Separately, the schema's =AgentName= list has no
+  =grok=, which Configuration.md's example uses; and the schema spells the key
+  =supportedAgents=, not =supported-agents= (recorded in the audit ledger with the other
+  key-name drift of this file).

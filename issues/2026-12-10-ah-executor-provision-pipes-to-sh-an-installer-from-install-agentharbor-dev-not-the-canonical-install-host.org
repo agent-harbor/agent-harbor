@@ -1,0 +1,73 @@
+#+TITLE: ah executor provision pipes to sh an installer from install.agentharbor.dev, a host that does not resolve, not the canonical install.agent-harbor.com
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a (spec-vs-implementation audit, code and spec reading; DNS lookups from a cloud container on 2026-12-10; nothing built or run)
+  :area: crates/ah-cli/src/executor/provision.rs (=INSTALL_SCRIPT_URL=, =install_agent_harbor=)
+  :spec: specs/VM-Orchestration/VM-Orchestration-Overview.md § VM Provisioning → "1. Remote Provisioning via =ah=", "2. Manual Installation"
+  :kind: differs
+  :severity: high (security: supply chain), provisional until the domain's ownership is checked
+  :needs: owner decision (which domains Agent Harbor owns; the spec's URL)
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p7
+  :END:
+
+  Status: provisional, needs a confirmation test. Security finding.
+
+* Expected
+
+  =specs/VM-Orchestration/VM-Orchestration-Overview.md:339-340@e6e2e741a= (§ VM Provisioning):
+  "VMs just need standard Agent Harbor installation. Use any distro the user prefers, run the
+  standard install script, and verify ...". =:364@e6e2e741a= (§ "1. Remote Provisioning via
+  =ah="), of =ah executor provision=: "Installs Agent Harbor via the appropriate method".
+  =:375@e6e2e741a= (§ "2. Manual Installation"): "Run the standard AH install script: =curl
+  -fsSL https://agent-harbor.dev/install.sh | sh=".
+
+  The standard install script is published at =https://install.agent-harbor.com=
+  (=install/README.md:9@e6e2e741a=, "Canonical Install Script ... <https://install.agent-harbor.com/install.sh>"),
+  and =ah-vm='s provisioning uses it (=crates/ah-vm/src/provision.rs:77@e6e2e741a=,
+  =pub const INSTALL_SCRIPT_URL: &str = "https://install.agent-harbor.com";=).
+
+* Observed
+
+  =crates/ah-cli/src/executor/provision.rs:713@e6e2e741a=:
+  =const INSTALL_SCRIPT_URL: &str = "https://install.agentharbor.dev";= (no hyphen, =.dev=),
+  added with the command in 5cc5c54919 (2026-03-11) and named by no other source file.
+  =install_agent_harbor= (=provision.rs:730-800@e6e2e741a=, step 2 of =provision=, :1249) runs
+  on the remote host, as the SSH user:
+
+  - =curl -fsSL https://install.agentharbor.dev | sh=, then on failure
+    =wget -qO- https://install.agentharbor.dev | sh=;
+  - on Windows, =Invoke-WebRequest -Uri 'https://install.agentharbor.dev' -OutFile
+    $env:TEMP\install-ah.ps1; & $env:TEMP\install-ah.ps1= (the POSIX installer's URL saved as a
+    =.ps1=).
+
+  From this container on 2026-12-10, =getent hosts install.agentharbor.dev= and =getent hosts
+  agentharbor.dev= found no address (exit 2), while =install.agent-harbor.com= and
+  =agent-harbor.dev= resolved. So today the install step cannot fetch anything and
+  =ah executor provision= fails at "Failed to install Agent Harbor"; and if =agentharbor.dev=
+  is not a domain Agent Harbor holds, whoever registers it gets their script run by =sh= (or
+  PowerShell) on every machine an operator provisions, with the SSH user's rights (often
+  root or an administrator, since the next steps set up ZFS and enroll an executor).
+
+  The spec's own manual URL (=https://agent-harbor.dev/install.sh=) is a third spelling,
+  different from the README's canonical one.
+
+* Reproduction / test idea
+
+  - Repository: agent-harbor. Entry point: =ah executor provision --host <ssh-host>=, or
+    =install_agent_harbor= with the mock transport the module's tests use.
+  - Unit test (any platform, =crates/ah-cli/src/executor/provision.rs= tests): assert that the
+    command =install_agent_harbor= sends for Linux contains =ah_vm::provision::INSTALL_SCRIPT_URL=
+    (or that both crates share one constant), and that the Windows branch fetches the
+    PowerShell installer's published URL. Fails today: the command holds
+    =https://install.agentharbor.dev=.
+  - Network check (manual): =getent hosts install.agentharbor.dev= → no address;
+    =getent hosts install.agent-harbor.com= → addresses.
+
+* Notes
+
+  Owner: confirm whether =agentharbor.dev= is registered to Agent Harbor (if it is not,
+  consider registering it defensively, since released =ah= binaries carry this URL), make
+  =ah executor provision= use the canonical constant, and give the spec the canonical URL.

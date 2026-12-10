@@ -1,0 +1,61 @@
+#+TITLE: ah executor provision verifies with ah health --self-check, a flag that does not exist, so every verified provisioning fails
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a (spec-vs-implementation audit, code and spec reading; not run)
+  :area: crates/ah-cli/src/executor/provision.rs (=verify_installation=), crates/ah-cli/src/health/mod.rs (=HealthArgs::self_test=)
+  :spec: specs/VM-Orchestration/VM-Orchestration-Overview.md § VM Provisioning
+  :kind: differs
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p7
+  :END:
+
+  Status: provisional, needs a confirmation test.
+
+* Expected
+
+  =specs/VM-Orchestration/VM-Orchestration-Overview.md:339-340@e6e2e741a= (§ VM Provisioning):
+  "run the standard install script, and verify with =ah health --self-check=."; =:367@e6e2e741a=
+  (§ "1. Remote Provisioning via =ah="), of =ah executor provision=: "Verifies installation with
+  =ah health --self-check="; =:377@e6e2e741a= (§ "2. Manual Installation"): "Verify with =ah
+  health --self-check=".
+
+  The verification the spec describes can run and passes on a good installation.
+
+* Observed
+
+  - =ah health= has no =--self-check=: =HealthArgs= declares =#[arg(long, help = "Run quick
+    installation self-test")] pub(crate) self_test: bool= (=crates/ah-cli/src/health/mod.rs:82-83@e6e2e741a=),
+    i.e. =--self-test=, with no alias. clap refuses =--self-check= as an unexpected argument
+    (exit 2).
+  - =verify_installation= (=crates/ah-cli/src/executor/provision.rs:1020-1050@e6e2e741a=; the function starts at :1027) runs
+    =transport.exec("ah health --self-check")= and =bail!=s on a non-zero exit ("Agent Harbor
+    self-check failed on the remote host (exit code 2)"). =provision= calls it unless
+    =--skip-verify=, so every documented =ah executor provision= ends in "Installation
+    verification failed", even after a good install.
+  - The module's unit tests mock ="ah health --self-check"= as succeeding
+    (=provision.rs:1692= and the tests after it), so they encode the wrong flag;
+    =crates/ah-cli/tests/executor_provision.rs= needs =AH_TEST_PROVISION_HOST= and skips in CI.
+  - =ah-vm='s provisioning uses the real flag (=crates/ah-vm/src/provision.rs:93=,
+    =ah health --self-test --json=).
+
+  =milestones/Session-Starting-Points.plan.org= (M41) marks the command implemented but
+  unproven; it does not record this defect.
+
+* Reproduction / test idea
+
+  - Repository: agent-harbor. Entry point: =ah health --self-check= on any host, or
+    =ah executor provision --host <ssh-host>= without =--skip-verify=.
+  - Expected failing output today: =error: unexpected argument '--self-check' found= (exit 2);
+    for provision, "Agent Harbor self-check failed on the remote host (exit code 2)".
+  - Test (any platform, =crates/ah-cli/src/executor/provision.rs= tests): parse the
+    verification command's argv with the real =ah= clap parser
+    (=Cli::try_parse_from(["ah", "health", "--self-check"])=) and assert success; or build the
+    command from one shared constant with =ah-vm= and assert it parses.
+
+* Notes
+
+  The same flag is written in =specs/CLI/executor.md:206,222= and
+  =specs/Cloud-VM-Base-Images.md:454= (other audit groups).
