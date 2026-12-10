@@ -459,13 +459,31 @@ pub struct SessionFileContent {
 ### Claude Code Session Writer
 
 `crates/ah-agents/src/claude_code/session_writer.rs` writes Claude Code's
-JSONL transcript from the timeline: a user entry for each `UserMessage`, a
-thinking block for an `AgentMessage` with `is_thinking`, an assistant text
-entry otherwise, and for each `ToolExecution` a `tool_use` entry followed by
-its `tool_result` entry, chained by `parentUuid`. Every entry carries the
+JSONL transcript from the timeline: a user entry for each `UserMessage`, an
+assistant text entry for each `AgentMessage` that is not thinking, and for
+each `ToolExecution` with a recorded result a `tool_use` entry followed by its
+`tool_result` entry, chained by `parentUuid`. Every entry carries the
 session id and working directory of the session being written (the fork's,
 [§ Complete Fork Operation](#complete-fork-operation)). The file lives at
 `~/.claude/projects/<encoded working directory>/<session id>.jsonl`.
+
+What the writer leaves out of the history is declared beside it, in
+`ClaudeCodeSessionWriter::HISTORY_LOSSES`
+([Agent-Session-Supervision.md § 7.3](../Agent-Session-Supervision.md#73-target-execution-profile-and-capability)):
+
+- **Thinking** (`WriterLoss::Thinking`): it skips every `AgentMessage` with
+  `is_thinking`, and `test_thinking_messages_skipped` holds it to that. The
+  reason the code records, that thinking is not stored in a session file, is
+  unverified: Claude Code 2.1 does store thinking blocks, most with the text
+  redacted and only the `signature` kept
+  ([Claude Session File Format § Records with several content blocks](../../docs/research/Claude-Session-File-Format.md#records-with-several-content-blocks)).
+- **Observed side effects that map to no session entry**: file modifications
+  and terminal commands observed outside a tool call, sub-agent start and end
+  markers, and captured LLM requests (`WriterLoss::FileModification`,
+  `TerminalCommand`, `SubAgentBoundary`, `LlmRequest`).
+- **A dangling tool call**, one whose result was never recorded
+  (`WriterLoss::DanglingToolCall`; `ClaudeCodeSessionWriter::DANGLING_TOOL_CALLS`):
+  Claude Code itself drops a `tool_use` without its `tool_result` on resume.
 
 ### Codex Session Writer
 
@@ -483,21 +501,13 @@ id in the branched workspace.
 
 ### Integrating with AHR Recording
 
-The AHR (Agent Harbor Recording) format stores PTY byte offsets for each snapshot:
-
-```rust
-/// REC_SNAPSHOT record in AHR file
-struct RecSnapshot {
-    header: RecHeader,      // tag=REC_SNAPSHOT
-    snapshot_id: u64,       // ID of the snapshot created
-    anchor_byte: u64,       // PTY byte offset at snapshot time
-    label_len: u16,         // Length of optional label
-    label: Vec<u8>,         // UTF-8 label
-    // Extended fields for session forking:
-    expected_event_index: Option<u32>,  // Index into ExpectedEventTimeline
-    observed_event_index: u32,          // Index into ObservedEventTimeline
-}
-```
+The AHR (Agent Harbor Recording) format records a snapshot in a
+`REC_SNAPSHOT` record: the snapshot's id, its PTY byte offset, its indices
+into the `ExpectedEventTimeline` and the `ObservedEventTimeline`, and an
+optional label. The record's layout (field order, widths and the value that
+marks a snapshot with no expected event) is specified once, in
+[ah-agent-record.md § 5.1.2](../ah-agent-record.md#512-records-segment-uncompressed-then-brotli-compressed),
+as `RecSnapshot::write_to` in `crates/ah-recorder/src/format.rs` writes it.
 
 ### Computing Terminal Line Associations
 
@@ -722,7 +732,14 @@ impl SessionForkingTestHarness {
   ([Claude Code](Claude-Code.md#session-continuation-conversation-resume)). On
   2.1.272 the fork reproduces the parent's request prefix
   ([Prompt Caching → Measured Fork Matrix](Prompt-Caching.md#measured-fork-matrix))
-- **Path encoding**: Project paths encoded with `/` → `-`
+- **Path encoding**: the project directory is named after the working
+  directory (symlinks resolved) with every UTF-16 code unit outside
+  `[A-Za-z0-9]` replaced by `-`, so `/home/u/my.repo` becomes
+  `-home-u-my-repo`. A name longer than 200 characters
+  (`CLAUDE_MAX_PROJECT_DIR_NAME_LEN`) is cut to 200 and suffixed with `-` and
+  the path's hash: the 32-bit Java-style string hash (`h = h * 31 + unit`,
+  wrapping) over its UTF-16 code units, its absolute value in base 36
+  (`claude_project_dir_name` in `crates/ah-core/src/agent_paths.rs`)
 - **Challenges**: Must maintain UUID chain integrity when trimming
 
 ### Codex
@@ -759,10 +776,16 @@ impl SessionForkingTestHarness {
 
 ### Goose
 
-- **Session format**: JSONL with header metadata
+- **Session format**: one SQLite database, `sessions.db`, holds every
+  session, and goose resumes only from it; per-session `*.jsonl` files are a
+  legacy layout goose does not resume
 - **Hook support**: No per-step hooks, extensions available
 - **Resume mechanism**: `goose session --resume` or `--name <name>`
-- **Path structure**: `~/.local/share/goose/sessions/`
+- **Path structure**: `sessions/sessions.db` under goose's data directory:
+  `$GOOSE_PATH_ROOT/data` when `GOOSE_PATH_ROOT` is set, otherwise
+  `$XDG_DATA_HOME/goose` (default `~/.local/share/goose`) on Unix and
+  `%APPDATA%\Block\goose\data` on Windows (`goose_sessions_db_path` and its
+  variants in `crates/ah-core/src/agent_paths.rs`)
 - **Challenges**: Internal format not fully specified
 
 ## Future Work

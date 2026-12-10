@@ -1,7 +1,7 @@
 #+TITLE: Three documents give three REC_SNAPSHOT layouts; the record format spec omits the event indices the writer emits
 * Issue
   :PROPERTIES:
-  :status: provisional
+  :status: resolved -- ah-agent-record.md's struct RecSnapshot states the writer's field order, widths and 0xFFFFFFFF sentinel, and the forking spec links to it instead of restating it
   :recorded: 2026-12-10
   :observed_in: agent-harbor agents @ 0abed1535a29 (spec-vs-implementation audit, code reading; not run)
   :area: =specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md= (§ AHR Format Extension); =specs/ah-agent-record.md= (=REC_SNAPSHOT=); =RecSnapshot::write_to= in =crates/ah-recorder/src/format.rs=
@@ -51,7 +51,24 @@
 
 * Confirmation
 
-  Not yet confirmed.
+  Confirmed by an independent reader at 03a320114 (code reading; nothing was
+  run). =RecSnapshot::write_to= writes the header, =snapshot_id= (u64),
+  =anchor_byte= (u64), =expected_event_idx= (u32; =0xFFFFFFFF=, that is
+  =SNAPSHOT_NO_EXPECTED_EVENT=, for none), =observed_event_idx= (u32),
+  =label_len= (u16) and =label=, little-endian, and
+  =RecSnapshot::read_from= reads the same order. =specs/ah-agent-record.md=
+  listed no indices, and the forking spec put =label_len= and =label= before
+  them.
 
   Test idea: a doc-conformance test that parses a =RecSnapshot= written by
   =write_to= with the field order in =ah-agent-record.md=.
+
+* Resolution
+
+  =specs/ah-agent-record.md= § 5.1.2, the authority for the on-disk format,
+  now gives =struct RecSnapshot= in the writer's field order and widths with
+  the =0xFFFFFFFF= sentinel, and a note names the writer and the reader. The
+  forking spec's § Integrating with AHR Recording no longer restates the
+  struct; it links to § 5.1.2. The "V2" layout in
+  =milestones/3rd-Party-Agent-Snapshots-Support.plan.org= is a plan's
+  proposal and is left as written.

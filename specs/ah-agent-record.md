@@ -387,11 +387,13 @@ struct RecMark {
 // REC_SNAPSHOT - Filesystem snapshot notification
 // Written when `ah agent fs snapshot` notifies the recorder of a new snapshot
 struct RecSnapshot {
-  RecHeader h;          // tag=REC_SNAPSHOT
-  u64 snapshot_id;      // ID of the snapshot created
-  u64 anchor_byte;      // PTY byte offset at snapshot time
-  u16 label_len;        // length of optional label string
-  u8  label[label_len]; // UTF-8 label (if label_len > 0)
+  RecHeader h;            // tag=REC_SNAPSHOT
+  u64 snapshot_id;        // ID of the snapshot created
+  u64 anchor_byte;        // PTY byte offset at snapshot time
+  u32 expected_event_idx; // index into the ExpectedEventTimeline; 0xFFFFFFFF = none
+  u32 observed_event_idx; // index into the ObservedEventTimeline
+  u16 label_len;          // length of optional label string
+  u8  label[label_len];   // UTF-8 label (if label_len > 0)
 }
 ```
 
@@ -400,6 +402,7 @@ struct RecSnapshot {
 - `start_byte_off` is **monotonic** and equals the global count of previously seen PTY bytes; use it to resolve anchors without scanning earlier blocks.
 - Blocks typically rotate at ~256–512 KiB uncompressed or ~250 ms, whichever comes first; this bounds replay latency and loss on crash.
 - Brotli preset default: **q=4**, `lgwin` auto.
+- `REC_SNAPSHOT` is written by `RecSnapshot::write_to` and read by `RecSnapshot::read_from` (`crates/ah-recorder/src/format.rs`), both in the field order above, integers little-endian. `expected_event_idx` is `0xFFFFFFFF` (`SNAPSHOT_NO_EXPECTED_EVENT`) when the snapshot belongs to no planned event; a snapshot recorded with no event association (`RecSnapshot::new_without_events`) carries that and an `observed_event_idx` of 0.
 
 ### 5.2 Snapshots file: `session.snapshots.jsonl`
 

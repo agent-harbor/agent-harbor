@@ -1,7 +1,7 @@
 #+TITLE: The Claude Code session writer drops thinking blocks that the forking spec says it writes
 * Issue
   :PROPERTIES:
-  :status: provisional
+  :status: resolved -- the forking spec lists thinking among the Claude Code writer's declared losses (HISTORY_LOSSES) and calls the code's recorded reason unverified
   :recorded: 2026-12-10
   :observed_in: agent-harbor agents @ 0abed1535a29 (spec-vs-implementation audit, code reading; not run)
   :area: =specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md= (§ the Claude Code writer's entry list); =ClaudeCodeSessionWriter::generate_session_file= in =crates/ah-agents/src/claude_code/session_writer.rs=
@@ -47,8 +47,27 @@
 
 * Confirmation
 
-  Not yet confirmed.
+  Confirmed by an independent reader at 03a320114 (code reading; nothing was
+  run). =ClaudeCodeSessionWriter::events_to_entries= skips every
+  =AgentMessage { is_thinking: true }=, =HISTORY_LOSSES= lists
+  =WriterLoss::Thinking=, and =test_thinking_messages_skipped= asserts the
+  skip, while the spec still said the writer emits a thinking block. A
+  search of the spec for that sentence and for the declared loss stands in
+  for a test: it fails before the edit and passes after it.
 
   Test idea: =generate_session_file= over a timeline with an
   =AgentMessage { is_thinking: true }= and assert a ="thinking"= content
   block is present (it is absent today).
+
+* Resolution
+
+  Resolved on the spec's side; the code is the side that is right, and the
+  writer's thinking skip stays (a writer that emits thinking is a separate
+  decision). =Session-Forking-Implementation-Details.md= § Claude Code
+  Session Writer no longer says the writer emits a thinking block: it lists
+  the losses the writer declares in =HISTORY_LOSSES=, thinking first. The
+  reason the code records, that thinking is not stored in a session file,
+  does not match =docs/research/Claude-Session-File-Format.md= § Records with
+  several content blocks (Claude Code 2.1 stores thinking blocks, most with
+  only their signature kept), so the spec calls that reason unverified. The
+  real reason is a question for the writer's owner.

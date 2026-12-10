@@ -1,7 +1,7 @@
 #+TITLE: The forking spec's Goose and Claude Code agent notes are stale (Goose session format, Claude path encoding)
 * Issue
   :PROPERTIES:
-  :status: provisional
+  :status: resolved -- the forking spec's Goose note names the SQLite sessions.db and its paths, and its Claude Code note the claude_project_dir_name slug rule
   :recorded: 2026-12-10
   :observed_in: agent-harbor agents @ 0abed1535a29 (spec-vs-implementation audit, code reading; not run)
   :area: =specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md= (§ Agent-Specific Notes: Claude Code, Goose); =crates/ah-core/src/agent_paths.rs=; =crates/ah-core/src/session_forker.rs=
@@ -46,9 +46,29 @@
 
 * Confirmation
 
-  Not yet confirmed.
+  Confirmed by an independent reader at 03a320114 (code reading; nothing was
+  run). The spec still said "JSONL with header metadata",
+  =~/.local/share/goose/sessions/= and
+  "Project paths encoded with =/= → =-=". =SessionForker= writes a goose
+  fork to =goose_sessions_db_path= (=<goose data dir>/sessions/sessions.db=,
+  =crates/ah-core/src/agent_paths.rs=),
+  and =claude_project_dir_name= replaces every UTF-16 code unit outside
+  =[A-Za-z0-9]= with =-= and cuts a name longer than
+  =CLAUDE_MAX_PROJECT_DIR_NAME_LEN= (200) to that length, suffixed with =-=
+  and a base-36 hash of the path.
 
   No program run can demonstrate this: it is documentation text the code has
   moved past. It is confirmed by an independent reader re-checking the quotes
   in * Observed against the cited code at the current tip, and closed by the
   edit to the document.
+
+* Resolution
+
+  =Session-Forking-Implementation-Details.md= § Agent-Specific
+  Considerations now says what the code does: goose keeps every session in
+  one SQLite =sessions.db= under its data directory (=$GOOSE_PATH_ROOT/data=,
+  else =$XDG_DATA_HOME/goose= on Unix and =%APPDATA%\Block\goose\data= on
+  Windows), and Claude Code's project directory is the
+  =claude_project_dir_name= slug, length cap and hash suffix included. The
+  same stale Claude path-encoding line in
+  =specs/3rd-Party-Agents/Claude-Code-Recording-Notes.md= is not edited here.
