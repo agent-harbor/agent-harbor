@@ -28,11 +28,13 @@ const FEED_CSS = readFileSync(
 );
 
 /**
- * Tailwind's unprefixed opacity utilities the rendered parts use: `opacity-75`
- * (PlanCard's low-priority entry) and `opacity-70` (a page card's controls on
- * a phone, ActivityCard). The app's compiled Tailwind is not available under
- * jsdom, so they are declared here; utilities behind a breakpoint (`sm:`,
- * `max-sm:`) are media queries jsdom does not evaluate. Tailwind v4 emits them
+ * Tailwind's unprefixed opacity utilities: `opacity-75`, which PlanCard gives
+ * a low-priority entry, and `opacity-70`, the phone-width fade a page card's
+ * control box must not carry since it holds the timestamp (ActivityCard tones
+ * down only its icon buttons, with `max-sm:`). The app's compiled Tailwind is
+ * not available under jsdom, so they are declared here; utilities behind a
+ * breakpoint (`sm:`, `max-sm:`) are media queries jsdom does not evaluate,
+ * and theme-contrast.test.ts holds those icon buttons to 3:1. Tailwind v4 emits them
  * in its `utilities` layer, which loses to the feed's rules (in no layer).
  * jsdom's CSSOM drops `@layer` blocks and its cascade applies matching rules
  * in source order, so the stub is in no layer and comes before the feed's

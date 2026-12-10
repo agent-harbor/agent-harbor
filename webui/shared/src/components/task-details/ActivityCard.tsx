@@ -324,7 +324,8 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
         </div>
 
         {/* Controls — visible on hover. On a phone (no hover) they show, the
-            icon buttons toned down to 0.7; the timestamp is text and keeps
+            icon buttons toned down to --card-control-opacity (3:1 as
+            non-text controls, TDP-34); the timestamp is text and keeps
             --text-muted at full strength (THM-6, FEED-40). */}
         <div
           class="flex flex-shrink-0 items-center gap-1.5 transition-opacity duration-fast sm:opacity-0 sm:group-hover/card:opacity-100"
@@ -336,7 +337,7 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
                 e.stopPropagation();
                 handleCopy();
               }}
-              class="p-0.5 rounded text-muted hover:text-primary transition-colors max-sm:opacity-70"
+              class="p-0.5 rounded text-muted hover:text-primary transition-colors max-sm:opacity-(--card-control-opacity)"
               title={isCopied() ? 'Copied!' : 'Copy'}
               aria-label={isCopied() ? 'Activity content copied' : 'Copy activity content'}
               data-testid="card-copy-button"
@@ -363,7 +364,7 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
                 e.stopPropagation();
                 handleExpand();
               }}
-              class="p-0.5 rounded text-muted hover:text-primary transition-colors max-sm:opacity-70"
+              class="p-0.5 rounded text-muted hover:text-primary transition-colors max-sm:opacity-(--card-control-opacity)"
               title={isExpanded() ? 'Collapse' : 'Expand'}
               aria-label={isExpanded() ? 'Collapse activity content' : 'Expand activity content'}
               aria-expanded={isExpanded()}

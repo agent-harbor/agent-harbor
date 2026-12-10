@@ -641,6 +641,79 @@ describe('dimmed fork rows (FEED-40)', () => {
 });
 
 /**
+ * A page card's controls on a phone (ActivityCard's control box, shown
+ * without hover below the `sm` breakpoint): the copy and expand buttons are
+ * icons drawn in --text-muted and toned down by their own `max-sm:opacity-*`;
+ * the timestamp beside them is text and is not toned down. Icons are non-text
+ * controls, held to 3:1 (task-details.md TDP-34; WCAG 2.2 SC 1.4.11) on what
+ * the card stands on: the page, and the alternate rows' `bg-surface-hover/20`
+ * over the page. This holds in every row, dimmed or not (FEED-40 draws a
+ * dimmed row's text and icons in --text-muted too, and fades its fills
+ * toward the page).
+ */
+describe("a page card's controls on a phone (TDP-34)", () => {
+  const CARD = readFileSync(
+    resolve(__dirname, '../../../shared/src/components/task-details/ActivityCard.tsx'),
+    'utf8',
+  );
+  const box = /data-testid="card-control-box"[\s\S]*?<\/time>/.exec(
+    CARD.slice(CARD.lastIndexOf('<div', CARD.indexOf('data-testid="card-control-box"'))),
+  )?.[0];
+  /**
+   * The phone-width opacity of each icon button in the box: `max-sm:opacity-N`
+   * (a fraction) or `max-sm:opacity-(--token)` (the token's value per theme).
+   */
+  const buttonOpacities = [...(box ?? '').matchAll(/<button[\s\S]*?class="([^"]*)"/g)].map(m => {
+    const own = /(?:^|\s)max-sm:opacity-(?:(\d+)|\((--[\w-]+)\))(?:\s|$)/.exec(m[1]!);
+    return (tokens: Tokens): number =>
+      !own
+        ? 1
+        : own[1]
+          ? Number(own[1]) / 100
+          : Number.parseFloat(resolveVar(tokens, `var(${own[2]})`));
+  });
+  const boxClass = /<div\s+class="([^"]*)"\s+data-testid="card-control-box"/.exec(CARD)?.[1];
+
+  it('tones down the icon buttons on a phone, and not the box with the timestamp in it', () => {
+    expect(buttonOpacities).toHaveLength(2);
+    for (const theme of THEMES) {
+      const tokens = effectiveTokens(theme);
+      expect(
+        buttonOpacities.every(o => o(tokens) < 1),
+        theme.id,
+      ).toBe(true);
+    }
+    expect(boxClass).toBeDefined();
+    // Below `sm` the box shows at full strength: no unprefixed or `max-sm:` opacity.
+    expect(boxClass!.split(/\s+/).filter(c => /^(?:max-sm:)?opacity-/.test(c))).toEqual([]);
+  });
+
+  it('keeps the icon buttons at 3:1 on the card in every theme', () => {
+    const failures: string[] = [];
+    for (const theme of THEMES) {
+      const tokens = effectiveTokens(theme);
+      const page = parseMixedColour(resolveVar(tokens, tokens['--surface-page']!));
+      const hover = parseMixedColour(resolveVar(tokens, tokens['--surface-hover']!));
+      const over = (fg: Rgb, bg: Rgb, alpha: number) =>
+        fg.map((c, i) => c * alpha + bg[i]! * (1 - alpha)) as Rgb;
+      const grounds: Array<[string, Rgb]> = [
+        ['page', page],
+        ['alternate row', over(hover, page, 0.2)],
+      ];
+      const icon = parseMixedColour(resolveVar(tokens, tokens['--text-muted']!));
+      for (const opacity of new Set(buttonOpacities.map(o => o(tokens)))) {
+        for (const [name, ground] of grounds) {
+          const ratio = contrast(over(icon, ground, opacity), ground);
+          if (ratio < 3)
+            failures.push(`${theme.id} on the ${name} at ${opacity}: ${ratio.toFixed(2)} < 3`);
+        }
+      }
+    }
+    expect(failures).toEqual([]);
+  });
+});
+
+/**
  * Large-screen mode (specs/WebUI-PRD.md WCALL-AREQ9) draws text only in
  * `--text-primary` on `--surface-page`, at 7:1 (WCAG 2.2, 1.4.6). A theme
  * whose pair is below that is shown in this mode as its base theme, listed in
