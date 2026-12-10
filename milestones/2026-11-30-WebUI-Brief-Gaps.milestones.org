@@ -419,3 +419,5 @@
 
 *** Outstanding Tasks
     - [ ] Write the test above first; it fails on today's page, which portals the handle chip, the upgrade badges and the selects.
+    - [ ] Decision for the owner (not made by status-bar.md or WebUI-Task-Details-Page.md TDP-AREQ21): once the Session and Fork selects leave the bar, where does the operator pick the focused session and the diff's fork? The e2e specs =complete-rest-m9-task-details-snapshot-diff.spec.ts= and =complete-rest-m10-session-forking.spec.ts= and =task-details-live-wiring.test.ts= drive or check those selects (=task-details-session-selector=, =task-details-branch-selector=) and move with that answer.
+    - [ ] Not started in the cloud session (2026-12-10): the task page's tests load recorded fixtures that need =ah= from the dev shell, so the test above cannot run there.
