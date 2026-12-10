@@ -4,12 +4,13 @@
   :PROPERTIES:
   :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents @ 85225edc19 (spec deep review, reading; not run)
-  :area: crates/ah-notification-routing/src/request_attention.rs (=AmpaAttentionOpts=, =ampa_request_human_attention=), crates/ah-notification-routing/src/person_answer.rs, crates/ah-ampa-ui-adapter-sdk/src/lib.rs (=request_human_attention=)
-  :spec: specs/Agent-Messaging-and-Presence-Adapters.md § 5.2 (=inbound/human_attention= payload); specs/UI-Automation-Adapter-Authoring.md § "Adapter SDK" → "Surface", § "2. First-time login (human bootstrap)", § "6. Login-expired handoff"; specs/Notification-Routing.md (person-answered notifications); specs/Browser-Automation/README.md (handoff)
+  :observed_in: agent-harbor @ 85225edc19
+  :area: crates/ah-notification-routing/src/request_attention.rs, crates/ah-notification-routing/src/person_answer.rs, crates/ah-ampa-ui-adapter-sdk/src/lib.rs, specs/Agent-Messaging-and-Presence-Adapters.md, specs/UI-Automation-Adapter-Authoring.md
   :kind: design
   :severity: medium
   :source: review-ah-p5, spec deep review, 2026-12-10
+  :class: security
+  :spec: specs/Agent-Messaging-and-Presence-Adapters.md § 5.2 (=inbound/human_attention= payload); specs/UI-Automation-Adapter-Authoring.md § "Adapter SDK" → "Surface", § "2. First-time login (human bootstrap)", § "6. Login-expired handoff"; specs/Notification-Routing.md (person-answered notifications); specs/Browser-Automation/README.md (handoff)
   :END:
 
 * Observed
@@ -53,9 +54,14 @@
   in the channel. Any of them can open it, and through the ordinary response
   path, answer the request.
 
-  Not in use today: the SDK's browser and desktop primitives are stubs
-  (crates/ah-ampa-ui-adapter-sdk/src/lib.rs lines 24-37) and no AMPA host
-  runs adapters.
+  Code exists for half of the path and none of it is in use. The bridge
+  (=ampa_request_human_attention=) and the SDK wrapper are built, but
+  nothing outside their own tests calls either: =ah-cli= depends on the SDK
+  only for its primitive traits (crates/ah-cli/src/credentials/refresh.rs,
+  refresh_adapter.rs). The SDK's browser and desktop primitives are stubs
+  that return =NotAvailable= (crates/ah-ampa-ui-adapter-sdk/src/lib.rs
+  lines 24-37), the SDK never fills =visual_handoff_url= itself (its only
+  assignment is =None=, in a test, line 938), and no AMPA host runs adapters.
 
 * Expected
 
@@ -110,3 +116,8 @@
   Control: the same publication through =request_human_attention= with
   =answer_by_person= set. The webhook copy is redacted and the plain answer
   is refused (passes today).
+
+  The test demonstrates a security weakness, so until the fix ships it is
+  kept as a patch in a tracker the public cannot read, not committed to a
+  public repository (ah-lib/guides/Provisional-Issues.md § "Where the
+  failing test lives").

@@ -4,12 +4,12 @@
   :PROPERTIES:
   :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents @ 85225edc19 (spec deep review, reading; not run)
-  :area: crates/ah-tui/src/view_model/agents_selector_model.rs (event-receiver-closed fallback, =request_clear_task=)
-  :spec: specs/TUI-Dashboard-MVP.md § "R2: “Needs follow-up prompt” visual cue", § "R10: Task state transitions and tmux cleanup hygiene"; specs/TUI-Dashboard-Test-Scenarios.md DS-042, DS-099, DS-112; specs/Session-Activity-States.md § "A stop or a lost execution does not end a session"
+  :observed_in: agent-harbor @ 85225edc19
+  :area: crates/ah-tui/src/view_model/agents_selector_model.rs, specs/TUI-Dashboard-MVP.md, specs/TUI-Dashboard-Test-Scenarios.md
   :kind: contradiction
   :severity: medium
   :source: review-ah-p5, spec deep review, 2026-12-10
+  :spec: specs/TUI-Dashboard-MVP.md § "R2: “Needs follow-up prompt” visual cue", § "R10: Task state transitions and tmux cleanup hygiene"; specs/TUI-Dashboard-Test-Scenarios.md DS-042, DS-099, DS-112; specs/Session-Activity-States.md § "A stop or a lost execution does not end a session"
   :END:
 
 * Observed
@@ -47,10 +47,13 @@
   "Needs your input". R2's text is stale, and R10's second bullet
   (lines 132-133, login/reprompt waits → =Completed=) is stale with it.
 
-  Trigger: the daemon restarts, or the broadcast channel lags, while an agent
-  is working. Its card turns green "✓ [DONE]". The operator, who takes
-  Completed to mean finished, clicks Clear, and that force-terminates the
-  agent mid-task.
+  Trigger: the card's event stream closes (=RecvError::Closed=) while an
+  agent is working, the case the code's comment describes ("only the event
+  connection was lost"). Its card turns green "✓ [DONE]". A receiver that
+  only lags does not reach the fallback: =RecvError::Lagged= recovers the
+  status from the watch channel and continues (lines 2324-2350). The
+  operator, who takes Completed to mean finished, clicks Clear, and that
+  force-terminates the agent mid-task.
 
 * Expected
 
@@ -85,7 +88,7 @@
 
 * Related
 
-  - specs/Agent-Session-Supervision.md § "SS-2 remain open until proven terminal"
+  - specs/Agent-Session-Supervision.md § "SS-2: Remain open until proven terminal"
   - docs/audits/2026-12-10-spec-deep-review-review-ah-p5.md
 
 * Confirmation

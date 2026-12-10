@@ -4,12 +4,12 @@
   :PROPERTIES:
   :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents @ 85225edc19 (spec deep review, reading; not run)
-  :area: crates/ah-ampa-manifest/src/lib.rs (=AttentionCapability=, =SecurityProfile=, =AdapterManifest::parse_json_str=), crates/ah-domain-types/src/executor_features.rs (=AttributeConstraint=, =FeatureScope=), crates/ah-ampa-placement/src/lib.rs (manifest loading)
-  :spec: specs/Agent-Messaging-and-Presence-Adapters.md § 7 "Capability Descriptors", § 7.1, § 8.1, § 8.5 "UI-automation manifest example (v1.1)", § 11.2; specs/UI-Automation-Adapter-Authoring.md § "Worked example: Mastodon UI-automation adapter" → "Manifest" and § "Worked example: iMessage UI-automation adapter (macOS desktop)" → "Manifest"; specs/Executor-Enrollment.md § 6.8
+  :observed_in: agent-harbor @ 85225edc19
+  :area: crates/ah-ampa-manifest/src/lib.rs, crates/ah-domain-types/src/executor_features.rs, crates/ah-ampa-placement/src/lib.rs, specs/Agent-Messaging-and-Presence-Adapters.md, specs/UI-Automation-Adapter-Authoring.md
   :kind: divergence
   :severity: medium
   :source: review-ah-p5, spec deep review, 2026-12-10
+  :spec: specs/Agent-Messaging-and-Presence-Adapters.md § 7 "Capability Descriptors", § 7.1, § 8.1, § 8.5 "UI-automation manifest example (v1.1)", § 11.2; specs/UI-Automation-Adapter-Authoring.md § "Worked example: Mastodon UI-automation adapter" → "Manifest" and § "Worked example: iMessage UI-automation adapter (macOS desktop)" → "Manifest"; specs/Executor-Enrollment.md § 6.8
   :END:
 
 * Observed
@@ -40,10 +40,12 @@
      and the code has the same struct variant (executor_features.rs
      lines 159-173).
 
-  The UI-Automation example's =security= block,
+  The UI-Automation Mastodon example also omits two fields the parser
+  requires. Its =security= block,
   ="security": { "sandbox": "vm_required", "network_access": "outbound_only" },=
-  (line 553), also lacks fields the parser requires (lib.rs lines 613 and
-  691).
+  (line 553), has no =filesystem_access= (=SecurityProfile=, lib.rs
+  line 613), and the manifest has no top-level =minimum_host_version=
+  (=AdapterManifest=, lib.rs line 691).
 
   The test fixtures use the code's forms, not the spec's.
   =crates/ah-ampa-manifest/tests/fixtures/mastodon_ui_v1_1.json= has
@@ -52,7 +54,8 @@
   =slack_v1.json= line 30 is the same. Yet milestones/AMPA-v1.1.milestones.org
   says "The wire schema mirrors the spec text verbatim" (lines 34-35), and
   that its test parses "the v1.1 UI-automation Mastodon manifest from spec
-  section 8.5" (line 142). =executor_features.rs= lines 424-427 say the long
+  section 8.5", though the same line says it is "loaded from
+  tests/fixtures/mastodon_ui_v1_1.json" (line 142). =executor_features.rs= lines 424-427 say the long
   form "is what the AMPA adapter manifests ... already send". That holds only
   for the fixtures.
 
@@ -61,9 +64,10 @@
   line 6817). A manifest that does not parse is skipped with a warning
   (="skip malformed manifest"=, crates/ah-ampa-placement/src/lib.rs lines
   228-231). Its channel then gets the unregistered-channel answer:
-  =placement-info= returns 200 with every executor as a candidate
-  (milestones/AMPA-v1.1.milestones.org lines 375-377), even for an adapter
-  that needs =browser.automation=.
+  =placement-info= returns 200 with =required_features=[]= and the
+  identity-filter candidates (milestones/AMPA-v1.1.milestones.org
+  lines 375-377), so no executor is excluded for lacking
+  =browser.automation=, even for an adapter that needs it.
 
 * Expected
 
@@ -71,7 +75,8 @@
   format, and the milestone says the parser mirrors it. Proposed: settle one
   JSON form for each of the three fields in § 7 / § 11.2 and
   Executor-Enrollment.md § 6.8. Correct every example in both specs to that
-  form, including the missing =security= fields. Add a test that extracts
+  form, including the missing =filesystem_access= and
+  =minimum_host_version=. Add a test that extracts
   the =json= manifest blocks from the two spec files and parses them, so the
   examples and the parser cannot drift apart again.
 
@@ -107,9 +112,10 @@
   Test: copy the =json= block of Agent-Messaging-and-Presence-Adapters.md
   § 8.5 (the Mastodon UI manifest) verbatim from the spec file and pass it to
   =AdapterManifest::parse_json_str=. Assert
-  that it parses, which fails today. Make one assertion per field (1-3
-  above): change only that field to the code's form and show the parse error
-  names that field. Do the same with the UI-Automation iMessage manifest for
+  that it parses, which fails today. Make one assertion per field (1 and 2
+  above): convert every other field to the code's form, leave that one as
+  the spec writes it, and show that the parse fails and the error names that
+  field. Do the same with the UI-Automation iMessage manifest for
   =scope_required=.
 
   Placement check: put the verbatim spec manifest in a temporary

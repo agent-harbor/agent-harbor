@@ -4,12 +4,12 @@
   :PROPERTIES:
   :status: provisional (awaiting decision)
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents @ 85225edc19 (spec deep review, reading; not run)
-  :area: webui/app/src/components/changes-sidebar/spec-renderers/catalog-edits.ts; the holder (planned, specs/UI-Actions-On-Session-Files.md § The holder)
-  :spec: specs/UI-Actions-On-Session-Files.md UIA-AREQ7 "After applying, the holder tells the session's agent", UIA-AREQ8 "An unreachable holder refuses the action; nothing is queued", UIA-AREQ12 "AREQ approve, reject and reword are actions when a session holds the card"; specs/Agent-Notification-Channel.md (=resumable=); specs/Session-Activity-States.md
+  :observed_in: agent-harbor @ 85225edc19
+  :area: specs/UI-Actions-On-Session-Files.md, webui/app/src/components/changes-sidebar/spec-renderers/catalog-edits.ts, webui/app/src/components/changes-sidebar/spec-renderers/FeatureCatalogRenderer.tsx
   :kind: contradiction
   :severity: medium
   :source: review-ah-p5, spec deep review, 2026-12-10
+  :spec: specs/UI-Actions-On-Session-Files.md UIA-AREQ7 "After applying, the holder tells the session's agent", UIA-AREQ8 "An unreachable holder refuses the action; nothing is queued", UIA-AREQ12 "AREQ approve, reject and reword are actions when a session holds the card"; specs/Agent-Notification-Channel.md (=resumable=); specs/Session-Activity-States.md
   :END:
 
 * Observed

@@ -4,12 +4,12 @@
   :PROPERTIES:
   :status: provisional (awaiting decision)
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents @ 85225edc19 (spec deep review, reading; not run)
-  :area: AMPA wire protocol (not implemented); milestones/AMPA-v1.1.milestones.org E.3; crates/ah-ampa-ui-adapter-sdk/src/lib.rs (=request_human_attention=)
-  :spec: specs/Agent-Messaging-and-Presence-Adapters.md § 5.2 "inbound/* — adapter pushes events to host", § 5.7 "tool/*", § 4.1 "Handshake", § 11.7 "Per-method payloads", § 12.1 "Protocol version"; specs/UI-Automation-Adapter-Authoring.md § "2. First-time login (human bootstrap)"
+  :observed_in: agent-harbor @ 85225edc19
+  :area: specs/Agent-Messaging-and-Presence-Adapters.md, milestones/AMPA-v1.1.milestones.org, crates/ah-ampa-ui-adapter-sdk/src/lib.rs
   :kind: contradiction
   :severity: medium
   :source: review-ah-p5, spec deep review, 2026-12-10
+  :spec: specs/Agent-Messaging-and-Presence-Adapters.md § 5.2 "inbound/* — adapter pushes events to host", § 5.7 "tool/*", § 4.1 "Handshake", § 11.7 "Per-method payloads", § 12.1 "Protocol version"; specs/UI-Automation-Adapter-Authoring.md § "2. First-time login (human bootstrap)"
   :END:
 
 * Observed
@@ -38,9 +38,12 @@
     field), not in § 7, and not in the manifest (§ 8).
 
   § 12.1 (line 1012) has the receiver "Treat unknown notification methods as
-  no-ops (the receiving peer logs and drops)". A host and an adapter that
-  each pick one of the four readings therefore lose the operator's answer
-  without an error, and the adapter waits until the request expires.
+  no-ops (the receiving peer logs and drops)". A host that answers with one
+  of the notification readings, to an adapter that expects another, loses
+  the operator's answer without an error, and the adapter waits until the
+  request expires. Only the request reading (=attention_response=) draws an
+  error, =-32601 method_not_found= (§ 12.1, line 1011), and that error
+  reaches the host, not the operator.
   UI-Automation-Adapter-Authoring.md § 2 step 5 (lines 239-240) also has the
   adapter "resolve" the request itself when it sees a login. No message
   withdraws a request.
@@ -49,7 +52,8 @@
   notification kind", =:status: completed= (line 382). All four of its
   deliverables are unchecked (lines 398-414), including "Response routing per
   =attention_response_mode= ({tool/event, inbound/human_attention_response})".
-  The in-tree SDK avoids the question: =request_human_attention= calls
+  No AMPA wire protocol is implemented. The in-tree SDK avoids the
+  question: =request_human_attention= calls
   =ampa_request_human_attention= on an in-process router and awaits the
   answer there (crates/ah-ampa-ui-adapter-sdk/src/lib.rs lines 549-577), with
   no wire message.
