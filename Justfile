@@ -5924,6 +5924,16 @@ test-large-file-hook:
 check-connector-host-doc:
     @python3 "{{root-dir}}/tests/connector_host_doc_contract.py"
 
+# RTX's security amendments of 2026-12-10 (specs/Remote-Test-Execution.md and
+# the FES-M10 criteria that depend on it): the old defaults stay gone. Remote
+# tests never run in a Reprobuild lease that does not isolate agent-written
+# code (#132), and certified reuse verifies only against a named, pinned store
+# outside every session's write reach, reusing nothing without one (#133). The
+# mutation harness reverts the amendment hunk by hunk, and all at once, and
+# requires the contract to reject each revert.
+test-rtx-security-doc-contract:
+    @bash "{{root-dir}}/tests/rtx-security-doc-contract-test"
+
 # Real hosted production-readiness browser gate: build the exact CSR bundle,
 # serve it from the production Server path over a fresh PostgreSQL database,
 # and drive it with Chromium using a real DB-backed cookie session.

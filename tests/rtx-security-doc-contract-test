@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# RTX's security amendments of 2026-12-10 (specs/Remote-Test-Execution.md):
+# the contract that the old Reprobuild-lease and certificate-store defaults
+# stay gone, then the harness that reverts the amendment hunk by hunk and
+# requires the contract to reject each revert.
+
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+log_dir="${AH_TEST_LOG_DIR:-${root}/.result/test-logs}"
+mkdir -p "$log_dir"
+log_file="$(mktemp "${log_dir}/rtx-security-doc-contract.XXXXXX.log")"
+
+if ! python3 "${root}/tests/rtx_security_doc_contract.py" >"$log_file" 2>&1; then
+  printf 'RTX security doc contract failed; log: %s (%s bytes)\n' \
+    "$log_file" "$(wc -c <"$log_file")" >&2
+  exit 1
+fi
+
+if ! python3 "${root}/tests/rtx_security_doc_contract_mutations.py" >>"$log_file" 2>&1; then
+  printf 'RTX security doc contract mutation harness failed; log: %s (%s bytes)\n' \
+    "$log_file" "$(wc -c <"$log_file")" >&2
+  exit 1
+fi
+
+printf 'ok: %s; %s\n' "$(head -n 1 "$log_file")" "$(tail -n 1 "$log_file")"

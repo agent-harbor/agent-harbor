@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: FES-M0: land the proposed specs, settle RTX D1-D5 and the trace-URL handler rule with the operator, and get each Spec Changes entry approved. FES-M5 needs UI-Broker M1a only (client attention reports, built by notif-routing for Notification-Routing A.10a; operator, 2026-11-27), not all of M1. FES-M9 waits for Self-Hosted-Fleet M11.
+  :next_steps: FES-M0: land the proposed specs, settle RTX D1-D7 and the trace-URL handler rule with the operator, and get each Spec Changes entry approved. FES-M5 needs UI-Broker M1a only (client attention reports, built by notif-routing for Notification-Routing A.10a; operator, 2026-11-27), not all of M1. FES-M9 waits for Self-Hosted-Fleet M11.
   :last_updated: 2026-11-03
   :current_milestone: FES-M0
   :executive_summary: Planned. AH surfaces for GUI front-ends: live direct sessions, initiatives, review record, inbox cursors, front-end presence, trace URLs, remote test runs.
@@ -141,7 +141,7 @@
    :END:
 
 *** Deliverables
-    - [ ] =specs/Remote-Test-Execution.md= (RTX): land the proposed spec (committed with this plan, =status: proposed=) and settle its Open Decisions D1-D5 with the operator. Reprobuild Distributed-Execution M2 ships the dirty working tree, which changes D2 for that backend. D5 (where traces are published) names the store FES-M7 implements. Test selection: whether a backend receives runner test ids or its own selectors (RTR-M0 assumes ids).
+    - [ ] =specs/Remote-Test-Execution.md= (RTX): land the proposed spec (committed with this plan, =status: proposed=) and settle its Open Decisions D1-D7 with the operator (D6 and D7 came with its 2026-12-10 security amendments). Reprobuild Distributed-Execution M2 ships the dirty working tree, which changes D2 for that backend. D5 (where traces are published) names the store FES-M7 implements. Test selection: whether a backend receives runner test ids or its own selectors (RTR-M0 assumes ids).
     - [ ] =specs/Session-Lifecycle.md= (or the feed's section of =specs/REST-Service/API.md=): an AREQ that every session the server knows, direct sessions included, appears on =/api/v1/session-lifecycle/events= (=session_created=, =status_changed=, =completed=, =removed=), with no event written into the origin's recording; what removal of a direct session means; and that a session records the front-end it was started from.
     - [ ] Front-end descriptors (a section of =specs/UI-Introspection-and-Steering-Broker.md=, or a new =specs/Front-End-Descriptors.md=; the spec owner picks), reconciled with AUL-AREQ2's =?surface== and the LLM cache surfaces: an id (=telegram=, =ah-tui=, =ah-webui=, =ah-gui=, and ids contributed by extensions); presentation capabilities as one vocabulary that subsumes =ChannelCapabilities= and adds front-end ones (=trace_replay=, =diff_view=, =test_run=); a skill file per front-end under =ah-lib/skills/front-ends/<id>.md=. Presence names the active front-end by id, and the session learns of it at start and on change.
     - [ ] One rule for where a feedback request goes: the task's origin channel (Communication-Channels, Channel Symmetry) or where the operator is present (Notification-Routing).
@@ -693,19 +693,30 @@
 
 *** Deliverables
     - [ ] A =TestExecutionBackend= that submits =repro test --on <platform> --tests <ids> --events -= (RTR-M1) and maps its events to the RTX events.
-    - [ ] =reuse: certified= answers from Reprobuild test certificates without running; recorded runs are never reused.
-    - [ ] With both backends configured, selection follows the configured order.
+    - [ ] Leases of an isolating profile only (RTX § Lease profile, Proposed 2026-12-10): goals require Reprobuild's =hardened= profile, no worker enrolled under the trusted-fleet profile is used, and the backend's capabilities omit every platform no isolating worker serves. macOS and Windows stay omitted until Reprobuild provides an isolating lease there.
+    - [ ] =reuse: certified= answers from a Reprobuild test certificate without running only once Agent Harbor has verified it against the pinned verification store (RTX § Verification store, Proposed 2026-12-10). With no store configured, a missing store, or a digest that does not match the pin, nothing is reused. Recorded runs are never reused.
+    - [ ] With both backends configured, selection follows the configured order among the backends whose profile on the platform isolates.
     - [ ] =repro= in the AH dev shell for these tests.
 
 *** Verification
     - test_name: test_reprobuild_backend_runs_and_reuses_certificates
       file: crates/ah-rest-server/tests/test_runs_reprobuild.rs
-      description: A test run through the Reprobuild backend streams per-test events; a second identical run with reuse certified completes from certificates without executing.
+      description: A test run through the Reprobuild backend streams per-test events; with a pinned verification store that registers the signing key, a second identical run with reuse certified completes from verified certificates without executing.
       status: pending
       falsifying_mutation: Ignoring reuse makes the second run execute and the no-execution assertion fail.
+    - test_name: test_reprobuild_backend_reuses_nothing_without_a_pinned_store
+      file: crates/ah-rest-server/tests/test_runs_reprobuild.rs
+      description: RTX-T2 and RTX-T3. With no certificate-store configured, with a store whose digest does not match the pin, and with a certificate signed by a key registered only in the session workspace's own store, a second identical run with reuse certified executes every test, reports reused false and emits a diagnostic naming the cause.
+      status: pending
+      falsifying_mutation: Verifying against the workspace store that repro certify --verify reads by default makes the third case reuse and the execution assertion fail.
+    - test_name: test_reprobuild_backend_offers_no_platform_without_an_isolating_lease
+      file: crates/ah-rest-server/tests/test_runs_reprobuild.rs
+      description: RTX-T1 and RTX-T4. With Reprobuild workers enrolled only under the trusted-fleet profile, test-platforms lists the Reprobuild backend for none of their platforms, a run for os.windows that names the Reprobuild backend is refused with 409 naming the missing isolating profile, and a certificate signed by such a worker's key is not reused.
+      status: pending
+      falsifying_mutation: Accepting a trusted-fleet worker makes os.windows appear in test-platforms and the run start.
 
 *** Modules to Study & Entry Points
-    - reprobuild-specs =spec/Distributed-Execution.md=; the RTR-M1 event format.
+    - reprobuild-specs =spec/Distributed-Execution.md= and =spec/Distributed-Execution-Threat-Model.md= (trust profiles, the =hardened= profile); the RTR-M1 event format.
 
 ** FES-M11: Tests in the WebUI task details
    :PROPERTIES:
