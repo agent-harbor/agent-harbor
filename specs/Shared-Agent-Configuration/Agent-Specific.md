@@ -184,11 +184,18 @@ today, applies the shared, per-agent and agent-specific keys, then merges the
   table.
 - **A leaf that sets the agent process's environment** (Claude Code applies
   its settings document's `env` table to its own process, so
-  `agents.claude.native.env.<NAME>` sets `<NAME>`) is refused for a name a
-  launcher sets itself, with the line `agent-config.env` gets for that name
+  `agents.claude.native.env.<NAME>`, and any value under it, sets `<NAME>`)
+  is refused for a name `agent-config.env` cannot set, with the line
+  `agent-config.env` gets for that name
   ([Session-Settings § Session environment](Session-Settings.md#session-environment)):
-  `unsupported`, naming the launcher, whatever the configuration facet says.
-  Any other variable is delivered as written.
+  `unsupported`, in validation's words, whatever the configuration facet
+  says. Those names are the ones a launcher sets itself, in any ASCII case,
+  and any name outside `[A-Za-z_][A-Za-z0-9_]*` (a name with a NUL in it
+  reaches the operating system cut at the NUL, so it may set a launcher's
+  variable while spelled otherwise). The leaf is refused when the launch is
+  planned; unlike `agent-config.env`, no validation drops its layer, so the
+  layer's other leaves still apply. Any other variable is delivered as
+  written.
 - **Every other leaf** is delivered as written. Agent Harbor does not know every
   agent's schema, so a misspelled native key is delivered and the agent's own
   validation decides. The exception is the Cursor CLI, which discards its whole

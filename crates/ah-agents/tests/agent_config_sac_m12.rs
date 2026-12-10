@@ -26,6 +26,7 @@ use ah_agents::agent_config::{
     AgentConfigInputs, AgentConfigPlan, LaunchFacts, TargetAgent, plan_for_launch,
 };
 use ah_config_types::agent_config::launcher_env::LAUNCHER_OWNED_ENV;
+use ah_config_types::agent_config::validate::validate_env_name;
 use ah_config_types::agent_config::{
     AgentConfigResolution, ConsentQuery, NoConsent, Sourced, resolve_agent_config,
 };
@@ -411,6 +412,23 @@ fn sac_m12_native_launcher_owned_refused() {
 /// launcher sets it, so it must still reach the agent (the control).
 const CONTROL_VARIABLE: &str = "RUST_LOG";
 
+/// `text` as a TOML basic string, its quotation marks, backslashes and
+/// control characters escaped (<https://toml.io/en/v1.0.0#string>), so a test
+/// can write any name as a key.
+fn toml_string(text: &str) -> String {
+    let mut quoted = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            c if c.is_control() => quoted.push_str(&format!("\\u{:04X}", u32::from(c))),
+            c => quoted.push(c),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
 /// `name` with its letters alternately lower- and upper-cased
 /// (`HTTPS_PROXY` becomes `hTtPs_pRoXy`).
 fn mixed_case(name: &str) -> String {
@@ -430,7 +448,7 @@ fn mixed_case(name: &str) -> String {
 /// every one of `names` and the control, and assert that each name is
 /// refused with the very report line `agent-config.env` gets for it, that
 /// none of them reaches the `--settings` document, and that the control
-/// does.
+/// does. Returns that launch's plan.
 ///
 /// Claude Code applies its settings document's `env` to its own process
 /// (<https://code.claude.com/docs/en/settings#available-settings>), so the
@@ -439,12 +457,20 @@ fn mixed_case(name: &str) -> String {
 /// ("a name that a launcher sets itself (the proxy and credential
 /// variables) is refused with an error naming the launcher") holds on it as
 /// on `agent-config.env`.
-fn assert_native_env_refused_like_agent_config_env(log: &mut TestLog, names: &[String]) {
+fn assert_native_env_refused_like_agent_config_env(
+    log: &mut TestLog,
+    names: &[String],
+) -> AgentConfigPlan {
     let launch = Launch::new(AgentHome::Managed);
     let mut table =
         format!("[agent-config.agents.claude.native.env]\n{CONTROL_VARIABLE} = \"debug\"\n");
     for name in names {
-        table.push_str(&format!("\"{name}\" = \"http://127.0.0.1:9/{name}\"\n"));
+        let value = format!("http://127.0.0.1:9/{name}");
+        table.push_str(&format!(
+            "{} = {}\n",
+            toml_string(name),
+            toml_string(&value)
+        ));
     }
     let native = resolve(&[user(&table)]);
     let leaves = native.agents["claude"].native["native"].len();
@@ -476,19 +502,17 @@ fn assert_native_env_refused_like_agent_config_env(log: &mut TestLog, names: &[S
     let env_plan = launch.plan(&shared, AgentSoftware::Claude, CLAUDE);
     log.record("agent-config.env report", &env_plan.report);
 
+    // A name passes only when `agent-config.env` refuses it and the native
+    // line is that refusal; the failure lists both routes' results.
     let mut not_refused = Vec::new();
     for name in names {
         let expected = line(&env_plan, &format!("agent-config.env.{name}"));
-        assert_eq!(
-            expected.result,
-            ReportResult::Unsupported,
-            "agent-config.env refuses {name}: {expected:?}"
-        );
         let native_line = line(
             &with,
             &format!("agent-config.agents.claude.native.env.{name}"),
         );
-        let same_refusal = native_line.result == expected.result
+        let same_refusal = expected.result == ReportResult::Unsupported
+            && native_line.result == expected.result
             && native_line.detail == expected.detail
             && native_line.kind == expected.kind
             && native_line.layer == expected.layer;
@@ -504,13 +528,14 @@ fn assert_native_env_refused_like_agent_config_env(log: &mut TestLog, names: &[S
     log.record("the --settings document", &settings);
     assert!(
         not_refused.is_empty(),
-        "{} of {} launcher-owned names were not refused from agents.claude.native.env as \
-         agent-config.env refuses them, among them {:?} (each line in the test log)",
+        "{} of {} names were not refused from agents.claude.native.env as agent-config.env \
+         refuses them, among them (name, native result, agent-config.env result) {:?} (each \
+         line in the test log)",
         not_refused.len(),
         names.len(),
         not_refused
             .iter()
-            .map(|(name, line, _)| (name, line.result))
+            .map(|(name, line, expected)| (name, line.result, expected.result))
             .take(4)
             .collect::<Vec<_>>()
     );
@@ -525,6 +550,7 @@ fn assert_native_env_refused_like_agent_config_env(log: &mut TestLog, names: &[S
     );
     assert_eq!(control.result, ReportResult::Delivered, "{control:?}");
     assert_eq!(control.layer, "native (user layer)");
+    with
 }
 
 /// Every variable `launcher_env` names (the proxy, credential, home and
@@ -609,6 +635,63 @@ fn sac_m12_native_env_refuses_a_value_nested_under_a_launcher_owned_name() {
         serde_json::json!({ CONTROL_VARIABLE: "debug" }),
         "{settings}"
     );
+}
+
+/// A name outside `[A-Za-z_][A-Za-z0-9_]*`, which validation refuses in
+/// `agent-config.env` (`validate_env_name`), is refused from Claude Code's
+/// native `env` with validation's own words, and the rest of the table is
+/// delivered. Such a name escapes the launcher-owned table by spelling alone
+/// while it may still set a launcher-owned variable: a C string ends at its
+/// first NUL, so `HTTPS_PROXY\0` reaches `setenv(3)` as `HTTPS_PROXY`, and
+/// `HTTPſ_PROXY` upper-cases to `HTTPS_PROXY` under Unicode's rules.
+#[test]
+fn sac_m12_native_env_refuses_a_name_agent_config_env_rejects_as_malformed() {
+    let mut log =
+        TestLog::new("sac_m12_native_env_refuses_a_name_agent_config_env_rejects_as_malformed");
+    let names: Vec<String> = [
+        "HTTPS_PROXY\u{0}",
+        "ANTHROPIC_API_KEY\u{0}ignored",
+        "HTTPS_PROXY=",
+        "HTTP\u{17F}_PROXY",
+        "HTTPS-PROXY",
+        "1HTTPS_PROXY",
+    ]
+    .map(str::to_string)
+    .to_vec();
+
+    // What `agent-config.env` reports for each name: validation refuses the
+    // layer that sets it, with the problem `validate_env_name` words.
+    let mut env_table = String::from("[agent-config.env]\n");
+    for name in &names {
+        env_table.push_str(&format!("{} = \"x\"\n", toml_string(name)));
+    }
+    let validated = resolve_agent_config(
+        &[user(&env_table)],
+        SessionPolicy::UNRESTRICTED,
+        &HashSet::<ConsentQuery>::new(),
+    );
+    let faults: Vec<String> = validated.faults.iter().map(ToString::to_string).collect();
+    log.record("agent-config.env faults", &faults);
+    assert!(validated.env.is_empty(), "{:?}", validated.env);
+
+    let plan = assert_native_env_refused_like_agent_config_env(&mut log, &names);
+    for name in &names {
+        let problem = validate_env_name(name).expect_err("a malformed name");
+        let fault = validated
+            .faults
+            .iter()
+            .find(|fault| fault.key == format!("agent-config.env.{name}"));
+        assert_eq!(
+            fault.map(|fault| fault.problem.as_str()),
+            Some(problem.as_str()),
+            "validation refuses {name:?} in agent-config.env: {faults:?}"
+        );
+        let native_line = line(
+            &plan,
+            &format!("agent-config.agents.claude.native.env.{name}"),
+        );
+        assert_eq!(native_line.detail, problem, "{native_line:?}");
+    }
 }
 
 /// In a launch sharing the user's home, nothing is written under the

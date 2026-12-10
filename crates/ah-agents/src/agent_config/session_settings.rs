@@ -1407,15 +1407,26 @@ fn plan_model_and_effort(
 // Environment
 // ---------------------------------------------------------------------------
 
-/// The refusal of the variable `name` when a launcher sets it itself
-/// (`ah_config_types::agent_config::launcher_env`: the proxy and credential
-/// variables, the agent's home and configuration directories, every
-/// `AH_`/`_AH_` name, in any ASCII case), as the report line's result and
-/// detail. Every route into the agent process's environment refuses it with
-/// this one line: `agent-config.env` ([`plan_env`]) and a native leaf that is
-/// that environment (`super::native`, Claude Code's `env`).
-pub(super) fn launcher_owned_env_refusal(name: &str) -> Option<(ReportResult, String)> {
-    ah_config_types::agent_config::launcher_env::validate_not_launcher_owned(name)
+/// The refusal of the variable `name` in the agent process's environment, as
+/// the report line's result and detail, when configuration cannot set it:
+///
+/// - a name outside `[A-Za-z_][A-Za-z0-9_]*`, which escapes the launcher's
+///   table by spelling alone while it may still set one of its variables (a
+///   C string ends at its first NUL, so `HTTPS_PROXY\0` reaches `setenv(3)`
+///   as `HTTPS_PROXY`);
+/// - a name a launcher sets itself
+///   (`ah_config_types::agent_config::launcher_env`: the proxy and
+///   credential variables, the agent's home and configuration directories,
+///   every `AH_`/`_AH_` name, in any ASCII case).
+///
+/// These are validation's checks on `agent-config.env` (`validate.rs`), in
+/// its order and in its words, so `agent-config.env` ([`plan_env`]) and
+/// Claude Code's native `env` (`super::native`) refuse a name with the same
+/// line.
+pub(super) fn env_name_refusal(name: &str) -> Option<(ReportResult, String)> {
+    use ah_config_types::agent_config::{launcher_env, validate};
+    validate::validate_env_name(name)
+        .and_then(|()| launcher_env::validate_not_launcher_owned(name))
         .err()
         .map(|problem| (ReportResult::Unsupported, problem))
 }
@@ -1428,10 +1439,10 @@ fn plan_env(resolution: &AgentConfigResolution, facets: &Facets<'_>, out: &mut O
     for (name, value) in &resolution.env {
         let key = format!("agent-config.env.{name}");
         let item = format!("env.{name}");
-        // Validation drops a layer that sets a launcher-owned name; refuse it
-        // here too, so a resolution built any other way still cannot take the
-        // agent off the launcher's proxy or credential route.
-        if let Some((result, problem)) = launcher_owned_env_refusal(name) {
+        // Validation drops a layer that sets a malformed or launcher-owned
+        // name; refuse it here too, so a resolution built any other way still
+        // cannot take the agent off the launcher's proxy or credential route.
+        if let Some((result, problem)) = env_name_refusal(name) {
             out.refuse(key, item, &value.layer, result, problem);
             continue;
         }

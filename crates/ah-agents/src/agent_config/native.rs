@@ -19,12 +19,15 @@
 //! (`README.md` § Per-agent forms and precedence).
 //!
 //! A leaf that sets the agent process's environment (`PROCESS_ENV_TABLES`:
-//! Claude Code's `env`) is that environment by a second route, so a
-//! variable a launcher sets itself (the proxy and credential variables,
-//! `ah_config_types::agent_config::launcher_env`) is refused there with the
-//! line `agent-config.env` gets for it
-//! (`session_settings::launcher_owned_env_refusal`; `Session-Settings.md`
-//! § Session environment), whatever the configuration facet says.
+//! Claude Code's `env`) is that environment by a second route, so a name
+//! `agent-config.env` cannot set is refused there with the line
+//! `agent-config.env` gets for it (`session_settings::env_name_refusal`;
+//! `Session-Settings.md` § Session environment), whatever the configuration
+//! facet says: a variable a launcher sets itself (the proxy and credential
+//! variables, `ah_config_types::agent_config::launcher_env`), and a name
+//! outside `[A-Za-z_][A-Za-z0-9_]*`. The refusal is this leaf's alone: no
+//! validation drops the layer for it, as one does for `agent-config.env`, so
+//! the layer's other leaves still apply.
 //!
 //! The Cursor CLI discards its whole `cli-config.json` on one unknown value,
 //! so its leaves are delivered only at a path the facet's `known_paths`
@@ -47,7 +50,7 @@ use serde_json::Value;
 
 use super::agent_specific::toml_value_text;
 use super::report::ReportResult;
-use super::session_settings::{Effect, Facets, Outputs, doc_label, launcher_owned_env_refusal};
+use super::session_settings::{Effect, Facets, Outputs, doc_label, env_name_refusal};
 
 /// The native tables whose keys are variables of the agent process's
 /// environment, as (agent, target, the table's path). Claude Code applies its
@@ -92,12 +95,13 @@ pub(super) fn plan(resolution: &AgentConfigResolution, facets: &Facets<'_>, out:
                     continue;
                 }
                 // A leaf that is the agent process's environment never sets a
-                // variable a launcher sets itself: delivered, it would take
-                // the agent off the launcher's proxy or credential route. It
-                // is refused before the facet is read, as `agent-config.env`
+                // variable a launcher sets itself, nor one under a malformed
+                // name that may stand for it: delivered, it would take the
+                // agent off the launcher's proxy or credential route. It is
+                // refused before the facet is read, as `agent-config.env`
                 // refuses it (`plan_env`), so the two lines are the same.
-                if let Some((result, reason)) = process_env_variable(agent, target, &leaf.path)
-                    .and_then(launcher_owned_env_refusal)
+                if let Some((result, reason)) =
+                    process_env_variable(agent, target, &leaf.path).and_then(env_name_refusal)
                 {
                     out.refuse(dotted, name, &leaf.layer, result, reason);
                     continue;
