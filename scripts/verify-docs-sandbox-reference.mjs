@@ -72,6 +72,9 @@ export const DEFAULT_PAGES = [
   'cli/commands/agent-start/page.mdx',
   'cli/commands/claude/page.mdx',
   'cli/commands/codex/page.mdx',
+  // Overview pages that summarise the sandbox's guarantees.
+  'features/page.mdx',
+  'project/page.mdx',
 ];
 
 /**
@@ -114,6 +117,81 @@ const FORBIDDEN_REFERENCES = [
   /\bmilestones\//,
   /\.milestones\.org\b/,
   /agent-harbor-pm\b/,
+];
+
+/**
+ * Security claims the code does not back, each with the reason. A public page
+ * that makes one of them promises more isolation than the sandbox gives, so
+ * the check refuses it. Each pattern matches the wording the pages once used
+ * (across a line break, where prose wraps); the tests hold one negative
+ * control per entry. Re-check an entry against the code before relaxing it.
+ */
+export const FORBIDDEN_CLAIMS = [
+  {
+    pattern: /(?<!--)\bseccomp\b/i,
+    why: 'no launch path installs a seccomp filter; only the --seccomp compatibility flag may be named',
+  },
+  {
+    pattern: /\bAppContainer\b/,
+    why: 'the Windows sandbox is Detours hooks plus a session Job Object; no AppContainer mode can be selected',
+  },
+  {
+    pattern: /\bBoth\s+hide\s+the\s+credential/i,
+    why: 'macOS agent launches and every Windows launch hide no credential directory',
+  },
+  {
+    pattern: /\bapply\s+the\s+filesystem\s+modes\b/i,
+    why: 'the static and dynamic modes take effect on Linux only',
+  },
+  {
+    pattern:
+      /\|\s*(?:Hidden credential paths|`static` and `dynamic` modes)\s*\|\s*Yes\s*\|\s*Yes\b/,
+    why: 'macOS and Windows do not hide credential paths or apply the modes as Linux does',
+  },
+  {
+    pattern: /\btheir\s+own\s+loopback\s+only\b/i,
+    why: 'on Windows the sandbox reaches every port of the host loopback, and DNS',
+  },
+  {
+    pattern: /\bcannot\s+enforce\s+is\s+refused\b|\bnever\s+ignored\b/i,
+    why: 'off Linux only five settings are refused; the others are accepted without effect',
+  },
+  {
+    pattern: /(?<!`static`\s+mode\s+)\b(?:the|its)\s+cgroup\s+filesystem\s+is\s+read-only/i,
+    why: "only static mode seals the cgroup filesystem; in dynamic mode it keeps the user's permissions",
+  },
+  {
+    pattern: /`ah sandbox`\s+keeps\s+the\s+host's\s+`\/dev`/,
+    why: 'agent launches keep the host /dev too, so /dev/kvm is reachable on both paths',
+  },
+  {
+    pattern: /\bRootless\s+Podman\s+inside\s+the\s+sandbox\b/i,
+    why: 'agent launches hide /dev/fuse; rootless Podman works under ah sandbox only',
+  },
+  {
+    pattern: /\bshared\s+by\s+weight\b|\bdefault\s+weight\b/i,
+    why: 'the sandbox never writes cpu.weight',
+  },
+  {
+    pattern: /\bAgent\s+Harbor's\s+configuration\s+is\s+read-only\b/i,
+    why: 'only the user configuration is read-only; the repository configuration stays writable',
+  },
+  {
+    pattern: /\broot-run\s+(?:Podman|container)\b/i,
+    why: 'the sandbox hides the Docker sockets only, not other daemons',
+  },
+  {
+    pattern: /\bdynamic\s+mode\b[^|\n]*\bsets\s+it\b/i,
+    why: 'no mode installs a seccomp filter',
+  },
+  {
+    pattern: /\bacross\s+Linux,\s+macOS,?\s+and\s+Windows\s+where\s+they\s+cannot\b/i,
+    why: 'the macOS and Windows sandboxes hide less than Linux; a guarantee must name its platform',
+  },
+  {
+    pattern: /\bHost\s+filesystem\s+is\s+protected\b/i,
+    why: 'the default dynamic mode leaves the host tree to your file permissions',
+  },
 ];
 
 /** Other crates whose clap groups `ah` flattens into its commands. */
@@ -559,6 +637,10 @@ export function checkPage(mdx, ref, label = 'page') {
   for (const pattern of FORBIDDEN_REFERENCES) {
     const m = mdx.match(pattern);
     if (m) add(lineOf(m[0]), `public page references internal material (${m[0]})`);
+  }
+  for (const { pattern, why } of FORBIDDEN_CLAIMS) {
+    const m = mdx.match(pattern);
+    if (m) add(lineOf(m[0]), `unsupported sandbox claim (${m[0].replace(/\s+/g, ' ')}): ${why}`);
   }
   return findings;
 }

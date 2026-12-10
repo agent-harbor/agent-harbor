@@ -20,6 +20,7 @@ import path from 'node:path';
 import { before, test } from 'node:test';
 
 import {
+  FORBIDDEN_CLAIMS,
   checkPage,
   loadReference,
   profileKeys,
@@ -214,4 +215,65 @@ test('reads inline tables and dotted keys from TOML', () => {
       { table: 'sandbox-profiles.a', key: 'kind', line: 3 },
     ],
   );
+});
+
+// Negative controls for FORBIDDEN_CLAIMS: the wording the pages once used,
+// one sentence per entry, wrapped where the page wrapped it. Each must be
+// refused by exactly the entry it is listed under.
+const OLD_CLAIMS = [
+  '| Linux    | user, mount, PID, network and IPC namespaces; cgroups v2; seccomp; nftables |',
+  '| Windows  | AppContainer and Job Objects |',
+  'macOS uses Seatbelt profiles and Windows uses AppContainer. Both hide the credential\npaths, and offer no network.',
+  'They apply the filesystem modes, and offer no network or unrestricted network.',
+  '| Hidden credential paths             | Yes   | Yes   | Yes     |',
+  'By default the sandbox has no outbound network: its processes reach their own loopback\nonly.',
+  'A filesystem, network or nesting setting a platform cannot enforce is refused before\nanything starts.',
+  '- The cgroup filesystem is read-only, so a nested runtime runs without cgroup management.',
+  "QEMU runs with user-mode networking. Today `ah sandbox` keeps the host's `/dev`, so\n`/dev/kvm` is reachable.",
+  '- **Rootless Podman inside the sandbox**, for images whose processes stay root.',
+  '| CPU quota | `--cpu-max` | none: CPU is shared by weight |',
+  "- **Protected configuration.** Agent Harbor's configuration is read-only inside the\n  sandbox.",
+  "The sandbox hides the host's Docker socket, the root-run Podman socket and the other daemons.",
+  '| `--seccomp <BOOL>`      | no effect; dynamic mode (`--mode dynamic`) sets it |',
+  'Agents run in isolated environments across Linux, macOS, and Windows where they cannot:',
+  '- **Read-only baseline** — Host filesystem is protected',
+];
+
+test('every forbidden claim has a negative control', () => {
+  assert.equal(OLD_CLAIMS.length, FORBIDDEN_CLAIMS.length);
+});
+
+for (const [i, sentence] of OLD_CLAIMS.entries()) {
+  test(`refuses the old wording of forbidden claim ${i + 1}`, async () => {
+    const { findings, log } = await run(`forbidden-claim-${i + 1}`, `${sentence}\n`);
+    const claims = findings.filter(f => f.includes('unsupported sandbox claim'));
+    assert.ok(claims.length >= 1, `no finding for: ${sentence}; see ${log}`);
+    assert.ok(
+      claims.some(f => f.endsWith(FORBIDDEN_CLAIMS[i].why)),
+      `entry ${i + 1} did not fire; see ${log}`,
+    );
+  });
+}
+
+test('accepts the corrected wording of the forbidden claims', async () => {
+  const mdx = [
+    '| Linux    | user, mount, PID, network, IPC and UTS namespaces; cgroups v2; nftables |',
+    '| Windows  | Detours interposition hooks inside each sandboxed process, and a session Job Object |',
+    'Windows uses Detours interposition hooks inside each sandboxed process, and a session',
+    'Job Object that ends every process of the session with it. The Job Object sets no memory,',
+    'process or CPU limit.',
+    '| Hidden credential paths | Yes | `ah sandbox` only | No |',
+    '| `static` and `dynamic` modes | Yes | No | No |',
+    '- In `static` mode the cgroup filesystem is read-only, so a nested runtime runs without',
+    '  cgroup management.',
+    'and in `static` mode its cgroup filesystem is read-only, so run each container',
+    "Today `ah sandbox` and agent launches keep the host's `/dev`.",
+    '- **Rootless Podman under `ah sandbox`**, for images whose processes stay root.',
+    '| `--seccomp <BOOL>`      | no effect |',
+    'Off Linux, five settings are refused before anything starts.',
+    '- **Protected user configuration.** Your user configuration is read-only.',
+    'Agents run in a sandbox on Linux, macOS and Windows. On Linux, by default, they cannot:',
+  ].join('\n');
+  const { findings, log } = await run('forbidden-claims-corrected', `${mdx}\n`);
+  assert.deepEqual(findings, [], `see ${log}`);
 });
