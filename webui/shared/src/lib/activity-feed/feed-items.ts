@@ -279,8 +279,17 @@ export interface FeedLink {
 }
 
 export interface FeedOptions {
-  /** The viewer: user inputs with this id or name are `self` (FST-1). */
+  /**
+   * The viewer: user inputs with this account id are `self` (FST-1); a
+   * display name alone never makes a row the viewer's.
+   */
   self?: { id?: string; name?: string };
+  /**
+   * The account id of the session's owner, a human participant of the session
+   * with the authors of its user inputs (FST-1): with any participant other
+   * than the viewer, an input with no account id is not the viewer's.
+   */
+  owner?: string;
   /** Strip this prefix from paths; detected from the events when absent. */
   workspaceRoot?: string;
   /** Present a finished session (no running rows). Default false (as the stories' sessions are). */
@@ -300,9 +309,6 @@ type AnyEvent = Record<string, unknown>;
 
 const str = (value: unknown): string => (typeof value === 'string' ? value : '');
 const NO_EXIT_CODE = 4294967295;
-
-/** The user names the recorders give the session's own operator. */
-const SELF_NAMES = new Set(['', 'you', 'native-session']);
 
 function toolArgs(event: AnyEvent): Record<string, unknown> {
   const args = event['tool_args'] ?? event['args'];
@@ -988,6 +994,8 @@ interface Context {
   events: AnyEvent[];
   root: string;
   self: { id?: string; name?: string };
+  /** Whether the session has a human participant other than the viewer (FST-1). */
+  othersTookPart: boolean;
   /** Session model at each event, sub-agent events left out. */
   models: string[];
   /** Operator identity → colour index (FST-4), filled in transcript order. */
@@ -1028,18 +1036,42 @@ function subagentModels(events: readonly AnyEvent[]): Map<string, string> {
   return out;
 }
 
+/**
+ * Whether the session has a human participant other than the viewer (FST-1):
+ * its owner, or the author of any of its user inputs (a sub-agent's prompt is
+ * not a human's), by account id. A viewer whose id is unknown matches none.
+ */
+function othersTookPart(events: readonly AnyEvent[], self: { id?: string }, owner?: string) {
+  const other = (id: string) => id !== '' && id !== self.id;
+  if (owner !== undefined && other(owner.trim())) return true;
+  return events.some(
+    event =>
+      str(event['type']) === 'user_input' &&
+      !subagentCallOf(event) &&
+      other(str(event['user_id']).trim()),
+  );
+}
+
+/** The operator of an input that names nobody (FST-1). */
+const UNKNOWN_OPERATOR = 'Unknown';
+
+/**
+ * A user input's author (FST-1): the viewer's by the viewer's account id; one
+ * with another account id is an `operator`; one with no account id is the
+ * viewer's only while the session has no other human participant, otherwise
+ * an `operator` named by its `user_name`, or "Unknown" (`?`) with none. A
+ * display name alone never makes a row the viewer's.
+ */
 function humanAuthor(event: AnyEvent, ctx: Context): FeedAuthor {
   const userId = str(event['user_id']).trim();
   const userName = str(event['user_name']).trim();
-  const isSelf =
-    (ctx.self.id !== undefined && userId === ctx.self.id) ||
-    (ctx.self.name !== undefined && userName === ctx.self.name) ||
-    (!userId && SELF_NAMES.has(userName.toLowerCase()));
+  const isSelf = userId ? ctx.self.id !== undefined && userId === ctx.self.id : !ctx.othersTookPart;
   if (isSelf) {
     return { role: 'self', name: 'You', initials: initialsOf(ctx.self.name ?? 'You') };
   }
-  const id = userId || userName;
-  return operatorAuthor(id, userName || userId, ctx);
+  if (userId) return operatorAuthor(userId, userName || userId, ctx);
+  if (userName) return operatorAuthor(userName, userName, ctx);
+  return { ...operatorAuthor(UNKNOWN_OPERATOR, UNKNOWN_OPERATOR, ctx), initials: '?' };
 }
 
 function operatorAuthor(id: string, name: string, ctx: Context): FeedAuthor {
@@ -1382,6 +1414,7 @@ export function toFeedItems(
     events: list,
     root: opts.workspaceRoot ?? detectWorkspaceRoot(list),
     self: opts.self ?? {},
+    othersTookPart: othersTookPart(list, opts.self ?? {}, opts.owner),
     models: sessionModels(list),
     operatorIndex: new Map(),
     subagentModels: subagentModels(list),
