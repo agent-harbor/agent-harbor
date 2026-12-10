@@ -997,7 +997,11 @@ impl AgentExecutor {
     /// (`specs/CLI/direct-launchers.md` § "Arguments after `--`"). The
     /// recorder and the launchers both pass their own environment on to the
     /// agent they start, so a variable set here reaches the agent; and a
-    /// credential among them never appears in a process listing.
+    /// credential among them is not on the agent's or the launcher's argv.
+    /// That does not keep it out of every process listing: a tmux pane gets
+    /// its environment as `-e KEY=VALUE` arguments, which the tmux client
+    /// carries on its own argv while it runs
+    /// (`issues/2026-12-10-tmux-pane-environment-puts-task-variable-values-on-the-tmux-client-argv.org`).
     pub fn agent_command_env(
         params: &crate::task_manager::TaskLaunchParams,
     ) -> Vec<(String, String)> {
