@@ -1,0 +1,53 @@
+#+TITLE: WezTerm, Tilix, Windows Terminal, Ghostty and the editor backends run their commands with no timeout
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726
+  :area: crates/ah-mux/src/wezterm.rs, crates/ah-mux/src/tilix.rs, crates/ah-mux/src/windows_terminal.rs, crates/ah-mux/src/ghostty.rs, crates/ah-mux/src/emacs.rs, crates/ah-mux/src/vim.rs, crates/ah-mux/src/neovim.rs
+  :spec: =specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md= § Design choices and rationale ("Sync Result API")
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-tmux, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  tmux (=command_output_with_timeout=, =crates/ah-mux/src/tmux.rs:544-561@6f500b6726=), kitty
+  (=kitty_command_timeout=, =crates/ah-mux/src/kitty.rs:49@6f500b6726=), iTerm2 and GNU screen bound
+  their commands with =crates/ah-mux/src/utils.rs= =command_output_with_timeout= /
+  =probe_output_within=. The other backends run every command through
+  =ah_process_output::ReliableOutput::reliable_output=, which waits until the process exits and
+  has no deadline:
+  - WezTerm: 21 call sites, all of =wezterm cli spawn/split-pane/send-text/list/activate-*=
+    (e.g. =crates/ah-mux/src/wezterm.rs:190,338,537,728,773,797,834@6f500b6726=);
+  - Tilix: =crates/ah-mux/src/tilix.rs:99@6f500b6726=; Windows Terminal:
+    =crates/ah-mux/src/windows_terminal.rs:54@6f500b6726=; Ghostty: =crates/ah-mux/src/ghostty.rs:55@6f500b6726=;
+  - Emacs =emacsclient=: =crates/ah-mux/src/emacs.rs:56-71@6f500b6726=; Vim/Neovim: =vim.rs:76-100=,
+    =neovim.rs:52-72=.
+  (Zellij's untimed =.status()= calls, =zellij.rs:1577-1683=, are its interactive attach and are
+  meant to block.)
+
+  Impact: A wedged =wezterm cli= mux server, or an Emacs busy in the minibuffer (=emacsclient -e=
+  waits for it), blocks the dashboard's launch or focus call forever.
+
+* Expected
+  =specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md:121@6f500b6726=: "Sync Result API:
+  Keeps CLI/TUI code straightforward. Implementations internally enforce timeouts and
+  non-blocking behavior."
+
+* Evidence
+  Nothing was run: the finding is inferred from reading the code and the specifications at
+  agent-harbor 6f500b6726.
+  - =for f in wezterm tilix windows_terminal ghostty emacs vim neovim; do rg -c 'command_output_with_timeout|probe_output_within|wait_timeout' crates/ah-mux/src/$f.rs; done= (all 0)
+  - =rg -n 'reliable_output\(\)' crates/ah-mux/src/wezterm.rs=
+
+* Related
+  - =crates/ah-mux/src/utils.rs:306= (=command_output_with_timeout=, the helper to reuse)
+
+* Confirmation
+  Not yet confirmed.
+
+  Put a fake =wezterm= on =PATH= that sleeps forever and call =WezTermMultiplexer::open_window=
+  under a 10 s test deadline: today the test hangs. Expected: a =MuxError= naming the timeout, as
+  tmux's =command_output_with_timeout= returns. Same with a fake =emacsclient=.

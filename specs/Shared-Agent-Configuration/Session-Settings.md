@@ -87,7 +87,7 @@ world data
 ([AHLIB-AREQ1](../ah-lib/ah-lib-overview.md#ahlib-areq1)),
 updated without an Agent Harbor release; what an agent version can select
 stems from its code and stays in the Agent Capability Model. For example, the
-world data as of 2026-12-08 resolves Codex 0.167.1's tiers to `gpt-6-luna`,
+world data as of 2026-12-09 resolves Codex 0.167.1's tiers to `gpt-6-luna`,
 `gpt-6.1-sol` and `gpt-6-astra`, and Antigravity CLI 1.5.18's `fast` to
 Gemini 4 Hydrogen (`gemini-4-hydrogen-low`); a Codex release whose catalog
 has no gpt-6 model takes the next model of the tier's list it offers

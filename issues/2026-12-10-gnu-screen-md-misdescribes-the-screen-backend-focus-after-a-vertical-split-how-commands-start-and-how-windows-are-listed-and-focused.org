@@ -1,0 +1,78 @@
+#+TITLE: GNU-Screen.md misdescribes the screen backend: the focus after a vertical split, how commands start, and how windows are listed and focused
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726
+  :area: specs/Terminal-Multiplexers/GNU-Screen.md, crates/ah-mux/src/screen.rs
+  :spec: =specs/Terminal-Multiplexers/GNU-Screen.md= § Creating a New Tab With Split Layout, § Launching Commands in Each Pane, § Focusing an Existing Task's Pane/Window, § Example: Agent Harbor Task Workflow
+  :kind: stale
+  :severity: low
+  :source: audit-ah-tmux, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  Each statement below is about Agent Harbor's implementation, and each is wrong at the tip:
+  1. Focus after a split. :108 "After any split (horizontal or vertical), the implementation uses
+     =focus down=", and the workflow example does =split -v= then =focus down= (:378-382). :93-96
+     says =focus right= for =split -v=. The backend uses =right= for a vertical split and =down=
+     for a horizontal one (=crates/ah-mux/src/screen.rs:493-515@6f500b6726=). screen(1): "=Down=
+     will move downward to the region that is touching the lower left corner of the current
+     region", which after a side-by-side split is not the new region, so the following =screen=
+     would replace what the original region shows.
+  2. How commands start. :109 "Commands are always sent via =stuff= with =bash -lc= wrapper", :120
+     "All commands are sent ... using the =stuff= command with proper escaping", :143 "When
+     sending commands through =stuff=, apply these escaping rules". Only =split_pane= does that
+     (=build_screen_stuff_shell_command=, :112-124). =open_window= runs its command as the new
+     window's program, =screen -t <title> sh -c <script>= (:430-445), neither stuffed nor in a
+     login shell; =run_command=, =send_text= and =start_session= stuff the text as given, with
+     neither =bash -lc= nor the escaping (:571-574, :599-600, :855-857, :910-912).
+  3. The escaping rules disagree with each other and with their example: :145-147 give =\= → =\\\\=,
+     =$= → =\\$=, ='= → ='\\''=; :110 gives =\\= → =\\\\= for the backslash; the example
+     (:152-154) and the code (=escape_screen_shell_command=, :108-110, pinned by
+     =test_screen_stuff_shell_command_escapes_initial_cmd=, :1718-1731) turn =\= into =\\=, =$= into
+     =\$= and ='= into ='\''=.
+  4. Listing sessions. :232 "The implementation parses this output using the pattern
+     =^\s*\d+\.([^\s]+)\s+\(="; no such pattern exists. Windows are listed with
+     =screen -Q windows '%n\t%t\n'= (:162, :305-326); =start_session= checks a session with
+     =screen -list <name>= and a substring test (:879-886); the only regular expression parses the
+     old =-Q windows= output (:963).
+  5. Focusing a window. :234-245 focus a window by reattaching to a session, =screen -r "$WINDOW_ID"=
+     with =WINDOW_ID= a session name. =focus_window= runs =screen -S $STY -X select <window>=
+     (:618-644): a window id is a window title (=open_window=) or number (=split_pane=,
+     =find_tagged_panes=), as :247-260 of the same page describe.
+  6. Focusing a pane. :264 "The implementation returns an error for =focus_pane= operations".
+     =focus_pane= selects the window when the pane id is a window number and errors only for
+     other ids (:647-655).
+
+  Impact: The backend is right where the page is wrong, but the page's own example (=split -v= then
+  =focus down=) would create the new window over the region the user works in, and its
+  implementation notes send a reader to code that does not exist.
+
+* Expected
+  The page states what the backend does: =focus right= after =split -v= in :108 and the example;
+  windows started as =sh -c= programs and the other paths as they are (or the code made to match
+  :109); one notation for the escaping rules, the one the example and the code use; the =-Q windows=
+  listing instead of the =-ls= pattern; focusing by =select= within =$STY=; =focus_pane= as a
+  =select= of a window number.
+
+* Evidence
+  Nothing was run: the finding is inferred from reading the code and the specifications at
+  agent-harbor 6f500b6726.
+  Inferred from code reading and screen(1) (=focus=), not executed.
+  - =sed -n 89,112p specs/Terminal-Multiplexers/GNU-Screen.md=; =sed -n 141,155p ...=;
+    =sed -n 217,264p ...=; =sed -n 362,386p ...=
+  - =sed -n 108,124p crates/ah-mux/src/screen.rs=; =sed -n 491,547p ...=; =sed -n 559,656p ...=
+
+* Related
+  - =issues/2026-12-10-gnu-screen-open-window-returns-any-window-whose-title-contains-the-requested-title-instead-of-opening-one-so-open-another-never-opens-a-second.org=
+    (the page's "reuse if present" step, :354-355)
+  - =issues/2026-12-07-apples-gnu-screen-4-00-03-lacks-q-and-layout-so-the-screen-backend-cannot-list-mark-or-refocus-windows.org=
+
+* Confirmation
+  Not yet confirmed.
+
+  A check that would have caught point 1: run the page's workflow example in a private =SCREENDIR=
+  session and dump the layout (=-X layout dump=); the window created after =split -v= / =focus down=
+  is in the left region.

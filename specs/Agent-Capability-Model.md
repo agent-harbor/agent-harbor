@@ -615,9 +615,15 @@ this version`. The proposed adaptation of step (c) updates the facet: the
   checked from its documentation and source only, since running `zcode`
   opens its desktop application.
   The check also reads the release's built-in model catalog against the
-  world data: a tier whose provider catalog names models the release's
-  catalog does not offer gets a line (`codex 0.170.0: model tier fast,
-world data: gpt-6-luna, not in the release's catalog`).
+  world data: a tier none of whose world-data models the release's
+  catalog offers gets a line (`codex 0.170.0: model tier fast,
+world data: gpt-6-luna, not in the release's catalog`; a tier listing
+  several models names them all, in order). It matches a model as the tier
+  resolver does, and lives beside it (`tier_coverage` in
+  `ah_agents::agent_config::model_tiers`; `recorded_tier_coverage` checks
+  every recorded catalog, OpenCode's excepted since it offers every model of
+  its provider). A release whose provider has no world-data copy in effect
+  gets a `model tiers not checked` line with the reason.
 
 <a id="mode-events"></a>
 
