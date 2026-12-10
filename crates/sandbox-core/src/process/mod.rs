@@ -4728,6 +4728,17 @@ impl ProcessManager {
     pub fn config(&self) -> &ProcessConfig {
         &self.config
     }
+
+    /// The namespaces a launch creates, if any were configured.
+    pub fn namespace_config(&self) -> Option<&NamespaceConfig> {
+        self.namespace_config.as_ref()
+    }
+
+    /// The host loopback ports the workload may reach at [`SLIRP_HOST_ADDR`]
+    /// ([`Self::with_host_loopback_ports`]); empty when none are.
+    pub fn host_loopback_ports(&self) -> &[u16] {
+        &self.launch_options.host_loopback_ports
+    }
 }
 
 #[cfg(test)]

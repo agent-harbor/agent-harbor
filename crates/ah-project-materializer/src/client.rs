@@ -16,10 +16,11 @@
 //! afterwards. `resolve` and `materialize` run confined too
 //! ([`Confinement::Fetch`]): in the session sandbox with only the cache, or
 //! only the staging directory, writable, the network only with
-//! `network.fetch` and then through the client's [`EgressGuard`], which
-//! refuses link-local and cloud instance-metadata destinations (see
-//! [`crate::egress`]), and the credential broker's socket as the only source
-//! of credentials. Unconfined ([`Confinement::Direct`]), as WA2 ran them, they
+//! `network.fetch` and then in a network namespace of their own whose only
+//! way out is the client's [`EgressGuard`], which refuses link-local and
+//! cloud instance-metadata destinations (see [`crate::egress`]), and the
+//! credential broker's socket as the only source of credentials. Unconfined
+//! ([`Confinement::Direct`]), as WA2 ran them, they
 //! are plain child processes in their own process group, started in the
 //! preparer-owned cache or the staging directory. Either way a timeout, a
 //! cancellation or the materializer's exit kills everything it started.
@@ -95,11 +96,17 @@ pub struct FetchSandbox {
     /// local remotes the caller trusts. None may lie below `/tmp` or
     /// `/dev/shm`, which the sandbox replaces with private mounts.
     pub readable: Vec<PathBuf>,
-    /// Share the host network (`network.fetch` granted); otherwise the
-    /// sandbox has a private network with only loopback. Shared, the
-    /// fetch's HTTP(S) connections go through the client's [`EgressGuard`],
-    /// which keeps them from link-local and cloud instance-metadata
-    /// addresses: the host network reaches those as well.
+    /// Reach the network (`network.fetch` granted) through the client's
+    /// [`EgressGuard`] and nothing else; otherwise the sandbox has a private
+    /// network with only loopback. Either way the sandbox has a network
+    /// namespace of its own, never the host's, which reaches link-local and
+    /// cloud instance-metadata addresses: with the network that namespace's
+    /// only way out is the guard's port on the host loopback, so the fetch's
+    /// HTTP(S) connections go through the guard, which keeps them from those
+    /// addresses, and a program that ignores the proxy configuration it is
+    /// given reaches nothing. A namespace that cannot be set up (no `ip`,
+    /// `slirp4netns` or `nft`, say) fails the operation before the
+    /// materializer starts.
     pub network: bool,
     /// Extra environment (the credential broker's Git configuration).
     pub env: Vec<(String, String)>,
@@ -705,18 +712,20 @@ pub const SANDBOX_PRIVATE_DIRS: &[&str] = &["/tmp", "/dev/shm"];
 
 /// Run a fetching operation in the Linux session sandbox: `writable` the only
 /// writable path (and the working directory and `HOME`), the system defaults,
-/// the program's directory and `readable` visible read-only, the host network
-/// only with `network`, the request on stdin from a file the sandbox cannot
-/// see. A cancellation drops the sandboxed child, which kills the sandbox
-/// (its PID namespace takes every process the materializer started); so does
-/// the materializer's own exit.
+/// the program's directory and `readable` visible read-only, the request on
+/// stdin from a file the sandbox cannot see. A cancellation drops the
+/// sandboxed child, which kills the sandbox (its PID namespace takes every
+/// process the materializer started); so does the materializer's own exit.
 ///
-/// With the host network, `egress` runs for the length of the operation and
-/// the materializer's Git and libcurl-based tools are pointed at it, so their
-/// connections — a redirect's and a submodule's included — are refused when
-/// they would reach a link-local or instance-metadata address
-/// ([`crate::egress`]). The host network reaches those, and nothing else in
-/// the sandbox keeps a fetch from them.
+/// The sandbox has a network namespace of its own ([`fetch_network`]). With
+/// `network`, `egress` runs for the length of the operation, that namespace's
+/// only way out is the guard's port, and the materializer's Git and
+/// libcurl-based tools are pointed at it, so their connections — a
+/// redirect's and a submodule's included — are refused when they would reach
+/// a link-local or instance-metadata address ([`crate::egress`]), and a
+/// program that ignores that configuration and connects by itself reaches
+/// nothing. A namespace that cannot be set up fails the operation before the
+/// materializer starts; it never falls back to the host's network.
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)] // one call site; each is a distinct input
 async fn run_fetch_sandboxed(
@@ -729,62 +738,33 @@ async fn run_fetch_sandboxed(
     cancel: Option<&CancelToken>,
     egress: &EgressGuard,
 ) -> Result<RawOutput> {
-    use sandbox_core::{SessionCommand, SessionNetwork, SessionSandbox, SessionSandboxConfig};
+    use sandbox_core::{SessionCommand, SessionSandbox, SessionSandboxConfig};
     let sandbox_error = |message: String| Error::Sandbox { operation, message };
 
-    let mut readable = sandbox_core::default_readable_paths();
-    let mut extra: Vec<PathBuf> = program.parent().map(Path::to_path_buf).into_iter().collect();
-    extra.extend(spec.readable.iter().cloned());
-    for path in extra {
-        let path = dunce::canonicalize(&path).unwrap_or(path);
-        if let Some(private) =
-            SANDBOX_PRIVATE_DIRS.iter().find(|dir| path.starts_with(Path::new(dir)))
-        {
-            return Err(sandbox_error(format!(
-                "{} cannot be made readable in the sandbox: {private} is private to it",
-                path.display()
-            )));
-        }
-        if !readable.iter().any(|known| path.starts_with(known)) {
-            readable.push(path);
-        }
-    }
-    // A readable path inside another is redundant, and one inside the
-    // writable path is refused by the sandbox; keep the outermost.
-    readable.sort();
-    readable.dedup_by(|later, earlier| later.starts_with(&*earlier));
-    let writable = dunce::canonicalize(&spec.writable)
-        .map_err(|e| sandbox_error(format!("{}: {e}", spec.writable.display())))?;
-    readable.retain(|path| !path.starts_with(&writable));
+    let (writable, readable) = fetch_paths(program, spec).map_err(sandbox_error)?;
+    // Started before the sandbox, whose network admits its port, and dropped
+    // when this returns (after the sandbox is gone, or on a cancellation),
+    // which ends every connection it relays.
+    let guarded = if spec.network {
+        let guarded = egress
+            .start()
+            .await
+            .map_err(|e| sandbox_error(format!("cannot start the egress guard: {e}")))?;
+        let port = guarded.address().port();
+        Some(guarded.reached_at(guard_address_in_sandbox(port)))
+    } else {
+        None
+    };
     let config = SessionSandboxConfig {
         writable_paths: vec![writable.clone()],
         readable_paths: readable,
         hidden_paths: Vec::new(),
-        network: if spec.network {
-            SessionNetwork::Host
-        } else {
-            SessionNetwork::Isolated {
-                resolvable_hosts: Vec::new(),
-            }
-        },
+        network: fetch_network(guarded.as_ref().map(|guarded| guarded.address().port())),
     };
     let sandbox = SessionSandbox::new(config)
         .and_then(|sandbox| sandbox.with_endpoint_dirs(spec.endpoint_dirs.clone()))
         .map_err(|e| sandbox_error(e.to_string()))?;
     let request_file = request_file(request).map_err(sandbox_error)?;
-    // Started before the materializer and dropped when this returns (after
-    // the sandbox is gone, or on a cancellation), which ends every connection
-    // it relays.
-    let guarded = if spec.network {
-        Some(
-            egress
-                .start()
-                .await
-                .map_err(|e| sandbox_error(format!("cannot start the egress guard: {e}")))?,
-        )
-    } else {
-        None
-    };
     let mut environment = spec.env.clone();
     if let Some(guarded) = &guarded {
         environment.extend(guarded.environment());
@@ -845,6 +825,66 @@ async fn run_fetch_sandboxed(
         stderr: output.stderr,
         isolation: Some(Isolation::Sandbox),
     })
+}
+
+/// The writable directory (canonical) and the readable paths of a fetch's
+/// sandbox: the system defaults, the program's directory and the spec's
+/// readable paths, none below a directory the sandbox makes private to it.
+#[cfg(target_os = "linux")]
+fn fetch_paths(
+    program: &Path,
+    spec: &FetchSandbox,
+) -> std::result::Result<(PathBuf, Vec<PathBuf>), String> {
+    let mut readable = sandbox_core::default_readable_paths();
+    let mut extra: Vec<PathBuf> = program.parent().map(Path::to_path_buf).into_iter().collect();
+    extra.extend(spec.readable.iter().cloned());
+    for path in extra {
+        let path = dunce::canonicalize(&path).unwrap_or(path);
+        if let Some(private) =
+            SANDBOX_PRIVATE_DIRS.iter().find(|dir| path.starts_with(Path::new(dir)))
+        {
+            return Err(format!(
+                "{} cannot be made readable in the sandbox: {private} is private to it",
+                path.display()
+            ));
+        }
+        if !readable.iter().any(|known| path.starts_with(known)) {
+            readable.push(path);
+        }
+    }
+    // A readable path inside another is redundant, and one inside the
+    // writable path is refused by the sandbox; keep the outermost.
+    readable.sort();
+    readable.dedup_by(|later, earlier| later.starts_with(&*earlier));
+    let writable = dunce::canonicalize(&spec.writable)
+        .map_err(|e| format!("{}: {e}", spec.writable.display()))?;
+    readable.retain(|path| !path.starts_with(&writable));
+    Ok((writable, readable))
+}
+
+/// The network of a fetch's sandbox, given the port its egress guard
+/// listens on (on the host loopback) when the fetch has the network: a
+/// namespace of its own whose only way out is that port; without the
+/// network, one with only loopback. Never the host's network namespace,
+/// which reaches link-local and instance-metadata addresses whatever the
+/// fetch's tools are told about the guard.
+#[cfg(target_os = "linux")]
+fn fetch_network(guard_port: Option<u16>) -> sandbox_core::SessionNetwork {
+    match guard_port {
+        Some(port) => sandbox_core::SessionNetwork::HostLoopbackPorts { ports: vec![port] },
+        None => sandbox_core::SessionNetwork::Isolated {
+            resolvable_hosts: Vec::new(),
+        },
+    }
+}
+
+/// Where a fetch in its own network namespace reaches its egress guard,
+/// listening on the host loopback at `port`: the address at which the
+/// namespace's uplink forwards to the host's `127.0.0.1`
+/// ([`sandbox_core::SLIRP_HOST_ADDR`]).
+#[cfg(target_os = "linux")]
+fn guard_address_in_sandbox(port: u16) -> std::net::SocketAddr {
+    std::net::SocketAddr::from((sandbox_core::SLIRP_HOST_ADDR, port))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -938,6 +978,65 @@ mod tests {
         );
     }
 
+    /// A fetch granted the network is planned into a network namespace of
+    /// its own whose only way out is its guard's port, which the fetch's
+    /// tools are pointed at where the namespace reaches the host loopback;
+    /// without the network, into one with only loopback. Never into the
+    /// host's network namespace. (The plan only: the namespaces themselves
+    /// run in `tests/metadata_block_e2e.rs`, `netns_*`.)
+    #[tokio::test]
+    async fn netns_a_fetch_is_planned_into_a_namespace_whose_only_way_out_is_the_guard() {
+        use sandbox_core::{SessionCommand, SessionNetwork, SessionSandbox, SessionSandboxConfig};
+        use std::net::IpAddr;
+
+        let guarded = EgressGuard::new().start().await.expect("the guard starts");
+        let port = guarded.address().port();
+        let guarded = guarded.reached_at(guard_address_in_sandbox(port));
+        let url = format!("socks5h://{}:{port}", sandbox_core::SLIRP_HOST_ADDR);
+        assert_eq!(guarded.proxy_url(), url);
+        let environment = guarded.environment();
+        let proxies: Vec<&(String, String)> = environment
+            .iter()
+            .filter(|(name, _)| !name.eq_ignore_ascii_case("no_proxy"))
+            .collect();
+        assert!(
+            !proxies.is_empty() && proxies.iter().all(|(_, value)| *value == url),
+            "{proxies:?}"
+        );
+        assert!(guarded.git_config().contains(&("http.proxy", url.clone())));
+
+        assert_eq!(
+            fetch_network(Some(port)),
+            SessionNetwork::HostLoopbackPorts { ports: vec![port] }
+        );
+        assert_eq!(
+            fetch_network(None),
+            SessionNetwork::Isolated {
+                resolvable_hosts: Vec::new()
+            }
+        );
+
+        // The plan as the sandbox launches it: its own namespace, an uplink
+        // whose deny-by-default firewall admits the host address alone,
+        // narrowed to the guard's port.
+        let writable = tempfile::tempdir().expect("writable");
+        let sandbox = SessionSandbox::new(SessionSandboxConfig {
+            writable_paths: vec![writable.path().to_path_buf()],
+            readable_paths: sandbox_core::default_readable_paths(),
+            hidden_paths: Vec::new(),
+            network: fetch_network(Some(port)),
+        })
+        .expect("a valid sandbox");
+        let manager = sandbox.process_manager(&SessionCommand::new(["true"])).expect("manager");
+        assert!(manager.namespace_config().is_some_and(|ns| ns.net_ns));
+        assert!(manager.config().net_isolation && manager.config().allow_internet);
+        assert_eq!(
+            manager.config().egress_allowlist_ips,
+            vec![IpAddr::V4(sandbox_core::SLIRP_HOST_ADDR)]
+        );
+        assert_eq!(manager.host_loopback_ports(), &[port]);
+    }
+
     /// Whether this host can create the sandbox's namespaces; records a
     /// tracked skip when it cannot (as the WA2 and WA5 end-to-end tests do).
     fn sandbox_available() -> bool {
@@ -974,6 +1073,33 @@ mod tests {
         }
     }
 
+    /// Whether `PATH` holds what a networked fetch's namespace is built with
+    /// (`ip`, `slirp4netns`, `nft`); records a tracked skip when it does not,
+    /// since such a fetch then refuses to run (fails closed).
+    fn network_helpers_available() -> bool {
+        use std::os::unix::fs::PermissionsExt as _;
+        let search = std::env::var_os("PATH").unwrap_or_default();
+        let missing: Vec<&str> = ["ip", "slirp4netns", "nft"]
+            .into_iter()
+            .filter(|name| {
+                !std::env::split_paths(&search).any(|dir| {
+                    std::fs::metadata(dir.join(name))
+                        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+                })
+            })
+            .collect();
+        if missing.is_empty() {
+            return true;
+        }
+        let reason = format!(
+            "{} not on PATH: a fetch granted the network runs in a network namespace built \
+             with them",
+            missing.join(", ")
+        );
+        ci_skip_tracker::record_skipped_test(&ci_skip_tracker::current_test_name(), &reason);
+        false
+    }
+
     /// A confined fetch granted the network reaches it only through the
     /// metadata guard. The materializer here is a script that runs the
     /// sandbox's own Git, configured by nothing but what the client passes
@@ -991,7 +1117,7 @@ mod tests {
         use crate::registry::DescriptorOrigin;
         use std::io::Write as _;
 
-        if !sandbox_available() {
+        if !sandbox_available() || !network_helpers_available() {
             return;
         }
         let server = TestHttpServer::start().await;

@@ -5,12 +5,11 @@
 //! granted the network cannot reach the cloud instance-metadata service, or
 //! any other link-local destination, through the tools it fetches with.
 //!
-//! A fetch granted `network.fetch` runs in the session sandbox with the host
-//! network ([`crate::client::FetchSandbox::network`]): the sandbox shares the
-//! host's network namespace, so nothing at the network layer keeps it from
-//! what the host reaches, the instance-metadata service of the cloud machine
-//! it runs on included (`169.254.169.254`, `fd00:ec2::254`), which hands the
-//! machine's credentials to any local HTTP client. The preparer does not
+//! A fetch granted `network.fetch` reaches the network through the host the
+//! client runs on ([`crate::client::FetchSandbox::network`]), and the host
+//! reaches the instance-metadata service of the cloud machine it runs on
+//! (`169.254.169.254`, `fd00:ec2::254`), which hands the machine's
+//! credentials to any local HTTP client. The preparer does not
 //! choose the URLs a fetch connects to: the project definition (the
 //! membership the materializer reads), a submodule, or an HTTP redirect from
 //! any server the fetch reaches names them. A registered materializer is
@@ -50,10 +49,15 @@
 //! `git-remote-<helper>`), do not use the HTTP proxy, so the Git
 //! configuration the guard passes refuses them: a guarded fetch speaks
 //! HTTP(S), through the guard, and reads local repositories
-//! ([`GuardedEgress::git_config`]). What the guard cannot cover is a program
-//! that ignores the proxy configuration and opens sockets itself; a block
-//! that holds whatever the materializer runs needs the fetch's own network
-//! namespace.
+//! ([`GuardedEgress::git_config`]).
+//!
+//! A program that ignores the proxy configuration and opens sockets itself
+//! is not asked to cooperate: the fetch runs in a network namespace of its
+//! own whose only way out is the guard's port
+//! ([`crate::client::FetchSandbox::network`]), so such a connection reaches
+//! nothing, and every connection that leaves the fetch is one the guard
+//! judged. In that namespace the host loopback the guard listens on has
+//! another address ([`GuardedEgress::reached_at`]).
 
 use ah_outbound_address::{HostResolver, SystemResolver};
 use std::collections::VecDeque;
@@ -343,7 +347,11 @@ impl EgressGuard {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let address = listener.local_addr()?;
         let task = tokio::spawn(accept_loop(listener, self.clone()));
-        Ok(GuardedEgress { address, task })
+        Ok(GuardedEgress {
+            address,
+            reached_at: address,
+            task,
+        })
     }
 
     fn record(&self, refusal: EgressRefusal) {
@@ -517,19 +525,34 @@ fn interleave_families(addresses: &[VettedAddress]) -> Vec<IpAddr> {
 #[derive(Debug)]
 pub struct GuardedEgress {
     address: SocketAddr,
+    /// Where the fetch's tools reach the proxy (see [`Self::reached_at`]).
+    reached_at: SocketAddr,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl GuardedEgress {
-    /// Where the proxy listens.
+    /// Where the proxy listens, on the host loopback.
     pub fn address(&self) -> SocketAddr {
         self.address
     }
 
-    /// The proxy as a URL: `socks5h://127.0.0.1:<port>`. The `h` makes the
-    /// client send host names unresolved, so the guard resolves them.
+    /// The same proxy, which the fetch's tools reach at `address` rather
+    /// than where it listens: in a network namespace of its own a fetch
+    /// reaches the host loopback only at the address its uplink forwards
+    /// there (`sandbox_core::SLIRP_HOST_ADDR`, at the proxy's port).
+    /// [`Self::proxy_url`], [`Self::environment`] and [`Self::git_config`]
+    /// name this address.
+    pub fn reached_at(mut self, address: SocketAddr) -> Self {
+        self.reached_at = address;
+        self
+    }
+
+    /// The proxy as a URL: `socks5h://<host>:<port>`, by default
+    /// `socks5h://127.0.0.1:<port>` (see [`Self::reached_at`]). The `h`
+    /// makes the client send host names unresolved, so the guard resolves
+    /// them.
     pub fn proxy_url(&self) -> String {
-        format!("socks5h://{}", self.address)
+        format!("socks5h://{}", self.reached_at)
     }
 
     /// The environment that sends a fetch's HTTP(S) connections through the

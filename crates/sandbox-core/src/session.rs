@@ -49,6 +49,9 @@
 //!   network namespace with only loopback, and restricts name resolution to
 //!   a synthesized `/etc/hosts` mapping the allowlisted names to loopback
 //!   (see [`crate::process::hosts_only`]).
+//!   [`SessionNetwork::HostLoopbackPorts`] gives it a private network
+//!   namespace whose only way out is a few TCP ports of the host's loopback,
+//!   where the caller runs a proxy.
 //! - **Identity.** An unprivileged user namespace that maps the caller's UID
 //!   and GID to themselves, written directly to `/proc/<pid>/{uid,gid}_map`:
 //!   no setuid helper (`newuidmap`, `bwrap`) is involved.
@@ -111,6 +114,32 @@ pub enum SessionNetwork {
     Isolated {
         /// Exact host names (no wildcards) that resolve inside the sandbox.
         resolvable_hosts: Vec<String>,
+    },
+    /// A private network namespace whose only way out is `ports`, TCP ports
+    /// of the host's `127.0.0.1`, reached at [`crate::SLIRP_HOST_ADDR`]
+    /// (`10.0.2.2`) through slirp4netns: for a workload that may use the
+    /// network only through a proxy its caller runs on the host loopback, so
+    /// that a program ignoring the proxy configuration reaches nothing else.
+    ///
+    /// It is assembled from the launcher's own egress controls: slirp4netns
+    /// ([`ProcessConfig::allow_internet`]) keeps the host loopback for these
+    /// ports only ([`ProcessManager::with_host_loopback_ports`]), and the
+    /// namespace's deny-by-default egress firewall
+    /// ([`ProcessConfig::egress_allowlist_ips`]) admits only loopback, DNS to
+    /// slirp4netns's resolver, and [`crate::SLIRP_HOST_ADDR`], which a second
+    /// firewall narrows to `ports`. Everything else the host could reach —
+    /// the internet, the host's other local services, link-local and cloud
+    /// instance-metadata addresses — is dropped. The workload holds no
+    /// capability that could change either firewall. Name resolution is the
+    /// host's configuration, whose servers the firewall does not admit, so
+    /// the workload hands host names to the proxy rather than resolving them.
+    ///
+    /// The launch needs `ip`, `slirp4netns` and `nft`, and fails closed: a
+    /// namespace, uplink or firewall that cannot be set up stops it before
+    /// the command runs.
+    HostLoopbackPorts {
+        /// The ports; at least one, and none zero.
+        ports: Vec<u16>,
     },
 }
 
@@ -376,9 +405,26 @@ impl SessionSandbox {
                 )));
             }
         }
-        if let SessionNetwork::Isolated { resolvable_hosts } = &config.network {
-            hosts_only::render_hosts_file(resolvable_hosts)
-                .map_err(|e| Error::Config(format!("invalid resolvable host: {e}")))?;
+        match &config.network {
+            SessionNetwork::Isolated { resolvable_hosts } => {
+                hosts_only::render_hosts_file(resolvable_hosts)
+                    .map_err(|e| Error::Config(format!("invalid resolvable host: {e}")))?;
+            }
+            // Without a port the namespace would have an uplink and nowhere
+            // to go: that is `Isolated`, which needs no uplink.
+            SessionNetwork::HostLoopbackPorts { ports } if ports.is_empty() => {
+                return Err(Error::Config(
+                    "a host loopback network needs at least one port (with none, use an \
+                     isolated network)"
+                        .to_string(),
+                ));
+            }
+            SessionNetwork::HostLoopbackPorts { ports } if ports.contains(&0) => {
+                return Err(Error::Config(
+                    "host loopback port 0 is not a port a workload can reach".to_string(),
+                ));
+            }
+            SessionNetwork::HostLoopbackPorts { .. } | SessionNetwork::Host => {}
         }
         Ok(Self {
             config,
@@ -448,7 +494,14 @@ impl SessionSandbox {
             None => path_to_string(&self.config.writable_paths[0])?,
         };
 
-        let isolated = matches!(self.config.network, SessionNetwork::Isolated { .. });
+        let private_network = !matches!(self.config.network, SessionNetwork::Host);
+        // The one network with a way out of its namespace: slirp4netns
+        // carries it, and the deny-by-default allowlist admits only the
+        // host's address there (narrowed to the ports below).
+        let reaches_host = matches!(
+            self.config.network,
+            SessionNetwork::HostLoopbackPorts { .. }
+        );
         let mut env = Vec::with_capacity(command.env.len() + 1);
         if !command.env.iter().any(|(key, _)| key == "PATH") {
             env.push(("PATH".to_string(), DEFAULT_SESSION_PATH.to_string()));
@@ -459,8 +512,13 @@ impl SessionSandbox {
             command: command.argv.clone(),
             working_dir: Some(working_dir),
             env,
-            net_isolation: isolated,
-            allow_internet: false,
+            net_isolation: private_network,
+            allow_internet: reaches_host,
+            egress_allowlist_ips: if reaches_host {
+                vec![std::net::IpAddr::V4(crate::SLIRP_HOST_ADDR)]
+            } else {
+                Vec::new()
+            },
             ..ProcessConfig::default()
         };
 
@@ -505,7 +563,7 @@ impl SessionSandbox {
             pid_ns: true,
             uts_ns: true,
             ipc_ns: true,
-            net_ns: isolated,
+            net_ns: private_network,
             time_ns: false,
             uid_map: Some(format!("{uid} {uid} 1")),
             gid_map: Some(format!("{gid} {gid} 1")),
@@ -516,8 +574,14 @@ impl SessionSandbox {
             .with_filesystem_config(filesystem_config)
             .with_environment_policy(ProcessEnvironmentPolicy::Clear)
             .with_minimal_dev();
-        if let SessionNetwork::Isolated { resolvable_hosts } = &self.config.network {
-            manager = manager.with_hosts_only_resolution(resolvable_hosts.clone());
+        match &self.config.network {
+            SessionNetwork::Isolated { resolvable_hosts } => {
+                manager = manager.with_hosts_only_resolution(resolvable_hosts.clone());
+            }
+            SessionNetwork::HostLoopbackPorts { ports } => {
+                manager = manager.with_host_loopback_ports(ports.clone());
+            }
+            SessionNetwork::Host => {}
         }
         // Unconditional: without the `seccomp` feature the launch then fails
         // closed rather than running the session unfiltered.
@@ -779,5 +843,61 @@ mod tests {
             sandbox.process_manager(&SessionCommand::new(["true"]).current_dir("relative")),
             Err(Error::Config(_))
         ));
+    }
+
+    /// A host loopback network is a private namespace whose one way out
+    /// (slirp4netns) the deny-by-default allowlist opens to the host's
+    /// address alone, narrowed to the named ports; it needs a port, and port
+    /// 0 is none. The other networks keep their shape: `Isolated` has no
+    /// uplink and `Host` no namespace.
+    #[test]
+    fn host_loopback_ports_network_leaves_only_through_those_ports() {
+        let ws = workspace();
+        let with_network = |network: SessionNetwork| {
+            let mut config = SessionSandboxConfig::isolated(ws.path(), Vec::new());
+            config.network = network;
+            SessionSandbox::new(config)
+        };
+        let sandbox = with_network(SessionNetwork::HostLoopbackPorts {
+            ports: vec![4321, 4322],
+        })
+        .expect("valid");
+        let manager = sandbox.process_manager(&SessionCommand::new(["true"])).unwrap();
+        assert!(manager.config().net_isolation);
+        assert!(manager.config().allow_internet);
+        assert_eq!(
+            manager.config().egress_allowlist_ips,
+            vec![std::net::IpAddr::V4(crate::SLIRP_HOST_ADDR)]
+        );
+        assert!(manager.config().egress_allowlist_hosts.is_empty());
+        assert_eq!(manager.host_loopback_ports(), &[4321, 4322]);
+        assert!(manager.namespace_config().is_some_and(|ns| ns.net_ns && ns.user_ns));
+
+        for ports in [vec![], vec![0], vec![80, 0]] {
+            assert!(
+                matches!(
+                    with_network(SessionNetwork::HostLoopbackPorts {
+                        ports: ports.clone()
+                    }),
+                    Err(Error::Config(_))
+                ),
+                "{ports:?} must be rejected"
+            );
+        }
+
+        let isolated = with_network(SessionNetwork::Isolated {
+            resolvable_hosts: Vec::new(),
+        })
+        .unwrap();
+        let manager = isolated.process_manager(&SessionCommand::new(["true"])).unwrap();
+        assert!(manager.config().net_isolation && !manager.config().allow_internet);
+        assert!(manager.config().egress_allowlist_ips.is_empty());
+        assert!(manager.host_loopback_ports().is_empty());
+        assert!(manager.namespace_config().is_some_and(|ns| ns.net_ns));
+
+        let host = with_network(SessionNetwork::Host).unwrap();
+        let manager = host.process_manager(&SessionCommand::new(["true"])).unwrap();
+        assert!(!manager.config().net_isolation && !manager.config().allow_internet);
+        assert!(manager.namespace_config().is_some_and(|ns| !ns.net_ns));
     }
 }

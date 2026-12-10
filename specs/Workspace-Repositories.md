@@ -429,13 +429,26 @@ run in the sandbox.
   either is refused rather than silently missing.
 - **Network.** Network access only when the descriptor declares
   `network.fetch` and the preparer grants it; otherwise a private network with
-  only loopback. On a multi-tenant server a granted fetch leaves only through
+  only loopback. A granted fetch, too, runs in a network namespace of its own,
+  never the host's: its only way out is the client's egress guard, a SOCKS5
+  proxy on the host loopback (reached through slirp4netns, at `10.0.2.2`),
+  behind a deny-by-default firewall the materializer cannot change
+  (`sandbox_core::SessionNetwork::HostLoopbackPorts`). The fetch's Git and
+  libcurl-based tools are pointed at the guard, which refuses link-local and
+  cloud instance-metadata destinations (`169.254.0.0/16`, `100.100.100.200`,
+  `168.63.129.16`, `192.0.0.192`, `fd00:ec2::/32`, ...), a redirect's and a
+  submodule's included; a program that ignores that configuration and opens
+  sockets itself reaches nothing, whoever registered the materializer. A
+  namespace that cannot be set up (no `ip`, `slirp4netns` or `nft` on the
+  host, say) fails the operation before the materializer starts; it never
+  falls back to the host's network. On a multi-tenant server a granted fetch leaves only through
   the preparer's egress proxy, which applies the server's rule for
   tenant-supplied destinations
   ([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#the-servers-network-position)):
   every connection, including a redirect's and a submodule's, goes to a vetted,
   pinned global address unless the deployment allow-lists the host or network
-  (a private mirror). A developer machine grants the host network.
+  (a private mirror). On a developer machine the guard reaches what the host
+  reaches, link-local and instance-metadata addresses excepted.
 - **Credentials.** Only through the preparer's credential broker (below), for
   the repositories whose credential reference the caller releases.
 

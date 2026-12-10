@@ -10,8 +10,9 @@
 //!   and its snapshot must be content-addressed.
 //! - `resolve` and `materialize` are confined by default
 //!   ([`PreparerOptions::fetch_isolation`]): in the session sandbox with only
-//!   the cache, or only the staging directory, writable; the host network only
-//!   when `network.fetch` is granted; and credentials only from a
+//!   the cache, or only the staging directory, writable; a network only when
+//!   `network.fetch` is granted, in a namespace of its own whose only way out
+//!   is the egress guard ([`crate::egress`]); and credentials only from a
 //!   [`crate::credentials`] broker, scoped to the repositories whose
 //!   reference the caller releases ([`PreparerOptions::credentials`]): the
 //!   authorized plan's for `materialize`, the caller's [`ResolveScope`] for
@@ -331,8 +332,9 @@ impl ProjectMaterializerPreparer {
 
     /// Where a fetching operation runs: unconfined in `writable`, or in the
     /// session sandbox with `writable` its only writable path, `readable`
-    /// (and the caller's [`PreparerOptions::readable_paths`]) readable, the
-    /// host network only when `network.fetch` is granted, and a credential
+    /// (and the caller's [`PreparerOptions::readable_paths`]) readable, a
+    /// network only when `network.fetch` is granted (its own namespace, whose
+    /// only way out is the egress guard), and a credential
     /// broker for `grants` when `credentials.repository` is granted. The
     /// broker lives as long as the returned value.
     fn fetch_confinement(
