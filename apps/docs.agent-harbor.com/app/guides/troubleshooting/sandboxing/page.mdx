@@ -27,7 +27,7 @@ as well. Every other name gets `NXDOMAIN`.
 
 **Fix.** Pick the narrowest option that covers the task:
 
-1. **Approve hosts as the agent asks for them.** Launch with `--allow-dynamic-domains`:
+1. **Approve hosts as the agent asks for them** (Linux). Launch with `--allow-dynamic-domains`:
 
    ```bash
    ah claude --allow-dynamic-domains "upgrade the HTTP client and run the tests"
@@ -190,7 +190,7 @@ it from your distribution (`apt install slirp4netns`, `dnf install slirp4netns`)
 such as:
 
 ```text
-sandbox_field_not_enforced: `debug` [profile ci-tests] …
+sandbox_field_not_enforced: `process.debug` [profile ci-tests] …
 ```
 
 **Cause.** The spec asks for something the platform's sandbox cannot enforce. Agent Harbor
@@ -203,8 +203,9 @@ network and any `host-view` other than `full`.
 a platform that enforces it. `--print-sandbox-spec` shows the resolved values.
 
 <Callout type="info">
-  Each refusal names the key and the profile that set it. Fix that profile rather than overriding
-  the key on every command line.
+  Each refusal names the spec field and the selected profile. The value may come from that profile,
+  a profile it extends, the `[sandbox]` table, a variable or a flag: `--print-sandbox-spec` shows
+  the resolved value to trace.
 </Callout>
 
 ## Related pages

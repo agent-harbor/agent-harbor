@@ -30,7 +30,7 @@ ah claude --print-sandbox-spec
 ```
 
 The output is one line of JSON. With no configuration it shows the `local` profile:
-`"network":"none"`, `"mode":"dynamic"` and the resource limits measured on this host. If it
+`"network":{"mode":"none"}`, `"access":"dynamic"` under `"filesystem"` and the resource limits measured on this host. If it
 shows another profile, a `[sandbox]` section in your configuration or an
 `AH_SANDBOX_PROFILE` variable selected it.
 

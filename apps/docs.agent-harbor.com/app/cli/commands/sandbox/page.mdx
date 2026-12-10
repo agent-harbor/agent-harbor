@@ -109,9 +109,9 @@ replaces the whole list.
 | `--no-escape`                  | flag   | `allow-escape = true`                | Sets `allow-escape = false`, which forbids the supervisor-mediated escape hatch. Accepted on Linux with no effect. |
 | `--mmap-exec-policy <POLICY>`  | enum   | `allow`                              | Executable memory mappings: `allow`, `deny-with-allowlist` or `deny`.                                              |
 | `--mmap-exec-allow <PATH>`     | path   | none                                 | Repeatable. Files allowed to be mapped executable under `deny-with-allowlist`.                                     |
-| `--mount-rw <PATH>`            | path   | none                                 | Repeatable. A host path the sandbox can write; writes persist on the host.                                         |
-| `--overlay <PATH>`             | path   | none                                 | Repeatable. A host path with a copy-on-write overlay; writes are discarded when the sandbox exits.                 |
-| `--blacklist <PATH>`           | path   | none                                 | Repeatable. A path hidden inside the sandbox, added to the built-in hidden set.                                    |
+| `--mount-rw <PATH>`            | path   | none                                 | Repeatable. `static` mode: a host path the sandbox can write; writes persist on the host.                          |
+| `--overlay <PATH>`             | path   | none                                 | Repeatable. `static` mode: a host path with a copy-on-write overlay; writes are discarded at exit.                 |
+| `--blacklist <PATH>`           | path   | none                                 | Repeatable. `static` mode: a path hidden inside the sandbox. Agent launches refuse it in `dynamic` mode.           |
 | `--tmpfs-size <SIZE>`          | size   | half of the memory ceiling           | Size of the private `/tmp` (`256m`, `1G`). `0` turns `/tmp` isolation off.                                         |
 | `--pids-max <N>`               | number | 256 per available CPU, at least 1024 | Maximum number of processes and threads.                                                                           |
 | `--memory-max <SIZE>`          | size   | 80% of host memory                   | Hard memory ceiling. A process that exceeds it is killed by the kernel's OOM handling.                             |
@@ -122,8 +122,9 @@ Sizes take `k`, `m` and `g` suffixes.
 
 ### Values a backend refuses
 
-A setting the selected backend cannot enforce is refused before anything starts, never
-ignored. The command exits `2` with an error that starts with `sandbox_field_not_enforced`
+A setting the selected backend cannot enforce is refused before anything starts. The
+exceptions are the resource limits, which the macOS and Windows backends do not apply, and
+`--no-escape`, which Linux accepts without effect. The command exits `2` with an error that starts with `sandbox_field_not_enforced`
 and names the field and the value. The refusal applies however the value was set: a flag,
 an `AH_SANDBOX_*` variable, a configuration key or a profile.
 
@@ -168,7 +169,7 @@ escape hatch disabled.
 
 A job refuses, with an error, the options that only make sense for an interactive
 in-process sandbox: `--mode dynamic`, `--allow-vms`, `--debug`, `--mmap-exec-policy`,
-`--mmap-exec-allow`, `--mount-rw`, `--overlay`, `--blacklist`, `--agentharborfs-socket`,
+`--mmap-exec-allow`, `--mount-rw`, `--overlay`, `--blacklist`, `--seccomp`, `--agentharborfs-socket`,
 `--branch`, and any profile other than `local`. `--from-snapshot` needs a snapshot
 provider that can branch (AgentHarborFS, ZFS or Btrfs).
 
@@ -188,22 +189,22 @@ These older spellings are still accepted. Each prints a warning that names its r
 Each variable sits below the flags and above every configuration layer. An empty variable
 counts as unset. Booleans take the same spellings as the flags.
 
-| Variable                        | Sets                         |
-| ------------------------------- | ---------------------------- |
-| `AH_SANDBOX_PROFILE`            | the profile to select        |
-| `AH_SANDBOX_MODE`               | `sandbox.mode`               |
-| `AH_SANDBOX_ALLOW_NETWORK`      | `sandbox.allow-network`      |
-| `AH_SANDBOX_CONTAINERS`         | `sandbox.containers`         |
-| `AH_SANDBOX_VM`                 | `sandbox.vm`                 |
-| `AH_SANDBOX_ALLOW_KVM`          | `sandbox.allow-kvm`          |
-| `AH_SANDBOX_DEBUG`              | `sandbox.debug`              |
-| `AH_SANDBOX_TMPFS_SIZE`         | `sandbox.tmpfs-size`         |
-| `AH_SANDBOX_LIMITS_PIDS_MAX`    | `sandbox.limits.pids-max`    |
-| `AH_SANDBOX_LIMITS_MEMORY_MAX`  | `sandbox.limits.memory-max`  |
-| `AH_SANDBOX_LIMITS_MEMORY_HIGH` | `sandbox.limits.memory-high` |
-| `AH_SANDBOX_LIMITS_CPU_MAX`     | `sandbox.limits.cpu-max`     |
-| `AH_SANDBOX_VIA_DAEMON`         | `1` is `--via-daemon`        |
-| `AH_SANDBOX_SESSION_ID`         | `--session-id`               |
+| Variable                        | Sets                                   |
+| ------------------------------- | -------------------------------------- |
+| `AH_SANDBOX_PROFILE`            | the profile to select                  |
+| `AH_SANDBOX_MODE`               | `sandbox.mode`                         |
+| `AH_SANDBOX_ALLOW_NETWORK`      | `sandbox.allow-network`                |
+| `AH_SANDBOX_CONTAINERS`         | `sandbox.containers`                   |
+| `AH_SANDBOX_VM`                 | `sandbox.vm`                           |
+| `AH_SANDBOX_ALLOW_KVM`          | `sandbox.allow-kvm`                    |
+| `AH_SANDBOX_DEBUG`              | `sandbox.debug`                        |
+| `AH_SANDBOX_TMPFS_SIZE`         | `sandbox.tmpfs-size`                   |
+| `AH_SANDBOX_LIMITS_PIDS_MAX`    | `sandbox.limits.pids-max`              |
+| `AH_SANDBOX_LIMITS_MEMORY_MAX`  | `sandbox.limits.memory-max`            |
+| `AH_SANDBOX_LIMITS_MEMORY_HIGH` | `sandbox.limits.memory-high`           |
+| `AH_SANDBOX_LIMITS_CPU_MAX`     | `sandbox.limits.cpu-max`               |
+| `AH_SANDBOX_VIA_DAEMON`         | `1`, `true` or `yes` is `--via-daemon` |
+| `AH_SANDBOX_SESSION_ID`         | `--session-id`                         |
 
 ## Configuration keys
 
@@ -223,9 +224,9 @@ allow-kvm = false
 debug = true
 allow-escape = true
 # tmpfs-size = "4G"          # ah sandbox only; unset: half of limits.memory-max
-rw-paths = []                # writable host paths; writes persist
-overlay-paths = []           # copy-on-write paths; writes are discarded at exit
-blacklist-paths = []         # paths hidden inside the sandbox
+rw-paths = []                # static mode: writable host paths; writes persist
+overlay-paths = []           # static mode: copy-on-write paths, discarded at exit
+blacklist-paths = []         # static mode: paths hidden inside the sandbox
 mmap-exec-policy = "allow"   # allow | deny-with-allowlist | deny
 mmap-exec-allowlist = []
 
@@ -273,16 +274,17 @@ can define and select profiles, but it cannot use one to turn the sandbox off or
 
 ## Exit codes
 
-| Code | Meaning                                                                     |
-| ---- | --------------------------------------------------------------------------- |
-| `0`  | The command succeeded.                                                      |
-| `1`  | The sandbox could not be set up, or (Linux, in process) the command failed. |
-| `2`  | Invalid flags, or a refused profile selection, override or setting.         |
+| Code | Meaning                                                                             |
+| ---- | ----------------------------------------------------------------------------------- |
+| `0`  | The command succeeded.                                                              |
+| `1`  | The sandbox could not be set up, or (Linux in process, Windows) the command failed. |
+| `2`  | Invalid flags, or a refused profile selection, override or setting.                 |
 
 How a failed command is reported depends on where it ran:
 
 - **Linux, in process.** `ah sandbox` exits `1` and prints the command's own exit status
   on stderr.
+- **Windows.** `ah sandbox` exits `1` when the command fails.
 - **macOS, and daemon jobs (`--via-daemon`, `--detach`).** `ah sandbox` exits with the
   command's status: `N` when the command exits with `N`, `128 + N` when signal `N` kills
   it. `126` means the command cannot be executed in the sandbox, `127` that it is not in
@@ -313,7 +315,7 @@ ah sandbox --sandbox-profile default-tight --pids-max 512 --print-sandbox-spec -
 Keep a build cache writable on the host and run in an existing AgentHarborFS branch:
 
 ```bash
-ah sandbox --branch br_01hz89k2 --mount-rw ./build_cache -- make release
+ah sandbox --branch br_01hz89k2 --mode static --mount-rw "$PWD/build_cache" -- make release
 ```
 
 Run as a daemon job with a lifetime and labels, for a CI runner pool:

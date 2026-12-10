@@ -19,17 +19,17 @@ and their limits see the [Sandboxing Deep Dive & Threat Model](/features/sandbox
 A sandboxed process sees your workspace and the tools on your machine in their usual
 places, so builds and tests work unchanged. Around that, the sandbox:
 
-- **hides credential stores**: `~/.ssh`, `~/.gnupg`, `~/.aws` and the other cloud
-  credential directories, and your keychain or keyrings. On Linux it also hides the
-  profiles of your web browsers, the local stores of mail and chat clients, and Agent
-  Harbor's own databases, keys and recordings;
+- **hides credential stores**: on Linux `~/.ssh`, `~/.gnupg`, `~/.aws`,
+  `~/.config/gcloud`, `~/.kube` and `~/.docker`, the profiles of your web browsers, the
+  local stores of mail and chat clients, and Agent Harbor's own databases, keys and
+  recordings;
 - **keeps the network closed** unless you allow it, and can open it to a list of hosts
   instead of to everything;
 - **confines processes**: on Linux the sandbox's processes see each other, not yours, and
   debugging stays inside the sandbox;
-- **limits resources** with a memory ceiling, a process limit and an optional CPU quota,
-  so a runaway build cannot take the machine down;
-- **leaves no residue**: its private `/tmp` and its overlays are discarded when it exits.
+- **limits resources** on Linux with a memory ceiling, a process limit and an optional
+  CPU quota, so a runaway build cannot take the machine down;
+- **leaves no residue** in `/tmp`: its private `/tmp` is discarded when it exits.
 
 Agent Harbor's sandbox is its own, built on the operating system's isolation primitives. It
 does not wrap Docker, Bubblewrap or Firejail, and it does not need `sudo` to start.
@@ -109,9 +109,11 @@ Credential stores and Agent Harbor's own state are hidden in both modes.
 | `dynamic` | Keeps your user's normal file permissions. The default of the `local` profile.             | Your own code, with an agent you supervise              |
 
 The workspace (the whole repository, or the whole multi-repository workspace you launch in)
-is writable in both modes. To give the sandbox another writable path, pass `--mount-rw`;
-for a path whose writes should be thrown away at exit, pass `--overlay`; to hide a further
-path, pass `--blacklist`. On Linux, `host-view = "system"` or `"none"` in a profile also
+is writable in both modes. In `static` mode, give the sandbox another writable path with
+`--mount-rw`, a path whose writes are thrown away at exit with `--overlay`, and hide a
+further path with `--blacklist`. These three apply to `static` mode only: `dynamic` mode
+leaves the host tree to your file permissions, and an agent launch refuses `--blacklist`
+outside `static` mode. On Linux, `host-view = "system"` or `"none"` in a profile also
 narrows what the sandbox can read.
 
 ## Network access
@@ -155,7 +157,7 @@ and KVM.
 
 ## Resource limits
 
-Each sandbox runs under its own limits (a cgroup on Linux, a Job Object on Windows):
+On Linux each sandbox runs in a cgroup of its own, under these limits:
 
 | Limit           | Flag            | Default                              |
 | --------------- | --------------- | ------------------------------------ |
@@ -166,9 +168,10 @@ Each sandbox runs under its own limits (a cgroup on Linux, a Job Object on Windo
 | Private `/tmp`  | `--tmpfs-size`  | half of the memory ceiling           |
 
 The defaults are measured on the host the sandbox runs on, so a build that fits on your
-machine is not slowed down by an arbitrary cap. `--tmpfs-size` applies to `ah sandbox`;
-an agent launch keeps a fixed-size private `/tmp` and refuses the setting. A process that exceeds the memory ceiling
-is killed inside the sandbox; your desktop and editor are not.
+machine is not slowed down by an arbitrary cap. A process that exceeds the memory ceiling
+is killed inside the sandbox; your desktop and editor are not. `--tmpfs-size` applies to
+`ah sandbox`; an agent launch keeps a fixed-size private `/tmp` and refuses the setting.
+The macOS and Windows sandboxes do not apply these limits.
 
 ## Privileged commands
 
@@ -201,12 +204,13 @@ so the two never disagree silently.
 | `static` and `dynamic` modes        | Yes   | Yes   | Yes     |
 | No network / unrestricted network   | Yes   | Yes   | Yes     |
 | Host allowlist and domain approvals | Yes   | No    | No      |
-| Memory, process and CPU limits      | Yes   | Yes   | Yes     |
+| Memory, process and CPU limits      | Yes   | No    | No      |
 | `host-view` narrowing               | Yes   | No    | No      |
 | `/dev/kvm` for nested VMs           | Yes   | No    | No      |
 
-A setting a platform cannot enforce is refused before anything starts, with an error that
-names it. It is never ignored.
+A filesystem, network or nesting setting a platform cannot enforce is refused before
+anything starts, with an error that names it. Two exceptions: the resource limits are not
+applied on macOS and Windows, and `--no-escape` is accepted on Linux without effect.
 
 ## Next steps
 
