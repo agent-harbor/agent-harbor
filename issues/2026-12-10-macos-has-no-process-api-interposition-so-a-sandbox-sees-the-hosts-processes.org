@@ -1,0 +1,79 @@
+#+TITLE: macOS has no process-API interposition, so a sandbox sees the host's processes
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-macos-launcher/src/lib.rs (=seatbelt_profile=); crates/ah-sandbox-macos/src/lib.rs (=harden_process_info=, =allow_sysctl_read=); no interpose library exists
+  :spec: specs/Sandboxing/Local-Sandboxing-on-macOS.md § 4.1, § 4.3, § 6, § 14
+  :kind: gap
+  :severity: low
+  :source: audit-ah-sandboxing, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  § 4.1 makes a =DYLD_INSERT_LIBRARIES= library that filters process
+  enumeration and refuses signals and task ports outside the session cohort
+  "the primary isolation mechanism" for the process view on macOS. No such
+  library exists: no crate interposes =sysctl(CTL_KERN, KERN_PROC, ...)=,
+  =proc_listpids=, =proc_pidinfo=, =proc_pidpath=, =kill=, =killpg= or
+  =task_for_pid= (=git grep= over every shim and hook crate finds none), and
+  nothing keeps a cohort PID set. The Endpoint Security backstop of § 4.2 is
+  a future milestone (§ 15).
+
+  What remains is the Seatbelt layer of § 4.3: =harden_process(true)= emits
+  =(deny process-info*)= with self allowed. The profile also emits
+  =(allow sysctl-read)= unconditionally, which leaves =sysctl(KERN_PROC_ALL)=,
+  the listing =ps= reads, to the workload. The same-group signal rule is
+  commented out ("generates invalid SBPL, skipping for now"), so no profile
+  rule speaks to signals at all. No test checks what a sandboxed =ps=, =kill=
+  or =lldb -p= can reach. The Implementation Status lists no process-isolation
+  item, and the spec's acceptance criteria (§ 14) require "inside→outside
+  signals denied; same-cohort signals allowed; debug attach limited to
+  in-sandbox".
+
+  Severity: the process isolation the spec describes is not built and no
+  Implementation Status item claims it, so nothing in use depends on it today.
+
+* Expected
+
+  § 4.1: "Process enumeration ... results are filtered to return only PIDs in
+  the session cohort. Host processes are invisible." "Signal delivery: =kill=,
+  =killpg= — signals targeting PIDs outside the cohort are denied with
+  =ESRCH=". "The shim follows the same critical invariant ...: never fall
+  back to unhooked syscalls." § 6: "The interpose library ensures =ps=, =top=,
+  and similar tools see only in-session processes; =kill= of out-of-session
+  PIDs fails with =ESRCH=." If the library is not planned, § 4.1 and § 6
+  should say Seatbelt is the only layer today and what it does and does not
+  hide.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - crates/ah-macos-launcher/src/lib.rs:532-537 (=harden_process_info= only;
+    the signal rule commented out).
+  - crates/ah-sandbox-macos/src/lib.rs:281-290 (=harden_process_info=,
+    =allow_signal_same_group=), 447-458 (the rules), 477-479
+    (=(allow sysctl-read)=, on by default).
+  - =git grep -n -E 'proc_listpids|KERN_PROC_ALL|task_for_pid' HEAD -- 'crates/*'=
+    finds only diagnostic and test crates (=ah-hang-diag=, =ah-proc-inspect=,
+    =ah-test-process-tree=), no hook.
+  - specs/Sandboxing/Local-Sandboxing-on-macOS.md:465-494, 559-563, 807, 829.
+
+* Related
+
+  - A security record held until its fix lands.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  On macOS with a host =sleep 600= running (pid <P>): =ah sandbox -- sh -c
+  'ps -A -o pid,comm | grep -w <P>; kill -0 <P>; echo $?'=. Check: =ps= does
+  not list it and =kill -0= fails with =ESRCH= ("No such process"). Today, by the
+  code, nothing filters the listing. Negative control: the same commands for
+  a =sleep= the sandboxed shell started itself list it and =kill -0= succeeds.

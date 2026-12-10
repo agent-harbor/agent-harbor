@@ -20,6 +20,7 @@ const base = (extra: Partial<VoiceCallRecord>): VoiceCallRecord => ({
   rangAt: '2026-12-10T08:00:00Z',
   decisions: [],
   verdicts: [],
+  transcript: [],
   ...extra,
 });
 

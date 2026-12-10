@@ -1,0 +1,31 @@
+#+TITLE: Question attachments are always stacked one per row, never side by side when they fit
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/components/task-details/FeedbackResponse.tsx= (=AttachmentList=)
+  :spec: =specs/Design-System/WebUI/feedback.md= FB-11, FB-31
+  :severity: medium -- the inline comparison workflow (§ 1 item 3) needs the full-screen viewer for two candidates
+  :END:
+
+* Observed
+
+  =AttachmentList= wraps every attachment in =<div class="mt-3 grid gap-3">= with no column template (webui/app/src/components/task-details/FeedbackResponse.tsx:170-172@0abed1535a), so the grid is one column at every width; option attachments use the same list under each option (webui/app/src/components/task-details/FeedbackResponse.tsx:524-531@0abed1535a).
+
+* Expected
+
+  FB-11 (specs/Design-System/WebUI/feedback.md:146-147@0abed1535a): "image, video and `url` items side by side when they fit at their reference width, otherwise one per row or a carousel". FB-31 (specs/Design-System/WebUI/feedback.md:289-291@0abed1535a): "Wide centre (≥ 800 px): two attachment candidates of 360 px reference width sit side by side inline".
+
+* Evidence
+
+  Read of webui/app/src/components/task-details/FeedbackResponse.tsx:163-244@0abed1535a. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  =pages-taskdetails-questions--question-layout-variants= at 1920: two 360 px attachments share a row.
+
+* Related
+
+  Agent-Feedback.md § Viewport behaviour.

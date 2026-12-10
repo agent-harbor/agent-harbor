@@ -1,0 +1,101 @@
+#+TITLE: Agent-config teardown deletes through a directory the agent replaced with a symbolic link (security)
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: crates/ah-agents/src/agent_config/delivery.rs (=DeliveredAgentConfig::teardown=), crates/ah-agents/src/agent_config/keyed_files.rs (=unsafe_location=)
+  :spec: specs/Shared-Agent-Configuration/README.md § Delivery: where translated artifacts go; specs/Shared-Agent-Configuration/Session-Settings.md § Delivery of session settings
+  :kind: divergence
+  :severity: medium
+  :class: security
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Delivery rules 2 and 3 write each translated file (a command, a subagent, an instruction or
+  rule file, an output style) under the Agent Harbor-managed home or into the workspace.
+  =check_new_file= refuses a path with a symbolic link on it, but only when the file is
+  planned, before the agent starts. When the session ends, =DeliveredAgentConfig::teardown=
+  runs in the =ah= launcher process (after the agent exits, outside the agent's sandbox) and
+  calls:
+  - =std::fs::remove_file(file)= for every rule-2 and rule-3 file delivery wrote;
+  - =std::fs::remove_dir(dir)= for every directory delivery created.
+
+  Nothing checks the path again. The agent ran in that home and that workspace for the whole
+  session, and a managed home is shared with the same agent's other concurrent sessions, so an
+  agent can replace a directory on the way to a delivered file with a symbolic link. =unlink=
+  follows a link in an intermediate component, so teardown then deletes the file of the same
+  name in the directory the link points to: a file delivery did not create, which the agent's
+  sandbox may not let it touch.
+
+  Example: a Gemini CLI launch on the user's own home with =[agent-config.commands.review]=
+  places =<workspace>/.gemini/commands/review.toml= by rule 3. If the agent replaces
+  =<workspace>/.gemini/commands= with a link to =~/.gemini/commands=, teardown removes the
+  user's own =~/.gemini/commands/review.toml=. In a managed home, a link from =<home>/.claude=
+  to another checkout makes teardown delete that checkout's =CLAUDE.md= when the instructions
+  were delivered as =<home>/.claude/CLAUDE.md=.
+
+  The keyed settings files of the same delivery are protected: =KeyedFile::deliver= and
+  =KeyedRestore::restore= call =refuse_unsafe= (=unsafe_location=) again before they write,
+  under a comment that names this attack.
+
+* Expected
+
+  README § Delivery: "a path that passes through a symbolic link is refused (=location-unsafe=:
+  a link could carry the write into the user's own configuration or out of the workspace), and
+  teardown removes only the files delivery created and the directories it created that are
+  empty again."
+
+  Session-Settings.md § Delivery of session settings states the threat for the keyed files:
+  "The agent runs in that home and could replace the file with a link to one outside it, which
+  teardown, running outside the agent's sandbox, would otherwise rewrite: teardown then leaves it
+  alone and logs a warning." The same rule applies to every path teardown removes: one with a
+  link on it is left alone and logged.
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  Inferred from reading at agents 3ea0520f; nothing was run.
+  - =specs/Shared-Agent-Configuration/README.md=: lines 322-328 (rule 2; a managed home is
+    shared by concurrent sessions), 329-336 (rule 3), 342-346 (exclusive creation, links
+    refused, what teardown removes).
+  - =specs/Shared-Agent-Configuration/Session-Settings.md=: lines 657-664.
+  - =crates/ah-agents/src/agent_config/delivery.rs=: lines 672-728 (=teardown=; =remove_file=
+    at 688, =remove_dir= at 702, no link check), 803-822 (=check_new_file=, plan time only),
+    603-643 (=deliver_into=).
+  - =crates/ah-agents/src/agent_config/keyed_files.rs=: lines 80-109 (=unsafe_location= and its
+    comment), 313 and 365 (=refuse_unsafe= before delivery and before restore).
+  - =crates/ah-agents/src/agent_config/commands.rs=: lines 587-640 (=command_sites=: the
+    rule-2 and rule-3 directories of each agent).
+  - =crates/ah-cli/src/agent_config_launch.rs=: lines 562-583 (=attach_agent_config=: the
+    delivery guard is held until the agent exits, then dropped in the launcher).
+  - The only link test, =agent_config::delivery::tests::a_symlinked_directory_is_refused=,
+    plants the link before planning.
+
+* Suggested direction
+
+  Before each =remove_file= and =remove_dir=, check the path as =unsafe_location= does
+  (lexically under its root, no existing component a link) and skip and log it otherwise. A
+  stronger form keeps an open handle on each delivery root and removes relative to it
+  (=unlinkat=), which a later link cannot redirect.
+
+* Related
+
+  - =issues/2026-12-10-what-one-session-delivers-into-an-agents-shared-managed-home-reaches-the-agents-concurrent-sessions.org=:
+    the same shared managed home, read the other way (what one session's delivery shows the
+    agent's other sessions).
+
+* Confirmation
+
+  Not yet confirmed. A test in =crates/ah-agents/src/agent_config/delivery.rs= beside
+  =a_symlinked_directory_is_refused= (Unix only): plan and =deliver()= a Gemini CLI command by
+  rule 3 into a temporary git workspace with an =AgentHome::Host= home; then, as the agent
+  would, replace the workspace's =.gemini/commands= with a symbolic link to a second temporary
+  directory that holds a =review.toml= of its own; call =teardown()=. Assert that the second
+  directory's =review.toml= still exists (today it is deleted) and that a warning names the
+  path. Repeat with a rule-2 file under =AgentHome::Managed=. Negative control: without the
+  link, teardown removes the delivered file and the directories delivery created.

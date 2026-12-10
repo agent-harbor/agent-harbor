@@ -1,0 +1,64 @@
+#+TITLE: A scenario's terminalRef is parsed, but no runner loads a terminal profile
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f0
+  :area: crates/ah-scenario-format/src/model.rs (Scenario::terminal_ref); the scenario runners
+  :spec: specs/Terminal-Config.md
+  :kind: gap
+  :severity: low
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =Scenario= declares =pub terminal_ref: Option<String>=
+  (=crates/ah-scenario-format/src/model.rs:16@3ea0520f0=). Nothing reads it.
+  =rg -n '\.terminal_ref\b' crates/ tests/= finds no use. Every other hit is a
+  constructor that sets =terminal_ref: None=. No code parses a terminal-profile
+  JSON file. =rg -l 'unicodeBoxChars|normalizeWhitespace'= finds only the spec,
+  and neither =specs/Profiles/terminal/= nor =configs/terminal/= exists. So a
+  scenario that names a profile gets the runner's built-in size. The profile's
+  =name=, =theme= and =rendering= knobs have no effect, and no error is shown.
+
+  Only the fallback half of the spec is present, and in one runner only:
+  =screenshot_path= in
+  =tests/e2e-tests/agent-activity-integration/src/screenshot.rs:332= names the
+  profile directory =<width>x<height>=.
+
+* Expected
+
+  =specs/Terminal-Config.md:36-44@3ea0520f0=: "Scenarios reference terminal
+  profiles via `terminalRef` ... When `terminalRef` is missing, runners use
+  built-in defaults and derive `terminalProfileId` as `<width>x<height>`."
+  And: "Snapshot/log path composition uses `name` when present; otherwise
+  `<width>x<height>`." =specs/Scenario-Format.md:251= points here, and its
+  example sets =terminalRef: 'configs/terminal/default-100x30.json'= (=:195=).
+
+  The spec has no status marker. It reads as current behaviour.
+
+* Evidence
+
+  Found by reading code at 3ea0520f0; nothing was run.
+
+  - Searches as above, plus =rg -l 'terminalRef' --glob '*.yaml'= (no scenario
+    in the tree sets it).
+  - This is inferred from the code. It was not measured.
+  - The alternative is to retire =terminalRef= and this spec. That is the
+    operator's choice. Either way the two should agree.
+
+* Related
+
+  - specs/Scenario-Format.md (=terminalRef=)
+  - issues/2026-12-10-testing-architecture-marks-its-ah-task-e2e-harness-delivered-but-its-mock-agent-snapshot-rpc-and-log-layout-do-not-exist.org
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: a scenario-format test that loads a scenario with =terminalRef:
+  profiles/120x40.json= (=name: wide=), runs it through the TUI scenario runner,
+  and asserts a 120x40 terminal and a =.../wide/...= snapshot path. Today the
+  ref is ignored.

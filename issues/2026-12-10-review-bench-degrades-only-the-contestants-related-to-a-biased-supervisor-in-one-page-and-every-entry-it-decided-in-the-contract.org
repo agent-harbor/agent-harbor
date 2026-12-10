@@ -1,0 +1,50 @@
+#+TITLE: Review-bench degrades only the contestants related to a biased supervisor in one page, and every entry it decided in the contract
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: specs only
+  :spec: specs/Review-Bench/Supervisor-Checks.md § 3 (What follows from it); specs/Review-Bench/Score-Contract.md § Confidence
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-rb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Supervisor-Checks.md:103-105: "A randomized effect whose interval excludes zero
+  marks the configuration *biased* toward related contestants, and the snapshot
+  =degraded= for them."
+
+* Expected
+
+  Score-Contract.md:190-194: =confidence= is =degraded= when "a counted supervisor
+  configuration is =erratic= or =biased=". That covers every entry the
+  configuration decided, related or not. Consumers treat anything other than
+  =ok= as "no signal". A host with one supervisor configuration (the common case)
+  would therefore have the contract blank its whole snapshot, while
+  Supervisor-Checks blanks only the related contestants. One rule must be
+  chosen, and the contract's =status= / =confidence= text should state it.
+
+* Evidence
+
+  Found by reading the specifications at 3ea0520f05; nothing was run.
+  Review-bench is planned and not implemented.
+
+  At agents 3ea0520f05:
+  - specs/Review-Bench/Supervisor-Checks.md:100-108.
+  - specs/Review-Bench/Score-Contract.md:150-152, :188-194.
+
+* Related
+
+  - issues/2026-12-10-review-bench-requires-every-snapshot-to-carry-supervisor-check-rates-but-publishes-unchecked-record-mode-snapshots-at-confidence-ok.org
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Once implemented: with one supervisor configuration marked =biased= toward
+  family A, publish a snapshot and check which entries are =degraded=. The two
+  pages must predict the same set.

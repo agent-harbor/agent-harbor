@@ -1,0 +1,65 @@
+#+TITLE: WezTerm.md promises version and feature gates and per-task workspaces that the WezTerm backend does not have
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726
+  :area: crates/ah-mux/src/wezterm.rs (=check_version=, =test_cli_connectivity=, =is_available=, =open_tab=)
+  :spec: =specs/Terminal-Multiplexers/WezTerm.md= § Overview, § Creating a New Tab With Split Layout, § Detection and Version Compatibility, § Additional Operational Guidance
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-tmux, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  - =check_version= (=crates/ah-mux/src/wezterm.rs:589-605@6f500b6726=) requires only that
+    =wezterm --version= exits 0 and keeps its text. Nothing parses or compares it: the struct
+    field and getter "for feature compatibility" (:159-160, :416-419) have no caller that checks a
+    feature, and =Multiplexer::version= (:636-643) only returns the second word for display
+    (=ah health=, =crates/ah-cli/src/health/terminal/detection.rs:230-234@6f500b6726=).
+  - =is_available= and =new= add =test_cli_connectivity= (:166-182, :185-215, :613-634), which
+    runs =wezterm cli --prefer-mux list= (plain text, not =--format json=). There is no check for
+    the =cli= subcommand and no JSON check before ids are read; =list_all_entities= parses JSON when
+    a listing is needed (:235-277).
+  - No WezTerm workspace is ever named or used: =open_tab= runs =wezterm cli spawn= without
+    =--workspace= or =--new-window= (:528-534), so a window opens as a tab of the current GUI
+    window, in its current workspace; the listings filter by tab and pane title only (:476-520).
+    The only =workspace= read in the file is in the test helper =stop_session= (:1116-1119).
+
+  Impact: A WezTerm older than the page's minimum is used without a word, and tabs open in whatever
+  workspace is active; nothing the page describes for older releases happens.
+
+* Expected
+  =specs/Terminal-Multiplexers/WezTerm.md@6f500b6726=:
+  - :8 "Minimum recommended: =20230408= or later for stable pane activation semantics."
+  - :255-264 Detection algorithm: =wezterm --version= "parse semantic/build id"; feature gates:
+    "Pane operations require =cli= subcommand present", "Workspaces ... stable after mid-2023 – if
+    earlier, degrade to tab layout without workspace isolation"; "ensure =wezterm cli list --format
+    json= returns valid JSON before relying on ID extraction".
+  - Per-task workspaces: :73 "create/focus a workspace =task-<TASK_ID>="; :49 =default_workspace=
+    "for task isolation"; :209 filter "by ... workspace name"; :511 "Workspace naming: prefer
+    =task-<id>="; :584 =spawn --workspace "task-$TASK_ID" --new-window=.
+  :66-71 (the "Layout changed" note) and =specs/TUI-PRD.md= § Task Window and Workspace Tools no
+  longer ask for a per-task layout, so either the page drops the workspace and gating text, or
+  the backend parses the version, refuses or warns below =20230408=, and opens windows in a
+  =task-<id>= workspace. Which one is a spec decision.
+
+* Evidence
+  Nothing was run: the finding is inferred from reading the code and the specifications at
+  agent-harbor 6f500b6726.
+  - =sed -n 585,643p crates/ah-mux/src/wezterm.rs=; =sed -n 184,215p ...=; =sed -n 522,535p ...=
+  - =rg -n -i 'workspace|--new-window' crates/ah-mux/src/wezterm.rs=
+  - =sed -n 253,264p specs/Terminal-Multiplexers/WezTerm.md=
+
+* Related
+  - =issues/2026-12-10-wezterm-window-ids-are-pane-ids-from-open-window-but-tab-ids-from-the-listings-so-refocusing-a-found-window-activates-the-wrong-tab.org=
+  - =issues/2026-12-10-tmux-md-says-tmux-2-x-suffices-but-the-tmux-adapter-needs-3-0-pane-options-and-checks-no-version.org=
+    (the same gap for tmux)
+
+* Confirmation
+  Not yet confirmed.
+
+  A unit test of the version gate (as =zellij_version_can_split_a_chosen_pane= does for zellij,
+  =crates/ah-mux/src/zellij.rs:414-429@6f500b6726=) once the page says what an old WezTerm gets; or,
+  if the page is trimmed, a docs check that it names no workspace behaviour the backend lacks.

@@ -1,0 +1,37 @@
+#+TITLE: The Arena reveal shows no model mark or provider, makes New battle a primary, and words the result "Model B Wins"
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/pages/arena/ArenaPageView.tsx= (=AnswerPane=, reveal row), =webui/shared/src/viewmodel/arena-vm.ts= (=getResultLabel=)
+  :spec: =specs/Design-System/WebUI/arena-leaderboard.md= ARENA-8, § 2.1
+  :severity: medium -- the reveal omits information a numbered requirement lists
+  :END:
+
+* Observed
+
+  After the vote, =AnswerPane= (webui/app/src/pages/arena/ArenaPageView.tsx:103-110@0abed1535a) shows only the
+  revealed name in a tonal tag and =EloDelta=; =BattleState= has no provider field (lines 30-40), and no model mark is
+  drawn. The reveal row (270-279) renders "Result: " + =getResultLabel= ("Model A Wins" / "Model B Wins",
+  webui/shared/src/viewmodel/arena-vm.ts:152-163) and "New battle" as =btn btn-primary=. A zero delta is "±0" (line 81).
+
+* Expected
+
+  arena-leaderboard.md:104-110@0abed1535a (ARENA-8): "each pane header shows the model name (a model mark + friendly
+  name, the same avatar-like mark the feed uses), the provider, and the ELO delta with sign and arrow (▲ +12 green,
+  ▼ −12 red, – 0 neutral ...); the result line ("Result: B is better") and a secondary "New battle" button." The
+  winner's success edge, the tonal tag and the arrows are met.
+
+* Evidence
+
+  Read of ArenaPageView.tsx and arena-vm.ts. Inferred from code reading.
+
+* Reproduction / test idea
+
+  Story =pages-arena--after-vote=: each pane header contains a model-mark element and the provider text; the result reads "Result: B is better"; New battle has =btn-secondary=.
+
+* Related
+
+  spec-audit.md ARENA-8 (upstream spec gap only).

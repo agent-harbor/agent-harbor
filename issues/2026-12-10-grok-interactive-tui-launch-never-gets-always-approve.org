@@ -1,0 +1,55 @@
+#+TITLE: An interactive Grok TUI launch never gets --always-approve, so a host-home `ah grok` stops at Grok's own permission prompts
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (spec-vs-implementation audit ah-3p-b, code reading)
+  :area: =crates/ah-agents/src/grok.rs= (=GrokAgent::prepare_launch=, =GrokAgent::apply_automation_flags=)
+  :spec: =specs/3rd-Party-Agents/Grok-Build.md= § Environment variables and CLI flags for automation; =specs/CLI/direct-launchers.md= § Permission posture
+  :severity: medium -- a user-visible permission posture that differs from the documented one for every host-home TUI launch
+  :classification: DIFFERS
+  :END:
+
+* Observed
+  =GrokAgent::prepare_launch= (crates/ah-agents/src/grok.rs:714-821@0abed1535a) calls
+  =apply_automation_flags= only in the ACP branch (:717) and the headless branch (:772).
+  The interactive TUI branch (:792-821) appends the prompt, =--cwd=, =--no-alt-screen=,
+  agent-config arguments and passthrough arguments, and never =--always-approve=, even though
+  =build_agent_config= always sets =config.unrestricted(true)= (crates/ah-cli/src/agent/start.rs:15088).
+  The permissions report states this on purpose (crates/ah-agents/src/agent_config/permissions.rs:158-160):
+  "runs for a headless launch and for `grok agent` over ACP, never for the TUI."
+
+  An isolated-home TUI launch is still unattended, because =MINIMAL_CONFIG_TOML= sets
+  =[ui] permission_mode = "always-approve"= in the AH-owned =GROK_HOME=. A =--home-isolation host=
+  launch without an AH-owned =GROK_HOME= writes no config (=prepare_session_grok_home_for_launch=,
+  :492-496), so it gets neither the flag nor the config, and runs with the caller's own permission
+  mode. The comment there says the opposite: "`--always-approve` is a command-line flag already" (:490).
+  =--permission-mode bypassPermissions= is never passed in any mode.
+
+* Expected
+  - Grok-Build.md:322-323@0abed1535a: "`--always-approve` / `--yolo` | Skip tool permission prompts |
+    `AgentLaunchConfig::unrestricted` or non-interactive" and "`--permission-mode bypassPermissions` | ... | Mapped when `unrestricted`".
+  - Grok-Build.md:291-294: a host-home launch "gets neither this file nor the `--llm-api` model entries,
+    only the `GROK_*_BASE_URL` variables and `--always-approve`".
+  - direct-launchers.md:389-400: "Agent Harbor launches every local agent CLI with that agent's own
+    permission prompts bypassed ... | `ah grok` | `--always-approve` |".
+
+* Evidence
+  Inferred from code reading, not executed.
+  - =rg -n 'apply_automation_flags' crates/ah-agents/src/grok.rs= (definition plus two call sites, none in the TUI branch)
+  - =sed -n 155,170p crates/ah-agents/src/agent_config/permissions.rs=
+  - The permission-posture test =unsandboxed_launch_permission_posture_matches_spec=
+    (crates/ah-cli/src/agent/start_tests.rs:15702) builds its argv with =--non-interactive= only,
+    so the TUI case is not covered; =host_home_launch_never_writes_the_callers_grok_home= (grok.rs:1683)
+    also uses a non-interactive config.
+
+* Reproduction / test idea
+  In crates/ah-agents/src/grok.rs tests: a config with =interactive: true=,
+  =output_config.non_interactive: false=, =unrestricted: true=, host home (=!uses_isolated_home()=):
+  assert the prepared argv contains =--always-approve= exactly once. Extend
+  =unsandboxed_launch_permission_posture_matches_spec= with an interactive row.
+
+* Related
+  - specs/CLI/direct-launchers.md § Permission posture; milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org (HL deliverable "each permission bypass is emitted once")
+  - issues/2026-10-16-host-home-launches-and-tests-still-write-into-the-users-real-agent-homes.org (says "=--always-approve= stays a flag")

@@ -1,0 +1,40 @@
+#+TITLE: An edit row's path is plain text, not a link that opens the file's diff in the Code tab
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/shared/src/components/activity-feed/ActivityFeedView.tsx= (=EditRow=, =Subject=)
+  :spec: =specs/Design-System/WebUI/activity-feed.md= FEED-26, § 2.3 Row kinds
+  :severity: medium -- the main route from an edit to its diff is missing
+  :END:
+
+* Observed
+
+  =EditRow= (=ActivityFeedView.tsx:1224-1287@0abed1535a=) renders the path
+  with =<Subject text={diff()?.path ?? item().subject} … mono />= (lines
+  1261-1266). =Subject= (=ActivityFeedView.tsx:464-487@0abed1535a=) is a
+  =<span class="af-subject">= with a =title= and no handler; a click on the
+  line (=Line=, 539-548) only toggles the disclosure. =onOpenFileLink= is used
+  only for messages and thoughts (=LinkedProse=, =ThoughtRow=).
+
+* Expected
+
+  =specs/Design-System/WebUI/activity-feed.md:276-278@0abed1535a= (FEED-26):
+  "A file edit is one line at Default: a pen glyph, the path (clickable: opens
+  the file's diff in the Code tab), and =+A −D= in success / error colour
+  **and** with the =+=/=−= signs."
+
+* Evidence
+
+  Inferred from code reading of =EditRow= and =Subject=.
+
+* Reproduction / test idea
+
+  vitest: render an edit row with =onOpenFileLink= spy; click the path;
+  assert the spy is called with the file's path (and the row does not toggle).
+
+* Related
+
+  FEED-42 (file links look like links); Clickable-Identifiers.md.

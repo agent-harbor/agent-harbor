@@ -1,0 +1,50 @@
+#+TITLE: The context pie turns warning at 70 % and danger at 90 %, while CARD-13 says 60/80 and the status-bar spec says 80/95
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/shared/src/components/task-details/StatusRowChips.tsx= (=ContextPie=), =webui/shared/src/components/task-details/InstructionsCard.tsx= (=ContextIndicator=); specs
+  :spec: =specs/Design-System/WebUI/instruction-card.md= CARD-13, CARD-50, § 2.3 The centred indicator group; § 5 Colour and contrast
+  :severity: medium -- three sources give three threshold pairs, and the pie the operator sees matches none of the brief
+  :END:
+
+* Observed
+
+  Both pies use 70/90 (webui/shared/src/components/task-details/StatusRowChips.tsx:619-624@0abed1535a, =ContextPie=; webui/shared/src/components/task-details/InstructionsCard.tsx:184-188@0abed1535a,
+  =ContextIndicator=):
+
+  #+begin_src tsx
+  props.fraction >= 0.9 ? 'text-status-error'
+    : props.fraction >= 0.7 ? 'text-status-warning' : 'text-brand';
+  #+end_src
+
+  The standalone =ContextIndicator= also prints the percentage beside the ring
+  (=webui/shared/src/components/task-details/InstructionsCard.tsx:220=), where CARD-13 puts the figure only in the tooltip.
+
+* Expected
+
+  specs/Design-System/WebUI/instruction-card.md:180-183@0abed1535a (CARD-13): "a 14–16 px pie whose fill shows occupancy, with the
+  warning (≥ 60 %) and danger (≥ 80 %) colours **and** a shape cue at danger (a notch or
+  outline), its figure only in the tooltip".
+  specs/Design-System/WebUI/instruction-card.md:450-451@0abed1535a (CARD-50): "warning ≥ 60 %, danger ≥ 80 % from the status tokens".
+  specs/Session-Viewer-Status-Bar.md:1067-1068@0abed1535a: "Context: `color:text` below 80%,
+  `color:warning` from 80%, `color:error` from 95%." (the TUI's segment, which TDP-AREQ24
+  makes the card's order and form). specs/WebUI-PRD.md:1930@0abed1535a: "Yellow at 60-80% usage,
+  red at 80%+ usage".
+
+* Evidence
+
+  Code reading; =grep -rn "60 %\|80 %\|70 %\|90 %" specs/Session-Viewer-Status-Bar.md
+  specs/WebUI-PRD.md=. No issue found by =grep -ril "context pie" issues/=. The missing
+  danger shape cue is already in baseline-review.md:1544 (item 10) and is not repeated here.
+
+* Reproduction / test idea
+
+  Decide one pair (the TUI's 80/95 or the brief's 60/80) in the specs, then a vitest on
+  =ContextPie= at fractions 0.59/0.6/0.79/0.8 asserting the tone class.
+
+* Related
+
+  specs/Design-System/WebUI/baseline-review.md:1544 (shape cue, rate not muted).

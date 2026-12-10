@@ -1,0 +1,30 @@
+#+TITLE: The gated real-agent hand-over test uses a 1 s takeover deadline, which loses the race with Codex's 1000 ms exec_command yield
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 84784f626da0 (ICH1, ask-user lane)
+  :area: =crates/ah-cli/tests/real_agent_sudo_handover.rs=; =write_takeover_config= (shared takeover test support, =base_timeout = "1s"=)
+  :END:
+
+* Observed
+
+  Codex's =exec_command= returns after =yield_time_ms= (1000 ms) with the command
+  still running. With a takeover deadline of a second or more, Codex can return
+  before the =[AH-ANTI-HALT]= block arrives. ICH1 D7 saw one negative-control
+  attempt never get the block for this reason. =scripts/real-agent-sudo-handover.py=
+  therefore uses 300 ms. The in-tree test =real_agent_sudo_handover= still builds
+  its config with the shared =write_takeover_config= (1 s), and its header says
+  "one-second deadline". It can't run today (test runs refuse the off-host LLM
+  proxy, #724). Once it can, it will be flaky or fail.
+
+* Expected
+
+  The test writes its own takeover config with the 300 ms deadline the script
+  uses, and its header says why (the Codex yield).
+
+* Evidence
+
+  - =grep -n 'write_takeover_config\|one-second' crates/ah-cli/tests/real_agent_sudo_handover.rs=
+  - =docs/evidence/ich1-d7-real-codex-handover/README.md= (the yield note).
+  - Related: GitHub #724.

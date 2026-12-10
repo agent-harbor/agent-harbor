@@ -1,10 +1,13 @@
 #+TITLE: Qwen-Recording-Notes claims GREEN on both SSH paths and no known limitations, while the native-TUI cell never runs and a skip is recorded
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents 0abed1535a29 (read, not run)
+  :observed_in: agent-harbor agents @ 0abed1535a29 (spec-vs-implementation audit, code reading; not run)
   :area: =specs/3rd-Party-Agents/Qwen-Recording-Notes.md= (§ Remote Sessions (SSH), § Known Limitations); =crates/ah-cli/tests/remote_agent_matrix.rs=; =specs/SSH-Remote-Sessions.md=
+  :kind: stale
+  :severity: medium
+  :source: audit-ah-3p-c, spec-vs-implementation audit, 2026-12-10
   :END:
 
 * Observed
@@ -35,6 +38,8 @@
 
 * Evidence
 
+  Inferred from reading at 0abed1535a29 (re-checked at 70a2eb2caeb7); nothing was run.
+
   - =grep -n 'GREEN\|None\.' specs/3rd-Party-Agents/Qwen-Recording-Notes.md=
   - =grep -n -A18 'fn only_launches_shown_hermetic_run_real_agents' crates/ah-cli/tests/remote_agent_matrix.rs=
 
@@ -44,4 +49,13 @@
 
   - The 2026-11-03 remote-agent-matrix issue above tracks the test gating;
     this issue is only about the spec's status claim.
-  - Audit ledger =Measurements/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+  - Audit ledger =docs/audits/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate this: it is documentation text the code has
+  moved past. It is confirmed by an independent reader re-checking the quotes
+  in * Observed against the cited code at the current tip, and closed by the
+  edit to the document.

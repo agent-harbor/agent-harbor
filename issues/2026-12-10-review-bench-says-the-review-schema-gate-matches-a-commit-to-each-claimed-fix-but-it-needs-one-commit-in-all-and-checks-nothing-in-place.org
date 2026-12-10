@@ -1,0 +1,54 @@
+#+TITLE: Review-bench says the review schema gate matches a commit to each claimed fix, but it needs one commit in all and checks nothing in place
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: ah-lib/loops/review-gates.ts (=validateWorkspaceHasCommitForFixes=, =validateWorkspaceChangedPathsForFixes=, =claimedFixPaths=); ah-lib/loops/review-fan-out.ts (=baseCommit=)
+  :spec: specs/Review-Bench/Current-State.md § Findings are fix-first; specs/Review-Bench/Supervisor-Checks.md (mechanical re-run of each finding)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-rb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The fix-without-commit guard requires at least one commit beyond the base for
+  any number of =fixes_applied= entries. The path guard checks each claimed path
+  against the cumulative =<base>..HEAD= diff, and skips entries without a string
+  =path=. Nothing ties a fix to a commit. Both guards return early when
+  =baseCommit= is null. =review-fan-out.ts= sets =baseCommit= only in the
+  =prepared= shape, so in the default in-place (=direct=) shape neither guard
+  checks anything.
+
+* Expected
+
+  Current-State.md:30-32: "The schema gate (=ah-lib/loops/review-gates.ts=)
+  checks a report's shape and that each claimed fix has a matching commit."
+  Review-bench's mechanical re-run of "each finding's test" (Supervisor-Checks
+  § 2) and per-finding scoring assume this per-fix attribution. The page should
+  state what the gate checks, and the design should say how a finding maps to
+  its commit if the gate does not record it.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - ah-lib/loops/review-gates.ts:382-392 (entries without =path= skipped), :517-541 (one commit for all fixes; no-op without base), :543-565 (paths against the cumulative diff; no-op without base).
+  - ah-lib/loops/review-fan-out.ts:1045 (=baseCommit= is null unless =shape === 'prepared'=).
+  - specs/Review-Bench/Current-State.md:30-32.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Unit test: =validateWorkspaceHasCommitForFixes('r', ws, null, {fixes_applied:[{path:'a'}]})=
+  does not throw, even with no commit. With a base set, a report with two fixes
+  whose paths one single commit touched also passes. Negative control: with a
+  base and no commits, the guard throws.

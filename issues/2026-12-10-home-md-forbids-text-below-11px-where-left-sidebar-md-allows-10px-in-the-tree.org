@@ -1,0 +1,36 @@
+#+TITLE: home.md HOME-38 forbids text below 11 px on the home page while left-sidebar.md allows 10 px dates, counts and tags in the same page's tree
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =specs/Design-System/WebUI/home.md= (HOME-38); =specs/Design-System/WebUI/left-sidebar.md= (LSB-15, LSB-22, LSB-42)
+  :spec: =specs/Design-System/WebUI/home.md= HOME-38, § 4 Typography
+  :severity: low -- spec contradiction; whichever wins, the tree on the home page fails one of them
+  :END:
+
+* Observed
+
+  On the home page the tree draws =text-[10px]= History dates (=RelativeAge=, WorkspaceSidebar.tsx:756@0abed1535a),
+  a 10 px account line and snippet (lines 823, 842) and a 9 px provider tag (line 801). The count numeral is 11 px (line 284).
+
+* Expected
+
+  - home.md:241-242@0abed1535a, HOME-38: "No text below 11 px anywhere on the page".
+  - left-sidebar.md:356,360@0abed1535a, LSB-42: "Count, relative date | 10–11 px mono" and "Nothing below 10 px";
+    LSB-22 (left-sidebar.md:243): dates "mono 10–11 px"; LSB-15: "the number in 10–11 px mono".
+  Proposed: HOME-38 excludes the shared sidebars ("in the centre column"), or LSB-42 raises its floor to 11 px.
+
+* Evidence
+
+  Read of both briefs. The 9 px tag fails both (see the History-chat-rows draft). Inferred from code reading.
+
+* Reproduction / test idea
+
+  Spec edit; then a page-level test over =pages-home--conversation= that no visible text's computed font-size
+  is below the agreed floor.
+
+* Related
+
+  WUI-HF-2.

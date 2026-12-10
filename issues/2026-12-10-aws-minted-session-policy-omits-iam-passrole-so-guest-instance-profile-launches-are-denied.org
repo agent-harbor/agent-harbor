@@ -1,0 +1,63 @@
+#+TITLE: The AWS minted-session policy omits iam:PassRole, so a contract launch with the guest instance profile is denied
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a29
+  :area: crates/ah-cloud-vm/src/aws_session.rs (session_policy); contrib/terraform/aws-session-provisioning/policies.tf
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-2, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =session_policy= (=crates/ah-cloud-vm/src/aws_session.rs:593@0abed1535a29=) builds the STS session
+  policy passed as =Policy= on every =AssumeRole= (lines ~1189-1225). Its statements allow EC2 creates
+  with the run tag, tagging on create, =ec2:RunInstances= on image/subnet/security-group/key-pair ARNs,
+  run-tagged changes/deletes and account reads. It has no =iam:PassRole= statement
+  (=rg PassRole crates/ah-cloud-vm/src/= finds only the doctor's probe list, =aws_doctor_probes.json:91=).
+  A session's effective permissions are the intersection of the role's policies and the session policy
+  (the function's own doc comment says so), so =RunInstances= with =IamInstanceProfile= — which EC2
+  authorizes with =iam:PassRole= of the profile's role — is denied even though the reference module grants
+  that action to the provisioner and its boundary (=contrib/terraform/aws-session-provisioning/policies.tf:286-301,322-331=).
+  =launch_parameters= does send =IamInstanceProfile.Arn/Name= when =iam-instance-profile= is set (aws.rs:342).
+  The doctor checks =iam:PassRole= against the role via the policy simulator, not against the session
+  policy, so it passes an account on which every guest-profile launch then fails.
+
+  Severity: the contract's optional guest instance profile cannot be used on the
+  recommended (minted-session) path; every such launch fails at RunInstances on
+  a real account, while mocks pass.
+
+* Expected
+
+  =specs/Cloud-VM-AWS-Account-Contract.md:882-887@0abed1535a29= (Confirmed decisions, "=iam:PassRole= of the
+  guest role (AWC-AREQ3, amended)"): the provisioner may =iam:PassRole= the guest instance profile's role,
+  with =iam:PassedToService = ec2.amazonaws.com=, when a guest profile is configured.
+  =specs/Cloud-VM-Adapters.md= § Launch parameters: "Instance profile: the contract's optional guest instance
+  profile (AWC-AREQ3; the provisioner may pass only that role)", sent "on a launch through a minted session".
+  AWC-AREQ2 says the session policy only narrows the role "to the session's own run tag"; it is not meant to
+  remove the one permission the contract grants for the guest profile.
+
+* Evidence
+
+  Found by reading code at 0abed1535a29; nothing was run. Re-checked unchanged
+  at 3ea0520f0533.
+
+  Read =session_policy= and its callers, the module's =policies.tf=, =launch_parameters=.
+
+* Related
+
+  specs/Cloud-VM-AWS-Account-Contract.md AWC-AREQ2, AWC-AREQ3; specs/Cloud-VM-Adapters.md § Launch parameters;
+  milestones/2026-11-25-AWS-Provisioning-Contract.milestones.org AWP1/AWP2 (completed), AWP6 (proof run, planned).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea (fails today): with =iam-instance-profile= configured, assert =session_policy(...)= (or a variant
+  taking the configured guest role ARN) contains an =iam:PassRole= statement on exactly that role with
+  =iam:PassedToService = ec2.amazonaws.com=; and in =aws_awp3_doctor.rs=, simulate =iam:PassRole= under the
+  session policy (=SimulatePrincipalPolicy= with =PolicyInputList=) rather than the role alone.
+  Inferred (AWS semantics, not run against a real account): session policies cap every action, including IAM.

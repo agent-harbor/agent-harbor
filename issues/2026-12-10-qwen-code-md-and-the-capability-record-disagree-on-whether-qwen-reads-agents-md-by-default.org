@@ -1,10 +1,13 @@
 #+TITLE: Qwen-Code.md and the capability record disagree on whether Qwen reads AGENTS.md by default
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents 0abed1535a29 (read, not run)
+  :observed_in: agent-harbor agents @ 0abed1535a29 (spec-vs-implementation audit, code reading; not run)
   :area: =specs/3rd-Party-Agents/Qwen-Code.md= (§ Configuration, instructions); Qwen's =instructions.agents-md= facet in =crates/ah-scenario-format/src/agent_question/config_facet_records.rs=; =specs/Shared-Agent-Configuration/Instructions-and-Rules.md=
+  :kind: contradiction
+  :severity: medium
+  :source: audit-ah-3p-c, spec-vs-implementation audit, 2026-12-10
   :END:
 
 * Observed
@@ -31,15 +34,22 @@
 
 * Evidence
 
+  Inferred from reading at 0abed1535a29 (re-checked at 70a2eb2caeb7); nothing was run.
+
   - =grep -n 'AGENTS.md' specs/3rd-Party-Agents/Qwen-Code.md=
   - =grep -n -A4 'Qwen Code reads .AGENTS.md' crates/ah-scenario-format/src/agent_question/config_facet_records.rs=
-  - Test idea: a workspace with only =AGENTS.md= holding a marker and no
-    =context.fileName=; run qwen 0.23.4 against the mock LLM and check the
-    first request's system prompt for the marker.
 
   Severity: medium (a capability is reported wrongly one way or the other).
 
 * Related
 
   - =milestones/2026-12-04-Shared-Agent-Configuration.milestones.org=
-  - Audit ledger =Measurements/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+  - Audit ledger =docs/audits/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: a workspace with only =AGENTS.md= holding a marker and no
+  =context.fileName=; run qwen 0.23.4 against the mock LLM and check the
+  first request's system prompt for the marker.

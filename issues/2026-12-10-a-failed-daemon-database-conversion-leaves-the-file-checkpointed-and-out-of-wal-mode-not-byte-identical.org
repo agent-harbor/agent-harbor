@@ -1,0 +1,56 @@
+#+TITLE: A failed =encrypt-database= conversion leaves =daemon.sqlite= checkpointed and out of WAL mode, not byte-identical
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: crates/ah-local-db/src/daemon_db_conversion.rs
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =convert_database= (=daemon_db_conversion.rs:941-945@3f2dea326c=) runs
+  =PRAGMA journal_mode = DELETE= right after taking the exclusive lock,
+  before the backup. That checkpoints the WAL into the main file and
+  rewrites header bytes 18-19. A failure in the backup, its verification
+  or the export then leaves the file changed and out of WAL mode, and a
+  re-run is refused by =sqlite_file_is_in_wal_mode= ("open it once with ah
+  ..."). =sds30_gated_conversion.rs= tests only refusals before the lock.
+
+  Severity: low (no data loss; a re-run is refused).
+
+* Expected
+
+  =specs/Encrypted-Chat-History-Database.md:4126-4128@3f2dea326c=: "A
+  refusal or failure at any step before the rename leaves the database
+  byte-identical" (also =convert_database='s doc comment). Either restore
+  the journal mode on failure, or change the spec's promise.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only. Audit item ECHD-7 of
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A test in =crates/ah-local-db/tests/sds30_gated_conversion.rs=: create a
+  daemon database through =Database::open= (WAL mode), close it, and
+  record its bytes. Make the backup destination a read-only directory so
+  the backup fails after the lock, run =convert_database=, and assert that
+  it returns an error, that the file's bytes equal the recorded ones
+  (header bytes 18-19 still read 2, WAL), and that a second run is not
+  refused as "not in WAL mode". It fails today on the byte comparison.
+  Control: a refusal before the lock (the existing tests) leaves the bytes
+  identical. Unix only, and not as root (root ignores the directory mode).

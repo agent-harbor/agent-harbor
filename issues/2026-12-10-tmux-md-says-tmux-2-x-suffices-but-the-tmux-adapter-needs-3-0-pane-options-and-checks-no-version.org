@@ -1,0 +1,59 @@
+#+TITLE: tmux.md says the commands work on tmux 2.x, but the tmux adapter needs tmux 3.0 pane options and checks no version
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726
+  :area: crates/ah-mux/src/tmux.rs (=tag_pane=, =find_tagged_panes=, =tmux_remain_on_exit_command=, =is_available=), crates/ah-tui-multiplexer/src/session_launcher.rs (pane stamps)
+  :spec: =specs/Terminal-Multiplexers/tmux.md= § Detection and Version Compatibility
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-tmux, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  The adapter relies on per-pane options, which tmux added in 3.0 (=set-option -p=; pane user
+  options =@name= read with =#{@name}= in =list-panes -F=):
+  - =tag_pane=: =set-option -p -t <pane> @<key> <value>= (=crates/ah-mux/src/tmux.rs:1475-1478@6f500b6726=);
+  - =find_tagged_panes=: =list-panes -a -F '...#{@<key>}'= (:1484-1491);
+  - every launched command is prefixed with =tmux set-option -p remain-on-exit on;= (:539-540) and
+    the env launcher script writes the same line (:699);
+  - the dashboard's pane stamps =@ah_task_id=, =@ah_session_id=, =@ah_attach_session= and
+    =remain-on-exit= use =set-option -p= (=crates/ah-tui-multiplexer/src/session_launcher.rs:40-42,61-65@6f500b6726=).
+  =is_available= only checks that =tmux -V= succeeds (=tmux.rs:1224-1231=); =version()= is not
+  compared with any minimum, and no =ah health= check names one
+  (=git grep -n -iE 'tmux.{0,40}(min|minimum|at least|>=)' 3ea0520f05 -- crates specs= finds none).
+  The stamps are best effort (=.status()= ignored), so the failure is silent apart from tmux's own error text.
+
+  Impact: On a tmux before 3.0 (e.g. a 2.x on an older distribution) markers are never set, so every
+  focus-or-open opens a duplicate, and each pane prints a tmux usage error before its command.
+
+* Expected
+  =specs/Terminal-Multiplexers/tmux.md:112-113@6f500b6726=: "Detect via =command -v tmux=; verify
+  =tmux -V=. The commands used here are stable across tmux 2.x+." The page's own scripts (:41, :57)
+  also use =set-option -p=. =specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md:152-154@6f500b6726=:
+  "A tier-1 backend that loses a capability (an older tmux) falls back to tier 2 for that feature,
+  without the feature disappearing."
+
+* Evidence
+  Nothing was run: the finding is inferred from reading the code and the specifications at
+  agent-harbor 6f500b6726. It was first read at 3ea0520f05; none of the files it cites changed
+  between the two commits, so its line numbers hold at 6f500b6726.
+  tmux 3.0 CHANGES introduce pane options (=set-option -p=).
+  - =rg -n 'set-option", "-p"|set-option -p' crates/ah-mux/src crates/ah-tui-multiplexer/src=
+  - =sed -n 1218,1247p crates/ah-mux/src/tmux.rs=
+
+* Suggested direction
+  Either state "tmux 3.0 or newer" in the spec and have =is_available= / =ah health= refuse or warn
+  below it, or fall back to window titles when =set-option -p= is refused.
+
+* Related
+  - =issues/2026-12-10-tmux-md-workspace-tool-script-uses-remain-on-exit-failed-and-ah-id-tool-window-names-that-the-adapter-does-not.org= (the 3.4 =remain-on-exit failed= note)
+
+* Confirmation
+  Not yet confirmed.
+
+  With a tmux 2.9 binary first on =PATH= (a fake =tmux= that rejects =-p= like 2.x is enough for a
+  unit test), press a workspace tool's key twice: two windows open, and the viewer reports the tool
+  as one it cannot mark.

@@ -1,0 +1,63 @@
+#+TITLE: kitty =send_text= and =run_command= are not literal: kitty interprets escape sequences in the text, and text starting with a dash is parsed as a =send-text= option
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726
+  :area: crates/ah-mux/src/kitty.rs (=send_text=, =run_command=)
+  :spec: =specs/Terminal-Multiplexers/Kitty.md= § Capabilities Summary ("Send keys / scripted answers"), § Scripting Interactive Answers (Quoting/escaping); =specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md= § Low-Level Trait (=send_text=)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-tmux, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  - =send_text= runs =kitty @ send-text --match id:<pane> <text>= (=crates/ah-mux/src/kitty.rs:856-863@6f500b6726=);
+    =run_command= sends =<cmd>\r= the same way, prefixed with =cd <cwd> &&= where the directory is not
+    quoted (:836-854). Neither passes =--= or =--stdin=.
+  - kitty processes escape sequences in a positional =send-text= argument (Kitty.md:173; kitty's
+    own help for =send-text= points to bash's ANSI-C quoting rules), so =\n=, =\t=, =\e=, =\x1b= or
+    =\u....= in the text become control characters and =\\= a single backslash; only =--stdin= and
+    =--from-file= send text as it is. An argument that starts with =-= is parsed as an option of
+    =send-text=, so the call fails or changes meaning.
+  - The only test sends ="echo 'hello world'"= and ="some input text"= (:2083-2097) and accepts
+    =CommandFailed= as a pass (:2090-2092, :2103-2105).
+
+  Impact: No production caller sends arbitrary text through kitty today, but any that does
+  (=AwMultiplexer::send_to_pane=) gets backslash sequences turned into control characters, and a
+  command line such as =printf '\n'= or a Windows path is changed before it is typed.
+
+* Expected
+  - =specs/Terminal-Multiplexers/Kitty.md:51@6f500b6726= and :156: =kitty @ send-text --match <criteria> -- <text>=;
+    :173-175: "=send-text= uses Python escape sequences ... =--stdin= and =--from-file= send content
+    as-is without escape processing".
+  - =specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md:69@6f500b6726= and
+    =crates/ah-mux-core/src/lib.rs:246@6f500b6726=: "Send literal text to a pane (including newlines)."
+
+* Evidence
+  Nothing was run: the finding is inferred from reading the code and the specifications at
+  agent-harbor 6f500b6726.
+  Inferred from code reading, the page, and the =send-text= help in the sources of kitty 0.47.0 as
+  installed on the audit host (=kitty/rc/send_text.py=: =--stdin= text "is sent as is, not
+  interpreted for escapes"), not executed.
+  - =sed -n 836,863p crates/ah-mux/src/kitty.rs=
+
+* Suggested direction
+  Pass the text on standard input (=send-text --match id:<pane> --stdin=;
+  =command_output_with_timeout= already takes a stdin payload,
+  =crates/ah-mux/src/utils.rs:306-319=), and quote the directory of the =cd= prefix. Add both cases
+  to the test.
+
+* Related
+  - =issues/2026-12-10-tmux-send-text-is-not-literal-key-names-and-leading-dashes-in-the-text-are-parsed-by-send-keys.org=
+  - =issues/2026-12-10-iterm2-window-and-pane-ids-are-counters-that-name-no-iterm2-object-so-split-run-send-and-focus-act-on-the-current-or-second-session.org=
+    (iTerm2's =send_text= adds a newline and passes backslashes to AppleScript)
+  - =crates/ah-tui-multiplexer/src/lib.rs:522-533@6f500b6726= (=send_to_pane=)
+
+* Confirmation
+  Not yet confirmed.
+
+  In the test kitty, open a window running =cat -v= and call =send_text(&id, "a\\nb")= and
+  =send_text(&id, "-x")=: today the pane shows a line break between =a= and =b=, and the second call
+  fails with a kitty option error.
