@@ -156,6 +156,271 @@ pub fn session_event_kind_tag(event: &ah_rest_api_contract::SessionEvent) -> u8 
     }
 }
 
+/// The most bytes any one length of an AHR stream may state (1 GiB): a
+/// block's `compressed_len` and `uncompressed_len`, a record's payload, a
+/// snapshot blob's `compressed_size` and `uncompressed_size`.
+///
+/// Every length an AHR stream states comes from the stream, which can come
+/// from anywhere: an executor's upload, a snapshot import. A reader refuses a
+/// larger length with [`AhrLengthError::OverLimit`] before it allocates
+/// anything for it, and holds no length below it on trust either: memory for a
+/// read follows the bytes that arrive ([`read_stated`]), and memory for a
+/// decoded payload follows the bytes the decoder produces, stopping one byte
+/// past what the stream states ([`decompress_stated`]).
+///
+/// The writer cuts its blocks at 256 KiB of records (`WriterConfig`), so a
+/// block is that plus at most one record. Its largest records are the agent
+/// events and frames the REST server accepts (a 64 MiB request body at most)
+/// and snapshot blobs, each a whole file in a block of its own: only a
+/// snapshot of a file over 1 GiB states more than this.
+pub const MAX_STATED_LEN: u64 = 1 << 30;
+
+/// The bytes a record header takes on the wire: its tag, padding and
+/// timestamp. No record is shorter, so a block holds at most its length
+/// divided by this many records.
+pub const REC_HEADER_WIRE_LEN: usize = 12;
+
+/// The bytes a `SNAPSHOT_INDEX` entry takes before its hash: the hash's
+/// length, the block offset and the record index.
+const SNAPSHOT_INDEX_ENTRY_MIN_LEN: usize = 2 + 8 + 4;
+
+/// How much a read of a stated length reserves before its bytes arrive
+/// (1 MiB): a whole block at the writer's default size, so the usual block
+/// and record cost one allocation, while a length the input does not back
+/// costs at most this much.
+const FIRST_RESERVE: usize = 1 << 20;
+
+/// How many items a list a stream counts reserves before they parse. The
+/// list grows as items actually arrive, each of which takes input.
+pub(crate) const FIRST_ITEMS: usize = 1024;
+
+/// A length an AHR stream states that a reader refused, before allocating
+/// anything for it.
+///
+/// Readers return it inside an [`io::Error`] (see [`AhrLengthError::of`]), so
+/// every caller keeps its `io::Result` and the error kinds it handles:
+///
+/// - [`io::ErrorKind::UnexpectedEof`] for [`Self::PastInput`] and
+///   [`Self::CountPastInput`]: the input ends before the length does, which is
+///   what a stream cut short looks like, so a reader that stops at a torn tail
+///   still stops there;
+/// - [`io::ErrorKind::OutOfMemory`] for [`Self::AllocationFailed`];
+/// - [`io::ErrorKind::InvalidData`] for the rest: the stream is malformed.
+///
+/// A server that reads a stream it was sent answers every variant but
+/// [`Self::AllocationFailed`] as the client's fault (4xx).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum AhrLengthError {
+    /// The length is over [`MAX_STATED_LEN`].
+    #[error("AHR {field} states {stated} bytes, over the {limit}-byte limit")]
+    OverLimit {
+        /// The length field, as `<record or block> <field>`.
+        field: &'static str,
+        /// The length the stream states.
+        stated: u64,
+        /// The most it may state.
+        limit: u64,
+    },
+    /// The input ends before the bytes the length states.
+    #[error("AHR {field} states {stated} bytes, but the input ends after {available}")]
+    PastInput {
+        field: &'static str,
+        stated: u64,
+        /// The bytes the input held.
+        available: u64,
+    },
+    /// The input ends before the items a count states.
+    #[error("AHR {field} states {stated} entries, but the input ends after {found}")]
+    CountPastInput {
+        field: &'static str,
+        stated: u64,
+        /// The entries the input held.
+        found: u64,
+    },
+    /// A compressed payload decodes to more bytes than its length states.
+    #[error("AHR {field}: decompressed size mismatch: states {stated} bytes, decodes to more")]
+    DecodesPastStated { field: &'static str, stated: u64 },
+    /// A compressed payload decodes to fewer bytes than its length states.
+    #[error("AHR {field}: decompressed size mismatch: states {stated} bytes, decodes to {decoded}")]
+    DecodesShort {
+        field: &'static str,
+        stated: u64,
+        /// The bytes the payload decoded to.
+        decoded: u64,
+    },
+    /// Memory for a length within the limit could not be reserved.
+    #[error("AHR {field}: could not reserve memory for the {stated} bytes it states")]
+    AllocationFailed { field: &'static str, stated: u64 },
+}
+
+impl AhrLengthError {
+    /// The [`io::ErrorKind`] readers return it under.
+    pub fn kind(&self) -> io::ErrorKind {
+        match self {
+            Self::PastInput { .. } | Self::CountPastInput { .. } => io::ErrorKind::UnexpectedEof,
+            Self::AllocationFailed { .. } => io::ErrorKind::OutOfMemory,
+            Self::OverLimit { .. } | Self::DecodesPastStated { .. } | Self::DecodesShort { .. } => {
+                io::ErrorKind::InvalidData
+            }
+        }
+    }
+
+    /// The refusal `error` carries, when a length check made it. For the
+    /// `anyhow` chains of the snapshot payload reader, look through the chain:
+    /// `err.chain().filter_map(|e| e.downcast_ref::<io::Error>()).find_map(AhrLengthError::of)`.
+    pub fn of(error: &io::Error) -> Option<&AhrLengthError> {
+        error.get_ref()?.downcast_ref()
+    }
+}
+
+impl From<AhrLengthError> for io::Error {
+    fn from(error: AhrLengthError) -> Self {
+        io::Error::new(error.kind(), error)
+    }
+}
+
+/// `stated`, refused over [`MAX_STATED_LEN`], as a `usize`.
+pub(crate) fn checked_stated_len(field: &'static str, stated: u64) -> io::Result<usize> {
+    let over = || AhrLengthError::OverLimit {
+        field,
+        stated,
+        limit: MAX_STATED_LEN,
+    };
+    if stated > MAX_STATED_LEN {
+        return Err(over().into());
+    }
+    usize::try_from(stated).map_err(|_| over().into())
+}
+
+/// Up to `max` bytes from `r`, fewer when its input ends first.
+///
+/// Memory follows the bytes that arrive: the first reservation is at most
+/// [`FIRST_RESERVE`], and each further one doubles what arrived, never past
+/// `max`. Each is a `try_reserve`, so memory the host cannot give is an
+/// [`AhrLengthError::AllocationFailed`], not an abort.
+fn read_up_to<R: Read + ?Sized>(
+    r: &mut R,
+    max: usize,
+    field: &'static str,
+    stated: u64,
+) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut filled = 0;
+    while filled < max {
+        if filled == buf.len() {
+            let grow = filled.max(FIRST_RESERVE).min(max - filled);
+            buf.try_reserve_exact(grow)
+                .map_err(|_| AhrLengthError::AllocationFailed { field, stated })?;
+            buf.resize(filled + grow, 0);
+        }
+        match r.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    buf.truncate(filled);
+    Ok(buf)
+}
+
+/// The `stated` bytes a length field announces, read from `r`.
+///
+/// Refuses `stated` over [`MAX_STATED_LEN`] before reading anything
+/// ([`AhrLengthError::OverLimit`]). Below it, memory follows the bytes that
+/// arrive, as for any read here, so a length the input does not back costs
+/// what the input holds, and the input ending first is
+/// [`AhrLengthError::PastInput`] (`UnexpectedEof`, what `read_exact` gave).
+pub fn read_stated<R: Read + ?Sized>(
+    r: &mut R,
+    field: &'static str,
+    stated: u64,
+) -> io::Result<Vec<u8>> {
+    let len = checked_stated_len(field, stated)?;
+    let bytes = read_up_to(r, len, field, stated)?;
+    if bytes.len() < len {
+        return Err(AhrLengthError::PastInput {
+            field,
+            stated,
+            available: bytes.len() as u64,
+        }
+        .into());
+    }
+    Ok(bytes)
+}
+
+/// The `stated` bytes the Brotli payload `compressed` decodes to.
+///
+/// Refuses `stated` over [`MAX_STATED_LEN`] before decoding. Memory follows
+/// the decoder's output, as for any read here, and decoding stops one byte past
+/// `stated`, so a payload that decodes to gigabytes (a "Brotli bomb") costs
+/// what its length states: [`AhrLengthError::DecodesPastStated`], and
+/// [`AhrLengthError::DecodesShort`] for one that decodes to less.
+pub fn decompress_stated(
+    compressed: &[u8],
+    field: &'static str,
+    stated: u64,
+) -> io::Result<Vec<u8>> {
+    let len = checked_stated_len(field, stated)?;
+    let mut decoder = brotli::Decompressor::new(compressed, 4096);
+    let decoded = read_up_to(&mut decoder, len, field, stated)?;
+    if decoded.len() < len {
+        return Err(AhrLengthError::DecodesShort {
+            field,
+            stated,
+            decoded: decoded.len() as u64,
+        }
+        .into());
+    }
+    // One byte more tells a payload that decodes past what it states.
+    let mut probe = [0u8; 1];
+    loop {
+        match decoder.read(&mut probe) {
+            Ok(0) => return Ok(decoded),
+            Ok(_) => return Err(AhrLengthError::DecodesPastStated { field, stated }.into()),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Appends `item` to `list`, a list whose length a stream states, growing it
+/// with `try_reserve`: a failed allocation is an
+/// [`AhrLengthError::AllocationFailed`], not an abort.
+pub(crate) fn push_counted<T>(
+    list: &mut Vec<T>,
+    item: T,
+    field: &'static str,
+    stated: u64,
+) -> io::Result<()> {
+    if list.len() == list.capacity() {
+        list.try_reserve(list.len().max(16))
+            .map_err(|_| AhrLengthError::AllocationFailed { field, stated })?;
+    }
+    list.push(item);
+    Ok(())
+}
+
+/// An empty list for the `stated` items a stream counts, with room reserved
+/// for at most [`FIRST_ITEMS`] of them, and for no more than `input_len`
+/// bytes could hold at `min_item_len` bytes each.
+pub(crate) fn counted_list<T>(
+    field: &'static str,
+    stated: u64,
+    input_len: Option<usize>,
+    min_item_len: usize,
+) -> io::Result<Vec<T>> {
+    let mut first = usize::try_from(stated).unwrap_or(usize::MAX).min(FIRST_ITEMS);
+    if let Some(input_len) = input_len {
+        first = first.min(input_len / min_item_len.max(1));
+    }
+    let mut list = Vec::new();
+    list.try_reserve_exact(first)
+        .map_err(|_| AhrLengthError::AllocationFailed { field, stated })?;
+    Ok(list)
+}
+
 /// Block header (48 bytes, little-endian)
 /// Describes a single Brotli-compressed block of records
 #[derive(Debug, Clone, PartialEq)]
@@ -346,8 +611,7 @@ impl RecData {
     pub fn read_from<R: Read>(mut r: R, header: RecHeader) -> io::Result<Self> {
         let start_byte_off = r.read_u64::<LittleEndian>()?;
         let len = r.read_u32::<LittleEndian>()?;
-        let mut bytes = vec![0u8; len as usize];
-        r.read_exact(&mut bytes)?;
+        let bytes = read_stated(&mut r, "DATA len", u64::from(len))?;
         Ok(Self {
             header,
             start_byte_off,
@@ -418,8 +682,7 @@ impl RecInput {
 
     pub fn read_from<R: Read>(mut r: R, header: RecHeader) -> io::Result<Self> {
         let len = r.read_u32::<LittleEndian>()?;
-        let mut bytes = vec![0u8; len as usize];
-        r.read_exact(&mut bytes)?;
+        let bytes = read_stated(&mut r, "INPUT len", u64::from(len))?;
         Ok(Self { header, len, bytes })
     }
 }
@@ -577,9 +840,8 @@ impl RecSnapshot {
         let observed_event_idx = r.read_u32::<LittleEndian>()?;
 
         // Read label
-        let label_len = r.read_u16::<LittleEndian>()? as usize;
-        let mut label_bytes = vec![0u8; label_len];
-        r.read_exact(&mut label_bytes)?;
+        let label_len = r.read_u16::<LittleEndian>()?;
+        let label_bytes = read_stated(&mut r, "SNAPSHOT label", u64::from(label_len))?;
         let label = String::from_utf8(label_bytes).map_err(|e| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -642,8 +904,7 @@ impl RecSnapshotManifest {
 
     pub fn read_from<R: Read>(mut r: R, header: RecHeader) -> io::Result<Self> {
         let len = r.read_u32::<LittleEndian>()?;
-        let mut json = vec![0u8; len as usize];
-        r.read_exact(&mut json)?;
+        let json = read_stated(&mut r, "SNAPSHOT_MANIFEST len", u64::from(len))?;
         Ok(Self { header, len, json })
     }
 }
@@ -709,8 +970,8 @@ impl RecSnapshotBlob {
     }
 
     pub fn read_from<R: Read>(mut r: R, header: RecHeader) -> io::Result<Self> {
-        let algorithm_len = r.read_u8()? as usize;
-        let hash_len = r.read_u16::<LittleEndian>()? as usize;
+        let algorithm_len = r.read_u8()?;
+        let hash_len = r.read_u16::<LittleEndian>()?;
         let compressed = match r.read_u8()? {
             0 => false,
             1 => true,
@@ -723,12 +984,15 @@ impl RecSnapshotBlob {
         };
         let compressed_size = r.read_u64::<LittleEndian>()?;
         let uncompressed_size = r.read_u64::<LittleEndian>()?;
-        let mut algorithm_bytes = vec![0u8; algorithm_len];
-        r.read_exact(&mut algorithm_bytes)?;
-        let mut hash_bytes = vec![0u8; hash_len];
-        r.read_exact(&mut hash_bytes)?;
-        let mut bytes = vec![0u8; compressed_size as usize];
-        r.read_exact(&mut bytes)?;
+        // Both sizes are refused over the limit before anything is read for
+        // them: `compressed_size` sizes the bytes below, `uncompressed_size`
+        // what a reader decodes them to (`snapshot_payload`).
+        checked_stated_len("SNAPSHOT_BLOB compressed_size", compressed_size)?;
+        checked_stated_len("SNAPSHOT_BLOB uncompressed_size", uncompressed_size)?;
+        let algorithm_bytes =
+            read_stated(&mut r, "SNAPSHOT_BLOB algorithm", u64::from(algorithm_len))?;
+        let hash_bytes = read_stated(&mut r, "SNAPSHOT_BLOB hash", u64::from(hash_len))?;
+        let bytes = read_stated(&mut r, "SNAPSHOT_BLOB compressed_size", compressed_size)?;
         let algorithm = String::from_utf8(algorithm_bytes).map_err(|err| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -796,27 +1060,49 @@ impl RecSnapshotIndex {
     }
 
     pub fn read_from<R: Read>(mut r: R, header: RecHeader) -> io::Result<Self> {
-        let count = r.read_u32::<LittleEndian>()? as usize;
-        let mut entries = Vec::with_capacity(count);
+        const FIELD: &str = "SNAPSHOT_INDEX count";
+        let count = r.read_u32::<LittleEndian>()?;
+        // The list grows as entries arrive, each of which takes at least
+        // `SNAPSHOT_INDEX_ENTRY_MIN_LEN` bytes of input: the count reserves
+        // nothing beyond a first few.
+        let mut entries =
+            counted_list(FIELD, u64::from(count), None, SNAPSHOT_INDEX_ENTRY_MIN_LEN)?;
         for _ in 0..count {
-            let hash_len = r.read_u16::<LittleEndian>()? as usize;
-            let block_offset = r.read_u64::<LittleEndian>()?;
-            let record_index = r.read_u32::<LittleEndian>()?;
-            let mut hash_bytes = vec![0u8; hash_len];
-            r.read_exact(&mut hash_bytes)?;
-            let hash = String::from_utf8(hash_bytes).map_err(|err| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("invalid UTF-8 in snapshot index hash: {err}"),
-                )
+            let entry = Self::read_entry(&mut r).map_err(|error| {
+                if error.kind() == io::ErrorKind::UnexpectedEof
+                    && AhrLengthError::of(&error).is_none()
+                {
+                    AhrLengthError::CountPastInput {
+                        field: FIELD,
+                        stated: u64::from(count),
+                        found: entries.len() as u64,
+                    }
+                    .into()
+                } else {
+                    error
+                }
             })?;
-            entries.push(SnapshotIndexEntry {
-                hash,
-                block_offset,
-                record_index,
-            });
+            push_counted(&mut entries, entry, FIELD, u64::from(count))?;
         }
         Ok(Self { header, entries })
+    }
+
+    fn read_entry<R: Read>(r: &mut R) -> io::Result<SnapshotIndexEntry> {
+        let hash_len = r.read_u16::<LittleEndian>()?;
+        let block_offset = r.read_u64::<LittleEndian>()?;
+        let record_index = r.read_u32::<LittleEndian>()?;
+        let hash_bytes = read_stated(r, "SNAPSHOT_INDEX hash", u64::from(hash_len))?;
+        let hash = String::from_utf8(hash_bytes).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid UTF-8 in snapshot index hash: {err}"),
+            )
+        })?;
+        Ok(SnapshotIndexEntry {
+            hash,
+            block_offset,
+            record_index,
+        })
     }
 }
 
@@ -842,9 +1128,8 @@ impl RecAgentEvent {
     pub fn read_from<R: Read>(mut r: R, header: RecHeader) -> io::Result<Self> {
         let event_idx = r.read_u32::<LittleEndian>()?;
         let event_kind_tag = r.read_u8()?;
-        let payload_len = r.read_u32::<LittleEndian>()? as usize;
-        let mut payload = vec![0u8; payload_len];
-        r.read_exact(&mut payload)?;
+        let payload_len = r.read_u32::<LittleEndian>()?;
+        let payload = read_stated(&mut r, "AGENT_EVENT payload", u64::from(payload_len))?;
         Ok(Self {
             header,
             event_idx,
@@ -1251,5 +1536,441 @@ mod tests {
         let (decoded, consumed) = Record::parse_from_bytes(&buf).unwrap();
         assert_eq!(record, decoded);
         assert_eq!(consumed, buf.len());
+    }
+
+    // -----------------------------------------------------------------------
+    // Lengths an AHR stream states
+    // -----------------------------------------------------------------------
+
+    /// The refusal a length check put in `error`.
+    fn refusal(error: &io::Error) -> &AhrLengthError {
+        AhrLengthError::of(error).unwrap_or_else(|| panic!("not a length refusal: {error:?}"))
+    }
+
+    /// Each refusal travels inside an `io::Error` of the kind its callers
+    /// already handle, and comes back out of it unchanged.
+    #[test]
+    fn length_refusals_keep_their_error_kinds() {
+        let cases = [
+            (
+                AhrLengthError::OverLimit {
+                    field: "f",
+                    stated: 2,
+                    limit: 1,
+                },
+                io::ErrorKind::InvalidData,
+            ),
+            (
+                AhrLengthError::PastInput {
+                    field: "f",
+                    stated: 2,
+                    available: 1,
+                },
+                io::ErrorKind::UnexpectedEof,
+            ),
+            (
+                AhrLengthError::CountPastInput {
+                    field: "f",
+                    stated: 2,
+                    found: 1,
+                },
+                io::ErrorKind::UnexpectedEof,
+            ),
+            (
+                AhrLengthError::DecodesPastStated {
+                    field: "f",
+                    stated: 1,
+                },
+                io::ErrorKind::InvalidData,
+            ),
+            (
+                AhrLengthError::DecodesShort {
+                    field: "f",
+                    stated: 2,
+                    decoded: 1,
+                },
+                io::ErrorKind::InvalidData,
+            ),
+            (
+                AhrLengthError::AllocationFailed {
+                    field: "f",
+                    stated: 1,
+                },
+                io::ErrorKind::OutOfMemory,
+            ),
+        ];
+        for (made, kind) in cases {
+            assert_eq!(made.kind(), kind, "{made:?}");
+            let error = io::Error::from(made.clone());
+            assert_eq!(error.kind(), kind, "{made:?}");
+            assert_eq!(AhrLengthError::of(&error), Some(&made));
+            assert!(error.to_string().starts_with("AHR f"), "{error}");
+        }
+        let plain = io::Error::from(io::ErrorKind::UnexpectedEof);
+        assert_eq!(AhrLengthError::of(&plain), None);
+        let other = io::Error::new(io::ErrorKind::InvalidData, "another error");
+        assert_eq!(AhrLengthError::of(&other), None);
+    }
+
+    /// A length reads exactly its bytes and leaves the rest of the input; an
+    /// input that ends first is `PastInput`, under `UnexpectedEof`, the kind
+    /// `read_exact` gave, so a reader that stops at a torn tail still does.
+    #[test]
+    fn read_stated_reads_exactly_and_refuses_a_short_input() {
+        let mut input = Cursor::new(b"abcdef".to_vec());
+        assert_eq!(read_stated(&mut input, "f", 4).unwrap(), b"abcd");
+        assert_eq!(input.position(), 4);
+        assert_eq!(read_stated(&mut input, "f", 0).unwrap(), b"");
+        let error = read_stated(&mut input, "f", 3).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(
+            refusal(&error),
+            &AhrLengthError::PastInput {
+                field: "f",
+                stated: 3,
+                available: 2,
+            }
+        );
+    }
+
+    /// A length over the limit, up to the largest a u64 can state, is refused
+    /// before the input is touched. The limit itself is honoured: an input
+    /// that does not back it is read to its end and is `PastInput`.
+    #[test]
+    fn read_stated_refuses_over_the_limit_before_reading() {
+        for stated in [MAX_STATED_LEN + 1, u64::from(u32::MAX), u64::MAX] {
+            let mut input = Cursor::new(vec![7u8; 8]);
+            let error = read_stated(&mut input, "f", stated).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(
+                refusal(&error),
+                &AhrLengthError::OverLimit {
+                    field: "f",
+                    stated,
+                    limit: MAX_STATED_LEN,
+                }
+            );
+            assert_eq!(input.position(), 0, "{stated}: nothing is read");
+        }
+        assert_eq!(
+            checked_stated_len("f", MAX_STATED_LEN).unwrap() as u64,
+            MAX_STATED_LEN
+        );
+        let mut input = Cursor::new(vec![7u8; 8]);
+        let error = read_stated(&mut input, "f", MAX_STATED_LEN).unwrap_err();
+        assert_eq!(
+            refusal(&error),
+            &AhrLengthError::PastInput {
+                field: "f",
+                stated: MAX_STATED_LEN,
+                available: 8,
+            }
+        );
+    }
+
+    /// A reader that hands over one byte per call, with an interruption
+    /// before each: the least a `Read` may do.
+    struct Trickle<'a> {
+        bytes: &'a [u8],
+        interrupt: bool,
+    }
+
+    impl Read for Trickle<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.interrupt = !self.interrupt;
+            if self.interrupt {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let (Some(slot), Some((byte, rest))) = (buf.first_mut(), self.bytes.split_first())
+            else {
+                return Ok(0);
+            };
+            *slot = *byte;
+            self.bytes = rest;
+            Ok(1)
+        }
+    }
+
+    /// Short and interrupted reads still deliver every stated byte, and the
+    /// end of the input is still found.
+    #[test]
+    fn read_stated_survives_short_and_interrupted_reads() {
+        let bytes: Vec<u8> = (0..=255u8).cycle().take(1000).collect();
+        let mut input = Trickle {
+            bytes: &bytes,
+            interrupt: false,
+        };
+        assert_eq!(read_stated(&mut input, "f", 1000).unwrap(), bytes);
+        let mut input = Trickle {
+            bytes: &bytes,
+            interrupt: false,
+        };
+        let error = read_stated(&mut input, "f", 1001).unwrap_err();
+        assert_eq!(
+            refusal(&error),
+            &AhrLengthError::PastInput {
+                field: "f",
+                stated: 1001,
+                available: 1000,
+            }
+        );
+    }
+
+    /// A length past the first reservation grows the buffer as its bytes
+    /// arrive and returns exactly them.
+    #[test]
+    fn read_stated_grows_past_the_first_reservation() {
+        let len = 2 * FIRST_RESERVE + 3;
+        let bytes: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        let read = read_stated(&mut Cursor::new(&bytes), "f", len as u64).unwrap();
+        assert_eq!(read.len(), len);
+        assert!(read == bytes, "the bytes read differ from the input");
+    }
+
+    fn brotli_of(bytes: &[u8]) -> Vec<u8> {
+        let mut compressed = Vec::new();
+        {
+            let mut writer = brotli::CompressorWriter::new(&mut compressed, 4096, 5, 22);
+            writer.write_all(bytes).unwrap();
+        }
+        compressed
+    }
+
+    /// A payload decodes to exactly the length it states. One that decodes
+    /// to more is refused one byte past it, one that decodes to less is
+    /// short, and a length over the limit is refused before decoding.
+    #[test]
+    fn decompress_stated_holds_a_payload_to_its_stated_length() {
+        let text = b"a block of records ".repeat(100);
+        let compressed = brotli_of(&text);
+        let len = text.len() as u64;
+        assert_eq!(decompress_stated(&compressed, "f", len).unwrap(), text);
+
+        let error = decompress_stated(&compressed, "f", len - 1).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            refusal(&error),
+            &AhrLengthError::DecodesPastStated {
+                field: "f",
+                stated: len - 1,
+            }
+        );
+        let error = decompress_stated(&compressed, "f", 0).unwrap_err();
+        assert_eq!(
+            refusal(&error),
+            &AhrLengthError::DecodesPastStated {
+                field: "f",
+                stated: 0,
+            }
+        );
+
+        let error = decompress_stated(&compressed, "f", len + 1).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            refusal(&error),
+            &AhrLengthError::DecodesShort {
+                field: "f",
+                stated: len + 1,
+                decoded: len,
+            }
+        );
+
+        let error = decompress_stated(&compressed, "f", MAX_STATED_LEN + 1).unwrap_err();
+        assert_eq!(
+            refusal(&error),
+            &AhrLengthError::OverLimit {
+                field: "f",
+                stated: MAX_STATED_LEN + 1,
+                limit: MAX_STATED_LEN,
+            }
+        );
+    }
+
+    /// Every record whose last field is a stated length: the input ending one
+    /// byte short of it is `PastInput` naming the field, under
+    /// `UnexpectedEof`, from both record parsers.
+    #[test]
+    fn record_payload_past_input_names_its_length_field() {
+        let entry = SnapshotIndexEntry {
+            hash: "abc".to_string(),
+            block_offset: 9,
+            record_index: 1,
+        };
+        let records = [
+            (
+                Record::Data(RecData::new(1, 0, b"output".to_vec())),
+                "DATA len",
+            ),
+            (
+                Record::Input(RecInput::new(2, b"keys".to_vec())),
+                "INPUT len",
+            ),
+            (
+                Record::Snapshot(RecSnapshot::new(3, 1, 0, None, 0, "label".to_string())),
+                "SNAPSHOT label",
+            ),
+            (
+                Record::AgentEvent(RecAgentEvent::new(
+                    4,
+                    0,
+                    EVENT_TAG_AGENT_MESSAGE,
+                    b"{}".to_vec(),
+                )),
+                "AGENT_EVENT payload",
+            ),
+            (
+                Record::SnapshotManifest(RecSnapshotManifest::new(5, b"{}".to_vec())),
+                "SNAPSHOT_MANIFEST len",
+            ),
+            (
+                Record::SnapshotBlob(RecSnapshotBlob::new(
+                    6,
+                    "b3".to_string(),
+                    "abc".to_string(),
+                    false,
+                    5,
+                    5,
+                    b"hello".to_vec(),
+                )),
+                "SNAPSHOT_BLOB compressed_size",
+            ),
+            (
+                Record::SnapshotIndex(RecSnapshotIndex::new(7, vec![entry])),
+                "SNAPSHOT_INDEX hash",
+            ),
+        ];
+        for (record, field) in records {
+            let mut bytes = Vec::new();
+            record.write_to(&mut bytes).unwrap();
+            bytes.pop();
+            let errors = [
+                Record::read_from(Cursor::new(&bytes)).unwrap_err(),
+                Record::parse_from_bytes(&bytes).unwrap_err(),
+            ];
+            for error in errors {
+                assert_eq!(
+                    error.kind(),
+                    io::ErrorKind::UnexpectedEof,
+                    "{field}: {error}"
+                );
+                match refusal(&error) {
+                    AhrLengthError::PastInput {
+                        field: refused,
+                        stated,
+                        available,
+                    } => {
+                        assert_eq!(*refused, field);
+                        assert_eq!(*available + 1, *stated, "{field}");
+                    }
+                    other => panic!("{field}: {other:?}"),
+                }
+            }
+        }
+    }
+
+    /// A snapshot blob's sizes are refused over the limit before anything is
+    /// read for them, `uncompressed_size` too: it sizes what a reader decodes
+    /// the blob's bytes to.
+    #[test]
+    fn snapshot_blob_sizes_over_the_limit_are_refused_before_reading() {
+        let cases = [
+            (u64::MAX, 5, "SNAPSHOT_BLOB compressed_size", u64::MAX),
+            (
+                MAX_STATED_LEN + 1,
+                5,
+                "SNAPSHOT_BLOB compressed_size",
+                MAX_STATED_LEN + 1,
+            ),
+            (5, u64::MAX, "SNAPSHOT_BLOB uncompressed_size", u64::MAX),
+            (
+                5,
+                MAX_STATED_LEN + 1,
+                "SNAPSHOT_BLOB uncompressed_size",
+                MAX_STATED_LEN + 1,
+            ),
+        ];
+        for (compressed_size, uncompressed_size, field, stated) in cases {
+            let blob = RecSnapshotBlob::new(
+                1,
+                "b3".to_string(),
+                "abc".to_string(),
+                false,
+                compressed_size,
+                uncompressed_size,
+                b"hello".to_vec(),
+            );
+            let mut bytes = Vec::new();
+            blob.write_to(&mut bytes).unwrap();
+            let mut input = Cursor::new(&bytes);
+            let header = RecHeader::read_from(&mut input).unwrap();
+            let error = RecSnapshotBlob::read_from(&mut input, header).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{field}");
+            assert_eq!(
+                refusal(&error),
+                &AhrLengthError::OverLimit {
+                    field,
+                    stated,
+                    limit: MAX_STATED_LEN,
+                }
+            );
+            // Only the fixed fields were read; algorithm, hash and bytes stay.
+            let fixed = REC_HEADER_WIRE_LEN + 1 + 2 + 1 + 8 + 8;
+            assert_eq!(input.position() as usize, fixed, "{field}");
+        }
+    }
+
+    /// A snapshot index stating more entries than follow is `CountPastInput`
+    /// (`UnexpectedEof`), whatever the count, naming how many there were.
+    #[test]
+    fn snapshot_index_count_past_input_is_refused() {
+        let entry = SnapshotIndexEntry {
+            hash: "abc".to_string(),
+            block_offset: 9,
+            record_index: 1,
+        };
+        let index = RecSnapshotIndex::new(1, vec![entry.clone(), entry]);
+        let mut bytes = Vec::new();
+        index.write_to(&mut bytes).unwrap();
+        for count in [3u32, u32::MAX] {
+            bytes[REC_HEADER_WIRE_LEN..REC_HEADER_WIRE_LEN + 4]
+                .copy_from_slice(&count.to_le_bytes());
+            let error = Record::parse_from_bytes(&bytes).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "{count}");
+            assert_eq!(
+                refusal(&error),
+                &AhrLengthError::CountPastInput {
+                    field: "SNAPSHOT_INDEX count",
+                    stated: u64::from(count),
+                    found: 2,
+                }
+            );
+        }
+    }
+
+    /// A stated count reserves room for at most `FIRST_ITEMS` items, and for
+    /// no more than the input could hold; the list then grows as items come.
+    #[test]
+    fn counted_lists_reserve_what_the_input_can_back() {
+        let list: Vec<u64> = counted_list("f", u64::MAX, None, 12).unwrap();
+        assert!(list.capacity() >= FIRST_ITEMS, "{}", list.capacity());
+        assert!(list.capacity() < 2 * FIRST_ITEMS, "{}", list.capacity());
+        let list: Vec<u64> = counted_list("f", u64::MAX, Some(120), 12).unwrap();
+        assert!(
+            (10..FIRST_ITEMS).contains(&list.capacity()),
+            "{}",
+            list.capacity()
+        );
+        let list: Vec<u64> = counted_list("f", 3, Some(1 << 20), 12).unwrap();
+        assert!(
+            (3..FIRST_ITEMS).contains(&list.capacity()),
+            "{}",
+            list.capacity()
+        );
+
+        let mut list: Vec<u64> = counted_list("f", 5000, Some(0), 12).unwrap();
+        for item in 0..5000u64 {
+            push_counted(&mut list, item, "f", 5000).unwrap();
+        }
+        assert_eq!(list, (0..5000u64).collect::<Vec<_>>());
     }
 }

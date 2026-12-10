@@ -6,7 +6,10 @@
 // Reads compressed AHR blocks, decompresses them, and yields individual records
 // for replay or analysis.
 
-use crate::format::{AHR_VERSION, AhrBlockHeader, REC_AGENT_EVENT, RecHeader, Record};
+use crate::format::{
+    AHR_VERSION, AhrBlockHeader, REC_AGENT_EVENT, REC_HEADER_WIRE_LEN, RecHeader, Record,
+    counted_list, decompress_stated, push_counted, read_stated,
+};
 use byteorder::{ByteOrder, LittleEndian};
 // use byteorder::{LittleEndian, ReadBytesExt}; // Unused
 use std::fs::File;
@@ -71,10 +74,7 @@ impl<R: Read> AhrReader<R> {
         loop {
             match self.read_block_header() {
                 Ok(header) => {
-                    let mut compressed = vec![0u8; header.compressed_len as usize];
-                    self.file.read_exact(&mut compressed)?;
-                    let decompressed =
-                        self.decompress_block(&compressed, header.uncompressed_len as usize)?;
+                    let decompressed = self.read_block_payload(&header)?;
                     let mut offset = 0;
                     while offset < decompressed.len() {
                         let (record, consumed) = Record::parse_from_bytes(&decompressed[offset..])?;
@@ -104,10 +104,7 @@ impl<R: Read> AhrReader<R> {
         loop {
             match self.read_block_header() {
                 Ok(header) => {
-                    let mut compressed = vec![0u8; header.compressed_len as usize];
-                    self.file.read_exact(&mut compressed)?;
-                    let decompressed =
-                        self.decompress_block(&compressed, header.uncompressed_len as usize)?;
+                    let decompressed = self.read_block_payload(&header)?;
                     count += self.visit_agent_event_records_in_block(&decompressed, &mut visit)?;
                 }
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
@@ -140,16 +137,22 @@ impl<R: Read> AhrReader<R> {
 
     /// Read all events from a block given its header
     fn read_block_events(&mut self, header: &AhrBlockHeader) -> io::Result<Vec<AhrEvent>> {
-        // Read the compressed payload
-        let mut compressed_data = vec![0u8; header.compressed_len as usize];
-        self.file.read_exact(&mut compressed_data)?;
-
-        // Decompress the data
-        let decompressed =
-            self.decompress_block(&compressed_data, header.uncompressed_len as usize)?;
-
-        // Parse records from decompressed data
+        let decompressed = self.read_block_payload(header)?;
         self.parse_records(&decompressed)
+    }
+
+    /// The Records Segment of the block whose `header` was just read: its
+    /// payload read and decoded within the lengths the header states. Memory
+    /// follows the bytes the file holds and the decoder produces, not the
+    /// header ([`read_stated`], [`decompress_stated`]): a header the file
+    /// does not back is an error, never an allocation of what it states.
+    fn read_block_payload(&mut self, header: &AhrBlockHeader) -> io::Result<Vec<u8>> {
+        let compressed = read_stated(
+            &mut self.file,
+            "block compressed_len",
+            u64::from(header.compressed_len),
+        )?;
+        self.decompress_block(&compressed, header.uncompressed_len)
     }
 
     fn visit_agent_event_records_in_block(
@@ -216,31 +219,16 @@ impl<R: Read> AhrReader<R> {
         Ok(count)
     }
 
-    /// Decompress a block's data
-    fn decompress_block(&self, compressed: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
+    /// Decode a block's payload to the `uncompressed_len` bytes its header
+    /// states, and no further ([`decompress_stated`]).
+    fn decompress_block(&self, compressed: &[u8], uncompressed_len: u32) -> io::Result<Vec<u8>> {
         #[cfg(test)]
         DECOMPRESSED_BLOCKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // use std::io::Write; // Unused
-        let mut decompressed = Vec::with_capacity(expected_len);
-
-        // Create Brotli decoder
-        let mut decoder = brotli::Decompressor::new(compressed, 4096);
-
-        // Read all decompressed data
-        io::copy(&mut decoder, &mut decompressed)?;
-
-        if decompressed.len() != expected_len {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "Decompressed size mismatch: expected {}, got {}",
-                    expected_len,
-                    decompressed.len()
-                ),
-            ));
-        }
-
-        Ok(decompressed)
+        decompress_stated(
+            compressed,
+            "block uncompressed_len",
+            u64::from(uncompressed_len),
+        )
     }
 
     /// Parse records from decompressed block data
@@ -579,13 +567,22 @@ impl<R: Read + Seek> AhrReader<R> {
     /// this stream. Fails when the block does not hold the number of records
     /// its header states.
     pub fn read_block_records(&mut self, block: &AhrBlockSpan) -> io::Result<Vec<Record>> {
+        const FIELD: &str = "block record_count";
         let payload = block.end - u64::from(block.compressed_len);
         self.file.seek(SeekFrom::Start(payload))?;
-        let mut compressed = vec![0u8; block.compressed_len as usize];
-        self.file.read_exact(&mut compressed)?;
-        let decompressed = self.decompress_block(&compressed, block.uncompressed_len as usize)?;
+        let compressed = read_stated(
+            &mut self.file,
+            "block compressed_len",
+            u64::from(block.compressed_len),
+        )?;
+        let decompressed = self.decompress_block(&compressed, block.uncompressed_len)?;
         drop(compressed);
-        let mut records = Vec::with_capacity(block.record_count as usize);
+        // The header's count reserves no more than the decoded bytes could
+        // hold (no record is shorter than its header); the list grows as the
+        // records parse, and a count they do not meet is refused below.
+        let stated = u64::from(block.record_count);
+        let mut records =
+            counted_list(FIELD, stated, Some(decompressed.len()), REC_HEADER_WIRE_LEN)?;
         let mut offset = 0;
         while offset < decompressed.len() {
             let (record, consumed) = Record::parse_from_bytes(&decompressed[offset..])?;
@@ -596,7 +593,7 @@ impl<R: Read + Seek> AhrReader<R> {
                 ));
             }
             offset += consumed;
-            records.push(record);
+            push_counted(&mut records, record, FIELD, stated)?;
         }
         if records.len() != block.record_count as usize {
             return Err(io::Error::new(

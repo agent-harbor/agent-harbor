@@ -9,7 +9,10 @@
 
 use crate::{
     AhrBlockHeader, AhrWriter, Record, SnapshotIndexEntry, WriterConfig,
-    format::{RecSnapshotBlob, RecSnapshotIndex, RecSnapshotManifest},
+    format::{
+        RecSnapshotBlob, RecSnapshotIndex, RecSnapshotManifest, decompress_stated, push_counted,
+        read_stated,
+    },
     now_ns,
 };
 use ah_rest_api_contract::AgentHarborFsManifestResponse;
@@ -339,43 +342,54 @@ impl AhrSnapshotPayloadReader {
     }
 }
 
+/// The records of the block whose `header` was just read from `reader`. The
+/// payload is read and decoded within the lengths the header states, with
+/// memory following the bytes that arrive and the decoder produces
+/// (`format::read_stated`, `format::decompress_stated`), never the header.
 fn read_block_records<R: Read>(reader: &mut R, header: &AhrBlockHeader) -> io::Result<Vec<Record>> {
-    let mut compressed = vec![0u8; header.compressed_len as usize];
-    reader.read_exact(&mut compressed)?;
-    let mut decompressed = Vec::with_capacity(header.uncompressed_len as usize);
-    let mut decoder = brotli::Decompressor::new(&compressed[..], 4096);
-    io::copy(&mut decoder, &mut decompressed)?;
-    if decompressed.len() != header.uncompressed_len as usize {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "decompressed size mismatch: expected {}, got {}",
-                header.uncompressed_len,
-                decompressed.len()
-            ),
-        ));
-    }
+    let compressed = read_stated(
+        reader,
+        "block compressed_len",
+        u64::from(header.compressed_len),
+    )?;
+    let decompressed = decompress_stated(
+        &compressed,
+        "block uncompressed_len",
+        u64::from(header.uncompressed_len),
+    )?;
+    drop(compressed);
 
     let mut records = Vec::new();
     let mut offset = 0usize;
     while offset < decompressed.len() {
         let (record, consumed) = Record::parse_from_bytes(&decompressed[offset..])?;
         offset += consumed;
-        records.push(record);
+        push_counted(
+            &mut records,
+            record,
+            "block record_count",
+            u64::from(header.record_count),
+        )?;
     }
     Ok(records)
 }
 
-fn decompress_blob(bytes: &[u8], expected_len: usize) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(expected_len);
-    let mut decoder = brotli::Decompressor::new(bytes, 4096);
-    io::copy(&mut decoder, &mut out).context("failed to decompress snapshot blob payload")?;
-    Ok(out)
-}
-
 fn decode_blob_record(record: RecSnapshotBlob) -> Result<SnapshotBlobPayload> {
     let bytes = if record.compressed {
-        decompress_blob(&record.bytes, record.uncompressed_size as usize)?
+        // Decoded to the `uncompressed_size` the record states and no
+        // further: a payload that decodes to more is refused once it passes
+        // that, not after it decoded in full.
+        decompress_stated(
+            &record.bytes,
+            "SNAPSHOT_BLOB uncompressed_size",
+            record.uncompressed_size,
+        )
+        .with_context(|| {
+            format!(
+                "failed to decompress snapshot blob '{}' payload",
+                record.hash
+            )
+        })?
     } else {
         record.bytes
     };

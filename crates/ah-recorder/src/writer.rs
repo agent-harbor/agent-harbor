@@ -6,7 +6,9 @@
 // Accumulates records in memory and flushes them as compressed blocks
 // when size or time thresholds are exceeded.
 
-use crate::format::{AhrBlockHeader, BLOCK_HEADER_SIZE, Record};
+use crate::format::{
+    AhrBlockHeader, AhrLengthError, BLOCK_HEADER_SIZE, Record, decompress_stated, read_stated,
+};
 use crate::tail_hint::{TailHint, file_identity, tail_hint_path};
 use anyhow::{Context, Result};
 use brotli::enc::BrotliEncoderParams;
@@ -763,22 +765,44 @@ fn scan_block(file: &mut File, position: u64, file_len: u64) -> Result<BlockScan
         extent_end: payload_end,
     };
 
-    let mut compressed = vec![0u8; header.compressed_len as usize];
-    file.read_exact(&mut compressed).context("Failed to read AHR block payload")?;
-    let mut decompressed = Vec::with_capacity(header.uncompressed_len as usize);
-    let mut decoder = brotli::Decompressor::new(&compressed[..], 4096);
-    if let Err(err) = decoder.read_to_end(&mut decompressed) {
-        return Ok(damaged(anyhow::Error::new(err).context(format!(
-            "Failed to decompress AHR block at offset {position}"
-        ))));
-    }
-    if decompressed.len() != header.uncompressed_len as usize {
-        return Ok(damaged(anyhow::anyhow!(
-            "AHR block at offset {position} has {} decompressed bytes, expected {}",
-            decompressed.len(),
-            header.uncompressed_len
-        )));
-    }
+    // The payload lies within the file (checked above), so reading it costs
+    // what the file holds. A length over the format's limit (`MAX_STATED_LEN`)
+    // is not a crash's damage, which leaves the lengths the writer computed
+    // with zeros after them, so it never lets `recover_append_tail` cut the
+    // block away: like a failed read, it stops the reopen and leaves the file
+    // as it is.
+    let compressed = read_stated(
+        &mut *file,
+        "block compressed_len",
+        u64::from(header.compressed_len),
+    )
+    .with_context(|| format!("Failed to read AHR block payload at offset {position}"))?;
+    // Decoded to the `uncompressed_len` the header states and no further. A
+    // payload that decodes to more or to less, or not at all, is the block's
+    // damage; a length over the limit, or memory the host could not give,
+    // stops the reopen as above.
+    let decompressed = match decompress_stated(
+        &compressed,
+        "block uncompressed_len",
+        u64::from(header.uncompressed_len),
+    ) {
+        Ok(decompressed) => decompressed,
+        Err(err)
+            if matches!(
+                AhrLengthError::of(&err),
+                Some(AhrLengthError::OverLimit { .. } | AhrLengthError::AllocationFailed { .. })
+            ) =>
+        {
+            return Err(anyhow::Error::new(err).context(format!(
+                "Failed to decompress AHR block at offset {position}"
+            )));
+        }
+        Err(err) => {
+            return Ok(damaged(anyhow::Error::new(err).context(format!(
+                "Failed to decompress AHR block at offset {position}"
+            ))));
+        }
+    };
 
     let mut cursor = 0usize;
     let mut record_count = 0u32;
