@@ -990,6 +990,16 @@ dev-env-tools:
 check-snapshot-daemon-units:
     "{{root-dir}}/scripts/check-snapshot-daemon-units.sh"
 
+# The IMDS firewall on every Linux session image definition (AWS AMI, Ubuntu
+# OCI image, NSP10 VM, the launcher's plain-base guest, NixOS image): the
+# script installed, the firewall tool found by command lookup, root exempt,
+# and the enrollment agent bound to the guard and verifying it before it
+# starts. Then the mutations the contract must reject. Static: builds and
+# boots nothing (specs/Cloud-VM-Bootstrap-Wire.md §6).
+check-session-image-imds-firewall:
+    timeout 300 python3 -I "{{root-dir}}/scripts/check_session_image_imds_firewall.py"
+    timeout 300 python3 -I "{{root-dir}}/scripts/check_session_image_imds_firewall_mutations.py"
+
 # The macOS per-user daemon handoff is a LaunchAgent, not a root activation
 # call: evaluates the nix-darwin modules with the locked nix-darwin
 # (specs/Packaging.md "Activation Procedure").
