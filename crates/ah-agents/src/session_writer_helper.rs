@@ -55,7 +55,7 @@ use std::time::{Duration, Instant};
 
 use ah_core::{
     AgentSessionWriter, AgentType, ObservedEventTimeline, Result as AhResult, SessionFileContent,
-    SessionMetadata,
+    SessionFileIdentity, SessionMetadata,
 };
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -196,7 +196,8 @@ pub enum WriterHelperRequest {
         /// The timeline the caller passed.
         timeline: ObservedEventTimeline,
     },
-    /// [`AgentSessionWriter::inject_message`].
+    /// [`AgentSessionWriter::inject_message`], or
+    /// [`AgentSessionWriter::inject_message_for`] when `session` is given.
     Inject {
         /// The writer's agent.
         agent: AgentType,
@@ -204,7 +205,37 @@ pub enum WriterHelperRequest {
         content: WireContent,
         /// The user message to append.
         message: String,
+        /// The session the appended turn names, when the caller gave one.
+        /// Absent from the request otherwise, so a request without it is
+        /// the one a helper that predates it reads.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<WireSessionIdentity>,
     },
+}
+
+/// A [`SessionFileIdentity`] on the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireSessionIdentity {
+    /// [`SessionFileIdentity::session_id`].
+    pub session_id: String,
+    /// [`SessionFileIdentity::cwd`].
+    pub cwd: PathBuf,
+}
+
+impl WireSessionIdentity {
+    /// `session` for the wire.
+    pub fn of(session: SessionFileIdentity<'_>) -> Self {
+        Self {
+            session_id: session.session_id.to_string(),
+            cwd: session.cwd.to_path_buf(),
+        }
+    }
+
+    /// The identity this describes.
+    pub fn identity(&self) -> SessionFileIdentity<'_> {
+        SessionFileIdentity::new(&self.session_id, &self.cwd)
+    }
 }
 
 /// The helper's answer.
@@ -257,9 +288,16 @@ pub fn serve(request: WriterHelperRequest) -> WriterHelperResponse {
             agent,
             content,
             message,
+            session,
         } => in_process_writer(&agent).and_then(|writer| {
             let mut content = content.into_content()?;
-            writer.inject_message(&mut content, &message).map_err(writer_error_message)?;
+            match &session {
+                Some(session) => {
+                    writer.inject_message_for(&mut content, &message, session.identity())
+                }
+                None => writer.inject_message(&mut content, &message),
+            }
+            .map_err(writer_error_message)?;
             Ok(content)
         }),
     };
@@ -408,6 +446,26 @@ impl HelperProcessSessionWriter {
     pub fn new(inner: Arc<dyn AgentSessionWriter>, helper: SessionWriterHelper) -> Self {
         Self { inner, helper }
     }
+
+    /// Append the user turn `message` in the helper, naming `session` when
+    /// it is given ([`AgentSessionWriter::inject_message_for`]).
+    fn inject_in_helper(
+        &self,
+        session_content: &mut SessionFileContent,
+        message: &str,
+        session: Option<SessionFileIdentity<'_>>,
+    ) -> AhResult<()> {
+        *session_content = run_in_helper(
+            &self.helper,
+            &WriterHelperRequest::Inject {
+                agent: self.inner.agent_type(),
+                content: WireContent::of(session_content),
+                message: message.to_string(),
+                session: session.map(WireSessionIdentity::of),
+            },
+        )?;
+        Ok(())
+    }
 }
 
 impl AgentSessionWriter for HelperProcessSessionWriter {
@@ -447,15 +505,16 @@ impl AgentSessionWriter for HelperProcessSessionWriter {
         session_content: &mut SessionFileContent,
         message: &str,
     ) -> AhResult<()> {
-        *session_content = run_in_helper(
-            &self.helper,
-            &WriterHelperRequest::Inject {
-                agent: self.inner.agent_type(),
-                content: WireContent::of(session_content),
-                message: message.to_string(),
-            },
-        )?;
-        Ok(())
+        self.inject_in_helper(session_content, message, None)
+    }
+
+    fn inject_message_for(
+        &self,
+        session_content: &mut SessionFileContent,
+        message: &str,
+        session: SessionFileIdentity<'_>,
+    ) -> AhResult<()> {
+        self.inject_in_helper(session_content, message, Some(session))
     }
 
     fn file_extension(&self) -> &'static str {
@@ -503,6 +562,7 @@ mod tests {
                 SQLITE_MIME_TYPE,
             )),
             message: "hi".to_string(),
+            session: None,
         });
         let in_process = GooseSessionWriter::new()
             .inject_message(
@@ -547,7 +607,59 @@ mod tests {
                 SQLITE_MIME_TYPE,
             )),
             message: "hi".to_string(),
+            session: None,
         });
         assert!(matches!(response, WriterHelperResponse::Error(_)));
+    }
+
+    /// A turn injected for a session in the helper names that session, as
+    /// in-process (`inject_message_for`), and a request without one is the
+    /// request a helper that predates the field reads.
+    #[test]
+    fn the_helper_injects_for_the_session_it_is_given() {
+        let timeline = {
+            let metadata = SessionMetadata::new(
+                "20260101_1".to_string(),
+                PathBuf::from("/home/user/project"),
+            );
+            ObservedEventTimeline::new(AgentType::Goose, metadata)
+        };
+        let content = GooseSessionWriter::new()
+            .generate_session_file(&timeline, 0, &timeline.session)
+            .expect("generate");
+        let session = SessionFileIdentity::new("20261210_1234567890", Path::new("/srv/fork"));
+        let request = WriterHelperRequest::Inject {
+            agent: AgentType::Goose,
+            content: WireContent::of(&content),
+            message: "hi".to_string(),
+            session: Some(WireSessionIdentity::of(session)),
+        };
+        let request: WriterHelperRequest =
+            serde_json::from_str(&serde_json::to_string(&request).expect("serialize"))
+                .expect("round trip");
+        let mut in_process = content.clone();
+        GooseSessionWriter::new()
+            .inject_message_for(&mut in_process, "hi", session)
+            .expect("inject in process");
+        match serve(request) {
+            WriterHelperResponse::Content(wire) => {
+                let injected = wire.into_content().expect("content");
+                assert_eq!(
+                    injected.native_session_id.as_deref(),
+                    Some("20261210_1234567890")
+                );
+                assert_eq!(injected.native_session_id, in_process.native_session_id);
+            }
+            other => panic!("expected content, got {other:?}"),
+        }
+
+        let without = serde_json::to_value(WriterHelperRequest::Inject {
+            agent: AgentType::Goose,
+            content: WireContent::of(&content),
+            message: "hi".to_string(),
+            session: None,
+        })
+        .expect("serialize");
+        assert!(without.get("session").is_none(), "{without}");
     }
 }

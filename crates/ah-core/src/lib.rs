@@ -255,7 +255,7 @@ pub use event_matching::{
 /// This module provides the trait and types for generating, trimming, and modifying
 /// session files from observed event timelines. Each agent type has its own session
 /// file format.
-pub use session_writer::{AgentSessionWriter, SessionFileContent};
+pub use session_writer::{AgentSessionWriter, SessionFileContent, SessionFileIdentity};
 
 /// Shim event adapter for converting command trace protocol events to ObservedEvents.
 ///

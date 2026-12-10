@@ -1,7 +1,7 @@
 #+TITLE: The forking spec appends every injected message as a user turn; Agent-Time-Travel makes the last one the launch prompt
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved -- =fork_session_in_place= injects all but the last queued turn and returns the last as =pending_turn=, as =fork_session= does; step 4 of the forking spec says the same, citing Agent-Time-Travel.md (=split_queued_turns= in crates/ah-core/src/session_forker.rs)
   :recorded: 2026-12-10
   :observed_in: agent-harbor agents 0abed1535a29 (read, not run)
   :area: =specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md= (§ Event Collection Strategies, reconstruction step 4); =specs/Agent-Time-Travel.md= (trimmed-session relaunch); =SessionForker::fork_session_in_place= / =fork_session= in =crates/ah-core/src/session_forker.rs=
@@ -49,3 +49,20 @@
 
   - =2026-12-10-claude-inject-message-on-an-empty-prefix-names-a-random-session-and-cwd-dot.org=
   - Audit ledger =Measurements/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+
+* Resolution (2026-12-10)
+
+  Both fork paths split the queued turns with =split_queued_turns=: for an
+  agent that is resumed, every turn but the last is injected and the last is
+  =AgentLaunchConfig::pending_turn=; an agent restored by replay takes them
+  all from the replay. =fork_session_in_place= also launches fresh
+  (=resume_mode= false) when it forks before the first event with no
+  earlier turn, as the snapshot path does. Step 4 of § Complete Fork
+  Operation in =specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md=
+  now states the same rule, citing
+  [[file:../specs/Agent-Time-Travel.md][Agent-Time-Travel.md]] § Restarting the agent from a SessionMoment.
+
+  Tests: =an_in_place_fork_launches_with_its_queued_turn_as_the_prompt=,
+  =an_in_place_fork_injects_every_queued_turn_but_the_last= and
+  =an_in_place_fork_before_the_first_event_with_one_turn_launches_fresh= in
+  =crates/ah-core/src/session_forker.rs=.

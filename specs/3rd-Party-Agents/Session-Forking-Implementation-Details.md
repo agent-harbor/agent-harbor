@@ -546,12 +546,21 @@ runs in this order:
    for an in-place fork). Everything the writer emits names the fork, never
    the parent.
 4. Write the native session file up to the fork point with the writer of
-   the agent, and append each injected message as its own user turn. The
-   file is new: its id is fresh, and it is never written over an existing
-   session file, the parent's included. A writer that cannot reproduce from
-   the timeline what the agent needs (its instructions, the message roles,
-   the tool-call ids) refuses the fork rather than writing an
-   approximation.
+   the agent, and append each injected message but the last as its own user
+   turn. The last is the prompt the resumed agent is launched with
+   (`AgentLaunchConfig::pending_turn`), not a turn in the file: a resumed
+   agent does not act on a trailing user turn in its session, and a turn
+   both in the file and in the prompt would be taken twice
+   ([Agent-Time-Travel.md § Restarting the agent from a SessionMoment](../Agent-Time-Travel.md#restarting-the-agent-from-a-sessionmoment)).
+   The rule is the same in place and from a snapshot. A fork before the
+   first event with a single injected message has no conversation to
+   resume, so the agent is launched fresh with that message as its prompt.
+   An agent restored by prompt replay takes every injected message from the
+   replay instead. The file is new: its id is fresh, and it is never written
+   over an existing session file, the parent's included. A writer that
+   cannot reproduce from the timeline what the agent needs (its
+   instructions, the message roles, the tool-call ids) refuses the fork
+   rather than writing an approximation.
 5. Return the launch configuration that resumes the agent over that file.
 
 ## Handling Asynchronous Session File Writes

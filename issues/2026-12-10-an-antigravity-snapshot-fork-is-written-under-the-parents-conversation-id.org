@@ -1,7 +1,7 @@
 #+TITLE: An AntiGravity snapshot fork is written under the parent's conversation id, and over any file already there
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved -- an AntiGravity fork gets a fresh v4 conversation id, and a snapshot fork writes a session file named by its id with =create_new= (crates/ah-core/src/session_forker.rs: fork_session_metadata, write_new_session_file)
   :recorded: 2026-12-10
   :observed_in: agent-harbor agents 0abed1535a29 (read, not run)
   :area: =specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md= (§ Event Collection Strategies, reconstruction steps 3-4); =fork_session_metadata= and =SessionForker::fork_session= in =crates/ah-core/src/session_forker.rs=
@@ -45,3 +45,28 @@
 * Related
 
   - Audit ledger =Measurements/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+
+* Resolution (2026-12-10)
+
+  =fork_session_metadata= gives =AgentType::AntiGravity= a fresh v4
+  conversation id, as it gives Claude Code, Gemini and Qwen theirs, so the
+  writer's metadata and the transcript path
+  (=brain/<fork id>/.system_generated/logs/transcript_full.jsonl=) name the
+  fork. The snapshot path writes the session file of every agent whose file
+  is named by the fork's fresh id (Claude Code, Codex, Gemini, Qwen, Grok,
+  AntiGravity) with =write_new_session_file= (=create_new=): a file already
+  there is an =AlreadyExists= error and is left untouched; the in-place path
+  uses the same helper.
+
+  goose and opencode (one database with a fixed name), the mock agent and
+  unknown agents (a fixed =forked.jsonl=) still replace the copy in the
+  branched workspace (=fork_file_is_named_by_its_id=): a workspace branched
+  from an earlier fork's (a dormant session resumed again, a branch of a
+  branch) holds that copy, which the launcher carried into the agent's home
+  without removing it, and refusing would fail those resumes. Whether those
+  stores should get per-fork names, or the seeds be removed from the
+  workspace once carried, is open.
+
+  Tests: =an_antigravity_snapshot_fork_is_a_new_conversation_beside_the_parents=
+  and =a_snapshot_fork_never_writes_over_an_existing_session_file= in
+  =crates/ah-core/src/session_forker.rs=.

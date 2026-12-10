@@ -228,6 +228,36 @@ impl SessionFileContent {
     }
 }
 
+/// The session a session file belongs to: the ID it is stored and resumed
+/// under, and the working directory the session runs in.
+///
+/// [`AgentSessionWriter::inject_message_for`] receives it from the forker,
+/// which allocated both for the fork it is writing.
+///
+/// # Example
+///
+/// ```rust
+/// use ah_core::SessionFileIdentity;
+/// use std::path::Path;
+///
+/// let session = SessionFileIdentity::new("3f2c9a1e-5b7d-4e8f-9a0b-1c2d3e4f5a6b", Path::new("/work"));
+/// assert_eq!(session.cwd, Path::new("/work"));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionFileIdentity<'a> {
+    /// The session ID, in the agent's native format.
+    pub session_id: &'a str,
+    /// The directory the session runs in.
+    pub cwd: &'a Path,
+}
+
+impl<'a> SessionFileIdentity<'a> {
+    /// The identity of the session `session_id` running in `cwd`.
+    pub fn new(session_id: &'a str, cwd: &'a Path) -> Self {
+        Self { session_id, cwd }
+    }
+}
+
 /// Trait for generating agent session files from observed event timelines.
 ///
 /// Implementations of this trait handle the format-specific serialization of
@@ -246,7 +276,9 @@ impl SessionFileContent {
 /// 1. Study the agent's session file format (usually documented or reverse-engineered)
 /// 2. Implement `generate_session_file` to serialize the timeline into that format
 /// 3. Implement `trim_session_file` to truncate existing files at event boundaries
-/// 4. Implement `inject_message` to append user messages for continuation
+/// 4. Implement `inject_message` to append user messages for continuation, and
+///    override `inject_message_for` when the injected turn names the session
+///    or its working directory
 /// 5. Define appropriate `file_extension` and `storage_pattern`
 ///
 /// # Example
@@ -347,6 +379,36 @@ pub trait AgentSessionWriter: Send + Sync {
     /// This method updates the checksum in `session_content` after modification.
     fn inject_message(&self, session_content: &mut SessionFileContent, message: &str)
     -> Result<()>;
+
+    /// Inject a user message, as [`Self::inject_message`] does, into the
+    /// session `session` names: the session ID the file is stored and resumed
+    /// under, and the directory the session runs in.
+    ///
+    /// The forker allocates both before it writes a fork, and injects through
+    /// this method, so a turn injected into content with no entries to take
+    /// them from (a fork at the first event) still names the fork's session
+    /// and directory rather than an invented ID or `.`
+    /// (`specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md`,
+    /// § Complete Fork Operation, steps 3 and 4).
+    ///
+    /// A writer whose format names a session or a working directory in what
+    /// the injection writes (a field of the injected turn, or a header the
+    /// injection rewrites) overrides this and takes them from `session`. The
+    /// default ignores `session` and calls [`Self::inject_message`], which is
+    /// right for a format whose injected turn names neither.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::inject_message`].
+    fn inject_message_for(
+        &self,
+        session_content: &mut SessionFileContent,
+        message: &str,
+        session: SessionFileIdentity<'_>,
+    ) -> Result<()> {
+        let _ = session;
+        self.inject_message(session_content, message)
+    }
 
     /// Get the file extension for this agent's session files.
     ///

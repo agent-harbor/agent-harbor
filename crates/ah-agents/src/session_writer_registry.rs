@@ -1195,4 +1195,137 @@ mod tests {
         // Both handlings are exercised.
         assert!(!closed.is_empty(), "no writer closes a dangling call");
     }
+
+    /// A forker with the production Claude Code writer, stamping a fixed
+    /// installed version so no `claude` is probed, branching every snapshot
+    /// into `workspace`.
+    fn claude_forker(workspace: &Path) -> SessionForker {
+        let mut forker = SessionForker::new(Arc::new(RegistryTestProvider {
+            workspace: workspace.to_path_buf(),
+        }));
+        forker.register_writer(
+            AgentType::ClaudeCode,
+            Arc::new(ClaudeCodeSessionWriter::for_forks_with_installed_version(
+                || Ok("2.1.300".to_string()),
+            )),
+        );
+        forker
+    }
+
+    /// The user entry of the turn `text` in a Claude Code session.
+    fn claude_user_turn<'a>(
+        entries: &'a [serde_json::Value],
+        text: &str,
+    ) -> Option<&'a serde_json::Value> {
+        entries
+            .iter()
+            .find(|entry| entry["type"] == "user" && entry["message"]["content"] == text)
+    }
+
+    fn registry_snapshot() -> SnapshotRef {
+        SnapshotRef {
+            id: "snap".to_string(),
+            label: None,
+            provider: SnapshotProviderKind::AgentHarborFs,
+            meta: HashMap::new(),
+        }
+    }
+
+    /// Issue `2026-12-10-claude-inject-message-on-an-empty-prefix-names-a-random-session-and-cwd-dot`,
+    /// with the production Claude Code writer: a fork cut before the first
+    /// event writes its earlier queued turn under the fork's own session ID
+    /// and working directory ("every entry carries the session id and working
+    /// directory of the session being written",
+    /// `Session-Forking-Implementation-Details.md`), never a random ID and
+    /// `"."`, in place and from a snapshot alike.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_claude_fork_at_the_first_event_names_itself_in_the_turn_it_injects() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let workspace = temp.path().join("fork-workspace");
+        let working_dir = temp.path().join("parent-work");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        std::fs::create_dir_all(&working_dir).expect("working directory");
+        let forker = claude_forker(&workspace);
+        let timeline = claude_timeline(&working_dir, Some("2.1.42"));
+        let queued = ["hi".to_string(), "next".to_string()];
+
+        let fork = forker
+            .fork_session_in_place(
+                &timeline,
+                0,
+                &queued,
+                AgentType::ClaudeCode,
+                &ah_core::InPlaceForkTarget {
+                    working_dir: working_dir.clone(),
+                    agent_home: temp.path().join("parent-home"),
+                },
+            )
+            .expect("in-place fork");
+        let entries = jsonl(&std::fs::read(&fork.session_file_path).expect("read the fork"));
+        let turn = claude_user_turn(&entries, "hi")
+            .unwrap_or_else(|| panic!("the earlier turn is written: {entries:?}"));
+        assert_eq!(turn["sessionId"], fork.fork_session_id.as_str(), "{turn}");
+        assert_eq!(turn["cwd"], &*working_dir.to_string_lossy(), "{turn}");
+
+        let forked = forker
+            .fork_session_with_messages(
+                &registry_snapshot(),
+                &timeline,
+                0,
+                &queued,
+                AgentType::ClaudeCode,
+            )
+            .await
+            .expect("snapshot fork");
+        let fork_session_id = forked
+            .launch_config
+            .resume_identifier
+            .clone()
+            .expect("Claude resumes by its ID");
+        let entries = jsonl(&std::fs::read(&forked.session_file_path).expect("read the fork"));
+        let turn = claude_user_turn(&entries, "hi")
+            .unwrap_or_else(|| panic!("the earlier turn is written: {entries:?}"));
+        assert_eq!(turn["sessionId"], fork_session_id.as_str(), "{turn}");
+        assert_eq!(turn["cwd"], &*workspace.to_string_lossy(), "{turn}");
+    }
+
+    /// Control for the test above, with the production Claude Code writer: a
+    /// fork from a snapshot cut after the first event already names itself
+    /// in the turn it injects, as in every entry before it, and the last
+    /// queued turn is the prompt.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_claude_fork_after_the_first_event_names_itself_in_the_turn_it_injects() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let workspace = temp.path().join("fork-workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let forker = claude_forker(&workspace);
+        let timeline = claude_timeline(&workspace, Some("2.1.42"));
+
+        let forked = forker
+            .fork_session_with_messages(
+                &registry_snapshot(),
+                &timeline,
+                timeline.len(),
+                &["hi".to_string(), "next".to_string()],
+                AgentType::ClaudeCode,
+            )
+            .await
+            .expect("snapshot fork");
+        let fork_session_id = forked
+            .launch_config
+            .resume_identifier
+            .clone()
+            .expect("Claude resumes by its ID");
+        let entries = jsonl(&std::fs::read(&forked.session_file_path).expect("read the fork"));
+        assert_eq!(entries.len(), 3, "two forked entries and the earlier turn");
+        for entry in &entries {
+            assert_eq!(entry["sessionId"], fork_session_id.as_str(), "{entry}");
+            assert_eq!(entry["cwd"], &*workspace.to_string_lossy(), "{entry}");
+        }
+        assert!(claude_user_turn(&entries, "hi").is_some(), "{entries:?}");
+        assert!(claude_user_turn(&entries, "next").is_none(), "{entries:?}");
+        assert_eq!(forked.launch_config.pending_turn.as_deref(), Some("next"));
+    }
 }

@@ -71,7 +71,7 @@
 use crate::session_writer_registry::{DanglingCallHandling, WriterLoss};
 use ah_core::{
     AgentSessionWriter, AgentType, ObservedEventKind, ObservedEventTimeline, Result as AhResult,
-    SessionFileContent, SessionMetadata,
+    SessionFileContent, SessionFileIdentity, SessionMetadata,
 };
 use ah_foreign_sqlite::{
     ForeignOpenOptions, ForeignWriteOptions, open_foreign_sqlite, open_foreign_sqlite_read_write,
@@ -396,6 +396,48 @@ impl OpenCodeSessionWriter {
         Self {
             schema_template: Some(template_db_bytes),
         }
+    }
+
+    /// Rebuild the database in `session_content` with the user turn
+    /// `message` appended. Its session names `session` when it is given,
+    /// except a session ID opencode would refuse (one without the `ses`
+    /// prefix, [`identifier::is_session_id`]) or a blank directory, for which
+    /// the stored ones stay; else the stored session.
+    fn append_user_turn(
+        session_content: &mut SessionFileContent,
+        message: &str,
+        session: Option<SessionFileIdentity<'_>>,
+    ) -> AhResult<()> {
+        let mut stored = Self::read_database(&session_content.bytes)?;
+        if let Some(session) = session {
+            let session_id = session.session_id.trim();
+            if identifier::is_session_id(session_id) {
+                stored.session_id = session_id.to_string();
+            }
+            let directory = session.cwd.to_string_lossy();
+            if !directory.is_empty() {
+                stored.directory = directory.into_owned();
+            }
+        }
+        stored.messages.push(OcMessage {
+            role: "user",
+            parts: vec![text_part(message)],
+        });
+
+        let writer = OpenCodeSessionWriter::with_schema_template(session_content.bytes.clone());
+        let bytes = writer.build_database(
+            &stored.session_id,
+            &stored.directory,
+            &stored.version,
+            &stored.provider,
+            &stored.model,
+            0,
+            &stored.messages,
+        )?;
+        session_content.bytes = bytes;
+        session_content.checksum = SessionFileContent::compute_checksum(&session_content.bytes);
+        session_content.native_session_id = Some(stored.session_id);
+        Ok(())
     }
 
     /// Resolve the opencode session id: prefer a caller-provided
@@ -975,26 +1017,20 @@ impl AgentSessionWriter for OpenCodeSessionWriter {
         session_content: &mut SessionFileContent,
         message: &str,
     ) -> AhResult<()> {
-        let mut stored = Self::read_database(&session_content.bytes)?;
-        stored.messages.push(OcMessage {
-            role: "user",
-            parts: vec![text_part(message)],
-        });
+        Self::append_user_turn(session_content, message, None)
+    }
 
-        let writer = OpenCodeSessionWriter::with_schema_template(session_content.bytes.clone());
-        let bytes = writer.build_database(
-            &stored.session_id,
-            &stored.directory,
-            &stored.version,
-            &stored.provider,
-            &stored.model,
-            0,
-            &stored.messages,
-        )?;
-        session_content.bytes = bytes;
-        session_content.checksum = SessionFileContent::compute_checksum(&session_content.bytes);
-        session_content.native_session_id = Some(stored.session_id);
-        Ok(())
+    /// The injection rewrites the database, whose session records its ID and
+    /// directory: it records `session`'s, the fork the forker allocated (the
+    /// `ses_…` ID this writer stored the fork under), rather than the ones it
+    /// read.
+    fn inject_message_for(
+        &self,
+        session_content: &mut SessionFileContent,
+        message: &str,
+        session: SessionFileIdentity<'_>,
+    ) -> AhResult<()> {
+        Self::append_user_turn(session_content, message, Some(session))
     }
 
     fn file_extension(&self) -> &'static str {
@@ -1753,5 +1789,52 @@ mod tests {
         assert_eq!(call.call_type, "function");
         let json = serde_json::to_string(&call).unwrap();
         assert!(json.contains("\"type\":\"function\""));
+    }
+
+    /// The injection rewrites the database, whose session a turn injected for
+    /// a session (`inject_message_for`) makes name that session's `ses_…` ID
+    /// and directory. An ID opencode would refuse is not taken: the stored
+    /// one stays.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn an_injected_turn_names_the_session_it_is_injected_for() {
+        let writer = OpenCodeSessionWriter::new();
+        let timeline = create_test_timeline();
+        let generated = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate");
+        let stored_id =
+            OpenCodeSessionWriter::read_database(&generated.bytes).expect("read").session_id;
+        let fork_id = identifier::new_session_id();
+        assert_ne!(fork_id, stored_id);
+
+        let mut content = generated.clone();
+        writer
+            .inject_message_for(
+                &mut content,
+                "Please continue.",
+                SessionFileIdentity::new(&fork_id, Path::new("/srv/fork")),
+            )
+            .expect("inject");
+        let stored = OpenCodeSessionWriter::read_database(&content.bytes).expect("read");
+        assert_eq!(stored.session_id, fork_id);
+        assert_eq!(stored.directory, "/srv/fork");
+        assert_eq!(content.native_session_id.as_deref(), Some(fork_id.as_str()));
+        assert!(content.verify_checksum());
+
+        let mut content = generated;
+        writer
+            .inject_message_for(
+                &mut content,
+                "Please continue.",
+                SessionFileIdentity::new("not-an-opencode-id", Path::new("/srv/fork")),
+            )
+            .expect("inject");
+        let stored = OpenCodeSessionWriter::read_database(&content.bytes).expect("read");
+        assert_eq!(stored.session_id, stored_id);
+        assert_eq!(
+            content.native_session_id.as_deref(),
+            Some(stored_id.as_str())
+        );
     }
 }

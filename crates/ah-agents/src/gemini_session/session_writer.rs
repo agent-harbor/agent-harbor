@@ -10,7 +10,7 @@
 use crate::session_writer_registry::{DanglingCallHandling, WriterLoss};
 use ah_core::{
     AgentSessionWriter, AgentType, ObservedEventKind, ObservedEventTimeline, Result as AhResult,
-    SessionFileContent, SessionMetadata,
+    SessionFileContent, SessionFileIdentity, SessionMetadata,
 };
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
@@ -333,6 +333,35 @@ impl GeminiSessionWriter {
 
     /// Parse a `ConversationRecord` JSONL back into `(session_id, cwd, messages)`.
     /// Used by [`Self::trim_session_file`] and [`Self::inject_message`].
+    /// Rebuild `session_content` with the user turn `message` appended. The
+    /// header names `session` when it is given (a blank field of it falls
+    /// back to what the header read names), else the session and project the
+    /// header read names.
+    fn append_user_turn(
+        session_content: &mut SessionFileContent,
+        message: &str,
+        session: Option<SessionFileIdentity<'_>>,
+    ) -> AhResult<()> {
+        let (recorded_id, recorded_hash, mut messages) = Self::read_jsonl(&session_content.bytes)?;
+        let session_id = session
+            .map(|session| session.session_id.trim())
+            .filter(|id| !id.is_empty())
+            .map_or(recorded_id, str::to_string);
+        let project_hash = session
+            .map(|session| session.cwd.to_string_lossy().into_owned())
+            .filter(|cwd| !cwd.is_empty())
+            .map_or(recorded_hash, |cwd| Self::project_hash(&cwd));
+        messages.push(GemMessage {
+            role: "user",
+            text: message.to_string(),
+            tool_calls: Vec::new(),
+        });
+        let out = Self::build_jsonl(&session_id, &project_hash, Utc::now(), &messages)?;
+        session_content.bytes = out;
+        session_content.checksum = SessionFileContent::compute_checksum(&session_content.bytes);
+        Ok(())
+    }
+
     fn read_jsonl(bytes: &[u8]) -> AhResult<(String, String, Vec<GemMessage>)> {
         let text = String::from_utf8_lossy(bytes);
         let mut lines = text.lines().filter(|l| !l.trim().is_empty());
@@ -461,16 +490,19 @@ impl AgentSessionWriter for GeminiSessionWriter {
         session_content: &mut SessionFileContent,
         message: &str,
     ) -> AhResult<()> {
-        let (session_id, project_hash, mut messages) = Self::read_jsonl(&session_content.bytes)?;
-        messages.push(GemMessage {
-            role: "user",
-            text: message.to_string(),
-            tool_calls: Vec::new(),
-        });
-        let out = Self::build_jsonl(&session_id, &project_hash, Utc::now(), &messages)?;
-        session_content.bytes = out;
-        session_content.checksum = SessionFileContent::compute_checksum(&session_content.bytes);
-        Ok(())
+        Self::append_user_turn(session_content, message, None)
+    }
+
+    /// The injection rewrites the metadata header, whose `sessionId` and
+    /// `projectHash` (of the cwd) it then takes from `session`, the fork the
+    /// forker allocated, rather than from the header it read.
+    fn inject_message_for(
+        &self,
+        session_content: &mut SessionFileContent,
+        message: &str,
+        session: SessionFileIdentity<'_>,
+    ) -> AhResult<()> {
+        Self::append_user_turn(session_content, message, Some(session))
     }
 
     fn file_extension(&self) -> &'static str {
@@ -878,5 +910,34 @@ mod tests {
             SessionEntryType::ToolUse { tool_name, .. } if tool_name == "read_file"
         ));
         assert!(matches!(&entries[6], SessionEntryType::ToolResult { .. }));
+    }
+
+    /// The injection rewrites the metadata header, which a turn injected for
+    /// a session (`inject_message_for`) makes name that session and the
+    /// project of its cwd.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn an_injected_turn_names_the_session_it_is_injected_for() {
+        let w = GeminiSessionWriter::new();
+        let timeline = create_test_timeline();
+        let fork_id = "4c6e8a0b-2d4f-4b6c-8d0e-1f3a5b7c9d2e";
+        let session = SessionFileIdentity::new(fork_id, Path::new("/srv/fork-workspace"));
+
+        for up_to in [0, timeline.len()] {
+            let mut content =
+                w.generate_session_file(&timeline, up_to, &timeline.session).expect("generate");
+            let before = parse_lines(&content.bytes).len();
+            w.inject_message_for(&mut content, "Please continue.", session).expect("inject");
+            let lines = parse_lines(&content.bytes);
+            assert_eq!(lines.len(), before + 1, "{up_to}");
+            assert_eq!(lines[0]["sessionId"], fork_id, "{up_to}");
+            assert_eq!(
+                lines[0]["projectHash"],
+                GeminiSessionWriter::project_hash("/srv/fork-workspace"),
+                "{up_to}"
+            );
+            assert_eq!(lines.last().unwrap()["content"], "Please continue.");
+            assert!(content.verify_checksum());
+        }
     }
 }

@@ -12,7 +12,7 @@
 use crate::session_writer_registry::{DanglingCallHandling, WriterLoss};
 use ah_core::{
     AgentSessionWriter, AgentType, ObservedEventKind, ObservedEventTimeline, Result as AhResult,
-    SessionFileContent, SessionMetadata,
+    SessionFileContent, SessionFileIdentity, SessionMetadata,
 };
 use chrono::{DateTime, Utc};
 use std::path::{Path, PathBuf};
@@ -319,6 +319,36 @@ impl QwenSessionWriter {
     /// records fold their `functionResponse` back onto the preceding assistant
     /// turn's matching `functionCall`.
     #[allow(clippy::type_complexity)]
+    /// Rebuild `session_content` with the user turn `message` appended. Its
+    /// records name `session` when it is given (a blank field of it falls
+    /// back to what the content names), else the session ID and cwd the
+    /// content's records name.
+    fn append_user_turn(
+        session_content: &mut SessionFileContent,
+        message: &str,
+        session: Option<SessionFileIdentity<'_>>,
+    ) -> AhResult<()> {
+        let (recorded_id, recorded_cwd, version, mut messages) =
+            Self::read_jsonl(&session_content.bytes)?;
+        let session_id = session
+            .map(|session| session.session_id.trim())
+            .filter(|id| !id.is_empty())
+            .map_or(recorded_id, str::to_string);
+        let cwd = session
+            .map(|session| session.cwd.to_string_lossy().into_owned())
+            .filter(|cwd| !cwd.is_empty())
+            .unwrap_or(recorded_cwd);
+        messages.push(QwenMessage {
+            role: "user",
+            text: message.to_string(),
+            tool_calls: Vec::new(),
+        });
+        let out = Self::build_jsonl(&session_id, &cwd, &version, Utc::now(), &messages)?;
+        session_content.bytes = out;
+        session_content.checksum = SessionFileContent::compute_checksum(&session_content.bytes);
+        Ok(())
+    }
+
     fn read_jsonl(bytes: &[u8]) -> AhResult<(String, String, String, Vec<QwenMessage>)> {
         let text = String::from_utf8_lossy(bytes);
         let mut session_id = String::new();
@@ -519,16 +549,20 @@ impl AgentSessionWriter for QwenSessionWriter {
         session_content: &mut SessionFileContent,
         message: &str,
     ) -> AhResult<()> {
-        let (session_id, cwd, version, mut messages) = Self::read_jsonl(&session_content.bytes)?;
-        messages.push(QwenMessage {
-            role: "user",
-            text: message.to_string(),
-            tool_calls: Vec::new(),
-        });
-        let out = Self::build_jsonl(&session_id, &cwd, &version, Utc::now(), &messages)?;
-        session_content.bytes = out;
-        session_content.checksum = SessionFileContent::compute_checksum(&session_content.bytes);
-        Ok(())
+        Self::append_user_turn(session_content, message, None)
+    }
+
+    /// Every record names the session and its cwd, so the rebuilt file names
+    /// `session`, the fork the forker allocated, even when the content has no
+    /// record yet to read them from (a fork at the first event), where
+    /// [`Self::inject_message`] could only write them empty.
+    fn inject_message_for(
+        &self,
+        session_content: &mut SessionFileContent,
+        message: &str,
+        session: SessionFileIdentity<'_>,
+    ) -> AhResult<()> {
+        Self::append_user_turn(session_content, message, Some(session))
     }
 
     fn file_extension(&self) -> &'static str {
@@ -847,5 +881,38 @@ mod tests {
         ));
         assert!(matches!(&entries[4], SessionEntryType::ToolResult { is_error, .. } if !*is_error));
         assert!(matches!(&entries[5], SessionEntryType::ToolResult { .. }));
+    }
+
+    /// Every record names the session and its cwd, and an empty session (a
+    /// fork at the first event) has no record to read them from: a turn
+    /// injected for a session names it (`inject_message_for`), where a plain
+    /// injection could only write them empty.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn an_injected_turn_names_the_session_it_is_injected_for() {
+        let w = QwenSessionWriter::new();
+        let timeline = create_test_timeline();
+        let fork_id = "8b2f4d6a-1c3e-4a5b-9c7d-2e4f6a8b0c1d";
+        let session = SessionFileIdentity::new(fork_id, Path::new("/srv/fork-workspace"));
+
+        let mut content = w.generate_session_file(&timeline, 0, &timeline.session).expect("empty");
+        w.inject_message_for(&mut content, "hi", session).expect("inject");
+        let records = parse_lines(&content.bytes);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["type"], "user");
+        assert_eq!(records[0]["sessionId"], fork_id);
+        assert_eq!(records[0]["cwd"], "/srv/fork-workspace");
+        assert!(content.verify_checksum());
+
+        let mut content = w
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate");
+        w.inject_message_for(&mut content, "Please continue.", session).expect("inject");
+        let records = parse_lines(&content.bytes);
+        assert_eq!(records.last().unwrap()["type"], "user");
+        for record in &records {
+            assert_eq!(record["sessionId"], fork_id, "{record}");
+            assert_eq!(record["cwd"], "/srv/fork-workspace", "{record}");
+        }
     }
 }

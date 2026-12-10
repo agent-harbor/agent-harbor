@@ -7,8 +7,11 @@
 //! from any snapshot point and continue in a new direction. The forking workflow involves:
 //!
 //! 1. **Restoring filesystem state** - Create a writable workspace from a snapshot
-//! 2. **Generating trimmed session file** - Produce a session file up to the fork point
-//! 3. **Injecting user's new message** - Append the user's continuation prompt
+//! 2. **Generating trimmed session file** - Produce a session file up to the fork point,
+//!    under the fork's own fresh session ID
+//! 3. **Injecting the queued messages** - Append each as its own user turn, except
+//!    that an agent which is resumed takes the last one as its launch prompt
+//!    ([`AgentLaunchConfig::pending_turn`]) rather than as a turn in the file
 //! 4. **Preparing launch configuration** - Generate the configuration to resume the agent
 //!
 //! # Architecture
@@ -64,7 +67,7 @@
 
 use crate::AgentType;
 use crate::observed_events::{ObservedEventKind, ObservedEventTimeline};
-use crate::session_writer::{AgentSessionWriter, SessionFileContent};
+use crate::session_writer::{AgentSessionWriter, SessionFileContent, SessionFileIdentity};
 use ah_credentials::config::{DisjointRepoPolicyError, DisjointRepoPolicyKind};
 use ah_domain_types::{AccountLineageReason, SessionAccountAffinity};
 use ah_execution_profiles::ContractError;
@@ -1377,25 +1380,32 @@ impl SessionForker {
         // 4. Inject the queued user turns separately and in durable order. A
         //    resumed agent takes the last one as its launch prompt instead
         //    (`AgentLaunchConfig::pending_turn`), so it is left out of the file.
+        //    Each injected turn names the fork, the ID it is stored under and
+        //    the workspace it runs in, even when no entry before the fork
+        //    point names them.
         let restore_support = agent_restore_support(&agent_type);
-        let (file_turns, pending_turn) = match &restore_support {
-            AgentRestoreSupport::Resume => match injected_messages.split_last() {
-                Some((last, earlier)) => (earlier, Some(last.clone())),
-                None => (injected_messages, None),
-            },
-            AgentRestoreSupport::Stateless { .. } => (injected_messages, None),
-        };
+        let (file_turns, pending_turn) = split_queued_turns(&restore_support, injected_messages);
+        let grok_session_id = (agent_type == AgentType::Grok).then(generate_grok_fork_session_id);
+        let stored_session_id = grok_session_id
+            .clone()
+            .or_else(|| session_content.native_session_id.clone())
+            .unwrap_or_else(|| session_metadata.session_id.clone());
         for message in file_turns {
-            writer.inject_message(&mut session_content, message)?;
+            writer.inject_message_for(
+                &mut session_content,
+                message,
+                SessionFileIdentity::new(&stored_session_id, &workspace.exec_path),
+            )?;
         }
 
         // 5. Write session file to workspace
-        let grok_session_id = (agent_type == AgentType::Grok).then(generate_grok_fork_session_id);
         // Codex finds the rollout by the thread UUID the writer stored.
         let fork_session_id = match agent_type {
             AgentType::Grok => grok_session_id.as_deref(),
             AgentType::Codex => session_content.native_session_id.as_deref(),
-            AgentType::ClaudeCode | AgentType::Qwen => Some(session_metadata.session_id.as_str()),
+            AgentType::ClaudeCode | AgentType::Qwen | AgentType::AntiGravity => {
+                Some(session_metadata.session_id.as_str())
+            }
             _ => None,
         };
         let session_file_path = self.compute_session_path_for_metadata(
@@ -1405,12 +1415,17 @@ impl SessionForker {
             fork_session_id,
         )?;
 
-        // Ensure parent directory exists
-        if let Some(parent) = session_file_path.parent() {
-            std::fs::create_dir_all(parent)?;
+        if fork_file_is_named_by_its_id(&agent_type) {
+            write_new_session_file(&session_file_path, &session_content.bytes)?;
+        } else {
+            // A store with a fixed name, which the workspace already holds
+            // when it was branched from an earlier fork's: the fork replaces
+            // that copy (`fork_file_is_named_by_its_id`).
+            if let Some(parent) = session_file_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&session_file_path, &session_content.bytes)?;
         }
-
-        std::fs::write(&session_file_path, &session_content.bytes)?;
 
         // 6. Prepare launch configuration
         if let Some(fork_session_id) = grok_session_id.as_deref() {
@@ -1551,10 +1566,16 @@ impl SessionForker {
     /// This is the session-file reconstruction mechanism of
     /// `specs/Persistent-Agents.md` (How a fork is made, item 2): the native
     /// session file is regenerated from the observed timeline up to
-    /// `up_to_event_index`, each injected message is appended as its own user
-    /// turn, and the file is written under `target.agent_home` with a **fresh
-    /// session ID**, so the parent's own session is never touched. The
-    /// snapshot provider is not consulted.
+    /// `up_to_event_index`, each injected message but the last is appended as
+    /// its own user turn, and the file is written under `target.agent_home`
+    /// with a **fresh session ID**, so the parent's own session is never
+    /// touched. The snapshot provider is not consulted.
+    ///
+    /// The last injected message is the launch's
+    /// [`AgentLaunchConfig::pending_turn`], as in
+    /// [`Self::fork_session_with_messages`]: a resumed agent does not act on a
+    /// trailing user turn in its session (`specs/Agent-Time-Travel.md`,
+    /// "Restarting the agent from a SessionMoment").
     ///
     /// Only agents whose native store is one file per session ID are
     /// supported (Claude Code, Gemini CLI, Qwen Code). Agents that keep every
@@ -1629,28 +1650,37 @@ impl SessionForker {
             .ok_or_else(|| ForkError::UnsupportedAgent(agent_type.clone()))?;
         let mut session_content =
             writer.generate_session_file(event_timeline, up_to_event_index, &metadata)?;
-        for message in injected_messages {
-            writer.inject_message(&mut session_content, message)?;
+        // As in a fork from a snapshot: every queued turn but the last is
+        // injected, naming the fork, and the last is the prompt the resumed
+        // fork is launched with. Only agents that resume are forked in place
+        // (`in_place_fork_unsupported_reason`).
+        let (file_turns, pending_turn) =
+            split_queued_turns(&AgentRestoreSupport::Resume, injected_messages);
+        for message in file_turns {
+            writer.inject_message_for(
+                &mut session_content,
+                message,
+                SessionFileIdentity::new(&fork_session_id, &target.working_dir),
+            )?;
         }
 
-        if let Some(parent) = session_file_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        // `create_new`: a fresh UUID never collides, and if it somehow did,
-        // failing is better than overwriting another session's history.
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&session_file_path)?;
-        file.write_all(&session_content.bytes)?;
-        file.sync_all()?;
+        // A fresh UUID never collides, and if it somehow did, failing is
+        // better than overwriting another session's history.
+        write_new_session_file(&session_file_path, &session_content.bytes)?;
 
-        let launch_config = AgentLaunchConfig::new_for_fork(
+        let mut launch_config = AgentLaunchConfig::new_for_fork(
             agent_type,
             target.working_dir.clone(),
             session_file_path.clone(),
         )
         .with_resume_identifier(fork_session_id.clone());
+        launch_config.pending_turn = pending_turn;
+        // A fork before the first event with no earlier queued turn has no
+        // conversation to resume, so it is launched fresh with its prompt, as
+        // in `fork_session_with_messages`.
+        if up_to_event_index == 0 && file_turns.is_empty() {
+            launch_config.resume_mode = false;
+        }
 
         Ok(ReconstructedFork {
             account_affinity: None,
@@ -1973,6 +2003,12 @@ impl SessionForker {
 /// session of the agent; `--home-isolation host` is the caller's own). Grok
 /// mints its ID separately ([`generate_grok_fork_session_id`]), and opencode's
 /// writer mints a `ses_…` ID for a blank one.
+///
+/// AntiGravity is restored by replay, but its fork is still a new
+/// conversation: the transcript is filed under
+/// `brain/<conversation id>/`, which under the parent's ID is the parent's
+/// own (agy's conversation IDs are v4 UUIDs,
+/// `docs/research/AntiGravity-Session-File-Format.md`, "On-disk layout").
 fn fork_session_metadata(
     agent_type: &AgentType,
     recorded: &crate::observed_events::SessionMetadata,
@@ -1980,7 +2016,7 @@ fn fork_session_metadata(
 ) -> Option<crate::observed_events::SessionMetadata> {
     let session_id = match agent_type {
         AgentType::Codex => Uuid::now_v7().hyphenated().to_string(),
-        AgentType::ClaudeCode | AgentType::Gemini | AgentType::Qwen => {
+        AgentType::ClaudeCode | AgentType::Gemini | AgentType::Qwen | AgentType::AntiGravity => {
             Uuid::new_v4().hyphenated().to_string()
         }
         AgentType::OpenCode => String::new(),
@@ -1991,6 +2027,79 @@ fn fork_session_metadata(
     metadata.cwd = workspace.to_path_buf();
     metadata.session_id = session_id;
     Some(metadata)
+}
+
+/// The queued user turns a fork writes into its session file, and the one
+/// it is launched with as its prompt ([`AgentLaunchConfig::pending_turn`]).
+///
+/// A resumed agent does not act on a trailing user turn in its session, and a
+/// turn both in the file and in the prompt would be taken twice, so for an
+/// agent that is resumed every turn but the last is written and the last is
+/// the prompt (`specs/Agent-Time-Travel.md`, "Restarting the agent from a
+/// SessionMoment"). An agent restored by prompt replay takes every turn from
+/// the replay ([`AgentLaunchConfig::replay_turns`]); the file, which only
+/// Agent Harbor's readers read, holds them all.
+fn split_queued_turns<'a>(
+    restore_support: &AgentRestoreSupport,
+    queued: &'a [String],
+) -> (&'a [String], Option<String>) {
+    match restore_support {
+        AgentRestoreSupport::Resume => match queued.split_last() {
+            Some((last, earlier)) => (earlier, Some(last.clone())),
+            None => (queued, None),
+        },
+        AgentRestoreSupport::Stateless { .. } => (queued, None),
+    }
+}
+
+/// Whether the session file a snapshot fork writes for `agent` is named by
+/// the fork's own fresh ID, so that a file already at its path can only be
+/// another session's and the fork must not be written over it
+/// ([`write_new_session_file`]).
+///
+/// goose and opencode keep every session in one database with a fixed name,
+/// and the mock and unknown agents write a fixed `forked.jsonl`. A workspace
+/// branched from an earlier fork's (a dormant session resumed again, a branch
+/// of a branch) already holds the earlier fork's copy there, which the
+/// launcher carried into the agent's home without removing it, so their fork
+/// replaces it.
+fn fork_file_is_named_by_its_id(agent: &AgentType) -> bool {
+    !matches!(
+        agent,
+        AgentType::Goose | AgentType::OpenCode | AgentType::MockAgent | AgentType::Unknown(_)
+    )
+}
+
+/// Write a fork's session file at `path`, which must not exist yet: a file
+/// already there belongs to another session (the parent's, when the fork was
+/// given the parent's ID), so finding one is an error
+/// ([`ErrorKind::AlreadyExists`]) and the file is left untouched. A write that
+/// fails part-way removes what it wrote, so no partial session is left for an
+/// agent to resume.
+fn write_new_session_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut file =
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|error| {
+                std::io::Error::new(
+                    error.kind(),
+                    format!(
+                        "cannot create the fork's session file {}: {error}",
+                        path.display()
+                    ),
+                )
+            })?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    if written.is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+    }
+    written
 }
 
 /// A fresh goose session ID in goose's `YYYYMMDD_N` form. goose numbers the
@@ -3923,7 +4032,19 @@ mod tests {
         assert_ne!(recorded[0].session_id, timeline.session.session_id);
         uuid::Uuid::parse_str(&recorded[0].session_id).expect("a fresh thread UUID");
 
-        // Even when the recorded session is itself a Codex thread.
+        // Even when the recorded session is itself a Codex thread. The mock
+        // writer reports the same thread ID again (the Codex writer never
+        // mints one twice), so this fork is branched into a workspace of its
+        // own: in the first one its rollout's path is taken, and a fork is
+        // never written over an existing session file.
+        let second_dir = tempfile::tempdir().expect("tempdir");
+        let mut forker =
+            SessionForker::new(Arc::new(MockSnapshotProvider::new(PreparedWorkspace {
+                exec_path: second_dir.path().to_path_buf(),
+                cleanup_token: "codex-fork-cleanup-2".to_string(),
+                ..workspace.clone()
+            })));
+        forker.register_writer(AgentType::Codex, writer.clone());
         let mut codex_timeline = create_test_timeline();
         codex_timeline.session.session_id = "0199f0a0-4444-7222-8333-444455556666".to_string();
         forker
@@ -4098,6 +4219,535 @@ mod tests {
         assert!(
             matches!(relative, ForkError::RelativeInPlacePath(_)),
             "{relative}"
+        );
+    }
+
+    /// A workspace in a fresh temporary directory, for the tests that assert
+    /// what a fork leaves on disk.
+    fn temp_workspace(dir: &tempfile::TempDir, cleanup_token: &str) -> PreparedWorkspace {
+        PreparedWorkspace {
+            exec_path: dir.path().to_path_buf(),
+            working_copy: WorkingCopyMode::CowOverlay,
+            provider: SnapshotProviderKind::AgentHarborFs,
+            cleanup_token: cleanup_token.to_string(),
+        }
+    }
+
+    /// An in-place fork target in a fresh temporary directory: the parent's
+    /// working directory (created) and its agent home (not created).
+    fn in_place_target(root: &tempfile::TempDir) -> InPlaceForkTarget {
+        let working_dir = root.path().join("parent-work");
+        std::fs::create_dir_all(&working_dir).expect("create the parent's working directory");
+        InPlaceForkTarget {
+            working_dir,
+            agent_home: root.path().join("parent-home"),
+        }
+    }
+
+    /// A writer of Claude Code's entry shape, for the identity tests: one
+    /// JSONL entry per event and per injected turn, each naming the
+    /// `sessionId` and `cwd` of the session it belongs to. Its injection
+    /// without an identity is `ClaudeCodeSessionWriter::inject_message`'s:
+    /// the last entry's identity, else a fresh UUID and `"."`
+    /// (`crates/ah-agents/src/claude_code/session_writer.rs`); with one
+    /// (`inject_message_for`) the turn names the session it is given, as
+    /// that writer's does.
+    struct EntryIdentityWriter;
+
+    impl EntryIdentityWriter {
+        fn append(
+            content: &mut SessionFileContent,
+            role: &str,
+            text: &str,
+            session_id: &str,
+            cwd: &str,
+        ) {
+            let entry = json!({"type": role, "text": text, "sessionId": session_id, "cwd": cwd});
+            content.bytes.extend_from_slice(entry.to_string().as_bytes());
+            content.bytes.push(b'\n');
+            content.checksum = SessionFileContent::compute_checksum(&content.bytes);
+        }
+
+        fn entries(bytes: &[u8]) -> Vec<serde_json::Value> {
+            String::from_utf8_lossy(bytes)
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| serde_json::from_str(line).expect("a JSON entry"))
+                .collect()
+        }
+
+        /// The entry of the turn `text`.
+        fn turn(bytes: &[u8], text: &str) -> Option<serde_json::Value> {
+            Self::entries(bytes).into_iter().find(|entry| entry["text"] == text)
+        }
+    }
+
+    impl AgentSessionWriter for EntryIdentityWriter {
+        fn agent_type(&self) -> AgentType {
+            AgentType::ClaudeCode
+        }
+
+        fn generate_session_file(
+            &self,
+            _timeline: &ObservedEventTimeline,
+            up_to_event_index: usize,
+            session_metadata: &SessionMetadata,
+        ) -> crate::Result<SessionFileContent> {
+            let mut content =
+                SessionFileContent::with_auto_checksum(Vec::new(), "application/x-jsonlines");
+            let cwd = session_metadata.cwd.to_string_lossy();
+            for index in 0..up_to_event_index {
+                Self::append(
+                    &mut content,
+                    "assistant",
+                    &format!("event {index}"),
+                    &session_metadata.session_id,
+                    &cwd,
+                );
+            }
+            Ok(content)
+        }
+
+        fn trim_session_file(
+            &self,
+            _original_path: &Path,
+            _up_to_event_index: usize,
+            _timeline: &ObservedEventTimeline,
+        ) -> crate::Result<SessionFileContent> {
+            Err(crate::Error::generic("the identity tests trim nothing"))
+        }
+
+        fn inject_message(
+            &self,
+            session_content: &mut SessionFileContent,
+            message: &str,
+        ) -> crate::Result<()> {
+            let (session_id, cwd) = match Self::entries(&session_content.bytes).last() {
+                Some(last) => (
+                    last["sessionId"].as_str().unwrap_or_default().to_string(),
+                    last["cwd"].as_str().unwrap_or_default().to_string(),
+                ),
+                None => (Uuid::new_v4().to_string(), ".".to_string()),
+            };
+            Self::append(session_content, "user", message, &session_id, &cwd);
+            Ok(())
+        }
+
+        fn inject_message_for(
+            &self,
+            session_content: &mut SessionFileContent,
+            message: &str,
+            session: SessionFileIdentity<'_>,
+        ) -> crate::Result<()> {
+            Self::append(
+                session_content,
+                "user",
+                message,
+                session.session_id,
+                &session.cwd.to_string_lossy(),
+            );
+            Ok(())
+        }
+
+        fn file_extension(&self) -> &'static str {
+            "jsonl"
+        }
+
+        fn storage_pattern(&self, _project_path: &Path) -> PathBuf {
+            PathBuf::from(".claude/projects")
+        }
+    }
+
+    /// Issue `2026-12-10-an-antigravity-snapshot-fork-is-written-under-the-parents-conversation-id`:
+    /// an AntiGravity fork from a snapshot is a new conversation, written
+    /// under a fresh conversation ID that everything the writer emits names
+    /// (`Session-Forking-Implementation-Details.md`, § Complete Fork
+    /// Operation, steps 3-4), so the parent's transcript, which the branch
+    /// holds at the parent's ID, is left exactly as it was.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn an_antigravity_snapshot_fork_is_a_new_conversation_beside_the_parents() {
+        let mut log =
+            TestLog::new("an_antigravity_snapshot_fork_is_a_new_conversation_beside_the_parents");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = temp_workspace(&dir, "agy-fork-identity");
+        let mut forker = SessionForker::new(Arc::new(MockSnapshotProvider::new(workspace.clone())));
+        let writer = Arc::new(MockSessionWriter::new(AgentType::AntiGravity));
+        forker.register_writer(AgentType::AntiGravity, writer.clone());
+        let parent_id = "6b0f8a52-3c1e-4d2a-9b7e-2f1d3c4b5a69";
+        let mut timeline = create_test_timeline();
+        timeline.session.session_id = parent_id.to_string();
+        let brain = workspace.exec_path.join(".gemini").join("antigravity-cli").join("brain");
+        let transcript_of = |conversation: &str| {
+            brain
+                .join(conversation)
+                .join(".system_generated")
+                .join("logs")
+                .join(ANTIGRAVITY_FORK_TRANSCRIPT_FILE_NAME)
+        };
+        let parents_transcript = transcript_of(parent_id);
+        std::fs::create_dir_all(parents_transcript.parent().expect("logs directory"))
+            .expect("create the parent's logs directory");
+        let parents_bytes = b"{\"step_index\":0,\"content\":\"the parent's own transcript\"}\n";
+        std::fs::write(&parents_transcript, parents_bytes).expect("write the parent's transcript");
+
+        let forked = forker
+            .fork_session_with_messages(
+                &create_test_snapshot(),
+                &timeline,
+                2,
+                &["Try another approach".to_string()],
+                AgentType::AntiGravity,
+            )
+            .await
+            .expect("AntiGravity fork");
+        let conversation = forked
+            .session_file_path
+            .strip_prefix(&brain)
+            .ok()
+            .and_then(|rest| rest.components().next())
+            .map(|component| component.as_os_str().to_string_lossy().into_owned());
+        let recorded = writer.generate_metadata.lock().unwrap().clone();
+        writeln!(
+            log.file,
+            "path={} conversation={conversation:?} recorded={recorded:?}",
+            forked.session_file_path.display()
+        )
+        .expect("write test log");
+
+        let conversation = conversation.expect("the fork is written in agy's brain layout");
+        assert_ne!(
+            conversation, parent_id,
+            "the fork is a new conversation, never the parent's"
+        );
+        assert_eq!(forked.session_file_path, transcript_of(&conversation));
+        assert!(
+            forked.session_file_path.is_file(),
+            "the fork's transcript is written"
+        );
+        assert_eq!(
+            std::fs::read(&parents_transcript).expect("read the parent's transcript"),
+            parents_bytes,
+            "the parent's transcript is untouched, byte for byte"
+        );
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].session_id, conversation,
+            "the writer is given the fork's conversation ID"
+        );
+        assert_eq!(recorded[0].cwd, workspace.exec_path);
+    }
+
+    /// A fork from a snapshot writes a new session file: a file already at
+    /// its path is an error, and is left as it was, never written over
+    /// (§ Complete Fork Operation, step 4). The mock writer reports one fixed
+    /// thread ID, which the Codex writer never mints twice, so the path of
+    /// the fork's rollout is known before it runs.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_snapshot_fork_never_writes_over_an_existing_session_file() {
+        let mut log = TestLog::new("a_snapshot_fork_never_writes_over_an_existing_session_file");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = temp_workspace(&dir, "codex-fork-existing");
+        let mut forker = SessionForker::new(Arc::new(MockSnapshotProvider::new(workspace.clone())));
+        let thread_id = "0199f0a0-5555-7222-8333-444455556666";
+        forker.register_writer(
+            AgentType::Codex,
+            Arc::new(MockSessionWriter::new(AgentType::Codex).with_native_session_id(thread_id)),
+        );
+        let timeline = create_test_timeline();
+        let existing = workspace.exec_path.join(".codex").join(
+            crate::agent_paths::codex_rollout_relative_path(thread_id, timeline.session.started_at),
+        );
+        std::fs::create_dir_all(existing.parent().expect("rollout directory"))
+            .expect("create the rollout directory");
+        let existing_bytes = b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"another\"}}\n";
+        std::fs::write(&existing, existing_bytes).expect("write the existing rollout");
+
+        let result = forker
+            .fork_session(
+                &create_test_snapshot(),
+                &timeline,
+                2,
+                "Continue",
+                AgentType::Codex,
+            )
+            .await;
+        writeln!(
+            log.file,
+            "existing={} result={result:?}",
+            existing.display()
+        )
+        .expect("write test log");
+
+        let error = result.expect_err("a fork never writes over an existing session file");
+        assert!(
+            matches!(&error, ForkError::Io(io) if io.kind() == ErrorKind::AlreadyExists),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read(&existing).expect("read the existing rollout"),
+            existing_bytes,
+            "the existing file is untouched, byte for byte"
+        );
+    }
+
+    /// Issue `2026-12-10-the-forking-spec-appends-every-injected-message-as-a-user-turn-time-travel-makes-the-last-the-prompt`:
+    /// an in-place fork delivers its queued turn as the prompt the resumed
+    /// agent is launched with, as a fork from a snapshot does, and leaves it
+    /// out of the session file, where a resumed agent would not act on it
+    /// (`specs/Agent-Time-Travel.md`).
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn an_in_place_fork_launches_with_its_queued_turn_as_the_prompt() {
+        let mut log = TestLog::new("an_in_place_fork_launches_with_its_queued_turn_as_the_prompt");
+        let root = tempfile::tempdir().expect("tempdir");
+        let target = in_place_target(&root);
+        let mut forker =
+            SessionForker::new(Arc::new(MockSnapshotProvider::new(create_test_workspace())));
+        let writer = Arc::new(MockSessionWriter::new(AgentType::ClaudeCode));
+        forker.register_writer(AgentType::ClaudeCode, writer.clone());
+        let timeline = create_test_timeline();
+
+        let fork = forker
+            .fork_session_in_place(
+                &timeline,
+                timeline.len(),
+                &["FORK-QUESTION".to_string()],
+                AgentType::ClaudeCode,
+                &target,
+            )
+            .expect("in-place fork");
+        let written =
+            std::fs::read_to_string(&fork.session_file_path).expect("read the fork's file");
+        writeln!(
+            log.file,
+            "inject_calls={:?}\nlaunch_config={:?}\nwritten={written}",
+            writer.get_inject_calls(),
+            fork.launch_config
+        )
+        .expect("write test log");
+
+        assert_eq!(
+            fork.launch_config.pending_turn.as_deref(),
+            Some("FORK-QUESTION")
+        );
+        assert_eq!(
+            fork.launch_config.launch_prompt().as_deref(),
+            Some("FORK-QUESTION")
+        );
+        assert!(
+            writer.get_inject_calls().is_empty(),
+            "the pending turn is not injected"
+        );
+        assert!(
+            !written.contains("FORK-QUESTION"),
+            "the file has no trailing user turn: {written}"
+        );
+        assert!(fork.launch_config.resume_mode, "the fork is resumed");
+    }
+
+    /// With several queued turns, an in-place fork injects every turn but the
+    /// last into the session file, in order, and the last is the prompt.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn an_in_place_fork_injects_every_queued_turn_but_the_last() {
+        let mut log = TestLog::new("an_in_place_fork_injects_every_queued_turn_but_the_last");
+        let root = tempfile::tempdir().expect("tempdir");
+        let target = in_place_target(&root);
+        let mut forker =
+            SessionForker::new(Arc::new(MockSnapshotProvider::new(create_test_workspace())));
+        let writer = Arc::new(MockSessionWriter::new(AgentType::ClaudeCode));
+        forker.register_writer(AgentType::ClaudeCode, writer.clone());
+        let timeline = create_test_timeline();
+        let queued = vec![
+            "first queued turn".to_string(),
+            "second queued turn".to_string(),
+            "third queued turn".to_string(),
+        ];
+
+        let fork = forker
+            .fork_session_in_place(
+                &timeline,
+                timeline.len(),
+                &queued,
+                AgentType::ClaudeCode,
+                &target,
+            )
+            .expect("in-place fork");
+        let written =
+            std::fs::read_to_string(&fork.session_file_path).expect("read the fork's file");
+        let inject_calls = writer.get_inject_calls();
+        writeln!(
+            log.file,
+            "inject_calls={inject_calls:?}\nlaunch_config={:?}\nwritten={written}",
+            fork.launch_config
+        )
+        .expect("write test log");
+
+        assert_eq!(
+            inject_calls,
+            queued[..2],
+            "every queued turn but the last is injected once, in order"
+        );
+        let first = written.find("first queued turn").expect("first turn in the file");
+        let second = written.find("second queued turn").expect("second turn in the file");
+        assert!(first < second, "the file keeps the queue's order");
+        assert!(
+            !written.contains("third queued turn"),
+            "the last turn is the prompt, not a turn in the file: {written}"
+        );
+        assert_eq!(
+            fork.launch_config.pending_turn.as_deref(),
+            Some("third queued turn")
+        );
+        assert!(fork.launch_config.resume_mode);
+    }
+
+    /// An in-place fork before the first event with a single queued turn has
+    /// no conversation to resume, so, as a fork from a snapshot, it is
+    /// launched fresh with that turn as its prompt.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn an_in_place_fork_before_the_first_event_with_one_turn_launches_fresh() {
+        let mut log =
+            TestLog::new("an_in_place_fork_before_the_first_event_with_one_turn_launches_fresh");
+        let root = tempfile::tempdir().expect("tempdir");
+        let target = in_place_target(&root);
+        let mut forker =
+            SessionForker::new(Arc::new(MockSnapshotProvider::new(create_test_workspace())));
+        let writer = Arc::new(MockSessionWriter::new(AgentType::ClaudeCode));
+        forker.register_writer(AgentType::ClaudeCode, writer.clone());
+
+        let fork = forker
+            .fork_session_in_place(
+                &create_test_timeline(),
+                0,
+                &["hi".to_string()],
+                AgentType::ClaudeCode,
+                &target,
+            )
+            .expect("in-place fork");
+        writeln!(
+            log.file,
+            "inject_calls={:?}\nlaunch_config={:?}",
+            writer.get_inject_calls(),
+            fork.launch_config
+        )
+        .expect("write test log");
+
+        assert_eq!(fork.launch_config.pending_turn.as_deref(), Some("hi"));
+        assert_eq!(fork.launch_config.launch_prompt().as_deref(), Some("hi"));
+        assert!(writer.get_inject_calls().is_empty());
+        assert!(
+            !fork.launch_config.resume_mode,
+            "an empty transcript is not resumable, so the agent is launched fresh"
+        );
+    }
+
+    /// Issue `2026-12-10-claude-inject-message-on-an-empty-prefix-names-a-random-session-and-cwd-dot`:
+    /// a turn a fork injects names the fork's own session ID and working
+    /// directory (§ Complete Fork Operation, step 3), even when the fork is
+    /// cut before the first event and the turn has no entry before it to
+    /// take them from. The fork has two queued turns, so the earlier one is
+    /// written into the file and the later one is the prompt.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_fork_at_the_first_event_names_itself_in_the_turn_it_injects() {
+        let mut log = TestLog::new("a_fork_at_the_first_event_names_itself_in_the_turn_it_injects");
+        let root = tempfile::tempdir().expect("tempdir");
+        let target = in_place_target(&root);
+        let branch = tempfile::tempdir().expect("tempdir");
+        let workspace = temp_workspace(&branch, "claude-fork-identity");
+        let mut forker = SessionForker::new(Arc::new(MockSnapshotProvider::new(workspace.clone())));
+        forker.register_writer(AgentType::ClaudeCode, Arc::new(EntryIdentityWriter));
+        let timeline = create_test_timeline();
+        let queued = ["hi".to_string(), "next".to_string()];
+
+        // In place, in the parent's working directory.
+        let fork = forker
+            .fork_session_in_place(&timeline, 0, &queued, AgentType::ClaudeCode, &target)
+            .expect("in-place fork");
+        let written = std::fs::read(&fork.session_file_path).expect("read the fork's file");
+        writeln!(
+            log.file,
+            "in place: fork_session_id={} written={}",
+            fork.fork_session_id,
+            String::from_utf8_lossy(&written)
+        )
+        .expect("write test log");
+        let turn = EntryIdentityWriter::turn(&written, "hi").expect("the earlier turn is written");
+        assert_eq!(turn["sessionId"], fork.fork_session_id.as_str());
+        assert_eq!(turn["cwd"], &*target.working_dir.to_string_lossy());
+
+        // From a snapshot, in the branched workspace.
+        let forked = forker
+            .fork_session_with_messages(
+                &create_test_snapshot(),
+                &timeline,
+                0,
+                &queued,
+                AgentType::ClaudeCode,
+            )
+            .await
+            .expect("snapshot fork");
+        let fork_session_id = forked
+            .launch_config
+            .resume_identifier
+            .clone()
+            .expect("Claude resumes by its ID");
+        writeln!(
+            log.file,
+            "snapshot: fork_session_id={fork_session_id} written={}",
+            String::from_utf8_lossy(&forked.session_content.bytes)
+        )
+        .expect("write test log");
+        let turn = EntryIdentityWriter::turn(&forked.session_content.bytes, "hi")
+            .expect("the earlier turn is written");
+        assert_eq!(turn["sessionId"], fork_session_id.as_str());
+        assert_eq!(turn["cwd"], &*workspace.exec_path.to_string_lossy());
+    }
+
+    /// Control for the test above: a fork cut after the first event already
+    /// names itself in the turn it injects, as the entries before it do.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_fork_after_the_first_event_names_itself_in_the_turn_it_injects() {
+        let mut log =
+            TestLog::new("a_fork_after_the_first_event_names_itself_in_the_turn_it_injects");
+        let branch = tempfile::tempdir().expect("tempdir");
+        let workspace = temp_workspace(&branch, "claude-fork-identity-control");
+        let mut forker = SessionForker::new(Arc::new(MockSnapshotProvider::new(workspace.clone())));
+        forker.register_writer(AgentType::ClaudeCode, Arc::new(EntryIdentityWriter));
+
+        let forked = forker
+            .fork_session_with_messages(
+                &create_test_snapshot(),
+                &create_test_timeline(),
+                2,
+                &["hi".to_string(), "next".to_string()],
+                AgentType::ClaudeCode,
+            )
+            .await
+            .expect("snapshot fork");
+        let fork_session_id = forked
+            .launch_config
+            .resume_identifier
+            .clone()
+            .expect("Claude resumes by its ID");
+        writeln!(
+            log.file,
+            "fork_session_id={fork_session_id} written={}",
+            String::from_utf8_lossy(&forked.session_content.bytes)
+        )
+        .expect("write test log");
+        let turn = EntryIdentityWriter::turn(&forked.session_content.bytes, "hi")
+            .expect("the earlier turn is written");
+        assert_eq!(turn["sessionId"], fork_session_id.as_str());
+        assert_eq!(turn["cwd"], &*workspace.exec_path.to_string_lossy());
+        assert!(
+            EntryIdentityWriter::turn(&forked.session_content.bytes, "next").is_none(),
+            "the last turn is the prompt"
         );
     }
 }

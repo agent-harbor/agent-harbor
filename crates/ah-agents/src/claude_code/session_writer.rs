@@ -48,7 +48,7 @@
 use crate::session_writer_registry::{DanglingCallHandling, WriterLoss};
 use ah_core::{
     AgentSessionWriter, AgentType, ObservedEventKind, ObservedEventTimeline, Result as AhResult,
-    SessionFileContent, SessionMetadata,
+    SessionFileContent, SessionFileIdentity, SessionMetadata,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -666,6 +666,70 @@ impl VersionStamp {
 }
 
 impl ClaudeCodeSessionWriter {
+    /// Append the user turn `message` to `session_content`, threaded after
+    /// its last entry and stamped with that entry's version and branch.
+    ///
+    /// The turn names `session` when it is given: the session the content is
+    /// written as, which the forker allocated (`inject_message_for`).
+    /// Without it, the turn continues the session the last entry names; and
+    /// an empty session injected into without an identity has none to
+    /// continue, so it gets a fresh session ID and the directory `.`. With no
+    /// entry, the version is the writer's (a fork's comes from the installed
+    /// Claude Code, since there is no forked entry to read it from).
+    fn append_user_turn(
+        &self,
+        session_content: &mut SessionFileContent,
+        message: &str,
+        session: Option<SessionFileIdentity<'_>>,
+    ) -> AhResult<()> {
+        // Parse existing entries to get the last UUID for threading
+        let existing_entries = self.parse_jsonl(&session_content.bytes).map_err(|e| {
+            ah_core::Error::generic(format!("Failed to parse session content: {}", e))
+        })?;
+        let last = existing_entries.last();
+
+        let (parent_uuid, version, git_branch) = match last {
+            Some(e) => (
+                Some(e.uuid.clone()),
+                e.version.clone(),
+                e.git_branch.clone(),
+            ),
+            None => (None, self.version.resolve(None)?, None),
+        };
+        let (session_id, cwd) = match (session, last) {
+            (Some(session), _) => (
+                session.session_id.to_string(),
+                session.cwd.to_string_lossy().into_owned(),
+            ),
+            (None, Some(e)) => (e.session_id.clone(), e.cwd.clone()),
+            (None, None) => (Uuid::new_v4().to_string(), ".".to_string()),
+        };
+
+        // Create a user message entry
+        let entry = ClaudeSessionEntry::user_message(
+            message.to_string(),
+            session_id,
+            cwd,
+            version,
+            git_branch,
+            parent_uuid,
+        );
+
+        // Serialize the entry
+        let entry_json = serde_json::to_string(&entry).map_err(|e| {
+            ah_core::Error::generic(format!("Failed to serialize user message: {}", e))
+        })?;
+
+        // Append to the content (with newline)
+        session_content.bytes.extend_from_slice(entry_json.as_bytes());
+        session_content.bytes.push(b'\n');
+
+        // Update the checksum
+        session_content.checksum = SessionFileContent::compute_checksum(&session_content.bytes);
+
+        Ok(())
+    }
+
     /// What this writer loses of the history the model receives
     /// ([`crate::session_writer_registry::production_writer_fidelity`]): it skips thinking (it
     /// is not stored in a session file) and the observed side effects that map to no session
@@ -1103,55 +1167,20 @@ impl AgentSessionWriter for ClaudeCodeSessionWriter {
         session_content: &mut SessionFileContent,
         message: &str,
     ) -> AhResult<()> {
-        // Parse existing entries to get the last UUID for threading
-        let existing_entries = self.parse_jsonl(&session_content.bytes).map_err(|e| {
-            ah_core::Error::generic(format!("Failed to parse session content: {}", e))
-        })?;
+        self.append_user_turn(session_content, message, None)
+    }
 
-        // Get parent UUID and session context from the last entry
-        let (parent_uuid, session_id, cwd, version, git_branch) = match existing_entries.last() {
-            Some(e) => (
-                Some(e.uuid.clone()),
-                e.session_id.clone(),
-                e.cwd.clone(),
-                e.version.clone(),
-                e.git_branch.clone(),
-            ),
-            // An empty session has no context to continue: a fresh one, with
-            // the writer's version (a fork's comes from the installed Claude
-            // Code, since there is no forked entry to read it from).
-            None => (
-                None,
-                Uuid::new_v4().to_string(),
-                ".".to_string(),
-                self.version.resolve(None)?,
-                None,
-            ),
-        };
-
-        // Create a user message entry
-        let entry = ClaudeSessionEntry::user_message(
-            message.to_string(),
-            session_id,
-            cwd,
-            version,
-            git_branch,
-            parent_uuid,
-        );
-
-        // Serialize the entry
-        let entry_json = serde_json::to_string(&entry).map_err(|e| {
-            ah_core::Error::generic(format!("Failed to serialize user message: {}", e))
-        })?;
-
-        // Append to the content (with newline)
-        session_content.bytes.extend_from_slice(entry_json.as_bytes());
-        session_content.bytes.push(b'\n');
-
-        // Update the checksum
-        session_content.checksum = SessionFileContent::compute_checksum(&session_content.bytes);
-
-        Ok(())
+    /// Every entry names the session it belongs to and the directory it runs
+    /// in, so the injected turn names `session`, the fork the forker
+    /// allocated, even when there is no entry yet to take them from (a fork
+    /// at the first event).
+    fn inject_message_for(
+        &self,
+        session_content: &mut SessionFileContent,
+        message: &str,
+        session: SessionFileIdentity<'_>,
+    ) -> AhResult<()> {
+        self.append_user_turn(session_content, message, Some(session))
     }
 
     fn file_extension(&self) -> &'static str {
@@ -2448,5 +2477,45 @@ mod tests {
             Some("claude-opus-4-6".to_string()),
         );
         assert_eq!(tool.message.model.as_deref(), Some("claude-opus-4-6"));
+    }
+
+    /// A turn injected for a session names that session and its directory
+    /// (`inject_message_for`): in an empty session, which has no entry to
+    /// take them from (a fork at the first event), and after entries that
+    /// name another session, which it still threads after and takes the
+    /// version and branch of.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn an_injected_turn_names_the_session_it_is_injected_for() {
+        let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
+        let timeline = create_test_timeline();
+        let fork_id = "5d1c7a3e-2b4f-4c6d-8e9f-0a1b2c3d4e5f";
+        let session = SessionFileIdentity::new(fork_id, Path::new("/srv/fork-workspace"));
+
+        let mut empty = writer
+            .generate_session_file(&timeline, 0, &timeline.session)
+            .expect("an empty session");
+        writer.inject_message_for(&mut empty, "First message", session).expect("inject");
+        let entries = writer.parse_jsonl(&empty.bytes).expect("parse");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].session_id, fork_id);
+        assert_eq!(entries[0].cwd, "/srv/fork-workspace");
+        assert_eq!(entries[0].version, "2.0.15");
+        assert!(entries[0].parent_uuid.is_none());
+        assert!(empty.verify_checksum());
+
+        let mut forked = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("a forked prefix");
+        let last = writer.parse_jsonl(&forked.bytes).expect("parse").pop().expect("an entry");
+        assert_ne!(last.session_id, fork_id, "the prefix names another session");
+        writer.inject_message_for(&mut forked, "Next message", session).expect("inject");
+        let turn = writer.parse_jsonl(&forked.bytes).expect("parse").pop().expect("the turn");
+        assert_eq!(turn.session_id, fork_id);
+        assert_eq!(turn.cwd, "/srv/fork-workspace");
+        assert_eq!(turn.parent_uuid.as_deref(), Some(last.uuid.as_str()));
+        assert_eq!(turn.version, last.version);
+        assert_eq!(turn.git_branch, last.git_branch);
+        assert!(forked.verify_checksum());
     }
 }

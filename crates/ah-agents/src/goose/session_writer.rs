@@ -64,7 +64,7 @@ use crate::session_writer_registry::{DanglingCallHandling, WriterLoss};
 use ah_core::agent_paths::goose_sessions_dir;
 use ah_core::{
     AgentSessionWriter, AgentType, ObservedEventKind, ObservedEventTimeline, Result as AhResult,
-    SessionFileContent, SessionMetadata,
+    SessionFileContent, SessionFileIdentity, SessionMetadata,
 };
 use ah_foreign_sqlite::{ForeignOpenOptions, open_foreign_sqlite};
 use chrono::{DateTime, Utc};
@@ -737,7 +737,53 @@ impl AgentSessionWriter for GooseSessionWriter {
         session_content: &mut SessionFileContent,
         message: &str,
     ) -> AhResult<()> {
-        let (session_id, working_dir, rows) = Self::read_database(&session_content.bytes)?;
+        Self::append_user_turn(session_content, message, None)
+    }
+
+    /// The injection rewrites the database, whose session row records the
+    /// session ID and working directory: it records `session`'s, the fork the
+    /// forker allocated, rather than the row's it read.
+    fn inject_message_for(
+        &self,
+        session_content: &mut SessionFileContent,
+        message: &str,
+        session: SessionFileIdentity<'_>,
+    ) -> AhResult<()> {
+        Self::append_user_turn(session_content, message, Some(session))
+    }
+
+    fn file_extension(&self) -> &'static str {
+        FILE_EXTENSION
+    }
+
+    fn storage_pattern(&self, _project_path: &Path) -> PathBuf {
+        // Goose stores its single SQLite session store in a PLATFORM-SPECIFIC
+        // directory (`~/.local/share/goose/sessions` on unix,
+        // `%APPDATA%\Block\goose\data\sessions` on Windows) — see
+        // `ah_core::agent_paths` for goose's own `etcetera` resolution.
+        goose_sessions_dir(&dirs_home())
+    }
+}
+
+impl GooseSessionWriter {
+    /// Rebuild the database in `session_content` with the user turn `message`
+    /// appended. Its session row names `session` when it is given (a blank
+    /// field of it falls back to the row read), else the session the row
+    /// read names.
+    fn append_user_turn(
+        session_content: &mut SessionFileContent,
+        message: &str,
+        session: Option<SessionFileIdentity<'_>>,
+    ) -> AhResult<()> {
+        let (recorded_id, recorded_dir, rows) = Self::read_database(&session_content.bytes)?;
+        let session_id = session
+            .map(|session| session.session_id.trim())
+            .filter(|id| !id.is_empty())
+            .map_or(recorded_id, str::to_string);
+        let working_dir = session
+            .map(|session| session.cwd.to_string_lossy().into_owned())
+            .filter(|dir| !dir.is_empty())
+            .unwrap_or(recorded_dir);
 
         let mut messages = Vec::with_capacity(rows.len() + 1);
         let mut max_ts = 0i64;
@@ -766,18 +812,6 @@ impl AgentSessionWriter for GooseSessionWriter {
         session_content.checksum = SessionFileContent::compute_checksum(&session_content.bytes);
         session_content.native_session_id = Some(session_id);
         Ok(())
-    }
-
-    fn file_extension(&self) -> &'static str {
-        FILE_EXTENSION
-    }
-
-    fn storage_pattern(&self, _project_path: &Path) -> PathBuf {
-        // Goose stores its single SQLite session store in a PLATFORM-SPECIFIC
-        // directory (`~/.local/share/goose/sessions` on unix,
-        // `%APPDATA%\Block\goose\data\sessions` on Windows) — see
-        // `ah_core::agent_paths` for goose's own `etcetera` resolution.
-        goose_sessions_dir(&dirs_home())
     }
 }
 
@@ -1429,5 +1463,35 @@ mod tests {
         let json = serde_json::to_string(&header).unwrap();
         let round: GooseHeader = serde_json::from_str(&json).unwrap();
         assert_eq!(header, round);
+    }
+
+    /// The injection rewrites the database, whose session row a turn injected
+    /// for a session (`inject_message_for`) makes name that session and its
+    /// working directory; goose resumes by the ID it reports.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn an_injected_turn_names_the_session_it_is_injected_for() {
+        let writer = GooseSessionWriter::new();
+        let timeline = create_test_timeline();
+        let session = SessionFileIdentity::new("20261210_1234567890", Path::new("/srv/fork"));
+        let mut content = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate");
+        let (_, _, before) = GooseSessionWriter::read_database(&content.bytes).expect("read");
+
+        writer
+            .inject_message_for(&mut content, "Please continue.", session)
+            .expect("inject");
+        let (session_id, working_dir, rows) =
+            GooseSessionWriter::read_database(&content.bytes).expect("read");
+        assert_eq!(session_id, "20261210_1234567890");
+        assert_eq!(working_dir, "/srv/fork");
+        assert_eq!(rows.len(), before.len() + 1);
+        assert_eq!(rows.last().expect("the turn").0, "user");
+        assert_eq!(
+            content.native_session_id.as_deref(),
+            Some("20261210_1234567890")
+        );
+        assert!(content.verify_checksum());
     }
 }
