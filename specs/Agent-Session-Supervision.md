@@ -1610,6 +1610,8 @@ Resume support is a property of the exact agent integration and version, not a
 timeless Boolean on an agent enum. A versioned `RecoveryCapability` defines:
 
 - durable identity kind and discovery method;
+- whether a hook of the agent reports its own session id, which recovery
+  verification checks (SS-18);
 - native-state export/import or provider-query method;
 - resume, attach, and request-status operations;
 - `WakeBehavior`: `AttachOnly`, `NativeAutoContinue`,
