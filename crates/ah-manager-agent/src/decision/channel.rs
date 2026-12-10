@@ -211,7 +211,9 @@ pub struct WorkspacePin {
 /// carve-out) covers group chat, issue-tracker/PR threads, and email.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChannelClassification {
-    /// The triggering inbound message body.
+    /// The triggering inbound message body, as the sender wrote it. The prompt
+    /// shows it only inside a per-call-nonce `<untrusted_input>` envelope
+    /// ([`PromptAssembler::assemble_channel`]).
     pub inbound_message: String,
     /// The conversation unit (`SlidingWindow` | `BoundedThread`).
     pub conversation_unit: ConversationUnit,
@@ -219,7 +221,10 @@ pub struct ChannelClassification {
     pub conversation_context: String,
     /// The platform / channel type (tone & affordance hint only).
     pub channel_type: String,
-    /// The display-friendly sender identity.
+    /// The display-friendly sender identity, as the sender's platform reports
+    /// it: a name the sender chooses, so the prompt shows it only inside a
+    /// per-call-nonce `<untrusted_input>` envelope. It grants nothing; what the
+    /// sender may do is [`Self::authorization_scope`].
     pub sender_identity: String,
     /// The resolved RBAC authorization scope for the sender.
     pub authorization_scope: AuthorizationScope,

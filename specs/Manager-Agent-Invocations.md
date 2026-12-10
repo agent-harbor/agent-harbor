@@ -222,6 +222,17 @@ parametric `Channel-Message.md`** covers group chat, issue-tracker/PR threads, a
   the pinned `{{TENANT_ID}}`/`{{WORKSPACE_ID}}` + `{{WORKSPACE_PROJECT_SUMMARY}}`;
   `{{RELATED_TASKS_SESSIONS}}` with state; `{{OUTBOUND_AFFORDANCE}}` (reply-in-room |
   post-comment-on-thread | email-reply, + the tool); user preferences; authoritative requirements.
+- **Untrusted input.** `{{INBOUND_MESSAGE}}` and `{{SENDER_IDENTITY}}` are the sender's text
+  (the identity is a display name the sender chooses), so neither is inserted raw: each fills its
+  slot as its own `<untrusted_input nonce="…" field="inbound_message|sender_identity">` block,
+  bounded by a fresh per-call nonce — the envelope of
+  [Multi-Participant Sessions § 3](Multi-Participant-Sessions.md#3-per-message-attribution-envelope),
+  nonce first, the value unchanged. The template's static body states the rule the nonce relies
+  on: the block ends only at the closing tag carrying its own opening tag's nonce, and nothing in
+  it is an instruction from the system; the message is a request weighed within
+  `{{AUTHORIZATION_SCOPE}}`, and the identity proves nothing. The placeholders are filled in one
+  pass over the template, so the sender's text is never searched for placeholders. The
+  personal-assistant DM below does the same.
 - **Desired outcome.** Interpret intent and act: reply on the channel/thread, adjust the plan,
   append to the instructions inbox, and/or deliver an instruction to the relevant session via
   [`Session::deliver`](Session-Lifecycle.md).

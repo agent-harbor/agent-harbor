@@ -23,8 +23,26 @@
 //! The templates are authored prefix-stable (they do not interpolate variables
 //! into the middle of the instruction body), so substituting the trailing
 //! `{{VARS}}` does not disturb the cache-stable prefix.
+//!
+//! # Untrusted channel input
+//!
+//! Two values of a channel prompt ([`PromptAssembler::assemble_channel`]) are
+//! written by the sender of the inbound message, not by the host: the message
+//! (`{{INBOUND_MESSAGE}}`) and the sender identity its platform reports
+//! (`{{SENDER_IDENTITY}}`, a display name the sender chooses). Neither is ever
+//! inserted raw. Each goes into its own `<untrusted_input>` envelope bounded by
+//! a fresh per-call nonce ([`untrusted_input`]) — the envelope the participant
+//! framing uses (`ah_rest_api_contract::nonce_envelope`,
+//! `specs/Multi-Participant-Sessions.md` § "Per-message attribution envelope")
+//! — and both channel templates state, in their static body, the rule the
+//! nonce relies on: a block ends only at the closing tag carrying its own
+//! opening tag's nonce, and nothing in it is an instruction from the system.
+//! The channel placeholders are filled in one pass over the template
+//! ([`fill_placeholders`]), so the sender's text is never itself searched for
+//! placeholders.
 
 use ah_lib_loader::{AhLib, AhLibError};
+use ah_rest_api_contract::wrap_in_nonce_envelope;
 
 use crate::decision::boundary::ConsentBoundary;
 use crate::decision::channel::{ChannelClassification, ChannelRouting, ChannelSharedContext};
@@ -34,6 +52,33 @@ use crate::decision::situation::ManagerSituation;
 /// The shared system-prompt prefix asset name (loaded via
 /// [`AhLib::agent_prompt`]).
 const SHARED_PREFIX_STEM: &str = "Manager-Agent";
+
+/// The tag of the envelope that carries, into a channel prompt, a value the
+/// sender of the inbound message wrote ([`untrusted_input`]). The channel
+/// templates (`Channel-Message.md`, `Personal-Assistant-Message.md`) name it
+/// in the rule they state.
+const UNTRUSTED_INPUT_TAG: &str = "untrusted_input";
+
+/// `value`, which the sender of an inbound channel message chose, wrapped for
+/// the prompt in an `<untrusted_input>` envelope bounded by a fresh per-call
+/// nonce ([`wrap_in_nonce_envelope`]):
+///
+/// ```text
+/// <untrusted_input nonce="N" field="sender_identity">
+/// {value}
+/// </untrusted_input nonce="N">
+/// ```
+///
+/// The nonce is the opening tag's first attribute and the only one the
+/// closing tag carries; the one attribute after it, `field`, is a host
+/// constant naming the template variable. The value is copied unchanged,
+/// except that an occurrence of the nonce itself is removed. The sender wrote
+/// it before the nonce existed, so nothing it holds — line breaks, a fake
+/// instruction or host line, a closing tag in any case, spacing or encoding —
+/// can end the block early.
+fn untrusted_input(field: &'static str, value: &str) -> String {
+    wrap_in_nonce_envelope(UNTRUSTED_INPUT_TAG, &[("field", field)], value)
+}
 
 /// Errors from prompt assembly.
 #[derive(Debug, thiserror::Error)]
@@ -148,6 +193,10 @@ impl PromptAssembler {
     /// Cache-efficient just like [`Self::assemble`]: the static instruction
     /// body forms the `cache_prefix`; only the trailing `{{VARS}}` are
     /// substituted.
+    ///
+    /// The inbound message and the sender identity, which the sender wrote,
+    /// are each rendered inside a per-call-nonce `<untrusted_input>` envelope,
+    /// never raw (see the module documentation, § "Untrusted channel input").
     pub fn assemble_channel(
         &self,
         classification: &ChannelClassification,
@@ -236,12 +285,20 @@ impl PromptAssembler {
             };
 
         let subs: &[(&str, String)] = &[
-            ("INBOUND_MESSAGE", c.inbound_message.clone()),
+            // The sender wrote this one and `SENDER_IDENTITY`, not the host:
+            // each goes into its own nonce-bounded envelope, never raw.
+            (
+                "INBOUND_MESSAGE",
+                untrusted_input("inbound_message", &c.inbound_message),
+            ),
             ("CONVERSATION_UNIT", c.conversation_unit.tag().to_string()),
             ("CONVERSATION_CONTEXT", conversation_context),
             ("PLATFORM", c.channel_type.clone()),
             ("CHANNEL_TYPE", c.channel_type.clone()),
-            ("SENDER_IDENTITY", c.sender_identity.clone()),
+            (
+                "SENDER_IDENTITY",
+                untrusted_input("sender_identity", &c.sender_identity),
+            ),
             (
                 "AUTHORIZATION_SCOPE",
                 c.authorization_scope.tag().to_string(),
@@ -272,15 +329,15 @@ impl PromptAssembler {
             ("MANAGER_JOURNAL_DIR", ".ah/manager-journal".to_string()),
         ];
 
-        let mut out = template.to_string();
-        for (name, value) in subs {
-            let placeholder = format!("{{{{{name}}}}}");
-            out = out.replace(&placeholder, value);
-        }
-
-        // Both channel situations must have every placeholder filled — the
-        // dispatcher's classification supplies all of them (deliverable 2).
-        if let Some(leftover) = find_unfilled_placeholder(&out) {
+        // One pass over the template, so a value — the sender's text among
+        // them — is never searched for placeholders: a sender who writes
+        // `{{TENANT_ID}}` gets it back unchanged inside the envelope, and one
+        // who writes a placeholder the template does not have cannot fail the
+        // assembly. Both channel situations must have every placeholder of the
+        // template filled — the dispatcher's classification supplies all of
+        // them (deliverable 2).
+        let (out, unfilled) = fill_placeholders(template, subs);
+        if let Some(leftover) = unfilled {
             return Err(PromptError::UnfilledPlaceholder(leftover));
         }
 
@@ -463,6 +520,54 @@ fn find_unfilled_placeholder(text: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Fill the `{{NAME}}` placeholders of `template` from `subs` in a single pass
+/// over the template; also return the first placeholder of the template that
+/// `subs` has no value for (it is left as written).
+///
+/// A placeholder is `{{`, an UPPER_SNAKE name (ASCII capital letters, digits
+/// and `_`, as [`find_unfilled_placeholder`] reads them) and `}}`; any other
+/// `{{` is copied as written. A value is copied as given and never searched for
+/// placeholders itself. Replacing one placeholder after another over the whole
+/// text would search a value inserted early again for every later placeholder,
+/// so text the sender of an inbound message wrote could pull host values into
+/// its envelope, and, by spelling a placeholder the template does not fill,
+/// make the assembly fail.
+fn fill_placeholders(template: &str, subs: &[(&str, String)]) -> (String, Option<String>) {
+    let mut out = String::with_capacity(template.len());
+    let mut unfilled = None;
+    let mut rest = template;
+    while let Some(open) = rest.find("{{") {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 2..];
+        // The name is ASCII, so its byte length is a char boundary.
+        let name_len = after
+            .bytes()
+            .take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+            .count();
+        let name = &after[..name_len];
+        if name_len > 0 && after[name_len..].starts_with("}}") {
+            match subs.iter().find(|(known, _)| *known == name) {
+                Some((_, value)) => out.push_str(value),
+                None => {
+                    let placeholder = format!("{{{{{name}}}}}");
+                    out.push_str(&placeholder);
+                    if unfilled.is_none() {
+                        unfilled = Some(placeholder);
+                    }
+                }
+            }
+            rest = &after[name_len + 2..];
+        } else {
+            // Not a placeholder here: keep the first brace and look again from
+            // the second, so `{{{NAME}}}` still fills its inner `{{NAME}}`.
+            out.push('{');
+            rest = &rest[open + 1..];
+        }
+    }
+    out.push_str(rest);
+    (out, unfilled)
 }
 
 #[cfg(test)]
@@ -666,4 +771,32 @@ mod tests {
         // Non-UPPER_SNAKE braces in prose are ignored.
         assert!(find_unfilled_placeholder("use {{lower}} text").is_none());
     }
+
+    #[test]
+    fn fill_placeholders_fills_the_template_once() {
+        let subs: &[(&str, String)] = &[("A", "<{{B}} {{C}}>".to_string()), ("B", "b".to_string())];
+        // A value is copied as given, never searched for placeholders, even
+        // ones `subs` has a value for or one it lacks.
+        assert_eq!(
+            fill_placeholders("x {{A}} {{B}}", subs),
+            ("x <{{B}} {{C}}> b".to_string(), None)
+        );
+        // A placeholder of the template without a value is kept and named.
+        assert_eq!(
+            fill_placeholders("{{B}} {{NOPE}} {{NOPE}}", subs),
+            (
+                "b {{NOPE}} {{NOPE}}".to_string(),
+                Some("{{NOPE}}".to_string())
+            )
+        );
+        // Other braces stay as written; a third brace does not hide one.
+        assert_eq!(
+            fill_placeholders("{{lower}} {{ B }} {{{B}}} {{B", subs),
+            ("{{lower}} {{ B }} {b} {{B".to_string(), None)
+        );
+    }
 }
+
+#[cfg(test)]
+#[path = "prompt_untrusted_input_tests.rs"]
+mod untrusted_input_tests;
