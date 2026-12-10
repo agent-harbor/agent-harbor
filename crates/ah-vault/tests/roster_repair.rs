@@ -371,3 +371,53 @@ fn a_roster_rename_is_signed_when_the_vault_is_unlocked() {
     assert_eq!(audit.roster_version, version + 1);
     assert_eq!(audit.entries[0].name, "renamed-while-unlocked");
 }
+
+/// A revocation whose roster cannot be signed (here its version counter is
+/// at its limit) is refused before any object file changes: what was sealed
+/// still opens, in the same session and after a fresh unlock from
+/// `umk.json`. A refusal that came after the DEKs were re-wrapped would
+/// leave them under a UMK that was never persisted.
+#[test]
+fn a_roster_revocation_that_cannot_sign_leaves_every_object_readable() {
+    let log = TestLog::new("revocation-cannot-sign");
+    let (dir_a, mut a) = first_device();
+    let (_dir_b, b) = joined(&mut a, "device-b", PASS_B);
+    let b_id = b.read_this_device().unwrap().id;
+    let id = a.seal_registry_credential("work", "claude", SECRET).unwrap();
+    rewrite_roster(&a, |roster| roster.roster_version = u64::MAX);
+
+    let refused = a.revoke_device_reporting(&b_id, PASS_A);
+    log.record(format!(
+        "revoke with the roster version at its limit: {refused:?}"
+    ));
+    assert!(
+        matches!(refused, Err(VaultError::Malformed(_))),
+        "a roster that cannot advance must refuse the revoke; {}",
+        log.context()
+    );
+    assert_eq!(
+        a.open_object(&id).unwrap(),
+        SECRET,
+        "the session must still open what it sealed; {}",
+        log.context()
+    );
+
+    let mut reopened = Vault::open(dir_a.path().join("credentials"));
+    reopened.unlock(PASS_A).unwrap();
+    let opened = reopened.open_object(&id);
+    log.record(format!(
+        "after a fresh unlock: {:?}",
+        opened.as_ref().map(Vec::len)
+    ));
+    assert_eq!(
+        opened.ok().as_deref(),
+        Some(SECRET),
+        "a fresh unlock must still open what was sealed; {}",
+        log.context()
+    );
+    assert!(
+        a.read_devices().unwrap().contains(&b_id),
+        "the refused revoke must leave the roster as it was; {}",
+        log.context()
+    );
+}

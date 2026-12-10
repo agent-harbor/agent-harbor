@@ -1264,9 +1264,10 @@ impl Vault {
         // Rotate: fresh UMK, identity keys + passphrase path re-wrapped.
         let (new_wrapped, new_unlocked, new_umk) = wrapped.rotate_umk(ruk, old_umk)?;
 
-        // Re-wrap every per-secret DEK from the old UMK to the new UMK.
-        self.rewrap_all_objects(old_umk, &new_umk)?;
-
+        // Ready the roster for the new UMK before any object file changes:
+        // every step here can refuse (an entry the vault did not sign, a
+        // counter at its limit), and a refusal after the DEKs below were
+        // re-wrapped would leave them under a UMK that is never persisted.
         // Re-wrap the new UMK to each (verified) device's X25519 public key.
         for dev in roster.devices.iter_mut() {
             let recipient = RecipientPublicKey::from_bytes(dev.x25519_public);
@@ -1277,6 +1278,9 @@ impl Vault {
             .checked_add(1)
             .ok_or(VaultError::Malformed("UMK epoch overflow"))?;
         roster.advance_and_sign(identity, &wrapped.x25519_public, signed_by)?;
+
+        // Re-wrap every per-secret DEK from the old UMK to the new UMK.
+        self.rewrap_all_objects(old_umk, &new_umk)?;
 
         // Persist the rotated material.
         self.write_wrapped(&new_wrapped)?;
