@@ -59,8 +59,9 @@
 
 * Related
 
-  =issues/2026-11-30-create-tenant-partition-passes-its-tenant-id-as-a-parameter-a-do-block-cannot-take.org=
-  (the other M13 helper).
+  The record that ~create_tenant_partition~ bound its tenant id into a
+  =DO= block (the other M13 helper), closed 2026-12-10: fixed by
+  "fix(ah-core): embed the tenant UUID in partition DDL as a %L literal".
 
 * Confirmation
 

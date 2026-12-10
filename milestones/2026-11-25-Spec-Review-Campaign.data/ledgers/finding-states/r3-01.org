@@ -3153,7 +3153,7 @@
 :KEY: partition creation cannot execute as written
 :SEVERITY: HIGH
 :STATE: edit-pending
-:REF: d023 F24: open record issues/2026-11-30-create-tenant-partition-passes-its-tenant-id-as-a-parameter-a-do-block-cannot-take.org exists but no spec commit; owed: the partition-provisioning rule its Expected proposes (validated UUID as a quoted literal, never a bind parameter into DO) in an owning spec
+:REF: d023 F24: open record (create_tenant_partition binds its tenant id into a DO block; fixed by "fix(ah-core): embed the tenant UUID in partition DDL as a %L literal") existed but no spec commit; owed: the partition-provisioning rule its Expected proposes (validated UUID as a quoted literal, never a bind parameter into DO) in an owning spec
 :UPDATED: 2026-12-01T14:22:44
 :END:
 * cov-agent-harbor-docs-s2: partition operations lack a reliable identity and atomicity contract
@@ -3164,7 +3164,7 @@
 :KEY: partition operations lack a reliable identity and atomicity contract
 :SEVERITY: HIGH
 :STATE: resolved
-:REF: d023 F27 holds in part, below the bar (latent); folded into the F24 record issues/2026-11-30-create-tenant-partition-passes-its-tenant-id-as-a-parameter-a-do-block-cannot-take.org
+:REF: d023 F27 holds in part, below the bar (latent); folded into the F24 record (create_tenant_partition binds its tenant id into a DO block; fixed by "fix(ah-core): embed the tenant UUID in partition DDL as a %L literal")
 :UPDATED: 2026-12-01T14:22:44
 :END:
 * cov-agent-harbor-docs-s2: partitioning implemented can mean no partitions exist
