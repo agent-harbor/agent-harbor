@@ -5310,6 +5310,13 @@ test-public-pages-stale-routes:
 test-end-user-docker-image-discontinued:
     @python3 -I "{{root-dir}}/tests/end_user_docker_image_discontinued_test.py"
 
+# The security spec amendments of 2026-12-10 keep their wording; the test's
+# docstring names each finding and the specs it holds. Reads the tree; pass
+# --root <checkout> to read another one.
+[positional-arguments]
+test-security-spec-amendments *ARGS:
+    @python3 -I "{{root-dir}}/tests/security_spec_amendments_test.py" "$@"
+
 # The distro harness's own logic (matrix, docker invocation, outcome
 # judgement) with a fake docker. No containers.
 test-install-script-distro-harness:

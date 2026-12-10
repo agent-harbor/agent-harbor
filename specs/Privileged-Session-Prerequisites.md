@@ -5,6 +5,7 @@ last_updated: 2026-10-18
 ---
 
 <!-- cspell:words bootid cgroupfs reapproval reapproved STONITH systemd -->
+<!-- cspell:words runelevated -->
 
 # Privileged Session Prerequisites
 
@@ -288,6 +289,18 @@ duty is replaying approved prerequisite operations. It is not
 `ah-fs-snapshots-daemon`. The filesystem daemon's public protocol remains
 limited to filesystem and sandbox duties and MUST NOT expose `RunElevated`,
 `RegisterDecisionToken`, or another generic command-execution request.
+
+> ☐ Proposed, 2026-12-10, awaiting the owner's approval (security finding
+> `issues/2026-12-10-privileged-session-prerequisites-forbids-runelevated-on-the-snapshot-daemon-while-the-sudo-broker-is-built-on-it.org`).
+> The sudo broker's daemon backend sends exactly these two requests to this
+> daemon, and the daemon serves them today
+> ([Sudo-Broker.md → Reconciliation](Sandboxing/Sudo-Broker.md#reconciliation-with-the-privileged-session-prerequisites)).
+> The reconciliation recommends keeping this prohibition and withdrawing that
+> backend. The prohibition covers every build of the daemon, the per-worktree
+> test daemon below included: that daemon runs as root from the worktree's own
+> build, so a generic command-execution request there would have a root
+> process built from the worktree's code execute whatever its callers name. No
+> mode, socket or test flag re-enables the requests on any build.
 
 For Agent Harbor's own checkouts the filesystem snapshot daemon is a
 **per-worktree** prerequisite, not a per-host one. While developing Agent Harbor,
@@ -597,6 +610,12 @@ Required scenarios include:
    semantics.
 10. Advertised unattended reboot recovery has a real integration proof for its
     privileged and unprivileged preparation paths.
+11. No build of `ah-fs-snapshots-daemon`, the per-worktree test daemon
+    included, serves `RunElevated`, `RegisterDecisionToken` or another generic
+    command-execution request, and an agent's approved elevation never reaches
+    the snapshot daemon (☐ Proposed, 2026-12-10;
+    [Sudo-Broker.md → Reconciliation](Sandboxing/Sudo-Broker.md#reconciliation-with-the-privileged-session-prerequisites),
+    acceptance criteria ELEV-AC1 and ELEV-AC2).
 
 ## References
 

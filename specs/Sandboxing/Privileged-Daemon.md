@@ -91,6 +91,15 @@ The rule applies to these requests, which are every `Request` variant whose payl
 
 `RunElevated` also carries `run_as_uid`/`run_as_gid`. It is authorised by its single-use decision token, which must bind exactly that identity; the token's registration is the request that passes the rule above, so `RunElevated` cannot reach an identity its registrant could not name. The other requests carry no caller-chosen identity: the owned ZFS requests (`CreateZfsOwned`, `SnapshotZfsOwned`, `CloneZfsOwned`, …) carry a `ZfsResourceIdentity` of ownership labels, not a uid or gid, and the requests that chown a result back to the caller (`CreateZfsOwned`, `CloneBtrfs`, `SnapshotBtrfs`) use the peer credentials themselves.
 
+> ☐ Proposed, 2026-12-10, awaiting the owner's approval:
+> [Privileged-Session-Prerequisites.md → BP-6](../Privileged-Session-Prerequisites.md#bp-6-bootstrap-privileged-then-drop-immediately)
+> forbids this daemon to serve `RunElevated` and `RegisterDecisionToken`, on
+> every build, the per-worktree test daemon included. The sudo broker's
+> [reconciliation](Sudo-Broker.md#reconciliation-with-the-privileged-session-prerequisites)
+> recommends removing both requests. Until then a token binds the command and
+> the identity, but not the peer that redeems it, the environment or the
+> working directory.
+
 This is the rule the daemon has always stated for sandbox launches. Before 2026-12-01 it was applied only to `LaunchAgentHarborFsSandbox` and (uid only) `RegisterDecisionToken`; the FUSE and interpose mounts used the requested identity unchecked, so a peer able to open the socket could have the root daemon run a FUSE host as root or an interpose daemon as another user (`issues/2026-12-01-the-snapshot-daemon-runs-fuse-and-interpose-hosts-as-whatever-uid-the-request-names.org`).
 
 Clients therefore name an identity they hold. A non-root AgentHarborFS client names its effective uid, and the workspace directory's group when it holds that group (as its effective gid, or on Linux as a supplementary group), otherwise its effective gid. A root client names the workspace directory's owner, as before. The macOS sandbox launch and the FUSE helpers name the caller's effective uid and gid.

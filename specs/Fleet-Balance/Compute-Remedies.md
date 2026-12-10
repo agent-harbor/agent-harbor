@@ -144,12 +144,16 @@ says. Who verifies depends on the trust level of the hub it came through
   ([Hub-Trust.md → Executor endorsement](../Hub-Trust.md#executor-endorsement)).
   Every party that releases a secret to the executor checks the endorsement.
 
-The report must bind the verifier's nonce and the executor's enrollment key, and
-its launch measurement must be in the list of managed-executor image
+The report must bind the verifier's nonce, the hub and the executor's attested
+key: a key the executor generated inside the attested boot, never the
+enrollment key the hub generates or a key the hub supplied
+([Hub-Trust.md → Key binding](../Hub-Trust.md#key-binding), Proposed
+2026-12-10). Its measurement set, which covers the boot chain up to the program
+that generates that key, must be in the list of managed-executor image
 measurements signed by the Agent Harbor release key. The images are built
 reproducibly, so anyone can recompute the digests. A failed attestation
 quarantines the executor and fails the remedy with the reason. Attestation is
-repeated on every boot, when the enrollment key rotates and before the
+repeated on every boot, when the attested key rotates and before the
 endorsement expires.
 
 ### 5. Cloud VMs on the operator's account

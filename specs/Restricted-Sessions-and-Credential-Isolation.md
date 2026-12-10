@@ -4,6 +4,8 @@ status: Draft
 last_updated: 2026-07-21
 ---
 
+<!-- cspell:words clickpath -->
+
 # Restricted Sessions & Credential Isolation
 
 ## Summary
@@ -133,11 +135,85 @@ DOM: it is robust enough for reliable automation (far better than pure pixel
 vision) yet carries no script-execution or cookie-reading power.
 
 The restricted browser is additionally **kiosk-locked** so that _no sequence of
-clicks/keystrokes_ can reach a secret: DevTools disabled
-(`DeveloperToolsAvailability=DisallowedForForceInstalledExtensions`/off), URL
+clicks/keystrokes_ can reach a secret: DevTools disabled by the mandatory
+Chrome policy `DeveloperToolsAvailability=2` (`DeveloperToolsDisallowed`, see
+[Kiosk lock policy](#kiosk-lock-policy)), URL
 blocklist for `javascript:`/`view-source:`/`chrome://`/`file:`, no extensions, no
 address-bar scripting, downloads routed to the broker path. This closes the
 "vision agent opens DevTools and reads `document.cookie`" hole.
+
+#### Kiosk lock policy
+
+> ☐ Proposed, 2026-12-10, awaiting the owner's approval. This corrects the
+> value the lock named before, `DisallowedForForceInstalledExtensions`, which
+> is value 0, Chrome's default: it leaves DevTools available on every web page
+> (security finding of 2026-12-10,
+> `issues/2026-12-10-the-restricted-browser-kiosk-lock-names-the-devtools-policy-value-that-leaves-devtools-enabled.org`).
+
+`DeveloperToolsAvailability` is an integer enum. Its values, from Chromium's
+policy definition
+([`DeveloperToolsAvailability.yaml`](https://chromium.googlesource.com/chromium/src/+/main/components/policy/resources/templates/policy_definitions/Miscellaneous/DeveloperToolsAvailability.yaml)),
+are:
+
+| Value | Name                                                  | Effect                                                                                                               |
+| ----- | ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `0`   | `DeveloperToolsDisallowedForForceInstalledExtensions` | The default. DevTools and the JavaScript console stay available, except on extensions installed by enterprise policy |
+| `1`   | `DeveloperToolsAllowed`                               | DevTools available everywhere, policy-installed extensions included                                                  |
+| `2`   | `DeveloperToolsDisallowed`                            | No DevTools and no element inspection; the shortcuts and menu entries that open them are gone                        |
+
+Only `2` locks the kiosk. The lock therefore holds all of these:
+
+- **The value is the JSON integer `2`**, written as a mandatory policy in the
+  browser domain's managed policy directory (`/etc/opt/chrome/policies/managed/`
+  for Google Chrome, `/etc/chromium/policies/managed/` for Chromium), owned by
+  root and not writable by the browser domain's account. A recommended policy,
+  which the user may override, does not lock anything. A string such as `"2"`
+  or an enum name is not an integer, so it fails the policy's schema and Chrome
+  ignores it, which leaves the default `0`.
+- **`DeveloperToolsAvailabilityAllowlist` is unset.** Chrome reads it before
+  `DeveloperToolsAvailability`, and a URL that matches it gets DevTools back.
+- **`view-source:*` stays in `URLBlocklist`.** Value `2` removes the
+  shortcut and menu entries for viewing a page's source; the policy's own
+  description says that blocking the scheme as well is what fully blocks it.
+- **Nothing drives the kiosk by inspecting its pages over the DevTools
+  protocol.** Value `2` also restricts inspection of the browser's targets over
+  `--remote-debugging-port`, `--remote-debugging-pipe` and the
+  `chrome.debugger` API. The restricted RPC's screenshot, accessibility tree and
+  synthetic input therefore come from outside the browser's DevTools protocol
+  (the desktop-automation model above), and no exception reopens DevTools for
+  the broker's sake. How the login domain writes the session into the profile
+  under this constraint is [open question 5](#open-questions).
+
+The browser domain refuses to start a restricted instance whose managed policy
+file does not hold these values.
+
+| ID       | Threat                                                                                                                  | Answer                                                                                                         | Acceptance           |
+| -------- | ----------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- | -------------------- |
+| KIOSK-T1 | The agent opens DevTools on a page (F12, Ctrl+Shift+I, Ctrl+Shift+J, Ctrl+Shift+C, Inspect) and reads `document.cookie` | `DeveloperToolsAvailability=2`. Value `0`, the default the lock named before, leaves DevTools on for web pages | KIOSK-AC1, KIOSK-AC3 |
+| KIOSK-T2 | The lock is written as `0`, `1`, an enum name or a string, and Chrome applies the default                               | The policy holds the JSON integer `2`, and a restricted instance does not start with any other value           | KIOSK-AC2            |
+| KIOSK-T3 | An entry in `DeveloperToolsAvailabilityAllowlist` gives DevTools back for a URL                                         | The allowlist is unset, and a restricted instance does not start with one                                      | KIOSK-AC2            |
+| KIOSK-T4 | The policy is set as recommended, or where the browser domain's account can write it, and is overridden                 | Only the mandatory, root-owned managed policy directory                                                        | KIOSK-AC2            |
+| KIOSK-T5 | Viewing the page source (Ctrl+U, `view-source:`) shows a token embedded in the page                                     | Value `2` removes the entry points, and `view-source:*` stays in `URLBlocklist`                                | KIOSK-AC3            |
+| KIOSK-T6 | A DevTools protocol client attaches to the kiosk's pages                                                                | Value `2` restricts target inspection over the protocol, and nothing in the lock depends on that inspection    | KIOSK-AC3            |
+
+Acceptance criteria:
+
+- **KIOSK-AC1.** This section and milestone M2 name
+  `DeveloperToolsAvailability=2`, and no file in the tree gives
+  `DeveloperToolsAvailability` another value.
+  `tests/security_spec_amendments_test.py` checks both and fails on the wording
+  this section replaced.
+- **KIOSK-AC2.** M2's `test_kiosk_policy_disallows_devtools`: the managed
+  policy the browser domain writes holds `"DeveloperToolsAvailability": 2` as a
+  JSON integer and no `DeveloperToolsAvailabilityAllowlist`, in the mandatory
+  directory, owned by root and not writable by the browser domain's account.
+  The value `0`, the value `1`, the string `"2"`, an allowlist entry and a
+  writable file each make the test fail and keep a restricted instance from
+  starting.
+- **KIOSK-AC3.** M2's `e2e_kiosk_no_clickpath_reveals_cookie`: F12,
+  Ctrl+Shift+I, Ctrl+Shift+J, Ctrl+Shift+C, Ctrl+U and the context menu's
+  Inspect, sent as synthetic input, open no DevTools window and no source view,
+  and the cookie never appears in a screenshot or in the accessibility tree.
 
 ## Security domains
 
@@ -341,6 +417,14 @@ tier** (all an agent gets on a restricted instance):
    signed-bundle idea) — needed for hosted deployments; likely later.
 4. **Where the domain boundary is drawn on each host** — separate UID (Linux
    userns), container, or full VM — and the per-platform conformance artifact.
+5. **Driving the kiosk without DevTools-protocol inspection** (Proposed,
+   2026-12-10). With `DeveloperToolsAvailability=2` the broker cannot inspect
+   the kiosk's pages over the DevTools protocol
+   ([Kiosk lock policy](#kiosk-lock-policy)). The restricted RPC can come from
+   the OS (screen capture, the platform accessibility API, synthetic input).
+   How does the login domain write the established session into the profile:
+   with the browser stopped, into the profile on disk, or through another
+   channel? Re-enabling DevTools for any URL is not an answer.
 
 ## Milestones
 

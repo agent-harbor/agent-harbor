@@ -334,6 +334,9 @@ jobs:
       - name: Verify the end-user Docker image stays discontinued
         run: just test-end-user-docker-image-discontinued
 
+      - name: Verify the security spec amendments keep their wording
+        run: just test-security-spec-amendments
+
       - name: Verify the Homebrew cask is staged for Apple Silicon
         run: just test-stage-homebrew-cask
 
