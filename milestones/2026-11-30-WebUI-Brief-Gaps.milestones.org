@@ -156,19 +156,20 @@
 
 *** Implementation Details
     - =humanAuthor= decides by account id. A =user_input= whose =user_id= is the viewer's is =self=; any other =user_id= is an =operator= named by its =user_name= (or the id). With no =user_id= the row is =self= only while no other human took part; otherwise it is an =operator= under its =user_name=, or "Unknown" with the initials =?= when it has none. =SELF_NAMES= is gone, and the viewer's display name no longer makes a row =self=; it only gives the viewer's mark its initials.
-    - =toFeedItems= works out once whether another human took part (=otherHumansTookPart=): the session's owner when it is not the viewer (the new =FeedOptions.owner=), or any =user_input= whose =user_id= is not the viewer's.
+    - =toFeedItems= works out once whether another human took part (=otherHumansTookPart=): the session's owner when it is not the viewer (the new =FeedOptions.owner=, read only with the viewer's id), any =user_input= whose =user_id= is not the viewer's (a sub-agent's prompt excluded), or a =participant_id= on a resume or a status that is not the viewer's (00259c0bf). The viewer's id is trimmed, as the events' account ids are.
     - An answered question's =answeredBy= uses the same =self= author (=selfAuthor=).
     - The synthetic =authors-and-models= story fixture is drawn as before: its =native-session= inputs are a sub-agent prompt and a task notification, not human rows, and its human rows carry account ids.
 
 *** Key Source Files
     - webui/shared/src/lib/activity-feed/feed-items.ts - =humanAuthor=, =selfAuthor=, =otherHumansTookPart=, =FeedOptions.owner=.
-    - webui/app/src/components/activity-feed/__tests__/feed-authors.test.ts - the milestone's test and its control.
+    - webui/app/src/components/activity-feed/__tests__/feed-authors.test.ts - the milestone's test (with the Unknown row's =?= initials) and its control; a name-only input in a shared session, the viewer's own display name included, is an =operator=; the review's cases: a resume by another operator, a sub-agent prompt with another account id, the owner without a viewer id, a viewer id with stray spaces (red before 00259c0bf).
 
 *** Outstanding Tasks
     - [X] Make the test above pass and change its =it.fails= to =it=.
     - [ ] The second deliverable is met inside the feed only: =toFeedItems= reads the input account ids and takes the owner as =FeedOptions.owner=, but no page passes the owner, and none passes the viewer (=self=) either. Question for the owner: which field of the session answer names its owner, and should the task page pass it, together with the signed-in account as =self=? Until then a page's feed treats every =user_input= with an account id as an =operator= row, as it did before.
     - [ ] Question for the owner: FST-1 counts the session's human participants by account id. Two inputs with no account id but different =user_name= values, in a session with no account ids, are both the viewer's under this rule. Should a differing =user_name= also count as another participant?
     - [ ] Not run here (needs =ah= on PATH): =gui-styles.test.ts= and the other vitest files that load =ah-recording:= fixtures.
+    - [ ] Left as found: an operator without an account id is coloured by the key of its name, which an account id with the same text shares (FEED-4 keys colour on the account id); and an answered question's =answeredBy= taken from a resume's =participant_id= is replaced by the author of the next human input, as before this milestone.
 
 ** WBG-M7: Rows after a pending fork keep readable text
    :PROPERTIES:
