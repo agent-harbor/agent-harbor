@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: provisional
+  :status: resolved
+  :resolved: 2026-12-10
   :recorded: 2026-12-10
   :observed_in: agent-harbor agents @ 180492580f (spec-vs-implementation audit, code reading; not run)
   :area: specs/Hosted-Tenant-Isolation.md (§ "Registry"); crates/ah-migrate/src/lib.rs (=WORKSPACES_REQUEST_PRIVILEGES=, =REQUEST_SIGNED_TENANT_TABLES=)
@@ -84,3 +85,27 @@
   expected true, where the registry rows say false. Negative control:
   =has_table_privilege('ah_request', 'workspaces', 'UPDATE')= (table-wide) is
   false, as the registry implies.
+
+* Fix (2026-12-10)
+
+  The rows are corrected to the code; no grant changed.
+
+  - =workspaces=: =ah_request= is "S/I/D + U(11 columns)". Its note names the
+    catalog routes that use them (=DELETE /api/v1/workspaces/{id}= among
+    them), the ten enrollment columns besides =team_id=, and the request
+    role's USAGE on =workspaces_id_seq=.
+  - =fs_snapshots=: =ah_request= is "S/I/D". Its note points to § "The
+    server's own filesystem" for the DELETE and names the request role's
+    USAGE on =fs_snapshots_id_seq=.
+  - § "Design rules", rule 5 no longer gives =workspaces.team_id= as a
+    single-column UPDATE.
+  - =registry_privileges_match_ah_migrate_grants= in
+    crates/ah-migrate/src/tests/tenant_isolation_registry.rs compares every
+    principal's cell of every row ah-migrate converges with the grant it
+    issues: the table privileges, and a column grant's columns by name or by
+    count. Against the spec of agents 6f500b6726 it reported both rows, and
+    also the delivery worker's column-only SELECT on =task_operations= and
+    =workflow_runs=, which the registry showed as a table-wide "S".
+  - Not checked by the test: sequence grants, which only the notes state.
+  - Not decided here: whether the request login should hold DELETE on
+    =workspaces= at all. This fix states the grant; it does not change it.

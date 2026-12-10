@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: provisional
+  :status: resolved
+  :resolved: 2026-12-10
   :recorded: 2026-12-10
   :observed_in: agent-harbor agents @ 180492580f (spec-vs-implementation audit, code reading; not run)
   :area: specs/Hosted-Tenant-Isolation.md (§ "Registry"); crates/ah-migrate/src/lib.rs (=REQUEST_SIGNED_TENANT_TABLES=, =UNSERVED_TENANT_TABLES=)
@@ -113,3 +114,32 @@
   =HOSTED_BADGE_RELATIONS= and the other per-relation constants. Today it
   reports the 51 names above. Negative control: =binding_budgets= (in both)
   is not reported.
+
+* Fix (2026-12-10)
+
+  The spec is corrected to the code; no grant changed.
+
+  - specs/Hosted-Tenant-Isolation.md § "Registry" has a row for each of the
+    51 relations, with the privileges ah-migrate converges: the seven class
+    R relations, =session_recovery_evidence= (class L) and the 43 class U
+    relations. =chat_webhook_deliveries= has its own subsection, "Unserved
+    relation without a tenant column". The three class R relations the spec
+    described in prose only (=conversations=, =history_sync_cursors=,
+    =voice_call_records=) are rows too, and the FSA12 sync-state relations
+    moved from their own table into the registry. Mechanism 3 of
+    § "Enforcement" names five supervision ledgers.
+  - The Confirmation above is now a test,
+    =registry_lists_every_relation_ah_migrate_converges= in
+    crates/ah-migrate/src/tests/tenant_isolation_registry.rs. It parses every
+    table under § "Registry" and fails on a relation ah-migrate converges
+    without exactly one row (or with another class, tenant column or forced
+    row-level security), and on a row of a class ah-migrate converges that
+    names a relation it does not. Against the spec of agents 6f500b6726 it
+    reported 55 relations: the 51 and =chat_webhook_deliveries= above, and the
+    three prose-only ones. Its companion
+    =registry_privileges_match_ah_migrate_grants= compares each principal's
+    cell with the grant.
+  - Still open, now stated in the rows: the request role's UPDATE on
+    =session_recovery_evidence= (issues/2026-12-07-the-hosted-request-role-can-update-the-append-only-recovery-evidence-ledger.org)
+    and the missing boot check for =approval_front_ends= (the companion
+    draft above).
