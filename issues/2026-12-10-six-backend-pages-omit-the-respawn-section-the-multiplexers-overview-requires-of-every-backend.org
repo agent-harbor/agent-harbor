@@ -1,0 +1,58 @@
+#+TITLE: Six backend pages omit the respawn section that the multiplexers overview requires of every backend
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726
+  :area: specs/Terminal-Multiplexers/ (=iTerm2.md=, =Windows-Terminal.md=, =Ghostty.md=, =Tilix.md=, =Vim.md=, =Emacs.md=)
+  :spec: =specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md= § Design choices and rationale (=respawn_pane=)
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-tmux, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  =rg -c -i respawn specs/Terminal-Multiplexers/= at 6f500b6726 finds a "Replacing a Pane's
+  Process (Respawn)" section in =tmux.md= (:82), =Kitty.md= (:137), =WezTerm.md= (:184),
+  =Zellij.md= (:85) and =GNU-Screen.md= (:164) only. =iTerm2.md=, =Windows-Terminal.md=,
+  =Ghostty.md=, =Tilix.md=, =Vim.md= and =Emacs.md= never mention it.
+  In code, only tmux (=crates/ah-mux/src/tmux.rs:1524@6f500b6726=) and the native multiplexer
+  (=crates/ah-mux-ah/src/lib.rs:410@6f500b6726=) override =respawn_pane=; the other backends inherit
+  the =NotAvailable= default (=crates/ah-mux-core/src/lib.rs:262@6f500b6726=), and
+  =crates/ah-cli/src/viewer_respawn.rs:476@6f500b6726= falls back to a new window. That behaviour is
+  undocumented for those six backends.
+
+  Impact: Documentation; a reader cannot tell whether a crashed viewer in those backends is reopened
+  in place, and Vim, Neovim and Emacs do have primitives that are never considered.
+
+* Expected
+  =specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md:119@6f500b6726=: "Each backend's page
+  records its primitive or why it has none; a backend without one returns NotAvailable and its
+  caller reopens the viewer in a new window." The template
+  (=Multiplexer-Description-Template.md=) has no section for it either. Candidates the missing
+  pages would have to weigh: Neovim =termopen()= / =jobstart= in the same window after
+  =:bdelete=; Emacs =vterm= in the same window; iTerm2's =write text= into the session's shell
+  (which the overview rules out as "no substitute").
+
+* Evidence
+  Nothing was run: the finding is inferred from reading the code and the specifications at
+  agent-harbor 6f500b6726.
+  - =rg -n -i respawn specs/Terminal-Multiplexers/=
+  - =rg -l 'fn respawn_pane' crates/ah-mux/src crates/ah-mux-ah/src=
+
+* Suggested direction
+  Add the respawn section to the template, and to the six pages: the primitive, or why the backend
+  has none.
+
+* Related
+  - =specs/Live-Upgrades.md= § Restart in place
+
+* Confirmation
+  Not yet confirmed.
+
+  No program behaviour is involved, but a docs lint can detect it: for each backend page in
+  =specs/Terminal-Multiplexers/=, require a "Replacing a Pane's Process" heading (tmux.md,
+  Kitty.md, WezTerm.md, Zellij.md and GNU-Screen.md have one). Today it fails for exactly the six
+  pages named under * Observed, and it passes once each has the section. The lint belongs with the
+  repository's other specification lints.

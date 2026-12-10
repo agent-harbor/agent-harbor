@@ -1,0 +1,68 @@
+#+TITLE: kitty and WezTerm keep a workspace tool's pane open after the tool exits with status 0
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726
+  :area: crates/ah-mux/src/kitty.rs (=split_pane=, =--hold=), crates/ah-mux/src/wezterm.rs (=split_pane=, =open_tab=)
+  :spec: =specs/TUI-PRD.md= § Task Window and Workspace Tools ("When the tool exits")
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-tmux, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  - A tool pane runs =/bin/sh -c <script>=; the script ends with =exit 0= after a 0 status, and after
+    showing the status and waiting for a key for any other status
+    (=crates/ah-tui-multiplexer/src/workspace_tool_placement.rs:228-276@6f500b6726=). On tmux the
+    script first turns =remain-on-exit= off for its own pane (:238-248), so the pane closes when the
+    script ends. Nothing does the same for kitty or WezTerm.
+  - kitty: =split_pane= launches every initial command as =launch ... --hold -- bash -c <cmd>=
+    (=crates/ah-mux/src/kitty.rs:811-822@6f500b6726=). =--hold= keeps the window open after =bash=
+    exits (Kitty.md:141), so a tool opened with =placement = split= leaves its window behind. (With
+    =placement = new-window= kitty runs no command at all, see the =open_window= issue.)
+  - WezTerm: =split_pane= follows the command with =exec bash -l= (=crates/ah-mux/src/wezterm.rs:713-716@6f500b6726=),
+    so once the script exits 0 the pane becomes a login shell. =open_window= (=open_tab=) spawns the
+    default shell and types the command into it (:524-575, :752-811), so the tab returns to that
+    shell when the tool ends.
+  - kitty's =--hold= and WezTerm's =exec bash -l= apply to every initial command, the agent panes of a
+    split launch included; for those, keeping a finished pane is what tmux does too
+    (=remain-on-exit on=, =crates/ah-tui-multiplexer/src/session_launcher.rs:61-65@6f500b6726=).
+
+  Impact: Under kitty (=placement = split=) and WezTerm (either placement) every tool pane turns
+  into a shell when the tool ends, and the user closes each one by hand.
+
+* Expected
+  =specs/TUI-PRD.md:153-155@6f500b6726=: "A tool that exits with status 0 closes its pane or window (or
+  its in-viewer view). A non-zero exit keeps it open showing the exit status and "press any key to
+  close", so a failing command is not lost."
+
+* Evidence
+  Nothing was run: the finding is inferred from reading the code and the specifications at
+  agent-harbor 6f500b6726.
+  Inferred from code reading, not executed. kitty 0.47.0's =kitty/launch.py= (installed on the audit
+  host) documents =--hold= as "Keep the window open even after the command being executed exits, at a
+  shell prompt."
+  - =sed -n 228,276p crates/ah-tui-multiplexer/src/workspace_tool_placement.rs=
+  - =sed -n 811,822p crates/ah-mux/src/kitty.rs=
+  - =sed -n 697,725p crates/ah-mux/src/wezterm.rs=; =sed -n 524,575p crates/ah-mux/src/wezterm.rs=
+
+* Suggested direction
+  Let the tool script decide (it already holds a failing tool), i.e. no =--hold= and no =&& exec
+  bash -l= for these panes (a flag on the call, or callers that want a finished pane kept, like the
+  agent launch, wrap their command the way the tool script does); spawn the WezTerm tab with the
+  command (=wezterm cli spawn -- ...=) instead of typing it.
+
+* Related
+  - =issues/2026-12-10-kitty-open-window-runs-no-init-command-and-drops-env-and-focus-false-so-a-new-kitty-tab-gets-only-a-shell.org=
+  - =issues/2026-12-10-tmux-md-workspace-tool-script-uses-remain-on-exit-failed-and-ah-id-tool-window-names-that-the-adapter-does-not.org=
+  - =issues/2026-12-10-wezterm-open-window-types-its-command-into-the-default-shell-and-drops-the-windows-environment.org=
+    (WezTerm's =open_window= typing its init command into a default shell)
+
+* Confirmation
+  Not yet confirmed.
+
+  With a fake =kitty= that logs its argv, =split_pane(.., Some("true"))= logs =--hold=. In WezTerm,
+  open a workspace tool whose command is =true= with =placement = split=: after it ends, =wezterm
+  cli list= still lists its pane, running =bash=. Expected: the pane is gone.

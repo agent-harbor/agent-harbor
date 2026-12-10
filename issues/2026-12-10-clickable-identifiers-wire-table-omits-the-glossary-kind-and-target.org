@@ -1,0 +1,49 @@
+#+TITLE: The =IdentifierSpans= wire table of Clickable-Identifiers.md omits the glossary kind and its ={ term, definition, anchor }= target that the same spec requires
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a29
+  :area: specs/Clickable-Identifiers.md (§ Source-map format); crates/ah-identifiers/src/kind.rs; future SessionEvent::IdentifierSpans in crates/ah-rest-api-contract
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-top-2, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The wire table under § Source-map format lists the span field "=id_kind= (=file=, =milestone=, =issue=, =requirement=, =commit=, =session=, =url=)" (=specs/Clickable-Identifiers.md:458@0abed1535a29=) and the added target fields "=key=; =id=; =commit= and =repo=; =session_id=, =handle= and =short_id=; =url=" (=:459=). Neither names a =glossary= kind nor the =term=, =definition= and =anchor= target fields. The CLK1 prototype mirrors the table: =enum Kind= in =crates/ah-identifiers/src/kind.rs:11@0abed1535a29= has seven variants and =Kind::ALL: [Kind; 7]= (=:34=), no glossary.
+
+  Severity: spec inconsistency today, but the SSZ rule that a shipped variant
+  keeps its layout means a CLK2 implementation of the table as written cannot
+  later carry glossary targets without another union variant.
+
+* Expected
+
+  The same spec requires the glossary kind on the wire:
+  - CLK-AREQ2 (=specs/Clickable-Identifiers.md:56@0abed1535a29=, kind list: "glossary terms") and CLK-AREQ10 (=:145=) make glossary terms a marked kind.
+  - § Source-map format, targets (=:444=): "for a glossary term the term, its definition text and its anchor".
+  - § Glossary terms and tooltips (=:582=): "A mark carries its glossary target ={ term, definition, anchor }= in the source map … so a client shows the tooltip without a request."
+  - § Configuration (=:792=): =open.<kind>.command= lists =glossary= among the kinds.
+  - § Source-map format "On the wire" says =SessionEvent= variants keep their layout once shipped and a change needing a new field adds a new variant (Session-Events.md, rules 1 and 2), so the table is the layout =IdentifierSpans= will be frozen at.
+
+* Evidence
+
+  Found by reading code at 0abed1535a29; nothing was run. Re-checked unchanged
+  at 3ea0520f0533.
+
+  Read the spec sections cited and =crates/ah-identifiers/src/kind.rs=. CLK13 (=milestones/2026-11-16-Clickable-Identifiers.milestones.org=, planned) lists "The glossary target in the source map (term, definition, anchor)" as a deliverable, while CLK2 (planned, earlier in the queue) ships =IdentifierSpans= from the table as it stands. Check: once fixed, the wire table names =glossary= in =id_kind= and =term=, =definition=, =anchor= among the added target fields, and the SSZ golden for =IdentifierSpans= (=crates/ah-rest-api-contract/tests/session_event_wire_golden.rs=) includes a glossary target from its first version.
+
+* Related
+
+  specs/Clickable-Identifiers.md; specs/Session-Events.md (wire compatibility of the SSZ union); milestones CLK2, CLK13.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate this: two statements in the project's documents
+  disagree. It is confirmed by an independent reader re-checking the quotes in *
+  Observed against both documents at the current tip, and closed by the edit
+  that makes them agree.

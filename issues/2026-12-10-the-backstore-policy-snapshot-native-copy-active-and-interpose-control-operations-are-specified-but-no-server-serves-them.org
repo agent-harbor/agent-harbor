@@ -1,0 +1,87 @@
+#+TITLE: The backstore, policy, snapshot.native, snapshot.copy_active and interpose control operations are specified, but no AgentHarborFS server serves them
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/agentharborfs-proto/src/messages.rs= (=Request= union); =crates/agentharborfs-fuse-host/src/adapter.rs= (=handle_control_ioctl=); =crates/agentharborfs-daemon/src/daemon.rs=; =crates/agentharborfs-winfsp-host/src/main.rs=; =crates/agentharborfs-ffi/src/c_api.rs= (=af_control_request=); =crates/ah-cli/src/agent/fs.rs=
+  :spec: =specs/AgentHarborFS/AgentHarborFS-Control-Messages.md= (New: Backstore lifecycle, New: Interpose policy configuration, New: Windows open-redirect policy, Snapshot on backstore); =specs/AgentHarborFS/AgentHarborFS-CLI.md= (Command Overview, Behavior and Core Mapping); =specs/Schemas/agentharborfs-control.{request,response}.logical.json=
+  :kind: gap
+  :severity: medium
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - The SSZ =Request= union (=crates/agentharborfs-proto/src/messages.rs:20-358@3ea0520f05=)
+    has no =backstore.create_ramdisk=, =backstore.attach_hostfs=, =policy.set=,
+    =policy.get=, =snapshot.native= or =snapshot.copy_active= variant. The only
+    backstore request is the test-only =DaemonStateBackstore= ("for testing",
+    =messages.rs:117=). It is what the interpose daemon's bound-channel gate refuses
+    as =backstore.status= (=crates/agentharborfs-daemon/src/daemon.rs:4015-4016=).
+  - =interpose.set= / =interpose.get= exist only as a generic key/value
+    =InterposeSetGet { key, value }= (=messages.rs:2561-2564=). No server handles
+    it:
+    - the FUSE host answers "Unsupported operation" / =ENOTSUP=
+      (=crates/agentharborfs-fuse-host/src/adapter.rs:2527-2531=);
+    - the interpose daemon answers "Request type not implemented"
+      (=daemon.rs:2963=; its only =InterposeSetGet= arm is the bound-channel refusal
+      at =:4003=);
+    - the WinFsp host and the FSKit FFI fall to "Unsupported operation"
+      (=crates/agentharborfs-winfsp-host/src/main.rs:3143=,
+      =crates/agentharborfs-ffi/src/c_api.rs:906=);
+    - the unused XPC dispatcher in =crates/agentharborfs-fskit-host/src/xpc_control.rs:115=
+      panics with =todo!()=.
+  - The CLI has no =backstore=, =policy= or =snapshot copy-active= subcommand
+    (=crates/ah-cli/src/agent/fs.rs:240-262=). Its =interpose set= sends the keys
+    =enabled=, =max_copy_bytes= and =require_reflink= (=fs.rs:1118-1164=), not
+    the spec's =forwarding=.
+
+  Severity: seven of the spec's thirteen control operations and five CLI
+  commands do not exist; =ah agent fs interpose set= is accepted by the CLI but
+  always refused by the server.
+
+* Expected
+
+  =specs/AgentHarborFS/AgentHarborFS-Control-Messages.md:26-53@3ea0520f05=
+  specifies, with no implementation status:
+  =backstore.create_ramdisk { fs, size_mb, opts? } -> { mount, supports_native_snapshots }=,
+  =backstore.attach_hostfs { root } -> { root }=,
+  =backstore.status -> { kind, root_or_mount, supports_native_snapshots }=,
+  =interpose.set { forwarding: "eager_upperize|disabled", max_copy_bytes, require_reflink }=,
+  =interpose.get=, =policy.set { windows: { open_redirect } }=, =policy.get=,
+  =snapshot.native { label } -> { id }= and =snapshot.copy_active { label } -> { id }=.
+  =AgentHarborFS-CLI.md:35-57,75-83@3ea0520f05= gives the CLI commands for each
+  of them. =AgentHarborFS-CLI.md:112-113= says the FUSE adapter supports all of
+  them. Both logical schemas list them all as operations.
+
+  The only acknowledgement is in Control-Messages § Bound control channels
+  (=:211-212=): "There is no =policy.set= request ... yet".
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  Either implement the operations, or mark them planned in Control-Messages,
+  the CLI spec and the schemas and remove them from the CLI spec's "Supported
+  operations" list. The CLI's =interpose= flags and exit status are filed
+  separately:
+  =issues/2026-12-10-ah-agent-fs-interpose-get-and-set-exit-0-when-every-request-fails-and-print-only-log-lines.org=.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah agent fs interpose set --mount <M> --max-copy-bytes 1= against a FUSE
+  mount logs "max_copy_bytes: Failed to set - Unsupported operation" and exits 0
+  (see the issue on that command's error handling). =ah agent fs backstore status --mount <M>=
+  is an unknown subcommand.
+
+  Test idea: a proto-level table test that every operation named in the logical
+  request schema has a =Request= variant and a non-=ENOTSUP= answer from each
+  host the spec says serves it.

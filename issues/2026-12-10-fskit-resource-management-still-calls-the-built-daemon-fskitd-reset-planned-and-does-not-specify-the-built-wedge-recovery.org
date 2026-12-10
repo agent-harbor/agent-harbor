@@ -1,0 +1,75 @@
+#+TITLE: FsKit-Resource-Management.md still calls the daemon fskitd reset "planned" though it is built, and does not specify the built wedge recovery that kills every extension and force-unmounts every AgentHarborFS mount
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/ah-fs-snapshots-daemon/src/operations.rs= (=handle_reset_fskit=, =handle_recover_agentharborfs_wedge=); =crates/ah-fs-snapshots-daemon/src/types.rs=; =crates/ah-cli/src/system.rs= (=reset-fskitd=, =recover-agentharborfs-wedge=); =crates/agentharborfs/src/modes/fskit.rs= (=escalate_teardown_to_daemon_reset=)
+  :spec: =specs/AgentHarborFS/FsKit-Resource-Management.md= (§ 3.5 Privileged-daemon integration (planned); § 4 Operator surface)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Everything § 3.5 lists as planned exists at the tip:
+
+  - =Request::ResetFskit(ResetFskitRequest)= in the daemon's SSZ union
+    (=crates/ah-fs-snapshots-daemon/src/types.rs:86=, =:350=), served by
+    =handle_reset_fskit= (=operations.rs:5379-5460=), which reimplements
+    =scripts/reset-fskitd.sh= (=operations.rs:4974-5210=: detect, refuse if live,
+    =killall fskitd=, clear the =livefsd= registry, reclaim).
+  - =ah system reset-fskitd [--force]= (=crates/ah-cli/src/system.rs:139-152=,
+    =:256-276=).
+  - The FSKit teardown-failure path escalates to it
+    (=crates/agentharborfs/src/modes/fskit.rs:668-699=, called at =:1117-1121=).
+  - =scripts/restart-fskitd.sh:11-13,63= prefers it.
+
+  A second operation exists that the spec does not describe:
+  =Request::RecoverAgentHarborFsWedge= (=types.rs:93-103=), =ah system
+  recover-agentharborfs-wedge= (=system.rs:153-158=, =:230=), served by
+  =handle_recover_agentharborfs_wedge= (=operations.rs:5466-5527=): =killall -9
+  AgentHarborFSKitExtension= (every instance, every user's volume), then
+  =umount -f= of *every* mount whose =mount(8)= line names AgentHarborFS and
+  =hdiutil detach -force= of its device, then the standard reset — with no
+  confirmation gate and no check that the mounts are the wedged ones.
+
+  Severity: documentation; but the undocumented recovery is host-wide and forces
+  unmounts the spec says must never be forced.
+
+* Expected
+
+  =specs/AgentHarborFS/FsKit-Resource-Management.md:194-203@3ea0520f05=: "§ 3.5
+  Privileged-daemon integration (planned) ... A gated =ResetFskit= operation ...
+  invoked by the FSKit teardown-failure path and surfaced as =ah system
+  reset-fskitd=." § 4 (=:205-214=) lists only the =just= recipes and the
+  diagnostics. The spec's rules for the escalation it does describe are "Refuse
+  if any *live* AgentHarborFS mount is present" (=:183-184=) and "Forced unmounts
+  are removed from every AgentHarborFS teardown path" (=:116=); A7 (=:63-66=)
+  makes =recover()= "a *gated escalation*, not a routine step".
+
+  Proposed: mark § 3.5 implemented and point at the code; add the wedge recovery
+  (when it applies, why forcing is safe after the extension is killed — A3 says
+  =fskitd= then drops the registration itself — and that it disrupts every
+  FSKit AgentHarborFS mount on the host); list both commands in § 4. If a
+  narrower recovery is wanted (only the wedged mount, with confirmation), that
+  is a code change.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+* Related
+
+  - =issues/2026-12-10-fskit-cleanup-paths-still-force-unmount-or-force-detach-a-live-fskit-mount-and-tell-the-operator-to-reboot.org=
+    (the script and =Drop= paths that force without killing the extension first).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Read side by side: =ah system --help= lists =reset-fskitd= and
+  =recover-agentharborfs-wedge=; § 3.5 calls the first planned and § 4 names
+  neither.
