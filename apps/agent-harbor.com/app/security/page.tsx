@@ -9,6 +9,7 @@ import Navbar from '../components/layout/Navbar';
 import Footer from '../components/layout/Footer';
 import ComparisonMatrix from '../components/security/ComparisonMatrix';
 import SecurityPillars from '../components/security/SecurityPillars';
+import { withCode } from '../components/security/InlineCode';
 import { sandboxingDocsUrl } from '../lib/constants';
 
 export const metadata: Metadata = {
@@ -47,9 +48,10 @@ const defaults: { title: string; text: string }[] = [
 
 /** What the sandbox does not stop, stated as plainly as what it does. */
 const boundary: string[] = [
+  // A span in backticks is a flag, set in monospace.
   'Paths you mount writable, and the hosts you allow, are reachable: the sandbox enforces the access you grant, not the judgement behind it.',
-  'A session you start with --no-sandbox runs directly on your machine.',
-  'In the default dynamic mode the host’s files stay writable outside the hidden paths; choose --mode static for a read-only host.',
+  'A session you start with `--no-sandbox` runs directly on your machine.',
+  'In the default dynamic mode the host’s files stay writable outside the hidden paths; choose `--mode static` for a read-only host.',
   'A flaw in the kernel itself is outside what any namespace sandbox can contain. Run a supported kernel with current security fixes.',
 ];
 
@@ -57,7 +59,7 @@ export default function SecurityPage() {
   return (
     <>
       <div className="fixed inset-0 bg-grid-pattern pointer-events-none z-0"></div>
-      <Navbar />
+      <Navbar current="security" />
 
       <main className="relative z-10 pt-32 pb-24">
         <section className="max-w-5xl mx-auto px-6 sm:px-8 text-center">
@@ -127,7 +129,7 @@ export default function SecurityPage() {
           </h2>
           <ul className="mt-6 space-y-3 list-disc pl-6 text-on-surface-variant leading-relaxed">
             {boundary.map(line => (
-              <li key={line}>{line}</li>
+              <li key={line}>{withCode(line)}</li>
             ))}
           </ul>
         </section>

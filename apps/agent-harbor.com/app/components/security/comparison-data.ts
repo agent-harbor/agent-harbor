@@ -5,6 +5,9 @@
  * The head-to-head comparison behind the Sandboxing & Security page: four ways
  * to run a coding agent, compared capability by capability.
  *
+ * Cell text is plain copy in which a span in backticks is a literal (a flag,
+ * path or command), rendered in monospace.
+ *
  * Every Agent Harbor cell describes what ships today, or carries
  * `availability: 'planned'` and says so. Claims about the other approaches are
  * limited to their documented, default behaviour:
@@ -104,16 +107,16 @@ export const comparisonRows: ComparisonRow[] = [
     highlight: 'snapshots',
     capability: 'Snapshot the workspace and branch from a snapshot',
     cells: {
-      host: { support: 'partial', text: 'git stash and reset cover tracked files only.' },
+      host: { support: 'partial', text: '`git stash` and `git reset` cover tracked files only.' },
       bubblewrap: { support: 'no', text: 'No snapshot support.' },
       docker: {
         support: 'partial',
-        text: 'docker commit captures a whole container, not a workspace.',
+        text: '`docker commit` captures a whole container, not a workspace.',
       },
       'agent-harbor': {
         support: 'yes',
         availability: 'shipped',
-        text: 'ah snapshot and ah branch, on AgentHarborFS, ZFS, Btrfs or a Git fallback.',
+        text: '`ah snapshot` and `ah branch`, on AgentHarborFS, ZFS, Btrfs or a Git fallback.',
       },
     },
   },
@@ -155,7 +158,7 @@ export const comparisonRows: ComparisonRow[] = [
     capability: 'Approve a new network domain at runtime',
     cells: {
       host: { support: 'no', text: 'The agent reaches any host.' },
-      bubblewrap: { support: 'no', text: 'Network is all or nothing (--unshare-net).' },
+      bubblewrap: { support: 'no', text: 'Network is all or nothing (`--unshare-net`).' },
       docker: { support: 'no', text: 'No per-domain approval.' },
       'agent-harbor': {
         support: 'yes',
@@ -194,11 +197,11 @@ export const comparisonRows: ComparisonRow[] = [
     cells: {
       host: { support: 'no', text: 'Only your user’s system-wide limits.' },
       bubblewrap: { support: 'no', text: 'No cgroup management.' },
-      docker: { support: 'yes', text: '--pids-limit, when you set it.' },
+      docker: { support: 'yes', text: '`--pids-limit`, when you set it.' },
       'agent-harbor': {
         support: 'yes',
         availability: 'shipped',
-        text: 'pids.max on every sandbox: 256 per CPU unless you set --pids-max.',
+        text: '`pids.max` on every sandbox: 256 per CPU unless you set `--pids-max`.',
       },
     },
   },
@@ -209,11 +212,11 @@ export const comparisonRows: ComparisonRow[] = [
     cells: {
       host: { support: 'no', text: 'A runaway build can push the host into the OOM killer.' },
       bubblewrap: { support: 'no', text: 'No cgroup management.' },
-      docker: { support: 'yes', text: '--memory, when you set it.' },
+      docker: { support: 'yes', text: '`--memory`, when you set it.' },
       'agent-harbor': {
         support: 'yes',
         availability: 'shipped',
-        text: 'memory.max on every sandbox (80% of host memory by default) with swap off; memory.high when you set it.',
+        text: '`memory.max` on every sandbox (80% of host memory by default) with swap off; `memory.high` when you set it.',
       },
     },
   },
@@ -224,11 +227,11 @@ export const comparisonRows: ComparisonRow[] = [
     cells: {
       host: { support: 'no', text: 'None.' },
       bubblewrap: { support: 'no', text: 'No cgroup management.' },
-      docker: { support: 'yes', text: '--cpus, when you set it.' },
+      docker: { support: 'yes', text: '`--cpus`, when you set it.' },
       'agent-harbor': {
         support: 'yes',
         availability: 'shipped',
-        text: 'cpu.max with --cpu-max; a fair share between sessions otherwise.',
+        text: '`cpu.max` with `--cpu-max`; a fair share between sessions otherwise.',
       },
     },
   },
@@ -240,7 +243,10 @@ export const comparisonRows: ComparisonRow[] = [
     capability: 'No network unless you allow it',
     cells: {
       host: { support: 'no', text: 'Full network, LAN and cloud metadata included.' },
-      bubblewrap: { support: 'partial', text: 'Only with --unshare-net, which leaves no way out.' },
+      bubblewrap: {
+        support: 'partial',
+        text: 'Only with `--unshare-net`, which leaves no way out.',
+      },
       docker: { support: 'no', text: 'A bridge network with egress by default.' },
       'agent-harbor': {
         support: 'yes',
@@ -293,7 +299,7 @@ export const comparisonRows: ComparisonRow[] = [
       'agent-harbor': {
         support: 'yes',
         availability: 'shipped',
-        text: 'Rootless Podman through /dev/fuse; the host’s Docker socket is never exposed.',
+        text: 'Rootless Podman through `/dev/fuse`; the host’s Docker socket is never exposed.',
       },
     },
   },

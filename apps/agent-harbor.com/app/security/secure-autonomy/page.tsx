@@ -10,6 +10,7 @@ import Navbar from '../../components/layout/Navbar';
 import Footer from '../../components/layout/Footer';
 import ArchitectureLayers from '../../components/security/ArchitectureLayers';
 import AvailabilityBadge from '../../components/security/AvailabilityBadge';
+import { Code } from '../../components/security/InlineCode';
 import type { Availability } from '../../components/security/comparison-data';
 import { installDocsUrl, sandboxingDocsUrl } from '../../lib/constants';
 
@@ -28,9 +29,7 @@ function Section({ id, title, children }: { id: string; title: string; children:
   );
 }
 
-const code = (text: string) => (
-  <code className="font-mono text-[0.9em] text-primary-fixed">{text}</code>
-);
+const code = (text: string) => <Code>{text}</Code>;
 
 /** The threats the sandbox is built against, and what answers each. */
 const threats: { threat: string; answer: string }[] = [
@@ -82,7 +81,7 @@ export default function SecureAutonomyPage() {
   return (
     <>
       <div className="fixed inset-0 bg-grid-pattern pointer-events-none z-0"></div>
-      <Navbar />
+      <Navbar current="security" />
 
       <main className="relative z-10 pt-32 pb-24">
         <article className="max-w-4xl mx-auto px-6 sm:px-8">

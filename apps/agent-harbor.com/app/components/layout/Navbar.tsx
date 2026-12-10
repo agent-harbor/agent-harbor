@@ -10,7 +10,21 @@ import Image from 'next/image';
 import { scrollToElementOrNavigate } from '../../lib/utils';
 import { docsUrl, loginUrl } from '../../lib/constants';
 
-export default function Navbar() {
+/** A page the navbar can mark as the one being viewed. */
+export type NavbarPage = 'home' | 'security';
+
+/**
+ * The navbar's links. They are absolute (`/`, `/#capabilities`) because the
+ * navbar renders on every page, not only the home page.
+ */
+const navLinks: { label: string; href: string; page?: NavbarPage }[] = [
+  { label: 'Home', href: '/', page: 'home' },
+  { label: 'Features', href: '/#capabilities' },
+  { label: 'Security', href: '/security', page: 'security' },
+  { label: 'Docs', href: docsUrl },
+];
+
+export default function Navbar({ current = 'home' }: { current?: NavbarPage }) {
   const [scrolled, setScrolled] = useState(false);
 
   useEffect(() => {
@@ -43,30 +57,23 @@ export default function Navbar() {
             to the top-right corner at every breakpoint — it is the entry point
             for existing users and must never be the thing that gets hidden. */}
         <div className="flex gap-4 md:gap-8 items-center">
-          <a
-            href="/"
-            className="hidden md:inline-block text-primary font-bold border-b-2 border-primary pb-1 font-label text-sm"
-          >
-            Home
-          </a>
-          <a
-            href="/#capabilities"
-            className="hidden md:inline-block text-on-surface-variant font-medium hover:text-primary transition-colors duration-300 font-label text-sm"
-          >
-            Features
-          </a>
-          <a
-            href="/security"
-            className="hidden md:inline-block text-on-surface-variant font-medium hover:text-primary transition-colors duration-300 font-label text-sm"
-          >
-            Security
-          </a>
-          <a
-            href={docsUrl}
-            className="hidden md:inline-block text-on-surface-variant font-medium hover:text-primary transition-colors duration-300 font-label text-sm"
-          >
-            Docs
-          </a>
+          {navLinks.map(link => {
+            const isCurrent = link.page !== undefined && link.page === current;
+            return (
+              <a
+                key={link.label}
+                href={link.href}
+                aria-current={isCurrent ? 'page' : undefined}
+                className={`hidden md:inline-block font-label text-sm ${
+                  isCurrent
+                    ? 'text-primary font-bold border-b-2 border-primary pb-1'
+                    : 'text-on-surface-variant font-medium hover:text-primary transition-colors duration-300'
+                }`}
+              >
+                {link.label}
+              </a>
+            );
+          })}
           <button
             onClick={() => scrollToElementOrNavigate('install')}
             className="hidden md:inline-block bg-primary text-on-primary px-6 py-2 font-bold font-label text-sm transition-transform active:scale-95 shadow-[0px_0px_15px_-2px_#8ff5ff] cursor-pointer"

@@ -5,6 +5,7 @@
 
 import type { ReactNode } from 'react';
 import AvailabilityBadge from './AvailabilityBadge';
+import { Code } from './InlineCode';
 import type { Availability, Highlight } from './comparison-data';
 
 interface Point {
@@ -20,9 +21,7 @@ interface Pillar {
   points: Point[];
 }
 
-const code = (text: string) => (
-  <code className="font-mono text-[0.85em] text-primary-fixed">{text}</code>
-);
+const code = (text: string) => <Code>{text}</Code>;
 
 /**
  * The three capabilities the Sandboxing & Security page leads with. Each point

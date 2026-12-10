@@ -343,3 +343,60 @@ test('the route check tells existing pages from missing ones', () => {
   assert.ok(!routeExists('/components', appDir, publicDir), 'a folder without page.tsx');
   assert.ok(existsSync(new URL('security/page.tsx', appDir)));
 });
+
+/**
+ * The matrix scrolls sideways inside its own container on narrow screens. Its
+ * screen-reader labels (`sr-only`) are absolutely positioned, so the scroll
+ * container must be their containing block (`relative`); without it they are
+ * placed beside the 56rem table, outside the container, and widen the whole
+ * page on a phone (342 px of horizontal scroll at 390 px wide).
+ */
+test('the matrix scroll container contains its screen-reader labels', () => {
+  const markup = renderToStaticMarkup(<ComparisonMatrix />);
+  const log = logged('matrix-scroll', markup);
+  const wrapper = markup.match(/<div class="([^"]*overflow-x-auto[^"]*)"><table/)?.[1];
+  assert.ok(wrapper, `the table sits directly in a scroll container; see ${log}`);
+  assert.match(wrapper, /(^|\s)relative(\s|$)/, `scroll container classes: ${wrapper}`);
+  assert.match(markup, /min-w-\[56rem\]/, log);
+});
+
+/**
+ * The body font joins `--` into a dash, so a flag in running text reads
+ * `–unshare-net`. Flags, paths and commands in the matrix and on the pages are
+ * set in monospace instead (`<code>`), where they render as typed.
+ */
+test('flags and commands render as code, not as running text', () => {
+  const matrix = renderToStaticMarkup(<ComparisonMatrix />);
+  for (const literal of [
+    '--unshare-net',
+    '--pids-limit',
+    '--pids-max',
+    'pids.max',
+    'ah snapshot',
+  ]) {
+    assert.ok(
+      matrix.includes(`<code class="font-mono`) && matrix.includes(`>${literal}</code>`),
+      literal,
+    );
+  }
+  assert.doesNotMatch(matrix, /`/, 'no stray backticks reach the markup');
+  for (const [name, markup] of [
+    ['landing', landing()],
+    ['brief', brief()],
+  ] as const) {
+    // Every `--flag` on a page is inside a <code> element.
+    const prose = markup.replace(/<code[^>]*>[\s\S]*?<\/code>/g, '');
+    assert.doesNotMatch(prose, /(^|[\s(>])--[a-z]/, `${name}: ${logged(`flags-${name}`, prose)}`);
+  }
+});
+
+test('the navbar marks the page it is on as current', () => {
+  const home = renderToStaticMarkup(<Navbar />);
+  const security = renderToStaticMarkup(<Navbar current="security" />);
+  assert.match(home, /<a href="\/"[^>]*aria-current="page"/);
+  assert.doesNotMatch(home, /href="\/security"[^>]*aria-current/);
+  assert.match(security, /<a href="\/security"[^>]*aria-current="page"/);
+  assert.doesNotMatch(security, /<a href="\/"[^>]*aria-current/);
+  assert.match(landing(), /<a href="\/security"[^>]*aria-current="page"/);
+  assert.match(brief(), /<a href="\/security"[^>]*aria-current="page"/);
+});

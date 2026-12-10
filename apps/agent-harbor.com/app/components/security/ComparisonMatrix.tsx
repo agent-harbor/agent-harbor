@@ -7,6 +7,7 @@
 
 import * as React from 'react';
 import AvailabilityBadge from './AvailabilityBadge';
+import { withCode } from './InlineCode';
 import {
   comparisonColumns,
   comparisonRows,
@@ -33,7 +34,7 @@ const supportLabels: Record<Support, string> = {
 
 const supportMarks: Record<Support, { glyph: string; className: string }> = {
   yes: { glyph: '✓', className: 'text-primary' },
-  partial: { glyph: '◐', className: 'text-tertiary' },
+  partial: { glyph: '~', className: 'text-tertiary' },
   no: { glyph: '✕', className: 'text-error' },
 };
 
@@ -60,7 +61,7 @@ function Cell({ cell, ours }: { cell: ComparisonCell; ours: boolean }) {
       <div className="flex items-start gap-2">
         <SupportMark support={cell.support} />
         <div className="flex flex-col items-start gap-1.5">
-          <span>{cell.text}</span>
+          <span>{withCode(cell.text)}</span>
           {cell.availability ? <AvailabilityBadge availability={cell.availability} /> : null}
         </div>
       </div>
@@ -107,7 +108,7 @@ export default function ComparisonMatrix({ initialHighlight = 'all' }: Compariso
         })}
       </div>
 
-      <div className="overflow-x-auto border border-outline-variant/40">
+      <div className="relative overflow-x-auto border border-outline-variant/40">
         <table className="w-full min-w-[56rem] border-collapse text-left">
           <caption className="sr-only">
             Running a coding agent on the host, in Bubblewrap, in a Docker container and in Agent

@@ -91,7 +91,7 @@
       file: Justfile
       description: Verifies website markup builds cleanly with no broken internal links or outdated sandboxing claims.
       status: passing 2026-12-10 ba29be82fd
-      negative_control: A planted link to /security/secure-autonomyy makes the recipe fail (broken-link: security.html)
+      negative_control: A planted link to a misspelt brief path makes the recipe fail (broken-link: security.html)
     - test_name: the matrix leads with snapshots, permission gating and cgroups v2 limits
       file: apps/agent-harbor.com/test/security-pages.test.tsx
       description: The comparison matrix has one cell per approach in every row and covers CoW snapshots, permission gating and pids/memory/cpu cgroup limits
