@@ -12,7 +12,7 @@
 
 * Observed
 
-  Run 48330124163 sat for 7 h 50 min without finishing:
+  Run 48330124163 sat for 7 h 50 min without finishing. Cold builds of the same leg took 5 h 54 min (run 48084610683) and 7 h 42 min (47491209722) earlier, so the run may have been slow rather than hung; either way nothing bounded it or reported progress:
 
   - "Build Electron Linux (x64)" ran on =gpu-server-001-agent-harbor-002=
     from 14:59Z; its log was silent from 21:50:41Z (nix store deletions, a
