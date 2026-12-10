@@ -76,38 +76,6 @@ else
   RUNTIME_BASE="${XDG_RUNTIME_DIR:-/run/user/$REAL_UID}"
 fi
 
-is_mount_point_mounted() {
-  local mount_point="$1"
-  grep -Fq " $mount_point " /proc/self/mountinfo 2>/dev/null
-}
-
-prepare_mount_point_for_mount() {
-  local mount_point="$1"
-
-  if is_mount_point_mounted "$mount_point"; then
-    echo "Detected existing mount at $mount_point; attempting to unmount stale mount..."
-    sudo fusermount -u "$mount_point" >/dev/null 2>&1 || sudo umount "$mount_point" >/dev/null 2>&1 || true
-  fi
-
-  if is_mount_point_mounted "$mount_point"; then
-    echo "Mount point $mount_point is already mounted and could not be unmounted"
-    return 1
-  fi
-
-  if [ -d "$mount_point" ] && find "$mount_point" -mindepth 1 -maxdepth 1 -print -quit | grep -q .; then
-    local backup="${mount_point}.stale.$(date +%Y%m%d-%H%M%S)"
-    echo "Mount point $mount_point is non-empty; moving existing contents to $backup"
-    mkdir -p "$backup"
-    while IFS= read -r -d '' entry; do
-      if ! mv "$entry" "$backup/" 2>/dev/null; then
-        sudo mv "$entry" "$backup/"
-      fi
-    done < <(find "$mount_point" -mindepth 1 -maxdepth 1 -print0)
-  fi
-
-  return 0
-}
-
 # ── Paths ────────────────────────────────────────────────────────────────────
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -121,6 +89,8 @@ source "$SCRIPT_DIR/lib/suid-wrappers-path.sh"
 source "$SCRIPT_DIR/lib/recorded-daemon-process.sh"
 # The fixed root PATH the daemon runs with (ah_root_path).
 source "$SCRIPT_DIR/lib/root-owned-install.sh"
+# prepare_mount_point_for_mount: sets an earlier run's leftovers aside.
+source "$SCRIPT_DIR/lib/stale-mount-point.sh"
 
 # ── FUSE availability detection ──────────────────────────────────────────────
 # macOS mounts the AgentHarborFS dev filesystem via *interpose* (a userspace dylib
