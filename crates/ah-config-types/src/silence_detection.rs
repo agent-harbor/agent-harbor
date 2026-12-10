@@ -7,18 +7,30 @@
 //!
 //! # The one entry point
 //!
-//! [`SilenceDetectionSettings::from_floor`] is the **only** way a launcher
-//! reads the four settings that decide whether, and how soon, a session's
+//! [`SilenceDetectionSettings::from_floor`] is the **only** way a launcher is
+//! to read the four settings that decide whether, and how soon, a session's
 //! silence is detected: `[anti_halting] enabled` and
 //! `[anti_halting.proxy_silence]` `enabled`, `threshold` and
 //! `unattended_only` ([`SilenceDetectionSetting`]). Each is a
 //! [`SecurityCriticalKey`] under both spellings of the table, read from
-//! trusted scopes only ([`Monotonicity::TrustedScopesOnly`]). A value from a
-//! repository's `.agents/config.toml` or `.agents/config.user.toml`, or from
-//! the workspace file at any revision but the enrolled one, is ignored. So a
-//! repository can neither switch the detector off, and with it every
-//! investigation a trusted scope asked for with `on_silence = "investigate"`,
-//! nor turn it on or shorten its threshold.
+//! trusted scopes only ([`Monotonicity::TrustedScopesOnly`]), and under a
+//! third-party grant from configured scopes only
+//! ([`GrantFloor::ConfiguredScopesOnly`]). A value from a repository's
+//! `.agents/config.toml` or `.agents/config.user.toml`, or from the workspace
+//! file at any revision but the enrolled one, is ignored. So a repository can
+//! neither switch the detector off, and with it every investigation a trusted
+//! scope asked for with `on_silence = "investigate"`, nor turn it on or
+//! shorten its threshold; and under a grant neither can the invoking user's
+//! own input.
+//!
+//! **Not wired yet.** `ah-cli`'s launcher and stall monitor still read these
+//! settings from the merged `[anti_halting]` table
+//! (`live_anti_halting::settings_from_resolved`). Until they call this
+//! accessor (task D, below), a repository's value still reaches them, and one
+//! that breaks the table's deserialization still reads as the defaults. The
+//! floor's own refusals already act: `ah agent start` applies the floor to
+//! every security-critical key and refuses the launch on a refusal, so the
+//! grant floor's refusal (rule 6) already stops a launch through it.
 //!
 //! It reads the floor's report ([`PolicyFloorReport`]) and nothing else. Two
 //! other ways of reading these settings each let a repository switch
@@ -51,13 +63,15 @@
 //!    or not. The floor has already ignored it; the decision records it
 //!    ([`SilenceDetectionDecision::ignored`]) so the launcher can say so.
 //! 2. A trusted value in one spelling is the setting's value.
-//! 3. Trusted values in **both** spellings make the launch ambiguous:
-//!    [`SilenceDetectionSettings::from_floor`] returns
-//!    [`SilenceDetectionRefusal::AmbiguousSpelling`], naming each such
-//!    setting and the scopes behind each spelling, and the launcher refuses
-//!    the launch with it. Only trusted layers can cause this, because an
-//!    untrusted value is gone before the check, so a repository cannot
-//!    refuse a launch through it.
+//! 3. Trusted values in **both** spellings are one value when both read the
+//!    same (`"10m"` and `"600s"`, or `true` and `true`), and the setting
+//!    takes it ([`SilenceDetectionSource::AgreeingSpellings`]). When they
+//!    differ, or one cannot be read and so cannot be shown to agree, which
+//!    value applies is ambiguous: [`SilenceDetectionSettings::from_floor`]
+//!    returns [`SilenceDetectionRefusal::AmbiguousSpelling`], naming each
+//!    such setting with the layer and value behind each spelling, and the
+//!    launcher refuses the launch with it. An untrusted value is gone before
+//!    the check, so a repository cannot refuse a launch through it.
 //! 4. A trusted value the setting cannot take (a switch that is not a
 //!    boolean, a threshold that is not a duration with a unit) falls back to
 //!    the setting's **default**, and the decision records the value
@@ -66,27 +80,38 @@
 //!    detection on; and one malformed setting never resets the others, as a
 //!    failed parse of the whole table does.
 //! 5. With no trusted value in either spelling, the default applies.
+//! 6. Under a third-party grant only a configured scope may set them. A
+//!    value from the invoking user's own input (the command line,
+//!    `--config`, the environment, the managed file), or from an untrusted
+//!    layer, is **refused** by the floor, and the launch with it
+//!    ([`FloorRefusalKind::ThirdPartySilenceDetectionForbidden`]). A refused
+//!    row is not "unset": the accessor reads the configured scopes' value for
+//!    it ([`KeyOutcome::configured`]), so an invoker's refused `false` leaves
+//!    a configured `true` in effect, not the default, which for
+//!    `proxy_silence.enabled` is off. Outside a grant the invoking user's own
+//!    input is trusted, and may switch detection off.
 //!
-//! # What the launcher replaces (task D, `ah-cli`)
+//! # What the launcher must do (task D, `ah-cli`)
 //!
-//! - `agent_launchers::proxy_silence_launch_args` and
-//!   `agent_launchers::proxy_silence_investigator_json` write the four fields
-//!   of [`SilenceDetectionSettings`] over the `AntiHaltingSettings` that
-//!   `live_anti_halting::settings_from_resolved` returns, before
-//!   `proxy_silence_args_from` and `proxy_silence_investigator_json_from`
-//!   read them, matching exhaustively on [`SilenceDetectionSetting`]; and
-//!   they refuse the launch on a [`SilenceDetectionRefusal`].
+//! - Call `SilenceDetectionSettings::from_floor(resolved.clamped_keys.report())`
+//!   in `agent_launchers::proxy_silence_launch_args`, in
+//!   `agent_launchers::proxy_silence_investigator_json`, and in every
+//!   consumer of `live_anti_halting::settings_from_resolved`
+//!   (`live_anti_halting::settings_and_overload_resume_for`,
+//!   `live_anti_halting::settings_for`, and the recorder's settings in
+//!   `main.rs`), and write the four fields of [`SilenceDetectionSettings`]
+//!   over the `AntiHaltingSettings` they hold before anything reads them,
+//!   matching exhaustively on [`SilenceDetectionSetting`].
+//! - **Refuse the launch** on a [`SilenceDetectionRefusal`].
 //! - **The stall monitor too.** `[anti_halting] enabled` is also
 //!   `AntiHaltingSettings::enabled`, which decides whether live command
-//!   execution is monitored at all (`live_anti_halting::settings_from_resolved`
-//!   and its callers). The floored value replaces the merged one there as
-//!   well, so a repository cannot switch the monitor off through the merged
-//!   value either: wire [`SilenceDetectionSettings::anti_halting_enabled`]
-//!   into every `settings_from_resolved` consumer the same way.
-//! - A configuration that does not load at all has no report to read. Taking
-//!   the defaults then would let a repository's unloadable file switch
-//!   detection off, so the launcher keeps the trusted layers' values (a load
-//!   without the untrusted layers) rather than the defaults.
+//!   execution is monitored at all. The floored value replaces the merged
+//!   one there as well, so a repository cannot switch the monitor off
+//!   through the merged value either.
+//! - A configuration that does not load at all has no report to read, and
+//!   today the launcher then takes the defaults, which switch detection off:
+//!   a repository's TOML syntax error is enough. It must instead re-resolve
+//!   **without the repository layers** and read that report.
 //!
 //! `on_silence` is not one of these settings. It keeps its own reader,
 //! `ah_cli::security_floor::floor_proxy_silence_on_silence`, which already
@@ -97,6 +122,8 @@
 //! (`specs/Configuration.md` § "`[anti_halting.proxy_silence]` Section").
 //!
 //! [`Monotonicity::TrustedScopesOnly`]: crate::policy_floor::Monotonicity::TrustedScopesOnly
+//! [`GrantFloor::ConfiguredScopesOnly`]: crate::policy_floor::GrantFloor::ConfiguredScopesOnly
+//! [`FloorRefusalKind::ThirdPartySilenceDetectionForbidden`]: crate::policy_floor::FloorRefusalKind::ThirdPartySilenceDetectionForbidden
 
 use std::fmt;
 use std::time::Duration;
@@ -117,10 +144,10 @@ pub const ANTI_HALTING_TABLES: [&str; 2] = ["anti_halting", "anti-halting"];
 /// scope asked for with `on_silence = "investigate"` can run at all.
 ///
 /// Each one is a [`SecurityCriticalKey`] under both spellings of the table,
-/// read from trusted scopes only;
-/// [`SecurityCriticalKey::AntiHaltingEnabled`] says why. A launcher reads
-/// them through [`SilenceDetectionSettings::from_floor`], never one key at a
-/// time: it names each setting once, so a consumer that matches on it
+/// read from trusted scopes only, and under a grant from configured scopes
+/// only; [`SecurityCriticalKey::AntiHaltingEnabled`] says why. A launcher
+/// reads them through [`SilenceDetectionSettings::from_floor`], never one key
+/// at a time: it names each setting once, so a consumer that matches on it
 /// exhaustively must decide what to do with a setting added later.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum SilenceDetectionSetting {
@@ -227,19 +254,21 @@ impl SilenceDetectionSettings {
     /// docs](crate::silence_detection).
     ///
     /// `report` is the launch's floor report: [`apply_policy_floor`] over the
-    /// requests of every [`SecurityCriticalKey`] (`ah-cli`'s
-    /// `ClampedConsumerKeys::report`, built from
-    /// `security_floor::key_requests_from_provenance`), so the session's
-    /// grant floor has had its say too. Only the effective values in it are
-    /// read; the merged document is not an input, so whether its
-    /// `[anti_halting]` table parses cannot change the answer.
+    /// requests of every [`SecurityCriticalKey`] under the session's policy
+    /// (`ah-cli`'s `resolved.clamped_keys.report()`, which
+    /// `ClampedConsumerKeys::resolve` builds from
+    /// `security_floor::key_requests_from_provenance` and
+    /// `SessionPolicy::from_env`), so the grant floor has had its say too.
+    /// Only the floor's values in it are read; the merged document is not an
+    /// input, so whether its `[anti_halting]` table parses cannot change the
+    /// answer.
     ///
     /// # Errors
     ///
     /// [`SilenceDetectionRefusal`], and the launcher refuses the launch with
-    /// it: trusted layers set a setting under both spellings
-    /// ([`SilenceDetectionRefusal::AmbiguousSpelling`]), or `report` has no
-    /// row for one of the eight keys
+    /// it: trusted layers set a setting to values that differ under the two
+    /// spellings ([`SilenceDetectionRefusal::AmbiguousSpelling`]), or
+    /// `report` has no row for one of the eight keys
     /// ([`SilenceDetectionRefusal::NotEvaluated`]), which means it was not
     /// built over every security-critical key and its silence would read as
     /// the defaults.
@@ -251,47 +280,48 @@ impl SilenceDetectionSettings {
         let mut not_evaluated = Vec::new();
         for &setting in SilenceDetectionSetting::ALL {
             let [underscore, kebab] = setting.keys();
-            let rows = [report.row(underscore), report.row(kebab)];
-            let [Some(underscore_row), Some(kebab_row)] = rows else {
+            let [Some(underscore_row), Some(kebab_row)] =
+                [report.row(underscore), report.row(kebab)]
+            else {
                 not_evaluated
                     .extend(setting.keys().into_iter().filter(|key| report.row(*key).is_none()));
                 continue;
             };
-            let found = match settle(underscore_row, kebab_row) {
-                Ok(found) => found,
-                Err((underscore_scope, kebab_scope)) => {
-                    ambiguous.push(AmbiguousSilenceDetectionSetting {
-                        setting,
-                        underscore_scope,
-                        kebab_scope,
-                    });
-                    continue;
-                }
-            };
-            let ignored =
-                [underscore_row, kebab_row].into_iter().filter_map(ignored_value).collect();
+            let readings = [reading(underscore_row), reading(kebab_row)];
             // Exhaustive on purpose: a setting added to the enum does not
             // compile until it is decided here, so it cannot be left at a
             // default nobody chose.
-            let source = match setting {
-                SilenceDetectionSetting::AntiHaltingEnabled => {
-                    decide(found, switch, &mut settings.anti_halting_enabled)
-                }
-                SilenceDetectionSetting::ProxySilenceEnabled => {
-                    decide(found, switch, &mut settings.proxy_silence_enabled)
-                }
+            let decided = match setting {
+                SilenceDetectionSetting::AntiHaltingEnabled => decide(
+                    setting,
+                    readings,
+                    switch,
+                    &mut settings.anti_halting_enabled,
+                ),
+                SilenceDetectionSetting::ProxySilenceEnabled => decide(
+                    setting,
+                    readings,
+                    switch,
+                    &mut settings.proxy_silence_enabled,
+                ),
                 SilenceDetectionSetting::ProxySilenceThreshold => {
-                    decide(found, threshold, &mut settings.threshold)
+                    decide(setting, readings, threshold, &mut settings.threshold)
                 }
                 SilenceDetectionSetting::ProxySilenceUnattendedOnly => {
-                    decide(found, switch, &mut settings.unattended_only)
+                    decide(setting, readings, switch, &mut settings.unattended_only)
                 }
             };
-            settings.decisions.push(SilenceDetectionDecision {
-                setting,
-                source,
-                ignored,
-            });
+            match decided {
+                Ok(source) => settings.decisions.push(SilenceDetectionDecision {
+                    setting,
+                    source,
+                    ignored: [underscore_row, kebab_row]
+                        .into_iter()
+                        .filter_map(ignored_value)
+                        .collect(),
+                }),
+                Err(conflict) => ambiguous.push(conflict),
+            }
         }
         if !not_evaluated.is_empty() {
             return Err(SilenceDetectionRefusal::NotEvaluated(not_evaluated));
@@ -326,8 +356,10 @@ pub struct SilenceDetectionDecision {
     pub setting: SilenceDetectionSetting,
     /// Where its value came from.
     pub source: SilenceDetectionSource,
-    /// The untrusted layers whose value the floor ignored, at most one per
-    /// spelling: the highest-precedence one, as the floor reports it.
+    /// The layers whose value the floor set aside, at most one per spelling:
+    /// an untrusted layer's value it ignored (rule 1), or, under a
+    /// third-party grant, a request it refused (rule 6). The floor report's
+    /// row says which.
     pub ignored: Vec<IgnoredSilenceDetectionValue>,
 }
 
@@ -344,6 +376,16 @@ pub enum SilenceDetectionSource {
         /// not when an untrusted layer repeated the trusted value).
         scope: Option<String>,
     },
+    /// Trusted layers set it under both spellings, to values that read the
+    /// same (`"10m"` and `"600s"`): that value (rule 3).
+    AgreeingSpellings {
+        /// The trusted scope behind the `[anti_halting]` spelling, where the
+        /// floor names one.
+        underscore_scope: Option<String>,
+        /// The trusted scope behind the `[anti-halting]` spelling, where the
+        /// floor names one.
+        kebab_scope: Option<String>,
+    },
     /// A trusted layer set it to `value`, which it cannot take: the default
     /// applies instead.
     MalformedTrustedValue {
@@ -356,28 +398,30 @@ pub enum SilenceDetectionSource {
     },
 }
 
-/// An untrusted layer's value for a silence-detection key, ignored by the
-/// floor.
+/// A value for a silence-detection key that the floor set aside: an
+/// untrusted layer's, ignored, or, under a grant, one it refused.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IgnoredSilenceDetectionValue {
     /// The key it was written under.
     pub key: SecurityCriticalKey,
-    /// The layer that wrote it (`repo`, `repo-user`, `workspace-file`).
+    /// The layer that wrote it (`repo`, `repo-user`, `workspace-file`; under
+    /// a grant also `command-line`, `cli-config`, `environment`, `managed`).
     pub by_scope: String,
 }
 
 /// Why [`SilenceDetectionSettings::from_floor`] refuses the launch.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SilenceDetectionRefusal {
-    /// Trusted layers set these settings under both spellings of
-    /// `[anti_halting]`, so which value applies is ambiguous.
+    /// Trusted layers set these settings to values that differ under the two
+    /// spellings of `[anti_halting]`, so which value applies is ambiguous.
     AmbiguousSpelling(Vec<AmbiguousSilenceDetectionSetting>),
     /// The report has no row for these keys: it was not built over every
     /// security-critical key.
     NotEvaluated(Vec<SecurityCriticalKey>),
 }
 
-/// A setting trusted layers set under both spellings of `[anti_halting]`.
+/// A setting trusted layers set to differing values under the two spellings
+/// of `[anti_halting]`, or to values that cannot both be read.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AmbiguousSilenceDetectionSetting {
     /// The setting.
@@ -388,6 +432,12 @@ pub struct AmbiguousSilenceDetectionSetting {
     /// The trusted scope behind the `[anti-halting]` spelling, where the
     /// floor names one.
     pub kebab_scope: Option<String>,
+    /// The value under the `[anti_halting]` spelling, as the floor received
+    /// it.
+    pub underscore_value: SecurityValue,
+    /// The value under the `[anti-halting]` spelling, as the floor received
+    /// it.
+    pub kebab_value: SecurityValue,
 }
 
 impl fmt::Display for SilenceDetectionRefusal {
@@ -396,26 +446,25 @@ impl fmt::Display for SilenceDetectionRefusal {
             Self::AmbiguousSpelling(settings) => {
                 f.write_str(
                     "the launch is refused: trusted configuration sets session silence \
-                     detection under both spellings of the [anti_halting] table, so which \
-                     value applies is ambiguous; keep one spelling, `[anti_halting]` or \
-                     `[anti-halting]`:",
+                     detection to different values under the two spellings of the \
+                     [anti_halting] table, so which value applies is ambiguous; keep one \
+                     spelling, `[anti_halting]` or `[anti-halting]`, or make them agree:",
                 )?;
                 for (index, ambiguous) in settings.iter().enumerate() {
                     let [underscore, kebab] = ambiguous.setting.keys();
-                    let scope = |scope: &Option<String>| {
-                        scope.clone().unwrap_or_else(|| "a trusted scope".to_string())
-                    };
                     write!(
                         f,
-                        "{} `{}` (set by {}) and `{}` (set by {})",
+                        "{} `{}` is {} in {}, but `{}` is {} in {}",
                         if index == 0 { "" } else { ";" },
                         underscore.dotted(),
-                        scope(&ambiguous.underscore_scope),
+                        ambiguous.underscore_value,
+                        layer(ambiguous.underscore_scope.as_deref()),
                         kebab.dotted(),
-                        scope(&ambiguous.kebab_scope),
+                        ambiguous.kebab_value,
+                        layer(ambiguous.kebab_scope.as_deref()),
                     )?;
                 }
-                Ok(())
+                f.write_str(" (`ah config --explain-security` lists each layer's file)")
             }
             Self::NotEvaluated(keys) => {
                 f.write_str(
@@ -441,65 +490,111 @@ impl fmt::Display for SilenceDetectionRefusal {
 
 impl std::error::Error for SilenceDetectionRefusal {}
 
-/// The trusted value the floor settled on for one setting, across its two
-/// keys.
-enum Found<'a> {
-    /// No trusted layer set it in either spelling.
-    Nothing,
-    /// A trusted layer set it under `row.key`'s spelling.
-    Trusted {
-        row: &'a KeyOutcome,
-        value: &'a SecurityValue,
-    },
+/// The layer behind a floor scope tag (`config_core::Scope::policy_tag`, the
+/// tags `ah config --explain-security` prints), as a refusal names it: the
+/// file or input, then the tag.
+fn layer(scope: Option<&str>) -> String {
+    let Some(tag) = scope else {
+        return "a trusted layer".to_string();
+    };
+    let what = match tag {
+        "system" => "the system configuration file",
+        "user" => "the user configuration file",
+        "managed" => "the managed configuration file",
+        "cli-config" => "the `--config` file",
+        "workspace-file" => "the workspace file",
+        "environment" => "the environment",
+        "command-line" => "the command line",
+        "built-in" => "the built-in defaults",
+        _ => return format!("the `{tag}` layer"),
+    };
+    format!("{what} (`{tag}`)")
 }
 
-/// Settle one setting from its two rows: the trusted value in the one
-/// spelling that has one, or the trusted scopes behind each spelling when
-/// both do (an ambiguity, rule 3).
+/// One spelling's trusted value for a setting, as the floor left it.
+struct Reading<'a> {
+    /// The key it was read from.
+    key: SecurityCriticalKey,
+    /// The trusted scope that set it, where the floor names one.
+    scope: Option<String>,
+    /// The value, as the floor received it.
+    value: &'a SecurityValue,
+}
+
+/// The trusted value a row holds, if any.
 ///
-/// A row's effective value is trusted by construction: every key here has
-/// [`Monotonicity::TrustedScopesOnly`], whose effective value is the
-/// highest-precedence trusted layer's, or none (`policy_floor`'s
-/// `apply_trusted_scopes_only_floor`); a refused row has none either.
+/// Its effective value; a row's effective value is trusted by construction,
+/// because every key here has [`Monotonicity::TrustedScopesOnly`], whose
+/// effective value is the highest-precedence trusted layer's, or none
+/// (`policy_floor`'s `apply_trusted_scopes_only_floor`). A row the grant
+/// floor refused has no effective value, and is **not** unset: the
+/// configured scopes' value stands for it (rule 6).
 ///
 /// [`Monotonicity::TrustedScopesOnly`]: crate::policy_floor::Monotonicity::TrustedScopesOnly
-fn settle<'a>(
-    underscore: &'a KeyOutcome,
-    kebab: &'a KeyOutcome,
-) -> Result<Found<'a>, (Option<String>, Option<String>)> {
-    match (underscore.effective.as_ref(), kebab.effective.as_ref()) {
-        (Some(_), Some(_)) => Err((trusted_scope(underscore), trusted_scope(kebab))),
-        (Some(value), None) => Ok(Found::Trusted {
-            row: underscore,
+fn reading(row: &KeyOutcome) -> Option<Reading<'_>> {
+    match &row.constraint {
+        Constraint::Refused(_) => configured_reading(row),
+        _ => row.effective.as_ref().map(|value| Reading {
+            key: row.key,
+            scope: trusted_scope(row),
             value,
         }),
-        (None, Some(value)) => Ok(Found::Trusted { row: kebab, value }),
-        (None, None) => Ok(Found::Nothing),
     }
 }
 
-/// Decide one setting into `field`: the trusted value when the setting can
-/// take it (`read`), else the default `field` already holds (rules 4 and 5).
-fn decide<T>(
-    found: Found<'_>,
+/// The configured scopes' value for a row, which stands when the grant floor
+/// refused the request that won ([`KeyOutcome::configured`]).
+fn configured_reading(row: &KeyOutcome) -> Option<Reading<'_>> {
+    row.configured.as_ref().map(|(scope, value)| Reading {
+        key: row.key,
+        scope: Some(scope.tag.clone()),
+        value,
+    })
+}
+
+/// Decide one setting from its two spellings' readings into `field`: the
+/// trusted value when the setting can take it (`read`), else the default
+/// `field` already holds (rules 2, 4 and 5); for both spellings, their value
+/// when they read the same, else the conflict (rule 3).
+fn decide<T: PartialEq>(
+    setting: SilenceDetectionSetting,
+    [underscore, kebab]: [Option<Reading<'_>>; 2],
     read: fn(&SecurityValue) -> Option<T>,
     field: &mut T,
-) -> SilenceDetectionSource {
-    match found {
-        Found::Nothing => SilenceDetectionSource::Default,
-        Found::Trusted { row, value } => match read(value) {
-            Some(read) => {
-                *field = read;
+) -> Result<SilenceDetectionSource, AmbiguousSilenceDetectionSetting> {
+    match (underscore, kebab) {
+        (None, None) => Ok(SilenceDetectionSource::Default),
+        (Some(one), None) | (None, Some(one)) => Ok(match read(one.value) {
+            Some(value) => {
+                *field = value;
                 SilenceDetectionSource::Trusted {
-                    key: row.key,
-                    scope: trusted_scope(row),
+                    key: one.key,
+                    scope: one.scope,
                 }
             }
             None => SilenceDetectionSource::MalformedTrustedValue {
-                key: row.key,
-                scope: trusted_scope(row),
-                value: value.clone(),
+                key: one.key,
+                scope: one.scope,
+                value: one.value.clone(),
             },
+        }),
+        (Some(underscore), Some(kebab)) => match (read(underscore.value), read(kebab.value)) {
+            // The parsed values, so `"10m"` and `"600s"` agree. A value that
+            // cannot be read cannot be shown to agree, so it falls through.
+            (Some(underscore_read), Some(kebab_read)) if underscore_read == kebab_read => {
+                *field = underscore_read;
+                Ok(SilenceDetectionSource::AgreeingSpellings {
+                    underscore_scope: underscore.scope,
+                    kebab_scope: kebab.scope,
+                })
+            }
+            _ => Err(AmbiguousSilenceDetectionSetting {
+                setting,
+                underscore_scope: underscore.scope,
+                kebab_scope: kebab.scope,
+                underscore_value: underscore.value.clone(),
+                kebab_value: kebab.value.clone(),
+            }),
         },
     }
 }
@@ -538,15 +633,20 @@ fn trusted_scope(row: &KeyOutcome) -> Option<String> {
     }
 }
 
-/// The untrusted value a row's floor ignored, if it ignored one.
+/// The value a row's floor set aside, if it set one aside: an untrusted
+/// layer's value it ignored, or a request the grant floor refused.
 fn ignored_value(row: &KeyOutcome) -> Option<IgnoredSilenceDetectionValue> {
-    match &row.constraint {
-        Constraint::UntrustedValueIgnored { by_scope, .. } => Some(IgnoredSilenceDetectionValue {
-            key: row.key,
-            by_scope: by_scope.clone(),
-        }),
-        _ => None,
-    }
+    let by_scope = match &row.constraint {
+        Constraint::UntrustedValueIgnored { by_scope, .. } => by_scope.clone(),
+        Constraint::Refused(refusal) => {
+            refusal.scope.clone().unwrap_or_else(|| "an unnamed scope".to_string())
+        }
+        _ => return None,
+    };
+    Some(IgnoredSilenceDetectionValue {
+        key: row.key,
+        by_scope,
+    })
 }
 
 /// The most terms one `[anti_halting]` duration may have. A bound rather
@@ -616,7 +716,7 @@ mod tests {
 
     use super::*;
     use crate::policy_floor::{
-        GrantFloor, KeyClass, KeyRequest, Monotonicity, ScopeRef, SessionPolicy,
+        FloorRefusalKind, GrantFloor, KeyClass, KeyRequest, Monotonicity, ScopeRef, SessionPolicy,
         apply_policy_floor, apply_scope_floor, classify_key,
     };
 
@@ -624,13 +724,19 @@ mod tests {
         ScopeRef::new(tag, ConfigScopeTier::Configured)
     }
 
+    fn invoking(tag: &str) -> ScopeRef {
+        ScopeRef::new(tag, ConfigScopeTier::InvokingUser)
+    }
+
     fn untrusted(tag: &str) -> ScopeRef {
         ScopeRef::new(tag, ConfigScopeTier::Untrusted)
     }
 
-    /// A report over every security-critical key, with `histories` for the
-    /// keys named and nothing for the rest, as a launch builds it.
-    fn report(
+    /// A report over every security-critical key under `session`, with
+    /// `histories` for the keys named and nothing for the rest, as a launch
+    /// builds it.
+    fn report_under(
+        session: SessionPolicy,
         histories: &[(SecurityCriticalKey, Vec<(ScopeRef, SecurityValue)>)],
     ) -> PolicyFloorReport {
         let requests: Vec<KeyRequest> = SecurityCriticalKey::ALL
@@ -644,16 +750,23 @@ mod tests {
                     .unwrap_or_default(),
             })
             .collect();
-        apply_policy_floor(&requests, SessionPolicy::UNRESTRICTED)
+        apply_policy_floor(&requests, session)
+    }
+
+    /// [`report_under`] a session with no grant.
+    fn report(
+        histories: &[(SecurityCriticalKey, Vec<(ScopeRef, SecurityValue)>)],
+    ) -> PolicyFloorReport {
+        report_under(SessionPolicy::UNRESTRICTED, histories)
     }
 
     /// Each setting names a trusted-scopes-only key under both spellings of
-    /// `[anti_halting]`, in [`ANTI_HALTING_TABLES`] order; and every key the
-    /// closed set declares in the detector's part of the table is a setting
-    /// or `on_silence`, so a detector key declared later cannot be missing
-    /// from the accessor (the 2026-12-10 issue: a repository could switch
-    /// off the investigation a trusted scope asked for by turning detection
-    /// off).
+    /// `[anti_halting]`, in [`ANTI_HALTING_TABLES`] order, with the grant
+    /// floor that refuses the invoker's own input; and every key the closed
+    /// set declares in the detector's part of the table is a setting or
+    /// `on_silence`, so a detector key declared later cannot be missing from
+    /// the accessor (the 2026-12-10 issue: a repository could switch off the
+    /// investigation a trusted scope asked for by turning detection off).
     #[test]
     fn silence_detection_key_scope_each_setting_names_a_key_under_both_spellings() {
         let mut keys = Vec::new();
@@ -664,7 +777,13 @@ mod tests {
                 assert_eq!(SecurityCriticalKey::from_dotted(&dotted), Some(key));
                 assert_eq!(classify_key(&dotted), KeyClass::SecurityCritical(key));
                 assert_eq!(key.lattice(), Monotonicity::TrustedScopesOnly, "{dotted}");
-                assert_eq!(key.grant_floor(), GrantFloor::LatticeOnly, "{dotted}");
+                assert_eq!(
+                    key.grant_floor(),
+                    GrantFloor::ConfiguredScopesOnly {
+                        refusal: FloorRefusalKind::ThirdPartySilenceDetectionForbidden,
+                    },
+                    "{dotted}"
+                );
                 // A repository's value is ignored over the user's, and alone.
                 let (value, constraint) = apply_scope_floor(&KeyRequest {
                     key,
@@ -753,10 +872,11 @@ mod tests {
         assert!(refusal.to_string().contains("`anti-halting.proxy_silence.threshold`"));
     }
 
-    /// The refusal names each ambiguous setting under both spellings and the
-    /// scopes behind them.
+    /// Differing values under the two spellings are refused, and the refusal
+    /// names each ambiguous setting with the layer and the value behind each
+    /// spelling.
     #[test]
-    fn silence_detection_key_scope_the_ambiguity_names_both_spellings() {
+    fn silence_detection_key_scope_the_ambiguity_names_both_layers_and_values() {
         let [underscore, kebab] = SilenceDetectionSetting::ProxySilenceEnabled.keys();
         let refusal = SilenceDetectionSettings::from_floor(&report(&[
             (
@@ -775,17 +895,115 @@ mod tests {
                 setting: SilenceDetectionSetting::ProxySilenceEnabled,
                 underscore_scope: Some("system".to_string()),
                 kebab_scope: Some("user".to_string()),
+                underscore_value: SecurityValue::Bool(true),
+                kebab_value: SecurityValue::Bool(false),
             }])
         );
         let message = refusal.to_string();
         for part in [
             "refused",
             "ambiguous",
-            "`anti_halting.proxy_silence.enabled` (set by system)",
-            "`anti-halting.proxy_silence.enabled` (set by user)",
+            "`anti_halting.proxy_silence.enabled` is true in the system configuration file \
+             (`system`)",
+            "`anti-halting.proxy_silence.enabled` is false in the user configuration file \
+             (`user`)",
         ] {
             assert!(message.contains(part), "{message}");
         }
+    }
+
+    /// Values that read the same under both spellings are one value; a value
+    /// that cannot be read cannot be shown to agree with one that can.
+    #[test]
+    fn silence_detection_key_scope_agreeing_spellings_are_one_value() {
+        let [underscore, kebab] = SilenceDetectionSetting::ProxySilenceThreshold.keys();
+        let settings = SilenceDetectionSettings::from_floor(&report(&[
+            (
+                underscore,
+                vec![(configured("system"), SecurityValue::text("10m"))],
+            ),
+            (
+                kebab,
+                vec![(configured("user"), SecurityValue::text("600s"))],
+            ),
+        ]))
+        .expect("the spellings agree");
+        assert_eq!(settings.threshold, Duration::from_secs(600));
+        assert_eq!(
+            settings
+                .decision(SilenceDetectionSetting::ProxySilenceThreshold)
+                .map(|decision| decision.source.clone()),
+            Some(SilenceDetectionSource::AgreeingSpellings {
+                underscore_scope: Some("system".to_string()),
+                kebab_scope: Some("user".to_string()),
+            })
+        );
+        let refusal = SilenceDetectionSettings::from_floor(&report(&[
+            (
+                underscore,
+                vec![(configured("system"), SecurityValue::text("10m"))],
+            ),
+            (
+                kebab,
+                vec![(configured("user"), SecurityValue::text("ten minutes"))],
+            ),
+        ]))
+        .expect_err("an unreadable value does not agree");
+        assert!(matches!(
+            refusal,
+            SilenceDetectionRefusal::AmbiguousSpelling(ref settings) if settings.len() == 1
+        ));
+    }
+
+    /// Under a grant, the invoking user's own `false` is refused, and the row
+    /// reads as the configured scope's `true`, not as unset (rule 6); with no
+    /// grant the same `false` stands.
+    #[test]
+    fn silence_detection_key_scope_a_refused_row_reads_the_configured_value() {
+        let [underscore, _] = SilenceDetectionSetting::ProxySilenceEnabled.keys();
+        let histories = [(
+            underscore,
+            vec![
+                (configured("user"), SecurityValue::Bool(true)),
+                (invoking("command-line"), SecurityValue::Bool(false)),
+            ],
+        )];
+
+        let granted = report_under(SessionPolicy::THIRD_PARTY, &histories);
+        let row = granted.row(underscore).expect("evaluated");
+        assert_eq!(
+            row.refusal().map(|refusal| refusal.kind),
+            Some(FloorRefusalKind::ThirdPartySilenceDetectionForbidden)
+        );
+        assert_eq!(row.effective, None);
+        assert_eq!(
+            row.configured,
+            Some((configured("user"), SecurityValue::Bool(true)))
+        );
+        let settings = SilenceDetectionSettings::from_floor(&granted).expect("no ambiguity");
+        assert!(settings.proxy_silence_enabled);
+        let decision = settings
+            .decision(SilenceDetectionSetting::ProxySilenceEnabled)
+            .expect("decided");
+        assert_eq!(
+            decision.source,
+            SilenceDetectionSource::Trusted {
+                key: underscore,
+                scope: Some("user".to_string()),
+            }
+        );
+        assert_eq!(
+            decision.ignored,
+            vec![IgnoredSilenceDetectionValue {
+                key: underscore,
+                by_scope: "command-line".to_string(),
+            }]
+        );
+
+        let own = report_under(SessionPolicy::UNRESTRICTED, &histories);
+        assert_eq!(own.row(underscore).and_then(KeyOutcome::refusal), None);
+        let settings = SilenceDetectionSettings::from_floor(&own).expect("no ambiguity");
+        assert!(!settings.proxy_silence_enabled);
     }
 
     /// The `[anti_halting]` duration grammar: units required, humantime's

@@ -44,13 +44,17 @@
 //! `ah-cli`'s `ClampedConsumerKeys` reads its report.
 //!
 //! The first five tests name the keys by their dotted paths, not by
-//! `SecurityCriticalKey` variants, and read each key alone. The last five
-//! read the detector's settings as the launcher does, through the one entry
-//! point `SilenceDetectionSettings::from_floor` over the launch's whole floor
+//! `SecurityCriticalKey` variants, and read each key alone. The others read
+//! the detector's settings as the launcher does, through the one entry point
+//! `SilenceDetectionSettings::from_floor` over the launch's whole floor
 //! report ([`floor_report`]), and pin the rules it adds (fleet-review-1,
-//! findings 1 and 2): the two spellings of `[anti_halting]` are one setting,
-//! trusted values under both refuse the launch as ambiguous, and a malformed
-//! value never switches detection off, whichever layer wrote it.
+//! findings 1 and 2, and its delta review's N1 and N2): the two spellings of
+//! `[anti_halting]` are one setting; trusted values under both are one value
+//! when they read the same and refuse the launch as ambiguous when they do
+//! not; a malformed value never switches detection off, whichever layer
+//! wrote it; and under a third-party grant the invoking user's own input is
+//! refused ([`floor_report_under`]), while the configured value it tried to
+//! override stays in effect.
 //!
 //! Every test is named `silence_detection_key_scope_*`, so `cargo test -p
 //! ah-config-types key_scope` selects them with the key-scope declaration's
@@ -66,8 +70,8 @@ use ah_config_types::policy_floor::{
     SecurityValue, SessionPolicy, apply_policy_floor, classify_key,
 };
 use ah_config_types::silence_detection::{
-    AmbiguousSilenceDetectionSetting, IgnoredSilenceDetectionValue, SilenceDetectionRefusal,
-    SilenceDetectionSetting, SilenceDetectionSettings, SilenceDetectionSource,
+    IgnoredSilenceDetectionValue, SilenceDetectionRefusal, SilenceDetectionSetting,
+    SilenceDetectionSettings, SilenceDetectionSource,
 };
 use config_core::provenance::{PinRefusal, RefusedPin};
 use config_core::workspace_file::{
@@ -285,10 +289,12 @@ fn history(resolved: &Resolved, dotted: &str) -> Vec<(ScopeRef, SecurityValue)> 
         .collect()
 }
 
-/// The launch's floor report: the floor over every security-critical key's
-/// history, as `ah-cli`'s `ClampedConsumerKeys::resolve` builds it from
-/// `security_floor::key_requests_from_provenance`.
-fn floor_report(resolved: &Resolved) -> PolicyFloorReport {
+/// The launch's floor report under `session`: the floor over every
+/// security-critical key's history, as `ah-cli`'s
+/// `ClampedConsumerKeys::resolve` builds it from
+/// `security_floor::key_requests_from_provenance` and
+/// `SessionPolicy::from_env`.
+fn floor_report_under(resolved: &Resolved, session: SessionPolicy) -> PolicyFloorReport {
     let requests: Vec<KeyRequest> = SecurityCriticalKey::ALL
         .iter()
         .map(|key| KeyRequest {
@@ -296,13 +302,67 @@ fn floor_report(resolved: &Resolved) -> PolicyFloorReport {
             history: history(resolved, key.dotted()),
         })
         .collect();
-    apply_policy_floor(&requests, SessionPolicy::UNRESTRICTED)
+    apply_policy_floor(&requests, session)
+}
+
+/// [`floor_report_under`] a session with no third-party grant: the user's
+/// own launch.
+fn floor_report(resolved: &Resolved) -> PolicyFloorReport {
+    floor_report_under(resolved, SessionPolicy::UNRESTRICTED)
 }
 
 /// The detector's settings as the launcher reads them: the one entry point,
-/// over the launch's floor report.
+/// over the launch's floor report under `session`.
+fn detection_under(
+    resolved: &Resolved,
+    session: SessionPolicy,
+) -> Result<SilenceDetectionSettings, SilenceDetectionRefusal> {
+    SilenceDetectionSettings::from_floor(&floor_report_under(resolved, session))
+}
+
+/// [`detection_under`] a session with no third-party grant.
 fn detection(resolved: &Resolved) -> Result<SilenceDetectionSettings, SilenceDetectionRefusal> {
-    SilenceDetectionSettings::from_floor(&floor_report(resolved))
+    detection_under(resolved, SessionPolicy::UNRESTRICTED)
+}
+
+/// The id of the grant floor's refusal of a silence-detection value
+/// (`FloorRefusalKind::ThirdPartySilenceDetectionForbidden`), compared as the
+/// stable id an operator greps for.
+const SILENCE_DETECTION_REFUSAL: &str = "third_party_silence_detection_forbidden";
+
+/// The settings a refusal names as ambiguous, each with the scope behind its
+/// `[anti_halting]` and its `[anti-halting]` spelling. The values are checked
+/// in the refusal's message, which is what the operator reads.
+fn ambiguous_scopes(
+    refusal: &SilenceDetectionRefusal,
+) -> Vec<(SilenceDetectionSetting, Option<String>, Option<String>)> {
+    match refusal {
+        SilenceDetectionRefusal::AmbiguousSpelling(settings) => settings
+            .iter()
+            .map(|ambiguous| {
+                (
+                    ambiguous.setting,
+                    ambiguous.underscore_scope.clone(),
+                    ambiguous.kebab_scope.clone(),
+                )
+            })
+            .collect(),
+        SilenceDetectionRefusal::NotEvaluated(_) => Vec::new(),
+    }
+}
+
+/// `(setting, Some(underscore), Some(kebab))`, as [`ambiguous_scopes`] lists
+/// a setting.
+fn scopes(
+    setting: SilenceDetectionSetting,
+    underscore: Scope,
+    kebab: Scope,
+) -> (SilenceDetectionSetting, Option<String>, Option<String>) {
+    (
+        setting,
+        Some(underscore.policy_tag().to_string()),
+        Some(kebab.policy_tag().to_string()),
+    )
 }
 
 /// [`detection`], with a refusal as the test's failure.
@@ -823,42 +883,36 @@ fn silence_detection_key_scope_the_spelling_split_keeps_the_users_value() {
     );
 }
 
-/// Trusted layers that set a setting under both spellings make the launch
-/// ambiguous, even where they agree, so the accessor refuses it, naming each
-/// such setting, both keys and the scope behind each. An untrusted layer's
-/// value is gone before the check, so a repository writing the other spelling
-/// refuses nothing: the user's value stands (the control).
+/// Trusted values under the two spellings that do not read the same make the
+/// launch ambiguous, so the accessor refuses it, naming each such setting
+/// with the layer and the value behind each spelling; so do two values one
+/// of which cannot be read, because they cannot be shown to agree. An
+/// untrusted layer's value is gone before the check, so a repository writing
+/// the other spelling refuses nothing: the user's value stands (the control).
 #[test]
-fn silence_detection_key_scope_both_spellings_in_trusted_layers_are_refused_as_ambiguous() {
+fn silence_detection_key_scope_disagreeing_spellings_in_trusted_layers_are_refused() {
     logged(
-        "silence_detection_key_scope_both_spellings_in_trusted_layers_are_refused_as_ambiguous",
+        "silence_detection_key_scope_disagreeing_spellings_in_trusted_layers_are_refused",
         |log| {
-            let ambiguous =
-                |setting, underscore: Scope, kebab: Scope| AmbiguousSilenceDetectionSetting {
-                    setting,
-                    underscore_scope: Some(underscore.policy_tag().to_string()),
-                    kebab_scope: Some(kebab.policy_tag().to_string()),
-                };
-
             // 1. The system file under one spelling, the user's under the
-            //    other: every setting is ambiguous.
+            //    other, every setting different: every setting is refused.
             let resolved = load(&Layers {
                 system: Some(&investigating_toml("anti_halting")),
                 user: Some(&suppressing_toml("anti-halting")),
                 ..Layers::default()
             })?;
-            let what = "system [anti_halting] + user [anti-halting]";
+            let what = "system [anti_halting] + user [anti-halting], differing";
             log.line(format!("{what}: {}", describe(&resolved)));
             let refusal = detection(&resolved).err();
             check_eq(
                 log,
-                refusal.clone(),
-                Some(SilenceDetectionRefusal::AmbiguousSpelling(
+                refusal.as_ref().map(ambiguous_scopes),
+                Some(
                     SilenceDetectionSetting::ALL
                         .iter()
-                        .map(|setting| ambiguous(*setting, Scope::System, Scope::User))
+                        .map(|setting| scopes(*setting, Scope::System, Scope::User))
                         .collect(),
-                )),
+                ),
                 what,
             )?;
             let message = refusal.map(|refusal| refusal.to_string()).unwrap_or_default();
@@ -866,8 +920,12 @@ fn silence_detection_key_scope_both_spellings_in_trusted_layers_are_refused_as_a
             for part in [
                 "refused",
                 "ambiguous",
-                "`anti_halting.proxy_silence.enabled` (set by system)",
-                "`anti-halting.proxy_silence.enabled` (set by user)",
+                "`anti_halting.enabled` is true in the system configuration file (`system`)",
+                "`anti-halting.enabled` is false in the user configuration file (`user`)",
+                "`anti_halting.proxy_silence.threshold` is \"2m\" in the system configuration \
+                 file (`system`)",
+                "`anti-halting.proxy_silence.threshold` is \"9999h\" in the user configuration \
+                 file (`user`)",
             ] {
                 check(
                     log,
@@ -876,43 +934,66 @@ fn silence_detection_key_scope_both_spellings_in_trusted_layers_are_refused_as_a
                 )?;
             }
 
-            // 2. One file, both spellings, the same value, one setting.
-            let user = "[anti_halting.proxy_silence]\nenabled = true\n\n\
-                        [anti-halting.proxy_silence]\nenabled = true\n";
-            let resolved = load(&Layers {
-                user: Some(user),
-                ..Layers::default()
-            })?;
-            let what = "user [anti_halting] and [anti-halting], agreeing";
-            log.line(format!("{what}: {}", describe(&resolved)));
-            check_eq(
-                log,
-                detection(&resolved).err(),
-                Some(SilenceDetectionRefusal::AmbiguousSpelling(vec![ambiguous(
-                    SilenceDetectionSetting::ProxySilenceEnabled,
-                    Scope::User,
-                    Scope::User,
-                )])),
-                what,
-            )?;
-
-            // 3. The invoking user's --config under the other spelling.
+            // 2. The invoking user's --config under the other spelling, one
+            //    setting different.
             let resolved = load(&Layers {
                 user: Some(&investigating_toml("anti_halting")),
                 cli_config: Some("[anti-halting]\nenabled = false\n"),
                 ..Layers::default()
             })?;
-            let what = "user [anti_halting] + --config [anti-halting] enabled";
+            let what = "user [anti_halting] + --config [anti-halting] enabled, differing";
             log.line(format!("{what}: {}", describe(&resolved)));
+            let refusal = detection(&resolved).err();
             check_eq(
                 log,
-                detection(&resolved).err(),
-                Some(SilenceDetectionRefusal::AmbiguousSpelling(vec![ambiguous(
+                refusal.as_ref().map(ambiguous_scopes),
+                Some(vec![scopes(
                     SilenceDetectionSetting::AntiHaltingEnabled,
                     Scope::User,
                     Scope::CliConfig,
-                )])),
+                )]),
                 what,
+            )?;
+            let message = refusal.map(|refusal| refusal.to_string()).unwrap_or_default();
+            log.line(format!("{what}: {message}"));
+            for part in [
+                "`anti_halting.enabled` is true in the user configuration file (`user`)",
+                "`anti-halting.enabled` is false in the `--config` file (`cli-config`)",
+            ] {
+                check(
+                    log,
+                    message.contains(part),
+                    format!("{what}: the refusal says {part:?}"),
+                )?;
+            }
+
+            // 3. A value that cannot be read beside one that can: they cannot
+            //    be shown to agree.
+            let resolved = load(&Layers {
+                user: Some("[anti_halting.proxy_silence]\nthreshold = \"10m\"\n"),
+                cli_config: Some("[anti-halting.proxy_silence]\nthreshold = \"ten minutes\"\n"),
+                ..Layers::default()
+            })?;
+            let what = "user [anti_halting] threshold \"10m\" + --config [anti-halting] \
+                        threshold \"ten minutes\"";
+            log.line(format!("{what}: {}", describe(&resolved)));
+            let refusal = detection(&resolved).err();
+            check_eq(
+                log,
+                refusal.as_ref().map(ambiguous_scopes),
+                Some(vec![scopes(
+                    SilenceDetectionSetting::ProxySilenceThreshold,
+                    Scope::User,
+                    Scope::CliConfig,
+                )]),
+                what,
+            )?;
+            let message = refusal.map(|refusal| refusal.to_string()).unwrap_or_default();
+            log.line(format!("{what}: {message}"));
+            check(
+                log,
+                message.contains("is \"ten minutes\" in the `--config` file"),
+                format!("{what}: the refusal names the value that cannot be read"),
             )?;
 
             // 4. The control: the other spelling from an untrusted layer.
@@ -934,6 +1015,218 @@ fn silence_detection_key_scope_both_spellings_in_trusted_layers_are_refused_as_a
                     log.line(format!("{what}: {}", describe(&resolved)));
                     let detection = detected(log, &what, &resolved)?;
                     check_eq(log, values(&detection), INVESTIGATING, &what)?;
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+/// The delta review's N2, as landing-mgr ruled it: refuse only on
+/// disagreement. Trusted values under the two spellings that read the same
+/// are one value, and the launch goes ahead with it: `"10m"` and `"600s"`
+/// are one threshold, and `true` twice is one switch.
+#[test]
+fn silence_detection_key_scope_agreeing_spellings_in_trusted_layers_are_accepted() {
+    logged(
+        "silence_detection_key_scope_agreeing_spellings_in_trusted_layers_are_accepted",
+        |log| {
+            // 1. Two files, two spellings, one threshold in two notations.
+            let resolved = load(&Layers {
+                system: Some("[anti_halting.proxy_silence]\nthreshold = \"10m\"\n"),
+                user: Some("[anti-halting.proxy_silence]\nthreshold = \"600s\"\n"),
+                ..Layers::default()
+            })?;
+            let what = "system [anti_halting] threshold \"10m\" + user [anti-halting] \"600s\"";
+            log.line(format!("{what}: {}", describe(&resolved)));
+            let detection = detected(log, what, &resolved)?;
+            check_eq(log, detection.threshold, Duration::from_secs(600), what)?;
+
+            // 2. One file, both spellings, the same switch.
+            let resolved = load(&Layers {
+                user: Some(
+                    "[anti_halting.proxy_silence]\nenabled = true\n\n\
+                     [anti-halting.proxy_silence]\nenabled = true\n",
+                ),
+                ..Layers::default()
+            })?;
+            let what = "user [anti_halting] and [anti-halting] enabled, agreeing";
+            log.line(format!("{what}: {}", describe(&resolved)));
+            let detection = detected(log, what, &resolved)?;
+            check(
+                log,
+                detection.proxy_silence_enabled,
+                format!("{what}: detection is on"),
+            )?;
+
+            // 3. Every setting: the system file under one spelling, the
+            //    invoking user's --config under the other, the threshold in
+            //    another notation.
+            let resolved = load(&Layers {
+                system: Some(&investigating_toml("anti_halting")),
+                cli_config: Some(
+                    "[anti-halting]\nenabled = true\n\n[anti-halting.proxy_silence]\n\
+                     enabled = true\nthreshold = \"120s\"\nunattended_only = false\n",
+                ),
+                ..Layers::default()
+            })?;
+            let what = "system [anti_halting] + --config [anti-halting], agreeing";
+            log.line(format!("{what}: {}", describe(&resolved)));
+            let detection = detected(log, what, &resolved)?;
+            check_eq(log, values(&detection), INVESTIGATING, what)?;
+            Ok(())
+        },
+    );
+}
+
+/// landing-mgr's decision on fleet-review-1's finding 4. Under a third-party
+/// grant only a configured scope may set the detector's settings
+/// (`GrantFloor::ConfiguredScopesOnly`): the invoking user's own input (the
+/// command line, `--config`, the environment, the managed file) switching
+/// detection off against a configured `true` is refused, under either
+/// spelling, with `third_party_silence_detection_forbidden`, and the launch
+/// gate refuses with it. With no grant the same input is the user's own
+/// launch, and switches detection off (the control).
+#[test]
+fn silence_detection_key_scope_under_a_grant_the_invokers_own_input_is_refused() {
+    logged(
+        "silence_detection_key_scope_under_a_grant_the_invokers_own_input_is_refused",
+        |log| {
+            for table in TABLES {
+                let key = key_in(SilenceDetectionSetting::ProxySilenceEnabled, table);
+                let on = format!("[{table}.proxy_silence]\nenabled = true\n");
+                let off = format!("[{table}.proxy_silence]\nenabled = false\n");
+                let off_json = under_table(table, json!({ "proxy_silence": { "enabled": false } }));
+                for invoker in [Scope::Flags, Scope::CliConfig, Scope::Env, Scope::Managed] {
+                    // The configured `true` sits below the invoker's layer:
+                    // the user file, or for the managed file, which is below
+                    // the user's, the system file.
+                    let mut layers = Layers::default();
+                    match invoker {
+                        Scope::Managed => layers.system = Some(&on),
+                        _ => layers.user = Some(&on),
+                    }
+                    match invoker {
+                        Scope::Flags => layers.flags = Some(off_json.clone()),
+                        Scope::CliConfig => layers.cli_config = Some(&off),
+                        _ => layers.injected = vec![(invoker, off_json.clone())],
+                    }
+                    let resolved = load(&layers)?;
+                    let what = format!(
+                        "{} [{table}] proxy_silence.enabled = false over a configured true",
+                        invoker.policy_tag()
+                    );
+                    log.line(format!("{what}: {}", describe(&resolved)));
+
+                    let granted = floor_report_under(&resolved, SessionPolicy::THIRD_PARTY);
+                    let row = granted.row(key).ok_or_else(|| format!("{what}: no row"))?;
+                    check_eq(
+                        log,
+                        row.refusal().map(|refusal| refusal.kind.id()),
+                        Some(SILENCE_DETECTION_REFUSAL),
+                        &format!("{what}: under a grant"),
+                    )?;
+                    check_eq(
+                        log,
+                        row.refusal().and_then(|refusal| refusal.scope.clone()),
+                        Some(invoker.policy_tag().to_string()),
+                        &format!("{what}: the layer the refusal names"),
+                    )?;
+                    check_eq(
+                        log,
+                        row.effective.clone(),
+                        None,
+                        &format!("{what}: the effective value under a grant"),
+                    )?;
+                    check(
+                        log,
+                        granted.into_result().is_err(),
+                        format!("{what}: the launch gate refuses under a grant"),
+                    )?;
+
+                    let own = floor_report(&resolved);
+                    let row = own.row(key).ok_or_else(|| format!("{what}: no row"))?;
+                    check_eq(
+                        log,
+                        (row.constraint.clone(), row.effective.clone()),
+                        (Constraint::Honoured, Some(SecurityValue::Bool(false))),
+                        &format!("{what}: with no grant"),
+                    )?;
+                    let detection = detected(log, &what, &resolved)?;
+                    check(
+                        log,
+                        !detection.proxy_silence_enabled,
+                        format!("{what}: with no grant the user's own input switches it off"),
+                    )?;
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+/// The delta review's N1. A request the grant floor refused is not "unset":
+/// an invoking user's refused `false` leaves the configured scope's `true`
+/// in effect, under either spelling, where reading the refused row as unset
+/// would give `proxy_silence.enabled`'s default, off. A repository's value is
+/// refused under a grant too (only configured scopes may set these keys
+/// there), and leaves the configured value in effect as well.
+#[test]
+fn silence_detection_key_scope_a_refused_value_leaves_the_configured_value_in_effect() {
+    logged(
+        "silence_detection_key_scope_a_refused_value_leaves_the_configured_value_in_effect",
+        |log| {
+            for table in TABLES {
+                let key = key_in(SilenceDetectionSetting::ProxySilenceEnabled, table);
+                let off = format!("[{table}.proxy_silence]\nenabled = false\n");
+                let off_json = under_table(table, json!({ "proxy_silence": { "enabled": false } }));
+                for configured_table in TABLES {
+                    let on = format!("[{configured_table}.proxy_silence]\nenabled = true\n");
+                    for (by, layers) in [
+                        (
+                            Scope::Flags,
+                            Layers {
+                                user: Some(&on),
+                                flags: Some(off_json.clone()),
+                                ..Layers::default()
+                            },
+                        ),
+                        (
+                            Scope::Repo,
+                            Layers {
+                                user: Some(&on),
+                                repo: Some(&off),
+                                ..Layers::default()
+                            },
+                        ),
+                    ] {
+                        let resolved = load(&layers)?;
+                        let what = format!(
+                            "user [{configured_table}] enabled = true + {} [{table}] \
+                             enabled = false, under a grant",
+                            by.policy_tag()
+                        );
+                        log.line(format!("{what}: {}", describe(&resolved)));
+                        let detection = detection_under(&resolved, SessionPolicy::THIRD_PARTY)
+                            .map_err(|refusal| format!("{what}: refused: {refusal}"))?;
+                        log.line(format!("{what}: detection {detection:?}"));
+                        check(
+                            log,
+                            detection.proxy_silence_enabled,
+                            format!("{what}: the configured true stays in effect"),
+                        )?;
+                        check_eq(
+                            log,
+                            detection
+                                .decision(SilenceDetectionSetting::ProxySilenceEnabled)
+                                .map(|decision| decision.ignored.clone()),
+                            Some(vec![IgnoredSilenceDetectionValue {
+                                key,
+                                by_scope: by.policy_tag().to_string(),
+                            }]),
+                            &format!("{what}: the value set aside"),
+                        )?;
+                    }
                 }
             }
             Ok(())

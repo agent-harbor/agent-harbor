@@ -337,6 +337,15 @@ pub enum FloorRefusalKind {
     /// Consent cannot admit it (`specs/Shared-Agent-Configuration/README.md`
     /// § Security).
     ThirdPartyRepoAgentConfigForbidden,
+    /// HD-AREQ2: a session silence-detection setting (`[anti_halting]
+    /// enabled`, `[anti_halting.proxy_silence]` `enabled`, `threshold` or
+    /// `unattended_only`, under either spelling of the table) from the
+    /// invoking user's own input or an untrusted layer, under a grant.
+    /// Detection is a safeguard a configured scope asked for, and under a
+    /// grant the session is not the invoker's own, so the invoker may not
+    /// loosen it (`specs/Configuration.md` § "`[anti_halting.proxy_silence]`
+    /// Section").
+    ThirdPartySilenceDetectionForbidden,
 }
 
 impl FloorRefusalKind {
@@ -357,6 +366,7 @@ impl FloorRefusalKind {
         Self::ThirdPartyNativeCredentialProjectionForbidden,
         Self::ThirdPartyCloakingForbidden,
         Self::ThirdPartyRepoAgentConfigForbidden,
+        Self::ThirdPartySilenceDetectionForbidden,
     ];
 
     /// The stable, greppable identifier. Exhaustive `match`: a new kind without an
@@ -384,6 +394,7 @@ impl FloorRefusalKind {
             }
             Self::ThirdPartyCloakingForbidden => "third_party_cloaking_forbidden",
             Self::ThirdPartyRepoAgentConfigForbidden => "third_party_repo_agent_config_forbidden",
+            Self::ThirdPartySilenceDetectionForbidden => "third_party_silence_detection_forbidden",
         }
     }
 }
@@ -1426,11 +1437,26 @@ security_critical_keys! {
     /// is no rung to clamp to, and an untrusted layer's value is ignored and
     /// reported, whatever it is ([`Monotonicity::TrustedScopesOnly`]).
     ///
-    /// A launcher reads the four through one entry point,
+    /// Under a third-party grant the rule is narrower still
+    /// ([`GrantFloor::ConfiguredScopesOnly`]): only a configured scope may set
+    /// any of the four. A value from the invoking user's own input (the
+    /// command line, `--config`, the environment, the managed file), or from
+    /// an untrusted layer, is refused, and the launch with it
+    /// ([`FloorRefusalKind::ThirdPartySilenceDetectionForbidden`]). Detection
+    /// is a safeguard a configured scope asked for, and under a grant the
+    /// session is not the invoker's own, so the invoker may not loosen it, as
+    /// for the hook and `agent-config` keys. Outside a grant the user's own
+    /// input may still switch detection off. The refused row keeps the
+    /// configured scopes' value ([`KeyOutcome::configured`]), and the
+    /// accessor reads that, so a refusal never reads as "unset", which would
+    /// leave `proxy_silence.enabled` at its default, off.
+    ///
+    /// A launcher must read the four through one entry point,
     /// [`crate::silence_detection::SilenceDetectionSettings::from_floor`],
     /// which resolves both spellings as one setting from this floor's
-    /// effective values; never one of these keys alone, and never the parsed
-    /// merged table.
+    /// values; never one of these keys alone, and never the parsed merged
+    /// table. (The `ah-cli` launcher and stall monitor still read the merged
+    /// table; moving them onto the accessor is planned, task D.)
     ///
     /// Issue: `issues/2026-12-10-a-repository-can-switch-off-the-investigation-a-trusted-scope-asked-for-by-turning-silence-detection-off.org`.
     AntiHaltingEnabled => "anti_halting.enabled",
@@ -1438,9 +1464,11 @@ security_critical_keys! {
         // absent floor: an untrusted value is ignored whether or not a trusted
         // scope named one; the key's default (`true`) then applies.
         AbsentFloor::LowerScopeStands,
-        // A third-party grant adds nothing: the lattice already ignores every
-        // untrusted value, and the grant has no detection of its own to pin.
-        GrantFloor::LatticeOnly;
+        // Under a grant only a configured scope may set it: the invoking
+        // user's own input and an untrusted layer are refused.
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartySilenceDetectionForbidden,
+        };
     /// The kebab spelling of [`Self::AntiHaltingEnabled`]. `[anti_halting]` is
     /// read under either spelling and the floor matches the literal dotted path
     /// a layer wrote, so both are declared, as for
@@ -1448,7 +1476,9 @@ security_critical_keys! {
     AntiHaltingEnabledKebab => "anti-halting.enabled",
         Monotonicity::TrustedScopesOnly,
         AbsentFloor::LowerScopeStands,
-        GrantFloor::LatticeOnly;
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartySilenceDetectionForbidden,
+        };
     /// `[anti_halting.proxy_silence] enabled` (HD-AREQ2): whether the session
     /// is watched for silence at all. `false` switches the detector off; see
     /// [`Self::AntiHaltingEnabled`].
@@ -1456,12 +1486,16 @@ security_critical_keys! {
         Monotonicity::TrustedScopesOnly,
         // absent floor: the key's default (`false`) applies.
         AbsentFloor::LowerScopeStands,
-        GrantFloor::LatticeOnly;
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartySilenceDetectionForbidden,
+        };
     /// The kebab spelling of [`Self::AntiHaltingProxySilenceEnabled`]'s table.
     AntiHaltingProxySilenceEnabledKebab => "anti-halting.proxy_silence.enabled",
         Monotonicity::TrustedScopesOnly,
         AbsentFloor::LowerScopeStands,
-        GrantFloor::LatticeOnly;
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartySilenceDetectionForbidden,
+        };
     /// `[anti_halting.proxy_silence] threshold` (HD-AREQ2): how long without
     /// an LLM request before the session counts as silent. `"9999h"` is never
     /// reached, and the macro has no duration order to clamp a value to; see
@@ -1470,13 +1504,17 @@ security_critical_keys! {
         Monotonicity::TrustedScopesOnly,
         // absent floor: the key's default (`"10m"`) applies.
         AbsentFloor::LowerScopeStands,
-        GrantFloor::LatticeOnly;
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartySilenceDetectionForbidden,
+        };
     /// The kebab spelling of [`Self::AntiHaltingProxySilenceThreshold`]'s
     /// table.
     AntiHaltingProxySilenceThresholdKebab => "anti-halting.proxy_silence.threshold",
         Monotonicity::TrustedScopesOnly,
         AbsentFloor::LowerScopeStands,
-        GrantFloor::LatticeOnly;
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartySilenceDetectionForbidden,
+        };
     /// `[anti_halting.proxy_silence] unattended_only` (HD-AREQ2): `true`
     /// suppresses a `turn_ended` silence in a session a person is watching, so
     /// it switches the investigation off for every session that counts as
@@ -1485,14 +1523,18 @@ security_critical_keys! {
         Monotonicity::TrustedScopesOnly,
         // absent floor: the key's default (`true`) applies.
         AbsentFloor::LowerScopeStands,
-        GrantFloor::LatticeOnly;
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartySilenceDetectionForbidden,
+        };
     /// The kebab spelling of [`Self::AntiHaltingProxySilenceUnattendedOnly`]'s
     /// table.
     AntiHaltingProxySilenceUnattendedOnlyKebab =>
         "anti-halting.proxy_silence.unattended_only",
         Monotonicity::TrustedScopesOnly,
         AbsentFloor::LowerScopeStands,
-        GrantFloor::LatticeOnly;
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartySilenceDetectionForbidden,
+        };
     /// `[credentials.interventions] cloaking`
     /// (`specs/3rd-Party-Agents/Credential-Switching.md` § Configuration
     /// flags (ACS-M2), decision Q3): whether the device's base-URL proxy may
@@ -2896,6 +2938,19 @@ pub struct KeyOutcome {
     pub effective: Option<SecurityValue>,
     /// What the floor did.
     pub constraint: Constraint,
+    /// The highest-precedence [`ConfigScopeTier::Configured`] scope that set
+    /// the key, and its value; `None` when no configured scope did.
+    ///
+    /// Not an effective value: a consumer reads [`Self::effective`]. It is
+    /// what a [`GrantFloor::ConfiguredScopesOnly`] key keeps when the grant
+    /// refuses the request that won, an untrusted layer's or the invoking
+    /// user's own. The refusal stops the launch and [`Self::effective`] stays
+    /// `None`; a consumer that reads such a key regardless (the session
+    /// silence-detection accessor,
+    /// [`crate::silence_detection::SilenceDetectionSettings::from_floor`])
+    /// takes this value rather than the key's default, so a refused request
+    /// cannot switch a safeguard off by leaving the key unset.
+    pub configured: Option<(ScopeRef, SecurityValue)>,
 }
 
 impl KeyOutcome {
@@ -3038,12 +3093,22 @@ fn evaluate_key(request: &KeyRequest, session: SessionPolicy) -> KeyOutcome {
         None => scope_constraint,
     };
 
+    // The history is lowest precedence first, so the last configured entry
+    // is the one that stands among the configured scopes.
+    let configured = request
+        .history
+        .iter()
+        .rev()
+        .find(|(scope, _)| scope.tier == ConfigScopeTier::Configured)
+        .cloned();
+
     KeyOutcome {
         key,
         requested,
         requesting_scope,
         effective,
         constraint,
+        configured,
     }
 }
 
@@ -5198,9 +5263,10 @@ mod tests {
         // added nine more (one per distinct floor item), and TPWI M18 adds three
         // — plaintext credential storage, the single-UID launch, and native
         // credential projection, and ACS-M2 adds the cloaking opt-in, and
-        // SAC-M1 the repository's security-critical agent-config values.
-        assert_eq!(1 + 9 + 3 + 1 + 1, 15);
-        assert_eq!(FloorRefusalKind::ALL.len(), 15);
+        // SAC-M1 the repository's security-critical agent-config values, and
+        // HD-AREQ2 the invoker's session silence-detection settings.
+        assert_eq!(1 + 9 + 3 + 1 + 1 + 1, 16);
+        assert_eq!(FloorRefusalKind::ALL.len(), 16);
         let mut ids: Vec<&str> = FloorRefusalKind::ALL.iter().map(|k| k.id()).collect();
         let before = ids.len();
         ids.sort_unstable();
