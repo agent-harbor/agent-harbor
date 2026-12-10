@@ -564,10 +564,10 @@ class RustGateLockingTests(unittest.TestCase):
         r"""`C:\tools\cargo.exe build` is cargo, quoted or not.
 
         A POSIX lexer reads an unquoted backslash as an escape and consumes it,
-        so the word became `C:toolscargo.exe`, whose basename is not `cargo`, and
-        the call vanished -- while the quoted and forward-slash spellings of the
-        same path were caught. All five rows of the M39 table must agree, and so
-        must the other ways a Windows path to cargo is spelled.
+        which turns the word into `C:toolscargo.exe`, whose basename is not
+        `cargo`, while the quoted and forward-slash spellings of the same path
+        name cargo. All five rows of the M39 table must agree, and so must the
+        other ways a Windows path to cargo is spelled.
         """
 
         for spelling in (
@@ -649,6 +649,41 @@ class RustGateLockingTests(unittest.TestCase):
         # An escaped letter inside the pinning flag is still the pinning flag.
         [call] = cargo_commands("cargo build --loc\\ked\n")
         self.assertIn("--locked", call.argv)
+
+    def test_a_windows_reading_never_hides_a_program_posix_already_names(self) -> None:
+        r"""A suffixed word with an escaped letter keeps its POSIX program.
+
+        `ca\rgo.exe` is shaped like a Windows path (it has an executable
+        suffix), but its Windows basename `rgo.exe` names nothing while its POSIX
+        reading `cargo.exe` names cargo. The Windows reading exists to make calls
+        visible, so it must never be the reason one is lost -- not cargo, not a
+        wrapper or a shell runner in front of cargo, and not a `just` delegation.
+        """
+
+        for spelling in (
+            r"ca\rgo.exe build",
+            r"c\argo.exe build",
+            r"en\v.exe cargo build",
+            r"bas\h.exe -c 'cargo build'",
+        ):
+            with self.subTest(spelling):
+                self.assertEqual(
+                    ["build"], [call.subcommand for call in lock_writing_commands(spelling + "\n")]
+                )
+        self.assertEqual(delegated_recipes(r"ju\st.cmd lint-rust"), ["lint-rust"])
+        self.assertEqual(delegated_recipes(r"j\ust.exe lint-rust"), ["lint-rust"])
+
+    def test_a_literal_mark_character_in_the_source_is_never_a_mark(self) -> None:
+        """Text that already holds the private-use mark is read purely as POSIX.
+
+        Otherwise a stray U+E000 would be stripped from every token, turning
+        `--locked` followed by U+E000 -- which is not the pinning flag -- into `--locked`.
+        """
+
+        [call] = cargo_commands("cargo build --locked\ue000\n")
+        self.assertNotIn("--locked", call.argv)
+        # Unmarked, the whole line is POSIX: the Windows reading is off for it.
+        self.assertEqual(lock_writing_commands("C:\\tools\\cargo.exe build \ue000\n"), [])
 
     def test_a_just_delegation_through_a_windows_shim_is_followed(self) -> None:
         """`dev-bin/just.cmd` exists for the same reason `cargo.cmd` does."""
