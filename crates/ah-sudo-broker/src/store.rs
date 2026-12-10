@@ -83,8 +83,15 @@ use serde::{Deserialize, Serialize};
 use crate::{Decision, PolicyScope, RunAsIdentity, SudoInvocation};
 
 /// What a persisted decision is keyed by: the identity a command runs as and
-/// the canonical command string. See the [module docs](self) for why the
-/// identity is part of the key.
+/// the canonical command string.
+///
+/// A decision persists for *identical invocations*, and the run-as identity is
+/// part of the invocation: an approval of `sudo -u nobody cat /etc/shadow` must
+/// never answer for `sudo cat /etc/shadow`, which runs the same command as
+/// root. Identities compare exactly as the parser produced them, so `sudo cmd`
+/// ([`RunAsIdentity::Root`]) and `sudo -u root cmd`
+/// (`RunAsIdentity::User("root")`) are distinct keys: an alias costs an extra
+/// prompt, never a decision for an identity the human was not shown.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ApprovalKey {
     run_as: RunAsIdentity,
@@ -148,9 +155,10 @@ impl SessionStore {
     }
 }
 
-/// User-scoped persisted decisions, keyed by [`ApprovalKey`], backed by a JSON
-/// file (format in the [module docs](self)). Reads are cached in memory; writes
-/// update both the cache and the file.
+/// User-scoped persisted decisions, keyed by [`ApprovalKey`], backed by a
+/// versioned JSON file. Reads are cached in memory; writes update both the
+/// cache and the file. [`UserStore::open`] describes what happens to a file
+/// written before decisions were keyed by run-as identity.
 #[derive(Debug)]
 pub struct UserStore {
     path: PathBuf,
