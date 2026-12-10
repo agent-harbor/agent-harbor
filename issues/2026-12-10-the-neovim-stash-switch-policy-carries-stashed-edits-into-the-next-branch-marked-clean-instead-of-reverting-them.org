@@ -1,0 +1,110 @@
+#+TITLE: The Neovim stash switch policy carries stashed edits into the next branch, marked clean, instead of reverting them
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, code reading; not run)
+  :area: ide-plugins/nvim/lua/agent-harbor/workspace.lua (=handle_modified_buffers=, =apply_manifest_to_buffers=, =retarget_buffer_file=, =M.focus=)
+  :spec: specs/Editor-Support/Vim-Extension-PRD.md § What "re-root" means
+  :kind: differs
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p1
+  :END:
+
+* Expected
+
+  =specs/Editor-Support/Vim-Extension-PRD.md:359@e6e2e741a2=, under
+  "### What "re-root" means [status:proposed]", step 2 ("Handle modified
+  buffers", line 357):
+
+  #+begin_quote
+  ='stash'=: write each modified buffer to
+  =vim.fn.stdpath('cache') .. '/agent-harbor/stash/<task-id>/<basename>'=,
+  then revert. Restored on next focus.
+  #+end_quote
+
+  The plan claims this: M16 =:status: completed=
+  (=milestones/Editor-Support/Editor-Support.milestones.org:897-900@e6e2e741a2=)
+  says "Implement =require('agent-harbor.workspace').focus(task_id)= per the
+  spec: … handle modified buffers" (line 903), with deliverables
+  "[X] =lua/agent-harbor/workspace.lua= — state machine" and
+  "[X] Modified-buffer dialog" (lines 913-914). The M16 clean-buffer test
+  states the goal: "no old-branch bytes remain visible" (line 923).
+
+* Observed
+
+  - =handle_modified_buffers=
+    (=ide-plugins/nvim/lua/agent-harbor/workspace.lua:371-388@e6e2e741a2=), on
+    ="stash"= (lines 376-380), sends each modified buffer to the daemon
+    (=stash_buffer=, 364-369) and then only sets =vim.bo[bufnr].modified =
+    false=. It does not reload the buffer. The buffer keeps the dirty text.
+  - =M.focus= (lines 619-651) then calls =apply_manifest_to_buffers=
+    (439-453). Because the buffer is now flagged clean, it is processed like
+    any clean buffer:
+    - a path in the manifest is reloaded with =:edit!= (=reload_or_delete=,
+      425-437), which happens to discard the dirty text;
+    - a path *not* in the manifest (a file identical in both branches) goes
+      to =retarget_buffer_file= (417-423, called at 449-450), which only
+      renames the buffer to =<new_root>/P=.
+  - So for every stashed file that the two branches share, the buffer now
+    sits at the new branch's path, shows the old task's unsaved edits, and
+    reports itself unmodified. Any tool that reads the buffer (LSP content,
+    formatters, search) sees the old task's edits as branch B's file, =:wall=
+    skips it because it looks clean, and a later =:w= writes the edits into
+    branch B. Switching back to task A restores the stash there
+    (=restore_stash=, 516-537), as designed.
+  - The prompt default reaches the same path: =prompt_action=
+    (329-339) maps =s= to ="stash"=, and the config default is
+    =on_switch_modified = "prompt"= (=config.lua:65=).
+  - The only stash test,
+    =tests/ide-e2e/vim/tests/scenario_branch_switch.rs:223-354@e6e2e741a2=,
+    dirties =src/theme.ts= (=THEME_PATH=, line 23), which the fixture
+    writes with different content on the two branches (lines 521, 535). The
+    file is therefore in the manifest and gets reloaded, so the test passes
+    (line 314, =afterSwitch == BRANCH_B_THEME=) without reaching the
+    retarget-only branch.
+
+  The VS Code client checks the property this one misses: the plan's
+  =e2e_vscode_model_b_dirty_buffer_stash= "verifies the dirty bytes did not
+  leak into the target branch" (milestones line 1985).
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor; platform: Linux; headless Neovim.
+  - Add a case to =tests/ide-e2e/vim/tests/scenario_branch_switch.rs=
+    beside the modified-prompt scenario: write a file =src/shared.ts= with
+    identical bytes on branches A and B, focus A, edit that file and dirty
+    it, set =workspace.prompt_function = function() return "stash" end=,
+    =focus(B)=.
+  - Assert, after the switch: the buffer named =<B>/src/shared.ts= holds
+    branch B's bytes (not the dirty bytes), and =modified= is false; the
+    daemon stash for task A holds the dirty bytes.
+  - Observed today (expected failure): the buffer holds the dirty bytes with
+    =modified= false.
+  - Variant: run =:w= in that buffer and assert that =<B>/src/shared.ts= on
+    disk is unchanged. Observed today: branch B's file gets A's edits.
+
+* Severity
+
+  Medium. Silent: the user sees no prompt or warning, and the buffer looks
+  clean, so a later save writes one task's unsaved edits into another
+  task's branch. Only the stash choice (policy or prompt) is affected; =keep=
+  and =kill= behave as written.
+
+* Notes
+
+  - Fix direction (from the spec text, not a new requirement): after
+    stashing, reload each stashed buffer from the outgoing branch (or
+    unload it) so that step 6 sees the on-disk content, which is what
+    "then revert" says.
+  - Related, ledger only: the Vim 9 shim does not implement =stash=
+    (=ide-plugins/nvim/autoload/agent_harbor.vim:1502-1512@e6e2e741a2=), so
+    the choice behaves like =keep= there (M41).
+  - The spec names =stdpath('cache')= as the stash location; the plugin
+    stashes through the daemon's =POST /api/v1/sessions/<task-id>/stash=
+    route (M3, milestones line 367). That difference is recorded in the
+    audit ledger, not here.
+  - Prior records: none found (=issues/= at e6e2e741a2 and 70a2eb2cae,
+    =git log -S stash -- issues/=, the plan, the Spec-Review-Campaign and
+    =docs/audits/=).

@@ -42,7 +42,7 @@ owner (see Questions).
 | `specs/Editor-Support/Editor-Support.md` | 266 | in full | 36 | 26 | 6 | 3 | 0 | 1 | 2 |
 | `specs/Editor-Support/Emacs-Extension-PRD.md` | 736 | in full | ~188 | 80 | 61 | 41 | 10 | 4 | 3 (+1 shared) |
 | `specs/Editor-Support/VS-Code-Extension-PRD.md` | 830 | in full | ~194 | 87 | 48 | 54 | 9 | 5 | 6 |
-| `specs/Editor-Support/Vim-Extension-PRD.md` | 790 | pending | | | | | | | |
+| `specs/Editor-Support/Vim-Extension-PRD.md` | 790 | in full | ~155 | 80 | 48 | 21 | 7 | 3 | 1 (+1 shared) |
 
 ### specs/Editor-Support/Editor-Support.md (read in full, lines 1-266)
 
@@ -372,6 +372,110 @@ unless noted):
   upstream publication (M43 `[ ]`, `:2361,2364,2366`); cold-start and stress
   budgets (M47 `[-]`, `:2712-2718`).
 
+### specs/Editor-Support/Vim-Extension-PRD.md (read in full, lines 1-790)
+
+Audited by an Opus sub-agent at high effort; the coordinator re-checked the
+filed finding and the over-cap installer finding. About 155 statements:
+IMPLEMENTED ~80, DIFFERS ~48, MISSING ~21, CONTRADICTS 3, plan-open or not
+verified 3, UNSPECIFIED 7 (below). Of the `[status:implemented]` items,
+resume (`:107`), task-prompt mode (`:172-233`), the mirror, Nix and vimdoc
+packaging (`:643-663`), the install flags and refusals (`:664-668`,
+`:700-702`), version coupling (`:683-691`, `:695-696`) are IMPLEMENTED;
+`:664-671` (the bundled installer), `:692-694` (daemon "starts on demand")
+and `:652-654` (rocks.nvim) are not (below). Code read: everything under
+`ide-plugins/nvim/` (`panel.lua`, `workspace.lua`, `reply.lua`,
+`task-entry.lua`, `branchfs.lua`, `scm.lua`, `rest.lua`, `sse.lua` and the
+Vim 9 `autoload/agent_harbor.vim` in part, by symbol), `crates/ah-cli/src/editor.rs`,
+`open.rs`, `editor_mux.rs`, `scripts/ide-publish-editor-mirrors.cjs`,
+`nix/editor-plugins.nix`, `.github/workflows/editor-plugin-mirrors.yml`,
+`ide-plugins/mirrors/nvim/rockspec.in`, and
+`tests/ide-e2e/vim/tests/scenario_branch_switch.rs`. Most other e2e test
+bodies were checked by name only.
+
+Filed (re-verified at `e6e2e741a2`):
+
+| Spec | Statement | Class | Code | Claimed by | Issue |
+| --- | --- | --- | --- | --- | --- |
+| `:359` | `'stash'`: stash each modified buffer, "then revert" | DIFFERS | `ide-plugins/nvim/lua/agent-harbor/workspace.lua:376-380` (`handle_modified_buffers` clears `modified` without reloading), `:439-453` (`apply_manifest_to_buffers` only renames a path missing from the manifest) | M16 `:903,913` | `issues/2026-12-10-the-neovim-stash-switch-policy-carries-stashed-edits-into-the-next-branch-marked-clean-instead-of-reverting-them.org` |
+| `:463` | `voice_input.mode` default `'disabled'` | DIFFERS | `ide-plugins/nvim/lua/agent-harbor/config.lua:59` `click-to-talk` | M27 | `issues/2026-12-10-all-three-editor-plugins-default-voice-input-to-click-to-talk-where-their-prds-say-disabled.org` (cross-editor) |
+
+Not filed, in a `[status:implemented]` section or claimed by a completed
+milestone, but over the cap (see "Extra gaps over the caps"). The first is
+the strongest unfiled finding of this audit:
+
+| Spec | Statement | Class | Code | Claimed by |
+| --- | --- | --- | --- | --- |
+| `:664-671`, `:700-705` | "Bundled with `ah`": a bare `ah editor install vim` installs the plugin into `stdpath('data')/site/pack/…` `[status:implemented]` | DIFFERS | `crates/ah-cli/src/editor.rs:534-540` (`build_vim_install_plan`) defaults to `default_vim_source_dir()` (`:944-946`) = `workspace_root_from_cli_crate()` (`:1006-1012`), the compile-time `CARGO_MANIFEST_DIR`, and bails when it is absent; any `ah` not run from its own build checkout (Nix, tarball, Homebrew) fails. `default_vim_pack_install_dir` (`:962-973`) hard-codes `~/.local/share/nvim`, wrong on Windows (`%LOCALAPPDATA%\nvim-data`) and under `NVIM_APPNAME`. Tests always pass `--plugin-dir` (`crates/ah-cli/tests/editor_integration.rs:418,487,547,577,604`). Severity medium. | M44 `:2442` |
+| `:692-694` | `:checkhealth`: a disconnected daemon is a warning because "the plugin starts it on demand" `[status:implemented]` | DIFFERS | `config.lua:12` `auto_start = false`; `daemon.lua:178-186` starts it only when `auto_start`; `health.lua:164-173` itself says "set daemon.auto_start = true"; vimdoc `doc/agent-harbor.txt:269-270` repeats the claim | the section marker |
+| `:652-654`, `:744-748` | `rocks.nvim` installs from the mirror with `:Rocks install agent-harbor.nvim` `[status:implemented]` | DIFFERS (medium confidence) | `ide-plugins/mirrors/nvim/rockspec.in:3-5` and `ide-plugins/mirrors/README.md:105-107`: the rock is deliberately not uploaded to luarocks; `:Rocks install <name>` resolves names from luarocks manifests, so a by-name install from a git mirror needs `rocks-git.nvim` and `owner/repo` syntax | M44 |
+| `:391-394` | "a small Agent Harbor explorer buffer" with netrw-like list/open/mkdir/rm/mv/cp | DIFFERS | `ide-plugins/nvim/lua/agent-harbor/branchfs.lua:320-378` (`:AgentHarborBranchFs{List,Mkdir,Delete,Rename,Copy}` commands; `List` prints); `:edit` of a directory URI errors (`:131-173`); Vim 9 parses only `branch/<id>/<path>` (`autoload/agent_harbor.vim:163-171`) | M51 `:3057` |
+| `:263`, `:266`, `:529` vs `:644` | plugin root `ide-plugins/vim/` vs `ide-plugins/nvim/` | CONTRADICTS (internal; `specs/Repository-Layout.md:591` and the tree say `nvim`) | — | — |
+| `:509` vs `:28`, `:620` | Vim 9 task entry "falls back to a plain split" vs "omits task entry" | CONTRADICTS (internal) | the code prints an unsupported message (`autoload/agent_harbor.vim:1719-1721`) | M41 |
+| `:484` vs `:431` | `:AgentHarborGoto` "also handles `ah://...` URLs" vs the `agent-harbor://` scheme | CONTRADICTS (`specs/Handling-AH-URL-Scheme.md:3`) | `ide-plugins/nvim/lua/agent-harbor/uri.lua:50-54` rejects `ah://` | M24 |
+
+Ledger only, proposed and not claimed by a completed milestone (MISSING
+unless noted):
+
+- Keymaps and commands (`:47-51`, `:476-492`): no default `<leader>a*`
+  keymaps and no `keymaps` config; `:AgentHarborSwitch`, `:AgentHarborShell`,
+  `:AgentHarborWebUI` and `:AgentHarborDaemon restart|logs` absent;
+  `:AgentHarborGoto` takes only a URL in Neovim (`uri.lua:50-54`, and errors
+  for a task with no local branch, `:272-274`) and only a task id in Vim 9
+  (`plugin/agent_harbor.vim:11`); `:AgentHarborOpenNew` has no picker
+  (`mux.lua:84-116,205-224`); `:AgentHarborReply` uses `vim.fn.input`
+  (`init.lua:88-94`).
+- Panel (`:55-132`): `panel.mode` and 82 columns instead of `panel.style`
+  and 40; no decoration provider; keys `<Tab> n/p o g? gn gw gd gs / <C-]>`,
+  `]c [c ]C [C gG gf` absent (`ftplugin/agent-harbor.lua:16-38` binds
+  `<CR> n a r R s C za zo zc q`); folds are re-rendered `[+]`/`[-]` rows, not
+  native folds; tasks take 2-4 lines in daemon order; the `Stream:` line is
+  a `Session:` line; no WebUI / Diff / Shell action row; no foldable cards
+  or `card_max_lines`; edited cards open a preview float, ran cards do
+  nothing; no auto-follow; the timeline vocabulary differs from the WebUI's
+  (`timeline.lua:128-146,282-298`).
+- Reply and voice (`:136-138`): the overlay is display-only and not
+  focusable (`reply.lua:160-208`); the multi-line split is
+  `:AgentHarborReply!` with `<C-c><C-c>` and `buftype=nofile`, so the spec's
+  `:w` would fail; no voice read-back.
+- Task entry (`:142-163`): float only, no `taskEntry.style`, no filetype,
+  different fields and keys, no `+`/`-`, no save-draft.
+- Re-root (`:356-377`): the prompt is one s/k/d/a choice with no buffer
+  list (`workspace.lua:285-339`); `kill` runs `bdelete!` instead of
+  `:edit!`; the key is `workspace.on_switch_modified`, so the spec's
+  top-level `on_switch_modified` is ignored; stashes go to the daemon, not
+  `stdpath('cache')`; no `cwd_scope` (always `tcd`), no BranchFS virtual root
+  when the daemon gives no mount path (`workspace.lua:619-625` errors), no
+  `keep_orphan_buffers`, no refresh of listings for `added`, no quickfix
+  clearing; LSP notifications go to every client and there is no
+  `LspRestart` allow-list (`workspace.lua:539-565`).
+- BranchFS (`:385-391`): no `diff` URIs, no BufEnter/BufDelete handlers,
+  Vim 9 handles branch URIs only.
+- Cross-task open and SCM (`:405`, `:419`): banner wording differs
+  (`panel.lua:882-884`); the changes buffer is named "Agent Harbor
+  Changes", and there is no `gd`.
+- URI (`:431-433`): `ah open vim` has no `--listen` fallback
+  (`crates/ah-cli/src/open.rs:324-365`); no BranchFS fallback when an import
+  has no mount path; the "Fetching branch…" state is only a `g:` variable.
+- Daemon and status (`:308-310`, `:499`): auto-launch runs `ah daemon
+  serve …` with `auto_start` off by default (not `ah webui --background`);
+  the statusline shows `○` and a word, not `✗`; SSE backoff is 250 ms to
+  5 s, not 1 s to 30 s (`sse.lua:197-198`).
+- Configuration table (`:439-476`): besides the above, no
+  `new_instance_target` (`mux.open_new_mode` stands in), `card_density`,
+  `auto_follow`, `notifications`.
+- Vim 9 (`:505-512`): window matches instead of text properties, no git
+  refresh on re-root (gitsigns is Neovim-only anyway, so `:507`'s ✅ is
+  questionable), polling instead of `job_start` SSE, and the `stash` choice
+  is a no-op (`autoload/agent_harbor.vim:1502-1512`; M41's verification
+  checks only the selected action).
+- Testing (`:529-639`): no Layer 1 view models or codegen, Layer 2 uses
+  headless Neovim and JSON rather than a tui-testing PTY, no
+  `neovim_host.rs` or `fixtures/init`, no `test.timeline_state()`, no
+  `just ide-test-vim-*` recipes or CI matrix, no `tests/manual.md`.
+- Plan lists as not done (not gaps): the virtual cross-task preview (M23
+  `[ ]`, `:1174-1181`); performance budgets (M47 `partially_completed`);
+  Layer 3 nightly (not verified).
+
 ## Status-line corrections
 
 - `specs/Editor-Support/Editor-Support.md:3` front matter `status: proposed`
@@ -417,6 +521,22 @@ unless noted):
   (M43 `[X]` `:2367-2369`). Cross-task file open (`:389-393`) ships for local
   branches only (M23 `[X]` `:1167,1176-1179`; the virtual preview is `[ ]`),
   so its marker should be split.
+
+- `specs/Editor-Support/Vim-Extension-PRD.md:3` front matter `status:
+  proposed`: the plugin ships (M13-M16, M20, M24, M27, M31, M41, M44, M51,
+  M52, M55 completed).
+- Vim PRD `[status:proposed]` sections that ship under completed
+  milestones: Goals `:17`, `:19-21` (M13, M16, M44); Buffer model `:81`
+  (M14); Active Tasks accordion `:98`, whose `:107` bullet is already
+  `[status:implemented]` (M14); Reply input `:134` (M15, M27); Task Entry
+  Flow `:140` (M15); REST and SSE `:301` and Daemon discovery `:306` (M13);
+  "The Neovim advantage" `:314` and BranchFS protocol handlers `:383` (M51,
+  M52); "What re-root means" `:352` (M16); Git plugin integration `:411`
+  (M20); URI handling `:429` (M24, M31, M55); Vim 9 compatibility `:514`
+  (M41); Layer 2 `:538` (M1, M14, M46); the Vim 9 packaging line `:673`
+  (the mirror ships `autoload/`). Cross-task file open `:401` ships for
+  local branches only (M23 `[X]`; the virtual preview is `[ ]`), so its
+  marker should be split, as in the Emacs PRD.
 
 ## Unspecified behaviour noticed
 
@@ -465,6 +585,24 @@ unless noted):
   (`ide-plugins/emacs/spacemacs/layers/agent-harbor/config.el:6`);
   `C-c C-k` in task-prompt mode asks `yes-or-no-p` first.
 
+- Neovim: the re-root prompt float is opened with `enter=true` and is not
+  closed after the choice (`ide-plugins/nvim/lua/agent-harbor/workspace.lua:304`;
+  `close_prompt` runs only before the next prompt), so the cursor stays in
+  it and `restore_stash`'s `:edit` runs inside the float; the M16 test
+  asserts `promptVisible == true` after the switch.
+- Neovim: the "Actions: [Share Task] [Reply] [New Task]" panel line carries
+  one `share_action` (`panel.lua:1509,1934`), so `<CR>` on [Reply] or [New
+  Task] shares the task (the same pattern as Emacs).
+- Vim 9: `:AgentHarborDaemon` calls `agent_harbor#setup({})`, which resets
+  the user's configuration (`plugin/agent_harbor.vim:17`).
+- Commands, keys and settings with no spec text: `:AgentHarborShareTask`,
+  `:AgentHarborDocs`, `:AgentHarborVoiceReply`, `:AgentHarborBranchFs*`;
+  panel keys `a r R s q`; `AH_DAEMON_URL`; the `sandboxed` statusline
+  suffix; task-prompt `<leader>ac`; `ah editor install vim --dry-run`;
+  `mux.open_new_mode`. The vimdoc names the `:AgentHarborOpenNew` argument
+  `{workspace}` but the code takes a task id (`doc/agent-harbor.txt:142`,
+  `init.lua:51`).
+
 ## Questions for the owner
 
 1. Is a `[status:proposed]` section whose deliverable a completed milestone
@@ -472,11 +610,86 @@ unless noted):
    ones, and listed the rest above.
 2. Which name is canonical for the open-in-new-instance command in Emacs and
    VS Code (see the contradiction issue)?
+3. Should `ah editor install vim` (and `ah editor install emacs`, which
+   shares the pattern) fetch the published mirror or embed the plugin,
+   rather than default to the build checkout's source path?
+4. Should `daemon.auto_start` / `agent-harbor-daemon-auto-start` default to
+   on, as the Vim (`:445`) and Emacs (`:427`) PRDs say, or should the PRDs
+   and the `:checkhealth` text drop "starts it on demand"?
+5. Is the `rocks.nvim` path meant to work by registry name (which needs a
+   luarocks upload) or through `rocks-git.nvim`?
+6. Is the BranchFS "explorer" (Vim `:391-394`, M51) meant to be a buffer or
+   the shipped `:AgentHarborBranchFs*` commands?
+7. Is a magit-section sidebar (Emacs `:58-132`) still the target, or is the
+   shipped plain-text renderer the design?
+8. Should the Emacs and Neovim `kill` switch policy discard edits (as
+   shipped and documented in the docstring) or revert after saving?
+9. Which Org link type is canonical, `ah:` or `agent-harbor:` (Emacs `:50`,
+   `:411` vs `:416`)?
+10. The VS Code defaults `Ctrl/Cmd+Shift+T` and `Ctrl/Cmd+Shift+N`
+    collide with built-in VS Code bindings (reopen closed editor, new
+    window); keep, or move?
+11. `enabledApiProposals` in the VS Code manifest conflicts with the PRD's
+    "no proprietary APIs" goal and blocks Open VSX/VSCodium use of those
+    paths; which wins?
+12. After FST-B-56 removed the shared WebUI components, should the PRDs stop
+    naming `<ActivityTimeline>` / `<DraftTaskCard>` as the webview's
+    components?
+13. Should Emacs retry a timed-out `POST /api/v1/tasks` (it does today,
+    which can create a duplicate task)?
 
 ## Extra gaps over the caps
 
-None so far.
+The caps (12 issues, 3 waiting on an owner decision) were reached: 12 issues
+filed, 2 of them owner decisions. These findings are in a
+`[status:implemented]` section or claimed by a completed milestone and are
+not filed; each is detailed in its document's "Not filed" table above. In
+rough priority order:
+
+1. Vim `:664-671`: a bare `ah editor install vim` uses the compile-time
+   source path and a Linux-only pack directory (medium; the Emacs installer
+   shares the source-path pattern, `editor.rs:940`).
+2. Emacs `:131`: auto-follow is reset on every render (same root cause as
+   the filed overlay issue).
+3. Emacs `:294`: killing the sidebar leaves the 0.5 s poll and SSE running.
+4. VS Code `:530-531`, `:537`: `?path=` is ignored and snapshot links
+   replace the window instead of previewing.
+5. Vim `:692-694`: `:checkhealth` says the daemon starts on demand; by
+   default it does not.
+6. Vim `:652-654`: `:Rocks install agent-harbor.nvim` cannot resolve a rock
+   that is not on luarocks (medium confidence).
+7. Emacs `:343`, `:346`, `:352-353`: one choice for all modified buffers,
+   `kill` discards, no Dired refresh, no `keep-orphan-buffers`.
+8. Vim `:391-394`: no explorer buffer.
+9. Emacs `:399`: Magit entries do not open Ediff.
+10. Emacs `:119`, `:122`: cards are not magit-sections.
+11. VS Code `:536`: the "Fetching branch…" placeholder is a notification.
+12. Cosmetic or stale-spec DIFFERS: Emacs `:300` glyphs, `:298`/`:427`
+    auto-start; VS Code `:779` engine, `:205` CSP (stricter), `:400-401`,
+    `:449`, `:469`.
+13. CONTRADICTS kept in the ledger: VS Code `:11`/`:120`/`:155`/`:197`
+    (shared components), `:39`/`:56`/`:175` (`ah://`), `:486` (terminal
+    route); Emacs `:416` (Org link type and the OS handler), `:320` vs
+    `:333`, `:487` vs `:636`; Vim `:263` (plugin root), `:509` (Vim 9 task
+    entry), `:484` (`ah://`).
 
 ## Out-of-scope candidates
 
-None so far.
+| Candidate | Evidence | Owning group or document |
+| --- | --- | --- |
+| No OS-level `agent-harbor://` → `vscode://` translation, and no OS handler registration for `ah open vim` / Emacs | `specs/Handling-AH-URL-Scheme.md:740-748` lists only `ide=vscode\|cursor\|windsurf\|ask` | ah-top (`specs/Handling-AH-URL-Scheme.md`) |
+| `docs/Component-Architecture.md:526` names `agent-harbor-uri-handle-arg`, which does not exist | `rg` finds no definition | docs owners |
+| The plan names WebdriverIO 9.x while the VS Code test package pins `^8.46` | `milestones/Editor-Support/Editor-Support.milestones.org` vs `ide-plugins/vscode/package.json` | Editor-Support plan owner |
+| The docs site says to run `Agent Harbor: Open URI` and enter a URL; the command has no input box | `apps/docs.agent-harbor.com/app/editor-support/sharing/page.mdx:37-38`, `ide-plugins/vscode/src/uri-handler.ts:297-299,319-320` | docs owners |
+| `ah editor install emacs` defaults to the same compile-time source path | `crates/ah-cli/src/editor.rs:940` (`default_emacs_source_dir`) | editor integrations (Emacs PRD packaging; same owner as Vim finding 1 above) |
+
+## Not read
+
+- Vim PRD: most `tests/ide-e2e/vim/tests/*.rs` bodies (checked by test name),
+  `panel.lua` 1-185 and 653-1236 and most of `rest.lua` (checked with `rg`
+  by symbol). Nothing in them was needed to classify a statement.
+- Emacs PRD: parts of `agent-harbor-rest.el` and `agent-harbor-branchfs.el`
+  (checked by symbol).
+- The other areas named in the task title (FS-Snapshots,
+  Nix-Devcontainer, REST-Service, VM-Orchestration, Formal, Schemas): not
+  in this part's scope list.
