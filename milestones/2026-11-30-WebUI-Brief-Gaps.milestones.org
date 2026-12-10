@@ -149,18 +149,24 @@
    :END:
 
 *** Deliverables
-    - [ ] =execute_cli_wrapper= (=crates/ah-cli/src/cloud_coding.rs=) runs the workspace's installed tsx with package installation disabled (=npx --no-install tsx=, or the =node_modules/.bin/tsx= path), and fails with an install hint when dependencies are missing, instead of letting =npx= fetch a package (IMPLEMENTATION_SUMMARY.md § External Dependencies: tsx is a pinned devDependency).
+    - [x] =execute_cli_wrapper= (=crates/ah-cli/src/cloud_coding.rs=) runs the workspace's installed tsx with package installation disabled (=npx --no-install tsx=, or the =node_modules/.bin/tsx= path), and fails with an install hint when dependencies are missing, instead of letting =npx= fetch a package (IMPLEMENTATION_SUMMARY.md § External Dependencies: tsx is a pinned devDependency).
 
 *** Verification
     - test_name: the_cloud_wrapper_does_not_fetch_tsx_when_dependencies_are_missing
+      file: crates/ah-cli/src/cloud_coding.rs
       description: A workspace root with =scripts/cloud-agents= and no =node_modules=, and an =npx= stand-in first on =PATH= that logs its arguments; the command line carries =--no-install= (or names the local binary) and the CLI prints the install hint. Control: with dependencies installed the wrapper runs.
-      status: pending
+      status: passing 2026-12-10 b03d819e69 (=timeout 3000 cargo test -p ah-cli --lib --no-run= (14 min 17 s), then =timeout 600 target/debug/deps/ah_cli-<hash> cli_wrapper_launch_tests=, 2/2; first on 42b0570912). Red first on 4dfd69fb2a with the tests and a behaviour-preserving =execute_cli_wrapper_in=: 2 failures, "the wrapper must refuse to run without installed dependencies" (the stand-in npx ran and answered "ran") and "the npx command line" (=tsx <script> list=, no =--no-install=). The control is =the_cloud_wrapper_runs_the_installed_tsx_with_installation_disabled=: with =node_modules/.bin/tsx= present the wrapper runs, through =npx --no-install tsx=.
+
+*** Implementation Details
+    - =execute_cli_wrapper= finds the workspace root and calls =execute_cli_wrapper_in(root, npx, args)=. That stops with "tsx is not installed in <root>/node_modules: run `yarn install` there first (the cloud-coding wrapper does not fetch packages at run time)" when =node_modules/.bin/tsx= (=tsx.cmd= on Windows; the root uses Yarn's node-modules linker) is not a file, and otherwise runs =npx --no-install tsx <script> <args>=. The check comes first because =npx --no-install= still asks the registry about a package it does not find (npm 10.9 here answers a 404 for a missing package), so only the installed copy keeps the wrapper off the network.
+    - The stand-in =npx= is passed to =execute_cli_wrapper_in= by path, not put first on =PATH=: the tests then change no process-wide state. It logs its arguments to a file in the temporary root and answers a JSON success.
 
 *** Key Source Files
-    - crates/ah-cli/src/cloud_coding.rs - =execute_cli_wrapper=.
+    - crates/ah-cli/src/cloud_coding.rs - =execute_cli_wrapper=, =execute_cli_wrapper_in=, the =cli_wrapper_launch_tests= module.
 
 *** Outstanding Tasks
-    - [ ] Write the test above first; it fails on today's code, which runs bare =npx tsx=.
+    - [x] Write the test above first; it fails on today's code, which runs bare =npx tsx=.
+    - [ ] Not run here: =just test-rust-package ah-cli= (the crate's 5,048 lib tests and its integration tests) and the pre-push =clippy-workspace=. This container has no Nix dev shell or nextest, and its rustup toolchain (1.97) is newer than the pinned one: its clippy flags =question_mark= in =ah-account-limits= and =sort_by_key= / =question_mark= in other =ah-cli= files this change does not touch. =cargo clippy --locked -j 1 -p ah-cli --lib --tests= reports nothing in =cloud_coding.rs=. The container also needed =libasound2-dev= and =libseccomp-dev= to build the crate.
 
 ** WBG-M6: An unattributed message is not shown as the viewer's
    :PROPERTIES:
