@@ -1,0 +1,110 @@
+#+TITLE: Remote Test Execution names platforms by an arch feature no executor advertises
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 85225edc19 (spec deep review, reading only; not run)
+  :area: specs/Remote-Test-Execution.md
+  :spec: specs/Remote-Test-Execution.md § "Model" (Platform), § "REST Surface"; specs/Executor-Enrollment.md (feature catalog, placement); specs/Task-Orchestration-SDK.md (=requires=)
+  :kind: contradiction
+  :severity: medium
+  :source: review-ah-p6, spec deep review of planned specs, 2026-12-10
+  :END:
+
+* Observed
+
+  Inferred from reading; nothing was run. Remote test execution is proposed
+  and not implemented.
+
+  Remote-Test-Execution.md defines a platform as "A set of executor features,
+  at minimum =os.*= and an architecture". Its request body gives platforms as
+  feature names only:
+  =[ { "features": ["os.linux", "arch.x86_64"] }, { "features": ["os.macos", "arch.aarch64"] } ]=.
+
+  No =arch.*= feature exists:
+  - The canonical catalog has =os.linux=, =os.macos= and =os.windows=, and no
+    =arch.*= entry (=crates/ah-domain-types/src/executor_features.rs=).
+  - The OS probe puts the architecture into the =os.*= feature as an
+    attribute: =attributes.insert("arch".to_string(), …)=
+    (=crates/ah-executor-features/src/probes/os.rs=).
+  - Self-Hosted-Fleet.md: "=ah executor list= projects the OS and architecture
+    from the =os.*= feature."
+  - Executor-Enrollment.md's own =os.*= catalog row lists the attributes
+    =family, version, kernel=. It names no =arch= attribute, though the probe
+    emits one.
+
+  Placement rejects every executor that does not advertise a required name
+  (Executor-Enrollment.md placement pseudo-code: =case None: reject=). The
+  plan (FES-M7) places runs "through =ExecutorPlacementMatcher= on the
+  platform's features". A platform written as the spec writes it therefore
+  matches no executor unless an operator happens to add =arch.x86_64= by
+  manifest, and nothing tells an operator to.
+
+  The request shape (a list of names) cannot express the form the rest of the
+  system uses, an attribute constraint on =os.*=. Task-Orchestration-SDK.md:
+  "=requires= entries are =RequiredFeature= values … there is no second
+  requirement type, because a second type acquires a second matcher". The
+  server, the front-ends and the Reprobuild =--on <platform>= mapping would
+  each have to invent their own translation of =arch.*=.
+
+* Expected
+
+  Task-Orchestration-SDK.md: one requirement type (=RequiredFeature=, with
+  =attribute_constraints=) and one matcher. Executor-Enrollment.md and the
+  probes: architecture is the =arch= attribute of =os.*=.
+
+  Not specified. Proposed:
+  - Make =platforms[]= a list of =RequiredFeature= values, for example
+    ={ "feature": "os.linux", "attributes": { "arch": "x86_64" } }=.
+  - Correct the Platform definition and the example.
+  - Add =arch= to the =os.*= row of Executor-Enrollment.md's catalog.
+
+* Evidence
+
+  Read at agent-harbor agents 85225edc19:
+  - specs/Remote-Test-Execution.md:78 (Platform), :103-106 (request body with
+    =arch.x86_64=, =arch.aarch64=).
+  - crates/ah-domain-types/src/executor_features.rs:632-634 (the =os.*=
+    entries). The canonical list at :610-673 has no =arch=.
+    =rg -n '"arch\.' crates/ah-domain-types crates/ah-executor-features=: no
+    feature name.
+  - crates/ah-executor-features/src/probes/os.rs:54-57 (the =arch= attribute).
+  - specs/Self-Hosted-Fleet.md:862-863.
+  - specs/Executor-Enrollment.md:2702 (=os.*= row: =family, version, kernel=),
+    :2887 (=case None: reject=), :2610-2611 (non-canonical names accepted by
+    the scheduler).
+  - crates/ah-local-db/src/placement.rs:1257-1258 (the same rejection in code).
+  - specs/Task-Orchestration-SDK.md:1263-1270.
+  - milestones/2026-11-03-Front-End-Surfaces.milestones.org:581 (placement on
+    the platform's features). The plan's tests use bare =os.*= names
+    (:600, :658, :680), so they would not catch this.
+  - =rg -n "arch\." specs/*.md=: no other spec uses an =arch.*= feature name.
+
+  An independent Opus reader re-read every citation at 85225edc19 and upheld
+  the finding with one correction. The matcher does not reject unknown names
+  outright. It rejects each executor that does not advertise the name, which
+  means every executor here. The reader also added the missing =arch= in
+  Executor-Enrollment.md's =os.*= row.
+
+* Related
+
+  - issues/2026-12-10-remote-test-execution-launches-executor-jobs-from-a-session-commit-that-the-sandbox-job-api-can-never-resolve.org
+  - milestones/2026-11-03-Front-End-Surfaces.milestones.org (FES-M7).
+
+* Confirmation
+
+  Not yet confirmed. The test-runs endpoint is not implemented, but placement
+  already exists. Repository: agent-harbor; the test belongs with the
+  placement tests in =crates/ah-local-db=.
+
+  Setup: enroll an executor whose probe reports =os.linux= with
+  =arch: x86_64=. Run the placement matcher on a requirement set built from
+  the spec's example, ={os.linux, arch.x86_64}=.
+
+  - Claim 1: no executor matches. Assert that there are no candidates and that
+    the rejection names =arch.x86_64=.
+  - Claim 2: the attribute form works. Assert that the same executor matches
+    =os.linux= with the attribute constraint =arch = x86_64=, so a fixed
+    request shape exists.
+  - Negative control: =os.linux= alone matches.

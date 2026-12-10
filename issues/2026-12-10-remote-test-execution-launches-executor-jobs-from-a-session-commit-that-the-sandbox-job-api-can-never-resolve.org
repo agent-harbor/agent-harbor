@@ -1,0 +1,118 @@
+#+TITLE: Remote Test Execution launches executor jobs from a session commit that the sandbox-job API can never resolve
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 85225edc19 (spec deep review, reading only; not run)
+  :area: specs/Remote-Test-Execution.md
+  :spec: specs/Remote-Test-Execution.md § "Backend: Agent Harbor executors", § "Source", § "Current State", § "Open Decisions"; specs/REST-Service/Direct-Sandbox-Launch.md (the =startingPoint= forms)
+  :kind: contradiction
+  :severity: medium
+  :source: review-ah-p6, spec deep review of planned specs, 2026-12-10
+  :END:
+
+* Observed
+
+  Inferred from reading; nothing was run. Remote test execution is proposed
+  and not implemented.
+
+  Remote-Test-Execution.md § "Backend: Agent Harbor executors" places "one
+  sandbox job per platform run on an enrolled executor whose features match
+  …, with =startingPoint {repo, ref: commit}=". § "Source" sets only one
+  condition on the commit: it "must be **fetchable from a remote the executor
+  can reach** (decision D2)".
+
+  Direct-Sandbox-Launch.md, which the backend cites, resolves =startingPoint=
+  in a way that cannot serve that request:
+  - The repository form is "=repo= + =ref= + =kind= (=clean-build= |
+    =clean-clone=) — the newest starting point of that kind for =ref= that
+    this server holds". A request without =kind= is refused
+    (=crates/ah-rest-api-contract/src/sandbox_jobs.rs=, the =startingPoint=
+    validation).
+  - "A launch never builds a starting point inline. It either finds one or
+    fails". The starting point "must be stored by this server's branching
+    snapshot provider", and "The ref is not fetched at launch."
+  - A miss is "=422 starting-point-unavailable=".
+  - Only tracked refs are kept warm. That loop "does not yet build
+    =local-sandbox= … starting points", and its planned form skips
+    intermediate commits.
+
+  A test run's commit is usually a session's fresh head. No server holds a
+  starting point for it, so every platform run comes back 422, whether or not
+  the commit is fetchable. "Fetchable" is a condition that no launch path
+  acts on. § "Backend: Agent Harbor executors" lists what is "Needed beyond
+  today", but the list has no step that fetches the commit or builds a
+  starting point. The plan (FES-M7) builds it as written. The sandbox gets no
+  credentials, so the runner cannot clone a private repository itself.
+
+  Two statements in the same spec are also out of date:
+  - § "Current State" says sandbox jobs with =startingPoint= work "On the
+    server's own host (=local-sandbox=) and =cloud-vm=", but
+    Direct-Sandbox-Launch.md says "=vm=/=cloud-vm= reject it".
+  - § "Source" cites "(decision D2)" as settled, while § "Open Decisions" still
+    lists D2 with only a "Proposed answer".
+
+* Expected
+
+  Remote-Test-Execution.md RTX-AREQ2 and § "Source": a test run on a session
+  commit that is fetchable from a reachable remote runs on a matching
+  executor. Direct-Sandbox-Launch.md decides what =startingPoint= resolves to.
+
+  Not specified. Proposed:
+  - Specify how a platform run gets ={repo, commit}= onto the executor. Either
+    the job fetches the commit outside the sandbox with the executor's own
+    credentials, or a starting point is built on demand, which needs an
+    amendment to Direct-Sandbox-Launch.md.
+  - Include =kind= in the request.
+  - Correct the § "Current State" row.
+  - Cite D2 as proposed until someone named approves it.
+
+* Evidence
+
+  Read at agent-harbor agents 85225edc19:
+  - specs/Remote-Test-Execution.md:213-214 (no credentials in the sandbox),
+    :224-227 (=startingPoint {repo, ref: commit}=), :229-231 (needed beyond
+    today), :247-248 (fetchable, "decision D2"), :301 (Current State),
+    :310-313 (D2 under Open Decisions, "Proposed answer").
+  - specs/REST-Service/Direct-Sandbox-Launch.md:542-543 and :597-600 (vm and
+    cloud-vm reject), :569-571 (=kind=, newest held starting point), :574-577
+    (local-sandbox not built yet), :577-578 (never builds inline), :580-582
+    (not fetched at launch), :585-586 (422), :1017.
+  - crates/ah-rest-api-contract/src/sandbox_jobs.rs:457-467 (a =startingPoint=
+    without =kind= or =snapshotId= is refused).
+  - crates/ah-rest-server/src/sandbox_jobs/starting_points.rs:18-19
+    ("Resolution never builds anything").
+  - specs/Session-Starting-Points.md:1308-1330 and :1404-1407 (tracked-ref
+    maintenance, configured refs only, skips intermediate commits).
+  - milestones/2026-11-03-Front-End-Surfaces.milestones.org:144 (FES-M0 settles
+    only the "fetchable" rule), :581-582 and :598-602 (FES-M7 launches with a
+    =startingPoint=; no fetch or build step).
+
+  An independent Opus reader re-read every citation at 85225edc19 and upheld
+  the finding. It added the API-contract and resolver code citations and the
+  vm/cloud-vm lines. It rated the severity medium: the first backend milestone
+  cannot work as written, but it is planned and fails loudly.
+
+* Related
+
+  - milestones/2026-11-03-Front-End-Surfaces.milestones.org (FES-M0, FES-M7).
+  - issues/2026-12-10-remote-test-execution-names-platforms-by-an-arch-feature-no-executor-advertises.org
+
+* Confirmation
+
+  Not yet confirmed. The executors backend is not implemented, but the part of
+  the contradiction that sits in Direct-Sandbox-Launch can be demonstrated
+  today. Repository: agent-harbor; the test belongs with the REST server's
+  sandbox-job integration tests.
+
+  Setup: a server with a =local-sandbox= executor. Push a fresh commit to a
+  bare remote the server can reach, and track no ref.
+
+  - Claim 1, the request as RTX writes it is refused. POST a sandbox job with
+    =startingPoint {repo, ref: <commit>}= and no =kind=. Assert a 4xx that
+    names the missing =kind=.
+  - Claim 2, the commit is never fetched or built. With =kind: clean-clone=,
+    assert =422 starting-point-unavailable= with the key in
+    =startingPointKey=, although the commit is fetchable.
+  - Negative control: a =snapshotId= of an existing starting point launches.
