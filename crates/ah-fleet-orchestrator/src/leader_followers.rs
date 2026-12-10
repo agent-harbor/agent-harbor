@@ -52,6 +52,15 @@
 //! - Partial host failure: [`RunEverywhereOutcome::failures`] lists
 //!   non-zero-exit hosts; [`RunEverywhereOutcome::is_success`] returns
 //!   false when any host failed.
+//! - Host lost mid-run (`specs/Multi-OS-Testing.md` § Failure Modes): a
+//!   runner reports a dropped connection as
+//!   [`LeaderFollowersError::HostLost`] with the [`DispatchPhase`] it
+//!   happened in. Lost after dispatch, the command may have run, so the
+//!   host gets [`HostRunOutcome::Unknown`] with no exit code, is listed
+//!   by [`RunEverywhereOutcome::unknown`] apart from the failures, and is
+//!   never resent (a resend could repeat a side effect). Lost before
+//!   dispatch, it ran nothing and is [`HostRunOutcome::Failed`] with the
+//!   transport error. Either way `is_success` is false.
 //! - Sync divergence: surfaced via [`SyncFenceOutcome::divergent`]
 //!   when fenced flush returns no snapshot reference (typically because
 //!   the underlying provider could not reconcile state). Callers can
@@ -109,6 +118,47 @@ pub enum LeaderFollowersError {
     /// Underlying fenced-sync layer failed.
     #[error("fenced sync failed: {0}")]
     FencedSync(#[from] ah_mutagen_sync::MutagenSyncError),
+
+    /// The transport to a host was lost. `phase` says whether the
+    /// command had already been handed to the host, which decides
+    /// whether [`run_everywhere`] reports the host `failed` (it ran
+    /// nothing) or `unknown` (it may have run, partly or fully).
+    #[error("connection to host '{host}' lost {phase}: {message}")]
+    HostLost {
+        /// VM name.
+        host: String,
+        /// Whether the loss happened before or after dispatch.
+        phase: DispatchPhase,
+        /// Transport error details.
+        message: String,
+    },
+}
+
+/// When a transport loss happened relative to handing the command to
+/// the host (see [`LeaderFollowersError::HostLost`]).
+///
+/// A [`HostCommandRunner`] that can tell the two apart must report the
+/// loss with the right phase: `specs/Multi-OS-Testing.md` § Failure
+/// Modes ("Host lost mid-run") makes a post-dispatch loss `unknown`
+/// because the command may have run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchPhase {
+    /// The connection dropped before the command reached the host, so
+    /// the host ran nothing.
+    BeforeDispatch,
+    /// The connection dropped after the command was handed over, so the
+    /// command may have run, partly or fully.
+    AfterDispatch,
+}
+
+impl std::fmt::Display for DispatchPhase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            DispatchPhase::BeforeDispatch => "before dispatch",
+            DispatchPhase::AfterDispatch => "after dispatch",
+        })
+    }
 }
 
 /// Result alias for leader/followers operations.
@@ -396,6 +446,22 @@ pub async fn fs_snapshot_and_sync(
 // Run-everywhere
 // ---------------------------------------------------------------------------
 
+/// Final outcome of one host in [`run_everywhere`], following
+/// `specs/Multi-OS-Testing.md` § Failure Modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostRunOutcome {
+    /// The command exited with code 0.
+    Passed,
+    /// The command exited non-zero, or the host could not run it (a
+    /// transport or adapter error before dispatch).
+    Failed,
+    /// The connection was lost after dispatch: the command may have run,
+    /// partly or fully, and there is no exit code. Never resent
+    /// automatically, because a resend could repeat a side effect.
+    Unknown,
+}
+
 /// Per-host execution result returned by [`run_everywhere`].
 #[derive(Debug, Clone)]
 pub struct HostRunResult {
@@ -406,8 +472,12 @@ pub struct HostRunResult {
     /// Wrapped command string sent through the OS-specific shell
     /// adapter (the actual shell invocation, e.g. `bash -lc '...'`).
     pub adapted_command: String,
-    /// Exit code (0 = success).
-    pub exit_code: i32,
+    /// Outcome of the host: passed, failed or unknown.
+    pub outcome: HostRunOutcome,
+    /// Exit code of the command, when it produced one. `None` when the
+    /// host never ran it (a pre-dispatch error) and always `None` for
+    /// [`HostRunOutcome::Unknown`].
+    pub exit_code: Option<i32>,
     /// Captured stdout.
     pub stdout: String,
     /// Captured stderr.
@@ -418,9 +488,59 @@ pub struct HostRunResult {
 }
 
 impl HostRunResult {
-    /// True when the command exited with code 0 and no transport error.
+    /// True when the host passed (the command exited with code 0).
     pub fn is_success(&self) -> bool {
-        self.error.is_none() && self.exit_code == 0
+        self.outcome == HostRunOutcome::Passed
+    }
+
+    /// Build the result of a command that ran to completion with
+    /// `exit_code`: passed on 0, failed otherwise.
+    fn completed(
+        vm: &VmConfig,
+        adapted_command: String,
+        exit_code: i32,
+        stdout: String,
+        stderr: String,
+    ) -> Self {
+        let outcome = if exit_code == 0 {
+            HostRunOutcome::Passed
+        } else {
+            HostRunOutcome::Failed
+        };
+        Self {
+            host: vm.name.clone(),
+            os: vm.os,
+            outcome,
+            adapted_command,
+            exit_code: Some(exit_code),
+            stdout,
+            stderr,
+            error: None,
+        }
+    }
+
+    /// Build the result of a runner error. A transport loss after
+    /// dispatch is `unknown`; every other error, including a loss before
+    /// dispatch, means the host did not run the command and is `failed`.
+    /// Neither carries an exit code.
+    fn from_error(vm: &VmConfig, adapted_command: String, err: &LeaderFollowersError) -> Self {
+        let outcome = match err {
+            LeaderFollowersError::HostLost {
+                phase: DispatchPhase::AfterDispatch,
+                ..
+            } => HostRunOutcome::Unknown,
+            _ => HostRunOutcome::Failed,
+        };
+        Self {
+            host: vm.name.clone(),
+            os: vm.os,
+            outcome,
+            adapted_command,
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            error: Some(err.to_string()),
+        }
     }
 }
 
@@ -434,16 +554,33 @@ pub struct RunEverywhereOutcome {
 }
 
 impl RunEverywhereOutcome {
-    /// True if every host succeeded (exit 0, no transport error).
+    /// True if every host passed. False when any host failed or is
+    /// unknown, so run_everywhere returns non-zero in both cases.
     pub fn is_success(&self) -> bool {
         self.results.iter().all(|r| r.is_success())
     }
 
-    /// Names of hosts that failed.
+    /// Names of hosts that passed.
+    pub fn passed(&self) -> Vec<&str> {
+        self.hosts_with(HostRunOutcome::Passed)
+    }
+
+    /// Names of hosts that failed (non-zero exit, or an error before the
+    /// command was dispatched). Hosts with an unknown outcome are listed
+    /// by [`Self::unknown`] instead.
     pub fn failures(&self) -> Vec<&str> {
+        self.hosts_with(HostRunOutcome::Failed)
+    }
+
+    /// Names of hosts lost after dispatch, whose command may have run.
+    pub fn unknown(&self) -> Vec<&str> {
+        self.hosts_with(HostRunOutcome::Unknown)
+    }
+
+    fn hosts_with(&self, outcome: HostRunOutcome) -> Vec<&str> {
         self.results
             .iter()
-            .filter(|r| !r.is_success())
+            .filter(|r| r.outcome == outcome)
             .map(|r| r.host.as_str())
             .collect()
     }
@@ -459,6 +596,12 @@ impl RunEverywhereOutcome {
 pub trait HostCommandRunner: Send + Sync {
     /// Execute an already-adapted command string on `vm` and return
     /// the captured (exit_code, stdout, stderr).
+    ///
+    /// A runner that loses its connection reports
+    /// [`LeaderFollowersError::HostLost`], with
+    /// [`DispatchPhase::AfterDispatch`] once the command may have
+    /// reached the host. Any other error is taken to mean the host did
+    /// not run the command.
     async fn run(&self, vm: &VmConfig, adapted_command: &str) -> Result<(i32, String, String)>;
 }
 
@@ -472,7 +615,12 @@ pub trait HostCommandRunner: Send + Sync {
 /// Partial failure: this function does not short-circuit on a host
 /// failure. It records the failure in the host's [`HostRunResult`] and
 /// continues with the remaining hosts; the caller inspects
-/// [`RunEverywhereOutcome::is_success`] / [`failures`] to react.
+/// [`RunEverywhereOutcome::is_success`] / [`failures`] /
+/// [`RunEverywhereOutcome::unknown`] to react.
+///
+/// Each host is dispatched at most once. A host lost after dispatch is
+/// reported [`HostRunOutcome::Unknown`] and is not retried here, since
+/// the command may already have run.
 pub async fn run_everywhere(
     fleet: &FleetConfig,
     project: &str,
@@ -514,29 +662,22 @@ pub async fn run_everywhere(
     let mut stream = futures::stream::FuturesUnordered::from_iter(futures);
     while let Some((vm, adapted, outcome)) = stream.next().await {
         let host_result = match outcome {
-            Ok((exit_code, stdout, stderr)) => HostRunResult {
-                host: vm.name.clone(),
-                os: vm.os,
-                adapted_command: adapted,
-                exit_code,
-                stdout,
-                stderr,
-                error: None,
-            },
-            Err(err) => HostRunResult {
-                host: vm.name.clone(),
-                os: vm.os,
-                adapted_command: adapted,
-                exit_code: -1,
-                stdout: String::new(),
-                stderr: String::new(),
-                error: Some(err.to_string()),
-            },
+            Ok((exit_code, stdout, stderr)) => {
+                HostRunResult::completed(&vm, adapted, exit_code, stdout, stderr)
+            }
+            Err(err) => HostRunResult::from_error(&vm, adapted, &err),
         };
+        if host_result.outcome == HostRunOutcome::Unknown {
+            warn!(
+                host = %host_result.host,
+                error = ?host_result.error,
+                "run_everywhere: host lost after dispatch; outcome unknown, not resent"
+            );
+        }
         debug!(
             host = %host_result.host,
-            exit_code = host_result.exit_code,
-            success = host_result.is_success(),
+            outcome = ?host_result.outcome,
+            exit_code = ?host_result.exit_code,
             "run_everywhere: host completed"
         );
         results.push(host_result);
@@ -589,7 +730,11 @@ pub struct MockHostRunner {
     /// Per-host optional sleep injected before responding (used to
     /// simulate slow followers / fence timeouts).
     delays: tokio::sync::Mutex<std::collections::HashMap<String, Duration>>,
-    /// Recorded (host_name, adapted_command) pairs for assertions.
+    /// Per-host simulated transport loss: the phase it happens in and
+    /// the error message. Takes precedence over `responses`.
+    losses: tokio::sync::Mutex<std::collections::HashMap<String, (DispatchPhase, String)>>,
+    /// Recorded (host_name, adapted_command) pairs for assertions: one
+    /// entry per command dispatched to a host.
     recorded: tokio::sync::Mutex<Vec<(String, String)>>,
 }
 
@@ -619,8 +764,22 @@ impl MockHostRunner {
         self.delays.lock().await.insert(host_name.to_string(), delay);
     }
 
+    /// Make `host_name` lose its connection in `phase` with `message`
+    /// as the transport error. A loss before dispatch returns before
+    /// the command is recorded (the host never received it); a loss
+    /// after dispatch records the command, honours any delay, then
+    /// fails with [`LeaderFollowersError::HostLost`].
+    pub async fn set_host_lost(
+        &self,
+        host_name: &str,
+        phase: DispatchPhase,
+        message: impl Into<String>,
+    ) {
+        self.losses.lock().await.insert(host_name.to_string(), (phase, message.into()));
+    }
+
     /// Get the recorded `(host_name, adapted_command)` pairs in
-    /// invocation order.
+    /// dispatch order.
     pub async fn recorded(&self) -> Vec<(String, String)> {
         self.recorded.lock().await.clone()
     }
@@ -629,10 +788,25 @@ impl MockHostRunner {
 #[async_trait]
 impl HostCommandRunner for MockHostRunner {
     async fn run(&self, vm: &VmConfig, adapted_command: &str) -> Result<(i32, String, String)> {
+        let loss = self.losses.lock().await.get(&vm.name).cloned();
+        let host_lost = |phase, message| LeaderFollowersError::HostLost {
+            host: vm.name.clone(),
+            phase,
+            message,
+        };
+
+        if let Some((DispatchPhase::BeforeDispatch, message)) = loss {
+            return Err(host_lost(DispatchPhase::BeforeDispatch, message));
+        }
+
         self.recorded.lock().await.push((vm.name.clone(), adapted_command.to_string()));
 
         if let Some(delay) = self.delays.lock().await.get(&vm.name).copied() {
             tokio::time::sleep(delay).await;
+        }
+
+        if let Some((DispatchPhase::AfterDispatch, message)) = loss {
+            return Err(host_lost(DispatchPhase::AfterDispatch, message));
         }
 
         if let Some(resp) = self.responses.lock().await.get(&vm.name) {
@@ -851,25 +1025,42 @@ workspace = "S:\\proj"
     }
 
     #[test]
-    fn host_run_result_is_success_requires_exit_zero_and_no_error() {
-        let ok = HostRunResult {
-            host: "a".into(),
-            os: OperatingSystem::Linux,
-            adapted_command: String::new(),
-            exit_code: 0,
-            stdout: String::new(),
-            stderr: String::new(),
-            error: None,
-        };
+    fn host_run_result_is_success_requires_passed_outcome() {
+        let vm = fleet_3_os().vms.remove(0);
+        let ok = HostRunResult::completed(&vm, String::new(), 0, String::new(), String::new());
+        assert_eq!(ok.outcome, HostRunOutcome::Passed);
+        assert_eq!(ok.exit_code, Some(0));
         assert!(ok.is_success());
 
-        let mut nonzero = ok.clone();
-        nonzero.exit_code = 1;
+        let nonzero = HostRunResult::completed(&vm, String::new(), 1, String::new(), String::new());
+        assert_eq!(nonzero.outcome, HostRunOutcome::Failed);
+        assert_eq!(nonzero.exit_code, Some(1));
         assert!(!nonzero.is_success());
 
-        let mut errored = ok.clone();
-        errored.error = Some("boom".into());
+        let errored = HostRunResult::from_error(
+            &vm,
+            String::new(),
+            &LeaderFollowersError::AdapterFailed {
+                host: vm.name.clone(),
+                message: "boom".into(),
+            },
+        );
+        assert_eq!(errored.outcome, HostRunOutcome::Failed);
+        assert_eq!(errored.exit_code, None);
         assert!(!errored.is_success());
+
+        let lost = HostRunResult::from_error(
+            &vm,
+            String::new(),
+            &LeaderFollowersError::HostLost {
+                host: vm.name.clone(),
+                phase: DispatchPhase::AfterDispatch,
+                message: "reset".into(),
+            },
+        );
+        assert_eq!(lost.outcome, HostRunOutcome::Unknown);
+        assert_eq!(lost.exit_code, None);
+        assert!(!lost.is_success());
     }
 
     #[tokio::test]
@@ -940,6 +1131,10 @@ workspace = "S:\\proj"
         assert!(!outcome.is_success());
         let failures = outcome.failures();
         assert_eq!(failures, vec!["macos-vm"]);
+        assert!(outcome.unknown().is_empty(), "got: {:?}", outcome.unknown());
+        let macos = outcome.results.iter().find(|r| r.host == "macos-vm").unwrap();
+        assert_eq!(macos.outcome, HostRunOutcome::Failed);
+        assert_eq!(macos.exit_code, Some(2));
     }
 
     #[tokio::test]
@@ -978,5 +1173,111 @@ workspace = "S:\\proj"
         .await
         .unwrap_err();
         assert!(matches!(err, LeaderFollowersError::NoHostsMatched { .. }));
+    }
+
+    /// Regression (issues/2026-11-30-run-everywhere-reports-a-host-lost-
+    /// mid-command-as-an-ordinary-failure-with-no-unknown-outcome.org):
+    /// specs/Multi-OS-Testing.md § Failure Modes, "Host lost mid-run". A
+    /// host whose connection drops after its command was dispatched may
+    /// have run it, so it is `unknown` with no exit code, listed apart
+    /// from `failures()`, never resent, and the run is not a success.
+    #[tokio::test]
+    async fn run_everywhere_host_lost_after_dispatch_is_unknown() {
+        let fleet = fleet_3_os();
+        let runner = Arc::new(MockHostRunner::new());
+        runner.set_response("linux-vm", 0, "ok", "").await;
+        runner
+            .set_host_lost(
+                "macos-vm",
+                DispatchPhase::AfterDispatch,
+                "connection reset after the command was sent",
+            )
+            .await;
+        // windows-vm fails ordinarily so both lists are populated.
+        runner.set_response("windows-vm", 1, "", "boom").await;
+
+        let outcome = run_everywhere(
+            &fleet,
+            "proj",
+            &TestSelector::all(),
+            "deploy",
+            runner.clone(),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            !outcome.is_success(),
+            "an unknown host must make the run non-zero"
+        );
+        assert_eq!(outcome.unknown(), vec!["macos-vm"]);
+        assert_eq!(outcome.failures(), vec!["windows-vm"]);
+        assert_eq!(outcome.passed(), vec!["linux-vm"]);
+
+        let macos = outcome.results.iter().find(|r| r.host == "macos-vm").unwrap();
+        assert_eq!(macos.outcome, HostRunOutcome::Unknown);
+        assert_eq!(macos.exit_code, None, "unknown carries no exit code");
+        assert!(!macos.is_success());
+        assert!(
+            macos
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("connection reset after the command was sent")),
+            "got: {:?}",
+            macos.error
+        );
+
+        // Dispatched exactly once: the leader never resends on its own.
+        let dispatches = runner
+            .recorded()
+            .await
+            .into_iter()
+            .filter(|(host, _)| host == "macos-vm")
+            .count();
+        assert_eq!(dispatches, 1);
+    }
+
+    /// Companion to the case above: a connection lost before dispatch ran
+    /// nothing, so the host is `failed` with the transport error.
+    #[tokio::test]
+    async fn run_everywhere_host_lost_before_dispatch_is_failed() {
+        let fleet = fleet_3_os();
+        let runner = Arc::new(MockHostRunner::new());
+        runner
+            .set_host_lost(
+                "windows-vm",
+                DispatchPhase::BeforeDispatch,
+                "ssh handshake refused",
+            )
+            .await;
+
+        let outcome = run_everywhere(
+            &fleet,
+            "proj",
+            &TestSelector::all(),
+            "deploy",
+            runner.clone(),
+        )
+        .await
+        .unwrap();
+
+        assert!(!outcome.is_success());
+        assert_eq!(outcome.failures(), vec!["windows-vm"]);
+        assert!(outcome.unknown().is_empty(), "got: {:?}", outcome.unknown());
+
+        let windows = outcome.results.iter().find(|r| r.host == "windows-vm").unwrap();
+        assert_eq!(windows.outcome, HostRunOutcome::Failed);
+        assert_eq!(windows.exit_code, None);
+        assert!(
+            windows.error.as_deref().is_some_and(|e| e.contains("ssh handshake refused")),
+            "got: {:?}",
+            windows.error
+        );
+
+        // The command never reached the host.
+        assert!(
+            runner.recorded().await.iter().all(|(host, _)| host != "windows-vm"),
+            "a pre-dispatch loss must not count as a dispatch"
+        );
     }
 }

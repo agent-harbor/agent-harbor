@@ -16,6 +16,11 @@
 //! - `integration_multi_os_partial_host_failure_aggregated`:
 //!   a single-host non-zero exit is reflected in the outcome without
 //!   masking the successful hosts.
+//! - `integration_multi_os_host_lost_after_dispatch_is_unknown`:
+//!   a follower lost after its command was dispatched is reported
+//!   `unknown` (no exit code, dispatched once), apart from failures,
+//!   and the run is not a success (specs/Multi-OS-Testing.md § Failure
+//!   Modes, "Host lost mid-run").
 //! - `integration_multi_os_sync_fence_marks_slow_follower_lagging`:
 //!   a follower probe that exceeds the fence timeout is reported as
 //!   `Lagging`, not as a transport error.
@@ -25,9 +30,9 @@ use std::time::Duration;
 
 use ah_domain_types::OperatingSystem;
 use ah_fleet_orchestrator::{
-    FleetConfig, FollowerSyncState, HostCommandRunner, LeaderFollowersError, MockFollowerProbe,
-    MockHostRunner, TestSelector, VmRole, adapt_command_for_host, run_everywhere, select_targets,
-    workspace_for,
+    DispatchPhase, FleetConfig, FollowerSyncState, HostCommandRunner, HostRunOutcome,
+    LeaderFollowersError, MockFollowerProbe, MockHostRunner, TestSelector, VmRole,
+    adapt_command_for_host, run_everywhere, select_targets, workspace_for,
 };
 use async_trait::async_trait;
 
@@ -321,6 +326,12 @@ async fn integration_multi_os_run_everywhere_propagates_transport_error() {
         .find(|r| r.host == "macos-follower")
         .expect("macos result");
     assert!(macos.error.is_some(), "macos should have transport error");
+    // An untyped runner error means the host did not run the command:
+    // failed, with no exit code, and not unknown.
+    assert_eq!(macos.outcome, HostRunOutcome::Failed);
+    assert_eq!(macos.exit_code, None);
+    assert_eq!(outcome.failures(), vec!["macos-follower"]);
+    assert!(outcome.unknown().is_empty());
     assert!(
         macos.error.as_ref().unwrap().contains("simulated SSH timeout"),
         "got: {:?}",
@@ -330,9 +341,60 @@ async fn integration_multi_os_run_everywhere_propagates_transport_error() {
     // The other two hosts must succeed.
     for name in ["linux-leader", "windows-follower"] {
         let r = outcome.results.iter().find(|r| r.host == name).unwrap();
-        assert_eq!(r.exit_code, 0, "host {} should succeed", name);
+        assert_eq!(r.exit_code, Some(0), "host {} should succeed", name);
+        assert_eq!(r.outcome, HostRunOutcome::Passed);
         assert!(r.error.is_none());
     }
+}
+
+/// `integration_multi_os_host_lost_after_dispatch_is_unknown`: through
+/// the crate's public API, a follower whose connection drops after
+/// dispatch is `unknown` with no exit code and is not resent, a follower
+/// lost before dispatch is `failed`, and the run is not a success.
+#[tokio::test]
+async fn integration_multi_os_host_lost_after_dispatch_is_unknown() {
+    let fleet = fleet_linux_macos_windows();
+    let runner = Arc::new(MockHostRunner::new());
+    runner
+        .set_host_lost(
+            "macos-follower",
+            DispatchPhase::AfterDispatch,
+            "QUIC stream reset",
+        )
+        .await;
+    runner
+        .set_host_lost(
+            "windows-follower",
+            DispatchPhase::BeforeDispatch,
+            "CONNECT refused",
+        )
+        .await;
+
+    let outcome = run_everywhere(
+        &fleet,
+        "proj",
+        &TestSelector::all(),
+        "make install",
+        runner.clone(),
+    )
+    .await
+    .unwrap();
+
+    assert!(!outcome.is_success());
+    assert_eq!(outcome.passed(), vec!["linux-leader"]);
+    assert_eq!(outcome.unknown(), vec!["macos-follower"]);
+    assert_eq!(outcome.failures(), vec!["windows-follower"]);
+
+    let macos = outcome.results.iter().find(|r| r.host == "macos-follower").unwrap();
+    assert_eq!(macos.outcome, HostRunOutcome::Unknown);
+    assert_eq!(macos.exit_code, None);
+
+    let dispatched: Vec<String> = runner.recorded().await.into_iter().map(|(h, _)| h).collect();
+    assert_eq!(
+        dispatched.iter().filter(|h| *h == "macos-follower").count(),
+        1
+    );
+    assert!(!dispatched.iter().any(|h| h == "windows-follower"));
 }
 
 /// `integration_multi_os_sync_fence_marks_slow_follower_lagging`:

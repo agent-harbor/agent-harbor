@@ -76,3 +76,33 @@
   test (exit code 1) still reports failed. The fleet E2E suite then gains
   tests/fleet-e2e/scenarios/host_disconnect.yaml asserting hostExited outcome
   unknown and the summary's unknown list.
+
+* Update 2026-12-10: partial fix in ah-fleet-orchestrator
+
+  Fixed in crates/ah-fleet-orchestrator/src/leader_followers.rs. A
+  HostCommandRunner now reports a lost connection as
+  LeaderFollowersError::HostLost with a DispatchPhase (BeforeDispatch or
+  AfterDispatch). HostRunResult gains an outcome (HostRunOutcome::Passed,
+  Failed or Unknown), and its exit_code becomes Option<i32>. run_everywhere
+  maps a post-dispatch loss to Unknown with no exit code and does not resend
+  it. A pre-dispatch loss, like any other runner error, becomes Failed with
+  the transport error and no exit code. RunEverywhereOutcome gains unknown()
+  and passed(); failures() no longer lists unknown hosts, and is_success()
+  stays false when any host is unknown. MockHostRunner::set_host_lost
+  simulates either phase. The regression tests are
+  run_everywhere_host_lost_after_dispatch_is_unknown and
+  run_everywhere_host_lost_before_dispatch_is_failed (unit), and
+  integration_multi_os_host_lost_after_dispatch_is_unknown in
+  tests/leader_followers_multi_os.rs. The control,
+  run_everywhere_aggregates_partial_failure (exit 2), still reports failed.
+
+  Still open:
+  - The wire summary in ah-domain-types (RunEverywhereOutcome,
+    HostExecutionResult) and ah-cli `followers` still carry only an exit
+    code, so the summary the agent sees has no `unknown` list.
+  - Nothing emits hostExited with outcome `unknown`, and Stage 6
+    re-routing is not attempted before a host is declared unknown.
+  - tests/fleet-e2e/scenarios/host_disconnect.yaml does not exist yet.
+  - The only production runners are mocks: no SSH/QUIC runner reports
+    HostLost yet. An untyped runner error is treated as before dispatch
+    (failed).

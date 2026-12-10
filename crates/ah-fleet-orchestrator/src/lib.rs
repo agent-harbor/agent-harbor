@@ -208,10 +208,10 @@ pub use execution::{
 
 // Re-export leader/followers (M27) types.
 pub use leader_followers::{
-    FollowerProbe, FollowerSyncState, HostCommandRunner, HostRunResult, LeaderFollowersError,
-    MockFollowerProbe, MockHostRunner, MutagenFollowerProbe, RunEverywhereOutcome,
-    SyncFenceOutcome, adapt_command_for_host, fs_snapshot_and_sync, roles_for_fleet,
-    run_everywhere, select_targets, workspace_for,
+    DispatchPhase, FollowerProbe, FollowerSyncState, HostCommandRunner, HostRunOutcome,
+    HostRunResult, LeaderFollowersError, MockFollowerProbe, MockHostRunner, MutagenFollowerProbe,
+    RunEverywhereOutcome, SyncFenceOutcome, adapt_command_for_host, fs_snapshot_and_sync,
+    roles_for_fleet, run_everywhere, select_targets, workspace_for,
 };
 
 // Re-export domain types that are part of our public API.
