@@ -549,7 +549,8 @@ prompt = "Summarise:\n!{git log --oneline"
 
 /// A hook from the repository layer needs consent like `branch.post-create`;
 /// hooks accumulate across layers, an entry with a lower layer's `id`
-/// replaces it, and `enabled = false` with the `id` removes it.
+/// replaces it, and `enabled = false` with the `id` removes it — from the
+/// repository layer, a hook the user defined only with consent.
 #[test]
 fn hooks_accumulate_replace_by_id_and_need_consent_from_the_repository() {
     let mut log =
@@ -593,16 +594,22 @@ command = "./scripts/prime-cache.sh"
     let config = resolved.agent_config(SessionPolicy::UNRESTRICTED, &NoConsent);
     log.record("no consent", &config);
     let ids: Vec<&str> = config.hooks.iter().map(|hook| hook.name.as_str()).collect();
-    // The repo's replacement of `fmt` and its new hook are withheld; its
-    // removal of `notify` narrows and applies.
-    assert_eq!(ids, ["fmt"]);
-    assert_eq!(config.hooks[0].defined_by.scope.tag, "user");
-    assert!(config.removed.iter().any(|removed| removed.key == "agent-config.hooks.notify"));
-    let pending: Vec<_> = config.pending_consent().map(|query| query.key.clone()).collect();
-    assert_eq!(pending.len(), 2, "{pending:?}");
-    assert_eq!(pending[0], "agent-config.hooks.fmt");
+    // Everything the repo changes is withheld: its replacement of `fmt`, its
+    // removal of the user's `notify` (switching off a hook a trusted layer
+    // defined needs consent, as replacing it does) and its new hook.
+    assert_eq!(ids, ["fmt", "notify"]);
     assert!(
-        pending[1].starts_with("agent-config.hooks.h-"),
+        config.hooks.iter().all(|hook| hook.defined_by.scope.tag == "user"),
+        "{:?}",
+        config.hooks
+    );
+    assert!(config.removed.is_empty(), "{:?}", config.removed);
+    let pending: Vec<_> = config.pending_consent().map(|query| query.key.clone()).collect();
+    assert_eq!(pending.len(), 3, "{pending:?}");
+    assert_eq!(pending[0], "agent-config.hooks.fmt");
+    assert_eq!(pending[1], "agent-config.hooks.notify");
+    assert!(
+        pending[2].starts_with("agent-config.hooks.h-"),
         "a default id: {pending:?}"
     );
 
@@ -614,4 +621,16 @@ command = "./scripts/prime-cache.sh"
     assert_eq!(config.hooks[0].name, "fmt");
     assert_eq!(config.hooks[0].defined_by.scope.tag, "repo");
     assert_eq!(config.hooks[0].replaced[0].scope.tag, "user");
+    // Consented, the repo's removal of `notify` applies, and says whose hook
+    // it removed.
+    let notify = config
+        .removed
+        .iter()
+        .find(|removed| removed.key == "agent-config.hooks.notify")
+        .expect("notify is removed");
+    assert_eq!(notify.removed_by.scope.tag, "repo");
+    assert_eq!(
+        notify.defined_by.as_ref().map(|layer| layer.scope.tag.as_str()),
+        Some("user")
+    );
 }

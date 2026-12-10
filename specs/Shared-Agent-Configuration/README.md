@@ -448,6 +448,7 @@ SHA-256 of its text, the introducing scope):
 | Value                                       | Consent key                              | Text hashed                       |
 | ------------------------------------------- | ---------------------------------------- | --------------------------------- |
 | a hook entry                                | `agent-config.hooks.<id>`                | the entry, as canonical JSON      |
+| switching off a trusted layer's hook        | `agent-config.hooks.<id>`                | the definition, `enabled = false` |
 | an `allow` rule                             | `agent-config.permissions.allow`         | the rule                          |
 | a looser `approval-mode`                    | `agent-config.permissions.approval-mode` | the mode                          |
 | one `env` variable                          | `agent-config.env.<NAME>`                | `NAME=value`                      |
@@ -461,7 +462,16 @@ consent is treated as absent, so a lower layer's definition of the same item
 stays in effect. A toggle `enabled = true` from a repository or workspace layer
 that restores a hook, an MCP server or a `!{…}` command a lower layer disabled
 turns on what that layer turned off, so it needs consent too, with the key and
-text of the definition it restores; until then the item stays removed. `deny` and `ask` rules, a stricter `approval-mode` and
+text of the definition it restores; until then the item stays removed. A
+repository or workspace layer that switches off a hook the trusted layers (all
+but the repository and workspace layers) leave in effect, by a toggle
+`enabled = false` or by a definition with `enabled = false`, takes their hook
+away (on a blocking event, their guard), so it needs consent too, even when an
+entry of its own replaced that hook. Its key is the hook's and its text the
+trusted layers' definition, with `enabled` set to `false`, so consent to run
+the hook, or a copy of it, does not answer it; until then the hook stays in
+effect. Removing any other item, or a hook the trusted layers do not leave in
+effect, narrows. `deny` and `ask` rules, a stricter `approval-mode` and
 `strict = true` narrow, and apply from any layer without consent.
 
 Consent is asked at launch: a launch that is interactive and has a terminal on

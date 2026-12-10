@@ -36,8 +36,11 @@ answer back.
 layers (system first). An `id` is unique within one layer; an entry whose `id`
 (explicit or default) is that of a lower layer's entry replaces it whole, in its
 place in the order, and an entry of only `id` and `enabled` is a toggle that
-removes (`false`) or restores (`true`) it. The default `id` is `h-` and the
-FNV-1a hash of the entry. Each entry:
+removes (`false`) or restores (`true`) it. From a repository or workspace
+layer, switching off a hook the trusted layers leave in effect, by a toggle or
+by a definition with `enabled = false`, needs consent, as restoring one a lower
+layer disabled does ([README § Security](README.md#security)). The default `id`
+is `h-` and the FNV-1a hash of the entry. Each entry:
 
 | Key                 | Type                                                                                          | Meaning                                                                                                                                                                                                                         |
 | ------------------- | --------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
