@@ -87,6 +87,7 @@ import { useManagerFollowup } from '../../hooks/useManagerFollowup';
 import { useInbox } from '../../contexts/InboxContext';
 import { createReframedQuestionState } from './reframed-question-state';
 import { createComposerTurn } from './composer-turn';
+import { createPromptSubmission } from './prompt-submission';
 import {
   fileInspectionEmptyState,
   sessionFilesErrorText,
@@ -538,9 +539,10 @@ export function createTaskDetailsPageVM(
   const [expandedSidebar, setExpandedSidebar] = createSignal<'left' | 'right' | null>(
     options.expanded ?? null,
   );
-  const [promptSubmissionState, setPromptSubmissionState] = createSignal<
-    'idle' | 'submitting' | 'unconfirmed' | 'confirmed'
-  >('idle');
+  // The composer's send state (CARD-32): a send begun while the last one's
+  // confirmation shows cancels that confirmation's return to idle.
+  const promptSubmission = createPromptSubmission();
+  const promptSubmissionState = promptSubmission.state;
   const [exportingFormat, setExportingFormat] = createSignal<PageExportFormat | null>(null);
   const [exportError, setExportError] = createSignal<string | null>(null);
   const [selectedSessionId, setSelectedSessionId] = createSignal<string | null>(null);
@@ -2143,7 +2145,7 @@ export function createTaskDetailsPageVM(
     const note = attachmentsNote(composer.attachments());
     const text = note ? `${typed}\n\n${note}` : typed;
 
-    setPromptSubmissionState('submitting');
+    promptSubmission.begin();
     try {
       const branchPoint = pendingBranchPoint();
       if (branchPoint) {
@@ -2158,8 +2160,7 @@ export function createTaskDetailsPageVM(
         composer.clear();
         refetchTaskSessions();
         refetchSessionTimeline();
-        setPromptSubmissionState('confirmed');
-        window.setTimeout(() => setPromptSubmissionState('idle'), 1200);
+        promptSubmission.settle(true);
         return;
       }
 
@@ -2169,11 +2170,10 @@ export function createTaskDetailsPageVM(
         services.api.promptSession(sessionId, text),
       );
       if (response.accepted) composer.clear();
-      setPromptSubmissionState(response.accepted ? 'confirmed' : 'idle');
-      window.setTimeout(() => setPromptSubmissionState('idle'), 1200);
+      promptSubmission.settle(response.accepted);
     } catch (error) {
       console.error('Failed to submit prompt:', error);
-      setPromptSubmissionState('idle');
+      promptSubmission.settle(false);
     }
   };
 

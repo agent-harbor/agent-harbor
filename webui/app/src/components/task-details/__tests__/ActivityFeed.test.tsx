@@ -743,7 +743,17 @@ describe('ActivityFeed WebUI wrapper', () => {
     ).toEqual(['QueuedThen commit']);
     setQueued([]);
     expect(rows(), `log: ${logPath}`).toHaveLength(0);
-    expect(document.querySelector('[data-testid="activity-queued-instructions"]')).toBeNull();
+    // The live region stays mounted, empty: the next queued row is announced
+    // (a region inserted with its content generally is not).
+    const region = document.querySelector('[data-testid="activity-queued-instructions"]');
+    expect(region?.getAttribute('role'), `log: ${logPath}`).toBe('status');
+    expect(region?.textContent, `log: ${logPath}`).toBe('');
+    setQueued([{ id: 'queued-3', text: 'And push' }]);
+    expect(
+      document.querySelector('[data-testid="activity-queued-instructions"]'),
+      `log: ${logPath}`,
+    ).toBe(region);
+    expect(rows().map(row => row.textContent)).toEqual(['QueuedAnd push']);
   });
 
   it.each(['completed', 'failed', 'cancelled', 'stopped'] as const)(

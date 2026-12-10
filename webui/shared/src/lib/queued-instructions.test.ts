@@ -68,8 +68,24 @@ describe('queueAfter', () => {
       }),
     ).toEqual([{ id: 'q3', text: 'And commit' }]);
     expect(
-      queueAfter(queue, { type: 'user_input', content: '[queued] And commit (from the operator)' }),
-    ).toEqual([]);
+      queueAfter(queue, {
+        type: 'user_input',
+        content: '[queued] Also update the changelog (from the operator)',
+      }),
+    ).toEqual(queue.slice(1));
+  });
+
+  it("a short queued text is taken only by an exact echo: another's message that holds it is not ours", () => {
+    const short: readonly QueuedInstruction[] = [
+      { id: 's1', text: 'Run the tests and commit' },
+      { id: 's2', text: 'commit' },
+    ];
+    expect(queueAfter(short, { type: 'user_input', content: "Don't commit yet" })).toBe(short);
+    // An echo of the first, which holds the second's word, takes only the first.
+    expect(
+      queueAfter(short, { type: 'user_input', content: 'Please: Run the tests and commit' }),
+    ).toEqual([{ id: 's2', text: 'commit' }]);
+    expect(queueAfter(short, { type: 'user_input', content: ' commit ' })).toEqual([]);
   });
 
   it('another message, or any other event, leaves the queue (the same array)', () => {

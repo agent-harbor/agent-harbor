@@ -266,6 +266,14 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
 
   const canSubmit = () => text().trim().length > 0 && !isDisabled();
 
+  /**
+   * A send the page holds as submitting keeps its text until `confirmed`
+   * clears it; a send that ends otherwise (back to idle: refused or failed)
+   * keeps it for another try. So a second Enter never sends (or queues,
+   * CARD-33) an accepted instruction again.
+   */
+  let awaitingConfirmation = false;
+
   const handleSubmit = (stay = false) => {
     if (!canSubmit()) return;
     const value = text().trim();
@@ -278,13 +286,6 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
     else awaitingConfirmation = true;
   };
 
-  /**
-   * A send the page holds as submitting keeps its text until `confirmed`
-   * clears it; a send that ends otherwise (back to idle: refused or failed)
-   * keeps it for another try. So a second Enter never sends (or queues,
-   * CARD-33) an accepted instruction again.
-   */
-  let awaitingConfirmation = false;
   createEffect(
     on(
       () => props.submissionState,

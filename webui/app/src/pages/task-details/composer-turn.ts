@@ -10,7 +10,7 @@
  * this binds them to the session's live event stream.
  */
 
-import { createEffect, createSignal, onCleanup, untrack, type Accessor } from 'solid-js';
+import { createEffect, createSignal, on, onCleanup, untrack, type Accessor } from 'solid-js';
 
 import {
   agentIsWorking,
@@ -55,7 +55,8 @@ export interface ComposerTurn {
  * Binds the composer's turn to the live session. The stream decides the
  * session's status and whether the agent waits for input once it has said
  * so (a `status` event; a turn-end hook, or the agent working again); until
- * then REST's status and `awaiting_input` do. A change of session, or its
+ * then, and again after REST reads a new value, REST's status and
+ * `awaiting_input` do: the newest word wins. A change of session, or its
  * end, clears the queue: the instructions belonged to it.
  */
 export function createComposerTurn(deps: ComposerTurnDeps): ComposerTurn {
@@ -74,18 +75,27 @@ export function createComposerTurn(deps: ComposerTurnDeps): ComposerTurn {
     // Only the session id re-subscribes: whatever the subscription reads is
     // not tracked by this effect.
     const unsubscribe = untrack(() =>
-      deps.subscribe(sessionId, event => {
-        const before = streamAwaiting() ?? untrack(deps.restAwaitingInput) ?? false;
-        const after = awaitingInputAfter(before, event);
-        if (after !== before || streamAwaiting() !== undefined) setStreamAwaiting(after);
-        if (event.type === 'status' && typeof event.status === 'string') {
-          setStreamStatus(event.status);
-        }
-        setQueued(current => queueAfter(current, event));
-      }),
+      deps.subscribe(sessionId, event =>
+        // A stream may deliver inside another computation: nothing read
+        // here is tracked by it.
+        untrack(() => {
+          const before = streamAwaiting() ?? deps.restAwaitingInput() ?? false;
+          const after = awaitingInputAfter(before, event);
+          if (after !== before || streamAwaiting() !== undefined) setStreamAwaiting(after);
+          if (event.type === 'status' && typeof event.status === 'string') {
+            setStreamStatus(event.status);
+          }
+          setQueued(current => queueAfter(current, event));
+        }),
+      ),
     );
     onCleanup(unsubscribe);
   });
+  // A newer REST read (a refetch after a gap the stream may have missed)
+  // overrides what the stream said last; the stream decides again from its
+  // next word.
+  createEffect(on(deps.status, () => setStreamStatus(undefined), { defer: true }));
+  createEffect(on(deps.restAwaitingInput, () => setStreamAwaiting(undefined), { defer: true }));
 
   const agentWorking = () =>
     deps.liveSessionId() !== undefined &&

@@ -1031,24 +1031,24 @@ export function ActivityFeed(props: ActivityFeedProps) {
           {/* Queued instructions (CARD-33): pending rows at the end of the
               feed, each gone once the agent takes it (its own row then
               arrives from the stream). */}
-          <Show when={(props.queuedInstructions?.length ?? 0) > 0}>
-            <div role="status" aria-live="polite" data-testid="activity-queued-instructions">
-              <For each={props.queuedInstructions}>
-                {item => (
-                  <div
-                    class="mt-2 flex items-baseline gap-2 px-3 text-xs text-secondary"
-                    data-testid="activity-queued-instruction"
-                    data-pending=""
-                  >
-                    <span class="flex-none rounded-sm border border-bdr-subtle px-1.5 text-muted">
-                      Queued
-                    </span>
-                    <span class="min-w-0 whitespace-pre-wrap break-words">{item.text}</span>
-                  </div>
-                )}
-              </For>
-            </div>
-          </Show>
+          {/* One live region, always mounted (empty while nothing is
+              queued), so a row added to it is announced. */}
+          <div role="status" aria-live="polite" data-testid="activity-queued-instructions">
+            <For each={props.queuedInstructions ?? []}>
+              {item => (
+                <div
+                  class="mt-2 flex items-baseline gap-2 px-3 text-xs text-secondary"
+                  data-testid="activity-queued-instruction"
+                  data-pending=""
+                >
+                  <span class="flex-none rounded-sm border border-bdr-subtle px-1.5 text-muted">
+                    Queued
+                  </span>
+                  <span class="min-w-0 whitespace-pre-wrap break-words">{item.text}</span>
+                </div>
+              )}
+            </For>
+          </div>
           {/* The running session's Stop (the former hero card's), at the end of the feed. */}
           <Show when={heroCardId() !== null && heroIsRunning() && !props.readOnly}>
             <div class="af-running" data-testid="activity-running">

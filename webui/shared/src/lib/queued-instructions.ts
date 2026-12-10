@@ -66,19 +66,28 @@ export interface QueuedInstruction {
 }
 
 /**
+ * The shortest queued text an echo may hold rather than equal: a shorter one
+ * ("commit", "continue") is too likely to appear in another participant's
+ * message, or inside an earlier queued instruction, to say the agent took it.
+ */
+export const CONTAINED_MATCH_MIN_LENGTH = 16;
+
+/**
  * The queue after `event`: which queued instructions the agent took.
  *
  * A `user_input` event is the agent's echo of what it received. When its
  * content is a queued instruction's text (compared without surrounding
  * whitespace), that one was taken. Otherwise, an echo that holds queued
- * texts (several queued messages merged into one turn, or one wrapped by the
- * agent) took the last of them it holds. Either way the taken instruction
- * and every one queued before it leave the queue, since the agent receives
- * queued instructions in the order they were sent.
+ * texts of at least `CONTAINED_MATCH_MIN_LENGTH` characters (several queued
+ * messages merged into one turn, or one wrapped by the agent) took the last
+ * of them it holds; a shorter text is taken only by an exact echo. Either
+ * way the taken instruction and every one queued before it leave the queue,
+ * since the agent receives queued instructions in the order they were sent.
  *
- * Any other event, or a `user_input` that holds none (another participant's
- * message), leaves the queue as it is; the same array is returned then, so a
- * signal holding it does not notify.
+ * Any other event, or a `user_input` that takes none (another participant's
+ * message, even one that holds a short queued text), leaves the queue as it
+ * is; the same array is returned then, so a signal holding it does not
+ * notify.
  */
 export function queueAfter(
   queue: readonly QueuedInstruction[],
@@ -90,7 +99,7 @@ export function queueAfter(
   let taken = queue.findIndex(item => item.text.trim() === content);
   for (let index = queue.length - 1; taken < 0 && index >= 0; index -= 1) {
     const text = queue[index]!.text.trim();
-    if (text.length > 0 && content.includes(text)) taken = index;
+    if (text.length >= CONTAINED_MATCH_MIN_LENGTH && content.includes(text)) taken = index;
   }
   return taken < 0 ? queue : queue.slice(taken + 1);
 }

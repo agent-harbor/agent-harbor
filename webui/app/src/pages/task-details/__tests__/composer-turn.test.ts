@@ -89,6 +89,27 @@ describe('createComposerTurn', () => {
     expect(turn.agentWorking()).toBe(false);
   });
 
+  it('a new REST value overrides what the stream said last (a missed event, a refetch)', () => {
+    // Opened while the session was queued; the stream then saw it run and pause.
+    const { stream, turn, setStatus, setRestAwaiting } = setUp({
+      status: 'queued',
+      awaiting: true,
+    });
+    stream.emit('s1', { type: 'status', status: 'running' });
+    stream.emit('s1', { type: 'tool_use' });
+    stream.emit('s1', { type: 'status', status: 'paused' });
+    expect(turn.agentWorking()).toBe(false);
+    // The stream missed the resume; the page read the session again.
+    setStatus('running');
+    expect(turn.agentWorking()).toBe(true);
+
+    // The stream says the turn ended; a newer REST read says it did not.
+    stream.emit('s1', { type: 'session_awaiting_input' });
+    expect(turn.agentWorking()).toBe(false);
+    setRestAwaiting(false);
+    expect(turn.agentWorking()).toBe(true);
+  });
+
   it("REST's awaiting_input stands until the stream says otherwise", () => {
     const { stream, turn, setRestAwaiting } = setUp({ awaiting: true });
     expect(turn.agentWorking()).toBe(false);
@@ -97,9 +118,8 @@ describe('createComposerTurn', () => {
     expect(turn.agentWorking()).toBe(false);
     setRestAwaiting(false);
     expect(turn.agentWorking()).toBe(true);
-    // The stream has spoken: it decides from now on.
+    // The stream has spoken: it decides until REST reads something new.
     stream.emit('s1', { type: 'session_awaiting_input' });
-    setRestAwaiting(false);
     expect(turn.agentWorking()).toBe(false);
   });
 
@@ -140,10 +160,14 @@ describe('createComposerTurn', () => {
 
   it('a refused or failed send leaves no row; a send while the agent waits for input queues nothing', async () => {
     const { stream, turn } = setUp();
-    await turn.send('Refused', async () => ({ accepted: false }));
+    await turn.send('Refused', async () => {
+      expect(turn.queued().map(item => item.text)).toEqual(['Refused']);
+      return { accepted: false };
+    });
     expect(turn.queued()).toEqual([]);
     await expect(
       turn.send('Failed', async () => {
+        expect(turn.queued().map(item => item.text)).toEqual(['Failed']);
         throw new Error('network');
       }),
     ).rejects.toThrow('network');
