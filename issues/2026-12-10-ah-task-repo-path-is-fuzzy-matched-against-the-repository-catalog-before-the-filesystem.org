@@ -1,0 +1,46 @@
+#+TITLE: =ah task --repo <path>= fuzzy-matches the path against the repository catalog before using it, so =--repo .= can select a different registered repository
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a29
+  :area: crates/ah-cli/src/repo.rs (resolve_repository_path), crates/ah-local-db/src/models.rs (RepositoryCatalogStore::search), ah task
+  :kind: divergence
+  :severity: high
+  :source: audit-ah-top-2, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =resolve_repository_path= (=crates/ah-cli/src/repo.rs:1261@0abed1535a29=), used by =ah task= at =crates/ah-cli/src/task.rs:1744@0abed1535a29= and =:2420= (scheduled), resolves the raw global =--repo= string in this order: registry =get_by_id(spec)=, =get_by_path(spec)= (canonicalised, exact root match), then
+  : if let Ok(results) = reg.search(spec).await {
+  :     if let Some(repo) = results.first() { return Ok(repo.path.clone()); }
+  (=repo.rs:1284@0abed1535a29=, =results.first()= at :1285), and only then the filesystem. =RepositoryCatalogStore::search= (=crates/ah-local-db/src/models.rs:13340@0abed1535a29=) is a substring search:
+  : WHERE org_id = ? AND (name LIKE ? OR path LIKE ? OR remote_url LIKE ?) ORDER BY last_accessed DESC
+  with pattern =%<spec>%=. So any =--repo= value that is an existing directory but not itself a registered root (=.= in an unregistered repo, =..=, =src=, a subdirectory given relatively) is matched against every catalog row; =%.%= matches every row whose name, path or remote URL contains a dot (all =https://….git= remotes), and the most recently accessed registered repository wins. The filesystem path the user named is never consulted. All of this is inferred from the code, not run.
+
+  Severity: a task can be launched (branch created, agent run) in a repository
+  other than the one the user named.
+
+* Expected
+
+  =specs/CLI-Repository-Selection.md:143@0abed1535a29= (Algorithm, step 2): "If =--repo= is a local path: Expand and canonicalize the path. If path points inside a supported VCS working copy, walk up to find the VCS root directory. If not a repository, abort with a descriptive error". Catalog lookup is specified only for =--repo= given as a URL ("by canonical remote URL", line 149), and as an exact match, not a substring.
+
+* Evidence
+
+  Found by reading code at 0abed1535a29; nothing was run. Re-checked unchanged
+  at 3ea0520f0533.
+
+  Read =resolve_repository_path= and the catalog =search= SQL; the global =--repo= string reaches it unchanged (=crates/ah-cli/src/main.rs:983@0abed1535a29= passes =cli.repo.clone()=). No test covers =resolve_repository_path=. Inferred, not run.
+
+* Related
+
+  specs/CLI-Repository-Selection.md (Algorithm step 2), specs/CLI/task.md (=--repo=).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Reproduction: register repository A (=ah repo add=, with a remote URL), touch it; =cd= into an unregistered git repository B; run =ah task --repo . --prompt x --non-interactive ...=: by the code the task targets A (inferred, not run).
+  Test idea: =resolve_repository_path_prefers_an_existing_local_path= — with a registry holding one repo whose remote contains a dot, =resolve_repository_path(Some(&reg), Some("."))= from a temp git repo must return that temp repo's root.

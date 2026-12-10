@@ -1,0 +1,51 @@
+#+TITLE: Claude-Code-Hooks.md and the Recording Notes describe an old hook system that contradicts Claude-Code.md and contradicts itself
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading in a spec-vs-implementation audit; not measured)
+  :area: specs only (the launcher's hooks are crates/ah-agents/src/claude.rs =snapshot_hook_settings= and agent_compaction/launch.rs =claude_hook_settings=)
+  :spec: specs/3rd-Party-Agents/Claude-Code-Hooks.md § Structure, § SessionEnd, § SessionEnd Input; specs/3rd-Party-Agents/Claude-Code-Recording-Notes.md § Hooks
+  :severity: low -- contradiction in spec text; no behavioural effect found
+  :END:
+
+* Observed
+
+  Agent Harbor installs hooks on =Stop=, =UserPromptSubmit=, =PreToolUse=
+  (matcher =Agent=), =SubagentStop=, =PostToolUse= (claude.rs:2426-2486@0abed1535a),
+  =PreCompact= and =PostCompact= (agent_compaction/launch.rs:85-93@0abed1535a),
+  and the remote-session Bash hook answers with =hookSpecificOutput.updatedInput=
+  (crates/ah-agents/src/acp_session.rs:275-350@0abed1535a). None of the code
+  depends on the stale statements below.
+
+* Expected
+
+  The specs disagree:
+
+  - Claude-Code-Hooks.md:47@0abed1535a: "=type=: Currently only ="command"= is
+    supported". Claude-Code.md:320@0abed1535a: "Handler types are =command=
+    (with an =args= exec form), =http=, =prompt=, =agent= and =mcp_tool=".
+  - Claude-Code-Hooks.md:40-41@0abed1535a: matcher "only applicable for
+    =PreToolUse= and =PostToolUse=". The same page lists matchers for
+    =PreCompact= (:148-151) and =SessionStart= (:165-170).
+  - Claude-Code-Hooks.md:177-182@0abed1535a: =reason= is one of =clear=,
+    =logout=, =prompt_input_exit=, =other=. Its example at :336 sends
+    ="reason": "exit"=.
+  - Claude-Code-Recording-Notes.md:87-94@0abed1535a: "Claude Code supports 4
+    hook points" (=PreToolUse=, =PostToolUse=, =SessionStart=, =SessionEnd=),
+    and =PreToolUse= "can block with =decision: "block"="; Claude-Code.md:318@0abed1535a
+    lists 34 events, and Claude-Code-Hooks.md:431-436 calls =decision= deprecated
+    for =PreToolUse=.
+
+* Evidence
+
+  Spec reading. Fix: refresh Claude-Code-Hooks.md from the reference page
+  Claude-Code.md:318 names (checked against 2.1.322), or reduce it to the
+  events and fields Agent Harbor uses, and make Recording-Notes § Hooks point
+  to it.
+
+* Related
+
+  issues-draft 2026-12-10-claude-session-watcher-tags-sub-agent-starts-only-for-the-task-tool-not-agent.org
+  (the =Task= / =Agent= matcher name in the same pages).

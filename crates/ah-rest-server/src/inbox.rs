@@ -542,6 +542,11 @@ impl WaitFold {
         activity.state = Some(state.as_str().to_owned());
         activity.state_source = source;
         activity.state_since = since;
+        // The wait's reason, named as its inbox item's kind (§ An expired
+        // login); only a wait has one.
+        activity.state_reason = (state == SessionState::WaitingOnOperator)
+            .then(|| waiting.map(|waiting| waiting.kind.as_str().to_owned()))
+            .flatten();
     }
 
     /// Whether `event` can change the fold (the others are not buffered).
@@ -765,6 +770,7 @@ impl WaitFold {
             SessionEvent::SessionAwaitingInputKind(wait) => {
                 let kind = match wait.kind {
                     AwaitingInputKind::QuestionPending => Kind::BlockedQuestion,
+                    AwaitingInputKind::LoginExpired => Kind::LoginExpired,
                     AwaitingInputKind::TurnEnded | AwaitingInputKind::Unknown => Kind::EndedTurn,
                 };
                 self.park(event, kind, None);
@@ -983,7 +989,8 @@ impl WaitFold {
 }
 
 /// Whether a wait of `kind` outlives the agent: an open question, permission
-/// prompt or login request, which only the operator answers
+/// prompt, login request or expired login, which only the operator (or
+/// credential rotation) answers
 /// (`specs/Session-Activity-States.md` § A question outlives its agent). A
 /// turn end does not.
 fn outlives_agent(kind: ah_inbox::InboxItemKind) -> bool {
@@ -992,6 +999,7 @@ fn outlives_agent(kind: ah_inbox::InboxItemKind) -> bool {
         ah_inbox::InboxItemKind::BlockedQuestion
             | ah_inbox::InboxItemKind::PermissionGate
             | ah_inbox::InboxItemKind::LoginRequest
+            | ah_inbox::InboxItemKind::LoginExpired
             | ah_inbox::InboxItemKind::ApprovalRequest
     )
 }
@@ -1081,6 +1089,9 @@ fn specificity(kind: ah_inbox::InboxItemKind) -> u8 {
         ah_inbox::InboxItemKind::BlockedQuestion => 1,
         ah_inbox::InboxItemKind::PermissionGate => 2,
         ah_inbox::InboxItemKind::LoginRequest => 3,
+        // An expired login is what ended the turn, so it says more than the
+        // turn end's own park that may come before or after its refinement.
+        ah_inbox::InboxItemKind::LoginExpired => 3,
         ah_inbox::InboxItemKind::ApprovalRequest => 3,
         ah_inbox::InboxItemKind::BudgetApprovalRequired => 4,
         // An AREQ approval does not stop the agent: like an async feedback
@@ -2831,6 +2842,7 @@ pub(crate) fn wire_kind(kind: ah_inbox::InboxItemKind) -> InboxItemKind {
         ah_inbox::InboxItemKind::EndedTurn => InboxItemKind::EndedTurn,
         ah_inbox::InboxItemKind::PermissionGate => InboxItemKind::PermissionGate,
         ah_inbox::InboxItemKind::LoginRequest => InboxItemKind::LoginRequest,
+        ah_inbox::InboxItemKind::LoginExpired => InboxItemKind::LoginExpired,
         ah_inbox::InboxItemKind::ApprovalRequest => InboxItemKind::ApprovalRequest,
         ah_inbox::InboxItemKind::AsyncFeedback => InboxItemKind::AsyncFeedback,
         ah_inbox::InboxItemKind::BudgetApprovalRequired => InboxItemKind::BudgetApprovalRequired,
@@ -2957,6 +2969,7 @@ pub(crate) fn inbox_kind(kind: InboxItemKind) -> ah_inbox::InboxItemKind {
         InboxItemKind::EndedTurn => ah_inbox::InboxItemKind::EndedTurn,
         InboxItemKind::PermissionGate => ah_inbox::InboxItemKind::PermissionGate,
         InboxItemKind::LoginRequest => ah_inbox::InboxItemKind::LoginRequest,
+        InboxItemKind::LoginExpired => ah_inbox::InboxItemKind::LoginExpired,
         InboxItemKind::ApprovalRequest => ah_inbox::InboxItemKind::ApprovalRequest,
         InboxItemKind::AsyncFeedback => ah_inbox::InboxItemKind::AsyncFeedback,
         InboxItemKind::BudgetApprovalRequired => ah_inbox::InboxItemKind::BudgetApprovalRequired,

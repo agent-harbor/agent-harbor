@@ -1,10 +1,13 @@
 #+TITLE: Three documents give three REC_SNAPSHOT layouts; the record format spec omits the event indices the writer emits
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents 0abed1535a29 (read, not run)
+  :observed_in: agent-harbor agents @ 0abed1535a29 (spec-vs-implementation audit, code reading; not run)
   :area: =specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md= (§ AHR Format Extension); =specs/ah-agent-record.md= (=REC_SNAPSHOT=); =RecSnapshot::write_to= in =crates/ah-recorder/src/format.rs=
+  :kind: stale
+  :severity: medium
+  :source: audit-ah-3p-c, spec-vs-implementation audit, 2026-12-10
   :END:
 
 * Observed
@@ -33,10 +36,10 @@
 
 * Evidence
 
+  Inferred from reading at 0abed1535a29 (re-checked at 70a2eb2caeb7); nothing was run.
+
   - =grep -n -A12 'pub fn write_to' crates/ah-recorder/src/format.rs= (the =RecSnapshot= impl)
   - =grep -n -B2 -A8 'struct RecSnapshot' specs/ah-agent-record.md specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md=
-  - Test idea: a doc-conformance test that parses a =RecSnapshot= written by
-    =write_to= with the field order in =ah-agent-record.md=.
 
   Severity: medium (on-disk format spec is wrong for a shipped record).
 
@@ -44,4 +47,11 @@
 
   - Other audits filed different =ah-agent-record.md= defects today (cli-c);
     none covers the =REC_SNAPSHOT= layout.
-  - Audit ledger =Measurements/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+  - Audit ledger =docs/audits/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: a doc-conformance test that parses a =RecSnapshot= written by
+  =write_to= with the field order in =ah-agent-record.md=.

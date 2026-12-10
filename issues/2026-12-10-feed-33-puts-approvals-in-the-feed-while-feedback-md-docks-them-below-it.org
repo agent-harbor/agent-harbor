@@ -1,0 +1,41 @@
+#+TITLE: FEED-33 makes approvals, sudo, domain and login requests feed rows, while feedback.md and the code dock them below the feed
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =specs/Design-System/WebUI/activity-feed.md= (FEED-33) vs =specs/Design-System/WebUI/feedback.md= (FB-28)
+  :spec: =specs/Design-System/WebUI/activity-feed.md= FEED-33, § 2.3 Row kinds
+  :severity: low -- spec contradiction; the code follows feedback.md
+  :END:
+
+* Observed
+
+  =TaskDetailsPageView.tsx:1735-1790@0abed1535a= renders =LoginRequiredCard=,
+  =ApprovalRequestCard=, =SudoApprovalCard=, =DomainApprovalCard= and
+  =SuggestionCard= in "The bottom dock (the request cards and the composer)",
+  outside the feed. The feed draws as page cards only =agent-question=,
+  =plan=, =sub-agent=, =delegation= (=CARD_ROW_TYPES=,
+  =render-card.tsx:27-32@0abed1535a=).
+
+* Expected
+
+  =activity-feed.md:314-317@0abed1535a= (FEED-33): "A pending question,
+  approval, sudo or domain request, login request or budget pause is the most
+  prominent row kind in the feed". =feedback.md:272-274@0abed1535a= (FB-28):
+  "the column's bottom dock (the composer and the request cards, which it never
+  covers)". FEED-53 (=activity-feed.md:463-466=) also does not list the dock.
+  Decide one place and amend the other spec.
+
+* Evidence
+
+  Spec reading plus the page code cited above.
+
+* Reproduction / test idea
+
+  n/a (spec decision); afterwards, a story asserting where a pending approval renders.
+
+* Related
+
+  spec-audit.md:607-612 (FEED-33 proposal).

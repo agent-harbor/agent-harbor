@@ -10193,6 +10193,12 @@ export interface AccountResetCredits {
   device_id: string;
   /** The provider's field mapping is confirmed (Codex); `false` while unconfirmed (U, Claude). */
   confirmed?: boolean;
+  /** Every banked reset, usable now or not (Claude's grants; CLD-M10, AL-AREQ17). */
+  banked_count?: number | null;
+  /** When the soonest banked reset expires (Unix ms). */
+  expires_at_ms?: number | null;
+  /** The windows the soonest-expiring grant clears. */
+  expiring_window?: string | null;
 }
 
 /** One credential minted in an account (Q90). Never a secret. */

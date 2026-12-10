@@ -81,8 +81,9 @@ priority: 'optional'
 #   so apt skips it on Ubuntu and installs Debian's chromium (any release has a
 #   version above 1). On Ubuntu `--browser chromium` needs a browser the user
 #   installs (docs/Installing-And-Upgrading.md).
-# - Arch: nFPM writes no `optdepends`, so the desktop-automation stack, nodejs
-#   and chromium are hard there (archlinux override).
+# - Arch: the desktop-automation stack, nodejs and chromium are hard there
+#   (archlinux override); the other soft dependencies are `optdepends` under
+#   their Arch names (nFPM writes one for each `recommends:`).
 # - apk: no Electron library and no desktop stack. The bundled Electron is a
 #   glibc build and cannot run on musl.
 #
@@ -257,7 +258,8 @@ overrides:
       - expat
       - systemd-libs
       - alsa-lib
-      # Soft elsewhere, hard here: nFPM writes no optdepends.
+      # Soft elsewhere, hard here: the desktop-automation stack, nodejs and
+      # chromium (specs/Packaging.md § System Dependencies).
       - sway
       - wtype
       - grim
@@ -266,6 +268,17 @@ overrides:
       - tesseract
       - nodejs
       - chromium
+    # The other soft dependencies, as optdepends under their Arch names
+    # (nFPM writes an optdepend for each recommends). at-spi2-core and dbus are
+    # hard above; libayatana-appindicator replaces the retired
+    # libappindicator-gtk3.
+    recommends:
+      - xdg-utils
+      - libsecret
+      - libnotify
+      - libayatana-appindicator
+      - zellij
+      - xorg-server-xvfb
     conflicts:
       - oq
       - agent-harbor-cli
@@ -491,7 +504,8 @@ deb:
 # Package naming follows Arch conventions: lowercase, hyphens
 # https://nfpm.goreleaser.com/configuration/#archlinux
 # Note: postinstall/preremove scripts are inherited from the global 'scripts:' section
-# Note: nfpm doesn't support optdepends; Arch users should install zellij manually if desired
+# Note: zellij and the other soft dependencies are optdepends here (see the
+# archlinux override above); pacman lists them and installs none.
 # pacman runs post_upgrade(), not post_install(), on an upgrade, so the
 # activation is wired to it as well; without it
 # `pacman -Syu` left /usr/bin/ah on the previous version (IS-M9, G2;

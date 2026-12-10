@@ -1,0 +1,37 @@
+#+TITLE: left-sidebar.md LSB-12 requires single-line ellipsized session titles while WSID (WebUI-PRD) wraps a named session's title and never truncates it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =specs/Design-System/WebUI/left-sidebar.md= (LSB-12, LSB-41)
+  :spec: =specs/Design-System/WebUI/left-sidebar.md= LSB-12, § 2.3 Rows
+  :severity: low -- stale brief; the code follows the newer operator rule
+  :END:
+
+* Observed
+
+  =SessionRow= passes =wrap={named() !== undefined}= (WorkspaceSidebar.tsx:406@0abed1535a); =Row= then uses
+  =[overflow-wrap:anywhere]= instead of =truncate= (line 197), and the title is the handle's name, the full handle
+  and old title in the tooltip (lines 389-395).
+
+* Expected
+
+  left-sidebar.md:189-192@0abed1535a, LSB-12: "single line, ellipsis, full title in the tooltip (a session's handle
+  on the tooltip's second line, WSID-AREQ1)". specs/WebUI-PRD.md:3232-3235@0abed1535a: "Its title is the handle's
+  name, wrapped and never truncated, with the full handle and the old title in its tooltip (2026-11-30)."
+  Proposed: LSB-12 adopts the WebUI-PRD rule for named sessions (and LSB-11's "32 px for a one-line row" stays
+  true only for unwrapped titles).
+
+* Evidence
+
+  Read of both specs and =SessionRow=. Inferred from code reading.
+
+* Reproduction / test idea
+
+  Spec edit only.
+
+* Related
+
+  WSID-AREQ1; LSB-41.

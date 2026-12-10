@@ -1,0 +1,42 @@
+#+TITLE: "Show all N active branches" is an 11 px link with no 24 px target, and it and the tree's empty lines sit off the titles' left edge
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/components/sidebar/WorkspaceSidebar.tsx= (=WorkspaceSidebar=, the =home-tree-initiatives-all= button and the group empty lines)
+  :spec: =specs/Design-System/WebUI/left-sidebar.md= LSB-23, LSB-25, § 2.3-2.4
+  :severity: low -- target size and alignment deviations on a secondary control
+  :END:
+
+* Observed
+
+  WorkspaceSidebar.tsx:1086-1097@0abed1535a:
+
+  : class="mx-4 mt-1 text-[11px] text-brand hover:underline"
+
+  No height or padding: the target is the 11 px text's line box (~16 px). =mx-4= puts it 16 px from
+  the sidebar edge, while row titles start at 8 (=px-inset-panel=) + 12 (=px-3=) + 10 (pie) + 8 (=gap-2=)
+  = 38 px. The empty lines use the same =px-4= (WorkspaceSidebar.tsx:1043,1072,1138@0abed1535a).
+
+* Expected
+
+  left-sidebar.md:248-251@0abed1535a, LSB-23: "a text button under the last branch row, aligned with the
+  titles' left edge, ≥ 24 px hit height, brand colour at ≥ 4.5:1". left-sidebar.md:259-261@0abed1535a,
+  LSB-25: empty lines "at ≥ 12 px and ≥ 4.5:1, aligned with the titles' left edge".
+
+* Evidence
+
+  Read of the classes above; row geometry from =Row= (WorkspaceSidebar.tsx:177,192@0abed1535a). Inferred from code reading.
+
+* Reproduction / test idea
+
+  =pages-home--many-branches= play: the button's =getBoundingClientRect().height >= 24= and its =left=
+  equals the first branch row's =[data-row-title]= =left= (±1 px); same for =sidebar-history-empty=
+  in =components-workspacesidebar--empty=.
+
+* Related
+
+  The copy of this button and of the empty lines is contradictory between home.md and left-sidebar.md
+  (see the HOME-28/HOME-24 contradiction draft).

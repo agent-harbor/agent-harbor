@@ -1,0 +1,61 @@
+#+TITLE: On macOS --allow-network also lets the workload listen on every interface
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-sandbox-macos/src/lib.rs (=SbplBuilder::allow_network=, =build=)
+  :spec: specs/Sandboxing/Local-Sandboxing-on-macOS.md § 1, § 7.1, MACSB-AREQ2 "No listening"
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-sandboxing, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  With the network allowed (=--allow-network yes=, or a profile with
+  =network = host=), every macOS profile emits =(allow network*)=. That
+  covers =network-bind= and =network-inbound= as well as outbound: the
+  workload may bind =0.0.0.0= or =::= on any port and accept connections from
+  the network. Only the SDS5 loopback port deny follows it. There is no
+  separate inbound setting. The macOS application firewall is off by
+  default, so such a listener is reachable from the LAN.
+
+* Expected
+
+  § 7.1: "Opt-in egress: allow outbound network ... No inbound unless
+  explicitly configured." § 1: "Internet egress disabled by default; opt-in
+  enablement; no inbound unless explicitly configured." MACSB-AREQ2 explains
+  why a wildcard listener matters ("an inbound channel from the network,
+  which the Linux namespace never offers"). Opting into egress should allow
+  =network-outbound=, not =network-bind= / =network-inbound= on every
+  interface; or the spec should say that =--allow-network= opens inbound too.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - crates/ah-sandbox-macos/src/lib.rs:256-279 (=allow_network=), 370-376
+    (=(allow network*)= and the port denies).
+  - crates/ah-macos-launcher/src/lib.rs:522-524 (=allow_network= →
+    =builder.allow_network()=).
+  - specs/Sandboxing/Local-Sandboxing-on-macOS.md:427, 571-576, 140-155.
+
+* Related
+
+  - The Windows sandbox lets a network-denied workload listen on every
+    interface (issue filed the same day; on Windows it holds even without
+    =--allow-network=).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  On macOS: =ah sandbox --allow-network yes -- python3 -c "import
+  socket;s=socket.socket();s.bind(('0.0.0.0',18080));s.listen();c,_=s.accept();c.sendall(b'hi')"=,
+  then =nc <host LAN address> 18080= from another machine. Check: the bind
+  is refused (=EPERM=) or limited to what was configured for inbound. Today,
+  by the code, the other machine receives =hi=. Negative control: the same
+  with =--allow-network no= is refused today (=deny(1) network-bind=).

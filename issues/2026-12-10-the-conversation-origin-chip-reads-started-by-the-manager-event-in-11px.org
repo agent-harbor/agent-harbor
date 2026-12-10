@@ -1,0 +1,42 @@
+#+TITLE: The conversation's origin chip reads "Started by the Manager (event)" at 11 px, without the event's name, where HOME-4 asks for "Started by the Manager · <event name>" at 12 px
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/pages/home/HomePageView.tsx= (=HomePageView=, the origin span in =PageTitleCrumbs=)
+  :spec: =specs/Design-System/WebUI/home.md= HOME-4, § 2.1 Top bar on these pages
+  :severity: medium -- the top bar shows the raw origin enum the spec lists as an anti-pattern ("Internal names in user text ... `(event)`")
+  :END:
+
+* Observed
+
+  HomePageView.tsx:396-402@0abed1535a:
+
+  : <span class="shrink-0 text-[11px] text-secondary">
+  :   Started by the Manager ({vm.conversation()!.origin})
+  : </span>
+
+  The raw =origin= value (=event=, =schedule=) in parentheses, 11 px, no link or tooltip to the event,
+  although =originEvent= (title, url) is available and used by =OriginEventRow= (HomePageView.tsx:166-219).
+
+* Expected
+
+  home.md:72-74@0abed1535a, HOME-4: "The origin is a readable chip after the title, 12 px, sentence case:
+  "Started by the Manager · <event name>" with the event as a link or tooltip; not 10 px uppercase raw
+  `(event)`." home.md:297 (§8): "Internal names in user text ("ux-changes track", `(event)`, ...)".
+
+* Evidence
+
+  Read of the span above. Inferred from code reading.
+
+* Reproduction / test idea
+
+  =pages-home--conversation-started-by-an-event=: assert the top bar contains "Started by the Manager ·
+  Release gate failed on macOS · 0.6.17" (the event's title), does not contain "(event)", and the chip's
+  computed font-size is 12 px.
+
+* Related
+
+  HOME-22 (the event row, built); spec-audit.md "HOME-4, HOME-5, HOME-6" (slot missing from the Header model).

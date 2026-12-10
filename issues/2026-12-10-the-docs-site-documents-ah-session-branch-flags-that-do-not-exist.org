@@ -1,0 +1,59 @@
+#+TITLE: The docs site documents =ah session branch= flags (=--at-turn=, =--prompt=, =--from-snapshot=) that do not exist
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: apps/docs.agent-harbor.com/app, specs/Docs-Site-PRD.md
+  :kind: contradiction
+  :severity: medium
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =SessionBranchArgs= (=crates/ah-cli/src/session_cmd.rs:1182@3f2dea326c=)
+  has only =--snapshot=, =--moment=, =--name=, =--message=
+  (=specs/CLI/session.md:2492= agrees). The docs use =--at-turn N=,
+  =--prompt= and =--from-snapshot= in:
+
+  - =apps/docs.agent-harbor.com/app/cli/commands/session/page.mdx:68=
+  - =app/guides/agent-supervision/page.mdx:100=
+  - =app/getting-started/quickstart/page.mdx:120=
+  - =app/features/time-travel/page.mdx=
+
+  The PRD itself names a third non-existent flag, =--at <index>=
+  (=specs/Docs-Site-PRD.md:105=). =llms.txt= / =llms-full.txt= are
+  correct.
+
+  Severity: medium. User-facing docs; the failure the PRD targets.
+
+* Expected
+
+  =specs/Docs-Site-PRD.md= :147, :159: "Every documented command and flag
+  must match ... =ah --help=".
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only. Audit item DOCS-1 in
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test: a check over the docs site that extracts every =ah session branch=
+  invocation from the four pages above and parses it with the =ah= clap
+  definition (=try_parse_from=), asserting each parses. It fails today on
+  =--at-turn= (the quickstart's command at :120 is the shortest case) and
+  passes once the pages use =--snapshot= / =--moment= / =--message=.
+  Control: an invocation written with =--moment <id> --name <branch>=
+  parses today. The same check over =specs/Docs-Site-PRD.md:105= catches
+  =--at <index>=.

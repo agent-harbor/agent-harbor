@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved (Debian 11 dropped, 2026-12-10)
   :recorded: 2026-12-10
   :observed_in: the install-script distro test (=tests/install-script-distro-test/distro-test.sh run debian:11=) on nixos-ci-bare-001, twice on 2026-12-10, against v0.6.19's production repositories
   :area: =tests/install-script-distro-test/distro-test.sh= (=EXPECTATIONS=, the =debian:11= row); the listed distributions ([[file:../specs/Packaging.md][Packaging.md]] § Install Script, Testing)
@@ -48,3 +48,23 @@
 
   This is the operator's decision. Option 1 is the default unless a user
   base on Debian 11 is known.
+
+* Resolution
+
+  Option 1. The operator dropped Debian 11 from the listed distributions on
+  2026-12-10 (Zahary Karadjov), because its LTS ended 2026-08-31. Removed:
+  - the =debian:11= row of =tests/install-script-distro-test/distro-test.sh=,
+    with a comment citing the decision;
+  - =debian:11= from the =.deb= checks: =ci.yml= =verify-deb-packages=,
+    =scripts/verify-deb-install.sh=, =scripts/verify-deb-all-distros.sh=
+    and =scripts/verify-install-script-e2e.sh=;
+  - Debian 11 from the published lists: =docs/Linux-Repository-Setup.md=,
+    =docs/Install-Script-Testing.md=, =docs/vm-provisioning.md=, the APT
+    repository README written by =scripts/build-apt-repo.sh=, and the
+    repository index page from =scripts/generate-repo-index.sh= (now
+    "Debian 12+").
+
+  Kept: =scripts/verify-portable-ai-tools.sh= and
+  =scripts/compare-portable-builds.sh= use Debian 11 as a glibc 2.31
+  baseline for the portable tarball, which is distribution-independent; they
+  list no supported distribution.

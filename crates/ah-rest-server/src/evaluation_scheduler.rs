@@ -962,7 +962,9 @@ pub(crate) fn boundary_covers(
         InboxItemKind::BlockedQuestion | InboxItemKind::PermissionGate => {
             boundary.for_gate(Some(gate)).allows(ManagerActionKind::AnswerBlockingQuestion)
         }
+        // An expired login goes to credential rotation, not to an answer.
         InboxItemKind::LoginRequest
+        | InboxItemKind::LoginExpired
         | InboxItemKind::ApprovalRequest
         | InboxItemKind::BudgetApprovalRequired
         | InboxItemKind::AsyncFeedback
@@ -1567,6 +1569,7 @@ impl ManagerItemEvaluator {
             // A budget approval needs a person's `spend.approve` authority
             // (`specs/Spend-Circuit-Breakers.md` § "Authority Check").
             InboxItemKind::LoginRequest
+            | InboxItemKind::LoginExpired
             | InboxItemKind::ApprovalRequest
             | InboxItemKind::BudgetApprovalRequired
             | InboxItemKind::AsyncFeedback
@@ -2764,6 +2767,7 @@ async fn sync(
         if matches!(
             item.kind,
             InboxItemKind::LoginRequest
+                | InboxItemKind::LoginExpired
                 | InboxItemKind::ApprovalRequest
                 | InboxItemKind::AsyncFeedback
                 // A person's decisions, which the Manager never makes.

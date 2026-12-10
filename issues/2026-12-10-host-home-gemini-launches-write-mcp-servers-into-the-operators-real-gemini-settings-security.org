@@ -1,0 +1,65 @@
+#+TITLE: A host-home Gemini launch writes its MCP servers, trust flag included, into the operator's real ~/.gemini/settings.json and leaves them there
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 644311274d
+  :area: =crates/ah-agents/src/gemini.rs= (=GeminiAgent::configure_mcp_servers=, =GeminiAgent::prepare_launch=)
+  :spec: =specs/3rd-Party-Agents/Gemini-CLI.md= § How is the use of MCP servers configured? vs =specs/Shared-Agent-Configuration/README.md= § Delivery
+  :kind: contradiction
+  :severity: high
+  :class: security
+  :source: audit-ah-3p-b, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =prepare_launch= calls =configure_mcp_servers= whenever =config.mcp_servers= is non-empty
+  (gemini.rs:1152@644311274d). The call does not check =using_custom_home= (=config.uses_isolated_home()=,
+  gemini.rs:1026). =configure_mcp_servers= writes =<config.home_dir>/.gemini/settings.json= (gemini.rs:227-232).
+  In host-home mode that is the caller's real HOME ("In host-home mode config.home_dir is the caller's
+  real HOME", gemini.rs:1194). Each server gets =trust = !config.interactive= (gemini.rs:311).
+  Nothing removes the servers after the session.
+  The skills path a few lines further down does have the guard. It writes nothing and logs
+  =reason = "no-session-private-location"= when =!using_custom_home= (gemini.rs:1155-1180). The compaction and
+  notification hooks have the same guard (gemini.rs:1079-1140).
+  The SAC/Extensions MCP facet reaches Gemini through this same launcher merge (Extensions.md:1254,
+  =extensions_translate.rs= module doc "(*) Gemini's ... MCP servers reach the agent through the launcher").
+
+  Severity: a session's MCP server, with =trust: true= (no tool confirmations),
+  stays in the user's own Gemini config and is active in every later Gemini
+  session Agent Harbor did not launch.
+
+* Expected
+
+  Gemini-CLI.md:113@644311274d: "Server definitions are appended to `~/.gemini/settings.json` under the
+  `mcpServers` key". The code does this, and the spec puts no limit on which home it happens in.
+  Shared-Agent-Configuration/README.md:352-357@644311274d: "When the only native location is the user's own home on a host
+  where the session shares that home (an unsandboxed local launch), Agent Harbor does **not** write there:
+  the piece is reported `unsupported` with reason `no-session-private-location`". README:342-346 also says
+  "teardown removes only the files delivery created". The README applies this rule "to every piece", MCP servers included (README:117, 499).
+  Gemini-CLI.md:429 already applies the rule to skills, but nothing applies it to MCP servers.
+
+* Evidence
+
+  Found by reading code at 644311274d; nothing was run.
+
+  Inferred from code reading, not executed.
+  : rg -n 'using_custom_home|configure_mcp_servers|let trust' crates/ah-agents/src/gemini.rs
+  : sed -n 350,357p specs/Shared-Agent-Configuration/README.md
+
+* Related
+
+  - Claude counterpart claimed by 3p-a (host-home Claude launch writes mcp-config.json into the real HOME).
+  - issues/2026-10-16-host-home-launches-and-tests-still-write-into-the-users-real-agent-homes.org (Grok/prompt dirs, not this).
+  - issues/2026-12-04-headless-gemini-launches-trust-the-whole-workspace-so-the-repositorys-gemini-hooks-and-mcp-servers-run-without-consent-security.org (different trust surface).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  In =crates/ah-agents/src/gemini.rs= tests (beside =sac_m0_prepare_launch_installs_skills_into_the_session_gemini_home=):
+  run =prepare_launch= with host-home isolation, a temp HOME and one MCP server.
+  Assert that =<HOME>/.gemini/settings.json= has no =mcpServers= entry and that the launch reports the server
+  =unsupported(no-session-private-location)=. The test fails today.
