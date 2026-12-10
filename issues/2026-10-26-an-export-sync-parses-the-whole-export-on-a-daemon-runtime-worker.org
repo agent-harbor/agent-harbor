@@ -36,3 +36,23 @@
   directory where the layout allows (Slack, Discord) instead of the whole
   export at once. SDS11's background scheduling makes this more pressing:
   it will run syncs while sessions use the daemon.
+
+* Update 2026-12-10 (the runtime-worker half fixed)
+
+  =ExportAdapter::fetch_page= now reads and parses the export on tokio's
+  blocking pool (=tokio::task::spawn_blocking=); the parser, the path, the
+  account, the self names and the parse cache sit behind an =Arc= so the
+  task is ='static=, and a parse that panics comes back as an =io= error at
+  the seam. A sync no longer holds a daemon runtime worker while an export
+  is parsed. The regression test
+  =an_export_is_parsed_off_the_runtime_worker= in
+  =crates/ah-history-adapters/tests/export_adapters.rs= runs on a runtime of
+  one thread with a parser that waits for a task spawned beside the sync; it
+  failed before the change (the parse timed out, the task never ran) and
+  passes after it.
+
+  Still open: there is no bound on the bytes of one export in all (a
+  =MAX_EXPORT_BYTES= checked as files are read; its value is not decided),
+  the export is still parsed whole rather than per conversation directory,
+  and its parsed form stays in memory for the adapter's lifetime. These now
+  take a blocking-pool thread and memory, not a runtime worker.

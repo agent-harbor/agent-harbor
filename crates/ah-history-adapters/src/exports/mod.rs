@@ -205,19 +205,26 @@ pub struct ExportPosition {
 
 /// An export adapter over a parser.
 pub struct ExportAdapter<P: ExportParser> {
+    state: Arc<ExportState<P>>,
+    partition: String,
+    per_page: usize,
+}
+
+/// What reading and paging an export needs, shared with the blocking task
+/// that reads it (see [`HistoryAdapter::fetch_page`] below).
+struct ExportState<P: ExportParser> {
     parser: P,
     path: PathBuf,
     account: SyncAccount,
-    partition: String,
     self_names: Vec<String>,
-    per_page: usize,
+    /// The last parse and the fingerprint of the files it read.
     cache: Mutex<Option<(String, Arc<ParsedExport>)>>,
 }
 
 impl<P: ExportParser> std::fmt::Debug for ExportAdapter<P> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ExportAdapter")
-            .field("platform", &self.parser.platform())
+            .field("platform", &self.state.parser.platform())
             .field("partition", &self.partition)
             .finish_non_exhaustive()
     }
@@ -234,12 +241,14 @@ impl<P: ExportParser> ExportAdapter<P> {
         };
         Self {
             partition: account.partition(),
-            parser,
-            path,
-            account,
-            self_names,
+            state: Arc::new(ExportState {
+                parser,
+                path,
+                account,
+                self_names,
+                cache: Mutex::new(None),
+            }),
             per_page: CONVERSATIONS_PER_PAGE,
-            cache: Mutex::new(None),
         }
     }
 
@@ -249,6 +258,21 @@ impl<P: ExportParser> ExportAdapter<P> {
         self
     }
 
+    /// One page (see the module documentation).
+    ///
+    /// This reads and parses the export synchronously (on a cache miss);
+    /// async callers go through [`HistoryAdapter::fetch_page`], which runs it
+    /// on the blocking pool.
+    ///
+    /// # Errors
+    ///
+    /// The parser's, or a foreign position.
+    pub fn page(&self, position: Option<&str>) -> Result<AdapterPage, AdapterError> {
+        self.state.page(position, self.per_page)
+    }
+}
+
+impl<P: ExportParser> ExportState<P> {
     fn parsed(&self) -> Result<(String, Arc<ParsedExport>), AdapterError> {
         if let Ok(cache) = self.cache.lock() {
             if let Some((print, parsed)) = cache.as_ref() {
@@ -265,12 +289,7 @@ impl<P: ExportParser> ExportAdapter<P> {
         Ok((print, parsed))
     }
 
-    /// One page (see the module documentation).
-    ///
-    /// # Errors
-    ///
-    /// The parser's, or a foreign position.
-    pub fn page(&self, position: Option<&str>) -> Result<AdapterPage, AdapterError> {
+    fn page(&self, position: Option<&str>, per_page: usize) -> Result<AdapterPage, AdapterError> {
         let platform = self.parser.platform();
         let position: ExportPosition = decode_position(platform, position)?;
         let (print, parsed) = self.parsed()?;
@@ -279,7 +298,7 @@ impl<P: ExportParser> ExportAdapter<P> {
         } else {
             0
         };
-        let end = (start + self.per_page).min(parsed.conversations.len());
+        let end = (start + per_page).min(parsed.conversations.len());
         let conversations = parsed.conversations[start..end].to_vec();
         Ok(AdapterPage {
             conversations,
@@ -306,13 +325,31 @@ impl<P: ExportParser + 'static> HistoryAdapter for ExportAdapter<P> {
     }
 
     fn account(&self) -> Option<SyncAccount> {
-        Some(self.account.clone())
+        Some(self.state.account.clone())
     }
 
     async fn fetch_page(&self, position: Option<&str>) -> Result<AdapterPage, String> {
-        // Parsing reads local files synchronously; a sync runs in its own
-        // task, so this delays only that sync.
-        self.page(position).map_err(AdapterError::into_seam)
+        // Reading and parsing an export is synchronous file I/O and CPU work
+        // over up to MAX_EXPORT_FILES files of up to MAX_EXPORT_FILE_BYTES
+        // each. Run inline, it would hold the daemon runtime worker that
+        // awaits this sync (inside `POST /api/v1/history/sync`) for the
+        // whole parse and stall the daemon's other requests (SDS9's bound
+        // rule), so it runs on tokio's blocking pool, the state shared
+        // through the `Arc` so the task is `'static`.
+        // https://docs.rs/tokio/latest/tokio/task/fn.spawn_blocking.html
+        let state = Arc::clone(&self.state);
+        let per_page = self.per_page;
+        let position = position.map(str::to_owned);
+        let platform = self.state.parser.platform();
+        match tokio::task::spawn_blocking(move || state.page(position.as_deref(), per_page)).await {
+            Ok(page) => page.map_err(AdapterError::into_seam),
+            // The parse panicked, or the runtime is shutting down.
+            Err(error) => Err(AdapterError::Io {
+                platform,
+                detail: format!("the export's parse did not finish: {error}"),
+            }
+            .into_seam()),
+        }
     }
 }
 

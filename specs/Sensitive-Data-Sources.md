@@ -2405,8 +2405,8 @@ directory source a session is not granted, whatever the session is granted.
 - **An e-mail's `self` role trusts its `From` header**, which a sender can
   set to the user's address
   ([issue](../issues/2026-10-26-an-e-mail-whose-from-header-names-the-user-is-marked-as-the-user-s-own.org)).
-- **An export is parsed whole on a daemon runtime worker**, with a bound per
-  file but none per export
+- **An export has a bound per file but none per export**: it is parsed whole
+  (on the blocking pool, not a daemon runtime worker)
   ([issue](../issues/2026-10-26-an-export-sync-parses-the-whole-export-on-a-daemon-runtime-worker.org)),
   and **IMAP buffers a message whole** before its size is checked
   ([issue](../issues/2026-10-26-the-imap-adapter-reads-a-message-whole-before-it-checks-its-size.org)).

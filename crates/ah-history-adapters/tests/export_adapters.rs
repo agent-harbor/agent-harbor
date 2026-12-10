@@ -427,3 +427,64 @@ async fn a_directory_link_out_of_an_export_is_not_followed() {
         ),
     }
 }
+
+/// A parser whose `parse` blocks until a task on the caller's runtime
+/// signals it, standing for a large export whose read and parse take long.
+struct WaitingParser {
+    signal: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl ExportParser for WaitingParser {
+    fn platform(&self) -> &'static str {
+        "fixture"
+    }
+
+    fn parse(
+        &self,
+        _path: &Path,
+        _account: &ah_local_db::history::SyncAccount,
+        _self_names: &[String],
+    ) -> Result<ah_history_adapters::exports::ParsedExport, AdapterError> {
+        let signal = self.signal.lock().map_err(|_| AdapterError::Io {
+            platform: "fixture",
+            detail: "the signal lock is poisoned".to_string(),
+        })?;
+        signal.recv_timeout(std::time::Duration::from_secs(5)).map_err(|error| {
+            AdapterError::Io {
+                platform: "fixture",
+                detail: format!(
+                    "no task of the runtime ran while the export was parsed ({error}): \
+                     the parse held the runtime's worker thread"
+                ),
+            }
+        })?;
+        Ok(ah_history_adapters::exports::ParsedExport::default())
+    }
+}
+
+/// SDS9's bound rule: a sync must not stall the daemon's other requests.
+/// Reading and parsing an export runs on tokio's blocking pool, not on the
+/// runtime worker that awaits `fetch_page`: on a runtime of one thread, a
+/// task spawned beside the sync still runs while the export is parsed (the
+/// parser here waits for that task's signal, and fails after a few seconds
+/// without it).
+#[tokio::test(flavor = "current_thread")]
+async fn an_export_is_parsed_off_the_runtime_worker() {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let adapter = ExportAdapter::new(
+        WaitingParser {
+            signal: std::sync::Mutex::new(receiver),
+        },
+        dir.path().to_path_buf(),
+        "F0FIX",
+        Vec::new(),
+    );
+    let other_request = tokio::spawn(async move {
+        sender.send(()).expect("the parser waits for the signal");
+    });
+    let page = adapter.fetch_page(None).await.expect("the parse saw the other task run");
+    assert!(page.complete, "an empty export is complete");
+    assert!(page.conversations.is_empty());
+    other_request.await.expect("the other task ran");
+}
