@@ -477,9 +477,10 @@ member removed from a team, whose DEKs a Team Key rewrap keeps
 under that DEK. That payload has another digest, so no DEK wrap of the object
 opens next to it, at any version.
 
-**Writing.** A device writes format 2 only to a vault it has migrated (its
-format marker opens, below), and format 1 until then. It seals a new object, or
-new content of an object, under a fresh DEK: first the payload, then the DEK
+**Writing.** A device writes format 1 to a vault only while its format marker
+says the vault is not migrated (below), and format 2 otherwise, including while
+it fails closed. It seals a new object, or new content of an object, under a
+fresh DEK: first the payload, then the DEK
 wrap, bound to the payload's digest and to the version it writes the object at:
 the ledger's version of the object + 1, or 1 for an object the ledger has never
 held. A write that changes the version or the KEK but not the content re-wraps
@@ -520,9 +521,9 @@ under. A relabelled version, a ciphertext moved from another object or vault,
 and a tombstone replayed at a later version open under neither flag. They fail
 like any other decryption failure, and so does an object whose two blobs carry
 different `FORMAT` bytes. An object whose two blobs are both in format 1 opens,
-with the format-1 associated data, only on a device that has not migrated the
-vault; a device that has migrated it refuses the object unopened, as a format
-downgrade (below). A device installs a pulled object only once it has opened
+with the format-1 associated data, only on a device whose marker says the vault
+is not migrated, and in the migration step; every other device refuses the
+object unopened, as a format downgrade (below). A device installs a pulled object only once it has opened
 under the relay's labels, so a device whose vault is locked installs nothing,
 and pulls the object again once it is unlocked. For a refused object the
 reader installs nothing and does not raise the object's floor. It keeps its
@@ -555,10 +556,11 @@ migration step for that vault on that device. Nothing migrates a vault on
 unlock, or on sight of a format-1 object. The client offers the step once its
 user confirms that every device of the vault runs a release with format 2 (for
 a team vault, every device of every member), and until then the vault behaves
-as described under "A vault in both formats" below. The step first re-seals
-every format-1 object the device holds in `vault/objects/`, and then writes the
-vault's format marker, last. To re-seal an object it opens it with the
-format-1 associated data and checks that the payload is this object's: an
+as described under "A vault in both formats" below. The step writes the
+vault's format marker in its running state, re-seals every format-1 object the
+device holds in `vault/objects/`, and then replaces the marker with the
+completed one. To re-seal an object it opens it with the format-1 associated
+data and checks that the payload is this object's: an
 `ah-registry-credential/v1` payload names its account and agent, and the object
 id must be theirs. A payload that names another object is refused and left as
 it is. The client seals the plaintext afresh under a fresh DEK, with the same
@@ -577,56 +579,95 @@ payload's tombstone flag and a version:
   step leaves a format-1 handover object as it is, and the device that sent it
   writes it again in format 2 when it migrates.
 
-The **format marker** records that this device migrated this vault. It is a
-generic-format AEAD blob sealed under the UMK, whose associated data is
+The **format marker** records how far this device has migrated this vault. It
+is a generic-format AEAD blob sealed under the UMK, whose associated data is
 `"AH/vault/format-marker/v1" ‖ u64be(len(vault_id)) ‖ vault_id` and whose
-plaintext is the single byte `0x02`. Each device keeps its own markers, by
-vault id, in `vault/format-markers.json`, and never syncs them, so the relay
-never holds one. Whatever replaces the UMK re-seals them with the other blobs
-under it, and a revocation that re-seals the personal objects under a new vault
-id writes the marker of that vault id. With a marker that opens, a device
-writes format 2 only, and refuses every format-1 object, at rest or from the
-relay, as a **format downgrade**: it opens, re-seals and installs nothing,
-keeps what it holds, and alerts. After the step, only an adoption (below) takes
-a format-1 object over. So neither an older release on the same machine nor a
-relay that serves format-1 copies can refill `vault/objects/` with objects the
-device would certify.
+plaintext is two bytes: `0x02`, the format the vault is migrated to, then
+`0x00` while the step runs or `0x01` once it has completed. Each device keeps
+its own markers, by vault id, in `vault/format-markers.json`, and never syncs
+them, so the relay never holds one. Whatever replaces the UMK re-seals them
+with the other blobs under it, and a revocation of a migrated vault writes the
+completed marker of the new vault id before it re-seals the first object under
+it.
 
-A device fails closed. A marker that does not open under the UMK and the vault
-id (altered, copied from another vault, or sealed under a UMK the vault no
-longer has), and a missing marker while some object of the vault at rest is in
-format 2, make it treat the vault as migrated: it writes format 2, refuses
-format 1, and alerts that the marker is invalid or missing. Only a device with
-no marker and no format-2 object of the vault at rest treats the vault as not
-migrated, so deleting the marker does not bring format 1 back. The user runs
-the step again. The step is idempotent: an object already in format 2 is left
-byte-for-byte unchanged, and each ordinary open checks it, so a run that was
-interrupted re-seals, when it runs again, only what is still in format 1. The
-marker is written last, so the device fails closed until that run completes.
+The markers file is only ever replaced whole: written to a temporary file in
+`vault/`, flushed to disk, and renamed over the old file, and the directory is
+flushed after the rename. The running marker is durable before the step
+re-seals its first object, and the step writes the completed marker only once
+every object file it re-sealed and the ledger records of those objects are
+durable. A markers file that exists and does not parse, or an entry that is not
+a blob, counts as an invalid marker for every vault, never as no marker.
 
-Each run certifies the format-1 objects it finds at rest, and the client names
-them before it starts. A release without format 2 installs a pulled object
-without opening it, at the relay's labels, so a format-1 object at rest can be
-an older version or a replayed tombstone that the relay served before the step.
-The step binds it as it is, and nothing can tell.
+A device reads a vault's marker when it unlocks the vault, and the verdict
+decides what it writes and accepts:
 
-**Adopting a format-1 object from the relay.** An object that only the relay
-still holds in format 1 stays refused by every device that migrated the vault:
-no device that held it at rest migrated it before it was lost or revoked, or
-the vault was restored on a new device from recovery material. Its user can
-adopt it. The client opens the relay's copy with the format-1 associated data,
-checks it as the step does, binds it at the relay's version + 1 and pushes it.
-It asks first, naming the object and the version the relay served, because the
-relay chose both: the adopted copy can be an older version of the object or a
-replayed tombstone, which nothing in format 1 tells apart. It does not offer a
-copy below the object's version floor.
+- **Not migrated**: no marker, and no object of the vault at rest that opens in
+  format 2 under the version its file records. The device writes format 1, and
+  opens both formats.
+- **Migrating**: the running marker. The step was interrupted. The client
+  offers to resume it, and until the step completes, the device writes format 2
+  and opens a format-1 object only to re-seal it in the step.
+- **Migrated**: the completed marker. The device writes format 2 only, and
+  refuses every format-1 object, at rest or from the relay, as a **format
+  downgrade**: it opens, re-seals and installs nothing, keeps what it holds,
+  and alerts.
+- **Missing** or **invalid**: no marker while an object of the vault at rest
+  opens in format 2 under the version its file records, or a marker that does
+  not open under the UMK and the vault id (altered, copied from another vault,
+  or sealed under a UMK the vault no longer has), that holds another plaintext,
+  or that the markers file cannot yield. The device fails closed: it treats the
+  vault as migrated, refuses format-1 objects as format downgrades, and alerts
+  that the marker is missing or invalid.
+
+A `FORMAT` byte alone is no evidence. A blob that says format 2 and does not
+open is not counted, so a planted blob cannot push a device into failing closed,
+and deleting the marker does not bring format 1 back while the device holds a
+format-2 object that opens. Once the step has completed, nothing re-seals a
+format-1 object at rest unasked: not an unlock, not a sync, and not the step run
+again on a device that fails closed, which refuses every format-1 object it
+finds. Such an object was put there after the step, by an older release or from
+a relay copy that a release without format 2 installed. Only an adoption (below)
+takes one over, one object at a time, so neither an older release on the same
+machine nor a relay that serves format-1 copies can get a format-1 object
+certified. The step starts only on a vault that is not migrated, and resumes
+only on its own running marker: a device that has migrated the vault, or fails
+closed, never writes a running marker for it. Once the user of a device that
+fails closed has seen the alert and adopted or deleted each format-1 object it
+found, the client writes the completed marker again.
+
+Each run of the step certifies the format-1 objects it finds at rest, so the
+client names them before it starts and logs the user's confirmation. A release
+without format 2 installs a pulled object without opening it, at the relay's
+labels, so a format-1 object at rest can be an older version or a replayed
+tombstone that the relay served before the step. The step binds it as it is, and
+nothing can tell. A device that lost its marker and holds no format-2 object of
+the vault that opens cannot tell the vault from one never migrated, and that
+confirmation is then the only check. The step is idempotent: an object already
+in format 2 is left byte-for-byte unchanged, and each ordinary open checks it,
+so a resumed step re-seals only what is still in format 1.
+
+**Adopting a format-1 object.** A format-1 object stays refused by every
+device that has migrated the vault, or fails closed: an object that only the
+relay still holds in format 1 (no device that held it at rest migrated it
+before it was lost or revoked, or the vault was restored on a new device from
+recovery material), and an object found at rest in format 1 after the step.
+Its user can adopt it. The client opens the copy with the format-1 associated
+data, checks it as the step does, binds it at the relay's version + 1 (for a
+copy at rest, the ledger's version + 1) and pushes it. It asks first, naming
+the object and the version, and logs each confirmation, because whoever put the
+copy there chose both: the adopted copy can be an older version of the object
+or a replayed tombstone, which nothing in format 1 tells apart. It does not
+offer a copy below the object's version floor.
 
 **A vault in both formats.** Until every device of a vault has run the step:
 
 - A device with format 2 that has not migrated the vault writes format 1 and
-  opens both formats. It installs a format-2 object it pulls once the object
-  opens under the relay's labels. From then on it holds a format-2 object and
-  no marker, so it fails closed as above and asks its user to run the step.
+  opens both formats. Once the relay presents a format-2 object of the vault
+  that opens under the relay's labels, pulled or returned with a `409`, the
+  device installs and pushes nothing more for that vault and asks its user to
+  run the step. Installing the object would leave the device holding a format-2
+  object without a marker, which fails closed. After the step it syncs as a
+  migrated device.
 - A device that has migrated the vault refuses a format-1 object it receives
   from the relay, pulled or returned with a `409`, as a format downgrade. It
   does not install, migrate or overwrite it, and does not raise the object's
@@ -645,21 +686,23 @@ copy below the object's version floor.
 - The vault converges once every device runs format 2 and has run the step.
 
 > **Implementation status:** the format-2 primitives are implemented in
-> `ah-vault-crypto`: `binding::{ObjectBinding, payload_digest}` (the encodings
-> above), `envelope::{seal_object, open_object, rebind_object_dek,
-migrate_object, adopt_object}` with the refusals above
-> (`CryptoError::LegacyFormat` for a format-1 object that opens,
-> `FormatDowngrade` for one the step meets on a migrated vault, `Decryption`
-> for every other mismatch), the format marker
-> (`vault_format::{seal_format_marker, read_format_marker}`, failing closed as
-> above), and the `FORMAT` byte `0x02` (`aead::WireFormat`). ☐ Not implemented:
+> `ah-vault-crypto`: `binding::ObjectBinding` and `binding::payload_digest` (the
+> encodings above); `envelope::seal_object`, `open_object`,
+> `rebind_object_dek`, `migrate_object` and `adopt_object`, with the refusals
+> above (`CryptoError::LegacyFormat` for a format-1 object that opens,
+> `FormatDowngrade` for one that the step meets on a vault whose marker is not
+> running, `Decryption` for every other mismatch); the format marker
+> (`vault_format::seal_format_marker` and `read_format_marker`, with the
+> verdicts above, given the markers file's entry as `MarkerRecord` and the
+> objects at rest as `ObjectAtRest`); and the `FORMAT` byte `0x02`
+> (`aead::WireFormat`). ☐ Not implemented:
 > [vault objects are still sealed, synced and opened in format 1](../issues/2026-12-10-vault-objects-are-sealed-and-synced-without-the-format-2-object-binding.org).
 > That covers `SealedObject` and `SharedObject` in `ah-vault`, the version
-> recorded in the object file, the vault id, the format markers, the migration
+> recorded in the object file, the vault id, the markers file, the migration
 > step and adoption; in the sync client the re-binding after a `409`,
-> installing a pulled object only once it opens, and the refusal of format-1
-> objects; and the readers of relay objects in `ah-cli` (`overlay_relay`,
-> `fetch_vault_copy`).
+> installing a pulled object only once it opens, the pause of a device that has
+> not migrated, and the refusal of format-1 objects; and the readers of relay
+> objects in `ah-cli` (`overlay_relay`, `fetch_vault_copy`).
 
 ### Unlock Paths
 

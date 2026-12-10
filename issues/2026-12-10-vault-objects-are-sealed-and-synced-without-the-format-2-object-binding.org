@@ -39,16 +39,21 @@
 
   - The format markers, in =ah-vault=: =vault/format-markers.json=, one
     =vault_format::seal_format_marker= blob per vault id, sealed under the UMK,
-    never synced, re-sealed whenever the UMK changes. On unlock the vault
-    reads each with =vault_format::read_format_marker=, passing whether any
-    object of that vault at rest is in format 2. Its
+    never synced, re-sealed whenever the UMK changes. The file is replaced
+    whole (temporary file, fsync, rename, fsync of =vault/=). On unlock the
+    vault reads each with =vault_format::read_format_marker=, giving the
+    file's entry as a =MarkerRecord= (=Unreadable= when the file exists and
+    does not parse, or the entry is not a blob, never =Absent=) and the
+    vault's objects at rest as =ObjectAtRest= values with the version each
+    file records; only objects that open in format 2 count as evidence. Its
     =MarkerVerdict::vault_format()= decides what the device writes and
-    accepts, and the fail-closed verdicts (=Missing=, =Invalid=,
-    =MarkerVerdict::is_alert=) are reported to the user.
-  - =SealedObject= and =SharedObject= written in format 2 (=version: 2=) on a
-    vault the device migrated, with =envelope::seal_object= bound to (vault id,
-    object id, version, tombstone flag), and in format 1 on a vault it has not
-    migrated. The version is the one the object is written at, so it is worked
+    accepts, =Migrating= offers to resume the step, and the fail-closed
+    verdicts (=Missing=, =Invalid=, =MarkerVerdict::is_alert=) are reported
+    to the user.
+  - =SealedObject= and =SharedObject= written in format 1 only when the
+    marker verdict is =NotMigrated=, and otherwise in format 2 (=version: 2=)
+    with =envelope::seal_object= bound to (vault id, object id, version,
+    tombstone flag). The version is the one the object is written at, so it is worked
     out before sealing. Today =seal_personal_object= seals first and
     =SyncState::record_write= assigns the version afterwards.
   - The object file records the version its blobs are bound to, and is written
@@ -68,9 +73,11 @@
     a negative =i64=); for an object at rest, the version its file records;
     live first, then tombstone; refusing a payload whose =tombstone= field
     differs from the flag it opened under.
-  - On a migrated vault, a format-1 object, at rest or from the relay, is
-    refused as a format downgrade and alerted. It is not opened, re-sealed,
-    installed, overwritten or pushed, and its floor is not raised.
+  - On a vault whose marker verdict is anything but =NotMigrated=, a format-1
+    object, at rest or from the relay, is refused as a format downgrade and
+    alerted. It is not opened, re-sealed, installed, overwritten or pushed,
+    and its floor is not raised; only the running step re-seals the format-1
+    objects at rest.
   - =envelope::rebind_object_dek=, which now takes the payload blob whose
     digest the DEK wrap binds, wherever the version or the KEK changes without
     new content: =SharedObject::rewrap_dek= and the sync client's =409=
@@ -81,7 +88,8 @@
     spec's revocation re-encrypts every personal object under a fresh DEK and
     replaces the identity keypairs, and with them the vault id. In format 2 it
     seals each object afresh (=seal_object=, the new vault id, the next
-    version) and writes the marker of the new vault id; =rebind_object_dek=
+    version) and first writes the completed marker of the new vault id;
+    =rebind_object_dek=
     refuses a change of vault id. The objects the revoking device does not
     re-encrypt (objects bound at version 0 that another device holds,
     handover objects addressed to another device) are sealed again by the
@@ -90,22 +98,34 @@
     relay's labels (a locked vault installs nothing), records only the version
     it bound, and on a migrated vault refuses a format-1 object from the
     relay, pulled or returned with a =409=, without installing, overwriting or
-    raising its floor.
+    raising its floor. On a vault it has not migrated, once the relay presents
+    a format-2 object that opens under its labels, it installs and pushes
+    nothing more for that vault and asks its user to run the step.
   - The migration step: an explicit command per vault, offered once the user
     confirms that every device of the vault runs format 2, never run on
-    unlock. It names the format-1 objects at rest before it starts, re-seals
-    each with =envelope::migrate_object= (passing the marker verdict; on a
-    migrated vault it refuses with =CryptoError::FormatDowngrade= without
-    opening the object), and writes the marker last. Its =binding_for= closure
+    unlock. It names the format-1 objects at rest before it starts and logs
+    the user's confirmation, makes the running marker
+    (=MigrationStep::Running=) durable, which =seal_format_marker= gives only
+    for the verdict =NotMigrated= (or =Migrating=, to resume), so a device
+    that has migrated or fails closed never starts the step again, re-seals
+    each format-1
+    object with =envelope::migrate_object= under the =Migrating= verdict (every
+    other verdict refuses: =NotMigrated= with =InvalidParameter=, the others
+    with =CryptoError::FormatDowngrade=, without opening the object), makes the
+    re-sealed files and their ledger records durable, and then writes the
+    completed marker (=MigrationStep::Complete=). Its =binding_for= closure
     checks that the payload names this object (account and agent for an
     =ah-registry-credential/v1= payload) and returns an error otherwise. It
     binds a ledger object at the ledger version + 1 and records the write,
     binds an object the ledger does not hold (session credential, payment
     method) at version 0 and leaves it out of the ledger, and leaves format-1
     handover objects to the device that sent them.
-  - Adoption of a format-1 object that only the relay holds
-    (=envelope::adopt_object=), on the user's explicit confirmation, at the
-    relay's version + 1, never below the floor.
+  - Adoption (=envelope::adopt_object=) of a format-1 object that only the
+    relay holds, at the relay's version + 1, or that a migrated or fail-closed
+    device finds at rest, at the ledger's version + 1: one object at a time,
+    on the user's confirmation naming it, which the client logs, never below
+    the floor. A fail-closed device writes the completed marker again once
+    its user has seen the alert and adopted or deleted each such object.
   - Handover objects: the inner object, sealed under the UMK, carries the
     binding; the outer layer to one device's X25519 key stays generic.
     Projection envelopes bind their inner object at version 0.
@@ -161,10 +181,12 @@
      tries live, then tombstone) or travels in clear and is only
      authenticated.
 
-  Decided by the landing review (fleet-review-1, 2026-12-10): a device starts
-  writing format 2 only after an explicit per-vault migration step and records
-  it in a format marker sealed under the UMK, failing closed when the marker
-  is missing or does not open; and the DEK wrap binds the SHA-256 of the
+  Proposed by the landing review (fleet-review-1, 2026-12-10) and adopted in
+  this branch; for the operator to confirm: a device starts writing format 2
+  only after an explicit per-vault migration step and records it in a format
+  marker sealed under the UMK, failing closed when the marker is missing or
+  does not open, and refusing format-1 objects at rest after the step unless
+  its user adopts them one by one; and the DEK wrap binds the SHA-256 of the
   payload blob, so a party that knows a DEK cannot make another payload open
   under the object's wrap.
 
