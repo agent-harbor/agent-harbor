@@ -20,6 +20,8 @@ Classes: OK (as specified) · DIFFERS · MISSING · UNSPECIFIED · CONTRADICTS.
 | Multi-OS-Testing.md (+ Multi-OS-Domain.schema.json) | 406 | done (connectivity stages partly) | 2 | 1 (existing) | 1 | 1 | 3 |
 | Mock-Server-Design.md | 573 | done | 1 | 1 | 1 | 0 | 2 |
 | Multi-Participant-Sessions.md | 520 | done | 3 | 0 | 0 | 0 | 3 |
+| Modular-Nix-Configuration-Guidelines.md | 501 | done (style guide; tree conforms) | 0 | 0 | 0 | 0 | 0 |
+| Milestones-Files.md (= ah-lib/specs/Milestones-Files.md, a symlink) | 1473 | done | 8 | 2 | 7 | 4 | 14 |
 
 ## Findings
 
@@ -90,6 +92,57 @@ Classes: OK (as specified) · DIFFERS · MISSING · UNSPECIFIED · CONTRADICTS.
   `issues/2026-12-10-attribution-headers-name-the-participant-kind-never-the-persons-resolved-org-role.org`.
 - Could not locate: the tenant policy "frame even invited collaborators untrusted" (no
   config key found; medium confidence that it is MISSING; not filed).
+
+### Milestones-Files.md
+
+About 40 requirements are OK: the inline, split-directory and wiki layouts; most schema rules;
+the `ah milestone check|complete` gates 2–4; the verification fields; and the Rust range
+selector. Sub-agent report (Opus 5.5): 66 requirements examined.
+
+- DIFFERS (high): with no selector, `ah implement` dispatches `blocked`/`superseded` milestones and
+  ignores `:depends_on:`; M45 wrongly says it gates →
+  `issues/2026-12-10-ah-implement-with-no-selector-dispatches-blocked-and-superseded-milestones-and-ignores-depends-on.org`
+- DIFFERS (medium): the TS `M3-M5` range expands numerically →
+  `issues/2026-12-10-ah-implement-m3-m5-range-expands-numerically-instead-of-slicing-the-extracted-order.org`
+- DIFFERS (medium): the Rust parser ignores tables directly under `* Milestone Groups` →
+  `issues/2026-12-10-the-rust-milestone-parser-ignores-milestone-tables-placed-directly-under-milestone-groups.org`
+- DIFFERS (medium): the detail pages `ah milestone create` writes fail `document.properties` →
+  `issues/2026-12-10-every-detail-page-scaffolded-by-ah-milestone-create-fails-ah-lint.org`
+- DIFFERS (medium): completion gate 1 lints only the wiki root →
+  `issues/2026-12-10-the-milestone-completion-gate-lints-only-the-wiki-root-never-the-detail-page-of-the-milestone-it-closes.org`
+- CONTRADICTS (low): `:executive_summary:`/`:depends_on:` are marked Required but nothing requires them →
+  `issues/2026-12-10-milestones-files-marks-executive-summary-and-depends-on-required-but-no-rule-requires-them.org`
+- CONTRADICTS + DIFFERS (low): `delivered` passes the lint but fails the gate →
+  `issues/2026-12-10-verification-status-delivered-passes-ah-lint-but-the-completion-gate-treats-it-as-not-passing.org`
+- CONTRADICTS (low): the `#+PROPERTY:` scope is "anywhere" in one place and "the preamble" in another →
+  `issues/2026-12-10-the-property-line-prohibition-is-enforced-only-before-the-first-heading.org`
+- CONTRADICTS (low): three ID grammars →
+  `issues/2026-12-10-the-milestone-id-grammar-differs-between-milestones-files-prose-the-lint-schema-and-the-parsers.org`
+- MISSING (medium): no rejection of duplicate index IDs, an unknown `:current_milestone:` or
+  multi-milestone pages →
+  `issues/2026-12-10-plan-extraction-accepts-a-duplicate-index-id-an-unknown-current-milestone-and-a-detail-page-with-several-milestones.org`
+- DIFFERS (low): `:last_updated:` is shape-only →
+  `issues/2026-12-10-milestone-last-updated-is-checked-only-for-shape-so-2026-02-30-lints-clean.org`
+- MISSING (low): no test-name prefix check →
+  `issues/2026-12-10-the-verification-test-name-prefix-convention-is-never-checked.org`
+- DIFFERS (low): a malformed overlay schema fails late →
+  `issues/2026-12-10-a-malformed-milestones-schema-overlay-does-not-fail-ah-lint-before-files-are-judged.org`
+- DIFFERS (low): the TS oq error omits `oqPath` →
+  `issues/2026-12-10-the-typescript-oq-not-found-error-does-not-name-the-oqpath-option.org`
+- Claimed by cli-b, not filed: the wiki root status goes stale after `complete` (#47). Addendum
+  for its owner: the TS loop's `markStarted` (`ah-lib/loops/milestone-execution.ts`) writes
+  `in_progress` to the root stub only, so the mismatch also appears in the opposite direction
+  at the start of every `ah implement` run. Also claimed by cli-b: `--no-wiki` help (#49),
+  `ah lint --fix` ignored (#29), the Linter Output example (#55).
+- Already recorded: an approval outlives later commits (2026-11-29); `--run-tests` runs nothing
+  (2026-11-29); the native planning strategy skips the gate (2026-11-29).
+- UNSPECIFIED: `ah milestone announce`; the `ah lint --status-gate` output format; `ah lint
+  --format json`; the prohibited-section message cites a non-existent `Status-Files.md`;
+  `create` writes `:status: active` into `* Document` and `:complexity: medium` into detail
+  pages; `.justfile` and JS `suite`/`bench` are accepted; the Rust default selection admits a
+  `pending` status.
+- Could not check: whether packaged runtimes ship `oq` (needs builds); `:requires:` placement
+  (belongs to other specs).
 
 ## Could not check
 

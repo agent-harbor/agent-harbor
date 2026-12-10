@@ -1,0 +1,50 @@
+#+TITLE: =ah implement M3-M5= expands the range numerically instead of slicing the extracted order
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
+  :area: =packages/workflow-sdk/src/milestones.ts= (=expandMilestoneSelector=, =selectMilestones=); =crates/ah-cli/src/implement.rs= (=select_milestones=)
+  :severity: medium
+  :END:
+
+* Observed
+
+  #+begin_example
+  const range = /^([A-Za-z]*)(\d+)\s*-\s*([A-Za-z]*)(\d+)$/.exec(part);
+  ...
+  for (let n = Math.min(from, to); n <= Math.max(from, to); n++) wanted.add(`${prefix}${n}`.toLowerCase());
+  #+end_example
+
+  The TS selector turns =M3-M5= into the synthesized IDs =M3=, =M4=,
+  =M5=. As a result:
+  - in a plan ordered =M3, M3B, M4, M5=, =M3B= is skipped;
+  - in a plan with =M3= and =M5= but no =M4=, the run fails with
+    =No such milestone(s) in the plan: m4=;
+  - =M8B-M17B= and =F.1-F.3= are not recognised as ranges;
+  - a reversed range (=M5-M3=) is silently accepted.
+
+  The Rust =select_milestones= slices by position in the extracted
+  list, as the spec says. So the two implementations disagree, which
+  =ah-lib/loops/milestone-execution.ts= says the shared selector
+  exists to prevent. The Rust side, though, splits at the first =-=,
+  so an ID such as =IP-M1= is misread as a range there.
+
+* Expected
+
+  [[file:../specs/Milestones-Files.md][Milestones-Files.md]] §"Ordered Milestone Extraction":
+  "=ah implement M3-M5= selects the contiguous extracted entries from
+  ID =M3= through ID =M5=, inclusive. Both endpoints must be present."
+
+* Evidence
+
+  Read from source at 18049258. Reproduction: a plan with M3, M3B, M4
+  and M5. =ah implement --dry-run --agent claude <plan> M3-M5= leaves
+  out M3B. Delete M4 and the run errors instead of selecting M3, M3B
+  and M5.
+
+* Suggested direction
+
+  Resolve both endpoints against the extracted list and take the
+  slice between them, in TS and Rust alike. Recognise a range only
+  when both halves are known IDs, so that =IP-M1= is not split.

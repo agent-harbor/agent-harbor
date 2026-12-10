@@ -1,0 +1,34 @@
+#+TITLE: The verification test-name prefix convention is never checked, though Milestones-Files.md says the rule "applies always"
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
+  :area: =crates/ah-cli/src/lint/rules.rs= (=check_verification_entry=); =ah-lib/specs/milestones-file.schema.toml= (=verification.entry=)
+  :severity: low
+  :END:
+
+* Observed
+
+  Neither =check_verification_entry= nor the schema's
+  =verification.entry= checks the test-name prefix.
+  =test_name: check_the_thing= in a =.rs= file lints clean, with and
+  without =--check-tests=.
+
+* Expected
+
+  [[file:../specs/Milestones-Files.md][Milestones-Files.md]] §"Structure Validation": "rules 3–5 apply
+  always", and rule 4 is "Test names follow naming conventions
+  (prefixes)". The prefixes (=test_=, =e2e_=, =smoke_=, =verify_=,
+  =just=) are listed in §"Test naming", with exemptions for TS, C# and
+  shell pointers.
+
+* Evidence
+
+  Read from source at 18049258. Reproduction: an entry
+  =test_name: foo= with =file: x.rs=. No diagnostic is reported.
+
+* Suggested direction
+
+  Because of the per-language exemptions, a warning is probably the
+  intended form. Alternatively, drop rule 4 from the "always" set.

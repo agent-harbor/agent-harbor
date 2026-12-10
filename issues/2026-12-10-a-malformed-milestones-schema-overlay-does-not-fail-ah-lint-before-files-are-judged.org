@@ -1,0 +1,36 @@
+#+TITLE: A malformed milestones schema overlay does not fail =ah lint= before files are judged
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
+  :area: =crates/ah-cli/src/lint.rs= (=milestones_schema()=, the per-file loop, =--status-gate=)
+  :severity: low
+  :END:
+
+* Observed
+
+  The schema is loaded lazily, when the first milestone-family file is
+  reached. Files are linted and printed one by one in sorted order, so
+  in a bare =ah lint= the =issues/…= files (which sort before
+  =milestones/…=) and Manager Journal entries are judged and printed
+  before the schema error aborts the run. =ah lint --status-gate=
+  never loads the schema, so it passes or fails without noticing that
+  the overlay is malformed.
+
+* Expected
+
+  [[file:../specs/Milestones-Files.md][Milestones-Files.md]] §"Schema": "A malformed overlay schema is a
+  configuration error that fails =ah lint= before any file is judged."
+
+* Evidence
+
+  Read from source at 18049258 (medium confidence on the ordering).
+  Reproduction: =--ah-lib-overlay= pointing at a syntactically broken
+  =specs/milestones-file.schema.toml=, in a tree that also has
+  =issues/*.org=. The issue results print before the error.
+
+* Suggested direction
+
+  Load and compile the schema up front whenever the file set contains
+  any milestone-family file, and for =--status-gate=.

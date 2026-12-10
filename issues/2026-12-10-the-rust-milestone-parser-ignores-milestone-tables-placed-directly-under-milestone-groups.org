@@ -1,0 +1,50 @@
+#+TITLE: The Rust milestone parser ignores milestone tables placed directly under =* Milestone Groups=
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
+  :area: =crates/ah-cli/src/milestone.rs= (=milestone_group_tables=, =parse_milestone_groups_from_file=, =resolve_milestone_detail_page=)
+  :severity: medium
+  :END:
+
+* Observed
+
+  #+begin_example
+  fn milestone_group_tables(groups: &Headline) -> Vec<OrgTable> {
+      let mut tables = Vec::new();
+      for group in groups.headlines() {        // direct child headlines only
+          tables.extend(headline_tables(&group));
+      }
+      tables
+  }
+  #+end_example
+
+  Only tables under the child headings are read. A table in the
+  section body of =* Milestone Groups= is never read, so the group
+  parse finds no references. It then falls through to the inline
+  parser, which finds no milestones either. =ah milestone list=
+  prints "No milestones found", =ah implement= bails with "No
+  milestones found in …", and =ah milestone complete= cannot locate
+  the milestone.
+
+  The TypeScript parser (=js-libs/milestones-file/src/parser.ts=,
+  =[...section.tables, ...section.children.flatMap(sectionTables)]=)
+  reads section-level tables, so the two readers disagree on the same
+  file. The only Rust test puts every table under a subheading.
+
+* Expected
+
+  [[file:../specs/Milestones-Files.md][Milestones-Files.md]] §"Wiki plans": a root may have "A
+  =* Milestone Groups= section with one or more milestone tables under
+  the section itself or under group subheadings". Extraction:
+  "Otherwise use all milestone tables under =* Milestone Groups=".
+
+* Evidence
+
+  Read from source at 18049258. Reproduction: a root with
+  =* Document=, =* Introduction=, then =* Milestone Groups= followed
+  directly by =| Milestone | Page |= rows pointing at valid detail
+  pages. =ah milestone list <root>= reports no milestones. Test idea:
+  clone =parser_resolves_wiki_group_tables_in_order= with the table
+  moved above the first =**= heading.
