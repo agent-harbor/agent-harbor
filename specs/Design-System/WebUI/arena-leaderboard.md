@@ -280,6 +280,10 @@ Sizes 900, 1280, 1600, 1920 (height 1000); themes dark and light.
 | `pages-leaderboard--chat-leaderboard`                 | 1280                  |                             |
 | `pages-leaderboard--deep-thinking-leaderboard`        | 1280                  |                             |
 | `pages-leaderboard--empty-leaderboard`                | 1280                  |                             |
+| `pages-leaderboard--loading`                          | 1280                  | skeleton rows               |
+| `pages-leaderboard--error`                            | 1280                  | banner with Retry, no empty |
+| `pages-leaderboard--sorted-by-win-rate`               | 1280                  | `aria-sort`; ranks kept     |
+| `pages-leaderboard--research-leaderboard`             | 1280                  |                             |
 | `common-modelsdropdown--arena-mode`                   | 1280                  | picker in context           |
 | `common-modelsdropdown--compact-arena`                | 1280                  |                             |
 | `components-drafttaskcardview--arena-mode`            | 1280                  | the badge on the draft card |
@@ -293,11 +297,6 @@ Story work needed (capture-tooling agent):
   `pages-arena--long-answers`, battle states of the page ViewModel;
   `common-modelsdropdown--arena-mode` opens the list in its play, in the
   `popups` group.)
-- `pages-leaderboard--loading` and `--error`: the leaderboard page has no
-  loading or error state yet (its ViewModel shows the last data, or none),
-  so a stand-in option has nothing to show; they wait on those states.
-- `pages-leaderboard--sorted-by-win-rate` and `--research-leaderboard`: the
-  table has no sort control and the categories no Research tab yet.
 
 ### `secondary-pages`
 
