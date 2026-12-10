@@ -13,8 +13,8 @@ checked against the code again before filing.
 | Repository | Ref | SHA | Use |
 |---|---|---|---|
 | agent-harbor/agent-harbor | `origin/agents` at start | `e6e2e741a2737f44754b779569f06912d4ad78c5` (`@e6e2e741a2`) | specs and code; every citation |
-| agent-harbor/agent-harbor | `origin/agents` at de-dup | `70a2eb2caeb7b07efe89ff055d4f3b8b52e77ac0` | `issues/` search only |
-| agent-harbor/agent-harbor | `origin/audit/ah-top-4b-1210`, `origin/audit/ah-top-6a-1210`, `origin/audit/ah-top-6b-1210` | branch tips at de-dup | `issues/` search only |
+| agent-harbor/agent-harbor | `origin/agents` at de-dup | `70a2eb2caeb7b07efe89ff055d4f3b8b52e77ac0`, then `3f2dea326cbfd3d554757886b72cf00d32616b91` before the last push | `issues/` search only |
+| agent-harbor/agent-harbor | `origin/audit/ah-top-4a-1210`, `origin/audit/ah-top-4b-1210`, `origin/audit/ah-top-6a-1210`, `origin/audit/ah-top-6b-1210` | branch tips at de-dup | `issues/` search only |
 
 Every `path:line` below is at `@e6e2e741a2` unless stated otherwise.
 
