@@ -105,22 +105,79 @@
   :END:
 
 *** Deliverables
-    - [ ] A checked-in metric per adapter: non-test LOC, count of core-call sites, count of adapter-side *decision* sites (branches on path class, error class, or existence), and count of sites that discard or swallow a core result
-    - [ ] A test that FAILS when any adapter's swallow-count is above its recorded baseline, so a new `let _ = af_*(...)` cannot land silently. This is the single highest-leverage deliverable in the initiative: M0's defects were all swallows, and four survived the campaign that was supposed to remove them
-    - [ ] Record the 2026-07-30 baselines: FUSE 4948 LOC / 109 core-call sites / 11 decision sites; WinFsp ~2278 / 40 / 109; FSKit 2680 Swift + 4665 FFI-and-bridge / 79
-    - [ ] Document the counting method so the numbers are reproducible rather than anecdotal
+    - [X] A checked-in metric per adapter: non-test LOC, count of core-call sites, count of adapter-side *decision* sites (branches on path class, error class, or existence), and count of sites that discard or swallow a core result — =crates/agentharborfs-core/tests/adapter_thinness/baseline.toml=, per adapter and per part (FSKit: the Swift/C extension, =agentharborfs-ffi=, =agentharborfs-fskit-*=)
+    - [X] A test that FAILS when any adapter's swallow-count is above its recorded baseline, so a new `let _ = af_*(...)` cannot land silently. This is the single highest-leverage deliverable in the initiative: M0's defects were all swallows, and four survived the campaign that was supposed to remove them — `adapter_swallow_count_does_not_regress`
+    - [X] Record the 2026-07-30 baselines: FUSE 4948 LOC / 109 core-call sites / 11 decision sites; WinFsp ~2278 / 40 / 109; FSKit 2680 Swift + 4665 FFI-and-bridge / 79 — recorded as the audit reported them in the harness's README, beside the documented method applied to the audit's tree (=2345789a73=) and today's measurement, which is the enforced baseline (the 2026-07-30 numbers have drifted, and their method was not recorded)
+    - [X] Document the counting method so the numbers are reproducible rather than anecdotal — =crates/agentharborfs-core/tests/adapter_thinness/README.md=
 
 *** Verification
     - test_name: adapter_swallow_count_does_not_regress
-      file: TBD (suggest crates/agentharborfs-core/tests/ or a cargo-test-catalog check)
+      file: crates/agentharborfs-core/tests/adapter_thinness/main.rs
       description: Parses each adapter for discarded core results and compares against the recorded baseline; fails on increase.
-      status: pending
+      status: passing 2026-12-10 at 8a130e97f2 (timeout 3000 cargo test -p agentharborfs-core --locked adapter_swallow_count: exit 0; fuse 23, winfsp 6, fskit 17 = baseline)
+      negative_control: Unmodified copy of the adapter tree under AH_ADAPTER_THINNESS_ROOT passes (exit 0) at 8a130e97f2.
+      falsifying_mutation: `let _ = af_fs_destroy(self.handle);` planted in a temporary copy of crates/agentharborfs-fskit-bridge/src/lib.rs fails it (exit 101, "fskit: 18 swallow sites, baseline 17", the planted line listed) at 8a130e97f2.
+    - test_name: planted_swallow_is_caught_in_a_copy_of_the_adapter
+      file: crates/agentharborfs-core/tests/adapter_thinness/main.rs
+      description: The control as a test: a `let _ = af_close(..)` planted in a temporary copy of the FSKit Swift volume raises FSKit's count by exactly one and no other adapter's, and the regression comparison rejects it.
+      status: passing 2026-12-10 at 8a130e97f2
+    - test_name: adapter_swallow_baseline_is_current
+      file: crates/agentharborfs-core/tests/adapter_thinness/main.rs
+      description: The other half of the ratchet: fails when an adapter's swallow count is below its baseline, so the change that removes a swallow lowers the baseline with it.
+      status: passing 2026-12-10 at 8a130e97f2
+    - test_name: cargo test -p agentharborfs-core --locked --test adapter_thinness
+      description: The whole harness, including one fixture per counting rule and every_adapter_part_is_found_and_measured (a moved adapter directory cannot measure 0 and pass); 16 tests.
+      status: passing 2026-12-10 at 8a130e97f2
 
 *** Implementation Details
     Counting must include the Swift adapter, which `cargo test` cannot
     reach — that gap is why the FSKit swallows were invisible. A small
     script over the Swift source, invoked from a Rust test, is
     sufficient; perfection in parsing is not required, monotonicity is.
+
+    DONE 2026-12-10 (cloud driver, branch =claude/adapter-thinning-m1=).
+    The analyzer is Rust inside the test binary rather than a script, so
+    the test needs no interpreter on any CI host: a lexer for Rust, Swift
+    and C (comments, string literals, bracket nesting, Rust test items)
+    and the counting rules in the README. A Rust core call is an `FsCore`
+    method on a `core` receiver, with the method list read from `impl
+    FsCore` in =vfs.rs= on every run; an FFI core call is any `af_*` call.
+    A swallow is one of ten rules (discard, `.ok()`, `.unwrap_or*`, `if
+    let Ok` without `else`, an `Err` branch that neither exits nor uses
+    the error, an unused FFI status in Rust/Swift/C, and a Swift status
+    whose failure branch is only logged); the regression test's log lists
+    every site with its rule.
+
+    Today's baseline (2026-12-10, =c8c26f326c95=): FUSE 5750 non-test
+    lines (4463 code) / 119 core calls / 180 decisions / 23 swallows;
+    WinFsp 8052 (4654) / 82 / 104 / 6; FSKit 8327 (6456) / 194 / 100 / 17,
+    of which the Swift/C extension is 3095 (2290) / 71 / 26 / 11. The same
+    method on the audit's tree (=2345789a73=): FUSE 24 swallows, WinFsp 3,
+    FSKit 14. WinFsp has grown from 3036 to 8052 non-test lines since.
+
+    Validation: on M0's =e2f5a4283= and its parent FSKit's count goes
+    18 -> 13, and the five sites that disappear are exactly the five that
+    commit fixed (createItem's and createSymbolicLink's `af_resolve_id`,
+    enumerateDirectory's logged-and-ignored `af_resolve_id`,
+    getRegisteredPid's `af_register_process`, setXattr's
+    `af_control_request`).
+
+    For M2-M7: a change that removes a swallow lowers `swallow_sites` in
+    =baseline.toml= in the same commit (`adapter_swallow_baseline_is_current`
+    fails otherwise); a milestone that records its result refreshes the
+    whole file from =target/tmp/adapter-thinness/current-baseline.toml=.
+
+*** Key Source Files
+    - =crates/agentharborfs-core/tests/adapter_thinness/main.rs=
+    - =crates/agentharborfs-core/tests/adapter_thinness/measure.rs=
+    - =crates/agentharborfs-core/tests/adapter_thinness/baseline.toml=
+    - =crates/agentharborfs-core/tests/adapter_thinness/README.md=
+
+*** Outstanding Tasks
+    - [ ] Decision for the owner: the milestone asks only for a failure on an increase. The harness also fails on a DECREASE (`adapter_swallow_baseline_is_current`), so a removed swallow's slot cannot be re-filled silently later. Keep the two-sided ratchet, or drop that test?
+    - [ ] Decision for the owner: the audit's definition of a decision site was not recorded, and the one documented here (a branch naming a path class, an error class or an existence test, by identifier) counts far more than the audit did (FUSE 180 vs 11). Accept it as the reference definition for M2-M7, or narrow it?
+    - [ ] Decision for the owner: the "thin adapter" contract and this metric live only in this milestones file and the harness README. Should specs/AgentHarborFS/AgentHarborFS.md state the contract (what an adapter may and may not own) and name the metric? That is a spec change needing approval; none was made here.
+    - [ ] Not run in the cloud VM: the pre-commit hook set (prek: cspell, markdownlint, taplo, milestone-lint, clippy-workspace) and the full adapter builds; run them at landing.
 
 ** M2: WinFsp adapter — delete the second implementation (WINDOWS)
   :PROPERTIES:
