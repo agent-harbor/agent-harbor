@@ -1094,7 +1094,7 @@ session they are given, else `AH_SESSION_ID`, and with neither refuse before cal
 server.
 
 ☐ Two requests are raised by the server itself rather than sent to this endpoint
-(proposed, ah-manager-questions q6):
+(ah-manager-questions q6):
 
 - A request mirrored from a task handed off to another server names the session that
   handed the task off. The agent that asked runs on the other server; here the hand-off
@@ -1103,11 +1103,14 @@ server.
   session, because whoever starts a wait may run in none (a workflow node, an `ah exec`
   script). So may any other request the server raises outside a session.
 
+_Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)._
+
 ☐ A request that names no session is still an inbox item (operator, 2026-12-04, q6:
 "They need to reach the inbox"). It is listed and answered like any other, and opens on
 its task's page. There the parts that need a session (the agent activity feed, the
 instructions composer, the terminal) are empty or absent, and the request's form works
 as usual ([Inbox-Prioritization.md → How the server serves it](Inbox-Prioritization.md#how-the-server-serves-it)).
+_Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)._
 
 ### 2. Upload content files (optional, remote agents)
 

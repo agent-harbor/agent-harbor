@@ -1257,6 +1257,7 @@ opened feedback request/question item."
   goes; when the task then starts a session, the page shows that session as
   usual. Until then, Next in inbox moves on. The page is the task's own URL;
   it needs no session id.
+  _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)._
 - **Rich agent-written content.** The form renders the request as
   [Agent-Feedback.md](Agent-Feedback.md) specifies: its type and options, and
   the agent-prepared HTML, images and videos from the request's content
@@ -1280,6 +1281,7 @@ opened feedback request/question item."
   request opens its row and pages the strip to it; ☐ a component test that a
   task with no session renders the rows and the open form, the empty feed's
   line, and no card, terminal, pill or glyphs.
+  _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)._
 - ✓ Amended (operator, 2026-11-19, later; built):
   - **Wording from the user's side.** "The "FEEDBACK" label feels a bit
     strange to me. We describe the feature as "feedback requests", but this is

@@ -611,6 +611,7 @@ in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inb
   default priority, as it has no session whose priority it could take. **Next** opens it
   on its task's page, where the parts that need a session (the activity feed, the
   instructions composer, the terminal) are empty or absent and its form works as usual.
+  _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)._
   ☐ An item the Manager owns while its reframed question is open is not listed; the
   reframed question takes its place, with its priority and entry time
   ([Manager-Agent.md → A sub-agent's question](Manager-Agent.md#a-sub-agents-question-answer-reframe-or-pass-on-fm-areq55)).
@@ -736,6 +737,7 @@ Alt+[ key, listed in the shortcut help
   ([Agent-Feedback.md](Agent-Feedback.md)) is shown
   ([TDP-AREQ22](WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column));
   ☐ or, for a request that names no session (q6), its task's page the same way.
+  _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)._
 - **Prev** walks back through the items visited in this inbox session, as before.
 
 The notifications icon keeps its counter and the two urgency levels. Answering an

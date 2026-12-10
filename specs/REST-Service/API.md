@@ -2967,6 +2967,7 @@ no session (q6, operator 2026-12-04) has no `session`; it carries `taskId` and
 the task's title instead, its id is `feedback:<requestId>`, and its task is
 scoped as on `GET /api/v1/tasks`
 ([Inbox-Prioritization.md → How the server serves it](../Inbox-Prioritization.md#how-the-server-serves-it)).
+_Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)._
 
 ```json
 {

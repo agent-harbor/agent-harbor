@@ -2946,6 +2946,7 @@
     "serviceaccounts",
     "sess",
     "SESSEND",
+    "sessionless",
     "setattr",
     "setattrlist",
     "setattrs",
