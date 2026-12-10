@@ -286,8 +286,9 @@ export interface FeedOptions {
    */
   self?: { id?: string; name?: string };
   /**
-   * The session owner's account id: a human participant of the session
-   * besides the account ids of its user inputs (FST-1). Absent: unknown.
+   * The session owner's account id: a human participant in addition to the
+   * account ids of the session's user inputs (FST-1). Read only with
+   * `self.id`, since without it the owner may be the viewer. Absent: unknown.
    */
   owner?: string;
   /** Strip this prefix from paths; detected from the events when absent. */
@@ -1041,19 +1042,26 @@ function subagentModels(events: readonly AnyEvent[]): Map<string, string> {
 }
 
 /**
- * The session's human participants other than the viewer (FST-1): the owner
- * and the account ids of its user inputs, the viewer's own left out.
+ * Whether the session has a human participant other than the viewer (FST-1):
+ * the owner (only against a known viewer, since without the viewer's id the
+ * owner may be the viewer), the account id of a user input that is not a
+ * sub-agent's prompt, or the participant a resume or a completion names.
  */
 function otherHumansTookPart(
   events: readonly AnyEvent[],
   self: { id?: string },
   owner: string | undefined,
 ): boolean {
-  const others = (id: string) => id !== '' && id !== self.id;
-  if (owner !== undefined && others(owner.trim())) return true;
-  return events.some(
-    event => str(event['type']) === 'user_input' && others(str(event['user_id']).trim()),
-  );
+  const other = (id: string) => id !== '' && id !== self.id;
+  if (self.id !== undefined && other((owner ?? '').trim())) return true;
+  return events.some(event => {
+    const type = str(event['type']);
+    if (type === 'user_input') return !subagentCallOf(event) && other(str(event['user_id']).trim());
+    if (type === 'session_resumed' || type === 'status') {
+      return other(str(event['participant_id']).trim());
+    }
+    return false;
+  });
 }
 
 const selfAuthor = (ctx: Context): FeedAuthor => ({
@@ -1417,13 +1425,19 @@ export function toFeedItems(
 ): FeedItem[] {
   const list = events as AnyEvent[];
   const rows = presentActivity(list, verbosity, { live: opts.live ?? false });
+  // The viewer's id trimmed as the events' account ids are (FST-1).
+  // An empty id names no viewer.
+  const self: { id?: string; name?: string } = {};
+  const viewerId = opts.self?.id?.trim();
+  if (viewerId) self.id = viewerId;
+  if (opts.self?.name !== undefined) self.name = opts.self.name;
   const ctx: Context = {
     events: list,
     root: opts.workspaceRoot ?? detectWorkspaceRoot(list),
-    self: opts.self ?? {},
+    self,
     models: sessionModels(list),
     operatorIndex: new Map(),
-    othersTookPart: otherHumansTookPart(list, opts.self ?? {}, opts.owner),
+    othersTookPart: otherHumansTookPart(list, self, opts.owner),
     subagentModels: subagentModels(list),
     answerEvents: new Map(),
   };
