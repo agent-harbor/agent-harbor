@@ -140,6 +140,7 @@ async fn the_sessions_the_start_left_running_are_owed_to_the_servers() {
     let sessions = StartupSessionReconciliation {
         left_running: vec!["left-a".to_string(), "left-b".to_string()],
         interrupted: Vec::new(),
+        replica_owned: None,
     };
 
     apply_startup_reconciliation(&sessions, Some(&aggregator), Some(&upstream)).await;
@@ -161,6 +162,7 @@ async fn without_an_upstream_the_start_owes_nothing() {
     let sessions = StartupSessionReconciliation {
         left_running: vec!["left-a".to_string()],
         interrupted: Vec::new(),
+        replica_owned: None,
     };
     apply_startup_reconciliation(&sessions, Some(&aggregator), None).await;
     assert!(!outbox_path(tmp.path(), "left-a", "hub").exists());
