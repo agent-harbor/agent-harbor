@@ -189,9 +189,10 @@ impl SupervisedLaunchService {
         .await
         // A task that was not created started nothing, so it is `refused`
         // with the reason. That includes a one-off provider key under a
-        // locked vault: the session store refuses it before the session
-        // exists, with the message asking the owner to unlock the vault
-        // (§3.1 rule 3; `crate::session_credentials::locked_vault_refusal`).
+        // locked vault: the creation checks the vault before the task row is
+        // written (REST answers that `423 Locked`), with the message asking
+        // the owner to unlock the vault (§3.1 rule 3;
+        // `crate::session_credentials::locked_vault_refusal`).
         .map_err(|error| {
             SupervisedLaunchRefusal::new(CODE_REFUSED, format!("the task was not created: {error}"))
         })?;

@@ -5005,10 +5005,14 @@ async fn a_relaunch_the_vault_cannot_serve_is_refused() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The kept credential goes when the session ends for good: completed,
+/// The kept credential of a session with no obligation (one the supervision
+/// ledger never recorded) goes when the session ends for good: completed,
 /// failed, cancelled (`cancel_task`), deleted, and failed before it started
 /// (`fail_task_start_after_workspace_error`, every launch refusal's path).
-/// A Dormant session (`stopped`, `paused`) keeps it.
+/// A Dormant session (`stopped`, `paused`) keeps it. A `Failed` or
+/// `Cancelled` session's is forgotten once the lifecycle observer has read
+/// that there is no obligation (§3.1 rule 3, "Deletion": the status deletes
+/// it only then), so it is waited for.
 #[tokio::test]
 #[serial_test::parallel(env)]
 async fn the_kept_llm_credential_goes_when_the_session_ends_for_good() -> anyhow::Result<()> {
@@ -5040,15 +5044,19 @@ async fn the_kept_llm_credential_goes_when_the_session_ends_for_good() -> anyhow
             "vacuity guard: kept at creation"
         );
         executor.transition_session_status(&id, status.clone(), None).await?;
-        assert!(
-            !vault_holds(vault_dir.path(), &id),
-            "a {status:?} session kept its credential"
-        );
+        // `Completed` deletes the entry at once, in the lifecycle observer
+        // itself; only a `Failed` session's waits for the obligation read.
+        let forgotten = if status == SessionStatus::Completed {
+            !vault_holds(vault_dir.path(), &id)
+        } else {
+            vault_forgets(vault_dir.path(), &id).await
+        };
+        assert!(forgotten, "a {status:?} session kept its credential");
     }
     let id = new_session().await?;
     executor.cancel_task(&id).await?;
     assert!(
-        !vault_holds(vault_dir.path(), &id),
+        vault_forgets(vault_dir.path(), &id).await,
         "a cancelled session kept its credential"
     );
 
@@ -5071,17 +5079,34 @@ async fn the_kept_llm_credential_goes_when_the_session_ends_for_good() -> anyhow
         )
         .await?;
     assert!(
-        !vault_holds(vault_dir.path(), &id),
+        vault_forgets(vault_dir.path(), &id).await,
         "a session refused before it started kept its credential"
     );
     Ok(())
 }
 
+/// Whether the vault in `dir` stops holding `session_id`'s credential within
+/// a few seconds: a `Failed` or `Cancelled` status is settled by a task the
+/// lifecycle observer spawns, which reads the session's obligation first
+/// (`crate::session_credentials::forget_on_lifecycle_event`).
+async fn vault_forgets(dir: &std::path::Path, session_id: &str) -> bool {
+    for _ in 0..500 {
+        if !vault_holds(dir, session_id) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
+}
+
 /// The recorder's terminal publication (`handle_recorder_connection` ->
 /// `publish_terminal_recorder_status` -> `publish_recorder_terminal_status`),
 /// the path a REST session's normal end takes, forgets the kept credential
-/// too, Completed and Failed alike: the lifecycle journal is the one choke
-/// point every status write passes.
+/// of a session with no obligation (one the supervision ledger never
+/// recorded), Completed and Failed alike: the lifecycle journal is the one
+/// choke point every status write passes. A `Failed` session's is forgotten
+/// once its observer has read that there is no obligation, so it is waited
+/// for.
 #[tokio::test]
 #[serial_test::parallel(env)]
 async fn a_session_the_recorder_ends_forgets_its_llm_credential() -> anyhow::Result<()> {
@@ -5103,10 +5128,140 @@ async fn a_session_the_recorder_ends_forgets_its_llm_credential() -> anyhow::Res
         );
         store.publish_recorder_terminal_status(&id, status.clone()).await?;
         assert!(
-            !vault_holds(vault_dir.path(), &id),
+            vault_forgets(vault_dir.path(), &id).await,
             "a session the recorder published {status:?} kept its credential"
         );
     }
+    Ok(())
+}
+
+/// Agent Session Supervision §3.1 rule 3, "Deletion" (operator decision
+/// 2026-12-10): a REST status of `Failed` or `Cancelled` does not delete a
+/// one-off key's vault entry while the session's obligation is open, because
+/// a session that looks failed may still be recovered (SS-3), and its
+/// recovery reads the key. `Failed` is published as the recorder publishes
+/// it, `Cancelled` as the executor transitions a session; each session has a
+/// managed, open obligation in the real ledger on the same database.
+///
+/// Control: a session with no obligation, published `Failed` after the
+/// others, loses its entry (the status-based deletion kept for it, an open
+/// question), which shows the observer ran; the entries of the open
+/// obligations are checked after it, with a grace period on top.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::parallel(env)]
+async fn test_session_supervision_one_off_key_survives_a_failed_status_while_the_obligation_is_open()
+-> anyhow::Result<()> {
+    let (vault_dir, credentials) = session_vault("open-obligation-pass");
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(
+        DatabaseSessionStore::new(Arc::clone(&db))
+            .with_session_credentials(Some(credentials.clone())),
+    );
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    let ledger = ah_local_db::SessionObligationStore::for_database(&db, &TenantContext::default());
+    let mut request = make_request();
+    request.llm_provider = Some(test_llm_provider(Some("open-obligation-model")));
+
+    let mut open = Vec::new();
+    for status in [SessionStatus::Failed, SessionStatus::Cancelled] {
+        let id = store.create_session(&request).await?.pop().expect("session");
+        ledger.admit_start(&supervised_settlement::managed_obligation(&id)).await?;
+        executor.transition_session_status(&id, SessionStatus::Running, None).await?;
+        open.push((id, status));
+    }
+    let control = store.create_session(&request).await?.pop().expect("session");
+    executor
+        .transition_session_status(&control, SessionStatus::Running, None)
+        .await?;
+    for (id, _) in &open {
+        assert!(
+            ledger.get(id).await?.is_some_and(|obligation| obligation.is_supervised()),
+            "vacuity guard: {id}'s obligation is open"
+        );
+        assert!(
+            vault_holds(vault_dir.path(), id),
+            "vacuity guard: {id}'s key is held"
+        );
+    }
+
+    for (id, status) in &open {
+        match status {
+            SessionStatus::Failed => {
+                store.publish_recorder_terminal_status(id, SessionStatus::Failed).await?;
+            }
+            _ => executor.transition_session_status(id, status.clone(), None).await?,
+        }
+        assert_eq!(
+            store.get_session(id).await?.expect("session").session.status,
+            *status,
+            "vacuity guard: {id} was published {status:?}"
+        );
+    }
+    store.publish_recorder_terminal_status(&control, SessionStatus::Failed).await?;
+    assert!(
+        vault_forgets(vault_dir.path(), &control).await,
+        "control: a Failed session with no obligation keeps its key"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for (id, status) in &open {
+        assert!(
+            vault_holds(vault_dir.path(), id),
+            "a {status:?} session whose obligation is open lost its one-off key"
+        );
+    }
+    Ok(())
+}
+
+/// At start the server keeps the one-off key of a session whose obligation
+/// is open, whatever its status (§3.1 rule 3, "Deletion"), and forgets the
+/// key of a session with no obligation that ended, as before.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn test_session_supervision_the_start_up_sweep_keeps_an_open_obligations_one_off_key()
+-> anyhow::Result<()> {
+    let (vault_dir, credentials) = session_vault("sweep-open-pass");
+    let dir = tempfile::tempdir()?;
+    let url = format!("sqlite:{}", dir.path().join("sweep.sqlite").display());
+    let mut open = Vec::new();
+    let unmanaged;
+    {
+        // The first server run, without credentials wired to its journal, so
+        // the endings below are written without forgetting anything.
+        let db = Arc::new(Database::open(&url, &Default::default()).await?);
+        let plain = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&plain), None);
+        let ledger =
+            ah_local_db::SessionObligationStore::for_database(&db, &TenantContext::default());
+        let mut request = make_request();
+        request.llm_provider = Some(test_llm_provider(Some("sweep-model")));
+        for status in [SessionStatus::Failed, SessionStatus::Cancelled] {
+            let id = plain.create_session(&request).await?.pop().expect("session");
+            crate::session_credentials::SessionCredentials::store(&*credentials, &id, "sk-sweep")
+                .map_err(anyhow::Error::msg)?;
+            ledger.admit_start(&supervised_settlement::managed_obligation(&id)).await?;
+            executor.transition_session_status(&id, status, None).await?;
+            open.push(id);
+        }
+        let id = plain.create_session(&request).await?.pop().expect("session");
+        crate::session_credentials::SessionCredentials::store(&*credentials, &id, "sk-sweep")
+            .map_err(anyhow::Error::msg)?;
+        executor.transition_session_status(&id, SessionStatus::Failed, None).await?;
+        unmanaged = id;
+    }
+    let db = Arc::new(Database::open(&url, &Default::default()).await?);
+    let store = DatabaseSessionStore::new(Arc::clone(&db))
+        .with_session_credentials(Some(credentials.clone()));
+    assert_eq!(store.sweep_session_credentials().await, 1);
+    for id in &open {
+        assert!(
+            vault_holds(vault_dir.path(), id),
+            "the sweep forgot the key of a session whose obligation is open"
+        );
+    }
+    assert!(
+        !vault_holds(vault_dir.path(), &unmanaged),
+        "the key of a failed session with no obligation stayed"
+    );
     Ok(())
 }
 

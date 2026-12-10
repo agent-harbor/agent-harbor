@@ -5740,10 +5740,12 @@ impl DefaultServerDependencies {
             ),
             None => session_store,
         });
-        // Session LLM credentials whose session ended while the server was
-        // down, or was ended by another process, are forgotten now
-        // (`crate::session_credentials`); while it runs, the lifecycle
-        // journal forgets each as its session ends.
+        // Session LLM credentials that ended while the server was down, or
+        // were ended by another process, are forgotten now: a session that is
+        // gone or whose obligation is terminal, and the cases the
+        // specification leaves open (`crate::session_credentials`); an open
+        // obligation's is kept. While the server runs, the terminal commit
+        // and the lifecycle journal forget each as it ends.
         {
             let sweeping = Arc::clone(&session_store);
             tokio::spawn(async move {

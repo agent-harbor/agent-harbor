@@ -23,13 +23,23 @@
 //! - referred to, never copied, by a supervised launch's capsule
 //!   ([`session_credential_reference`], a `vault://` reference);
 //! - read only by a relaunch that has no key in memory (after a restart);
-//! - removed when the session completes, fails (a task refused before it
-//!   starts included), is cancelled or is deleted. The removal is made by
-//!   an observer of the session lifecycle journal
-//!   ([`forget_on_lifecycle_event`]), which every status write passes,
-//!   whichever path made it (a REST update, the recorder's published
-//!   status, a deletion); the store's start-up sweep forgets what ended
-//!   while the server was down.
+//! - deleted when the session's obligation becomes terminal (SS-2) or the
+//!   session is removed (§3.1 rule 3, "Deletion", operator decision
+//!   2026-12-10), never at a `Failed` or `Cancelled` status while the
+//!   obligation is open: such a session may still be recovered, and its
+//!   recovery needs the key. The decision is [`credential_has_ended`]; it is
+//!   applied where the daemon commits a terminal obligation (the executor's
+//!   completion gate, `SessionStore::forget_session_llm_credential`), by an
+//!   observer of the session lifecycle journal ([`forget_on_lifecycle_event`]),
+//!   which every status write and removal passes whichever path made it, and
+//!   by the store's start-up sweep, for what ended while the server was down.
+//!
+//! Two cases the specification does not settle keep the deletion they had
+//! before the decision, each pending an operator question (milestone M4,
+//! deliverable 10): a session with no managed obligation (one that never
+//! launched, or a legacy record) is deleted at `Completed`, `Failed` or
+//! `Cancelled`; and a `Completed` status deletes the entry even while the
+//! obligation is open.
 //!
 //! A relaunch whose key cannot be read (no vault, a vault that does not
 //! unlock, no entry for the session) is refused with the reason, and never
@@ -78,6 +88,19 @@ pub trait SessionCredentials: Send + Sync + std::fmt::Debug {
     /// When the held sessions cannot be listed.
     fn holds(&self, session_id: &str) -> Result<bool, String> {
         Ok(self.held_sessions()?.iter().any(|held| held == session_id))
+    }
+
+    /// Whether a secret could be kept now, without keeping one: the check a
+    /// task creation makes before anything of it is written (§3.1 rule 3,
+    /// [`VaultLocked`]). The default, for stores with nothing to unlock,
+    /// always can.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::store`] would fail for want of an unlocked vault
+    /// ([`StoreFailure::NoVault`], [`StoreFailure::Locked`]).
+    fn check_unlocks(&self) -> Result<(), StoreFailure> {
+        Ok(())
     }
 }
 
@@ -132,24 +155,237 @@ pub fn locked_vault_refusal(reason: &str) -> String {
     )
 }
 
-/// The lifecycle journal's observer that forgets a session's kept credential
-/// when the session ends for good ([`status_ends_the_credential`]) or is
-/// removed. Synchronous (a file removal, no unlock); a failure is logged
-/// without the secret, and the start-up sweep retries it.
+/// A task creation refused because its one-off LLM provider key cannot be
+/// held: the vault exists and is locked (Agent Session Supervision §3.1 rule
+/// 3). Its message is [`locked_vault_refusal`], which asks the owner to
+/// unlock the vault and holds no secret. REST answers it `423 Locked` with the
+/// code `vault-locked` (`crate::error::ServerError::VaultLocked`); a
+/// supervised launch answers it `refused`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{}", locked_vault_refusal(.reason))]
+pub struct VaultLocked {
+    /// Why the vault did not unlock ([`StoreFailure::Locked`]).
+    pub reason: String,
+}
+
+/// The one-off LLM provider key `request` carries (`llmProvider.apiKey`), the
+/// key §3.1 rule 3 holds in the vault; `None` for no key, an empty one, or a
+/// placeholder (the operator's own credential, resolved at launch, never a
+/// key the task carries).
+pub fn one_off_key(request: &ah_rest_api_contract::CreateTaskRequest) -> Option<&str> {
+    request
+        .llm_provider
+        .as_ref()
+        .filter(|provider| !provider.api_key_is_placeholder && !provider.api_key.is_empty())
+        .map(|provider| provider.api_key.as_str())
+}
+
+/// Whether `credentials` can hold a one-off key now ([`SessionCredentials::check_unlocks`]),
+/// as a task creation asks before it writes anything. Only a vault that
+/// exists and does not unlock refuses; no vault, or a check that cannot run,
+/// lets the creation go on to the seal, which decides as it always did.
+///
+/// # Errors
+///
+/// [`VaultLocked`].
+pub async fn check_one_off_key_can_be_held(
+    credentials: &SharedSessionCredentials,
+) -> Result<(), VaultLocked> {
+    let checking = Arc::clone(credentials);
+    match tokio::task::spawn_blocking(move || checking.check_unlocks()).await {
+        Ok(Err(StoreFailure::Locked(reason))) => Err(VaultLocked { reason }),
+        Ok(Ok(()) | Err(StoreFailure::NoVault(_) | StoreFailure::Failed(_))) => Ok(()),
+        Err(error) => {
+            tracing::warn!(%error, "checking the vault before a task creation failed");
+            Ok(())
+        }
+    }
+}
+
+/// What the session supervision ledger says of a session, for its held
+/// one-off credential (§3.1 rule 3, "Deletion").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObligationStanding {
+    /// A managed obligation that is not terminal: the session may still be
+    /// recovered, and its recovery reads the key.
+    Open,
+    /// A managed obligation committed terminal (SS-2): nothing will read the
+    /// key again.
+    Terminal,
+    /// No managed obligation: no row (a session that never launched), or a
+    /// `legacy_unmanaged` / `legacy_terminal` record, which supervises
+    /// nothing. The specification does not say when such a session's entry
+    /// goes (operator question, milestone M4 deliverable 10);
+    /// [`credential_has_ended`] keeps the status-based deletion for it.
+    Unmanaged,
+}
+
+impl ObligationStanding {
+    /// The standing of `obligation`, the session's ledger row if it has one.
+    pub fn of(obligation: Option<&ah_local_db::SessionObligation>) -> Self {
+        match obligation {
+            Some(obligation)
+                if obligation.management_mode == ah_local_db::ObligationManagementMode::Managed =>
+            {
+                if obligation.desired_progress() == ah_domain_types::DesiredProgress::Terminal {
+                    Self::Terminal
+                } else {
+                    Self::Open
+                }
+            }
+            _ => Self::Unmanaged,
+        }
+    }
+}
+
+/// Reads a session's [`ObligationStanding`] from the supervision ledger.
+#[async_trait::async_trait]
+pub trait ObligationLedger: Send + Sync {
+    /// The standing of `session_id`'s obligation.
+    ///
+    /// # Errors
+    ///
+    /// When the ledger cannot be read; the caller then keeps the entry.
+    async fn standing(&self, session_id: &str) -> Result<ObligationStanding, String>;
+}
+
+/// A shared ledger reader.
+pub type SharedObligationLedger = Arc<dyn ObligationLedger>;
+
+/// Whether a session in `status`, whose obligation stands as `standing`, no
+/// longer needs its held credential (§3.1 rule 3, "Deletion"): its obligation
+/// is terminal. A session that is removed loses it regardless, which the
+/// callers decide before asking.
+///
+/// Two cases keep the deletion they had before the operator's decision of
+/// 2026-12-10, because the specification does not settle them (operator
+/// questions, milestone M4 deliverable 10):
+/// - an [`ObligationStanding::Unmanaged`] session's entry goes when its
+///   status is `Completed`, `Failed` or `Cancelled`
+///   ([`status_ends_the_credential`]);
+/// - a `Completed` status deletes it even while the obligation is open. The
+///   decision names only `Failed` and `Cancelled` as statuses that do not
+///   delete it.
+pub fn credential_has_ended(
+    status: &ah_rest_api_contract::SessionStatus,
+    standing: ObligationStanding,
+) -> bool {
+    match standing {
+        ObligationStanding::Terminal => true,
+        ObligationStanding::Open => {
+            matches!(status, ah_rest_api_contract::SessionStatus::Completed)
+        }
+        ObligationStanding::Unmanaged => status_ends_the_credential(status),
+    }
+}
+
+/// [`credential_has_ended`] for a status alone, when it decides without the
+/// ledger: `Some(true)` for `Completed`, `Some(false)` for a status that
+/// deletes nothing whatever the obligation; `None` for `Failed` and
+/// `Cancelled`, which delete the entry only when the session has no open
+/// obligation.
+pub fn status_alone_decides(status: &ah_rest_api_contract::SessionStatus) -> Option<bool> {
+    use ah_rest_api_contract::SessionStatus;
+    match status {
+        SessionStatus::Completed => Some(true),
+        SessionStatus::Failed | SessionStatus::Cancelled => None,
+        _ => Some(false),
+    }
+}
+
+/// The lifecycle journal's observer that forgets a session's held credential
+/// when the session is removed, or when a status it reaches ends the
+/// credential ([`credential_has_ended`]).
+///
+/// The journal calls it synchronously under its lock, so it reads no database
+/// there: a removal and a `Completed` status remove the entry at once (a file
+/// removal, no unlock), and a `Failed` or `Cancelled` status, whose verdict
+/// depends on the obligation, is settled by a task it spawns, which reads the
+/// ledger and keeps the entry while the obligation is open. Without a
+/// runtime, or without a ledger to read, that verdict is left to the start-up
+/// sweep and the entry is kept. A failure is logged without the secret, and
+/// the start-up sweep retries it.
 pub fn forget_on_lifecycle_event(
-    credentials: &dyn SessionCredentials,
+    credentials: &SharedSessionCredentials,
+    ledger: Option<&SharedObligationLedger>,
     event: &ah_rest_api_contract::SessionLifecycleEvent,
 ) {
     let removed = matches!(
         event.kind,
         ah_rest_api_contract::SessionLifecycleKind::SessionRemoved
     );
-    if !removed && !status_ends_the_credential(&event.status) {
+    match (removed, status_alone_decides(&event.status)) {
+        (true, _) | (false, Some(true)) => forget_logged(credentials.as_ref(), &event.session_id),
+        (false, Some(false)) => {}
+        (false, None) => {
+            let (Some(ledger), Ok(runtime)) = (ledger, tokio::runtime::Handle::try_current())
+            else {
+                return;
+            };
+            let credentials = Arc::clone(credentials);
+            let ledger = Arc::clone(ledger);
+            let session_id = event.session_id.clone();
+            let status = event.status.clone();
+            runtime.spawn(async move {
+                forget_if_ended(credentials, ledger.as_ref(), session_id, status).await;
+            });
+        }
+    }
+}
+
+/// Remove `session_id`'s held credential if it holds one and its obligation
+/// says it has ended at `status` ([`credential_has_ended`]); keep it when the
+/// ledger cannot be read.
+async fn forget_if_ended(
+    credentials: SharedSessionCredentials,
+    ledger: &dyn ObligationLedger,
+    session_id: String,
+    status: ah_rest_api_contract::SessionStatus,
+) {
+    // A listing, no unlock: most sessions hold no one-off key, and they cost
+    // no ledger read.
+    let listing = Arc::clone(&credentials);
+    let id = session_id.clone();
+    match tokio::task::spawn_blocking(move || listing.holds(&id)).await {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => return,
+        Ok(Err(reason)) => {
+            tracing::warn!(%session_id, %reason, "could not tell whether the session holds an LLM credential");
+            return;
+        }
+        Err(error) => {
+            tracing::warn!(%session_id, %error, "listing the vault's session credentials failed");
+            return;
+        }
+    }
+    let standing = match ledger.standing(&session_id).await {
+        Ok(standing) => standing,
+        Err(reason) => {
+            tracing::warn!(
+                %session_id,
+                %reason,
+                "the session's obligation could not be read; its LLM credential is kept"
+            );
+            return;
+        }
+    };
+    if !credential_has_ended(&status, standing) {
         return;
     }
-    if let Err(reason) = credentials.remove(&event.session_id) {
+    let id = session_id.clone();
+    if let Err(error) =
+        tokio::task::spawn_blocking(move || forget_logged(credentials.as_ref(), &id)).await
+    {
+        tracing::warn!(%session_id, %error, "removing the session's LLM credential failed");
+    }
+}
+
+/// Remove `session_id`'s held credential, logging a failure without the
+/// secret.
+pub fn forget_logged(credentials: &dyn SessionCredentials, session_id: &str) {
+    if let Err(reason) = credentials.remove(session_id) {
         tracing::warn!(
-            session_id = %event.session_id,
+            %session_id,
             %reason,
             "the session's kept LLM credential could not be removed"
         );
@@ -296,6 +532,12 @@ impl SessionCredentials for VaultSessionCredentials {
             .session_credential_ids()
             .map_err(|error| format!("the vault could not list them: {error}"))
     }
+
+    fn check_unlocks(&self) -> Result<(), StoreFailure> {
+        let mut vault = self.unlocked()?;
+        vault.lock();
+        Ok(())
+    }
 }
 
 /// The scheme of [`session_credential_reference`].
@@ -329,10 +571,11 @@ pub fn session_of_credential_reference(reference: &str) -> Option<&str> {
         .filter(|session_id| !session_id.is_empty() && !session_id.contains('/'))
 }
 
-/// Whether a session in `status` has ended for good, so its credential is no
-/// longer needed: completed, failed (a launch refused before it started
-/// included) or cancelled. `Stopped` and `Paused` are Dormant and resumable,
-/// so their credential is kept.
+/// Whether a session in `status` has ended for good by its status alone:
+/// completed, failed (a launch refused before it started included) or
+/// cancelled. `Stopped` and `Paused` are Dormant and resumable, so their
+/// credential is kept. It decides only for a session with no managed
+/// obligation ([`credential_has_ended`]).
 pub fn status_ends_the_credential(status: &ah_rest_api_contract::SessionStatus) -> bool {
     use ah_rest_api_contract::SessionStatus;
     matches!(
@@ -498,7 +741,8 @@ mod tests {
                 at: chrono::Utc::now(),
             }
         };
-        let credentials = Recorded::default();
+        let recorded = Arc::new(Recorded::default());
+        let credentials: SharedSessionCredentials = recorded.clone();
         for status in [
             ah_rest_api_contract::SessionStatus::Queued,
             ah_rest_api_contract::SessionStatus::Running,
@@ -506,23 +750,74 @@ mod tests {
         ] {
             forget_on_lifecycle_event(
                 &credentials,
+                None,
                 &event(
                     ah_rest_api_contract::SessionLifecycleKind::SessionStatusChanged,
                     status,
                 ),
             );
         }
-        assert!(credentials.0.lock().expect("removals").is_empty());
+        assert!(recorded.0.lock().expect("removals").is_empty());
         forget_on_lifecycle_event(
             &credentials,
+            None,
             &event(
                 ah_rest_api_contract::SessionLifecycleKind::SessionCompleted,
                 ah_rest_api_contract::SessionStatus::Completed,
             ),
         );
         assert_eq!(
-            *credentials.0.lock().expect("removals"),
+            *recorded.0.lock().expect("removals"),
             vec!["s-1".to_string()]
         );
+    }
+
+    /// §3.1 rule 3, "Deletion" (operator decision 2026-12-10): the entry
+    /// goes when the obligation is terminal, never at `Failed` or
+    /// `Cancelled` while it is open. The cases the specification leaves open
+    /// keep the status-based deletion (a session with no managed obligation,
+    /// and `Completed`).
+    #[test]
+    fn the_obligation_decides_when_the_credential_ends() {
+        use ah_rest_api_contract::SessionStatus;
+        for status in [SessionStatus::Failed, SessionStatus::Cancelled] {
+            assert!(
+                !credential_has_ended(&status, ObligationStanding::Open),
+                "{status:?}"
+            );
+            assert!(
+                credential_has_ended(&status, ObligationStanding::Terminal),
+                "{status:?}"
+            );
+            assert!(
+                credential_has_ended(&status, ObligationStanding::Unmanaged),
+                "{status:?}"
+            );
+            assert_eq!(status_alone_decides(&status), None, "{status:?}");
+        }
+        for status in [
+            SessionStatus::Running,
+            SessionStatus::Stopped,
+            SessionStatus::Paused,
+        ] {
+            assert!(
+                !credential_has_ended(&status, ObligationStanding::Open),
+                "{status:?}"
+            );
+            assert!(
+                !credential_has_ended(&status, ObligationStanding::Unmanaged),
+                "{status:?}"
+            );
+            assert!(
+                credential_has_ended(&status, ObligationStanding::Terminal),
+                "{status:?}"
+            );
+            assert_eq!(status_alone_decides(&status), Some(false), "{status:?}");
+        }
+        assert!(credential_has_ended(
+            &SessionStatus::Completed,
+            ObligationStanding::Open
+        ));
+        assert_eq!(status_alone_decides(&SessionStatus::Completed), Some(true));
     }
 }

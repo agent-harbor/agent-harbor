@@ -1250,6 +1250,105 @@ async fn test_tcc_on_exhausted_fail_ends_the_session_failed() -> anyhow::Result<
     Ok(())
 }
 
+/// Agent Session Supervision §3.1 rule 3, "Deletion" (operator decision
+/// 2026-12-10): a one-off key's vault entry is deleted when the session's
+/// obligation becomes terminal (SS-2), and when the session is removed.
+///
+/// a. A supervised session holding a one-off key, whose criteria can no
+///    longer be met under `onExhausted: fail`, is closed by the authorized
+///    terminal action `abandon` and published `Failed` (TCC-AREQ8): the
+///    production path that commits an obligation terminal. Its entry is gone,
+///    though `Failed` alone keeps the entry of a session whose obligation is
+///    open (`test_session_supervision_one_off_key_survives_a_failed_status_while_the_obligation_is_open`).
+/// b. A session whose obligation is open loses its entry when it is removed.
+///
+/// Real: the executor's settlement, the session store and supervision ledger
+/// on one SQLite database, the vault in a temporary directory and a real
+/// validator process. Not real: the launcher (`agent_task_fixture`) and the
+/// continuation, as in the module docs.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn test_session_supervision_one_off_key_is_deleted_when_the_obligation_becomes_terminal()
+-> anyhow::Result<()> {
+    let (vault_dir, credentials) = super::session_vault("terminal-obligation-pass");
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(
+        DatabaseSessionStore::new(Arc::clone(&db))
+            .with_session_credentials(Some(credentials.clone())),
+    );
+    let executor = Arc::new(
+        TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None)
+            .with_completion_continuation(Arc::new(RecordingContinuation::default()) as _),
+    );
+    let ledger = SessionObligationStore::for_database(&db, &TenantContext::default());
+    let mut request = make_request();
+    request.llm_provider = Some(test_llm_provider(Some("terminal-model")));
+
+    // a. The obligation becomes terminal.
+    let workspace = tempfile::tempdir()?;
+    std::fs::write(workspace.path().join("report.md"), "TODO\n")?;
+    let session_id = store.create_session(&request).await?.pop().expect("session");
+    let mut session = store.get_session(&session_id).await?.expect("session");
+    session.session.workspace.mount_path = workspace.path().to_string_lossy().into_owned();
+    session.session.status = SessionStatus::Running;
+    session.completion_criteria = Some(criteria(serde_json::json!({
+        "requiredPaths": ["report.md"],
+        "validator": {
+            "argv": ["sh", "-c", "grep -q DONE report.md || { echo 'not finished'; exit 3; }"]
+        },
+        "maxAttempts": 1,
+        "onExhausted": "fail"
+    })));
+    store.update_session(&session_id, &session).await?;
+    ledger.admit_start(&managed_obligation(&session_id)).await?;
+    assert!(
+        super::vault_holds(vault_dir.path(), &session_id),
+        "vacuity guard: the key is held while the obligation is open"
+    );
+    let handle = agent_task_fixture(async { AgentProcessOutcome::success(Some(0)) });
+    while !handle.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    executor.running_tasks.write().await.insert(session_id.clone(), handle);
+    executor.cleanup_completed_tasks().await?;
+    let settled = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let status = store.get_session(&session_id).await?.expect("session").session.status;
+            if status != SessionStatus::Running {
+                return anyhow::Ok(status);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("the session did not settle"))??;
+    assert_eq!(settled, SessionStatus::Failed);
+    let obligation = ledger.get(&session_id).await?.expect("the obligation");
+    assert_eq!(
+        obligation.desired_progress(),
+        DesiredProgress::Terminal,
+        "vacuity guard: the obligation was committed terminal"
+    );
+    assert!(
+        super::vault_forgets(vault_dir.path(), &session_id).await,
+        "a session whose obligation is terminal kept its one-off key"
+    );
+
+    // b. The session is removed.
+    let removed = store.create_session(&request).await?.pop().expect("session");
+    ledger.admit_start(&managed_obligation(&removed)).await?;
+    assert!(
+        super::vault_holds(vault_dir.path(), &removed),
+        "vacuity guard: the key is held"
+    );
+    store.delete_session(&removed).await?;
+    assert!(
+        !super::vault_holds(vault_dir.path(), &removed),
+        "a removed session kept its one-off key"
+    );
+    Ok(())
+}
+
 /// TCC-AREQ9 on `POST /api/v1/sessions`: a request that carries an SDK token
 /// acts for the program the token was issued to, and may not name a
 /// validator, though it may declare required paths. The SDK allow-list keeps
