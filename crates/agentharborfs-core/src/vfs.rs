@@ -3373,6 +3373,26 @@ impl FsCore {
         identities.get(&pid.0).cloned()
     }
 
+    /// The identity a host open outside the workspace is made with for
+    /// process `pid`: the identity it registered with (the daemon takes it
+    /// from the connection's kernel peer credentials), else the configured
+    /// default identity (the daemon's `--owner-uid`/`--owner-gid`).
+    #[cfg(unix)]
+    fn host_open_identity(&self, pid: u32) -> crate::caller_credentials::CallerIdentity {
+        match self.user_for_process(&PID::new(pid)) {
+            Some(user) => crate::caller_credentials::CallerIdentity {
+                uid: user.uid,
+                gid: user.gid,
+                groups: user.groups,
+            },
+            None => crate::caller_credentials::CallerIdentity {
+                uid: self.config.security.default_uid,
+                gid: self.config.security.default_gid,
+                groups: vec![self.config.security.default_gid],
+            },
+        }
+    }
+
     fn has_group(&self, user: &User, gid: u32) -> bool {
         user.gid == gid || user.groups.contains(&gid)
     }
@@ -10537,8 +10557,15 @@ impl FsCore {
                                     .to_string(),
                             )
                         } else {
-                            // Open the file directly from the host filesystem
-                            match std::fs::File::open(path) {
+                            // Open the file directly from the host filesystem,
+                            // with the caller's credentials: the descriptor
+                            // goes to the caller, so the kernel must check
+                            // the caller's rights, not the daemon's
+                            // (`caller_credentials`).
+                            let caller = self.host_open_identity(pid);
+                            match crate::caller_credentials::open_as_caller(&caller, || {
+                                std::fs::File::open(path)
+                            }) {
                                 Ok(file) => {
                                     use std::os::unix::io::IntoRawFd;
                                     Ok(file.into_raw_fd() as i64)
@@ -10568,31 +10595,41 @@ impl FsCore {
                         // breaking essentially any toolchain that uses temp files.
                         // Detect the file's existence and only set `create(true)`
                         // when we actually need to create it.
-                        let file_exists = path.exists();
-                        let mut open_options = std::fs::OpenOptions::new();
-                        open_options.read(read);
-                        if write {
-                            open_options.write(true);
-                        }
-                        if truncate {
-                            open_options.truncate(true);
-                        }
-                        if append {
-                            open_options.append(true);
-                        }
-                        if create {
-                            if excl {
-                                open_options.create_new(true);
-                            } else if !file_exists {
-                                open_options.create(true);
+                        //
+                        // Both the existence check and the open run with the
+                        // caller's credentials (`caller_credentials`), so a
+                        // carve-out grants only what the caller's own rights
+                        // there allow: a root daemon must not create files in
+                        // a root-owned carve-out for an unprivileged caller.
+                        let caller = self.host_open_identity(pid);
+                        let opened = crate::caller_credentials::open_as_caller(&caller, || {
+                            let file_exists = path.exists();
+                            let mut open_options = std::fs::OpenOptions::new();
+                            open_options.read(read);
+                            if write {
+                                open_options.write(true);
                             }
-                            // else: file_exists && create && !excl — skip
-                            // create() to dodge protected_regular; the file is
-                            // already there to open.
-                        }
+                            if truncate {
+                                open_options.truncate(true);
+                            }
+                            if append {
+                                open_options.append(true);
+                            }
+                            if create {
+                                if excl {
+                                    open_options.create_new(true);
+                                } else if !file_exists {
+                                    open_options.create(true);
+                                }
+                                // else: file_exists && create && !excl — skip
+                                // create() to dodge protected_regular; the file is
+                                // already there to open.
+                            }
+                            open_options.open(path).map(|file| (file, file_exists))
+                        });
 
-                        match open_options.open(path) {
-                            Ok(file) => {
+                        match opened {
+                            Ok((file, file_exists)) => {
                                 use std::os::unix::io::IntoRawFd;
 
                                 // When WE just created this carve-out file,
@@ -10672,8 +10709,16 @@ impl FsCore {
                                 // on first write so the caller observes the
                                 // pre-existing cache data at offset 0
                                 // instead of a fresh empty file.
+                                // The host read runs with the caller's
+                                // credentials: the copy-up must not hand the
+                                // caller host bytes it could not read itself.
+                                let caller = self.host_open_identity(pid);
                                 if !upper_exists && !truncate && !excl {
-                                    if let Ok(bytes) = std::fs::read(path) {
+                                    if let Ok(bytes) =
+                                        crate::caller_credentials::open_as_caller(&caller, || {
+                                            std::fs::read(path)
+                                        })
+                                    {
                                         let _ = std::fs::write(&upper_path, &bytes);
                                     }
                                 }
@@ -10696,13 +10741,17 @@ impl FsCore {
                                 }
                             } else {
                                 // Read-only intent: prefer session upper if
-                                // present, else fall through to host.
-                                let read_path = if upper_exists {
-                                    upper_path
+                                // present, else fall through to host, which is
+                                // opened with the caller's credentials.
+                                let opened = if upper_exists {
+                                    std::fs::File::open(&upper_path)
                                 } else {
-                                    path.to_path_buf()
+                                    let caller = self.host_open_identity(pid);
+                                    crate::caller_credentials::open_as_caller(&caller, || {
+                                        std::fs::File::open(path)
+                                    })
                                 };
-                                match std::fs::File::open(&read_path) {
+                                match opened {
                                     Ok(file) => {
                                         use std::os::unix::io::IntoRawFd;
                                         Ok(file.into_raw_fd() as i64)

@@ -10,6 +10,10 @@ mod object_tables;
 // Every platform: the persistent store is what the REST server's snapshot
 // service and an executor's hosted-workspace snapshots run on, Windows
 // included (`storage::open_blob_for_flush`).
+/// Host paths outside the workspace open with the caller's credentials
+/// (on Linux the daemon thread's filesystem uid, gid and groups).
+#[cfg(target_os = "linux")]
+mod host_open_credentials;
 mod persistence;
 #[cfg(unix)]
 mod unix;
