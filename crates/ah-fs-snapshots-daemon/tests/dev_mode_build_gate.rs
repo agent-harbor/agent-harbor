@@ -17,7 +17,9 @@
 //! never runs `zfs`, so no dataset is touched in either build. Built with
 //! `--features dev-test-daemon`, the same cases are the control: the dev
 //! behaviour is unchanged. A third case checks that the daemon says once, at
-//! startup, which build it is.
+//! startup, which build it is, and a fourth builds the daemon's state through
+//! the public library API, as an embedder would, with the same result as the
+//! binary.
 //!
 //! The file uses only what the daemon offered before the gate, so it also
 //! compiles against the ungated daemon (the regression run on unfixed code),
@@ -26,6 +28,8 @@
 #![cfg(unix)]
 
 use ah_fs_snapshots_daemon::client::DaemonClient;
+use ah_fs_snapshots_daemon::server::{ActiveSessions, DaemonState};
+use ah_fs_snapshots_daemon::types::{Request, Response};
 use std::fs::File;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -350,5 +354,59 @@ fn dev_mode_startup_logs_its_build_once() {
             ));
         }
         Ok(())
+    });
+}
+
+/// A library embedder gets the gate too: `DaemonState::new_with_options` with
+/// `unrestricted` builds a default-open state only in a dev-test build. In a
+/// production build the state's validators fail closed, as the binary's do.
+#[test]
+fn dev_mode_library_state_is_default_open_only_in_a_dev_test_build() {
+    run(|| {
+        let (log, _) =
+            test_log_paths("dev_mode_library_state_is_default_open_only_in_a_dev_test_build")?;
+        let temp = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+        let state = DaemonState::new_with_options(
+            "info".to_string(),
+            false,
+            temp.path().to_path_buf(),
+            Vec::new(),
+            Vec::new(),
+            true,
+        );
+        let response = tokio_test::block_on(state.process_request(
+            Request::validate_zfs_dataset(PROBE_DATASET.to_string()),
+            "dev-mode-build-gate".to_string(),
+            Vec::new(),
+            ActiveSessions::new(),
+            None,
+        ));
+        let outcome = match &response {
+            Response::Error(message) => format!("refused: {}", String::from_utf8_lossy(message)),
+            other => format!("{other:?}"),
+        };
+        std::fs::write(
+            &log,
+            format!("expected build {EXPECTED_BUILD:?}; {PROBE_DATASET}: {outcome}\n"),
+        )
+        .map_err(|e| format!("write {}: {e}", log.display()))?;
+        let passed = match &response {
+            Response::Error(message) => {
+                !DEV_TEST_BUILD
+                    && String::from_utf8_lossy(message).contains("no allowlist is configured")
+            }
+            Response::Success(_) => DEV_TEST_BUILD,
+            _ => false,
+        };
+        if passed {
+            return Ok(());
+        }
+        Err(format!(
+            "new_with_options(unrestricted) in a {EXPECTED_BUILD} build answered {outcome} for \
+             {PROBE_DATASET} with no allowlist; it must fail closed in a production build and \
+             allow it in a dev-test build; test log: {} ({} bytes)",
+            log.display(),
+            file_size(&log)
+        ))
     });
 }

@@ -1737,9 +1737,11 @@ pub struct DaemonState {
     /// When true, snapshot/clone/destroy operations are permitted on any
     /// dataset/path even with no allowlist configured. This is the
     /// historic "default-open" behaviour and is only safe for the test
-    /// daemon, behind its per-user socket. The daemon binary sets it only
-    /// in a dev-test build ([`DaemonBuild`]), from `--unrestricted` or dev
-    /// mode ([`startup_default_open`]); a production build never does.
+    /// daemon, behind its per-user socket. It is set only in a dev-test build
+    /// ([`DaemonBuild`]): the daemon binary decides it from `--unrestricted`
+    /// or dev mode ([`startup_default_open`]), and
+    /// [`DaemonState::new_with_options`] refuses it in a production build
+    /// ([`honoured_unrestricted`]).
     ///
     /// WITHOUT this flag and WITHOUT an allowlist, `validate_*` fails
     /// CLOSED: every operation is rejected so a root daemon can never be
@@ -1776,8 +1778,52 @@ impl DaemonState {
         )
     }
 
-    /// Like [`Self::new`] but with an explicit `unrestricted` opt-in.
+    /// Like [`Self::new`] but with an explicit `unrestricted` opt-in, which
+    /// only a dev-test build ([`DaemonBuild`]) honours. A production build
+    /// refuses it, logs the refusal and fails closed, so a library embedder
+    /// cannot build the default-open state that the daemon binary refuses to
+    /// start with.
     pub fn new_with_options(
+        log_level: String,
+        log_to_file: bool,
+        log_dir: std::path::PathBuf,
+        allowed_zfs_datasets: Vec<String>,
+        allowed_btrfs_paths: Vec<String>,
+        unrestricted: bool,
+    ) -> Self {
+        Self::new_unchecked(
+            log_level,
+            log_to_file,
+            log_dir,
+            allowed_zfs_datasets,
+            allowed_btrfs_paths,
+            honoured_unrestricted(DaemonBuild::CURRENT, unrestricted),
+        )
+    }
+
+    /// [`Self::new_with_options`] without the build gate, for this crate's
+    /// unit tests of the dev-test behaviour, which run in either build.
+    #[cfg(test)]
+    pub(crate) fn new_any_build(
+        log_level: String,
+        log_to_file: bool,
+        log_dir: std::path::PathBuf,
+        allowed_zfs_datasets: Vec<String>,
+        allowed_btrfs_paths: Vec<String>,
+        unrestricted: bool,
+    ) -> Self {
+        Self::new_unchecked(
+            log_level,
+            log_to_file,
+            log_dir,
+            allowed_zfs_datasets,
+            allowed_btrfs_paths,
+            unrestricted,
+        )
+    }
+
+    /// The state exactly as asked: the callers above decide `unrestricted`.
+    fn new_unchecked(
         log_level: String,
         log_to_file: bool,
         log_dir: std::path::PathBuf,
@@ -4352,6 +4398,23 @@ fn startup_default_open_in(
     Ok(unrestricted || dev_mode_default_open_for(build, dev_mode, socket_path))
 }
 
+/// The `unrestricted` opt-in as a `build` honours it when a [`DaemonState`]
+/// is constructed: a dev-test build keeps it, a production build refuses it
+/// (logged) and the validators fail closed. This covers library embedders,
+/// which do not go through [`startup_default_open`].
+fn honoured_unrestricted(build: DaemonBuild, unrestricted: bool) -> bool {
+    if unrestricted && !build.has_default_open_switches() {
+        error!(
+            operation = "dataset_restriction",
+            build = build.as_str(),
+            "Refused unrestricted (default-open) mode: this production build has no \
+             default-open mode, so the validators fail closed until an allowlist is configured"
+        );
+        return false;
+    }
+    unrestricted
+}
+
 /// Whether `AH_DEV_MODE` (`dev_mode`) opens the validators of a `build`
 /// daemon serving `socket_path`: never in a production build, and in a
 /// dev-test build only behind a per-user socket.
@@ -4652,7 +4715,7 @@ mod server_lifecycle_tests {
     }
 
     fn test_state(log_directory: &Path) -> Arc<DaemonState> {
-        Arc::new(DaemonState::new_with_options(
+        Arc::new(DaemonState::new_any_build(
             "info".to_string(),
             false,
             log_directory.to_path_buf(),
@@ -5471,7 +5534,7 @@ mod security_regression_tests {
         btrfs: Vec<String>,
         unrestricted: bool,
     ) -> DaemonState {
-        DaemonState::new_with_options(
+        DaemonState::new_any_build(
             "info".to_string(),
             false,
             std::env::temp_dir(),
@@ -6494,7 +6557,7 @@ mod idle_exit_tests {
     const PATIENCE: Duration = Duration::from_secs(3);
 
     fn test_state(log_directory: &Path) -> Arc<DaemonState> {
-        Arc::new(DaemonState::new_with_options(
+        Arc::new(DaemonState::new_any_build(
             "info".to_string(),
             false,
             log_directory.to_path_buf(),
@@ -6670,7 +6733,7 @@ mod idle_reexec_tests {
     const WORK: Duration = Duration::from_millis(1500);
 
     fn test_state(log_directory: &Path) -> Arc<DaemonState> {
-        Arc::new(DaemonState::new_with_options(
+        Arc::new(DaemonState::new_any_build(
             "info".to_string(),
             false,
             log_directory.to_path_buf(),
@@ -7278,6 +7341,63 @@ mod daemon_build_gate_tests {
         assert!(
             required.contains("pass --unrestricted"),
             "{required:?}; log={}",
+            log.path.display()
+        );
+    }
+
+    /// A library embedder gets the same gate as the daemon binary: the public
+    /// constructor keeps `unrestricted` only in a dev-test build, and in a
+    /// production build the state fails closed (`honoured_unrestricted`).
+    /// The process-level counterpart is in `tests/dev_mode_build_gate.rs`.
+    #[test]
+    fn dev_mode_production_state_refuses_unrestricted() {
+        let mut log = CaseLog::new("dev_mode_production_state_refuses_unrestricted");
+        for (build, requested, honoured) in [
+            (DaemonBuild::Production, true, false),
+            (DaemonBuild::Production, false, false),
+            (DaemonBuild::DevTest, true, true),
+            (DaemonBuild::DevTest, false, false),
+        ] {
+            let actual = honoured_unrestricted(build, requested);
+            log.record(format!("{build:?} unrestricted={requested} -> {actual}"));
+            assert_eq!(
+                actual,
+                honoured,
+                "{build:?}: unrestricted={requested} must be honoured as {honoured}; log={}",
+                log.path.display()
+            );
+        }
+
+        // This build's public constructor applies the same rule.
+        let state = DaemonState::new_with_options(
+            "info".to_string(),
+            false,
+            std::env::temp_dir(),
+            vec![],
+            vec![],
+            true,
+        );
+        let expected = DaemonBuild::CURRENT.has_default_open_switches();
+        log.record(format!(
+            "{:?}: new_with_options(unrestricted=true) -> {}",
+            DaemonBuild::CURRENT,
+            state.unrestricted
+        ));
+        assert_eq!(
+            state.unrestricted,
+            expected,
+            "{:?}: new_with_options must keep unrestricted only in a dev-test build; log={}",
+            DaemonBuild::CURRENT,
+            log.path.display()
+        );
+        let denial = state.validate_zfs_dataset("AH_test_zfs/dev-mode-library-probe");
+        log.record(format!("probe -> {denial:?}"));
+        assert_eq!(
+            denial.is_ok(),
+            expected,
+            "{:?}: a no-allowlist state must fail closed unless this is a dev-test build: \
+             {denial:?}; log={}",
+            DaemonBuild::CURRENT,
             log.path.display()
         );
     }
