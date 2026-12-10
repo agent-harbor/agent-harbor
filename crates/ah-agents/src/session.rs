@@ -60,10 +60,12 @@ fn normalize(path: &Path) -> PathBuf {
 /// Whether `relative` (an archive path) is a credential path or lies under
 /// one; a credential path may name a directory.
 ///
-/// Components compare with ASCII case folded, on every platform: on a
-/// case-insensitive filesystem (the macOS and Windows defaults)
-/// `.Credentials.json` is the file `.credentials.json`, and refusing a Linux
-/// entry that differs from a credential path only in case costs nothing.
+/// Components compare the way a permissive filesystem resolves names, on
+/// every platform: with ASCII case folded (on the macOS and Windows defaults
+/// `.Credentials.json` is the file `.credentials.json`) and without trailing
+/// dots and spaces (Windows opens `.credentials.json.` and
+/// `.credentials.json ` as `.credentials.json`). Refusing a Linux entry that
+/// differs from a credential path only in those ways costs nothing.
 pub(crate) fn is_credential_path(relative: &Path, credential_paths: &[PathBuf]) -> bool {
     let relative = normalize(relative);
     let relative: Vec<_> = relative.components().collect();
@@ -72,11 +74,20 @@ pub(crate) fn is_credential_path(relative: &Path, credential_paths: &[PathBuf]) 
         let credential: Vec<_> = credential.components().collect();
         credential.len() <= relative.len()
             && credential.iter().zip(&relative).all(|(c, r)| {
-                c.as_os_str()
-                    .as_encoded_bytes()
-                    .eq_ignore_ascii_case(r.as_os_str().as_encoded_bytes())
+                trim_trailing_dots_and_spaces(c.as_os_str().as_encoded_bytes())
+                    .eq_ignore_ascii_case(trim_trailing_dots_and_spaces(
+                        r.as_os_str().as_encoded_bytes(),
+                    ))
             })
     })
+}
+
+/// A name component without its trailing dots and spaces, which Windows
+/// drops when it opens a file
+/// (<https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file#naming-conventions>).
+fn trim_trailing_dots_and_spaces(component: &[u8]) -> &[u8] {
+    let end = component.iter().rposition(|b| *b != b'.' && *b != b' ').map_or(0, |i| i + 1);
+    &component[..end]
 }
 
 /// Appends `source_dir` to `tar` under `archive_root`, leaving out every
