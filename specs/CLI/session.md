@@ -2351,12 +2351,10 @@ finalization would still have waited for.
   waits for that step at most a **grace**, the end bound or 10 s, whichever
   is smaller. After that it stops waiting.
 - **Stopping.** Capture work stops between files and between Git commands. A
-  single Git command of the capture or of pinning is already limited by its
-  own deadline (30 s). So a step that was told to stop ends within one Git
-  command, even if the finalization has stopped waiting for it. Badge
-  attribution stops between repositories, but its own Git commands do not
-  have a deadline yet (see
-  [the tracking issue](../../issues/2026-11-24-badge-attribution-git-commands-have-no-deadline-and-can-hold-the-wrappers-exit.org)).
+  single Git command of the capture, of pinning or of badge attribution is
+  already limited by its own deadline (30 s). So a step that was told to stop
+  ends within one Git command, even if the finalization has stopped waiting
+  for it. Badge attribution stops between repositories.
 - **Leaving the process.** `ah` waits at most 60 s at exit for blocking work
   that is still running once its command has returned. It then exits without
   that work and logs that it did. Work that stops when told stops well within

@@ -28,11 +28,11 @@ use crate::paths::{
     INVENTORY_DOC_PATHSPECS, VENDORED_EXCLUDE_PATHSPECS, inventory_doc_exclusions,
     is_commit_doc_path,
 };
-use ah_process_output::ReliableWaitWithOutput;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 /// The most commits one attribution reads. A session that rewrote more
 /// history than this in one repository is attributed its newest commits
@@ -59,6 +59,26 @@ pub enum GitError {
     /// Git printed something this module does not understand.
     #[error("git {command}: unexpected output: {detail}")]
     Parse { command: String, detail: String },
+    /// Git did not finish within its deadline ([`GIT_DEADLINE`]), and was
+    /// killed.
+    #[error("git {command} did not finish within {deadline:?}; it was killed")]
+    TimedOut { command: String, deadline: Duration },
+}
+
+/// Start a Git child with [`ah_process_output::spawn`]. Under test its pid
+/// is recorded for the calling thread, so a test can tell that no child it
+/// started is left behind ([`SPAWNED`]).
+fn spawn(command: &mut Command) -> std::io::Result<std::process::Child> {
+    let child = ah_process_output::spawn(command)?;
+    #[cfg(test)]
+    SPAWNED.with(|pids| pids.borrow_mut().push(child.id()));
+    Ok(child)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The pids of the Git children this thread started ([`spawn`]).
+    static SPAWNED: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// A hardened `git -C <repo>` command (see the module documentation).
@@ -100,19 +120,48 @@ fn command(repo: &Path) -> Command {
 }
 
 /// The outcome of one Git command: its stdout, and whether it succeeded.
+#[derive(Debug)]
 pub(crate) struct Output {
     pub(crate) stdout: String,
     pub(crate) status: std::process::ExitStatus,
     pub(crate) stderr: String,
 }
 
-/// Run one Git command to completion, writing `stdin` (when given) to it.
+/// How long one Git command may run before it is killed: the per-command
+/// deadline `ah_local_db::session_git_state::git_output` gives the session
+/// Git capture's own commands. Badge attribution runs while the `ah` wrapper
+/// exits and while a session is finalized, and neither may wait without a
+/// bound (`specs/CLI/session.md` SESSEND-AREQ1): a Git that never returns
+/// (a hung filesystem, a FIFO where a file should be) would otherwise hold
+/// both. A pipeline of two commands ([`patch_ids`], [`diff_patch_id`]) has
+/// one deadline for both.
+const GIT_DEADLINE: Duration = Duration::from_secs(30);
+
+/// The longest pause between two checks of whether Git has exited
+/// ([`wait_within`]). The first check comes after 1 ms and the pause doubles
+/// up to this, so a quick command is seen almost at once and a slow one costs
+/// at most this much after it exits.
+const EXIT_POLL_CEILING: Duration = Duration::from_millis(20);
+
+/// Run one Git command to completion, writing `stdin` (when given) to it,
+/// and kill it if it is still running after [`GIT_DEADLINE`]
+/// ([`GitError::TimedOut`]).
 ///
-/// The input is written by a helper thread while this thread reads the
+/// The input is written by a helper thread while other threads read the
 /// command's output: `diff-tree --stdin` and `log --stdin` print as they
 /// read, so writing a long input before reading could fill the stdout pipe
 /// and deadlock both sides.
 pub(crate) fn run(repo: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<Output, GitError> {
+    run_within(repo, args, stdin, GIT_DEADLINE)
+}
+
+/// [`run`], with the deadline as a parameter so tests can use a short one.
+fn run_within(
+    repo: &Path,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+    deadline: Duration,
+) -> Result<Output, GitError> {
     let name = args.first().copied().unwrap_or_default().to_string();
     let mut command = command(repo);
     command.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -123,43 +172,124 @@ pub(crate) fn run(repo: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<Ou
         command: name.clone(),
         source,
     };
-    let mut child = ah_process_output::spawn(&mut command).map_err(io)?;
-    let pipe = child.stdin.take();
-    let (output, wrote) = std::thread::scope(|scope| {
-        // A writer that cannot start drops the pipe, so Git sees its input
-        // end early; that is reported as the write's failure below, and Git
-        // is still waited for.
+    let started = Instant::now();
+    let mut child = spawn(&mut command).map_err(io)?;
+    let (pipe, out, err) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+    let (status, stdout, stderr, wrote) = std::thread::scope(|scope| {
+        // Each pipe has its own thread, and this one waits for Git with the
+        // deadline. A thread that cannot start drops the pipe it was given,
+        // so Git sees its input end early or a closed output and exits (or
+        // is killed at the deadline); the start failure is reported below.
         let writer = match (stdin, pipe) {
             (Some(input), Some(mut pipe)) => Some(
-                std::thread::Builder::new()
-                    .name("ah-badge-git-stdin".to_string())
+                helper_thread("ah-badge-git-stdin")
                     .spawn_scoped(scope, move || pipe.write_all(input)),
             ),
             _ => None,
         };
-        // Not `Child::wait_with_output`, which reads stdout and stderr
-        // through poll(2) and panics when poll fails with EAGAIN, as it does
-        // while the kernel is short of memory: that aborted the `ah` wrapper
-        // (#679).
-        let output = child.reliable_wait_with_output();
+        let stdout =
+            helper_thread("ah-badge-git-stdout").spawn_scoped(scope, move || read_all(out));
+        let stderr =
+            helper_thread("ah-badge-git-stderr").spawn_scoped(scope, move || read_all(err));
+        let status = wait_within(&mut [(name.as_str(), &mut child)], started, deadline);
         let wrote = match writer {
             None => Ok(()),
-            Some(Err(error)) => Err(error),
-            Some(Ok(handle)) => join(handle),
+            Some(writer) => writer.and_then(join),
         };
-        (output, wrote)
+        (status, stdout.and_then(join), stderr.and_then(join), wrote)
     });
-    let output = output.map_err(io)?;
+    let [status] = status?;
+    let (stdout, stderr) = (stdout.map_err(io)?, stderr.map_err(io)?);
     // A write that fails (Git exited early) is reported only if Git says it
     // succeeded: otherwise Git's own status and stderr say why.
-    if output.status.success() {
+    if status.success() {
         wrote.map_err(io)?;
     }
     Ok(Output {
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        status: output.status,
-        stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        status,
+        stderr: String::from_utf8_lossy(&stderr).trim().to_string(),
     })
+}
+
+/// A named helper thread of this module, to start with `spawn_scoped`.
+fn helper_thread(name: &str) -> std::thread::Builder {
+    std::thread::Builder::new().name(name.to_string())
+}
+
+/// All of `pipe` (nothing when there is none), read with plain blocking
+/// reads. Not `Child::wait_with_output`, which reads stdout and stderr
+/// through poll(2) and panics when poll fails with EAGAIN, as it does while
+/// the kernel is short of memory: that aborted the `ah` wrapper (#679). The
+/// pipe is dropped when this returns, so after a failed read Git gets EPIPE
+/// on its next write instead of blocking on a full pipe.
+fn read_all(pipe: Option<impl Read>) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    if let Some(mut pipe) = pipe {
+        pipe.read_to_end(&mut bytes)?;
+    }
+    Ok(bytes)
+}
+
+/// Wait for every one of `children` (each with the command name errors
+/// report) to exit, until `deadline` has passed since `started`, and return
+/// their exit statuses in order.
+///
+/// When the deadline passes ([`GitError::TimedOut`], naming the first child
+/// still running) or a wait fails ([`GitError::Io`]), every child not yet
+/// reaped is killed and reaped before this returns. A child is killed only
+/// while it is unreaped, so it still owns its pid: the signal cannot reach
+/// another process that reused it. Killing Git closes its end of every pipe,
+/// so the threads that read or write them end too.
+///
+/// std has no wait with a timeout, so this polls `try_wait` (`waitpid` with
+/// `WNOHANG`), pausing between checks up to [`EXIT_POLL_CEILING`].
+fn wait_within<const N: usize>(
+    children: &mut [(&str, &mut std::process::Child); N],
+    started: Instant,
+    deadline: Duration,
+) -> Result<[ExitStatus; N], GitError> {
+    let until = started + deadline;
+    let mut statuses: [Option<ExitStatus>; N] = [None; N];
+    let mut pause = Duration::from_millis(1);
+    let failure = 'wait: loop {
+        for ((name, child), status) in children.iter_mut().zip(statuses.iter_mut()) {
+            if status.is_none() {
+                match child.try_wait() {
+                    Ok(exited) => *status = exited,
+                    Err(source) => {
+                        break 'wait GitError::Io {
+                            command: name.to_string(),
+                            source,
+                        };
+                    }
+                }
+            }
+        }
+        if statuses.iter().all(Option::is_some) {
+            // Every slot is `Some`, so the default is never used.
+            return Ok(statuses.map(Option::unwrap_or_default));
+        }
+        let now = Instant::now();
+        if now >= until {
+            let running = children.iter().zip(&statuses).find(|(_, status)| status.is_none());
+            break GitError::TimedOut {
+                command: running.map(|((name, _), _)| name.to_string()).unwrap_or_default(),
+                deadline,
+            };
+        }
+        std::thread::sleep(pause.min(until - now));
+        pause = (pause * 2).min(EXIT_POLL_CEILING);
+    };
+    for ((_, child), status) in children.iter_mut().zip(&statuses) {
+        if status.is_none() {
+            // Killing fails only for a child that has already exited, and
+            // reaping it then returns at once; either way it is reaped.
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+    Err(failure)
 }
 
 /// Join a helper thread that returns an I/O result; a panic is an error.
@@ -568,6 +698,14 @@ pub fn patch_id(repo: &Path, sha: &str) -> Result<Option<String>, GitError> {
 /// 59b30bd00ea.)
 /// Patches stream through and are never held whole.
 pub(crate) fn patch_ids(repo: &Path, shas: &[&str]) -> Result<HashMap<String, String>, GitError> {
+    patch_ids_within(repo, shas, GIT_DEADLINE)
+}
+
+fn patch_ids_within(
+    repo: &Path,
+    shas: &[&str],
+    deadline: Duration,
+) -> Result<HashMap<String, String>, GitError> {
     let io = |command: &str| {
         let command = command.to_string();
         move |source| GitError::Io { command, source }
@@ -596,8 +734,9 @@ pub(crate) fn patch_ids(repo: &Path, shas: &[&str]) -> Result<HashMap<String, St
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut diff = ah_process_output::spawn(&mut diff_command).map_err(io("diff-tree"))?;
-    let mut ids = match ah_process_output::spawn(&mut id_command) {
+    let started = Instant::now();
+    let mut diff = spawn(&mut diff_command).map_err(io("diff-tree"))?;
+    let mut ids = match spawn(&mut id_command) {
         Ok(child) => child,
         Err(source) => {
             let _ = diff.kill();
@@ -608,37 +747,43 @@ pub(crate) fn patch_ids(repo: &Path, shas: &[&str]) -> Result<HashMap<String, St
     let input: String = shas.iter().flat_map(|sha| [*sha, "\n"]).collect();
     let requested: HashSet<&str> = shas.iter().copied().collect();
     let (diff_in, diff_out, diff_err) = (diff.stdin.take(), diff.stdout.take(), diff.stderr.take());
-    let ids_in = ids.stdin.take();
+    let (ids_in, ids_out, ids_err) = (ids.stdin.take(), ids.stdout.take(), ids.stderr.take());
     // Each pipe has its own thread, so none can fill while another is being
-    // written. A thread that cannot start drops the pipes it was given, which
-    // ends both processes (end of input, or a closed output), so every wait
-    // below still returns; the start failure is then reported.
-    let (wrote, relayed, diff_stderr, printed) = std::thread::scope(|scope| {
-        let thread = |name: &str| std::thread::Builder::new().name(name.to_string());
-        let requested = &requested;
-        let writer = thread("ah-badge-git-stdin").spawn_scoped(scope, move || match diff_in {
-            Some(mut pipe) => pipe.write_all(input.as_bytes()),
-            None => Err(std::io::Error::other("diff-tree has no stdin")),
+    // written, and this thread waits for both processes with the deadline. A
+    // thread that cannot start drops the pipes it was given, which ends both
+    // processes (end of input, or a closed output), so the wait below still
+    // returns; the start failure is then reported.
+    let (statuses, wrote, relayed, diff_stderr, printed, ids_stderr) =
+        std::thread::scope(|scope| {
+            let requested = &requested;
+            let writer =
+                helper_thread("ah-badge-git-stdin").spawn_scoped(scope, move || match diff_in {
+                    Some(mut pipe) => pipe.write_all(input.as_bytes()),
+                    None => Err(std::io::Error::other("diff-tree has no stdin")),
+                });
+            let relay = helper_thread("ah-badge-git-relay")
+                .spawn_scoped(scope, move || relay_patches(diff_out, ids_in, requested));
+            let errors = helper_thread("ah-badge-git-stderr")
+                .spawn_scoped(scope, move || read_all(diff_err));
+            let printed =
+                helper_thread("ah-badge-git-stdout").spawn_scoped(scope, move || read_all(ids_out));
+            let ids_errors =
+                helper_thread("ah-badge-git-stderr").spawn_scoped(scope, move || read_all(ids_err));
+            let statuses = wait_within(
+                &mut [("diff-tree", &mut diff), ("patch-id", &mut ids)],
+                started,
+                deadline,
+            );
+            (
+                statuses,
+                writer.and_then(join),
+                relay.and_then(join),
+                errors.and_then(join),
+                printed.and_then(join),
+                ids_errors.and_then(join),
+            )
         });
-        let relay = thread("ah-badge-git-relay")
-            .spawn_scoped(scope, move || relay_patches(diff_out, ids_in, requested));
-        let errors = thread("ah-badge-git-stderr").spawn_scoped(scope, move || {
-            let mut stderr = Vec::new();
-            if let Some(mut pipe) = diff_err {
-                pipe.read_to_end(&mut stderr)?;
-            }
-            Ok(stderr)
-        });
-        let printed = ids.reliable_wait_with_output();
-        (
-            writer.and_then(join),
-            relay.and_then(join),
-            errors.and_then(join),
-            printed,
-        )
-    });
-    let diff_status = diff.wait().map_err(io("diff-tree"))?;
-    let printed = printed.map_err(io("patch-id"))?;
+    let [diff_status, ids_status] = statuses?;
     if !diff_status.success() {
         return Err(GitError::Failed {
             command: "diff-tree".into(),
@@ -648,13 +793,17 @@ pub(crate) fn patch_ids(repo: &Path, shas: &[&str]) -> Result<HashMap<String, St
                 .unwrap_or_default(),
         });
     }
-    if !printed.status.success() {
+    if !ids_status.success() {
         return Err(GitError::Failed {
             command: "patch-id".into(),
-            status: printed.status.to_string(),
-            stderr: String::from_utf8_lossy(&printed.stderr).trim().to_string(),
+            status: ids_status.to_string(),
+            stderr: ids_stderr
+                .map(|stderr| String::from_utf8_lossy(&stderr).trim().to_string())
+                .unwrap_or_default(),
         });
     }
+    let printed = printed.map_err(io("patch-id"))?;
+    ids_stderr.map_err(io("patch-id"))?;
     wrote.map_err(io("diff-tree"))?;
     diff_stderr.map_err(io("diff-tree"))?;
     let with_patch = relayed.map_err(io("patch-id"))?;
@@ -663,7 +812,7 @@ pub(crate) fn patch_ids(repo: &Path, shas: &[&str]) -> Result<HashMap<String, St
         detail: detail.into(),
     };
     let mut printed_ids = HashMap::new();
-    for line in String::from_utf8_lossy(&printed.stdout).lines() {
+    for line in String::from_utf8_lossy(&printed).lines() {
         let mut columns = line.split_whitespace();
         let (Some(id), Some(commit)) = (columns.next(), columns.next()) else {
             continue;
@@ -737,6 +886,15 @@ fn relay_patches(
 /// pipe between them, no text conversion), so a patch of non-UTF-8 text has
 /// the id Git gives it, as for a commit's.
 pub(crate) fn diff_patch_id(repo: &Path, from: &str, to: &str) -> Result<Option<String>, GitError> {
+    diff_patch_id_within(repo, from, to, GIT_DEADLINE)
+}
+
+fn diff_patch_id_within(
+    repo: &Path,
+    from: &str,
+    to: &str,
+    deadline: Duration,
+) -> Result<Option<String>, GitError> {
     if !is_object_id(from) || !is_object_id(to) {
         return Err(GitError::Parse {
             command: "diff-tree".into(),
@@ -764,7 +922,8 @@ pub(crate) fn diff_patch_id(repo: &Path, from: &str, to: &str) -> Result<Option<
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut diff = ah_process_output::spawn(&mut diff_command).map_err(io("diff-tree"))?;
+    let started = Instant::now();
+    let mut diff = spawn(&mut diff_command).map_err(io("diff-tree"))?;
     let Some(patch) = diff.stdout.take() else {
         let _ = diff.kill();
         let _ = diff.wait();
@@ -778,7 +937,7 @@ pub(crate) fn diff_patch_id(repo: &Path, from: &str, to: &str) -> Result<Option<
         .stdin(Stdio::from(patch))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let ids = match ah_process_output::spawn(&mut id_command) {
+    let mut ids = match spawn(&mut id_command) {
         Ok(child) => child,
         Err(source) => {
             let _ = diff.kill();
@@ -787,23 +946,30 @@ pub(crate) fn diff_patch_id(repo: &Path, from: &str, to: &str) -> Result<Option<
         }
     };
     let diff_err = diff.stderr.take();
-    // diff-tree's stderr is read on its own thread so it can never fill
-    // while this thread waits for patch-id.
-    let (diff_stderr, printed) = std::thread::scope(|scope| {
-        let errors = std::thread::Builder::new()
-            .name("ah-badge-git-stderr".to_string())
-            .spawn_scoped(scope, move || {
-                let mut stderr = Vec::new();
-                if let Some(mut pipe) = diff_err {
-                    pipe.read_to_end(&mut stderr)?;
-                }
-                Ok(stderr)
-            });
-        let printed = ids.reliable_wait_with_output();
-        (errors.and_then(join), printed)
+    let (ids_out, ids_err) = (ids.stdout.take(), ids.stderr.take());
+    // Each output pipe is read on its own thread so none can fill while this
+    // thread waits for both processes with the deadline. A reader that cannot
+    // start drops its pipe, so the process writing it exits on EPIPE.
+    let (statuses, diff_stderr, printed, ids_stderr) = std::thread::scope(|scope| {
+        let errors =
+            helper_thread("ah-badge-git-stderr").spawn_scoped(scope, move || read_all(diff_err));
+        let printed =
+            helper_thread("ah-badge-git-stdout").spawn_scoped(scope, move || read_all(ids_out));
+        let ids_errors =
+            helper_thread("ah-badge-git-stderr").spawn_scoped(scope, move || read_all(ids_err));
+        let statuses = wait_within(
+            &mut [("diff-tree", &mut diff), ("patch-id", &mut ids)],
+            started,
+            deadline,
+        );
+        (
+            statuses,
+            errors.and_then(join),
+            printed.and_then(join),
+            ids_errors.and_then(join),
+        )
     });
-    let diff_status = diff.wait().map_err(io("diff-tree"))?;
-    let printed = printed.map_err(io("patch-id"))?;
+    let [diff_status, ids_status] = statuses?;
     if !diff_status.success() {
         return Err(GitError::Failed {
             command: "diff-tree".into(),
@@ -813,17 +979,21 @@ pub(crate) fn diff_patch_id(repo: &Path, from: &str, to: &str) -> Result<Option<
                 .unwrap_or_default(),
         });
     }
-    if !printed.status.success() {
+    if !ids_status.success() {
         return Err(GitError::Failed {
             command: "patch-id".into(),
-            status: printed.status.to_string(),
-            stderr: String::from_utf8_lossy(&printed.stderr).trim().to_string(),
+            status: ids_status.to_string(),
+            stderr: ids_stderr
+                .map(|stderr| String::from_utf8_lossy(&stderr).trim().to_string())
+                .unwrap_or_default(),
         });
     }
     diff_stderr.map_err(io("diff-tree"))?;
+    let printed = printed.map_err(io("patch-id"))?;
+    ids_stderr.map_err(io("patch-id"))?;
     // One `<patch id> <commit id>` line, the commit id all zeros since a
     // tree diff names no commit; nothing for an empty diff.
-    let stdout = String::from_utf8_lossy(&printed.stdout);
+    let stdout = String::from_utf8_lossy(&printed);
     let Some(line) = stdout.lines().find(|line| !line.trim().is_empty()) else {
         return Ok(None);
     };
@@ -1062,5 +1232,144 @@ mod scrub_tests {
             "vacuity: {seen}"
         );
         assert!(!seen.contains("planted"), "{seen}");
+    }
+}
+
+/// The per-command deadline (SESSEND-AREQ1), against a Git that blocks.
+/// Unix only: the blocking repository is made with `mkfifo`.
+#[cfg(test)]
+#[cfg(unix)]
+mod deadline_tests {
+    use super::*;
+    use ah_process_output::ReliableOutput as _;
+    use std::time::{Duration, Instant};
+
+    /// The deadline the deadline tests give Git: short, so they finish fast.
+    const SHORT_DEADLINE: Duration = Duration::from_millis(300);
+
+    /// How much longer than its deadline a call may take to kill and reap
+    /// Git and end its threads; generous, for a loaded host.
+    const MARGIN: Duration = Duration::from_secs(10);
+
+    /// A repository every Git command blocks on: its `HEAD` is a FIFO nobody
+    /// writes, and Git opens `HEAD` to recognise the repository, so the open
+    /// never returns.
+    fn blocking_repository() -> tempfile::TempDir {
+        let repo = tempfile::tempdir().unwrap();
+        let init = Command::new("git")
+            .args(["init", "-q"])
+            .arg(repo.path())
+            .reliable_output()
+            .unwrap();
+        assert!(init.status.success());
+        let head = repo.path().join(".git").join("HEAD");
+        std::fs::remove_file(&head).unwrap();
+        let fifo = Command::new("mkfifo").arg(&head).reliable_output().unwrap();
+        assert!(fifo.status.success(), "mkfifo: {fifo:?}");
+        repo
+    }
+
+    /// Whether process `pid` still exists, running or unreaped (`kill -0`
+    /// succeeds for a zombie too).
+    fn exists(pid: u32) -> bool {
+        Command::new("sh")
+            .args(["-c", "kill -0 \"$1\" 2>/dev/null", "sh", &pid.to_string()])
+            .reliable_output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+    }
+
+    /// Run `call` on a thread of its own, and return what it returned, how
+    /// long it took, and the pids of the Git children it started. Panics
+    /// when it has not returned within [`SHORT_DEADLINE`] plus [`MARGIN`]:
+    /// a call that ignores its deadline never returns from a blocking
+    /// repository, and the test must fail rather than hang.
+    fn spawned<T: Send + 'static>(
+        call: impl FnOnce() -> T + Send + 'static,
+    ) -> (T, Duration, Vec<u32>) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            let result = call();
+            let _ = sender.send((result, SPAWNED.with(|pids| pids.take())));
+        });
+        let (result, pids) = receiver.recv_timeout(SHORT_DEADLINE + MARGIN).unwrap_or_else(|_| {
+            panic!(
+                "Git was still waited for {:?} after a {SHORT_DEADLINE:?} deadline",
+                started.elapsed()
+            )
+        });
+        (result, started.elapsed(), pids)
+    }
+
+    /// The checks every deadline test makes: the call failed with
+    /// [`GitError::TimedOut`] naming one of `commands`, not before its
+    /// deadline, it started Git, and every Git child it started is gone.
+    fn assert_stopped_at_deadline<T: std::fmt::Debug>(
+        outcome: (Result<T, GitError>, Duration, Vec<u32>),
+        commands: &[&str],
+    ) {
+        let (result, elapsed, pids) = outcome;
+        match result {
+            Err(GitError::TimedOut { command, deadline }) => {
+                assert!(commands.contains(&command.as_str()), "{command}");
+                assert_eq!(deadline, SHORT_DEADLINE);
+            }
+            other => panic!("expected a timeout, got {other:?}"),
+        }
+        assert!(elapsed >= SHORT_DEADLINE, "returned after {elapsed:?}");
+        assert!(!pids.is_empty(), "vacuity: no Git child was started");
+        let left: Vec<u32> = pids.into_iter().filter(|pid| exists(*pid)).collect();
+        assert!(left.is_empty(), "Git children left behind: {left:?}");
+    }
+
+    /// `run` kills, reaps and reports a Git command that outlives its
+    /// deadline (SESSEND-AREQ1).
+    #[test]
+    fn run_stops_git_at_its_deadline() {
+        let repo = blocking_repository();
+        let path = repo.path().to_path_buf();
+        let outcome =
+            spawned(move || run_within(&path, &["rev-parse", "HEAD"], None, SHORT_DEADLINE));
+        assert_stopped_at_deadline(outcome, &["rev-parse"]);
+    }
+
+    /// The same with input Git never reads: more than a pipe holds, so the
+    /// writer thread is blocked on a full pipe when the deadline passes,
+    /// and must still end.
+    #[test]
+    fn run_with_unread_input_stops_git_at_its_deadline() {
+        let repo = blocking_repository();
+        let path = repo.path().to_path_buf();
+        let input = "0".repeat(40).repeat(1 << 15).into_bytes();
+        let outcome = spawned(move || {
+            run_within(
+                &path,
+                &["cat-file", "--batch-check"],
+                Some(&input),
+                SHORT_DEADLINE,
+            )
+        });
+        assert_stopped_at_deadline(outcome, &["cat-file"]);
+    }
+
+    /// `patch_ids` stops both commands of its pipeline at the deadline.
+    #[test]
+    fn patch_ids_stops_git_at_its_deadline() {
+        let repo = blocking_repository();
+        let path = repo.path().to_path_buf();
+        let sha = "1".repeat(40);
+        let outcome = spawned(move || patch_ids_within(&path, &[&sha], SHORT_DEADLINE));
+        assert_stopped_at_deadline(outcome, &["diff-tree", "patch-id"]);
+    }
+
+    /// `diff_patch_id` stops both commands of its pipeline at the deadline.
+    #[test]
+    fn diff_patch_id_stops_git_at_its_deadline() {
+        let repo = blocking_repository();
+        let path = repo.path().to_path_buf();
+        let (from, to) = ("1".repeat(40), "2".repeat(40));
+        let outcome = spawned(move || diff_patch_id_within(&path, &from, &to, SHORT_DEADLINE));
+        assert_stopped_at_deadline(outcome, &["diff-tree", "patch-id"]);
     }
 }
