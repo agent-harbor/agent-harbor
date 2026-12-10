@@ -12,6 +12,7 @@ use ah_domain_types::scheduled_task::{
     ScheduledTaskSpec, ScheduledTaskStatus,
 };
 use ah_local_db::{Database, PoolConfig, ScheduledTasksStore};
+use ah_scheduled_tasks_parser::{DEFAULT_JITTER_CAP_SECS, ScheduleError};
 use ah_scheduled_tasks_tools::{
     CreateInput, ListInput, ScheduledTaskTools, ToolError, TriggerInput, UpdateInput,
 };
@@ -623,4 +624,131 @@ async fn tool_with_wakeup_sends_signal_on_create() {
         rx.try_recv().is_ok(),
         "wake-up signal expected after create"
     );
+}
+
+// =====================================================================
+// Schedule validation parity with REST
+// (issues/2026-11-08-the-manager-scheduled-task-tools-accept-schedules-the-rest-surface-refuses.org)
+// =====================================================================
+
+/// Every row in the tenant, disabled ones included, so a refused create
+/// cannot hide behind the default `list` filter.
+async fn all_tasks(
+    tools: &ScheduledTaskTools<'_>,
+) -> Vec<ah_domain_types::scheduled_task::ScheduledTask> {
+    tools
+        .list(ListInput {
+            include_disabled: true,
+            paused: None,
+        })
+        .await
+        .expect("list all tasks")
+}
+
+/// Spec § Jitter caps `jitter_secs` at the host limit
+/// (`DEFAULT_JITTER_CAP_SECS`, 3600); REST answers
+/// `scheduled_task_schedule_invalid`, so the tool refuses with
+/// `ToolError::Schedule` and stores nothing.
+#[tokio::test]
+#[file_serial(scheduled_tasks_tools)]
+async fn tool_create_refuses_jitter_above_cap() {
+    let (db, _dir) = fresh_db().await;
+    let tools = ScheduledTaskTools::new(db.pool(), TENANT.into());
+
+    let mut input = simple_task_input("over-jittered", "0 * * * *");
+    input.schedule.jitter_secs = DEFAULT_JITTER_CAP_SECS + 1;
+    let err = tools.create(input).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ToolError::Schedule(ScheduleError::JitterTooLarge {
+                jitter_secs: 3601,
+                cap: 3600
+            })
+        ),
+        "got {err:?}"
+    );
+    assert!(
+        all_tasks(&tools).await.is_empty(),
+        "a refused create must store nothing"
+    );
+}
+
+/// A schedule that does not evaluate (unknown timezone, malformed cron)
+/// would be stored as an enabled task with `next_fire_at = None` that never
+/// fires; REST refuses it, so the tool does too and stores nothing.
+#[tokio::test]
+#[file_serial(scheduled_tasks_tools)]
+async fn tool_create_refuses_schedule_that_does_not_evaluate() {
+    let (db, _dir) = fresh_db().await;
+    let tools = ScheduledTaskTools::new(db.pool(), TENANT.into());
+
+    let mut input = simple_task_input("nowhere-tz", "0 * * * *");
+    input.schedule.timezone = "Africa/Atlantis".to_string();
+    let err = tools.create(input).await.unwrap_err();
+    assert!(
+        matches!(err, ToolError::Schedule(ScheduleError::UnknownTimezone(_))),
+        "got {err:?}"
+    );
+
+    let input = simple_task_input("bad-cron", "not a cron expression");
+    let err = tools.create(input).await.unwrap_err();
+    assert!(matches!(err, ToolError::Schedule(_)), "got {err:?}");
+
+    assert!(
+        all_tasks(&tools).await.is_empty(),
+        "a refused create must store nothing"
+    );
+}
+
+/// An update that sets an over-cap jitter or a schedule that does not
+/// evaluate is refused with `ToolError::Schedule`, and the stored row keeps
+/// its previous schedule and `next_fire_at`.
+#[tokio::test]
+#[file_serial(scheduled_tasks_tools)]
+async fn tool_update_refuses_invalid_schedule_and_keeps_row() {
+    let (db, _dir) = fresh_db().await;
+    let tools = ScheduledTaskTools::new(db.pool(), TENANT.into());
+
+    let task = tools.create(simple_task_input("keep-me", "0 * * * *")).await.expect("create");
+    let before = tools.show(&task.id).await.expect("show before").task;
+
+    let mut over_jittered = before.schedule.clone();
+    over_jittered.jitter_secs = DEFAULT_JITTER_CAP_SECS + 1;
+    let err = tools
+        .update(
+            &task.id,
+            UpdateInput {
+                schedule: Some(over_jittered),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ToolError::Schedule(ScheduleError::JitterTooLarge { .. })
+        ),
+        "got {err:?}"
+    );
+    assert_eq!(tools.show(&task.id).await.expect("show").task, before);
+
+    let mut unknown_tz = before.schedule.clone();
+    unknown_tz.timezone = "Africa/Atlantis".to_string();
+    let err = tools
+        .update(
+            &task.id,
+            UpdateInput {
+                schedule: Some(unknown_tz),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ToolError::Schedule(ScheduleError::UnknownTimezone(_))),
+        "got {err:?}"
+    );
+    assert_eq!(tools.show(&task.id).await.expect("show").task, before);
 }

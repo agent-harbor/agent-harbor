@@ -56,8 +56,9 @@ use ah_domain_types::scheduled_task::{
 };
 use ah_local_db::{ScheduledTasksDbError, ScheduledTasksStore};
 use ah_scheduled_tasks_parser::{
-    ParseError, ScheduleError, parse_natural as parse_natural_inner, preview_fires,
-    preview_fires_for_task, scheduled_next_fire_at,
+    DEFAULT_JITTER_CAP_SECS, ParseError, ScheduleError, check_jitter,
+    parse_natural as parse_natural_inner, preview_fires, preview_fires_for_task,
+    scheduled_next_fire_at,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -336,13 +337,11 @@ impl<'a> ScheduledTaskTools<'a> {
         // A one-shot in the past, beyond the horizon or with jitter would
         // never fire: refuse it instead of storing a task that sits idle.
         ah_scheduled_tasks_parser::check_one_shot(&task.schedule, now)?;
-        // Best-effort compute next_fire_at (through the helper the REST
-        // surface and the Runner share, so it is anchored and jittered the
-        // same way) so the Runner picks it up on its next poll. A schedule
-        // that fails to compute a next fire at creation time is allowed;
-        // the row is persisted with `next_fire_at = None` and the operator
-        // can patch later.
-        task.next_fire_at = scheduled_next_fire_at(&task, now).ok().flatten();
+        // Compute next_fire_at the way REST create does, so the Runner picks
+        // it up on its next poll; a schedule REST refuses (jitter over the
+        // cap, or one that does not evaluate) is refused here too, before
+        // anything is stored.
+        task.next_fire_at = computed_next_fire_at(&task, now)?;
         self.store.create_task(&task).await?;
         self.wake_runner();
         Ok(task)
@@ -428,7 +427,7 @@ impl<'a> ScheduledTaskTools<'a> {
             ah_scheduled_tasks_parser::check_one_shot(&current.schedule, now)?;
         }
         if schedule_changed || hold_changed {
-            current.next_fire_at = scheduled_next_fire_at(&current, now).ok().flatten();
+            current.next_fire_at = computed_next_fire_at(&current, now)?;
         }
         current.updated_at = now;
         self.store.update_task(&current).await?;
@@ -642,6 +641,34 @@ impl<'a> ScheduledTaskTools<'a> {
             next_fires,
         })
     }
+}
+
+// ---------------------------------------------------------------------
+// Schedule validation shared by create and update
+// ---------------------------------------------------------------------
+
+/// The `next_fire_at` `task` should carry at `now`, refusing what the REST
+/// surface refuses with `400 scheduled_task_schedule_invalid`: a
+/// `jitter_secs` above the host cap (spec § "Jitter"), or a schedule that
+/// does not evaluate (malformed expression, unknown timezone), which would
+/// otherwise be stored as an enabled task that never fires.
+///
+/// Mirrors the REST handlers' private `computed_next_fire_at`
+/// (`crates/ah-rest-server/src/handlers/scheduled_tasks.rs`): the tools
+/// perform the same create/update operations in-process (spec
+/// § "Manager-Agent tool surface"), so the two surfaces must accept the same
+/// schedules.
+fn computed_next_fire_at(
+    task: &ScheduledTask,
+    now: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>, ScheduleError> {
+    check_jitter(&task.schedule, DEFAULT_JITTER_CAP_SECS)?;
+    // A retired practice-owned task never fires: nothing re-arms it but its
+    // revival by reconciliation.
+    if task.retired_at.is_some() {
+        return Ok(None);
+    }
+    scheduled_next_fire_at(task, now)
 }
 
 // ---------------------------------------------------------------------
