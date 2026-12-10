@@ -811,12 +811,12 @@ impl DeliveredAgentConfig {
 pub(crate) enum RacePoint {
     /// A directory on the way to an entry was looked at; teardown is about
     /// to open it.
-    BeforeDescend,
+    Descend,
     /// The entry was looked at; teardown is about to remove it.
-    BeforeUnlink,
+    Unlink,
     /// A file was read and its new contents decided; teardown is about to
     /// put them in place.
-    BeforeReplace,
+    Replace,
 }
 
 /// Let a test act at `point`, on the entry at `path`, as a process racing
@@ -994,7 +994,6 @@ pub(crate) mod confined {
     use std::io::{self, Read as _, Write as _};
     use std::os::fd::{AsRawFd as _, FromRawFd as _, IntoRawFd as _, OwnedFd};
     use std::os::unix::ffi::OsStrExt as _;
-    use std::os::unix::fs::PermissionsExt as _;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1052,7 +1051,7 @@ pub(crate) mod confined {
                 }
                 Kind::Other => return Err(io::Error::from_raw_os_error(libc::ENOTDIR)),
             }
-            super::race_point(RacePoint::BeforeDescend, &at);
+            super::race_point(RacePoint::Descend, &at);
             // `O_NOFOLLOW` again: a link put there since `kind_at` looked is
             // refused (`ELOOP` or `ENOTDIR`), not followed.
             dir = open_directory(Some(&dir), &name, true)?;
@@ -1078,7 +1077,7 @@ pub(crate) mod confined {
             return Ok(());
         };
         let kind = kind_at(&dir, &name)?;
-        super::race_point(RacePoint::BeforeUnlink, &at);
+        super::race_point(RacePoint::Unlink, &at);
         match (kind, removal) {
             (Kind::Link, Removal::File | Removal::Tree) => {
                 unlink_at(&dir, &name, false)?;
@@ -1148,10 +1147,12 @@ pub(crate) mod confined {
                     format!("{} is not a regular file", at.display()),
                 ));
             }
+            let mut file = std::fs::File::from(file);
+            let permissions = file.metadata()?.permissions();
             let mut bytes = Vec::new();
-            std::fs::File::from(file).read_to_end(&mut bytes)?;
+            file.read_to_end(&mut bytes)?;
             let change = edit(&bytes)?;
-            super::race_point(RacePoint::BeforeReplace, &at);
+            super::race_point(RacePoint::Replace, &at);
             match stat_at(&dir, &name) {
                 Ok(now) if now.st_dev == read.st_dev && now.st_ino == read.st_ino => {}
                 // Replaced or removed since it was read: read it again.
@@ -1162,7 +1163,7 @@ pub(crate) mod confined {
             return match change {
                 Edit::Keep => Ok(()),
                 Edit::Remove => unlink_at(&dir, &name, false),
-                Edit::Replace(contents) => replace(&dir, &name, &contents, read.st_mode & 0o7777),
+                Edit::Replace(contents) => replace(&dir, &name, &contents, permissions),
             };
         }
         Err(io::Error::other(format!(
@@ -1171,9 +1172,15 @@ pub(crate) mod confined {
         )))
     }
 
-    /// Put `contents` at `name` in `dir` atomically, with permission bits
-    /// `mode`: a new file next to it, synced, renamed over the name.
-    fn replace(dir: &OwnedFd, name: &CStr, contents: &[u8], mode: libc::mode_t) -> io::Result<()> {
+    /// Put `contents` at `name` in `dir` atomically, with `permissions` (the
+    /// file's it replaces): a new file next to it, synced, renamed over the
+    /// name.
+    fn replace(
+        dir: &OwnedFd,
+        name: &CStr,
+        contents: &[u8],
+        permissions: std::fs::Permissions,
+    ) -> io::Result<()> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let mut temporary = b".".to_vec();
         temporary.extend_from_slice(name.to_bytes());
@@ -1204,7 +1211,7 @@ pub(crate) mod confined {
         // SAFETY: `openat` returned a new descriptor nothing else owns.
         let mut file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
         let written = (|| {
-            file.set_permissions(std::fs::Permissions::from_mode(u32::from(mode)))?;
+            file.set_permissions(permissions)?;
             file.write_all(contents)?;
             file.sync_all()?;
             // SAFETY: both names are NUL-terminated and `dir` is open.

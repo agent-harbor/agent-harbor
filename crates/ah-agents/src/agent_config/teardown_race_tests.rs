@@ -186,7 +186,7 @@ fn keyed_restore_does_not_write_through_a_file_swapped_for_a_link() {
     let (path, restore) = delivered_settings(root.path());
     let canary = canary_at(&root.path().join("outside/settings.json"));
     let race = Race::at(
-        RacePoint::BeforeReplace,
+        RacePoint::Replace,
         path.clone(),
         swap_file_for_link(path, canary.clone()),
     );
@@ -206,11 +206,7 @@ fn keyed_restore_does_not_write_through_a_directory_swapped_for_a_link() {
     let outside = root.path().join("outside");
     let canary = canary_at(&outside.join("settings.json"));
     let dir = path.parent().expect("a file path").to_path_buf();
-    let race = Race::at(
-        RacePoint::BeforeReplace,
-        path,
-        swap_dir_for_link(dir, outside),
-    );
+    let race = Race::at(RacePoint::Replace, path, swap_dir_for_link(dir, outside));
     let outcome = format!("{:?}", restore.restore());
     assert_canary_kept(
         "keyed_restore_does_not_write_through_a_directory_swapped_for_a_link",
@@ -226,7 +222,7 @@ fn exclude_restore_does_not_write_through_a_file_swapped_for_a_link() {
     let (exclude, mut delivered) = delivered_workspace(root.path());
     let canary = canary_at(&root.path().join("outside/exclude"));
     let race = Race::at(
-        RacePoint::BeforeReplace,
+        RacePoint::Replace,
         exclude.clone(),
         swap_file_for_link(exclude, canary.clone()),
     );
@@ -247,7 +243,7 @@ fn exclude_restore_does_not_write_through_a_directory_swapped_for_a_link() {
     let canary = canary_at(&outside.join("exclude"));
     let info = exclude.parent().expect("a file path").to_path_buf();
     let race = Race::at(
-        RacePoint::BeforeReplace,
+        RacePoint::Replace,
         exclude,
         swap_dir_for_link(info, outside),
     );
@@ -280,7 +276,7 @@ fn removal_does_not_follow_a_directory_swapped_for_a_link() {
     let canary = canary_at(&outside.join("commands/a.md"));
     let dir = home.join(".agent");
     let race = Race::at(
-        RacePoint::BeforeDescend,
+        RacePoint::Descend,
         dir.clone(),
         swap_dir_for_link(dir, outside),
     );
