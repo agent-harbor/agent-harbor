@@ -68,10 +68,7 @@ Each was sent to audit-mgr as a SECURITY message as soon as it was confirmed.
 2. **Held-login handover on sync**: HELD, fix pending. <!-- 4b: neutralised -->
 3. **Vault object envelope binding**: HELD, fix pending. <!-- 4b: neutralised -->
 4. **Static credential egress hosts**: HELD, fix pending. <!-- 4b: neutralised -->
-5. **M20 `llm-api-proxy credential-broker-serve` accepts any local client**
-   (`crates/llm-api-proxy/src/credential_broker.rs:835-938`, loopback TCP, no token or peer
-   check). Use only (no extraction). Not started by `ah` (`specs/LLM-Request-Capture.md:531-532`).
-   Low now, medium when deployed on a multi-user host.
+5. **M20 credential broker local listener**: HELD, fix pending. <!-- 4b: neutralised -->
 6. **M20 broker follows redirects with the key attached** (`credential_broker.rs:690-705`;
    reqwest's default policy strips `Authorization` but not `x-api-key`). Latent.
 7. **Image credential guard gaps** (`crates/ah-image-credential-guard/src/lib.rs`):
