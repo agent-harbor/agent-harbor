@@ -615,7 +615,7 @@ pub fn project_org_chart(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::template_workspace_config;
+    use crate::tests::{seat_bound_trustee, template_workspace_config};
     use ah_extensions::builtin::BuiltinCatalog;
     use ah_rest_api_contract::org::{HeartbeatRunStatus, OracleSessionStatus};
     use serde_json::json;
@@ -641,12 +641,15 @@ mod tests {
     }
 
     /// `template_workspace_config` plus the `schedules` / `triggers` /
-    /// `enabled_practices` keys the materializer writes for `template`.
+    /// `enabled_practices` keys the materializer writes for `template`, and a
+    /// trustee bound to an account on its `spend.approve` chain, without whom
+    /// a template with a ceiling does not resolve (`seat_bound_trustee`).
     fn full_config(name: &str) -> Value {
         let catalog = BuiltinCatalog::discover(&ah_lib_loader::AhLib::embedded());
         let manifest = &catalog.get(name).expect("built-in template").manifest;
         let spec = manifest.resolve_workspace_template(&Default::default()).expect("resolves");
         let mut config = template_workspace_config(name, &[]);
+        seat_bound_trustee(&mut config);
         config["workspace_template"]["enabled_practices"] = json!(spec.enabled_practices);
         let mut schedules = serde_json::Map::new();
         for s in &spec.schedules {
@@ -771,7 +774,8 @@ mod tests {
     fn escalation_chains_cover_every_category_and_the_default() {
         let mut config = full_config("solo-full-company");
         config["org"]["people"] = json!([
-            { "id": "ada", "name": "Ada", "roles": ["founder_owner"], "chat": { "slack": "U1", "telegram": "@ada" } },
+            { "id": "ada", "name": "Ada", "roles": ["founder_owner"], "chat": { "slack": "U1", "telegram": "@ada" },
+              "ah-user-ids": ["acct-ada"] },
             { "id": "bob", "roles": ["marketing_owner"] },
         ]);
         let chart = project_org_chart(
@@ -811,9 +815,15 @@ mod tests {
             serde_json::to_string(&chart).expect("json").find("U1").is_none(),
             "chat handles are not projected"
         );
-        // No `[org.escalation]` -> no chains.
+        // No `[org.escalation]` -> no chains. Nobody could be paged on a
+        // trip, so the template's ceiling is taken out too, or the
+        // configuration would be refused.
         let mut bare = config.clone();
         bare["org"].as_object_mut().expect("org").remove("escalation");
+        bare["extensions"]["solo-full-company"]["options"]
+            .as_object_mut()
+            .expect("options")
+            .remove("monthly_spend_cap_usd");
         let chart = project_org_chart(None, &bare, None, &OrgChartLive::default());
         assert!(chart.expect("projects").escalation_chains.is_empty());
     }

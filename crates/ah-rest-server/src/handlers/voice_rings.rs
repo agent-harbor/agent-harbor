@@ -572,6 +572,43 @@ pub async fn respond_urgent_call(
 }
 
 /// `GET /api/v1/voice/rings`: what rings now.
+/// `GET /voice/call-records`'s query: the oldest ring time to list.
+#[derive(Debug, Default, Deserialize)]
+pub struct CallRecordsQuery {
+    #[serde(default)]
+    pub since: Option<DateTime<Utc>>,
+}
+
+/// The user's call records, newest first (API.md `GET /voice/call-records`).
+pub async fn list_call_records(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Query(query): Query<CallRecordsQuery>,
+) -> Response {
+    let since_ms = query.since.map_or(0, |since| since.timestamp_millis());
+    match ah_local_db::CallRecordStore::for_database(&state.db)
+        .list_since(
+            &tenant_key(&tenant),
+            since_ms,
+            ah_local_db::MAX_CALL_RECORDS_PER_READ,
+        )
+        .await
+    {
+        Ok(records) => Json(json!({
+            "records": records.iter().map(crate::call_records::record_json).collect::<Vec<_>>()
+        }))
+        .into_response(),
+        Err(error) => {
+            tracing::warn!(%error, "the call records could not be read");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "the call records could not be read" })),
+            )
+                .into_response()
+        }
+    }
+}
+
 pub async fn list_rings(
     Extension(tenant): Extension<TenantContext>,
     State(state): State<AppState>,
