@@ -11,7 +11,7 @@
   :class: security
   :severity: high
   :source: audit-ah-sac, code reading, 2026-12-10 (the finding was handed to a cloud session by the campaign manager and reproduced there)
-  :fix: branch =claude/teardown-symlink-security-10anjn= (landing held for the operator)
+  :fix: branch =claude/teardown-symlink-security-10anjn=; the writes it left open, branch =claude/agent-config-security-writes-ngzelc= (landing held for the operator)
   :END:
 
 * Observed
@@ -70,6 +70,30 @@
   with the restored exclude file. A crash during the truncating write could
   also leave the user's settings file half-written.
 
+  Three more writes checked a path and then acted through it. They were
+  recorded under Left open, and they were confirmed at 797c5dfd03, the head of
+  the fix branch:
+
+  - =KeyedFile::deliver= read the settings file it merges into, rewrote it
+    with =std::fs::write=, and created missing directories with =create_dir=
+    by path. In a managed home that another session of the same agent
+    shares, that session's agent runs while delivery does. Suppose it swapped
+    the file, or its directory, for a link after =refuse_unsafe= looked. The
+    merged document then went to the link's target. Suppose instead it
+    swapped the directory while delivery created the file. The file was then
+    created beyond the link.
+  - The Extensions translator's =teardown= checked that =SKILL.md= (or the
+    MCP file) existed, removed it by its joined path, and then removed the
+    skill's directory by path. A link at =.claude/skills= might have been
+    planted before teardown, or swapped in between the check and the
+    removal. Either way, the user's file of the same name beyond it was
+    deleted.
+  - The Windows arm of =confined= checked each component by path, then read
+    and wrote by path. It wrote the new contents with =std::fs::write= at a
+    predictable name: the path plus the process id. That write follows a
+    link planted at that name. A directory swapped for a link after the
+    check carried the write beyond it. This arm had never been compiled.
+
 * Expected
 
   README § Delivery says: "teardown removes only the files delivery created
@@ -119,9 +143,48 @@
   the session alone filled is removed with =unlinkat=. A link met on the way
   is reported and the restore refused.
 
-  Windows has no =openat=. There, teardown checks each component with
-  =keyed_files::unsafe_location= right before it removes or rewrites the
-  entry by path.
+  Windows has no =openat=. There, =confined= is the held walk
+  (=agent_config/held_walk.rs=):
+
+  - It opens each directory from the root down with
+    =FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS= and holds it
+    open. The handle shares reading and writing but not deletion, so nobody
+    can rename or remove the directory while the walk relies on it.
+  - It refuses a reparse point that names another place (a symbolic link, a
+    junction), both on the way and at the name.
+  - It reads the file through a handle that does not follow a link. Just
+    before the replacement, it checks the file's volume serial number and
+    file index again.
+  - It writes the new contents into a =CREATE_NEW= file at an unpredictable
+    name. =MoveFileExW= with =MOVEFILE_REPLACE_EXISTING= (=std::fs::rename=)
+    then moves that file over the name. Something already standing at the
+    temporary name is refused, neither followed nor replaced.
+
+  The walk's decisions are written against a =Volume= trait. Tests run them
+  on Linux against an emulation of the Win32 calls: a symbolic link stands
+  for a reparse point, =O_NOFOLLOW= for =FILE_FLAG_OPEN_REPARSE_POINT=, and
+  =O_EXCL= for =CREATE_NEW=.
+
+  The writes left open now go through the same helper (branch
+  =claude/agent-config-security-writes-ngzelc=):
+
+  - Delivery's merge into a settings file (=KeyedFile::deliver=) goes
+    through =confined::update=, as the restore does. The directories missing
+    on the way are made with =mkdirat=, each in the directory before it. A
+    missing file is then created at its name with
+    =O_CREAT | O_EXCL | O_NOFOLLOW=.
+  - The Extensions translator's =teardown= removes each artifact with
+    =confined::remove=. A link at an artifact's own name is removed itself.
+    A link on the way is reported and left. Teardown removes the other
+    artifacts, then returns an error naming that link.
+  - On Unix:
+    - =update= and =remove= walk again just before they act. They refuse
+      when the path no longer leads to the directory they hold, because it
+      was moved and a link put in its place.
+    - =update= keeps the file it read open until the replacement. Otherwise
+      the file's inode number could pass to a link swapped in at the name,
+      and the identity check would take the link for the file.
+    - Temporary names are unpredictable here too.
 
   The spec says this now, in README § Delivery.
 
@@ -131,21 +194,40 @@
     inode) between delivery and teardown. A link put in place of the managed
     home or the workspace in between would therefore be followed. The agent
     can plant one there only if it can write the root's parent.
-  - The Extensions translator's teardown (=extensions_translate.rs=,
-    =teardown=) removes =SKILL.md= files, their directories and the MCP
-    configuration file by joined path. It is the same kind of defect, but
-    outside this task's module. It should be filed as a task of its own.
   - A =.git= that is itself a link, set up by the user, is refused when
     =info/exclude= is restored: the session's block then stays in the file.
     The files it names are already gone by then.
   - A second implementation of the same =openat= walk is on an unlanded
     branch (=managed_home_files::sys=). Whichever lands second should fold
     its walk into the other's.
-  - Delivery's own writes (=create_dirs=, =create_new=) also resolve paths
-    and are checked before they act. In a managed home that another running
-    session of the same agent shares, they race that session.
-  - The Windows branch was neither compiled nor tested in the session that
-    fixed this.
+  - Delivery's own file writes for rules 1 to 3 (=create_dirs=,
+    =create_new=) still resolve paths and are checked before they act. In a
+    managed home that another running session of the same agent shares,
+    they race that session. Only the settings merge goes through
+    =confined::update= now.
+  - The Extensions translator's =materialize= creates its directories and
+    writes its files by path (=create_dir_all=, =write_file=).
+  - The held walk has never run on Windows. It was type-checked for
+    =x86_64-pc-windows-msvc= in a scratch crate (see Confirmation), and its
+    decisions run on Linux against the emulation. Untested, because only
+    Windows can show them:
+    - the sharing rule that keeps a held directory in place;
+    - =MoveFileExW= replacing a link at the name;
+    - junctions;
+    - reparse points that keep a file's data elsewhere (cloud placeholders),
+      which the walk reads through the filter that owns them.
+  - The identity check needs a file index that is unique on its volume.
+    NTFS's index carries a sequence number. On ReFS the 64-bit index from
+    =GetFileInformationByHandle= is not guaranteed unique (=FILE_ID_INFO=
+    holds the 128-bit one). FAT has no stable index. A false match there
+    replaces the file at the name without reading it again. It still writes
+    nothing through a link.
+  - A replaced file is a new file:
+    - On Unix it belongs to the user who runs delivery. Only its permission
+      bits carry over: not its owner, ACLs or extended attributes.
+    - On Windows it gets its security descriptor from its directory. Only
+      the read-only attribute carries over.
+    - A hard link to the old file keeps the old contents.
 
 * Related
 
@@ -213,3 +295,69 @@
   =Cargo.lock=. It pulls in =ah-server= and =ah-rest-server=, which that
   session was not allowed to build. Of the =ah-agents= tests, only
   =extensions_translation.rs= uses it.
+
+  The writes left open (branch =claude/agent-config-security-writes-ngzelc=).
+  Every run used =cargo test -p ah-agents --lib -- agent_config
+  extensions_translate=, which runs the =agent_config= and
+  =extensions_translate= library tests. They include the new
+  =agent_config::confined_write_race_tests=, which follow the race tests
+  above and also require that the write was refused.
+
+  - Red at scratch commit 9d3c656cd3 (not pushed): exit 101. That commit is
+    797c5dfd03 plus the two test files of 28aa1e129f and
+    [[file:2026-12-10-agent-config-teardown-follows-a-symbolic-link-the-agent-planted-and-deletes-outside-the-delivery-root-security.red-at-base.patch]]. The patch adds the base's Windows arm, verbatim, behind
+    the held walk's test interface. It also adds test-only race points where
+    the base checks and then writes, and the visibility the tests need. Ten
+    of the twelve new tests failed:
+    - In eight, files outside the root changed:
+      - Settings delivery wrote the merged document through the swapped file
+        and through the swapped directory. It created the file beyond the
+        swapped directory. It also wrote through the file in the test that
+        checks the read file stays open.
+      - The Extensions teardown deleted the user's =SKILL.md= beyond a
+        =.claude/skills= link, both swapped in and planted.
+      - The base's Windows arm wrote through a swapped directory, and
+        through a link at its predictable temporary name.
+    - In one, the base's Windows arm replaced a link swapped in at the
+      file's name, instead of refusing it. Nothing outside changed.
+    - The control =held_walk_replaces_creates_and_removes= failed. The
+      base's Windows arm did not carry the file's mode over to the new file.
+    The two other controls and the five =teardown_race_tests= passed.
+  - Green at 5156dd85b2 (the fix): exit 0, 123 passed. Green at 28aa1e129f
+    (one more test): exit 0, 124 passed. The acceptance command, =cargo test
+    -p ah-agents --lib confined=, passed at both: 13 and 14 tests.
+  - Seven falsifying mutations, each run once on 5156dd85b2 and reverted:
+    - M1: the settings delivery reads and writes by path again. Exit 101.
+      Its three race tests failed, because outside changed.
+    - M2: the Extensions teardown checks and removes by path again. Exit
+      101. Its two race tests failed, because outside changed.
+    - M3: the held walk drops its identity check before the replacement.
+      Exit 101. The directory swap wrote outside, and the file swap was not
+      refused.
+    - M4: the held walk clears what stands at its temporary name instead of
+      refusing it. Exit 101. The temporary-name test failed: the write was
+      not refused.
+    - M5: the Unix update closes the file it read before its check. Exit 0:
+      the mutation survived, because ext4 did not reuse the freed inode
+      number that time. 28aa1e129f adds a test of the mechanism: at the race
+      point, the removed file must still be open. M5 was run once more on
+      28aa1e129f and exited 101. That test failed, and so did the file-swap
+      test.
+    - M6: the Unix update does not walk again before it replaces. Exit 101.
+      The settings directory-swap test failed: the write went into the moved
+      directory and was not refused.
+    - M7: the Unix remove does not walk again before it removes. Exit 101.
+      The Extensions directory-swap test failed: the skill that moved away
+      with its directory was removed.
+  - Windows. The held walk and the Windows arm were copied verbatim into a
+    scratch crate, with stubs for the rest of =delivery.rs=. They
+    type-check for =x86_64-pc-windows-msvc= against =windows= 0.52.0
+    (=cargo check=, exit 0, at 28aa1e129f). =cargo check -p ah-agents
+    --target x86_64-pc-windows-msvc= was not run: the crate's Windows
+    dependencies build C code (=ring=, =zstd-sys=, bundled SQLite, OpenSSL),
+    which needs the MSVC toolchain and the Windows SDK. Nothing ran on
+    Windows.
+
+  These runs used the same local tree as the runs above: the =llm-api-proxy=
+  dev-dependency of =ah-agents= was dropped, because it pulls in =ah-server=
+  and =ah-rest-server=, which this session was not allowed to build.

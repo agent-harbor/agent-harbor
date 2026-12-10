@@ -357,12 +357,25 @@ leaves the link in place together with what lies beyond it. Two kinds of link
 are removed instead, the link itself and never its target: a link standing at
 a delivered file's name, and a link in place of the session directory or
 anywhere in it. A link standing where delivery created a directory stays,
-because only an empty directory goes. A file teardown restores rather than
-removes (a settings file the session's values were merged into, and
-`info/exclude`) is reached the same way and read without following a link.
-Its new contents go into a new file renamed over its name, so nothing is
-written through a link, and a crash leaves either the old file or the new
-one. A link on its path is reported, and that restore is refused.
+because only an empty directory goes. A file rewritten rather than removed is
+reached the same way and read without following a link: the settings file the
+session's values are merged into (at delivery, and again at teardown, which
+puts the user's values back) and `info/exclude`. Its new contents go into a
+new file at an unpredictable name, created exclusively next to it and renamed
+over its name, so nothing is written through a link, and a crash leaves either
+the old file or the new one. Just before the rename, the name must still hold
+the file that was read, or the file is read again. A missing settings file is
+created exclusively at its name, after the missing directories on the way,
+each made in the directory before it. A link on the path is reported, and
+that write is refused. The Extensions translator's teardown removes the skill
+files and the MCP file it materialized the same way.
+
+Windows has no `openat`. There the walk opens each directory on the way with
+`FILE_FLAG_OPEN_REPARSE_POINT` and holds it open without `FILE_SHARE_DELETE`,
+so nobody can rename or remove it while the walk relies on it. A reparse
+point that names another place (a symbolic link, a junction) counts as a
+link. The new contents go into a `CREATE_NEW` file, which `MoveFileExW` with
+`MOVEFILE_REPLACE_EXISTING` moves over the name.
 
 A remote executor (devcontainer, VM, cloud) delivers nothing yet: its launch
 report lists every item that would have been delivered as `unsupported`
