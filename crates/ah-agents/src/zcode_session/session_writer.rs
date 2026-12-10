@@ -1348,16 +1348,53 @@ mod tests {
         .expect("insert a session");
     }
 
-    /// The ids of the sessions a store holds, in order.
-    fn session_ids(conn: &Connection) -> Vec<String> {
-        let mut statement = conn.prepare("SELECT id FROM session ORDER BY id").expect("prepare");
-        let ids = statement.query_map([], |row| row.get(0)).expect("query the sessions");
-        ids.collect::<Result<_, _>>().expect("a session id")
+    /// Every row of a store: each table by name, with its rows (each the
+    /// debug form of its values) sorted. Two stores that hold the same rows
+    /// give the same value, whatever their pages.
+    type StoreRows = Vec<(String, Vec<String>)>;
+
+    /// The rows of every table of the store `conn` reads ([`StoreRows`]).
+    fn store_rows(conn: &Connection) -> StoreRows {
+        let mut tables = conn
+            .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")
+            .expect("prepare");
+        let names = tables
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("list the tables")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("a table name");
+        names
+            .into_iter()
+            .map(|table| {
+                let mut statement = conn
+                    .prepare(&format!("SELECT * FROM \"{}\"", table.replace('"', "\"\"")))
+                    .expect("prepare");
+                let width = statement.column_count();
+                let mut rows = statement
+                    .query_map([], |row| {
+                        (0..width)
+                            .map(|column| row.get::<_, rusqlite::types::Value>(column))
+                            .collect::<Result<Vec<_>, _>>()
+                            .map(|values| format!("{values:?}"))
+                    })
+                    .expect("read a table")
+                    .collect::<Result<Vec<_>, _>>()
+                    .expect("a row");
+                rows.sort();
+                (table, rows)
+            })
+            .collect()
     }
 
-    /// `PRAGMA integrity_check` (its rows joined) and the session ids of a
-    /// staged store.
-    fn integrity_and_sessions(bytes: &[u8]) -> (String, Vec<String>) {
+    /// How many rows each table of `rows` holds: a short failure message,
+    /// the rows themselves being in the test's log.
+    fn row_counts(rows: &StoreRows) -> Vec<(&str, usize)> {
+        rows.iter().map(|(table, rows)| (table.as_str(), rows.len())).collect()
+    }
+
+    /// `PRAGMA integrity_check` (its rows joined) and the rows
+    /// ([`store_rows`]) of a staged store.
+    fn integrity_and_rows(bytes: &[u8]) -> (String, StoreRows) {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("db.sqlite");
         std::fs::write(&path, bytes).expect("write the staged store");
@@ -1366,7 +1403,7 @@ mod tests {
         let rows = statement.query_map([], |row| row.get::<_, String>(0)).expect("integrity_check");
         let integrity = rows.collect::<Result<Vec<_>, _>>().expect("a row").join("; ");
         drop(statement);
-        (integrity, session_ids(&conn))
+        (integrity, store_rows(&conn))
     }
 
     /// A recorded store as a running ZCode keeps it: WAL mode, automatic
@@ -1403,9 +1440,9 @@ mod tests {
     /// A running ZCode writes a session and runs `PRAGMA
     /// wal_checkpoint(TRUNCATE)` while its store is being staged (through the
     /// [`WHILE_STAGING`] seam). The staged copy must still be one state the
-    /// store had: it passes `PRAGMA integrity_check`, and it holds the
-    /// sessions the store held either before that write or after it, those
-    /// still only in the `-wal` included.
+    /// store had: it passes `PRAGMA integrity_check`, and every table of it
+    /// holds the rows the store held either before that write or after it,
+    /// those still only in the `-wal` included.
     ///
     /// A copy taken file by file (`db.sqlite`, then `db.sqlite-wal`) gets the
     /// main file from before the checkpoint and the `-wal` from after it, a
@@ -1421,8 +1458,8 @@ mod tests {
         let home = tempfile::tempdir().expect("tempdir");
         let (store, zcode) = live_store(home.path(), 3);
         let zcode = Rc::new(zcode);
-        let before = session_ids(&zcode);
-        type During = Option<(Vec<String>, (i64, i64, i64))>;
+        let before = store_rows(&zcode);
+        type During = Option<(StoreRows, (i64, i64, i64))>;
         let during: Rc<RefCell<During>> = Rc::default();
         {
             let zcode = Rc::clone(&zcode);
@@ -1435,7 +1472,7 @@ mod tests {
                         Ok((r.get(0)?, r.get(1)?, r.get(2)?))
                     })
                     .expect("checkpoint");
-                *during.borrow_mut() = Some((session_ids(&zcode), checkpoint));
+                *during.borrow_mut() = Some((store_rows(&zcode), checkpoint));
             };
             WHILE_STAGING.with(|seam| seam.set(Some(Box::new(write))));
         }
@@ -1444,19 +1481,18 @@ mod tests {
         // Clear the seam even if staging never reached it.
         WHILE_STAGING.with(|seam| seam.set(None));
         let ran = during.borrow_mut().take();
-        let staged = staged.map(|bytes| integrity_and_sessions(&bytes));
+        let staged = staged.map(|bytes| integrity_and_rows(&bytes));
         std::fs::write(
             &log,
             format!(
-                "before: {before:?}\nwhile staging (sessions, (busy, log, checkpointed)): \
-                 {ran:?}\nstaged (integrity_check, sessions): {staged:?}\n"
+                "before: {before:#?}\nwhile staging (rows, (busy, log, checkpointed)): \
+                 {ran:#?}\nstaged (integrity_check, rows): {staged:#?}\n"
             ),
         )
         .expect("write test log");
         let (after, _) = ran.expect("the write ran while the store was staged");
-        assert_ne!(
-            after,
-            before,
+        assert!(
+            after != before,
             "the write added a session; log: {}",
             log.display()
         );
@@ -1464,38 +1500,48 @@ mod tests {
         assert_eq!(integrity, "ok", "log: {}", log.display());
         assert!(
             staged == before || staged == after,
-            "the staged copy holds the sessions of no moment of the store: staged {staged:?}, \
-             before the write {before:?}, after it {after:?}; log: {}",
+            "the staged copy holds the rows of no moment of the store (rows per table: staged \
+             {:?}, before the write {:?}, after it {:?}); log: {}",
+            row_counts(&staged),
+            row_counts(&before),
+            row_counts(&after),
             log.display()
         );
     }
 
     /// The control of the test above: with no write while it is staged, the
-    /// staged copy of a live store holds the store's sessions, those still
-    /// only in its `-wal` included, and staging leaves the store as it was.
+    /// staged copy of a live store holds the store's rows, every table's,
+    /// those still only in its `-wal` included, and staging leaves the
+    /// store's rows as they were.
     #[test]
     #[serial_test::parallel(env)]
     fn zcode_writer_stages_a_live_store_with_its_wal_rows() {
         let log = test_log("zcode_writer_stages_a_live_store_with_its_wal_rows");
         let home = tempfile::tempdir().expect("tempdir");
         let (store, zcode) = live_store(home.path(), 3);
-        let source = session_ids(&zcode);
+        let source = store_rows(&zcode);
         let staged =
             ZcodeSessionWriter::with_staged_store(StoreSource::Recorded(&store), |_| Ok(()))
-                .map(|bytes| integrity_and_sessions(&bytes));
-        let after = session_ids(&zcode);
+                .map(|bytes| integrity_and_rows(&bytes));
+        let after = store_rows(&zcode);
         std::fs::write(
             &log,
-            format!("source: {source:?}\nstaged (integrity_check, sessions): {staged:?}\n"),
+            format!("store: {source:#?}\nstaged (integrity_check, rows): {staged:#?}\n"),
         )
         .expect("write test log");
         let (integrity, staged) = staged.expect("stage the store");
         assert_eq!(integrity, "ok", "log: {}", log.display());
-        assert_eq!(staged, source, "log: {}", log.display());
-        assert_eq!(
-            after,
-            source,
-            "staging changed the store; log: {}",
+        assert!(
+            staged == source,
+            "the staged copy's rows are not the store's (rows per table: staged {:?}, store \
+             {:?}); log: {}",
+            row_counts(&staged),
+            row_counts(&source),
+            log.display()
+        );
+        assert!(
+            after == source,
+            "staging changed the store's rows; log: {}",
             log.display()
         );
     }

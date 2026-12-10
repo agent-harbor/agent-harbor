@@ -61,14 +61,14 @@
     store (WAL mode, three sessions only in the =-wal=, ZCode's connection
     open). A test seam (=WHILE_STAGING=) has that connection insert a session
     and run =PRAGMA wal_checkpoint(TRUNCATE)= in the middle of staging. The
-    staged copy must pass =PRAGMA integrity_check= and hold the sessions the
-    store held before that write or after it. Red with the file-by-file
-    copy, the seam between its two copies: the staged copy passed
-    =integrity_check= but held only the main file's session, none of the
-    three in the =-wal=.
+    staged copy must pass =PRAGMA integrity_check=, and every table of it
+    must hold the rows the store held before that write or after it. Red
+    with the file-by-file copy, the seam between its two copies: the staged
+    copy passed =integrity_check= but held only the main file's session,
+    none of the three in the =-wal=.
   - =zcode_writer_stages_a_live_store_with_its_wal_rows= (control): with no
-    write while staging, the staged copy holds the store's sessions, the
-    =-wal='s included, before the fix and after it.
+    write while staging, the staged copy holds the store's rows, every
+    table's, the =-wal='s included, before the fix and after it.
   - =zcode_writer_staging_leaves_the_recorded_store_untouched=: staging
     creates or changes no file beside a closed store, or beside one with
     stray empty =-wal= and =-shm= files.
