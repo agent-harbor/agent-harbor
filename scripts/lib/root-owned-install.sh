@@ -149,17 +149,36 @@ ah_sudoers_word_ok() {
 # ---------------------------------------------------------------------------
 # Installing a sudoers drop-in and the root-owned copies it names.
 #
-# These run as the developer and escalate each step with `sudo` (which asks
+# These run as the developer and escalate each step with ah_sudo (sudo asks
 # for the password once). Root never reads a file by a path the developer
 # controls: the developer reads each source and streams it to root, and root
 # writes only inside directories it has just created. A staged file that the
 # developer's other processes could swap for a symlink is never handed to root.
 # ---------------------------------------------------------------------------
 
+# Run COMMAND [ARG...] as root on the fixed root PATH. sudo starts /bin/sh by
+# its absolute path, and that shell sets PATH to ah_root_path before it looks
+# COMMAND up. Where sudoers sets no secure_path (macOS, some distributions),
+# a bare `sudo sh` or `sudo install` is looked up on the caller's PATH, and in
+# a dev shell that starts with directories the developer can write (the
+# checkout's dev-bin, node_modules/.bin): whatever another process put there
+# would run as root.
+ah_sudo() {
+  local root_path
+  root_path="$(ah_root_path)"
+  if [ -z "$root_path" ]; then
+    echo "ERROR: found no root-owned tool directory for a root step." >&2
+    return 1
+  fi
+  # shellcheck disable=SC2016 # expanded by that shell
+  sudo -- /bin/sh -c 'PATH=$1; export PATH; shift; exec "$@"' sh "$root_path" "$@"
+}
+
 # Write stdin to the root-owned file DEST with MODE (octal).
 ah_root_write() {
   local dest="$1" mode="$2"
-  sudo sh -c 'umask 077 && cat >"$1" && chmod "$2" "$1"' sh "$dest" "$mode"
+  # shellcheck disable=SC2016 # expanded by root's shell
+  ah_sudo sh -c 'umask 077 && cat >"$1" && chmod "$2" "$1"' sh "$dest" "$mode"
 }
 
 # Install the sudoers fragment TEXT as DROP_IN (/etc/sudoers.d/<name>). Root
@@ -169,14 +188,14 @@ ah_root_write() {
 ah_install_sudoers_drop_in() {
   local drop_in="$1" text="$2"
   local tmp="${drop_in%/*}/.${drop_in##*/}.new"
-  sudo install -d -m 0750 -o root -g root "${drop_in%/*}"
+  ah_sudo install -d -m 0750 -o root -g root "${drop_in%/*}"
   printf '%s\n' "$text" | ah_root_write "$tmp" 0440
-  if ! sudo visudo -cf "$tmp" >/dev/null; then
-    sudo rm -f -- "$tmp"
+  if ! ah_sudo visudo -cf "$tmp" >/dev/null; then
+    ah_sudo rm -f -- "$tmp"
     echo "ERROR: the sudoers fragment for $drop_in failed visudo validation." >&2
     return 1
   fi
-  sudo mv -f -- "$tmp" "$drop_in"
+  ah_sudo mv -f -- "$tmp" "$drop_in"
 }
 
 # Remove DROP_IN, then INSTALL_DIR (which must sit directly under
@@ -190,26 +209,26 @@ ah_uninstall_root_owned() {
   "$AH_ROOT_INSTALL_PREFIX"/?*) ;;
   *) return 1 ;;
   esac
-  if sudo test -e "$drop_in"; then
-    sudo rm -f -- "$drop_in"
+  if ah_sudo test -e "$drop_in"; then
+    ah_sudo rm -f -- "$drop_in"
     echo "Removed: $drop_in"
   else
     echo "Nothing to remove at $drop_in"
   fi
-  if sudo test -L "$install_dir"; then
+  if ah_sudo test -L "$install_dir"; then
     echo "ERROR: $install_dir is a symlink; remove it by hand after checking it." >&2
     return 1
   fi
-  if sudo test -d "$install_dir"; then
+  if ah_sudo test -d "$install_dir"; then
     if ! ah_root_owned_dir_chain_ok "$install_dir"; then
       echo "ERROR: $install_dir is not root-owned; remove it by hand after checking it." >&2
       return 1
     fi
-    sudo rm -rf --one-file-system -- "$install_dir"
+    ah_sudo rm -rf --one-file-system -- "$install_dir"
     echo "Removed: $install_dir"
   fi
-  if sudo test -d "$AH_ROOT_INSTALL_PREFIX"; then
-    sudo rmdir -- "$AH_ROOT_INSTALL_PREFIX" 2>/dev/null || true
+  if ah_sudo test -d "$AH_ROOT_INSTALL_PREFIX"; then
+    ah_sudo rmdir -- "$AH_ROOT_INSTALL_PREFIX" 2>/dev/null || true
   fi
 }
 
@@ -222,12 +241,12 @@ ah_uninstall_root_owned() {
 ah_install_root_owned_tree() {
   local install_dir="$1"
   shift
-  sudo mkdir -p -- "$AH_ROOT_INSTALL_PREFIX"
+  ah_sudo mkdir -p -- "$AH_ROOT_INSTALL_PREFIX"
   if ! ah_root_owned_dir_chain_ok "$AH_ROOT_INSTALL_PREFIX"; then
     echo "ERROR: $AH_ROOT_INSTALL_PREFIX or a directory above it is not root-owned or is writable by others." >&2
     return 1
   fi
-  sudo mkdir -m 0700 -- "$install_dir"
+  ah_sudo mkdir -m 0700 -- "$install_dir"
 
   local spec dest mode src sum expected="" text_var
   for spec in "$@"; do
@@ -235,7 +254,7 @@ ah_install_root_owned_tree() {
     mode="${spec#*|}"
     src="${mode#*|}"
     mode="${mode%%|*}"
-    sudo mkdir -p -- "$install_dir/$(dirname "$dest")"
+    ah_sudo mkdir -p -- "$install_dir/$(dirname "$dest")"
     if [[ "$src" == var:* ]]; then
       text_var="${src#var:}"
       sum="$(printf '%s\n' "${!text_var}" | sha256sum)"
@@ -248,14 +267,15 @@ ah_install_root_owned_tree() {
   done
 
   local installed
-  installed="$(sudo sh -c 'cd "$1" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum' sh "$install_dir")"
+  # shellcheck disable=SC2016 # expanded by root's shell
+  installed="$(ah_sudo sh -c 'cd "$1" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum' sh "$install_dir")"
   if [ "$installed" != "$(printf '%s' "$expected" | LC_ALL=C sort -k2)" ]; then
     echo "ERROR: the copies installed in $install_dir do not match their sources; removing them." >&2
-    sudo rm -rf --one-file-system -- "$install_dir"
+    ah_sudo rm -rf --one-file-system -- "$install_dir"
     return 1
   fi
   printf '%s\n' "$installed" | ah_root_write "$install_dir/SHA256SUMS" 0444
-  sudo find "$install_dir" -type d -exec chmod 0755 {} +
+  ah_sudo find "$install_dir" -type d -exec chmod 0755 {} +
 }
 
 # Report whether sudo loads DROP_IN and applies NOPASSWD to COMMAND. A naive

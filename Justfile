@@ -3603,6 +3603,13 @@ test-stale-mount-point:
 test-remove-cache-dir:
     scripts/tests/test-remove-cache-dir.sh
 
+# Verify that the sudoers installers' root steps (scripts/lib/root-owned-install.sh)
+# run no tool from the caller's PATH, and install, verify and remove the
+# root-owned copies as documented (in a temporary directory, with planted tools
+# and a sudo stand-in; the install cases need root and are skipped otherwise).
+test-root-owned-install:
+    scripts/tests/test-root-owned-install.sh
+
 # Verify that the test-suite wrapper hands Windows tests a PATH cmd.exe can
 # still search: duplicates and missing entries dropped, order and lookups
 # kept (scripts/lib/windows-search-path.sh). The identity elsewhere.
