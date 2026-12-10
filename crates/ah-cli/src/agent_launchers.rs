@@ -3485,6 +3485,32 @@ pub(crate) fn request_capture_codex_api_key() -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+/// The endpoint of the launch's own that `agent` is pointed at: the first of
+/// its base-URL variables ([`ah_agents::request_capture::provider_endpoint_env_vars`])
+/// that the prepared command sets, or else that this process passes on to it.
+/// `None` when the agent is left on its provider's production host.
+pub(crate) fn launch_own_endpoint(
+    agent: AgentSoftware,
+    command: &std::process::Command,
+) -> Option<String> {
+    let set = |value: Option<&std::ffi::OsStr>| {
+        value
+            .and_then(std::ffi::OsStr::to_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    ah_agents::request_capture::provider_endpoint_env_vars(agent)
+        .iter()
+        .find_map(|key| {
+            match command.get_envs().find(|(name, _)| *name == std::ffi::OsStr::new(key)) {
+                // The command sets it (a value) or removes it (`None`).
+                Some((_, value)) => set(value),
+                None => set(std::env::var_os(key).as_deref()),
+            }
+        })
+}
+
 /// An endpoint URL as a capture route's upstream (its origin, with any
 /// non-default port) and the path prefix a base URL pointing at the MITM keeps
 /// (without a trailing `/`, empty for none). `None` for anything but an http(s)

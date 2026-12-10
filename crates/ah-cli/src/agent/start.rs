@@ -5212,29 +5212,6 @@ fn sandbox_parent_env_is_allowed(key: &str) -> bool {
 /// launch arms withhold them (specs/OpenTelemetry-Observability-Export.md
 /// § "Exporter Lifecycle").
 #[cfg(target_os = "linux")]
-/// The endpoint of the launch's own that `agent` is pointed at: the first of
-/// its base-URL variables ([`ah_agents::request_capture::provider_endpoint_env_vars`])
-/// that the prepared command sets, or else that this process passes on to it.
-/// `None` when the agent is left on its provider's production host.
-fn launch_own_endpoint(agent: AgentSoftware, command: &std::process::Command) -> Option<String> {
-    let set = |value: Option<&std::ffi::OsStr>| {
-        value
-            .and_then(std::ffi::OsStr::to_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-    };
-    ah_agents::request_capture::provider_endpoint_env_vars(agent)
-        .iter()
-        .find_map(|key| {
-            match command.get_envs().find(|(name, _)| *name == std::ffi::OsStr::new(key)) {
-                // The command sets it (a value) or removes it (`None`).
-                Some((_, value)) => set(value),
-                None => set(std::env::var_os(key).as_deref()),
-            }
-        })
-}
-
 fn build_sandbox_process_environment<I, J>(parent: I, command_entries: J) -> Vec<(String, String)>
 where
     I: IntoIterator<Item = (String, String)>,
@@ -6596,11 +6573,9 @@ impl AgentStartArgs {
             Some(version) => version,
             None => probe_agent_version(agent, AGENT_VERSION_PROBE_TIMEOUT).await,
         };
-        // The endpoint of the launch's own the agent was pointed at (`--llm-api`,
-        // set by the adapter, or its base-URL variable inherited from the
-        // caller): the capture forwards to it, never to the production host
-        // (HL24, specs/LLM-Request-Capture.md § "When capture runs").
-        let own_endpoint = launch_own_endpoint(agent_software, prepared.as_std());
+        // HL24: the capture forwards to the launch's own endpoint.
+        let own_endpoint =
+            crate::agent_launchers::launch_own_endpoint(agent_software, prepared.as_std());
         let wrapped = crate::agent_launchers::wrap_command_with_transparent_request_capture_backend(
             agent_software,
             child_program,
