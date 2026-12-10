@@ -1578,6 +1578,7 @@ mod tests {
     }
 
     /// A gate with its surface taken, and one pending read-back on it.
+    #[cfg(unix)]
     fn desk_with_read_back(
         t0: Instant,
     ) -> (

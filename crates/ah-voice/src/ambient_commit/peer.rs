@@ -103,15 +103,13 @@ impl PeerProcess {
     /// the inspection that its process is still alive; then the id was not
     /// reused in between.
     ///
-    /// Outside Linux there is no `/proc`, and every peer is
-    /// [`PeerSandbox::Unknown`].
+    /// Outside Linux it reads nothing, and every peer is
+    /// [`PeerSandbox::Unknown`]: there is no `/proc` there that shows a peer's
+    /// sandbox. (`cfg!` keeps the reader compiled, and linted, everywhere.)
     pub fn inspect(pid: u32) -> Self {
-        #[cfg(target_os = "linux")]
-        {
+        if cfg!(target_os = "linux") {
             Self::inspect_in(Path::new("/proc"), pid)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
+        } else {
             Self {
                 pid,
                 sandbox: PeerSandbox::Unknown,
