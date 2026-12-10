@@ -42,6 +42,15 @@ const ENTER_ALTERNATE_SCREEN: &[u8] = b"\x1b[?1049h";
 const FOCUS_REPORTING_ON: &[u8] = b"\x1b[?1004h";
 /// The DEC private mode number of focus reporting.
 const FOCUS_REPORTING_MODE: u16 = 1004;
+/// The most parameters of one control sequence the focus scan reads: `vte`'s
+/// own limit (`MAX_PARAMS` in `vte` 0.15, `src/params.rs`,
+/// <https://github.com/alacritty/vte/blob/v0.15.0/src/params.rs>), the parser
+/// [`vt100`] runs. Past it `vte` reads nothing more of the sequence (its
+/// `ignoring` flag: neither the separators nor the digits of the parameters
+/// that follow) and dispatches the parameters it kept, which `vt100` applies;
+/// the scan does the same, so the modes it sees set are the ones the modelled
+/// terminal applied.
+const MAX_PARAMS: usize = 32;
 
 /// The text of a modelled screen read at one look: as
 /// [`vt100::Screen::contents`] gives it, and the same text with every dim
@@ -234,22 +243,38 @@ impl ScreenModel {
 /// Tracks `DECSET` / `DECRST 1004` (and a full reset) across chunk
 /// boundaries: the one input mode a snapshot restores that `vt100` does not
 /// model.
+///
+/// The scan reads PTY output outside `vt100`'s parser, so it bounds itself
+/// (`specs/Process-Memory-Bounds.md`, PMB-AREQ1): its state is a few fixed
+/// fields whatever the output, never a buffer of it. A `CSI ?` sequence
+/// with any number of parameters (an agent can write `ESC [ ?` and then `;`
+/// for as long as it runs) keeps a count of the parameters read and whether
+/// one of them was 1004, not the parameters themselves, and reads at most
+/// [`MAX_PARAMS`] of them. Every [`ScreenModel`] runs this scan: the
+/// recorder's session backlog, and the daemon's model of each session's
+/// terminal and its screen snapshots, all outside the sandbox's memory limit.
 #[derive(Debug, Default)]
 struct FocusReporting {
     enabled: bool,
     state: ScanState,
 }
 
-#[derive(Debug, Default)]
+/// Where the scan stands in the output. `Copy`, so it cannot own an
+/// allocation: whatever the output, the state is this small.
+#[derive(Clone, Copy, Debug, Default)]
 enum ScanState {
     #[default]
     Ground,
     Escape,
     /// `CSI`, before its first parameter byte.
     Csi,
-    /// `CSI ?`, with the parameters read so far.
+    /// `CSI ?`, reading its parameters.
     DecPrivate {
-        params: Vec<u16>,
+        /// The parameters ended so far, by a `;`: at most [`MAX_PARAMS`].
+        ended: usize,
+        /// Whether one of them was [`FOCUS_REPORTING_MODE`].
+        focus: bool,
+        /// The parameter being read, once a digit of it was seen.
         current: Option<u16>,
     },
     /// Inside some other control sequence, skipped to its final byte.
@@ -259,7 +284,7 @@ enum ScanState {
 impl FocusReporting {
     fn scan(&mut self, bytes: &[u8]) {
         for &byte in bytes {
-            self.state = match std::mem::take(&mut self.state) {
+            self.state = match self.state {
                 ScanState::Ground => match byte {
                     0x1b => ScanState::Escape,
                     _ => ScanState::Ground,
@@ -276,35 +301,46 @@ impl FocusReporting {
                 },
                 ScanState::Csi => match byte {
                     b'?' => ScanState::DecPrivate {
-                        params: Vec::new(),
+                        ended: 0,
+                        focus: false,
                         current: None,
                     },
                     0x40..=0x7e => ScanState::Ground,
                     0x1b => ScanState::Escape,
                     _ => ScanState::OtherCsi,
                 },
+                // Past `MAX_PARAMS` parameters, the separators and digits of
+                // further ones are read past, as `vte` reads past them; the
+                // final byte still ends the sequence.
                 ScanState::DecPrivate {
-                    mut params,
+                    ended,
+                    focus,
                     current,
                 } => match byte {
-                    b'0'..=b'9' => {
+                    b'0'..=b'9' if ended < MAX_PARAMS => {
                         let digit = u16::from(byte - b'0');
                         let value = current.unwrap_or(0).saturating_mul(10).saturating_add(digit);
                         ScanState::DecPrivate {
-                            params,
+                            ended,
+                            focus,
                             current: Some(value),
                         }
                     }
-                    b';' => {
-                        params.push(current.unwrap_or(0));
-                        ScanState::DecPrivate {
-                            params,
-                            current: None,
-                        }
-                    }
+                    b';' if ended < MAX_PARAMS => ScanState::DecPrivate {
+                        ended: ended + 1,
+                        focus: focus || current == Some(FOCUS_REPORTING_MODE),
+                        current: None,
+                    },
+                    b'0'..=b'9' | b';' => ScanState::DecPrivate {
+                        ended,
+                        focus,
+                        current,
+                    },
                     b'h' | b'l' => {
-                        params.extend(current);
-                        if params.contains(&FOCUS_REPORTING_MODE) {
+                        // The last parameter ends with the sequence, if it
+                        // is within the limit.
+                        let last = ended < MAX_PARAMS && current == Some(FOCUS_REPORTING_MODE);
+                        if focus || last {
                             self.enabled = byte == b'h';
                         }
                         ScanState::Ground
@@ -611,6 +647,130 @@ mod tests {
         assert!(model.focus_reporting());
         model.process(b"\x1bc");
         assert!(!model.focus_reporting());
+    }
+
+    /// How many parameters of the `CSI ?` sequence the scan is in it has
+    /// taken in so far; none outside one.
+    fn params_read(scan: &FocusReporting) -> usize {
+        match scan.state {
+            ScanState::DecPrivate { ended, .. } => ended,
+            _ => 0,
+        }
+    }
+
+    /// An agent that writes `ESC [ ?` and then `;` for as long as it runs
+    /// (here 4 MiB of them, in PTY-read-sized chunks) does not make the focus
+    /// scan take in more than [`MAX_PARAMS`] parameters
+    /// (`specs/Process-Memory-Bounds.md`, PMB-AREQ1). The sequence still ends
+    /// at its final byte, a 1004 past the limit is not read (as `vt100` does
+    /// not apply it), and the focus-reporting sequences after it are tracked.
+    /// Fails with a scan that keeps every parameter: it holds all of them.
+    #[test]
+    fn an_endless_parameter_list_keeps_the_focus_scan_bounded() {
+        const PARAMETER_BYTES: usize = 4 * 1024 * 1024;
+        const CHUNK: usize = 64 * 1024;
+        let separators = vec![b';'; CHUNK];
+        // How the sequence ends: at its final byte, with a 1004 past the
+        // limit, and at the `ESC` that opens the next sequence.
+        for end in [&b"l"[..], &b"1004l"[..], &b""[..]] {
+            let mut scan = FocusReporting::default();
+            // The control: an ordinary toggle.
+            scan.scan(b"\x1b[?1004h");
+            assert!(scan.enabled, "ESC [ ? 1004 h turns focus reporting on");
+            scan.scan(b"\x1b[?");
+            for chunks in 1..=PARAMETER_BYTES / CHUNK {
+                scan.scan(&separators);
+                let held = params_read(&scan);
+                assert!(
+                    held <= 32,
+                    "after {} bytes of parameters the scan has taken in {held} of them; \
+                     the limit is 32 (end {end:?})",
+                    chunks * CHUNK
+                );
+            }
+            scan.scan(end);
+            assert!(
+                scan.enabled,
+                "a sequence that names no 1004 within the limit leaves focus reporting \
+                 on (end {end:?})"
+            );
+            scan.scan(b"\x1b[?1004l");
+            assert!(
+                !scan.enabled,
+                "the next sequence is read: ESC [ ? 1004 l (end {end:?})"
+            );
+            scan.scan(b"\x1b[?25;1004h");
+            assert!(
+                scan.enabled,
+                "and ESC [ ? 25 ; 1004 h after it (end {end:?})"
+            );
+        }
+    }
+
+    /// The focus-reporting state that `vt100`'s own parser implies: `vt100`
+    /// applies the DEC private modes it knows and passes each other one of a
+    /// `CSI ? … h` / `l`, with the parameters `vte` kept of the sequence, to
+    /// `unhandled_csi`.
+    #[derive(Default)]
+    struct Vt100Focus {
+        enabled: bool,
+    }
+
+    impl vt100::Callbacks for Vt100Focus {
+        fn unhandled_csi(
+            &mut self,
+            _: &mut vt100::Screen,
+            i1: Option<u8>,
+            i2: Option<u8>,
+            params: &[&[u16]],
+            c: char,
+        ) {
+            if i1 == Some(b'?')
+                && i2.is_none()
+                && matches!(c, 'h' | 'l')
+                && params.iter().any(|param| *param == [FOCUS_REPORTING_MODE])
+            {
+                self.enabled = c == 'h';
+            }
+        }
+    }
+
+    /// The focus scan reads the parameters of a `CSI ?` sequence that
+    /// `vt100`'s parser applies, and no others: the first [`MAX_PARAMS`],
+    /// whatever the sequence's length. A 1004 among them sets or resets focus
+    /// reporting, a 1004 past them does not, as for `vt100`. Fails with a scan
+    /// that reads every parameter (a 1004 past the 32nd toggles it), and with
+    /// one that drops a sequence longer than the limit (a 1004 within it does
+    /// not).
+    #[test]
+    fn the_focus_scan_reads_the_parameters_vt100_applies() {
+        let mut sequences = Vec::new();
+        for others in 0..=40 {
+            // 1004 after `others` parameters.
+            sequences.push(format!("\x1b[?{}1004", "1;".repeat(others)));
+            // 1004 first, then `others` parameters.
+            sequences.push(format!("\x1b[?1004{}", ";1".repeat(others)));
+            // 1004 after `others` empty parameters, then an empty one.
+            sequences.push(format!("\x1b[?{}1004;", ";".repeat(others)));
+        }
+        for sequence in &sequences {
+            for (before, final_byte) in [(false, 'h'), (true, 'l')] {
+                let bytes = format!("{sequence}{final_byte}");
+                let mut scan = FocusReporting {
+                    enabled: before,
+                    ..FocusReporting::default()
+                };
+                scan.scan(bytes.as_bytes());
+                let mut parser =
+                    vt100::Parser::new_with_callbacks(4, 20, 0, Vt100Focus { enabled: before });
+                parser.process(bytes.as_bytes());
+                assert_eq!(
+                    scan.enabled,
+                    parser.callbacks().enabled,
+                    "focus reporting after {bytes:?}, from {before}: the scan, then vt100"
+                );
+            }
+        }
     }
 
     /// A resize takes effect, and a zero dimension is ignored.
