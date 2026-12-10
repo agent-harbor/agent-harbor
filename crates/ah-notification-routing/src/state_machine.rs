@@ -13,6 +13,14 @@
 //!                Completed) → (Completed | Failed | Expired |
 //!                Superseded)`.
 //!
+//! A level-triggered (condition-mirrored) notification is the exception:
+//! it rests in `Delivering`, live, after its deliveries ran, whether or not
+//! a sink took it and whether or not it expects a response, until its
+//! source retracts it (`Retracted`) or it expires (`Expired`); it never
+//! settles in `Completed` or `Failed` (`crate::router::LIVE_CONDITION_STATE`,
+//! `specs/Notification-Routing.md` § "Level-triggered (condition-mirrored)
+//! notifications").
+//!
 //! Delivery:     `Pending → Delivering → Delivered → (Acknowledged |
 //!                Responded | Failed | Superseded | Expired)`.
 //!
