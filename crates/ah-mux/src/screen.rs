@@ -30,6 +30,7 @@ use tracing::{debug, error, info, instrument, warn};
 use crate::MuxError;
 use crate::utils::{
     TimedCommandError, command_line_in_dir, command_output_with_timeout, shell_quote,
+    typed_command_line,
 };
 
 static INIT: Once = Once::new();
@@ -121,17 +122,23 @@ fn screen_checked_output(command: Command, operation: &str) -> Result<Output, Mu
 /// [`escape_screen_command_arg`]. Escaping both levels in one pass is what
 /// broke this before: screen turned each `'\''` into `'''`, which inverted
 /// the caller's quoting and ran a prompt's `$(…)` in the window's shell.
+/// The line is typed, so it goes through [`typed_command_line`]: the
+/// shell's line editor gets printable ASCII only, and no key in the data
+/// (DEL, Ctrl-U, …) can erase the quoting around it.
 fn build_screen_stuff_shell_command(
     cwd: Option<&std::path::Path>,
     initial_cmd: Option<&str>,
-) -> String {
+) -> Result<String, MuxError> {
     let script = match (cwd, initial_cmd) {
         (_, Some(cmd)) => command_line_in_dir(cwd, cmd),
         (Some(_), None) => command_line_in_dir(cwd, "bash"),
-        (None, None) => return "bash\n".to_string(),
+        (None, None) => return Ok("bash\n".to_string()),
     };
 
-    format!("bash -lc {}\n", shell_quote(&script))
+    Ok(format!(
+        "{}\n",
+        typed_command_line(&format!("bash -lc {}", shell_quote(&script)))?
+    ))
 }
 
 /// Escape one argument of a `screen -X` command. Screen substitutes `$VAR`
@@ -538,7 +545,7 @@ impl Multiplexer for ScreenMultiplexer {
 
         // The shell line, then escaped for screen's own decoding of `-X`
         // arguments, so the window's shell receives exactly that line.
-        let stuff_text = build_screen_stuff_shell_command(opts.cwd, initial_cmd);
+        let stuff_text = build_screen_stuff_shell_command(opts.cwd, initial_cmd)?;
         stuff_command.arg(escape_screen_command_arg(&stuff_text));
         screen_checked_output(stuff_command, "stuff split command")?;
 
@@ -566,8 +573,9 @@ impl Multiplexer for ScreenMultiplexer {
         // Send the command as text input to the focused window (region).
         // Screen decodes `\`-escapes, `$VAR` and `^X` in `-X` arguments, so
         // the line is escaped for it: the window's shell gets the caller's
-        // command line byte for byte, its quoting intact.
-        let stuff_command = escape_screen_command_arg(&format!("{}\n", cmd));
+        // command line byte for byte, its quoting intact. It is typed, so
+        // only printable ASCII reaches the shell's line editor.
+        let stuff_command = escape_screen_command_arg(&format!("{}\n", typed_command_line(cmd)?));
 
         let mut command = screen_command();
         command.arg("-S").arg(&session_name).arg("-X").arg("stuff").arg(stuff_command);
@@ -857,8 +865,10 @@ impl Multiplexer for ScreenMultiplexer {
 
             if let Some(cmd_str) = command {
                 debug!(command = %cmd_str, "Sending command to current session");
-                // Escaped for screen's decoding of `-X` arguments.
-                let stuff_text = escape_screen_command_arg(&format!("{}\n", cmd_str));
+                // Typed as printable ASCII, escaped for screen's decoding of
+                // `-X` arguments.
+                let stuff_text =
+                    escape_screen_command_arg(&format!("{}\n", typed_command_line(cmd_str)?));
                 let mut command = screen_command();
                 command.args(["-X", "stuff", &stuff_text]);
                 let send_output = screen_output(command, "stuff current session");
@@ -913,8 +923,10 @@ impl Multiplexer for ScreenMultiplexer {
 
             // If an initial command was provided, send it via `stuff`.
             if let Some(cmd_str) = command {
-                // Escaped for screen's decoding of `-X` arguments.
-                let stuff_text = escape_screen_command_arg(&format!("{}\n", cmd_str));
+                // Typed as printable ASCII, escaped for screen's decoding of
+                // `-X` arguments.
+                let stuff_text =
+                    escape_screen_command_arg(&format!("{}\n", typed_command_line(cmd_str)?));
                 let mut command = screen_command();
                 command.args(["-S", session_name, "-X", "stuff", &stuff_text]);
                 let send_output = screen_output(command, "stuff initial session command");
@@ -1733,12 +1745,13 @@ mod tests {
     fn test_screen_stuff_shell_command_escapes_initial_cmd() {
         let log_path = unique_test_log_path("stuff-shell-command-escaping");
         let input = "echo 'test $HOME \\path'";
-        let payload = build_screen_stuff_shell_command(None, Some(input));
+        let payload = build_screen_stuff_shell_command(None, Some(input)).expect("stuff text");
         let screen_arg = escape_screen_command_arg(&payload);
         let in_dir = build_screen_stuff_shell_command(
             Some(std::path::Path::new("/tmp/it's here")),
             Some(input),
-        );
+        )
+        .expect("stuff text");
         std::fs::write(
             &log_path,
             format!(
@@ -1769,7 +1782,7 @@ mod tests {
             log_status(&log_path)
         );
         assert_eq!(
-            build_screen_stuff_shell_command(None, None),
+            build_screen_stuff_shell_command(None, None).expect("stuff text"),
             "bash\n",
             "{}",
             log_status(&log_path)

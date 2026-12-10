@@ -777,7 +777,10 @@ impl Multiplexer for WezTermMultiplexer {
         info!("Running command in WezTerm pane: {}", pane);
         debug!("Running command in WezTerm pane '{}': {}", pane, cmd);
 
-        // Send command text first
+        // Send command text first: typed, so made printable ASCII only
+        // (no key in the data reaches the shell's line editor), after `--`
+        // so a line that starts with `-` is text, not an option.
+        let typed = crate::utils::typed_command_line(cmd)?;
         let mut command = wezterm_command();
         command
             .arg("cli")
@@ -786,7 +789,8 @@ impl Multiplexer for WezTermMultiplexer {
             .arg("--no-paste") // Use simulated typing for compatibility
             .arg("--pane-id")
             .arg(pane)
-            .arg(cmd);
+            .arg("--")
+            .arg(&typed);
 
         debug!("Sending command text: {:?}", command);
         let output = command.reliable_output().map_err(|e| {

@@ -1213,7 +1213,13 @@ impl Multiplexer for ZellijMultiplexer {
         // shell hands it to `sh -lc` byte for byte. Spliced in unquoted, the
         // pane's shell would split it, `sh -lc` would run only its first word,
         // and the caller's quoting of the data in it would be undone.
-        let full_cmd = format!("sh -lc {}", crate::utils::shell_quote(cmd));
+        // The line is typed, so it is made printable ASCII only
+        // (`utils::typed_command_line`): no key in the data reaches the
+        // shell's line editor.
+        let full_cmd = crate::utils::typed_command_line(&format!(
+            "sh -lc {}",
+            crate::utils::shell_quote(cmd)
+        ))?;
         write_chars_cmd.arg(full_cmd);
 
         let output = zellij_output(write_chars_cmd, "action write-chars").map_err(|error| {
@@ -1575,7 +1581,9 @@ impl Multiplexer for ZellijMultiplexer {
 
             if let Some(cmd) = command {
                 debug!(command = %cmd, "Sending command to current session");
-                let full_cmd = format!("{}\n", cmd);
+                // Typed as printable ASCII only (`utils::typed_command_line`),
+                // so no key in the data reaches the shell's line editor.
+                let full_cmd = format!("{}\n", crate::utils::typed_command_line(cmd)?);
                 let send_result = zellij_command()
                     .args(["action", "write-chars", &full_cmd])
                     .stdout(Stdio::null())
@@ -1612,8 +1620,9 @@ impl Multiplexer for ZellijMultiplexer {
                 info!("Session does not exist – creating detached and sending command");
                 self.ensure_session(session_name)?;
 
-                // Send the initial command to the session's first pane.
-                let full_cmd = format!("{}\n", cmd);
+                // Send the initial command to the session's first pane, typed
+                // as printable ASCII only (`utils::typed_command_line`).
+                let full_cmd = format!("{}\n", crate::utils::typed_command_line(cmd)?);
                 let send_result = zellij_command()
                     .args([
                         "--session",

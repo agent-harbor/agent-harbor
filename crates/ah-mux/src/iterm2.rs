@@ -11,10 +11,13 @@
 //! made by [`applescript_string_literal`]. A pane runs a command by
 //! `write text`, which types the text and a newline into the session's
 //! shell; a working directory is data there too, so it is quoted for that
-//! shell ([`cd_command`], [`command_line_in_dir`]).
+//! shell ([`cd_command`], [`command_line_in_dir`]), and a command line is
+//! typed as printable ASCII only ([`typed_command_line`]), so no key in the
+//! data reaches the shell's line editor.
 
 use crate::utils::{
     TimedCommandError, cd_command, command_line_in_dir, command_output_with_timeout,
+    typed_command_line,
 };
 use ah_mux_core::*;
 use std::ffi::OsStr;
@@ -361,7 +364,7 @@ impl Multiplexer for ITerm2Multiplexer {
                     end tell
                 end tell
             "#,
-                applescript_string_literal(&cd_command(cwd))
+                applescript_string_literal(&typed_command_line(&cd_command(cwd))?)
             );
 
             self.run_applescript(&cd_script)?;
@@ -413,7 +416,7 @@ impl Multiplexer for ITerm2Multiplexer {
                     write text {}
                 end tell
             "#,
-                applescript_string_literal(&full_cmd)
+                applescript_string_literal(&typed_command_line(&full_cmd)?)
             ));
         }
 
@@ -456,7 +459,7 @@ impl Multiplexer for ITerm2Multiplexer {
             end tell
         "#,
             session_target,
-            applescript_string_literal(&full_cmd)
+            applescript_string_literal(&typed_command_line(&full_cmd)?)
         );
 
         self.run_applescript(&script)?;

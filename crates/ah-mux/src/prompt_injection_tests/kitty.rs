@@ -294,6 +294,7 @@ fn run_typed_line(fixture: &InjectionFixture, label: &str, call: &[String]) {
         "{label}: the typed text is never submitted: {typed:?}; {}",
         fixture.log_status()
     );
+    fixture.assert_typable(label, &typed);
     let line = typed.replace('\r', "\n");
     fixture.run_pane(label, &["sh".to_string(), "-c".to_string(), line], &[]);
 }

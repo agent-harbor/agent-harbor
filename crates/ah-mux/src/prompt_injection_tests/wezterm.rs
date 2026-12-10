@@ -111,3 +111,85 @@ fn a_wezterm_pane_without_a_command_gets_its_environment_unchanged() {
         fixture.log_status()
     );
 }
+
+/// What a recorded `wezterm cli send-text` call types: its TEXT, read as
+/// clap reads `send-text [--pane-id ID] [--no-paste] [--] [TEXT]`
+/// (<https://wezterm.org/cli/cli/send-text.html>). A word that starts with
+/// `-` before `--` is an option, so a TEXT that starts with `-` must follow
+/// `--`.
+fn wezterm_send_text_typed(fixture: &InjectionFixture, label: &str, call: &[String]) -> String {
+    let start = call
+        .iter()
+        .position(|word| word == "send-text")
+        .unwrap_or_else(|| panic!("{label}: not a send-text call; {}", fixture.log_status()))
+        + 1;
+    let mut words = call[start..].iter();
+    let mut text = None;
+    while let Some(word) = words.next() {
+        match word.as_str() {
+            "--" => {
+                text = words.next().cloned();
+                break;
+            }
+            "--no-paste" => {}
+            "--pane-id" => {
+                words.next();
+            }
+            option if option.starts_with('-') => panic!(
+                "{label}: wezterm reads {option:?} as an option; {}",
+                fixture.log_status()
+            ),
+            _ => text = Some(word.clone()),
+        }
+    }
+    text.unwrap_or_else(|| panic!("{label}: send-text sends no text; {}", fixture.log_status()))
+}
+
+/// Run the agent's command line in a pane for each hostile prompt, then run
+/// what the `send-text` calls type into the pane's shell. The typed line
+/// must be printable ASCII up to the Enter that submits it, the agent must
+/// get the prompt as its one argument, and nothing in it may run.
+///
+/// Red before the fix: the command line was typed as it is, so a prompt's
+/// DEL or Ctrl-U reached the shell's line editor, which erases the quoting
+/// around the prompt.
+#[test]
+#[serial_test::serial(env)]
+fn a_task_prompt_reaches_the_agent_byte_for_byte_through_wezterm_run_command() {
+    let fixture = InjectionFixture::new("wezterm-run");
+    let _env = fixture.install_fake_cli("wezterm", "exit 0");
+    let mux = WezTermMultiplexer {
+        version: "wezterm 20240203-110809-5046fc22".to_string(),
+    };
+    let pane: PaneId = "42".to_string();
+
+    fixture.for_each_prompt(|label, prompt| {
+        let command = fixture.agent_command(prompt);
+        mux.run_command(&pane, &command, &CommandOptions::default())
+            .unwrap_or_else(|error| {
+                panic!(
+                    "{label}: run_command failed: {error}; {}",
+                    fixture.log_status()
+                )
+            });
+        let typed: String = fixture
+            .cli_calls()
+            .iter()
+            .filter(|call| call.iter().any(|word| word == "send-text"))
+            .map(|call| wezterm_send_text_typed(&fixture, label, call))
+            .collect();
+        fixture.write_log(
+            &format!("{label}: typed into the pane"),
+            &format!("{typed:?}\n"),
+        );
+        assert!(
+            typed.ends_with('\r'),
+            "{label}: the typed text is never submitted: {typed:?}; {}",
+            fixture.log_status()
+        );
+        fixture.assert_typable(label, &typed);
+        let line = typed.replace('\r', "\n");
+        fixture.run_pane(label, &["sh".to_string(), "-c".to_string(), line], &[]);
+        fixture.assert_agent_got(label, prompt, false, None);
+    });
+}

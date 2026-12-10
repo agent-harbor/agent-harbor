@@ -554,3 +554,217 @@ fn a_hash_paren_in_a_tmux_start_directory_runs_nothing_in_the_tmux_server() {
         fixture.log_status()
     );
 }
+
+/// What the recorded `send-keys` calls type into a pane, read as tmux reads
+/// them. tmux first splits its command line into commands: a word that ends
+/// in `;` ends a command (the `;` dropped), and a final `\;` is a literal
+/// `;` (tmux(1), "COMMAND PARSING AND EXECUTION"); a word after the end of
+/// `send-keys` would be another command. `send-keys` then takes `-t` with a
+/// value and flags; after `--`, or the first other word, come its keys.
+/// With `-l` every key word is sent as its characters; without it a word
+/// that names a key is that key (`C-m` and `Enter` are Enter, a carriage
+/// return), and any other is sent as its characters.
+fn tmux_send_keys_typed(fixture: &InjectionFixture, label: &str) -> String {
+    let mut typed = String::new();
+    for call in fixture.cli_calls() {
+        let Some(start) = call.iter().position(|word| word == "send-keys") else {
+            continue;
+        };
+        let mut words = Vec::new();
+        for (index, word) in call[start + 1..].iter().enumerate() {
+            match word.strip_suffix(';') {
+                Some(head) if head.ends_with('\\') => {
+                    words.push(format!("{};", &head[..head.len() - 1]));
+                }
+                Some(head) => {
+                    if !head.is_empty() {
+                        words.push(head.to_string());
+                    }
+                    let rest = &call[start + 2 + index..];
+                    assert!(
+                        rest.is_empty(),
+                        "{label}: tmux ends `send-keys` at {word:?} and reads {rest:?} as \
+                         another command; {}",
+                        fixture.log_status()
+                    );
+                    break;
+                }
+                None => words.push(word.clone()),
+            }
+        }
+        let mut literal = false;
+        let mut keys = words.iter();
+        while let Some(word) = keys.next() {
+            match word.as_str() {
+                "-t" => {
+                    keys.next();
+                }
+                "-l" => literal = true,
+                "--" => break,
+                flag if flag.starts_with('-') && flag.len() > 1 => panic!(
+                    "{label}: an unexpected send-keys option {flag:?}; {}",
+                    fixture.log_status()
+                ),
+                key => {
+                    typed.push_str(&tmux_key_text(key, literal));
+                    break;
+                }
+            }
+        }
+        for key in keys {
+            typed.push_str(&tmux_key_text(key, literal));
+        }
+    }
+    fixture.write_log(
+        &format!("{label}: typed into the pane"),
+        &format!("{typed:?}\n"),
+    );
+    typed
+}
+
+/// The characters one `send-keys` key word types (see
+/// [`tmux_send_keys_typed`]).
+fn tmux_key_text(word: &str, literal: bool) -> String {
+    match word {
+        "C-m" | "Enter" if !literal => "\r".to_string(),
+        _ => word.to_string(),
+    }
+}
+
+/// Run the agent's command line in a pane for each hostile prompt, and once
+/// with a command line that ends in an escaped `\;` (as `find -exec … \;`
+/// does), then run what the `send-keys` calls type into the pane's shell.
+/// The typed line must be printable ASCII up to the Enter that submits it,
+/// the agent must get the prompt as its one argument, and nothing in it may
+/// run.
+///
+/// Red before the fix: the command line was typed as it is, so a prompt's
+/// DEL or Ctrl-U reached the shell's line editor, which erases the quoting
+/// around the prompt; and tmux read the final `\;` as a bare `;`, which the
+/// shell then took as the end of the command, so the agent lost the `;`.
+#[test]
+#[serial_test::serial(env)]
+fn a_task_prompt_reaches_the_agent_byte_for_byte_through_tmux_run_command() {
+    let fixture = InjectionFixture::new("tmux-run");
+    let _env = fixture.install_fake_cli("tmux", FAKE_TMUX);
+    let _socket = test_socket::Scope::enter(test_socket::unique());
+    let mux = TmuxMultiplexer::with_session_name(SESSION.to_string());
+    let pane: PaneId = "%1".to_string();
+    // The agent gets this as its argument from `'ends in a semicolon'\;`.
+    let semicolon = "ends in a semicolon;".to_string();
+
+    fixture.for_each_prompt_with(std::slice::from_ref(&semicolon), |label, prompt| {
+        let command = if prompt == semicolon {
+            format!("{}\\;", fixture.agent_command("ends in a semicolon"))
+        } else {
+            fixture.agent_command(prompt)
+        };
+        mux.run_command(&pane, &command, &CommandOptions::default())
+            .unwrap_or_else(|error| {
+                panic!(
+                    "{label}: run_command failed: {error}; {}",
+                    fixture.log_status()
+                )
+            });
+        let typed = tmux_send_keys_typed(&fixture, label);
+        assert!(
+            typed.ends_with('\r'),
+            "{label}: the typed text is never submitted: {typed:?}; {}",
+            fixture.log_status()
+        );
+        fixture.assert_typable(label, &typed);
+        let line = typed.replace('\r', "\n");
+        fixture.run_pane(label, &["sh".to_string(), "-c".to_string(), line], &[]);
+        fixture.assert_agent_got(label, prompt, false, None);
+    });
+}
+
+/// A stand-in `tmux` for `start_session`, which creates the session only
+/// when tmux says it does not exist: `has-session` fails until a
+/// `new-session` call has created the session (the file `created`), and
+/// every other call succeeds and prints nothing.
+fn fake_tmux_creating_sessions(created: &std::path::Path) -> String {
+    let created = created.display();
+    format!(
+        "for word in \"$@\"; do\n\
+         case \"$word\" in\n\
+         has-session) [ -e '{created}' ]; exit $? ;;\n\
+         new-session) : > '{created}'; exit 0 ;;\n\
+         esac\n\
+         done\n\
+         exit 0"
+    )
+}
+
+/// Start a session with the agent's command line as its first command, for
+/// each hostile prompt, from inside tmux (`inside_tmux`: `$TMUX` set, where
+/// the backend types the line into the named session's pane) or from
+/// outside (where it creates the session first and then types the line into
+/// it). Then run what the `send-keys` calls type into the pane's shell, as
+/// the `run_command` test does.
+fn check_tmux_start_session(backend: &'static str, inside_tmux: bool) {
+    let fixture = InjectionFixture::new(backend);
+    let created = fixture.dir().join("tmux-session-created");
+    let _env = fixture.install_fake_cli("tmux", &fake_tmux_creating_sessions(&created));
+    let _socket = test_socket::Scope::enter(test_socket::unique());
+    let mux = TmuxMultiplexer::with_session_name(SESSION.to_string());
+    if inside_tmux {
+        // The backend only checks that `$TMUX` is set.
+        std::env::set_var("TMUX", "/nonexistent/ah-injection,1,0");
+    } else {
+        std::env::remove_var("TMUX");
+    }
+
+    fixture.for_each_prompt(|label, prompt| {
+        let _ = std::fs::remove_file(&created);
+        let command = fixture.agent_command(prompt);
+        mux.start_session(SESSION, Some(&command), &WindowOptions::default())
+            .unwrap_or_else(|error| {
+                panic!(
+                    "{label}: start_session failed: {error}; {}",
+                    fixture.log_status()
+                )
+            });
+        assert_eq!(
+            fixture
+                .cli_calls()
+                .iter()
+                .any(|call| call.iter().any(|word| word == "new-session")),
+            !inside_tmux,
+            "{label}: a session must be created exactly when the caller is outside tmux; {}",
+            fixture.log_status()
+        );
+        let typed = tmux_send_keys_typed(&fixture, label);
+        assert!(
+            typed.ends_with('\r'),
+            "{label}: the typed text is never submitted: {typed:?}; {}",
+            fixture.log_status()
+        );
+        fixture.assert_typable(label, &typed);
+        let line = typed.replace('\r', "\n");
+        fixture.run_pane(label, &["sh".to_string(), "-c".to_string(), line], &[]);
+        fixture.assert_agent_got(label, prompt, false, None);
+    });
+}
+
+/// `start_session` from inside tmux types the agent's command line into the
+/// named session's pane (see [`check_tmux_start_session`]).
+///
+/// Red before the fix: the command line was typed as it is, so a prompt's
+/// DEL or Ctrl-U reached the shell's line editor, which erases the quoting
+/// around the prompt.
+#[test]
+#[serial_test::serial(env)]
+fn a_task_prompt_reaches_the_agent_byte_for_byte_through_tmux_start_session_inside_tmux() {
+    check_tmux_start_session("tmux-start-inside", true);
+}
+
+/// `start_session` from outside tmux creates the session, then types the
+/// agent's command line into it (see [`check_tmux_start_session`]).
+///
+/// Red before the fix, as from inside tmux.
+#[test]
+#[serial_test::serial(env)]
+fn a_task_prompt_reaches_the_agent_byte_for_byte_through_tmux_start_session_new_session() {
+    check_tmux_start_session("tmux-start-new", false);
+}
