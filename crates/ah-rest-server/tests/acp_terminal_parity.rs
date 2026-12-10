@@ -59,6 +59,7 @@ async fn spawn_test_server(controller: TestTaskController) -> (String, String, J
         session_index: Default::default(),
         db: Arc::clone(&db),
         background_db: Arc::clone(&db),
+        resource_ledger: Some(Arc::clone(&db)),
         badge_service_pool: None,
         config: config.clone(),
         session_store: session_store.clone(),

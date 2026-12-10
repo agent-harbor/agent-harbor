@@ -1088,7 +1088,7 @@ impl TaskCreateArgs {
         }
         if let Some(why) = crate::run_sessions::hub_reason(daemon_database) {
             anyhow::bail!(
-                "Error: this host's state is a PostgreSQL hub's ({why}); a local task would be \
+                "this host's state is a PostgreSQL hub's ({why}); a local task would be \
                  recorded in {}, outside the hub's database. Create it through the hub's REST \
                  server instead: --execution server (this machine's server), or \
                  --remote-server <url>.",

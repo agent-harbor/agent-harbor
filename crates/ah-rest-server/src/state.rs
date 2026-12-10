@@ -2253,6 +2253,12 @@ pub struct AppState {
     /// Database connection
     pub db: Arc<Database>,
 
+    /// The host's resource-intent ledger (`crate::resource_ledger`): the
+    /// daemon's file, or the state database where that is SQLite. `None` on
+    /// a single-owner PostgreSQL server given no host ledger: its intent
+    /// writers then refuse rather than write to PostgreSQL.
+    pub resource_ledger: Option<Arc<Database>>,
+
     /// Database connection dedicated to tenant-global background services.
     /// It aliases `db` outside real-hosted mode; real-hosted construction binds
     /// it exclusively to the validated `ah_worker` credential.

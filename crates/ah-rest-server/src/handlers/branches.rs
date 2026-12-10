@@ -145,7 +145,8 @@ pub async fn create_branch(
     // discharge — see `branch_resource_intent`). It belongs to the requesting
     // organization: every ledger write runs in that org's signed tenant
     // transaction and records it as the intent's owner.
-    let store = TenantResourceIntentStore::new(&state.db, &tenant_ctx);
+    let store =
+        TenantResourceIntentStore::new(crate::resource_ledger::require(&state)?, &tenant_ctx);
     let owner_id = new_branch_owner_id();
     let provider = branch_ledger_provider();
 
@@ -213,7 +214,8 @@ pub async fn delete_branch(
     // gone. A branch with no recorded obligation (created before this wiring, or
     // via a different path) falls back to a plain delete. Only the requesting
     // organization's own obligation is visible.
-    let store = TenantResourceIntentStore::new(&state.db, &tenant_ctx);
+    let store =
+        TenantResourceIntentStore::new(crate::resource_ledger::require(&state)?, &tenant_ctx);
     let provider = branch_ledger_provider();
     let intent = find_branch_intent(&store, provider, &id).await.map_err(|e| {
         ServerError::Internal(format!("failed to read branch resource intent: {e}"))

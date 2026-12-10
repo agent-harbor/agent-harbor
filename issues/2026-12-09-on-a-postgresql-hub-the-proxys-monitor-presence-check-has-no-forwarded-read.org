@@ -6,7 +6,7 @@
   :recorded: 2026-12-09
   :area: crates/llm-api-proxy/src/monitor_bootstrap.rs (presence_reader), crates/ah-notification-routing/src/queue_forward.rs
   :found_by: hub-ha-state (FHA-M4, fixes (a)-(c) of the daemon.sqlite table, fe4e6874049c)
-  :owner: FHA-M4 follow-up (hub-ha, 2026-12-09)
+  :owner: hub-ha-proxy (hub-ha, 2026-12-10)
   :END:
 
 * Observed
@@ -28,3 +28,18 @@
   A forwarded presence read on the daemon's control socket, behind the same
   peer gate as the forwarded =read= and =peek=. On a hub, the bootstrap asks
   the daemon whether the monitor is attached.
+
+* Design (hub-ha, 2026-12-10)
+
+  - One read-only op on the queue's forwarded channel,
+    =QueueWrite::ObserveMonitor { org_id, session_id }=, beside =Read= and
+    =Peek=, behind the same peer gate. It is not a session-registry op
+    (=RegistryOp=): presence is the queue's table, and this keeps one path
+    into it.
+  - The daemon answers with =MonitorPresence::observe= on its own queue and
+    judges staleness with its own clock. The reply carries the same
+    =MonitorObservation= the local read returns.
+  - The proxy's presence source has two arms: the local =MonitorPresence=
+    where the file holds the queue, and the daemon on a hub. It serves the
+    bootstrap check and the re-arm's presence wait alike. No daemon, or an
+    older daemon's =Unsupported=, still means "not attached".

@@ -53,8 +53,12 @@ fn session_of(principal: Option<axum::Extension<DataPrincipal>>) -> Result<Strin
     }
 }
 
-fn store(state: &AppState) -> ResourceIntentStore {
-    ResourceIntentStore::new(state.db.pool())
+/// The host's ledger (`crate::resource_ledger`): the daemon's file, never a
+/// hub's PostgreSQL database.
+fn store(state: &AppState) -> Result<ResourceIntentStore, ServerError> {
+    Ok(ResourceIntentStore::new(
+        crate::resource_ledger::require(state)?.pool(),
+    ))
 }
 
 fn ledger_error(what: &str, error: impl std::fmt::Display) -> ServerError {
@@ -87,7 +91,7 @@ pub async fn commit(
         ServerError::BadRequest(format!("not a retained snapshot's plan: {error}"))
     })?;
     plan.validate().map_err(ServerError::BadRequest)?;
-    let store = store(&state);
+    let store = store(&state)?;
     let ledger_plan = plan.to_ledger_plan();
     if let Some(existing) = store
         .get_by_token(&plan.idempotency_token)
@@ -132,7 +136,7 @@ pub async fn get(
     Path(token): Path<String>,
 ) -> Result<Json<IntentRecord>, ServerError> {
     session_of(principal)?;
-    let intent = retained_intent(&store(&state), &token).await?;
+    let intent = retained_intent(&store(&state)?, &token).await?;
     Ok(Json(IntentRecord::from(&intent)))
 }
 
@@ -150,7 +154,7 @@ pub async fn transition(
              `{transition}`"
         ))
     })?;
-    let store = store(&state);
+    let store = store(&state)?;
     let intent = retained_intent(&store, &token).await?;
     let moved = match transition {
         IntentTransition::Allocated => {

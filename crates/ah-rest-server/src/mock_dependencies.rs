@@ -320,8 +320,10 @@ impl MockServerDependencies {
                 config.event_storage_policy,
             ))
         });
+        let resource_ledger = Some(Arc::clone(&db));
         let state = AppState {
             db,
+            resource_ledger,
             background_db: Arc::clone(&db_for_m2),
             badge_service_pool: None,
             voice_rings: crate::voice_engine::VoiceCalls::new(&config.voice_call),
@@ -2559,8 +2561,10 @@ impl RealAgentDependencies {
         let grantee_resolver: Arc<dyn crate::grantee_resolver::GranteeResolver> = Arc::new(
             crate::grantee_resolver::DefaultGranteeResolver::new(Arc::clone(&db)),
         );
+        let resource_ledger = Some(Arc::clone(&db));
         let state = AppState {
             db,
+            resource_ledger,
             background_db: Arc::clone(&db_for_m2),
             badge_service_pool: None,
             voice_rings: crate::voice_engine::VoiceCalls::new(&config.voice_call),

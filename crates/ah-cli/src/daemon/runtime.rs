@@ -1030,7 +1030,19 @@ fn spawn_local_resource_reconciler() -> Option<tokio::task::JoinHandle<()>> {
         return None;
     }
     Some(tokio::spawn(async move {
-        let fs_db_path = ah_server::recorder::default_daemon_db_path();
+        // No relative `daemon.sqlite` fallback: a ledger in whatever directory
+        // the daemon runs in is not the host's.
+        let fs_db_path = match ah_local_db::Database::default_daemon_path() {
+            Ok(path) => path,
+            Err(error) => {
+                warn!(
+                    %error,
+                    "Task-Resource-Management: the daemon database path cannot be resolved; \
+                     local resource reconciler not started"
+                );
+                return;
+            }
+        };
         if let Some(parent) = fs_db_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -2630,6 +2642,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 .with_single_owner_postgres(url)
                 .map_err(anyhow::Error::msg)
                 .context("selecting single-owner PostgreSQL mode")?;
+            // The resource intents name this host's datasets: they stay in
+            // the host's file, which the local reconciler reads (FHA-M4 row 6).
+            server_config.host_resource_ledger = Some(daemon_db_path.clone());
             // The notification store is in that database too, the
             // agent-notification queue included: the hub holds no state outside
             // its database (FHA-M4, `specs/Durable-Execution-State-and-HA.md`

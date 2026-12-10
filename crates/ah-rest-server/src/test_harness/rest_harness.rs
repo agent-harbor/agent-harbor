@@ -285,6 +285,7 @@ impl RestHarness {
             credentials,
             db: Arc::clone(&db),
             background_db: Arc::clone(&db),
+            resource_ledger: Some(Arc::clone(&db)),
             badge_service_pool: None,
             config: config.clone(),
             chat_history_keys: crate::state::unconfigured_chat_history_keys(),

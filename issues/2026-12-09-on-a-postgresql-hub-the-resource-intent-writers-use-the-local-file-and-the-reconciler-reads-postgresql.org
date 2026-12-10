@@ -5,7 +5,7 @@
   :status: fixed on hub-ha-state (FHA-M4); closes with its landing sha
   :recorded: 2026-12-09
   :observed_in: agent-harbor @ 8ad48898b090d
-  :area: crates/ah-cli/src/daemon/runtime.rs (spawn_local_resource_reconciler), crates/ah-snapshot-service/src/lib.rs, crates/ah-rest-server/src/resume_machinery.rs, crates/ah-fs-snapshots/src/reestablish.rs
+  :area: crates/ah-cli/src/daemon/runtime.rs (spawn_local_resource_reconciler), crates/ah-snapshot-service/src/lib.rs, crates/ah-rest-server/src/resume_machinery.rs, crates/ah-rest-server/src/handlers/branches.rs, crates/ah-rest-server/src/session_snapshot_intents.rs, crates/ah-fs-snapshots/src/reestablish.rs
   :found_by: hub-ha-state (FHA-M4, the daemon.sqlite audit of 2026-12-09)
   :owner: FHA-M4 (operator, 2026-12-09); review requested through hub-ha (the WA3b ZFS/branch-tree lane, pin13 the fallback)
   :END:
@@ -24,6 +24,13 @@
       deletion, about lines 283 and 335);
     - the REST server's =resume_machinery.rs= (the ZFS resume intent ledger,
       about line 974).
+  - Writers, on the REST server's =state.db= (the hub's PostgreSQL database
+    on such a hub), found by the TRM review of e583a2f61b0e:
+    - =handlers/branches.rs= =create_branch= and =delete_branch=
+      (=TenantResourceIntentStore::new(&state.db, ..)=), for branches the
+      host's own AgentHarborFS control plane allocates;
+    - =session_snapshot_intents.rs= (=ResourceIntentStore::new(state.db.pool())=),
+      for the retained snapshots of sessions on this host.
   - Reader: the daemon's local resource reconciler
     (=runtime.rs:1016=, =spawn_local_resource_reconciler=) opens
     =HubDatabase::from_process_env=, which on such a hub is PostgreSQL, and
@@ -72,4 +79,16 @@
   - Tests: =the_reconcilers_ledger_is_the_hosts_file_in_every_mode= and
     =the_cleanup_router_opens_a_hubs_notification_store_in_postgres= (a real
     PostgreSQL hub), each red with its change reverted.
+  - The REST server's intent writers (=POST /branches=,
+    =DELETE /branches/{id}=, the session snapshot intents) use
+    =AppState::resource_ledger= (=crate::resource_ledger=): the host's file,
+    which the daemon passes as =ServerConfig::host_resource_ledger=, or the
+    state database where that is SQLite. A single-owner PostgreSQL server
+    given no host ledger has none, and those writers refuse rather than write
+    the hub's database (hub-ha's condition, 2026-12-10).
+  - Tests (=ah-rest-server/tests/hub_resource_ledger.rs=, a real PostgreSQL
+    hub): every writer path lands in the host's ledger and PostgreSQL's
+    =resource_intents= stays empty, red with each writer moved back to
+    =state.db=; with no host ledger the writers refuse and
+    =resource_intents= stays empty.
 

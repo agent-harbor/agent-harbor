@@ -11,6 +11,13 @@
 
 /// The environment variable that selects the mode, whose value is the hub
 /// database's PostgreSQL URL. It is the only selector.
+/// Whether `url` names a PostgreSQL database (`postgres://`, `postgresql://`):
+/// the one test of a hub database URL every crate uses.
+pub fn is_postgres_url(url: &str) -> bool {
+    let url = url.trim_start();
+    url.starts_with("postgres://") || url.starts_with("postgresql://")
+}
+
 pub const HUB_POSTGRES_URL_ENV: &str = "AH_HUB_POSTGRES_URL";
 
 /// Whether `lookup` (an environment) selects the single-owner PostgreSQL

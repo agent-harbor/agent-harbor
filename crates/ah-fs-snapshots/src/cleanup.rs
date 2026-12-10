@@ -1112,8 +1112,12 @@ pub async fn open_local_notification_router(
     store_url: &str,
 ) -> anyhow::Result<BasicNotificationRouter> {
     // A PostgreSQL hub's notification store is in its database; never a
-    // SQLite file named after its URL.
-    let store = if store_url.starts_with("postgres://") || store_url.starts_with("postgresql://") {
+    // SQLite file named after its URL. `open_postgres_hub` creates or
+    // validates the hub's notification schema itself
+    // (`ah_notification_routing::postgres_routes::migrate`, under a
+    // PostgreSQL advisory lock, so replicas starting together wait for each
+    // other), so nothing else has to migrate it first.
+    let store = if ah_domain_types::hub_mode::is_postgres_url(store_url) {
         std::sync::Arc::new(
             NotificationStore::open_postgres_hub(store_url)
                 .await

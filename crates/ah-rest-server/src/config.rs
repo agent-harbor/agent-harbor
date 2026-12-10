@@ -581,6 +581,13 @@ pub struct ServerConfig {
     /// plain PostgreSQL `database_path` keeps its multi-tenant meaning.
     pub single_owner_postgres: bool,
 
+    /// The host's own resource-intent ledger: the daemon database file, in
+    /// every mode (`crate::resource_ledger`). The resource intents name this
+    /// host's datasets, branches and workspaces, so on a hub whose state is
+    /// in PostgreSQL they stay in the file the daemon's local reconciler
+    /// reads. Set by the daemon; `None` elsewhere.
+    pub host_resource_ledger: Option<std::path::PathBuf>,
+
     /// Enable CORS headers for development
     pub enable_cors: bool,
 
@@ -1750,6 +1757,7 @@ impl Default for ServerConfig {
             metrics_listen: None,
             database_path,
             single_owner_postgres: false,
+            host_resource_ledger: None,
             enable_cors: false,
             jwt_secret: None,
             jwt_issuers: None,

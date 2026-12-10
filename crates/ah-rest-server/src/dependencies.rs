@@ -6402,8 +6402,11 @@ impl DefaultServerDependencies {
         let context_asks = Arc::new(crate::context_asks::ContextAskBroker::with_poller_fresh(
             config.context_poller_fresh,
         ));
+        // FHA-M4 row 6: the host's resource-intent ledger.
+        let resource_ledger = crate::resource_ledger::open(&config, &db).await?;
         let state = AppState {
             db,
+            resource_ledger,
             background_db,
             badge_service_pool,
             voice_rings: crate::voice_engine::VoiceCalls::new(&config.voice_call),
