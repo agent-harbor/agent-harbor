@@ -1241,16 +1241,76 @@ mod platform {
     /// Detach a branch view a daemon that is gone left mounted (a crashed
     /// daemon cannot unmount it), so the next daemon can mount there and the
     /// store can be removed. Nothing to do when nothing is mounted.
+    ///
+    /// SECURITY: the store directory that holds `branch-view` is chowned to
+    /// the requesting identity (`ensure_runtime_perms`), so whatever sits at
+    /// `<store>/branch-view` is the caller's to replace. A plain
+    /// `umount2(path, MNT_DETACH)` run by the root daemon follows a symlink
+    /// planted there and detaches whatever mount it names: `/home`, another
+    /// session's branch view, any mount on the host. The detach therefore
+    /// opens the store directory itself with `O_PATH | O_NOFOLLOW` (the store
+    /// may not be a symlink), addresses the branch view through that
+    /// descriptor (`/proc/self/fd/<fd>/branch-view`, so a later rename of the
+    /// store's ancestors cannot redirect it), and passes `UMOUNT_NOFOLLOW`, so
+    /// a symlink at `branch-view` is refused (`EINVAL`) instead of followed.
+    /// <https://man7.org/linux/man-pages/man2/umount2.2.html>
     fn detach_branch_view(view: &Path) {
         #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::ffi::OsStrExt;
-            if let Ok(target) = std::ffi::CString::new(view.as_os_str().as_bytes()) {
-                unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH) };
+        if let Err(error) = detach_branch_view_nofollow(view) {
+            if error.raw_os_error() == Some(libc::EPERM) {
+                // An unprivileged daemon cannot detach anything; it never could.
+                debug!(error = %error, path = %view.display(), "cannot detach the interpose branch view without privilege");
+            } else {
+                warn!(error = %error, path = %view.display(), "failed to detach the interpose branch view");
             }
         }
         #[cfg(not(target_os = "linux"))]
         let _ = view;
+    }
+
+    /// The `umount2` half of [`detach_branch_view`]: detach exactly the mount
+    /// at `branch-view` inside the store directory, never through a symlink.
+    #[cfg(target_os = "linux")]
+    fn detach_branch_view_nofollow(view: &Path) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let (Some(store), Some(name)) = (view.parent(), view.file_name()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the branch view path names no directory entry",
+            ));
+        };
+        let store_dir = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(store)
+        {
+            Ok(directory) => directory,
+            // No store, so nothing can be mounted in it.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let anchored =
+            Path::new("/proc/self/fd").join(store_dir.as_raw_fd().to_string()).join(name);
+        let target = CString::new(anchored.as_os_str().as_bytes())?;
+        // SAFETY: `target` is a NUL-terminated path that outlives the call, and
+        // `store_dir` keeps the descriptor it names open until after it.
+        let detached =
+            unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH | libc::UMOUNT_NOFOLLOW) };
+        drop(store_dir);
+        if detached == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            // Nothing is mounted at the branch view (EINVAL, also returned for
+            // a symlink or any other non-mount the caller put there), or there
+            // is no branch view (ENOENT).
+            Some(libc::EINVAL | libc::ENOENT) => Ok(()),
+            _ => Err(error),
+        }
     }
 
     async fn spawn_agentharborfs_daemon(
@@ -2323,6 +2383,115 @@ while true; do sleep 1; done
             assert!(
                 first_backstores.is_empty() && candidate_backstores.is_empty(),
                 "unmount retained an interpose backstore; {failure_context}"
+            );
+        }
+
+        /// Mount a fresh tmpfs at `path` (root only).
+        #[cfg(target_os = "linux")]
+        fn mount_test_tmpfs(path: &Path) -> io::Result<()> {
+            use std::os::unix::ffi::OsStrExt;
+            let target = CString::new(path.as_os_str().as_bytes())?;
+            // SAFETY: every pointer is a NUL-terminated string that outlives
+            // the call; tmpfs takes no data argument.
+            let mounted = unsafe {
+                libc::mount(
+                    c"none".as_ptr(),
+                    target.as_ptr(),
+                    c"tmpfs".as_ptr(),
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            if mounted == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
+
+        /// Whether `/proc/self/mountinfo` lists a mount at exactly `path`.
+        #[cfg(target_os = "linux")]
+        fn listed_as_mount_point(path: &Path) -> bool {
+            let wanted = path.to_string_lossy().into_owned();
+            std::fs::read_to_string("/proc/self/mountinfo")
+                .expect("read /proc/self/mountinfo")
+                .lines()
+                .any(|line| line.split(' ').nth(4) == Some(wanted.as_str()))
+        }
+
+        /// SECURITY regression (tm-ah-sandbox unconfirmed lead "interpose
+        /// teardown"): the root daemon detaches `<store>/branch-view` before
+        /// every spawn and while removing the store, and the store directory
+        /// is chowned to the requesting identity. A caller that replaces the
+        /// branch view with a symlink must not get the daemon to detach the
+        /// mount the symlink names, while a real branch view mounted in the
+        /// store is still detached. Needs root (it mounts two tmpfs).
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn detach_branch_view_never_follows_a_symlink_planted_in_the_store() {
+            let log_path = unique_test_log("detach-branch-view-never-follows-a-symlink");
+            if unsafe { libc::geteuid() } != 0 {
+                std::fs::write(&log_path, "skipped: mounting a tmpfs needs root\n")
+                    .expect("write skip log");
+                return;
+            }
+            let temp = tempdir().expect("tempdir");
+            let base = temp.path().canonicalize().expect("canonical tempdir");
+            let victim = base.join("victim-mount");
+            std::fs::create_dir(&victim).expect("create victim mount point");
+            if let Err(error) = mount_test_tmpfs(&victim) {
+                std::fs::write(
+                    &log_path,
+                    format!("skipped: cannot mount a tmpfs: {error}\n"),
+                )
+                .expect("write skip log");
+                return;
+            }
+
+            // The caller swaps its branch view for a symlink to the victim.
+            let store = base.join("store");
+            std::fs::create_dir(&store).expect("create store");
+            let view = branch_view_root_of(&store);
+            std::os::unix::fs::symlink(&victim, &view).expect("plant branch-view symlink");
+            detach_branch_view(&view);
+            let victim_survived = listed_as_mount_point(&victim);
+
+            // A genuine branch view in the store is still detached.
+            std::fs::remove_file(&view).expect("remove planted symlink");
+            std::fs::create_dir(&view).expect("create branch view");
+            mount_test_tmpfs(&view).expect("mount branch view tmpfs");
+            detach_branch_view(&view);
+            let view_detached = !listed_as_mount_point(&view);
+
+            for leftover in [&victim, &view] {
+                if listed_as_mount_point(leftover) {
+                    let target = CString::new(leftover.to_string_lossy().into_owned())
+                        .expect("mount point path");
+                    // SAFETY: `target` is a NUL-terminated path.
+                    unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH) };
+                }
+            }
+            std::fs::write(
+                &log_path,
+                format!(
+                    "victim={}\nview={}\nvictim_survived={victim_survived}\n\
+                     view_detached={view_detached}\n",
+                    victim.display(),
+                    view.display()
+                ),
+            )
+            .expect("write test log");
+            let size = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+            assert!(
+                victim_survived,
+                "detaching a branch view that is a symlink detached the mount it names; \
+                 log={} ({size} bytes)",
+                log_path.display()
+            );
+            assert!(
+                view_detached,
+                "a real branch view mounted in the store was not detached; log={} ({size} bytes)",
+                log_path.display()
             );
         }
     }

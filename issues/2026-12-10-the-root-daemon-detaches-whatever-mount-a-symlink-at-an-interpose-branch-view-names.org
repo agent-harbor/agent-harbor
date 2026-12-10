@@ -1,0 +1,42 @@
+#+TITLE: The root snapshot daemon detaches whatever mount a symlink at an interpose branch view names
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-12-10
+  :resolved: 2026-12-10
+  :observed_in: agent-harbor agents ae97cc910 (tm-ah-sandbox unconfirmed lead "interpose teardown"); reproduced as root in a test
+  :area: crates/ah-fs-snapshots-daemon/src/interpose_manager.rs (detach_branch_view, called from spawn_agentharborfs_daemon and spawn_backstore_removal)
+  :severity: high (a caller of the root daemon can detach any mount on the host)
+  :END:
+
+* Observed
+
+  Before it spawns an interpose daemon, and again while it removes a
+  session's store, the daemon runs ~umount2(<store>/branch-view, MNT_DETACH)~.
+  The store directory is created inside the caller-chosen runtime directory
+  and chowned to the requesting identity (~ensure_runtime_perms~, mode 0770),
+  so the caller can replace ~branch-view~ with a symlink at any time.
+  ~umount2~ follows a final-component symlink unless ~UMOUNT_NOFOLLOW~ is
+  passed, so the root daemon lazily detached whatever the symlink named:
+  ~/home~, another session's branch view, any mount on the host.
+
+* Expected
+
+  The daemon detaches only a mount sitting at ~branch-view~ inside the store
+  it created, and never through a symlink.
+
+* Fix and test
+
+  ~detach_branch_view~ now opens the store directory with
+  ~O_PATH | O_DIRECTORY | O_NOFOLLOW~, addresses the branch view through that
+  descriptor (~/proc/self/fd/<fd>/branch-view~) and passes
+  ~MNT_DETACH | UMOUNT_NOFOLLOW~. A symlink there is refused (~EINVAL~) and
+  left alone; a real branch view is still detached. Unexpected errors are
+  logged instead of ignored.
+
+  Test: ~interpose_manager::platform::tests::detach_branch_view_never_follows_a_symlink_planted_in_the_store~
+  (root only; it mounts a victim tmpfs, plants ~branch-view -> victim~,
+  detaches, and requires the victim to stay mounted, then requires a real
+  tmpfs branch view to be detached). It fails against the old function and
+  passes with the fix; removing ~UMOUNT_NOFOLLOW~ makes it fail again.
