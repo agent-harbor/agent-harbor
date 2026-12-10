@@ -326,6 +326,20 @@
   - Green at 5156dd85b2 (the fix): exit 0, 123 passed. Green at 28aa1e129f
     (one more test): exit 0, 124 passed. The acceptance command, =cargo test
     -p ah-agents --lib confined=, passed at both: 13 and 14 tests.
+  - 0ec55d8fdb fixes a clippy finding in the new code (=type_complexity=)
+    and changes no behavior. It is green (exit 0, 124 passed), and so is
+    6ce39ae2ea, its merge of =agents= 03a320114c (exit 0, 124 passed). The
+    acceptance command passed at both (14 tests).
+  - clippy at 0ec55d8fdb, run with this container's rustup Rust 1.97.0, not
+    the toolchain the repository pins. Both runs exited 101:
+    - =cargo clippy -p ah-agents --no-deps -- -D warnings=;
+    - the same over the library's unit tests (=--lib --profile test=).
+    Each reported five lints, all in files this change does not touch:
+    - =some_filter= and =question_mark= in =agy_session/live_state.rs=;
+    - =byte_char_slices= in =agent_process_group/watchdog.rs=;
+    - =while_let_loop= in =session_watchers/recorder_ingest.rs=;
+    - =collapsible_match= in =codex.rs=.
+    With those five lints allowed, both runs exit 0.
   - Seven falsifying mutations, each run once on 5156dd85b2 and reverted:
     - M1: the settings delivery reads and writes by path again. Exit 101.
       Its three race tests failed, because outside changed.
@@ -350,9 +364,9 @@
       The Extensions directory-swap test failed: the skill that moved away
       with its directory was removed.
   - Windows. The held walk and the Windows arm were copied verbatim into a
-    scratch crate, with stubs for the rest of =delivery.rs=. They
-    type-check for =x86_64-pc-windows-msvc= against =windows= 0.52.0
-    (=cargo check=, exit 0, at 28aa1e129f). =cargo check -p ah-agents
+    scratch crate, with stubs for the rest of =delivery.rs=. At 0ec55d8fdb,
+    for =x86_64-pc-windows-msvc= against =windows= 0.52.0, both
+    =cargo check= and =cargo clippy -- -D warnings= exit 0. =cargo check -p ah-agents
     --target x86_64-pc-windows-msvc= was not run: the crate's Windows
     dependencies build C code (=ring=, =zstd-sys=, bundled SQLite, OpenSSL),
     which needs the MSVC toolchain and the Windows SDK. Nothing ran on
