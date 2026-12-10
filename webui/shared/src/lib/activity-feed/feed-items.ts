@@ -1363,11 +1363,12 @@ function markRuns(items: FeedItem[], parent?: FeedItem): void {
 
 /**
  * The authors of human acts the session's events do not carry — an answered
- * feedback request's `respondedBy` (feedback.md FB-20) — keyed by identity:
- * `self` ("You") for the viewer's identity (its id or its name), otherwise
- * an operator named by `nameOf(identity)`, in the colour the feed's own rows
- * already gave that identity, else the next free one by the feed's rule
- * (FST-4, FEED-4), so one person keeps one colour across the feed.
+ * feedback request's `respondedBy`, the answerer's user id (feedback.md
+ * FB-20) — keyed by identity: `self` ("You") when it is the viewer's id,
+ * otherwise an operator, named as the feed's own rows name that identity
+ * (else by `nameOf`, by default the identity itself), in the colour those
+ * rows already gave it, else the next free one by the feed's rule (FST-4,
+ * FEED-4), so one person keeps one name and one colour across the feed.
  */
 export function humanAuthorsAmong(
   items: readonly FeedItem[],
@@ -1376,20 +1377,21 @@ export function humanAuthorsAmong(
   nameOf: (identity: string) => string = identity => identity,
 ): Map<string, FeedAuthor> {
   const operatorIndex = new Map<string, number>();
+  const names = new Map<string, string>();
   walkItems(items, item => {
-    const { role, id, operatorIndex: index } = item.author;
-    if (role === 'operator' && id !== undefined && index !== undefined && !operatorIndex.has(id))
-      operatorIndex.set(id, index);
+    const { role, id, name, operatorIndex: index } = item.author;
+    if (role !== 'operator' || id === undefined) return;
+    if (index !== undefined && !operatorIndex.has(id)) operatorIndex.set(id, index);
+    if (name && !names.has(id)) names.set(id, name);
   });
   const authors = new Map<string, FeedAuthor>();
   for (const identity of identities) {
     if (authors.has(identity)) continue;
-    const isSelf =
-      (self.id !== undefined && identity === self.id) ||
-      (self.name !== undefined && identity === self.name);
     authors.set(
       identity,
-      isSelf ? selfAuthor(self) : operatorAuthor(identity, nameOf(identity), { operatorIndex }),
+      self.id !== undefined && identity === self.id
+        ? selfAuthor(self)
+        : operatorAuthor(identity, names.get(identity) ?? nameOf(identity), { operatorIndex }),
     );
   }
   return authors;
@@ -1398,18 +1400,21 @@ export function humanAuthorsAmong(
 /**
  * The feed with rows the host built (rows the events do not carry, FB-20)
  * placed by time: each before the first top-level row that starts after it,
- * at the end when none does; rows of unknown time (0) never decide a place.
- * The runs are marked again on the rows themselves (FST-9), so the row after
- * an inserted one shows its author's mark; the array `items` is not changed.
+ * at the end when none does or when its own time is unknown (0); rows of
+ * unknown time never decide a place. The runs of the result are marked again
+ * (FST-9) — on the row objects themselves, `items`' included — so the row
+ * after an inserted one shows its author's mark, and a call with no rows to
+ * insert restores the marks of `items` alone. The array `items` is not
+ * changed.
  */
 export function insertItemsByTime(
   items: readonly FeedItem[],
   extra: readonly FeedItem[],
 ): FeedItem[] {
   const out = [...items];
-  if (extra.length === 0) return out;
   for (const item of [...extra].sort((a, b) => a.startMs - b.startMs)) {
-    const at = out.findIndex(row => row.startMs > item.startMs && row.startMs > 0);
+    const at =
+      item.startMs > 0 ? out.findIndex(row => row.startMs > item.startMs && row.startMs > 0) : -1;
     out.splice(at < 0 ? out.length : at, 0, item);
   }
   markRuns(out);

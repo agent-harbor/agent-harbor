@@ -8,10 +8,11 @@
  * operator in the `operator` author colour.
  */
 
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
+import { createSignal } from 'solid-js';
 import { cleanup, render, waitFor } from '@solidjs/testing-library';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -19,6 +20,10 @@ import type { FeedbackResponseItem } from '@agent-harbor/rest-client';
 
 import { ActivityFeed } from '../ActivityFeed';
 import type { SessionEvent } from '~/lib/api';
+
+function appendTestLog(path: string, lines: string[]): void {
+  appendFileSync(path, `\n${lines.join('\n')}\n`);
+}
 
 function writeTestLog(name: string, body: string): string {
   const logDir = resolve(process.cwd(), '../../target/test-logs/webui');
@@ -90,6 +95,15 @@ function renderFeed(answered: FeedbackResponseItem[]) {
 const answeredRows = () =>
   Array.from(document.querySelectorAll<HTMLElement>('[data-answered-question]'));
 
+/** What the feed rendered, for the test's log. */
+const renderedRows = () =>
+  answeredRows().map(
+    row =>
+      `row author=${row.getAttribute('data-author')} by=${
+        row.querySelector<HTMLElement>('[data-answered-by]')?.style.color ?? ''
+      } text=${JSON.stringify(row.textContent)}`,
+  );
+
 describe('FB-20: the feed row of an answered question', () => {
   afterEach(() => {
     cleanup();
@@ -123,6 +137,7 @@ describe('FB-20: the feed row of an answered question', () => {
     await waitFor(() => {
       expect(answeredRows(), `log: ${logPath}`).toHaveLength(1);
     });
+    appendTestLog(logPath, ['rendered (operator B answered):', ...renderedRows()]);
     const row = answeredRows()[0]!;
     expect(row.getAttribute('data-author'), `log: ${logPath}`).toBe('operator');
     expect(row.textContent, `log: ${logPath}`).toContain(OPERATOR_B);
@@ -148,11 +163,87 @@ describe('FB-20: the feed row of an answered question', () => {
     await waitFor(() => {
       expect(answeredRows(), `log: ${logPath}`).toHaveLength(1);
     });
+    appendTestLog(logPath, ['rendered (viewer A answered):', ...renderedRows()]);
     const own = answeredRows()[0]!;
     expect(own.getAttribute('data-author'), `log: ${logPath}`).toBe('self');
     const ownBy = own.querySelector<HTMLElement>('[data-answered-by]');
     expect(ownBy?.textContent, `log: ${logPath}`).toBe('You');
     expect(ownBy?.style.color, `log: ${logPath}`).toBe('var(--author-self)');
     expect(own.textContent, `log: ${logPath}`).not.toContain(VIEWER_A.id);
+  });
+
+  it('shows the answerer’s comment, and a long answer stays on its line', async () => {
+    const logPath = writeTestLog(
+      'answered-question-row-comment-and-long-answer',
+      'a text answer of 400 characters with a comment; expected: truncated, the comment shown',
+    );
+    const long = 'Use the full tree. '.repeat(20).trim();
+    renderFeed([
+      answeredRequest(OPERATOR_B, {
+        type: 'question',
+        options: [],
+        response: { text: long },
+        comment: 'Keep the rail for phones',
+      }),
+    ]);
+    await waitFor(() => expect(answeredRows(), `log: ${logPath}`).toHaveLength(1));
+    appendTestLog(logPath, renderedRows());
+    const row = answeredRows()[0]!;
+    const answer = row.querySelector<HTMLElement>('[data-answer]')!;
+    expect(answer.textContent, `log: ${logPath}`).toBe(long);
+    // The answer gives way to the row's width (ellipsis), never widens the feed.
+    expect(answer.classList.contains('truncate'), `log: ${logPath}`).toBe(true);
+    expect(answer.classList.contains('min-w-0'), `log: ${logPath}`).toBe(true);
+    expect(answer.classList.contains('shrink-0'), `log: ${logPath}`).toBe(false);
+    expect(row.querySelector('[data-answer-comment]')?.textContent, `log: ${logPath}`).toContain(
+      'Keep the rail for phones',
+    );
+  });
+
+  it('dims an answered row past the pending fork with the rows there', async () => {
+    const logPath = writeTestLog(
+      'answered-question-row-dimmed-past-fork',
+      'three calls, an answer between the second and third; fork after the first, then the third',
+    );
+    const [forkCardId, setForkCardId] = createSignal<string | null>(null);
+    const call = (command: string, second: number) =>
+      ({
+        type: 'tool_execution',
+        sessionId: SESSION,
+        tool_name: 'bash',
+        tool_args: { command },
+        ts: `2026-12-10T10:00:0${second}.000Z`,
+      }) as SessionEvent;
+    render(() => (
+      <ActivityFeed
+        sessionId={SESSION}
+        sessionStatus="completed"
+        initialEvents={[call('printf one', 1), call('printf two', 2), call('printf three', 3)]}
+        initialEventsOwnerSessionId={SESSION}
+        subscribeToSessionEvents={vi.fn(() => () => {})}
+        verbosity={2}
+        onBranch={() => {}}
+        forkCardId={forkCardId()}
+        self={VIEWER_A}
+        answeredQuestions={[answeredRequest(OPERATOR_B, { updatedAt: '2026-12-10T10:00:02.500Z' })]}
+      />
+    ));
+    let ids: string[] = [];
+    await waitFor(() => {
+      ids = [...document.querySelectorAll<HTMLElement>('[data-card-id]')].map(
+        card => card.dataset['cardId'] ?? '',
+      );
+      expect(ids, `log: ${logPath}`).toHaveLength(3);
+      expect(answeredRows(), `log: ${logPath}`).toHaveLength(1);
+    });
+    const dimmed = () => answeredRows()[0]!.closest('[data-dimmed]') !== null;
+    expect(dimmed(), `log: ${logPath}`).toBe(false);
+    // Forked after the first call: the answer (after the second) is past it.
+    setForkCardId(ids[0]!);
+    await waitFor(() => expect(dimmed(), `log: ${logPath}`).toBe(true));
+    // Forked after the third call: the answer comes before the fork.
+    setForkCardId(ids[2]!);
+    await waitFor(() => expect(dimmed(), `log: ${logPath}`).toBe(false));
+    appendTestLog(logPath, [`card ids=${ids.join(',')}`, ...renderedRows()]);
   });
 });

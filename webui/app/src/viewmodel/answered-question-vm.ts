@@ -44,6 +44,8 @@ export interface AnsweredQuestionAnswer {
   text: string;
   /** A form's answer (or an unknown shape): a one-line summary and the JSON the expand control shows. */
   form?: { summary: string; json: string };
+  /** The free text the answerer added to any answer (the request's `comment`). */
+  comment?: string;
 }
 
 /** One answered question's row. */
@@ -76,7 +78,9 @@ const millis = (iso: string | undefined): number => {
 /**
  * The answered requests, one per request id (the latest record of it when
  * a list repeats one, as a refetch racing an update can), in the order they
- * were answered.
+ * were answered. One answer is one row: a Manager's reframed question stands
+ * in its original's place (TDP-AREQ26), so when both are answered here the
+ * original (which the reframed question's answer resolved) draws none.
  */
 export function answeredRequestsOf(
   requests: readonly FeedbackResponseItem[],
@@ -88,7 +92,12 @@ export function answeredRequestsOf(
     if (!known || millis(request.updatedAt) >= millis(known.updatedAt))
       byId.set(request.id, request);
   }
-  return [...byId.values()].sort((a, b) => millis(a.updatedAt) - millis(b.updatedAt));
+  const reframedOriginals = new Set(
+    [...byId.values()].map(request => request.reframes?.requestId).filter(Boolean),
+  );
+  return [...byId.values()]
+    .filter(request => !reframedOriginals.has(request.id))
+    .sort((a, b) => millis(a.updatedAt) - millis(b.updatedAt));
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -116,13 +125,20 @@ function formAnswer(text: string, response: unknown): AnsweredQuestionAnswer {
 }
 
 /**
- * The answer as the row shows it (FB-20), from the response shapes of
+ * The answer as the row shows it (FB-20), with the answerer's comment, from
+ * the response shapes of
  * specs/Agent-Feedback.md § "Read the response": `{ text }`,
  * `{ selectedOptions }` (shown by the options' labels), `{ confirmed }`,
  * `{ acknowledged }`, a related-options request's `{ answers }`, and a
  * `custom_form`'s own JSON ("Form answered", a summary, the JSON to expand).
  */
 export function answerOf(request: FeedbackResponseItem): AnsweredQuestionAnswer {
+  const answer = answerShapeOf(request);
+  const comment = request.comment?.trim();
+  return comment ? { ...answer, comment } : answer;
+}
+
+function answerShapeOf(request: FeedbackResponseItem): AnsweredQuestionAnswer {
   const response = request.response;
   if (request.type === 'custom_form') return formAnswer('Form answered', response);
   if (!isRecord(response)) return formAnswer('Answered', response);
@@ -149,8 +165,8 @@ export function answerOf(request: FeedbackResponseItem): AnsweredQuestionAnswer 
 }
 
 /**
- * Who answered each request: the viewer ("You") or an operator for a
- * recorded `respondedBy`. With none recorded, the viewer when the viewer has
+ * Who answered each request: the viewer ("You", matched by user id) or an
+ * operator for a recorded `respondedBy`. With none recorded, the viewer when the viewer has
  * no identity (a single-user daemon authenticates nobody, so its one person
  * answered), else no one ("Answered"): an unrecorded answerer is never drawn
  * as the viewer while the viewer is known.
@@ -164,7 +180,7 @@ function authorsOf(
     .map(request => request.respondedBy?.trim() ?? '')
     .filter(identity => identity !== '');
   const authors = humanAuthorsAmong(items, identities, viewer);
-  const anonymousViewer = viewer.id === undefined && viewer.name === undefined;
+  const anonymousViewer = viewer.id === undefined;
   return request => {
     const identity = request.respondedBy?.trim() ?? '';
     if (identity !== '') return authors.get(identity)!;
@@ -242,7 +258,6 @@ export function withAnsweredQuestions(
 ): { items: FeedItem[]; rows: Map<string, AnsweredQuestionRow> } {
   const answered = answeredRequestsOf(requests);
   const rows = new Map<string, AnsweredQuestionRow>();
-  if (answered.length === 0) return { items: [...items], rows };
   const authorOf = authorsOf(answered, items, viewer);
   for (const request of answered) {
     const id = `${ANSWERED_ITEM_PREFIX}${request.id}`;

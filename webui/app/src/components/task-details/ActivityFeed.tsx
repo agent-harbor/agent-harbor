@@ -684,7 +684,7 @@ export function ActivityFeed(props: ActivityFeedProps) {
     if (item.kind === 'group' || item.kind === 'hidden' || item.kind === 'summary')
       return undefined;
     const answeredRow = untrack(() => answered().rows.get(item.id));
-    if (answeredRow) return <AnsweredQuestionRow row={answeredRow} timeTitle={item.timeTitle} />;
+    if (answeredRow) return <AnsweredQuestionRow row={answeredRow} item={item} />;
     const card = untrack(() => cardOf(item));
     if (!card) return undefined;
     if (!CARD_ROW_TYPES.has(card.type)) return undefined;
@@ -869,8 +869,23 @@ export function ActivityFeed(props: ActivityFeedProps) {
     );
   };
   const isDimmed = (item: FeedItem) => {
+    if (answered().rows.has(item.id)) return answeredRowDimmed(item);
     const card = cardOf(item);
     return card !== undefined && isDimmedCard(card.id);
+  };
+  /**
+   * An answered row (FB-20) has no card of its own: it is past the pending
+   * fork, and dimmed with the rows there, when the nearest row before it with
+   * a card is the fork's own card or one past it.
+   */
+  const answeredRowDimmed = (item: FeedItem): boolean => {
+    if (!props.forkCardId) return false;
+    const list = items();
+    for (let index = list.indexOf(item) - 1; index >= 0; index--) {
+      const card = cardOf(list[index]!);
+      if (card) return card.id === props.forkCardId || isDimmedCard(card.id);
+    }
+    return false;
   };
 
   // Following the bottom (the operator, 2026-11-19): only the user's scroll up

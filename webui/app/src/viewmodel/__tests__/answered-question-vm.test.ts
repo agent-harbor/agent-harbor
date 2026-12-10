@@ -183,4 +183,86 @@ describe('answered-question-vm (FB-20)', () => {
       name: 'You',
     });
   });
+
+  it('draws one row for a reframed question and its answered original', () => {
+    const log = writeTestLog('answered-question-vm-reframed-one-row', 'reframed + original');
+    const rows = answeredRequestsOf([
+      request({ id: 'fb-original' }),
+      request({
+        id: 'fb-reframed',
+        reframes: { inboxItemId: 'inbox-1', sessionId: 'session-1', requestId: 'fb-original' },
+      }),
+    ]);
+    expect(
+      rows.map(r => r.id),
+      `log: ${log}`,
+    ).toEqual(['fb-reframed']);
+  });
+
+  it('keeps the answerer’s comment beside any answer', () => {
+    const log = writeTestLog('answered-question-vm-comment', 'comment');
+    expect(
+      answerOf(
+        request({ type: 'confirmation', response: { confirmed: false }, comment: ' Not yet ' }),
+      ),
+      `log: ${log}`,
+    ).toEqual({ text: 'Rejected', comment: 'Not yet' });
+    expect(answerOf(request({ comment: '   ' })), `log: ${log}`).toEqual({ text: 'Postgres' });
+  });
+
+  it('matches the viewer by user id only, and names an operator as the feed does', () => {
+    const log = writeTestLog('answered-question-vm-identity', 'id match, feed name');
+    // respondedBy is a user id: an operator whose id happens to equal the
+    // viewer's display name is not the viewer.
+    const byName = withAnsweredQuestions([], [request({ respondedBy: 'Alice Moreau' })], {
+      id: 'u-alice',
+      name: 'Alice Moreau',
+    });
+    expect(byName.rows.get('answered:fb-1')!.author.role, `log: ${log}`).toBe('operator');
+    // The feed's own rows name the user id: the row takes that name.
+    const items = toFeedItems(
+      [
+        {
+          type: 'user_input',
+          user_id: 'u-bob',
+          user_name: 'Bob Moreno',
+          content: 'hello',
+          timestamp: Date.parse('2026-12-10T09:01:00Z'),
+        },
+      ],
+      DEFAULT_VERBOSITY,
+      { self: { id: 'u-alice' } },
+    );
+    const named = withAnsweredQuestions(items, [request({ respondedBy: 'u-bob' })], {
+      id: 'u-alice',
+    });
+    expect(named.rows.get('answered:fb-1')!.author, `log: ${log}`).toMatchObject({
+      role: 'operator',
+      id: 'u-bob',
+      name: 'Bob Moreno',
+    });
+  });
+
+  it('places a row of unknown time last and marks the runs again every time', () => {
+    const log = writeTestLog('answered-question-vm-placement-marks', 'time 0, re-marking');
+    const items = toFeedItems(
+      [
+        { type: 'thought', thought: 'one', timestamp: Date.parse('2026-12-10T09:00:00Z') },
+        { type: 'thought', thought: 'two', timestamp: Date.parse('2026-12-10T11:00:00Z') },
+      ],
+      DEFAULT_VERBOSITY,
+    );
+    const undated = withAnsweredQuestions(items, [request({ updatedAt: 'not a time' })], {});
+    expect(undated.items.at(-1)!.id, `log: ${log}`).toBe('answered:fb-1');
+    // Between the two: the second agent row starts a new run after the answer.
+    const between = withAnsweredQuestions(items, [request()], {});
+    expect(
+      between.items.map(item => item.id),
+      `log: ${log}`,
+    ).toEqual([items[0]!.id, 'answered:fb-1', items[1]!.id]);
+    expect(between.items[2]!.showMark, `log: ${log}`).toBe(true);
+    // The answer gone (a refetch): the marks are the events' own again.
+    const none = withAnsweredQuestions(items, [], {});
+    expect(none.items[1]!.showMark, `log: ${log}`).toBe(false);
+  });
 });
