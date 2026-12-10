@@ -273,6 +273,19 @@
   - *Ruled out:* a kernel OOM kill (kernel log), a =systemd-oomd= action, the
     session cgroup's =memory.events= (no =oom= or =oom_kill=), a systemd stop
     job for the scope, and RunQuota (no action in its logs at those times).
+  - *Also ruled out (checked 2026-12-10): a transient scope failing on its
+    own =MemoryMax=.* mobile-pwa traced identical status-143 kills to that:
+    the kernel OOM-kills one process in a heavy-slot scope, systemd fails the
+    scope with result =oom-kill= and SIGTERMs the rest, and only the user
+    journal (=journalctl --user=) records it. Here the user journal shows the
+    two session scopes ending at 18:33:24 and 18:39:20 EET with only their
+    =Consumed ...= lines (memory peaks 11.8 GB and 11.3 GB, against the
+    scope's 75 GiB =memory.max=). No "OOM killer killed some processes" line
+    and no =Failed with result 'oom-kill'= for any unit near either time; the
+    nearest host OOM events were at 16:54:20 and 22:20:34. The commits ran in
+    the session's own scope, not a =MemoryMax= scope. No session scope on
+    2026-12-07 or 2026-12-08 logged an OOM kill. So that mechanism does not
+    explain these kills; the recorder's guard remains the probable sender.
   - *The step itself sends nothing outside its tree.* The same commit, rerun
     detached in its own scope (=systemd-run --user --scope --collect -- setsid=)
     under =strace -f= of =kill=, =tkill=, =tgkill=, =pidfd_send_signal= and
