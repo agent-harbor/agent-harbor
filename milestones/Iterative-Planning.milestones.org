@@ -1215,12 +1215,33 @@
    sub-agent that fails or returns no report.
 
 *** Deliverables
-    - [ ] The outer-agent prompt tells the agent to retry a failed dispatch or continue with the surviving reviewer, to record the failure in the iteration log, never to count a round with a failed reviewer as clean, and to report a session whose discovery or draft did not complete as incomplete in Phase F.
+    - [X] The outer-agent prompt tells the agent to retry a failed dispatch or continue with the surviving reviewer, to record the failure in the iteration log, never to count a round with a failed reviewer as clean, and to report a session whose discovery or draft did not complete as incomplete in Phase F.
 
 *** Verification
     - test_name: verify_outer_agent_prompt_covers_sub_agent_failure
+      file: specs/tests/verify_iterative_planning_doc_sync.sh
       description: A check over =outer-agent.md= (in =specs/tests/verify_iterative_planning_doc_sync.sh=) finds the failed-sub-agent instruction, including that a round with a failed reviewer is not clean. Control: the check fails on the prompt without that paragraph.
-      status: pending
+      status: passing 2026-12-10 at d616e66806; =timeout 120 bash specs/tests/verify_iterative_planning_doc_sync.sh= exits 0
+      negative_control: In the script itself, the same check runs on a copy of =outer-agent.md= without principle 7 and on a copy without the not-clean sentence, and must fail on both. Run outside the script at d616e66806, with principle 7 removed from =outer-agent.md=, the script exits 1.
+      falsifying_mutation: Before the prompt change (the script at 339ef5c8ae plus the check), the script exited 1 with "no operating principle headed 'A failed sub-agent'". Deleting any one of the checked sentences from a copy of the prompt (retry, surviving reviewer, iteration log, not clean, Phase A/B incomplete, the Phase C, Phase E and Phase F sentences, the Iteration log entry) also makes it exit 1.
+
+*** Implementation Details
+    - =outer-agent.md= gains operating principle 7, "A failed sub-agent is handled, never skipped". It retries a failed dispatch or continues with the surviving reviewer's report, and it records the failure in the iteration log. A review round with a failed reviewer never counts as a clean round. In =auto= mode, a reviewer that keeps failing stops the loop under principle 6's last bullet, with a Known-issues note. A session whose Phase A discovery or Phase B draft did not complete is reported incomplete in Phase F.
+    - Principle 6, Phase C, Phase E, Phase F and the Iteration log refer back to principle 7. Phase E records a final review with a failed reviewer in Known issues whatever the surviving reviewer reported. Phase F names every sub-agent failure and opens an incomplete session's summary by saying that it is incomplete.
+    - =ah plan='s exit code 3 for a planning task that cannot start (R5's first half) is unchanged. The prompt makes no claim about exit codes.
+    - =specs/tests/verify_iterative_planning_doc_sync.sh= resolves =REPO_ROOT= to the checkout (=specs/..=; it pointed one level above it), and it first asserts that the script finds itself under that root. The fix went in its own commit (339ef5c8ae): it exited 1 on the AGENTS.md check at 53ca68d66a and exits 0 after the fix.
+    - The check =verify_outer_agent_prompt_covers_sub_agent_failure= is a shell function. It flattens each markdown section (principle 7, Phases C, E and F, Iteration log) to one lower-case line before matching phrases, because the prompt wraps sentences across lines. Two in-script controls require the check to fail on altered copies of the prompt.
+    - No spec changed: =specs/Iterative-Planning-Risks.md= R5 already states the requirement. The changed files are the prompt template and the test script. So this milestone has no =*** Spec Changes= entry.
+    - Two review passes ran over the diff. Both approved; their suggestions were applied in 385a3c176f and d616e66806.
+
+*** Key Source Files
+    - ah-lib/workflows/iterative-planning/outer-agent.md - The outer-agent prompt. Principle 7 handles a failed sub-agent, and principle 6, Phases C, E and F and the Iteration log refer to it.
+    - specs/tests/verify_iterative_planning_doc_sync.sh - The doc-sync check: the REPO_ROOT fix and guard, and =verify_outer_agent_prompt_covers_sub_agent_failure= with its two controls.
+
+*** Outstanding Tasks
+    - [ ] Decision for the owner: in =<N>= mode, does a review round with a failed reviewer count as one of the N iterations? Neither R5 nor =specs/Iterative-Planning.md= says, and the prompt leaves it open.
+    - [ ] Decision for the owner: is there a cap on retries of one failed dispatch? R5 says "retries the dispatch" without a count, and the prompt sets none.
+    - [ ] Lander gates the cloud session could not run: =ah lint= (and =--check-tests=) on this file, the =prek= hook configuration in the dev shell, and the pre-push gates.
 
 ** IP-M16: =--iterations auto= ends at the coherence gate
    :PROPERTIES:
