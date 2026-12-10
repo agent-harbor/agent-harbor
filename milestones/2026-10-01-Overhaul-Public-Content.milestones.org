@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :next_steps: Implement M2: Public Website Overhaul & Comparison Pages
-  :last_updated: 2026-10-01
+  :last_updated: 2026-12-10
   :current_milestone: M2
   :executive_summary: Open-ended, living campaign tracking the alignment, continuous evolution, and synchronization of public-facing content across the marketing website, user documentation, and product collateral.
   :status: active
@@ -81,19 +81,73 @@
    :END:
 
 *** Deliverables
-    - [ ] Design and author the public Sandboxing & Security landing page on `agent-harbor.com` (under `agent-harbor-public`).
-    - [ ] Translate the head-to-head comparison matrix into interactive, web-ready components (highlighting CoW snapshots, interactive permission gating, and cgroups v2 protection).
-    - [ ] Publish the "Secure Autonomy for AI Agents" solution brief and security architecture overview.
-    - [ ] Ensure all public website copy aligns with current branding guidelines and avoids legacy terminology.
+    - [x] Design and author the public Sandboxing & Security landing page on `agent-harbor.com` (under `agent-harbor-public`).
+    - [x] Translate the head-to-head comparison matrix into interactive, web-ready components (highlighting CoW snapshots, interactive permission gating, and cgroups v2 protection).
+    - [x] Publish the "Secure Autonomy for AI Agents" solution brief and security architecture overview.
+    - [x] Ensure all public website copy aligns with current branding guidelines and avoids legacy terminology.
 
 *** Verification
     - test_name: public_website_build_verification
+      file: Justfile
       description: Verifies website markup builds cleanly with no broken internal links or outdated sandboxing claims.
-      status: pending
+      status: passing 2026-12-10 ba29be82fd
+      negative_control: A planted link to /security/secure-autonomyy makes the recipe fail (broken-link: security.html)
+    - test_name: the matrix leads with snapshots, permission gating and cgroups v2 limits
+      file: apps/agent-harbor.com/test/security-pages.test.tsx
+      description: The comparison matrix has one cell per approach in every row and covers CoW snapshots, permission gating and pids/memory/cpu cgroup limits
+      status: passing 2026-12-10 ba29be82fd
+    - test_name: interactive file-access approval is presented as planned, not shipped
+      file: apps/agent-harbor.com/test/security-pages.test.tsx
+      description: The unshipped seccomp-notify approval is labelled Planned in the data, the matrix, the landing page and the brief; runtime domain approval is shipped
+      status: passing 2026-12-10 ba29be82fd
+    - test_name: the site pages and LLM guides carry no legacy terminology or unbacked claims
+      file: apps/agent-harbor.com/test/security-pages.test.tsx
+      description: The home, support, security and brief pages and llms.txt / llms-full.txt contain no former names, deprecated flags or unmeasured claims
+      status: passing 2026-12-10 ba29be82fd
+      negative_control: With the previous home-page copy restored, the test fails on "<10ms"
+    - test_name: every internal link on the new pages resolves to a page of this site
+      file: apps/agent-harbor.com/test/security-pages.test.tsx
+      description: Every internal href and src of the security pages, the navbar and the footer names an app route or a public file, and every same-page anchor exists
+      status: passing 2026-12-10 ba29be82fd
+    - test_name: the channel probe fixture is exactly what the download sections render
+      file: apps/agent-harbor.com/test/release-messaging.test.tsx
+      description: Regression test of the prettier-reformatted channel-probe fixture; failed on origin/agents c36e12b57c and passes once the fixture is excluded from prettier and regenerated
+      status: passing 2026-12-10 ba29be82fd
+    - test_name: yarn build:storybook
+      file: apps/agent-harbor.com/package.json
+      description: Builds the stories of the comparison components (ComparisonMatrix, AvailabilityBadge, SecurityPillars, ArchitectureLayers; 10 stories)
+      status: passing 2026-12-10 ba29be82fd
+
+*** Implementation Details
+    - The marketing site is apps/agent-harbor.com (Next.js static export); agent-harbor-public is the generated public mirror and was not edited. The plan's `agent-harbor-public/` paths name the mirror.
+    - Pages: /security (Sandboxing & Security landing: three pillars, the comparison matrix, defaults with no options set, what the sandbox does not stop) and /security/secure-autonomy (the "Secure Autonomy for AI Agents" solution brief with the security architecture overview, threat model and available-versus-planned list). Navbar and footer link /security; the navbar's Home, Features and Install now work from every page.
+    - Components (app/components/security): comparison-data.ts holds the matrix (four approaches, 15 rows in four capability groups); ComparisonMatrix is a client component whose filter narrows the rows and which renders fully on the server; AvailabilityBadge says Available or Planned in words; SecurityPillars and ArchitectureLayers carry the pillar and architecture copy. Each has stories.
+    - Claims were checked against agents at c36e12b57c. Interactive approval of individual file accesses is presented as Planned: sandbox-seccomp has the user-notification handler with ADDFD injection, but `ah sandbox` and `ah agent start` wire no supervisor client (Local-Sandboxing-on-Linux marks the dynamic read allow-list supervisor in progress). Runtime domain approval (`--allow-dynamic-domains`, egress broker) is presented as shipped; brokered-profile arming is not mentioned. The default dynamic posture does not remount the host read-only, so only static mode is described as a read-only host. Browser-profile hiding is stated for Linux only. Numbers come from the host-relative defaults (80% of memory, 256 processes per CPU); no snapshot timing is claimed, since no benchmark records one. `--allow-kvm`, the Docker API, nested sandboxes and the Sudo Broker are left out: each is approved-but-unshipped or not wired to the sandbox launch.
+    - Legacy terminology is defined by the glossary's former names and the CLI reference's deprecated flags (AgentFS, --sandbox-type, Bubblewrap as Agent Harbor's engine, Secure-Dynamic, access point, enrolled agent); scripts/site-checks.ts lists them with the unbacked claims (superlatives, absolute guarantees, unmeasured timings). The home page's sandbox card lost "<10ms CoW Fork", "10x faster", ">100x less disk" and "Ephemeral Containerization"; llms.txt and llms-full.txt use --sandbox-profile.
+    - `public_website_build_verification` is a Justfile recipe: next build, `yarn verify:site` (scripts/verify-built-site.ts over out/: internal links, anchors, forbidden phrases outside scripts) and lychee --offline over every exported page with extension-less paths remapped to `<path>.html`.
+    - Side fix: tests/fixtures/public-channels/website-downloads-rendered.html is excluded from prettier and regenerated, so release-messaging.test.tsx's byte comparison passes again.
 
 *** Key Source Files
-    - agent-harbor-public/
+    - apps/agent-harbor.com/app/security/page.tsx - Sandboxing & Security landing page
+    - apps/agent-harbor.com/app/security/secure-autonomy/page.tsx - "Secure Autonomy for AI Agents" solution brief and architecture overview
+    - apps/agent-harbor.com/app/components/security/comparison-data.ts - the head-to-head matrix data, with availability per Agent Harbor cell
+    - apps/agent-harbor.com/app/components/security/ComparisonMatrix.tsx - interactive, filterable comparison table (and its stories)
+    - apps/agent-harbor.com/app/components/security/SecurityPillars.tsx - CoW snapshots, permission gating and cgroups v2 pillars (and stories)
+    - apps/agent-harbor.com/app/components/security/ArchitectureLayers.tsx - security architecture overview (and stories)
+    - apps/agent-harbor.com/app/components/security/AvailabilityBadge.tsx - Available / Planned label (and stories)
+    - apps/agent-harbor.com/scripts/site-checks.ts - legacy terms, unbacked claims, internal link resolution
+    - apps/agent-harbor.com/scripts/verify-built-site.ts - built-site check run by `yarn verify:site`
+    - apps/agent-harbor.com/test/security-pages.test.tsx - render tests of the pages and components
+    - apps/agent-harbor.com/test/verify-built-site.test.tsx - tests of the built-site check
+    - Justfile - `public_website_build_verification` recipe
     - docs/Sandboxing-Competitive-Analysis-and-Talking-Points.md
+
+*** Outstanding Tasks
+    - [ ] Operator sign-off on the public competitive claims about Bubblewrap, Docker and the unsandboxed host (comparison-data.ts) before the site is published.
+    - [ ] Publish: fast-forward live-marketing-website once this lands (not done by the driver).
+    - [ ] Decision: M1's talking points (docs/Sandboxing-Competitive-Analysis-and-Talking-Points.md) present as shipped what the public pages present as planned or leave out: interactive file-access approval with descriptor injection, "< 10 ms" snapshots, cloud-metadata default deny, cryptographic auditability and the Sudo Broker in the sandbox. Should the talking points be corrected to match (owner)?
+    - [ ] When the dynamic-mode supervisor ships, flip `file-access-approval` in comparison-data.ts to shipped; the test pinning it as planned then needs the same change.
+    - [ ] Docs tier (M3): the docs site's sandboxing page still uses --sandbox-type and lists I/O throttling, which the Linux sandbox refuses; the landing page links to it.
 
 ** M3: Developer User Documentation & Architecture Guides
    :PROPERTIES:
