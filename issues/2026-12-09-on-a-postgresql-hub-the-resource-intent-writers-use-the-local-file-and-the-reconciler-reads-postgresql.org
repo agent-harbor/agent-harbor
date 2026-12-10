@@ -2,12 +2,12 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fixed on hub-ha-state (FHA-M4); closes with its landing sha
   :recorded: 2026-12-09
   :observed_in: agent-harbor @ 8ad48898b090d
   :area: crates/ah-cli/src/daemon/runtime.rs (spawn_local_resource_reconciler), crates/ah-snapshot-service/src/lib.rs, crates/ah-rest-server/src/resume_machinery.rs, crates/ah-fs-snapshots/src/reestablish.rs
   :found_by: hub-ha-state (FHA-M4, the daemon.sqlite audit of 2026-12-09)
-  :owner: round to be set by the operator (via hub-ha); reviewed by Task-Resource-Management's owner
+  :owner: FHA-M4 (operator, 2026-12-09); review requested through hub-ha (the WA3b ZFS/branch-tree lane, pin13 the fallback)
   :END:
 
 * Observed
@@ -57,3 +57,19 @@
   - A test: on a PostgreSQL hub, an intent written by the snapshot service is
     seen by the reconciler's startup pass, and no ledger row is written to
     or read from PostgreSQL.
+
+* Fix (FHA-M4, 2026-12-10)
+
+  - The daemon's local resource reconciler opens the host's =daemon.sqlite=
+    for the intent ledger in every mode (=reconciler_databases= in
+    =runtime.rs=), so it sees what the snapshot service and the resume
+    machinery write there.
+  - Its cleanup-candidate publish goes to the notification store, which is
+    the hub's database on a PostgreSQL hub.
+  - =ah_fs_snapshots::cleanup::open_local_notification_router= opens a
+    PostgreSQL store for a PostgreSQL URL. Before, it treated the URL as a
+    SQLite path and failed to open the store.
+  - Tests: =the_reconcilers_ledger_is_the_hosts_file_in_every_mode= and
+    =the_cleanup_router_opens_a_hubs_notification_store_in_postgres= (a real
+    PostgreSQL hub), each red with its change reverted.
+

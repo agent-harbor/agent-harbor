@@ -1005,6 +1005,23 @@ fn fs_reconcile_enabled() -> bool {
 /// re-mounts its branch on demand, and the periodic pass already runs while
 /// the daemon serves (`specs/Task-Resource-Management.md` § 7). All passes are
 /// best-effort: a substrate or database error is logged, never fatal.
+/// Where the local resource reconciler keeps its intent ledger, and where it
+/// publishes its cleanup candidates: the ledger is the host's own file in
+/// every mode (the intents name this host's datasets, and another replica of
+/// a hub must never act on them); the notification store is the hub's
+/// database (`hub`).
+fn reconciler_databases(
+    hub: &super::hub_database::HubDatabase,
+    daemon_db_path: &std::path::Path,
+) -> (super::hub_database::HubDatabase, String) {
+    (
+        super::hub_database::HubDatabase::Sqlite {
+            path: daemon_db_path.to_path_buf(),
+        },
+        hub.url(),
+    )
+}
+
 fn spawn_local_resource_reconciler() -> Option<tokio::task::JoinHandle<()>> {
     if !fs_reconcile_enabled() {
         info!(
@@ -1017,19 +1034,25 @@ fn spawn_local_resource_reconciler() -> Option<tokio::task::JoinHandle<()>> {
         if let Some(parent) = fs_db_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let hub_database = match super::hub_database::HubDatabase::from_process_env(fs_db_path) {
-            Ok(hub_database) => hub_database,
-            Err(err) => {
-                warn!(
-                    error = %err,
-                    "Task-Resource-Management: the hub database selection is invalid; local \
-                     resource reconciler not started"
-                );
-                return;
-            }
-        };
-        let fs_db_url = hub_database.url();
-        let db = match hub_database.open().await {
+        let hub_database =
+            match super::hub_database::HubDatabase::from_process_env(fs_db_path.clone()) {
+                Ok(hub_database) => hub_database,
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "Task-Resource-Management: the hub database selection is invalid; local \
+                         resource reconciler not started"
+                    );
+                    return;
+                }
+            };
+        // The ledger names this host's datasets, branches and workspaces: it
+        // is the host's own file in every mode, where the snapshot service and
+        // the resume machinery write it. The cleanup candidates go to the
+        // notification store, the hub's database on a PostgreSQL hub
+        // (`issues/2026-12-09-on-a-postgresql-hub-the-resource-intent-writers-use-the-local-file-and-the-reconciler-reads-postgresql.org`).
+        let (ledger, fs_db_url) = reconciler_databases(&hub_database, &fs_db_path);
+        let db = match ledger.open().await {
             Ok(db) => db,
             Err(err) => {
                 warn!(
@@ -6415,6 +6438,51 @@ mod tests {
         assert!(
             access.renewal.is_some(),
             "logged-in session renewal should be wired for session persistence"
+        );
+    }
+}
+
+/// Row 6 of FHA-M4's `daemon.sqlite` table: the local resource reconciler
+/// reads the host's own intent ledger in every mode.
+#[cfg(test)]
+mod resource_reconciler_tests {
+    use super::*;
+    use std::path::Path;
+
+    /// On a PostgreSQL hub the reconciler's ledger is the host's file, where
+    /// the snapshot service and the resume machinery write the intents; only
+    /// its cleanup candidates go to the hub's database. A SQLite host keeps
+    /// both in its file.
+    #[test]
+    fn the_reconcilers_ledger_is_the_hosts_file_in_every_mode() {
+        let file = Path::new("/state/daemon.sqlite");
+        let hub = super::super::hub_database::HubDatabase::SingleOwnerPostgres {
+            url: "postgres://hub.invalid/ah".to_string(),
+        };
+        let (ledger, notifications) = reconciler_databases(&hub, file);
+        assert_eq!(ledger.url(), "sqlite:/state/daemon.sqlite");
+        assert_eq!(notifications, "postgres://hub.invalid/ah");
+        let host = super::super::hub_database::HubDatabase::Sqlite {
+            path: file.to_path_buf(),
+        };
+        let (ledger, notifications) = reconciler_databases(&host, file);
+        assert_eq!(ledger.url(), "sqlite:/state/daemon.sqlite");
+        assert_eq!(notifications, "sqlite:/state/daemon.sqlite");
+    }
+
+    /// The cleanup candidates' router opens a PostgreSQL hub's notification
+    /// store in its database, and never a SQLite file named after the URL.
+    #[tokio::test]
+    async fn the_cleanup_router_opens_a_hubs_notification_store_in_postgres() {
+        let url = crate::daemon::queue_writer::test_support::postgres_hub_with_session(
+            "ses-row6", "running",
+        )
+        .await;
+        let router = ah_fs_snapshots::cleanup::open_local_notification_router(&url).await;
+        assert!(
+            router.is_ok(),
+            "the hub's store did not open: {:?}",
+            router.err()
         );
     }
 }

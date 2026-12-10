@@ -1111,15 +1111,26 @@ pub fn local_cleanup_recipient() -> NotificationRecipient {
 pub async fn open_local_notification_router(
     store_url: &str,
 ) -> anyhow::Result<BasicNotificationRouter> {
-    let store = std::sync::Arc::new(
-        NotificationStore::open_at_url(store_url)
+    // A PostgreSQL hub's notification store is in its database; never a
+    // SQLite file named after its URL.
+    let store = if store_url.starts_with("postgres://") || store_url.starts_with("postgresql://") {
+        std::sync::Arc::new(
+            NotificationStore::open_postgres_hub(store_url)
+                .await
+                .map_err(|e| anyhow::anyhow!("open the hub's notification store: {e}"))?,
+        )
+    } else {
+        let store = std::sync::Arc::new(
+            NotificationStore::open_at_url(store_url)
+                .await
+                .map_err(|e| anyhow::anyhow!("open notification store at {store_url}: {e}"))?,
+        );
+        store
+            .run_migrations()
             .await
-            .map_err(|e| anyhow::anyhow!("open notification store at {store_url}: {e}"))?,
-    );
-    store
-        .run_migrations()
-        .await
-        .map_err(|e| anyhow::anyhow!("run notification migrations: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("run notification migrations: {e}"))?;
+        store
+    };
     let registry = SinkRegistry::new();
     registry.register(std::sync::Arc::new(WebUiInboxSink::new(store.clone())));
     Ok(BasicNotificationRouter::new(
