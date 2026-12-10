@@ -1,0 +1,42 @@
+#+TITLE: ah browser --service uses metadata's profileName as the profile path instead of the matched directory
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (code reading; not run). The cited paths are unchanged at 644311274d.
+  :area: =crates/agent-browser-profiles/src/lib.rs= (=load_profile=, =discover_profiles=: =DiscoveredProfile::name=), =crates/ah-cli/src/browser.rs= (=resolve_profile_seed=)
+  :spec: specs/Agent-Browsers/Agent-Browser-Profiles.md § Metadata File (=profileName=)
+  :kind: DIFFERS
+  :severity: low-medium (a copied or renamed profile directory makes =ah browser --service= drive a different profile than the one that matched)
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-browsers
+  :END:
+
+* Expected
+
+  =specs/Agent-Browsers/Agent-Browser-Profiles.md:163@e6e2e741a2=, § Metadata File, field
+  definitions (v1): "=profileName= (string): Redundant safety for human inspection. Not
+  authoritative for path resolution."
+
+* Observed
+
+  =discover_profiles= and =load_profile= set =DiscoveredProfile::name= from
+  =metadata.profile_name=, not from the directory name
+  (=crates/agent-browser-profiles/src/lib.rs:633@e6e2e741a2= and :665). =resolve_profile_seed=
+  returns that name for the single profile matching =--service=
+  (=crates/ah-cli/src/browser.rs:3634@e6e2e741a2=), and the name is then resolved again to a path
+  under the base directory (=resolve_profile_dir=, lib.rs:617-620). A profile directory =work=
+  copied from =default= (its =metadata.json= still says ="profileName": "default"=) matches
+  =--service chatgpt=, and =ah browser --service chatgpt= then opens =<base>/default=. The same
+  name is used as the vault object's =profile_name= (=BrowserProfileVaultPayload::from_profile_dir=,
+  =crates/ah-cli/src/credentials/vault_bridge.rs:1756@e6e2e741a2=), so the copy is pushed and
+  pulled under the other profile's name.
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor. Test home: unit tests in =crates/ah-cli/src/browser.rs= (or
+    =crates/agent-browser-profiles/src/lib.rs=). Any OS.
+  - In a temp =AGENT_BROWSER_PROFILES_DIR=, create =work/metadata.json= with
+    ="profileName": "default"= and a ChatGPT login expectation; no other profile.
+  - Call =resolve_profile_seed(None, Some("chatgpt"))=. Expected by the spec: ="work"=. Expected
+    today: ="default"=.

@@ -1,0 +1,50 @@
+#+TITLE: Profile choice for a service reads a cookie store the automation engine does not use
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (code reading; not run). The cited paths are unchanged at 644311274d.
+  :area: =crates/agent-browser-profiles-utils/src/cookie_check.rs= (=verify_profile_cookies_in_process=), =crates/ah-cli/src/provider_discovery.rs= (=services_offered_by=, =offer_rank=)
+  :spec: specs/Agent-Browsers/Agent-Browser-Profiles.md § Profile Naming and Resolution ("Choosing among profiles for a service")
+  :kind: DIFFERS
+  :severity: low-medium (=ah ask= can pick a profile whose live store has no session and fail as not signed in)
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-browsers
+  :END:
+
+* Expected
+
+  =specs/Agent-Browsers/Agent-Browser-Profiles.md:38-46@e6e2e741a2=, § Profile Naming and
+  Resolution: "When the caller names no profile and several profiles offer the same chat service
+  (=ah ask=, the ask endpoint), a profile whose cookie store holds that service's unexpired session
+  cookies is chosen over one that only lists the service in =metadata.json= [...]"
+
+  "Its cookie store" is the store the automation engine drives for that profile.
+
+* Observed
+
+  =services_offered_by= ranks profiles by =verify_profile_cookies=
+  (=crates/ah-cli/src/provider_discovery.rs:198-202@e6e2e741a2=, ranking in =offer_rank= :185-193).
+  =verify_profile_cookies_in_process= reads =browsers/chromium/Default/Cookies= whenever that file
+  exists and =browsers/chromium/Cookies= otherwise; it never reads a =Network/Cookies= database
+  (=crates/agent-browser-profiles-utils/src/cookie_check.rs:259-267@e6e2e741a2=).
+
+  The Electron engine chooses differently: =chooseManagedSessionStore= prefers the root store
+  whenever it has rows (=electron-app/src/main/browser-automation/managed-session-store.ts:36-44@e6e2e741a2=),
+  and both it and =resolveManagedChromiumCookieDbPath= read =Network/Cookies= first (Chromium 96+
+  layout; =managed-session-store.ts:52-56=, =electron-app/src/main/automation-rpc.ts:7150-7174@e6e2e741a2=).
+
+  So a profile with a stale session left in =Default/Cookies= and none in the root store ranks as
+  "holds the session" while the engine drives the empty root store, and a profile whose live
+  session is only in a =Network/Cookies= database ranks as having no cookie DB at all. =ah ask=
+  then picks the wrong profile and fails as not authenticated.
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor. Test home: the unit tests of =crates/ah-cli/src/provider_discovery.rs=
+    (=discover_from_profiles_in= over a temp base dir). Linux.
+  - Profile =alpha= has unexpired ChatGPT session cookies only in =browsers/chromium/Default/Cookies=
+    and a populated root =browsers/chromium/Cookies= without them; profile =default= has them in
+    its root store and an empty =Default/Cookies=.
+  - Expected by the spec (the engine's store): ChatGPT is served by =default=. Expected today:
+    =alpha=.

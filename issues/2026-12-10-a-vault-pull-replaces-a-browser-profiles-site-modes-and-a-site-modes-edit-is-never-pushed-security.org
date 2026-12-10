@@ -1,0 +1,74 @@
+#+TITLE: A vault pull replaces a browser profile's site modes, and a site-modes edit is never pushed (security)
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (code reading; not run). The cited paths are unchanged at 644311274d.
+  :area: =crates/ah-cli/src/credentials/vault_bridge.rs= (=BrowserProfileVaultPayload::same_content=, =reconcile_one_browser_profile=, =materialize_browser_profile_in_dir=)
+  :spec: specs/Agent-Browsers/Agent-Browser-Profiles.md § Metadata File › Site modes; Browser-Command.md BRW-AREQ3
+  :kind: security; DIFFERS
+  :severity: medium (a site restriction the operator set fails open on another device's push)
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-browsers
+  :END:
+
+* Expected
+
+  =specs/Agent-Browsers/Agent-Browser-Profiles.md:283-289@e6e2e741a2=, § Metadata File › Site modes:
+
+  #+begin_quote
+  =siteModes= says, per site, what an agent driving this profile may do there.
+  It is written by the operator (by editing =metadata.json=). Agent Harbor reads
+  it and changes it in one case only: enabling an Extension that declares site
+  packs adds a rule for each of a pack's declared domains that no entry covers,
+  carrying the pack as its =source=, and disabling the Extension removes exactly
+  the entries carrying that source [...] It never changes or removes an entry without that source.
+  #+end_quote
+
+  BRW-AREQ3 (=specs/Browser-Automation/Browser-Command.md:74-78@e6e2e741a2=): each site has a
+  mode the operator sets; "A site whose terms forbid agents should be set =operator-only=."
+
+* Observed
+
+  =siteModes= lives in =ProfileMetadata::extra= (the flattened catch-all,
+  =crates/agent-browser-profiles/src/lib.rs:316-319@e6e2e741a2=). The vault payload of a browser
+  profile carries the whole =ProfileMetadata= (=BrowserProfileVaultPayload::from_profile_dir=,
+  =crates/ah-cli/src/credentials/vault_bridge.rs:1754-1760@e6e2e741a2=), so it carries the
+  profile's =siteModes= too. Two code paths then treat it inconsistently:
+
+  - Push: =BrowserProfileVaultPayload::same_content= (=vault_bridge.rs:1776-1781@e6e2e741a2=)
+    compares =profile_name=, =login_expectations=, =platform_bindings= and =cookies= only, not
+    =extra=. =reconcile_one_browser_profile= returns =Unchanged= when it holds
+    (=vault_bridge.rs:1945@e6e2e741a2=). An operator's edit of =siteModes= alone is never sealed.
+  - Pull: =materialize_browser_profile_in_dir= (=vault_bridge.rs:1986@e6e2e741a2=) skips only when
+    =same_content= holds (:2016-2021); otherwise it writes =remote.metadata= over the local
+    =metadata.json= (:2027-2031), replacing the local =siteModes= block with whatever the other
+    device had (or none).
+
+  So: the operator marks =shop.example= =operator-only= on device A. Device B, whose profile of the
+  same name has no such entry, refreshes its cookies and pushes. Device A pulls the newer cookies
+  and its =metadata.json= loses the =operator-only= entry; =load_profile_site_policy= (=crates/agent-browser-profiles/src/site_modes.rs:466@e6e2e741a2=) now returns
+  the remote block (or none), and agents may drive the site the operator forbade. Nothing reports
+  the change. The rewrite is by Agent Harbor and touches entries with no =source=, which the spec
+  says never happens.
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor. Test home: the unit tests of =crates/ah-cli/src/credentials/vault_bridge.rs=
+    (no browser needed; any OS).
+  - Arrange a local profile dir whose =metadata.json= has
+    ={"siteModes":{"default":"agent","sites":[{"site":"shop.example","mode":"operator-only"}]}}=
+    and a cookie store; build a remote =BrowserProfileVaultPayload= of the same name with different
+    cookies and no =siteModes=.
+  - Call =materialize_browser_profile_in_dir=, then
+    =agent_browser_profiles::load_profile_site_policy= on the dir.
+  - Expected by the spec: the =operator-only= entry is still there. Expected today: it is gone (the
+    policy is the remote's, here unrestricted).
+  - Second assertion: edit only =siteModes= locally and reconcile; today the push reports
+    =Unchanged=, so the edit never reaches the vault.
+
+* Owner decision
+
+  Whether =siteModes= should travel through the vault at all (and then be part of =same_content=
+  and merged, not replaced), or stay per device and survive a pull. Either way, a pull must not
+  silently drop an operator's entry.
