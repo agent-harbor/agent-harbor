@@ -1,0 +1,43 @@
+#+TITLE: An ah-cli test still expects a Codex launch with its own endpoint to run uncaptured, which HL24 reversed, so it fails on agents
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents a8a0011f3f (run on gpu-server-002, nextest profile single)
+  :area: =specs/LLM-Request-Capture.md= (§ "When capture runs: the default and the opt-outs", "A launch with its own endpoint is captured"); =milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org= (HL24, delivered by VUC-T7b); =crates/ah-cli/src/agent/start_tests.rs= (=antigravity_custom_llm_api_enables_capture_without_global_env=)
+  :END:
+
+* Observed
+
+  =ah-cli agent::start::tests::antigravity_custom_llm_api_enables_capture_without_global_env=
+  fails:
+
+  #+begin_example
+  panicked at crates/ah-cli/src/agent/start_tests.rs:2888:5:
+  agents with native custom endpoint support must retain the normal non-capture launch path
+  #+end_example
+
+  Its last assertion expects a monitored Codex launch given
+  =--llm-api http://127.0.0.1:18081/v1= not to be wrapped
+  (=request_capture_should_wrap_agent= false). 81687de13294 ("own endpoints
+  captured", HL24) changed the predicate so that an endpoint of the launch's
+  own is captured and forwarded to; only =--llm-api-proxy-url= leaves the
+  launch unwrapped. The test was not updated with it.
+
+* Expected
+
+  The spec: a launch that points the agent at an endpoint of its own
+  (=--llm-api= or a base-URL variable) is captured like any other. The
+  Codex half of the test asserts the opposite of HL24's deliverable, so it
+  should assert that the Codex launch is wrapped (and, if a non-capture
+  case is wanted, use =--llm-api-proxy-url=). The AntiGravity half still
+  holds.
+
+* Evidence
+
+  - =scripts/run-test-suite.sh cargo nextest run -p ah-cli --profile single --lib -E 'test(/antigravity_custom_llm_api_enables_capture_without_global_env/)'=
+  - =git log -S"is captured and forwarded to (HL24)" -- crates/ah-cli/src/agent/start.rs= → 81687de13294
+  - Found by SAC-M8's ah-cli re-run
+    (=milestones/2026-12-04-Shared-Agent-Configuration.milestones.org=); not
+    caused by SAC changes. HL24's owner is VUC-T7b
+    (=milestones/2026-11-21-Voice-Use-Cases.milestones.org=).
