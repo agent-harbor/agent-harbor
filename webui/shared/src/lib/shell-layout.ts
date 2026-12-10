@@ -31,6 +31,33 @@ export const SIDEBARS_SIDE_BY_SIDE_MIN_PX =
 export const SIDEBAR_OVERLAY_BELOW_PX =
   SIDEBAR_MIN_WIDTH_PX + RESIZE_HANDLE_PX + CENTER_MIN_WIDTH_PX;
 
+/**
+ * The room the centre and an open right sidebar share in a shell `width` px
+ * wide beside a left sidebar `left` px wide (0: hidden): the shell less the
+ * left sidebar and both resize handles.
+ */
+export function centreAndRightRoom(width: number, left: number): number {
+  return width - (left > 0 ? left + RESIZE_HANDLE_PX : 0) - RESIZE_HANDLE_PX;
+}
+
+/**
+ * Whether the right sidebar opens collapsed (task-details.md § 3.1, TDP-18):
+ * the even split of {@link centreAndRightRoom} would leave the centre under
+ * {@link CENTER_MIN_WIDTH_PX} (at 900 px beside a 288 px left sidebar).
+ */
+export function rightSidebarStartsCollapsed(width: number, left: number): boolean {
+  return Math.floor(centreAndRightRoom(width, left) / 2) < CENTER_MIN_WIDTH_PX;
+}
+
+/**
+ * Whether an open right sidebar overlays the centre (TDP-18): what the centre
+ * leaves above {@link CENTER_MIN_WIDTH_PX} is under the sidebar's own
+ * {@link SIDEBAR_MIN_WIDTH_PX}, so it does not fit beside the centre.
+ */
+export function rightSidebarOverlaysCentre(width: number, left: number): boolean {
+  return centreAndRightRoom(width, left) - CENTER_MIN_WIDTH_PX < SIDEBAR_MIN_WIDTH_PX;
+}
+
 /** How the shell presents its sidebars at a width. */
 export type SidebarPresentation = 'side-by-side' | 'one-at-a-time' | 'overlay';
 

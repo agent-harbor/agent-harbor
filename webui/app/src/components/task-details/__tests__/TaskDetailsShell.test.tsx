@@ -469,7 +469,7 @@ describe('TaskDetailsShell', () => {
           return widths;
         }
 
-        it.fails('the_task_page_opens_with_the_right_sidebar_collapsed_at_900', () => {
+        it('the_task_page_opens_with_the_right_sidebar_collapsed_at_900', () => {
           const { right, onSidebarHide } = renderNarrow(900, { left: true, right: true });
           // Opened collapsed, for the width: the toggle shows, unpressed.
           expect(onSidebarHide).toHaveBeenCalledWith('right', 'layout');
@@ -497,7 +497,7 @@ describe('TaskDetailsShell', () => {
           expect(Math.abs(centre - r)).toBeLessThanOrEqual(1);
         });
 
-        it.fails('opened where the centre leaves it under 220 px, it overlays the centre', () => {
+        it('opened where the centre leaves it under 220 px, it overlays the centre', () => {
           const { right } = renderNarrow(850, { left: true, right: true });
           expect(right()).toBe(false);
           fireEvent.click(screen.getByTestId('task-details-right-sidebar-toggle'));
