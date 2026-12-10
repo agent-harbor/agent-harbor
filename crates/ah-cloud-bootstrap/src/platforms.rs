@@ -126,6 +126,17 @@ pub struct PlatformSpec {
     pub user_data_mutable_in_vm: bool,
     /// True iff IMDS leaks user-data to arbitrary processes.
     pub user_data_imds_leakable: bool,
+    /// True iff [`Self::user_data_imds_leakable`] is `false` only because the
+    /// platform's launch requires an IMDS session token: without that launch
+    /// setting the same IMDS hands user-data to unauthenticated requests.
+    /// AWS sets it: its IMDSv1 answers any plain `GET`, an SSRF-forged one
+    /// included, so the AWS adapter (`ah-cloud-vm`) takes its launch default
+    /// from this field and sends `MetadataOptions.HttpTokens=required`
+    /// (IMDSv2) unless the operator opts out explicitly
+    /// (`require-imdsv2 = false`). See `Cloud-VM-Bootstrap-Wire.md` §3 (AWS
+    /// row: "IMDSv2 token required (set as instance metadata option)") and
+    /// `Cloud-VM-Adapter-Protocol.md` §3.2.3 (an IMDSv1 AWS launch leaks).
+    pub imds_token_required_at_launch: bool,
     /// True iff the in-band user-data must be base64-encoded.
     pub user_data_base64: bool,
     /// Enrollment methods this platform's images support.
@@ -148,17 +159,23 @@ pub const AWS_MAX_IN_BAND_USER_DATA_BYTES: u32 = 8 * 1024;
 ///
 /// Order matches [`Platform::ALL`].
 pub const PLATFORMS: &[PlatformSpec] = &[
-    // AWS EC2 — `UserData` (base64 on the wire), IMDSv2 required on the
-    // image side. `UserData` is NOT mutable from inside the VM. In band
-    // only, within 8 KiB rendered (below EC2's 16 KiB): AWS does not use
-    // second-stage pickup (Bootstrap-Wire §3, operator decision
-    // 2026-11-16), so no AWS render can emit a pickup descriptor.
+    // AWS EC2 — `UserData` (base64 on the wire). IMDSv2 is required at
+    // launch, not by the image: the AWS adapter sends
+    // `MetadataOptions.HttpTokens=required` on every launch unless the
+    // operator opts out (`require-imdsv2 = false`), and only so does the
+    // `UserData`, enrollment token included, not leak through IMDS (an
+    // IMDSv1 AWS launch leaks, Adapter-Protocol §3.2.3). `UserData` is NOT
+    // mutable from inside the VM. In band only, within 8 KiB rendered
+    // (below EC2's 16 KiB): AWS does not use second-stage pickup
+    // (Bootstrap-Wire §3, operator decision 2026-11-16), so no AWS render
+    // can emit a pickup descriptor.
     PlatformSpec {
         platform: Platform::Aws,
         carrier: BootstrapCarrier::UserData,
         max_user_data_bytes: AWS_MAX_IN_BAND_USER_DATA_BYTES,
         user_data_mutable_in_vm: false,
         user_data_imds_leakable: false,
+        imds_token_required_at_launch: true,
         user_data_base64: true,
         enrollment_methods: &[EnrollmentMethod::IidAws, EnrollmentMethod::JwtToken],
         supports_second_stage: false,
@@ -170,6 +187,7 @@ pub const PLATFORMS: &[PlatformSpec] = &[
         max_user_data_bytes: 256 * 1024,
         user_data_mutable_in_vm: false,
         user_data_imds_leakable: false,
+        imds_token_required_at_launch: false,
         user_data_base64: false,
         enrollment_methods: &[EnrollmentMethod::IidGcp, EnrollmentMethod::JwtToken],
         supports_second_stage: true,
@@ -182,6 +200,7 @@ pub const PLATFORMS: &[PlatformSpec] = &[
         max_user_data_bytes: 64 * 1024,
         user_data_mutable_in_vm: true,
         user_data_imds_leakable: false,
+        imds_token_required_at_launch: false,
         user_data_base64: true,
         enrollment_methods: &[EnrollmentMethod::IidAzure, EnrollmentMethod::JwtToken],
         supports_second_stage: true,
@@ -193,6 +212,7 @@ pub const PLATFORMS: &[PlatformSpec] = &[
         max_user_data_bytes: 32 * 1024,
         user_data_mutable_in_vm: false,
         user_data_imds_leakable: false,
+        imds_token_required_at_launch: false,
         user_data_base64: true,
         enrollment_methods: &[EnrollmentMethod::IidOci, EnrollmentMethod::JwtToken],
         supports_second_stage: true,
@@ -205,6 +225,7 @@ pub const PLATFORMS: &[PlatformSpec] = &[
         max_user_data_bytes: 32 * 1024,
         user_data_mutable_in_vm: false,
         user_data_imds_leakable: true,
+        imds_token_required_at_launch: false,
         user_data_base64: false,
         enrollment_methods: &[EnrollmentMethod::JwtToken],
         supports_second_stage: true,
@@ -216,6 +237,7 @@ pub const PLATFORMS: &[PlatformSpec] = &[
         max_user_data_bytes: 64 * 1024,
         user_data_mutable_in_vm: false,
         user_data_imds_leakable: false,
+        imds_token_required_at_launch: false,
         user_data_base64: true,
         enrollment_methods: &[EnrollmentMethod::JwtToken],
         supports_second_stage: true,
@@ -227,6 +249,7 @@ pub const PLATFORMS: &[PlatformSpec] = &[
         max_user_data_bytes: 64 * 1024,
         user_data_mutable_in_vm: false,
         user_data_imds_leakable: true,
+        imds_token_required_at_launch: false,
         user_data_base64: false,
         enrollment_methods: &[EnrollmentMethod::JwtToken],
         supports_second_stage: true,
@@ -239,6 +262,7 @@ pub const PLATFORMS: &[PlatformSpec] = &[
         max_user_data_bytes: 64 * 1024,
         user_data_mutable_in_vm: false,
         user_data_imds_leakable: false,
+        imds_token_required_at_launch: false,
         user_data_base64: true,
         enrollment_methods: &[EnrollmentMethod::JwtToken],
         supports_second_stage: true,
@@ -251,6 +275,7 @@ pub const PLATFORMS: &[PlatformSpec] = &[
         max_user_data_bytes: 1024 * 1024,
         user_data_mutable_in_vm: false,
         user_data_imds_leakable: false,
+        imds_token_required_at_launch: false,
         user_data_base64: true, // K8s Secret data is base64
         enrollment_methods: &[
             EnrollmentMethod::K8sProjectedToken,
@@ -265,6 +290,7 @@ pub const PLATFORMS: &[PlatformSpec] = &[
         max_user_data_bytes: u32::MAX,
         user_data_mutable_in_vm: false,
         user_data_imds_leakable: false,
+        imds_token_required_at_launch: false,
         user_data_base64: false,
         enrollment_methods: &[
             EnrollmentMethod::NomadWorkloadIdentity,
@@ -279,6 +305,7 @@ pub const PLATFORMS: &[PlatformSpec] = &[
         max_user_data_bytes: u32::MAX,
         user_data_mutable_in_vm: false,
         user_data_imds_leakable: false,
+        imds_token_required_at_launch: false,
         user_data_base64: false,
         enrollment_methods: &[
             EnrollmentMethod::NomadWorkloadIdentity,
@@ -293,6 +320,7 @@ pub const PLATFORMS: &[PlatformSpec] = &[
         max_user_data_bytes: u32::MAX,
         user_data_mutable_in_vm: false,
         user_data_imds_leakable: false,
+        imds_token_required_at_launch: false,
         user_data_base64: false,
         enrollment_methods: &[EnrollmentMethod::JwtToken],
         supports_second_stage: false,
@@ -304,6 +332,7 @@ pub const PLATFORMS: &[PlatformSpec] = &[
         max_user_data_bytes: u32::MAX,
         user_data_mutable_in_vm: false,
         user_data_imds_leakable: false,
+        imds_token_required_at_launch: false,
         user_data_base64: false,
         enrollment_methods: &[EnrollmentMethod::JwtToken],
         supports_second_stage: false,
@@ -315,6 +344,7 @@ pub const PLATFORMS: &[PlatformSpec] = &[
         max_user_data_bytes: 64 * 1024,
         user_data_mutable_in_vm: false,
         user_data_imds_leakable: false,
+        imds_token_required_at_launch: false,
         user_data_base64: false,
         enrollment_methods: &[EnrollmentMethod::JwtToken],
         supports_second_stage: false,
@@ -326,6 +356,7 @@ pub const PLATFORMS: &[PlatformSpec] = &[
         max_user_data_bytes: u32::MAX,
         user_data_mutable_in_vm: false,
         user_data_imds_leakable: false,
+        imds_token_required_at_launch: false,
         user_data_base64: false,
         enrollment_methods: &[EnrollmentMethod::JwtToken],
         supports_second_stage: false,
@@ -337,6 +368,7 @@ pub const PLATFORMS: &[PlatformSpec] = &[
         max_user_data_bytes: u32::MAX,
         user_data_mutable_in_vm: false,
         user_data_imds_leakable: false,
+        imds_token_required_at_launch: false,
         user_data_base64: false,
         enrollment_methods: &[EnrollmentMethod::JwtToken],
         supports_second_stage: false,
@@ -348,6 +380,7 @@ pub const PLATFORMS: &[PlatformSpec] = &[
         max_user_data_bytes: u32::MAX,
         user_data_mutable_in_vm: false,
         user_data_imds_leakable: false,
+        imds_token_required_at_launch: false,
         user_data_base64: false,
         enrollment_methods: &[EnrollmentMethod::JwtToken],
         supports_second_stage: false,
@@ -359,6 +392,7 @@ pub const PLATFORMS: &[PlatformSpec] = &[
         max_user_data_bytes: 64 * 1024,
         user_data_mutable_in_vm: false,
         user_data_imds_leakable: false,
+        imds_token_required_at_launch: false,
         user_data_base64: false,
         enrollment_methods: &[EnrollmentMethod::JwtToken],
         supports_second_stage: false,
@@ -393,6 +427,56 @@ mod tests {
             18,
             "expected 18 platform rows (17 platforms with QEMU split into fw_cfg + NoCloud)"
         );
+    }
+
+    /// The AWS row's `user_data_imds_leakable: false` holds only because
+    /// IMDSv2 is required at launch (`Cloud-VM-Bootstrap-Wire.md` §3, AWS
+    /// row: "IMDSv2 token required (set as instance metadata option)"): an
+    /// IMDSv1 AWS instance hands its `UserData`, and the enrollment token in
+    /// it, to any unauthenticated request (`Cloud-VM-Adapter-Protocol.md`
+    /// §3.2.3, "IMDSv1 AWS"). The AWS adapter (`ah-cloud-vm`) takes its launch
+    /// default from this row, so the row says so. Across the table: a row
+    /// that needs the token at launch is a user-data row that claims not to
+    /// leak. Control: the rows that leak (Hetzner and DigitalOcean, whose
+    /// IMDS has no authentication at all) have no such launch setting.
+    ///
+    /// Falsifying mutation (run once, 2026-12-10): clearing the AWS row's
+    /// `imds_token_required_at_launch` turns this test red (and the AWS
+    /// adapter's default-launch tests with it).
+    #[test]
+    fn aws_user_data_is_not_imds_leakable_only_because_launches_require_imdsv2() {
+        let aws = spec_for(Platform::Aws);
+        assert!(
+            aws.imds_token_required_at_launch,
+            "AWS launches must require IMDSv2 (MetadataOptions.HttpTokens=required)"
+        );
+        assert!(
+            !aws.user_data_imds_leakable,
+            "AWS user data is not IMDS-leakable while launches require IMDSv2"
+        );
+        for spec in PLATFORMS {
+            if spec.imds_token_required_at_launch {
+                assert_eq!(
+                    spec.carrier,
+                    BootstrapCarrier::UserData,
+                    "{}: only an IMDS user-data row needs an IMDS token at launch",
+                    spec.platform.id()
+                );
+                assert!(
+                    !spec.user_data_imds_leakable,
+                    "{}: a row whose launch requires the IMDS token claims not to leak",
+                    spec.platform.id()
+                );
+            }
+        }
+        for platform in [Platform::Hetzner, Platform::DigitalOcean] {
+            let spec = spec_for(platform);
+            assert!(
+                spec.user_data_imds_leakable && !spec.imds_token_required_at_launch,
+                "{}: unauthenticated IMDS, no launch-time token setting",
+                platform.id()
+            );
+        }
     }
 
     #[test]

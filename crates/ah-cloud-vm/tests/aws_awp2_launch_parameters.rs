@@ -56,8 +56,21 @@
 //!   admitted launches send `CreateSecurityGroup` and `RunInstances` with the
 //!   requested `VolumeSize`. Negative control: the legacy chain, which mints
 //!   no session, launches the oversized volume unchecked.
+//! - `aws_launches_require_imdsv2_unless_the_operator_opts_out`: with no IMDS
+//!   setting in `[cloud.aws]` or in the launch, the three launch shapes, through
+//!   a minted session and on the legacy chain alike, send
+//!   `MetadataOptions.HttpTokens=required` (IMDSv2) with
+//!   `HttpPutResponseHopLimit=1` and `HttpEndpoint=enabled`
+//!   (`specs/Cloud-VM-Adapters.md` § "Launch parameters";
+//!   `Cloud-VM-Bootstrap-Wire.md` §3, AWS row). Vacuity guard: the six
+//!   `RunInstances` are recorded, and the session image's `UserData` carries
+//!   the enrollment token that IMDSv1 would hand to any unauthenticated
+//!   request. Control: the explicit opt-out, `require-imdsv2 = false`, still
+//!   launches with `HttpTokens=optional` and no hop limit, and logs one
+//!   warning per launch (the default launches log none).
 //!
-//! Falsifying mutations are recorded in the milestone file.
+//! Falsifying mutations are recorded in the milestone file (for the IMDSv2
+//! test: in its own doc comment).
 
 #![cfg(unix)]
 
@@ -796,5 +809,121 @@ fn aws_launch_refuses_a_root_volume_over_the_volume_limit() {
         form.get("BlockDeviceMapping.1.Ebs.VolumeSize").map(String::as_str),
         Some("500"),
         "legacy: {form:?}"
+    );
+}
+
+/// The instance metadata options of AWS launches: IMDSv2 unless the operator
+/// opts out (`specs/Cloud-VM-Adapters.md` § "Launch parameters";
+/// `Cloud-VM-Bootstrap-Wire.md` §3, AWS row: "IMDSv2 token required (set as
+/// instance metadata option)"). A session's `UserData` carries its enrollment
+/// token, and an instance with IMDSv1 enabled hands it to any unauthenticated
+/// request, an SSRF-forged `GET` included. The opted-out launches log a
+/// warning each; the default ones none.
+///
+/// Every launch runs under a subscriber of this test's own (`with_log`). The
+/// warning is read from it, and a test thread without one must not be the
+/// first to reach a `tracing` callsite: while exactly one other test holds a
+/// scoped subscriber, tracing-core asks only the dispatcher of the thread
+/// that reaches a new callsite first and, when that thread has none, caches
+/// the callsite as disabled for every thread (`Rebuilder::JustOne`,
+/// tracing-core 0.1.36 `callsite.rs`). Run without one, this test took the
+/// log lines `aws_per_run_security_group_admits_the_configured_ingress_only`
+/// reads.
+///
+/// Falsifying mutation (run once, 2026-12-10): sending the options only when
+/// `require-imdsv2` is set, as before the fix, turns this test red.
+#[test]
+fn aws_launches_require_imdsv2_unless_the_operator_opts_out() {
+    let log = TestLog::new("aws_launches_require_imdsv2_unless_the_operator_opts_out");
+    const WARNING: &str = "allows IMDSv1";
+    // `[cloud.aws]` read as the daemon reads it: a table naming no IMDS
+    // setting, and the explicit opt-out.
+    let unset = AwsLaunchOptions::from_config_table(&serde_json::json!({}))
+        .expect("an empty [cloud.aws] table");
+    assert_eq!(unset.require_imdsv2, None, "no IMDS setting");
+    let opted_out =
+        AwsLaunchOptions::from_config_table(&serde_json::json!({ "require-imdsv2": false }))
+            .expect("[cloud.aws] require-imdsv2 = false");
+
+    // The `MetadataOptions` a recorded `RunInstances` carries.
+    let metadata = |form: &BTreeMap<String, String>| -> BTreeMap<String, String> {
+        form.iter()
+            .filter(|(k, _)| k.starts_with("MetadataOptions."))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    };
+    let options = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    };
+    let imdsv2 = options(&[
+        ("MetadataOptions.HttpEndpoint", "enabled"),
+        ("MetadataOptions.HttpPutResponseHopLimit", "1"),
+        ("MetadataOptions.HttpTokens", "required"),
+    ]);
+    let imdsv1 = options(&[
+        ("MetadataOptions.HttpEndpoint", "enabled"),
+        ("MetadataOptions.HttpTokens", "optional"),
+    ]);
+    let shapes = ["session image", "plain base", "script"];
+
+    // A session (the contract's minted credentials) and the legacy chain,
+    // neither configured with an IMDS setting nor asked for one per launch.
+    let world = World::new();
+    let ((), text) = with_log(|| {
+        let shared = world.shared("us-east-1", AwsLimits::default(), ingress(), unset);
+        let session = shared.for_launch(context("lease-imdsv2-default")).unwrap();
+        let legacy = world.legacy(ingress());
+        for (path, orch) in [("minted session", &session), ("legacy chain", &legacy)] {
+            let from = world.ec2.requests().len();
+            launch_three(orch, &BTreeMap::new());
+            let runs = world.run_instances_since(from);
+            // Vacuity guard: the three launches reached the endpoint, the
+            // first with the enrollment payload whose token IMDSv1 would
+            // expose.
+            assert_eq!(runs.len(), 3, "{path}: three RunInstances");
+            assert!(
+                user_data(&runs[0]).contains("bootstrap.jwt.token"),
+                "{path}: the session image's UserData carries the enrollment token"
+            );
+            for (shape, form) in shapes.iter().zip(&runs) {
+                log.line(format!("{path}, {shape}: {:?}", metadata(form)));
+                assert_eq!(
+                    metadata(form),
+                    imdsv2,
+                    "{path}, {shape}: a launch with no IMDS setting requires IMDSv2"
+                );
+            }
+        }
+    });
+    log.line(format!("default launches' log:\n{text}"));
+    assert!(!text.contains(WARNING), "no IMDSv1 warning: {text}");
+
+    // Control: the explicit opt-out still launches with IMDSv1, and says so.
+    // (A world of its own: the first one's instances count against
+    // `limits.instances`.)
+    let world = World::new();
+    let ((), text) = with_log(|| {
+        let session = world
+            .shared("us-east-1", AwsLimits::default(), ingress(), opted_out)
+            .for_launch(context("lease-imdsv2-opted-out"))
+            .unwrap();
+        let from = world.ec2.requests().len();
+        launch_three(&session, &BTreeMap::new());
+        let runs = world.run_instances_since(from);
+        assert_eq!(runs.len(), 3, "opted out: three RunInstances");
+        for (shape, form) in shapes.iter().zip(&runs) {
+            log.line(format!("opted out, {shape}: {:?}", metadata(form)));
+            assert_eq!(
+                metadata(form),
+                imdsv1,
+                "{shape}: require-imdsv2 = false still launches with IMDSv1"
+            );
+        }
+    });
+    log.line(format!("opted-out launches' log:\n{text}"));
+    assert_eq!(
+        text.lines().filter(|l| l.contains("WARN") && l.contains(WARNING)).count(),
+        3,
+        "one IMDSv1 warning per opted-out launch: {text}"
     );
 }
