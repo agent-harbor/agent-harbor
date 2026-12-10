@@ -47,13 +47,17 @@ use crate::{CloudOrchestrator, ListFilter, TaggedResource};
 /// The `[cloud.oci]` keys.
 pub const OCI_LAUNCH_CONFIG_KEYS: &[&str] = &["require-imdsv2"];
 
-/// The OCI launch settings of the host's `[cloud.oci]` table, read from the
-/// host's own configuration when the adapter is built
+/// The OCI launch settings of the host's `[cloud.oci]` table
+/// ([`Self::from_config_table`]), given to the adapter when it is built
 /// ([`OciComputeOrchestrator::with_launch_options`]).
 ///
-/// A launch has no options of its own that override them: the host
+/// A launch has no options of its own that override them, so the host
 /// configuration is the only place an operator can weaken an instance's
-/// metadata service.
+/// metadata service. Whoever builds the adapter must read the table from the
+/// host's own configuration layers only, as `[cloud.aws]` is read, never from
+/// a workspace or repository layer. The `ah` CLI builds the OCI adapter from
+/// environment variables and does not read `[cloud.oci]` yet, so no launch
+/// opts out today.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OciLaunchOptions {
     /// IMDSv2 only (`require-imdsv2`). Every launch sends
@@ -125,7 +129,9 @@ pub struct OciComputeOrchestrator {
 }
 
 /// A `LaunchInstance` request as the adapter builds it, before it is sent.
-#[derive(Debug, Clone)]
+///
+/// Deliberately not `Debug`: its body holds the `user_data`, a session's
+/// enrollment token included, which no log line may carry.
 struct LaunchInstanceRequest {
     /// The instance's `displayName`.
     display_name: String,
@@ -749,17 +755,143 @@ mod tests {
         }
 
         // Control: the host configuration's explicit opt-out (a boolean, or
-        // the string `ah config set` writes).
+        // the string `ah config set` writes), built under a subscriber of
+        // this test's own ([`with_captured_warnings`]), with one warning per
+        // request.
         for table in [
             serde_json::json!({ "require-imdsv2": false }),
             serde_json::json!({ "require-imdsv2": "false" }),
         ] {
+            let (options, warnings) =
+                with_captured_warnings(|| instance_options(config(table.clone())));
             assert_eq!(
-                instance_options(config(table.clone())),
-                enabled,
+                options, enabled,
                 "{table} leaves the legacy endpoints enabled"
             );
+            assert_eq!(
+                warnings.matches("WARN").count(),
+                1,
+                "{table}: one warning: {warnings}"
+            );
         }
+    }
+
+    /// A log sink for a test's own subscriber.
+    #[derive(Clone, Default)]
+    struct CapturedLogs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl CapturedLogs {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    /// Run `f` under a subscriber of this thread's own that records WARN
+    /// events, and return its result with the text recorded.
+    ///
+    /// Every test that can reach the opt-out warning runs it under one. A
+    /// callsite first reached on a thread with no subscriber, while exactly
+    /// one subscriber exists on another thread, is cached as disabled for
+    /// every thread (tracing-core's `Rebuilder::JustOne` asks only the
+    /// registering thread's default), and the capturing test would then see
+    /// no warning at all.
+    fn with_captured_warnings<T>(f: impl FnOnce() -> T) -> (T, String) {
+        let logs = CapturedLogs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer({
+                let logs = logs.clone();
+                move || logs.clone()
+            })
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let out = tracing::subscriber::with_default(subscriber, f);
+        (out, logs.text())
+    }
+
+    /// The host configuration's opt-out as it reaches the wire, and its
+    /// warning: a default launch and a launch by an adapter given
+    /// `require-imdsv2 = false`, both sent to a local recording endpoint.
+    /// The default launch sends `areLegacyImdsEndpointsDisabled: true` and
+    /// logs nothing; the opted-out one sends `false` and logs exactly one
+    /// warning that names the opt-out. Each launch runs under a subscriber of
+    /// this test's own ([`with_captured_warnings`]).
+    ///
+    /// Falsifying mutation (run once, 2026-12-10): removing the warning
+    /// turns this test and
+    /// `launch_request_disables_legacy_imds_endpoints_unless_host_config_opts_out`
+    /// red.
+    #[test]
+    fn host_opt_out_reaches_the_wire_and_warns_once_per_launch() {
+        let server = MockServer::start();
+        server.route(Method::Post, "/instances", |_| {
+            CannedResponse::ok_json(serde_json::json!({"id": "ocid1.instance.oc1..optout"}))
+        });
+        let opts = VmCreateOptions {
+            name: Some("imds"),
+            image: "ocid1.image.oc1..img",
+            cpus: None,
+            memory_mb: None,
+            disk_gb: None,
+            mounts: vec![],
+            ssh_user: None,
+            cloud_init: None,
+        };
+        let payload = enrollment_payload(&opts);
+        let tags = std::collections::BTreeMap::new();
+        let opted_out =
+            OciLaunchOptions::from_config_table(&serde_json::json!({ "require-imdsv2": false }))
+                .expect("a valid [cloud.oci] table");
+
+        let (_, default_warnings) = with_captured_warnings(|| {
+            make_orch(&server.base_url)
+                .create_vm_with_bootstrap(&opts, &payload, &tags)
+                .expect("the default launch")
+        });
+        assert_eq!(default_warnings, "", "a default launch logs no warning");
+        let (_, warnings) = with_captured_warnings(|| {
+            make_orch(&server.base_url)
+                .with_launch_options(opted_out)
+                .create_vm_with_bootstrap(&opts, &payload, &tags)
+                .expect("the opted-out launch")
+        });
+
+        let sent: Vec<serde_json::Value> = server
+            .captured()
+            .iter()
+            .map(|request| serde_json::from_slice(&request.body).expect("a JSON body"))
+            .collect();
+        assert_eq!(sent.len(), 2, "two LaunchInstance requests");
+        assert_eq!(
+            sent[0]["instanceOptions"],
+            serde_json::json!({ "areLegacyImdsEndpointsDisabled": true }),
+            "the default launch"
+        );
+        assert_eq!(
+            sent[1]["instanceOptions"],
+            serde_json::json!({ "areLegacyImdsEndpointsDisabled": false }),
+            "the opted-out launch"
+        );
+        assert_eq!(
+            warnings.matches("WARN").count(),
+            1,
+            "one warning, for the opted-out launch: {warnings}"
+        );
+        assert!(
+            warnings.contains("require-imdsv2 = false"),
+            "the warning names the opt-out: {warnings}"
+        );
     }
 
     /// A `[cloud.oci]` table the adapter cannot read is refused with the key
