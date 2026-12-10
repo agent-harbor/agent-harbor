@@ -20,6 +20,11 @@ use std::process::Stdio;
 use tokio::process::Child;
 use tracing::{debug, info, warn};
 
+/// Qwen Code's user configuration directory, relative to its home.
+const QWEN_DIR: &str = ".qwen";
+/// Qwen Code's user settings file, relative to its home.
+const QWEN_SETTINGS: &str = ".qwen/settings.json";
+
 pub struct QwenAgent {
     binary_path: String,
 }
@@ -60,61 +65,85 @@ impl QwenAgent {
         }
     }
 
+    /// Seed the launch home for Qwen Code: the operator's login and settings
+    /// (with `copy_credentials`), then the automation keys and Shared Agent
+    /// Configuration's session settings in `~/.qwen/settings.json`.
+    ///
+    /// Only an Agent Harbor-managed home is written. A host-home launch
+    /// (`--home-isolation host`) runs in the operator's own home, whose
+    /// `~/.qwen` is theirs: the keys this writes — `tools.approvalMode:
+    /// "yolo"` above all — used to outlive the session there and govern every
+    /// later Qwen Code session on the host. Such a launch writes nothing; the
+    /// approval mode reaches the agent as `--approval-mode` only
+    /// (`prepare_launch`), and Shared Agent Configuration delivers no session
+    /// settings to a host home either.
+    ///
+    /// A managed home is shared by the agent's sessions and writable by the
+    /// agent, so every write refuses a symbolic link on the way or at the file
+    /// (`crate::managed_home_files`): a link an earlier session left at
+    /// `~/.qwen` or at a file in it would otherwise carry this unsandboxed
+    /// write — or the operator's login — wherever it points.
     async fn prepare_session_home(&self, config: &AgentLaunchConfig) -> AgentResult<()> {
-        let qwen_dir = config.home_dir.join(".qwen");
-        tokio::fs::create_dir_all(&qwen_dir).await.map_err(|e| {
-            AgentError::ConfigCreationFailed(format!(
-                "Failed to create Qwen config directory {:?}: {e}",
-                qwen_dir
-            ))
-        })?;
+        if !config.uses_isolated_home() {
+            debug!(
+                home = %config.home_dir.display(),
+                "Host-home Qwen launch: leaving the operator's ~/.qwen as it is"
+            );
+            return Ok(());
+        }
+        let home = config.home_dir.as_path();
+        crate::managed_home_files::create_dir(home, Path::new(QWEN_DIR))?;
 
         if config.copy_credentials {
             if let Some(system_home) = ah_core::resolve_real_user_home() {
-                if system_home != config.home_dir {
-                    if let Err(e) = crate::credentials::copy_files(
-                        &self.credential_paths(),
-                        &system_home,
-                        &config.home_dir,
-                    )
-                    .await
-                    {
-                        debug!("Failed to copy Qwen credentials/config: {e}");
-                    }
-                }
+                self.project_credentials(&system_home, home)?;
             }
         }
 
         // Shared Agent Configuration's values for `settings.json`, merged over
-        // this rewrite's automation keys; only a managed home's rewrite takes
-        // them (`crate::agent_config::keyed_files`).
+        // this rewrite's automation keys (`crate::agent_config::keyed_files`).
         let (session_settings, _) =
             crate::agent_config::keyed_files::split_launcher_settings(&config.agent_config_args);
-        let session_settings = session_settings.filter(|_| config.uses_isolated_home());
-        self.write_automation_settings(&qwen_dir, session_settings).await
+        self.write_automation_settings(home, session_settings)
     }
 
-    async fn write_automation_settings(
+    /// Copy the operator's Qwen login and settings ([`AgentExecutor::credential_paths`])
+    /// from `system_home` into the managed `home`. A file that is absent or
+    /// cannot be read or written is skipped (and logged), as before; a
+    /// destination that is — or lies behind — a symbolic link refuses the
+    /// launch, and nothing is written there.
+    fn project_credentials(&self, system_home: &Path, home: &Path) -> AgentResult<()> {
+        for relative in self.credential_paths() {
+            let source = system_home.join(&relative);
+            let bytes = match std::fs::read(&source) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    debug!(
+                        "Failed to read Qwen credentials/config {:?}: {error}",
+                        source
+                    );
+                    continue;
+                }
+            };
+            match crate::managed_home_files::write(home, &relative, &bytes) {
+                Ok(()) => {}
+                Err(error @ crate::managed_home_files::HomeFileError::Refused { .. }) => {
+                    return Err(error.into());
+                }
+                Err(error) => debug!("Failed to copy Qwen credentials/config: {error}"),
+            }
+        }
+        Ok(())
+    }
+
+    /// Merge the automation keys, then `session_settings`, into the managed
+    /// home's `~/.qwen/settings.json`, keeping every other key.
+    fn write_automation_settings(
         &self,
-        qwen_dir: &Path,
+        home: &Path,
         session_settings: Option<serde_json::Value>,
     ) -> AgentResult<()> {
-        let settings_path = qwen_dir.join("settings.json");
-        let mut settings = if settings_path.exists() {
-            let content = tokio::fs::read_to_string(&settings_path).await.map_err(|e| {
-                AgentError::ConfigurationError(format!(
-                    "Failed to read Qwen settings {:?}: {e}",
-                    settings_path
-                ))
-            })?;
-            serde_json::from_str::<serde_json::Value>(&content).unwrap_or_else(|e| {
-                warn!("Failed to parse existing Qwen settings, replacing automation keys: {e}");
-                serde_json::json!({})
-            })
-        } else {
-            serde_json::json!({})
-        };
-
         let automation = serde_json::json!({
             "privacy": {
                 "usageStatisticsEnabled": false
@@ -134,21 +163,24 @@ impl QwenAgent {
             }
         });
 
-        merge_json_objects(&mut settings, automation);
-        if let Some(session_settings) = session_settings {
-            crate::agent_config::keyed_files::merge_over(&mut settings, session_settings);
-        }
-
-        let content = serde_json::to_string_pretty(&settings).map_err(|e| {
-            AgentError::ConfigCreationFailed(format!("Failed to serialize Qwen settings: {e}"))
+        crate::managed_home_files::update(home, Path::new(QWEN_SETTINGS), |current| {
+            let mut settings = match current {
+                Some(content) => serde_json::from_slice::<serde_json::Value>(content)
+                    .unwrap_or_else(|e| {
+                        warn!(
+                            "Failed to parse existing Qwen settings, replacing automation keys: {e}"
+                        );
+                        serde_json::json!({})
+                    }),
+                None => serde_json::json!({}),
+            };
+            merge_json_objects(&mut settings, automation);
+            if let Some(session_settings) = session_settings {
+                crate::agent_config::keyed_files::merge_over(&mut settings, session_settings);
+            }
+            serde_json::to_vec_pretty(&settings)
+                .map_err(|e| format!("Failed to serialize Qwen settings: {e}"))
         })?;
-        tokio::fs::write(&settings_path, content).await.map_err(|e| {
-            AgentError::ConfigCreationFailed(format!(
-                "Failed to write Qwen settings {:?}: {e}",
-                settings_path
-            ))
-        })?;
-
         Ok(())
     }
 
@@ -290,6 +322,9 @@ impl AgentExecutor for QwenAgent {
             cmd.env(key, value);
         }
 
+        // On a host-home launch this flag is the only carrier of the approval
+        // mode: the operator's own `~/.qwen/settings.json` is never rewritten
+        // (`prepare_session_home`).
         if config.unrestricted {
             cmd.arg("--approval-mode").arg("yolo");
             cmd.arg("--allowed-tools").arg("*");
@@ -605,5 +640,223 @@ mod tests {
                 .get_envs()
                 .any(|(key, value)| { key == "NO_COLOR" && value.is_none() })
         );
+    }
+
+    /// A file outside the managed home that a planted link points at: the
+    /// operator's own settings (or anything else the link names).
+    const OUTSIDE_SETTINGS: &str = "{\n  \"theme\": \"the operator's own\"\n}\n";
+
+    /// The names in `dir`, sorted.
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn agent() -> QwenAgent {
+        QwenAgent {
+            binary_path: "true".to_string(),
+        }
+    }
+
+    /// A link planted at `~/.qwen` in an Agent Harbor-managed home carried the
+    /// launcher's `settings.json` rewrite (`tools.approvalMode: "yolo"`, the
+    /// telemetry and IDE keys) to the directory it names. The managed home is
+    /// shared by the agent's sessions and writable by the agent, so an
+    /// earlier session can leave such a link; the launcher, which runs
+    /// outside the agent's sandbox, then wrote wherever it pointed. The launch
+    /// is refused, and the link's target is left byte for byte as it was.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn qwen_refuses_a_link_planted_at_the_qwen_dir_of_a_managed_home() {
+        let root = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let home = root.path().join("home");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("settings.json"), OUTSIDE_SETTINGS).unwrap();
+        std::os::unix::fs::symlink(&outside, home.join(".qwen")).unwrap();
+
+        let config = test_config(&home, work.path());
+        assert!(
+            config.uses_isolated_home(),
+            "the temp home must stand for a managed home"
+        );
+        let result = agent().prepare_launch(config).await;
+
+        assert_eq!(
+            std::fs::read_to_string(outside.join("settings.json")).unwrap(),
+            OUTSIDE_SETTINGS,
+            "the launch rewrote the file behind the planted ~/.qwen link"
+        );
+        assert_eq!(
+            entries(&outside),
+            ["settings.json"],
+            "the launch created files behind the planted ~/.qwen link"
+        );
+        let error = result.expect_err("a launch through a planted ~/.qwen link must be refused");
+        assert!(
+            error.to_string().contains("symbolic link"),
+            "the refusal must name the link: {error}"
+        );
+    }
+
+    /// The same for a link planted at `~/.qwen/settings.json` itself, to an
+    /// existing file and to an absent one (which the rewrite would have
+    /// created).
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn qwen_refuses_a_link_planted_at_the_settings_file_of_a_managed_home() {
+        for target_exists in [true, false] {
+            let root = TempDir::new().unwrap();
+            let work = TempDir::new().unwrap();
+            let home = root.path().join("home");
+            let outside = root.path().join("outside");
+            std::fs::create_dir_all(home.join(".qwen")).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            let target = outside.join("settings.json");
+            if target_exists {
+                std::fs::write(&target, OUTSIDE_SETTINGS).unwrap();
+            }
+            std::os::unix::fs::symlink(&target, home.join(".qwen/settings.json")).unwrap();
+
+            let config = test_config(&home, work.path());
+            assert!(config.uses_isolated_home());
+            let result = agent().prepare_launch(config).await;
+
+            if target_exists {
+                assert_eq!(
+                    std::fs::read_to_string(&target).unwrap(),
+                    OUTSIDE_SETTINGS,
+                    "the launch rewrote the file a planted settings.json link names"
+                );
+            } else {
+                assert!(
+                    !target.exists(),
+                    "the launch created the file a dangling settings.json link names"
+                );
+            }
+            let error = result.expect_err(
+                "a launch through a planted ~/.qwen/settings.json link must be refused",
+            );
+            assert!(
+                error.to_string().contains("symbolic link"),
+                "the refusal must name the link: {error}"
+            );
+        }
+    }
+
+    /// Credential projection into a managed home went through a link planted
+    /// at its destination: the operator's Qwen OAuth login was copied to
+    /// whatever file the link names. It is refused like the settings
+    /// rewrite, and nothing is written behind the link.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn qwen_refuses_to_project_credentials_through_a_planted_link() {
+        use crate::test_support::EnvVarGuard;
+
+        let root = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let real_home = root.path().join("real-home");
+        let home = root.path().join("home");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(real_home.join(".qwen")).unwrap();
+        std::fs::write(
+            real_home.join(".qwen/oauth_creds.json"),
+            r#"{"access_token":"the operator's login"}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(home.join(".qwen")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let stolen = outside.join("stolen.json");
+        std::os::unix::fs::symlink(&stolen, home.join(".qwen/oauth_creds.json")).unwrap();
+        let _test_home = EnvVarGuard::set("_AH_TEST_HOME", &real_home);
+
+        let mut config = test_config(&home, work.path());
+        config.copy_credentials = true;
+        assert!(config.uses_isolated_home());
+        let result = agent().prepare_launch(config).await;
+
+        assert!(
+            !stolen.exists(),
+            "the operator's Qwen login was copied behind a planted link"
+        );
+        let error = result.expect_err("projecting a login through a planted link must be refused");
+        assert!(
+            error.to_string().contains("symbolic link"),
+            "the refusal must name the link: {error}"
+        );
+    }
+
+    /// A host-home launch (`--home-isolation host`) runs in the operator's
+    /// own home. It used to rewrite their real `~/.qwen/settings.json` with
+    /// `tools.approvalMode: "yolo"` and the automation keys, which outlived
+    /// the session and applied to every later Qwen Code session on the host.
+    /// The file is left byte for byte (and absent when it was absent); the
+    /// approval mode travels as `--approval-mode` only.
+    ///
+    /// `_AH_TEST_HOME` stands in for the passwd home (what
+    /// `build_agent_config` passes for `--home-isolation host`), and `HOME` is
+    /// redirected elsewhere, as a sandbox wrapper or a test does.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn qwen_host_home_launch_leaves_the_operators_settings_alone() {
+        use crate::test_support::EnvVarGuard;
+
+        for existing in [Some(OUTSIDE_SETTINGS), None] {
+            let real_home = TempDir::new().unwrap();
+            let redirected_home = TempDir::new().unwrap();
+            let work = TempDir::new().unwrap();
+            let _home_guard = EnvVarGuard::set("HOME", redirected_home.path());
+            let _test_home_guard = EnvVarGuard::set("_AH_TEST_HOME", real_home.path());
+            let launch_home = ah_core::resolve_real_user_home().expect("real home");
+            assert_eq!(
+                launch_home,
+                real_home.path(),
+                "the stand-in must be in effect"
+            );
+            let settings = real_home.path().join(".qwen/settings.json");
+            if let Some(text) = existing {
+                std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+                std::fs::write(&settings, text).unwrap();
+            }
+
+            let config = test_config(&launch_home, work.path());
+            assert!(
+                !config.uses_isolated_home(),
+                "the stand-in must count as the operator's own home"
+            );
+            let cmd = agent().prepare_launch(config).await.unwrap();
+
+            match existing {
+                Some(text) => assert_eq!(
+                    std::fs::read(&settings).unwrap(),
+                    text.as_bytes(),
+                    "a host-home launch rewrote the operator's ~/.qwen/settings.json"
+                ),
+                None => assert!(
+                    !real_home.path().join(".qwen").exists(),
+                    "a host-home launch created ~/.qwen in the operator's home"
+                ),
+            }
+            assert!(
+                entries(redirected_home.path()).is_empty(),
+                "a host-home launch wrote into the caller's HOME"
+            );
+            let args: Vec<String> =
+                cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+            assert!(
+                args.windows(2).any(|pair| pair == ["--approval-mode", "yolo"]),
+                "the approval mode must still reach the agent: {args:?}"
+            );
+        }
     }
 }

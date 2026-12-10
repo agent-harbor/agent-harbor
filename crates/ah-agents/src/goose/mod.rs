@@ -211,15 +211,53 @@ impl GooseAgent {
         }
     }
 
+    /// Seed the launch home for Goose: its configuration, session-store and
+    /// log directories, and, with `copy_credentials`, the operator's Goose
+    /// configuration and secrets ([`AgentExecutor::credential_paths`]) from
+    /// their real home.
+    ///
+    /// Only an Agent Harbor-managed home is written. A launch whose home is
+    /// the caller's own ([`AgentLaunchConfig::uses_isolated_home`] false: a
+    /// `--home-isolation host` launch, or one in the caller's `$HOME`) runs
+    /// Goose in the operator's home, on the operator's own configuration, and
+    /// Goose creates the directories it needs there itself. Such a launch
+    /// writes nothing. It used to leave these directories behind in the
+    /// operator's home, and the credential copy, fenced only by a comparison
+    /// with the real (passwd) home, copied that home's `config.yaml` and
+    /// `secrets.yaml` over the caller's own whenever the caller's `$HOME`
+    /// differed from it (a redirected `HOME`, a sandbox wrapper).
+    ///
+    /// A managed home is shared by the agent's sessions and writable by the
+    /// agent, while this launcher runs outside the agent's sandbox, so its
+    /// directories are created with [`crate::managed_home_files::create_dir`]:
+    /// a symbolic link (or a file) anywhere below the home refuses the launch,
+    /// and nothing is written behind it. A link an earlier session planted at
+    /// `~/.config/goose` used to carry the copy of the operator's Goose
+    /// secrets wherever it pointed. The copy itself goes through
+    /// [`crate::credentials::copy_files`], which refuses a link at the file.
     async fn prepare_session_home(&self, config: &AgentLaunchConfig) -> AgentResult<()> {
+        if !config.uses_isolated_home() {
+            debug!(
+                home = %config.home_dir.display(),
+                "Host-home Goose launch: leaving the operator's Goose configuration and store as \
+                 they are"
+            );
+            return Ok(());
+        }
+        let home = config.home_dir.as_path();
+
         // Platform-aware: on Windows goose's store is NOT the XDG layout — see
         // `ah_core::agent_paths` for goose's own `etcetera` resolution.
         for dir in [
-            self.config_dir(&config.home_dir),
-            goose_sessions_dir(&config.home_dir),
-            goose_logs_dir(&config.home_dir),
+            self.config_dir(home),
+            goose_sessions_dir(home),
+            goose_logs_dir(home),
         ] {
-            tokio::fs::create_dir_all(&dir).await.map_err(|e| {
+            // Each is `home` joined with a relative path, so the prefix always
+            // strips; were it not to, the absolute path is refused below as
+            // not inside the home.
+            let relative = dir.strip_prefix(home).unwrap_or(dir.as_path());
+            crate::managed_home_files::create_dir(home, relative).map_err(|e| {
                 AgentError::ConfigCreationFailed(format!(
                     "Failed to create Goose directory {:?}: {e}",
                     dir
@@ -1147,5 +1185,243 @@ mod tests {
 
         let err = agent.prepare_launch(config).await.unwrap_err();
         assert!(matches!(err, AgentError::ConfigurationError(_)));
+    }
+
+    /// The operator's own Goose configuration: in their real home, or in the
+    /// file a link planted in a managed home points at.
+    #[cfg(unix)]
+    const OPERATORS_CONFIG: &str = "GOOSE_PROVIDER: the-operators-own\n";
+
+    /// The names in `dir`, sorted.
+    #[cfg(unix)]
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The tree under `dir` as sorted `(relative path, content)` pairs.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn tree_snapshot(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+            let Ok(listing) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in listing.flatten() {
+                let path = entry.path();
+                let relative = path.strip_prefix(root).unwrap().display().to_string();
+                if path.is_dir() {
+                    out.push((format!("{relative}/"), Vec::new()));
+                    walk(root, &path, out);
+                } else {
+                    out.push((relative, std::fs::read(&path).unwrap_or_default()));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(dir, dir, &mut out);
+        out.sort();
+        out
+    }
+
+    /// A Goose executor with a harmless binary: these tests only prepare the
+    /// launch.
+    #[cfg(unix)]
+    fn agent() -> GooseAgent {
+        GooseAgent {
+            binary_path: "true".to_string(),
+        }
+    }
+
+    /// A link planted at `~/.config/goose` in an Agent Harbor-managed home
+    /// carried the launcher's credential copy — the operator's Goose
+    /// `config.yaml` and `secrets.yaml` — to the directory it names,
+    /// overwriting what was there. The managed home is shared by the agent's
+    /// sessions and writable by the agent, so an earlier session can leave
+    /// such a link; the launcher, which runs outside the agent's sandbox, then
+    /// wrote wherever it pointed. The launch is refused, and the link's target
+    /// is left byte for byte as it was.
+    ///
+    /// `_AH_TEST_HOME` stands in for the operator's real home, which the
+    /// credential copy reads.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn goose_refuses_a_link_planted_in_a_managed_home() {
+        use crate::test_support::EnvVarGuard;
+
+        let root = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let real_home = root.path().join("real-home");
+        let home = root.path().join("home");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(real_home.join(".config/goose")).unwrap();
+        std::fs::write(
+            real_home.join(".config/goose/config.yaml"),
+            "GOOSE_PROVIDER: openai\n",
+        )
+        .unwrap();
+        std::fs::write(
+            real_home.join(".config/goose/secrets.yaml"),
+            "OPENAI_API_KEY: the operator's secret\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(home.join(".config")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("config.yaml"), OPERATORS_CONFIG).unwrap();
+        std::os::unix::fs::symlink(&outside, home.join(".config/goose")).unwrap();
+        let _test_home = EnvVarGuard::set("_AH_TEST_HOME", &real_home);
+
+        let mut config = test_config(&home, work.path());
+        config.copy_credentials = true;
+        assert!(
+            config.uses_isolated_home(),
+            "the temp home must stand for a managed home"
+        );
+        let result = agent().prepare_launch(config).await;
+
+        assert_eq!(
+            std::fs::read_to_string(outside.join("config.yaml")).unwrap(),
+            OPERATORS_CONFIG,
+            "the launch rewrote the file behind the planted ~/.config/goose link"
+        );
+        assert_eq!(
+            entries(&outside),
+            ["config.yaml"],
+            "the launch copied the operator's Goose secrets behind the planted link"
+        );
+        let error =
+            result.expect_err("a launch through a planted ~/.config/goose link must be refused");
+        assert!(
+            error.to_string().contains("symbolic link"),
+            "the refusal must name the link: {error}"
+        );
+    }
+
+    /// A host-home launch (`--home-isolation host`) runs Goose in the
+    /// operator's own home, where Goose creates the directories it needs
+    /// itself. The launcher used to create its configuration, session-store
+    /// and log directories there, which outlived the session. The operator's
+    /// home is left exactly as it was (with and without a Goose configuration
+    /// of their own), and the launch still carries the model and the prompt on
+    /// its command line.
+    ///
+    /// `_AH_TEST_HOME` stands in for the passwd home (what
+    /// `build_agent_config` passes for `--home-isolation host`), and `HOME` is
+    /// redirected elsewhere, as a sandbox wrapper or a test does.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn goose_host_home_launch_writes_nothing_into_the_operators_home() {
+        use crate::test_support::EnvVarGuard;
+
+        for seeded in [true, false] {
+            let real_home = TempDir::new().unwrap();
+            let redirected_home = TempDir::new().unwrap();
+            let work = TempDir::new().unwrap();
+            if seeded {
+                std::fs::create_dir_all(real_home.path().join(".config/goose")).unwrap();
+                std::fs::write(
+                    real_home.path().join(".config/goose/config.yaml"),
+                    OPERATORS_CONFIG,
+                )
+                .unwrap();
+            }
+            let _home_guard = EnvVarGuard::set("HOME", redirected_home.path());
+            let _test_home_guard = EnvVarGuard::set("_AH_TEST_HOME", real_home.path());
+            let before = tree_snapshot(real_home.path());
+            let launch_home = ah_core::resolve_real_user_home().expect("real home");
+            assert_eq!(
+                launch_home,
+                real_home.path(),
+                "the stand-in must be in effect"
+            );
+
+            let mut config = test_config(&launch_home, work.path());
+            config.copy_credentials = true;
+            assert!(
+                !config.uses_isolated_home(),
+                "the stand-in must count as the operator's own home"
+            );
+            let cmd = agent().prepare_launch(config).await.unwrap();
+
+            assert_eq!(
+                tree_snapshot(real_home.path()),
+                before,
+                "a host-home Goose launch wrote into the operator's home (seeded: {seeded})"
+            );
+            assert!(
+                entries(redirected_home.path()).is_empty(),
+                "a host-home Goose launch wrote into the caller's HOME (seeded: {seeded})"
+            );
+            let args = command_args(&cmd);
+            assert!(
+                args.windows(2).any(|w| w == ["--model", "gpt-4o"]),
+                "the model must still reach Goose: {args:?}"
+            );
+            assert!(
+                args.windows(2).any(|w| w == ["--text", "write a file"]),
+                "the prompt must still reach Goose: {args:?}"
+            );
+        }
+    }
+
+    /// A launch whose home is the caller's own `$HOME` is not an Agent
+    /// Harbor-managed home either, but the credential copy was fenced only by
+    /// a comparison with the real (passwd) home: when the two differ (a
+    /// redirected `HOME`, a sandbox wrapper), the real home's Goose
+    /// `config.yaml` and `secrets.yaml` were copied over the caller's own, and
+    /// the launcher's directories were left behind there. The caller's home
+    /// and the real home are both left exactly as they were.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn goose_launch_in_the_callers_own_home_copies_nothing_into_it() {
+        use crate::test_support::EnvVarGuard;
+
+        let real_home = TempDir::new().unwrap();
+        let callers_home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        for (home, secret) in [
+            (real_home.path(), "OPENAI_API_KEY: the real home's secret\n"),
+            (
+                callers_home.path(),
+                "OPENAI_API_KEY: the caller's own secret\n",
+            ),
+        ] {
+            std::fs::create_dir_all(home.join(".config/goose")).unwrap();
+            std::fs::write(home.join(".config/goose/secrets.yaml"), secret).unwrap();
+        }
+        let _home_guard = EnvVarGuard::set("HOME", callers_home.path());
+        let _test_home_guard = EnvVarGuard::set("_AH_TEST_HOME", real_home.path());
+        let callers_before = tree_snapshot(callers_home.path());
+        let real_before = tree_snapshot(real_home.path());
+
+        let mut config = test_config(callers_home.path(), work.path());
+        config.copy_credentials = true;
+        assert!(
+            !config.uses_isolated_home(),
+            "the caller's own HOME must not count as a managed home"
+        );
+        let cmd = agent().prepare_launch(config).await.unwrap();
+
+        assert_eq!(
+            tree_snapshot(callers_home.path()),
+            callers_before,
+            "a launch in the caller's own HOME copied the real home's Goose configuration into it"
+        );
+        assert_eq!(
+            tree_snapshot(real_home.path()),
+            real_before,
+            "a launch in the caller's own HOME wrote into the real home"
+        );
+        let args = command_args(&cmd);
+        assert!(
+            args.windows(2).any(|w| w == ["--model", "gpt-4o"]),
+            "the model must still reach Goose: {args:?}"
+        );
     }
 }

@@ -25,6 +25,13 @@ use tracing::{debug, info, warn};
 /// helper exists to prevent, so there is exactly one.
 pub use ah_core::agent_paths::gemini_project_key;
 
+/// Gemini CLI's user settings file, relative to its home.
+const GEMINI_SETTINGS: &str = ".gemini/settings.json";
+
+/// Gemini CLI's user skills directory, relative to its home
+/// (`Storage.getUserSkillsDir()`).
+const GEMINI_SKILLS_DIR: &str = ".gemini/skills";
+
 pub struct GeminiAgent {
     binary_path: String,
 }
@@ -200,14 +207,16 @@ impl GeminiAgent {
     /// - IDE integration nudges
     /// - UI tips
     ///
-    /// This is useful for automated/unattended agent execution.
+    /// This is useful for automated/unattended agent execution. `home_dir` is
+    /// the home the launcher owns — an Agent Harbor-managed session home, or a
+    /// login's fresh one — and is written as such ([`write_gemini_settings`]).
     async fn setup_onboarding_skip(
         &self,
         home_dir: &Path,
         _working_dir: &Path,
         default_auth_type: Option<&str>,
     ) -> AgentResult<()> {
-        write_gemini_settings(&self.config_dir(home_dir), default_auth_type).await
+        write_gemini_settings(home_dir, default_auth_type).await
     }
 
     /// Configure MCP servers in Gemini's settings.json
@@ -570,9 +579,11 @@ fn gemini_oauth_source_files(executable: &Path) -> Vec<PathBuf> {
 /// `home_dir` must be a home this caller owns. A session already gets an
 /// isolated one; an `ah ask` dispatch has none, so it makes a throwaway
 /// (`parallel_query::proxied_agent_home`) rather than writing into the
-/// developer's real `~/.gemini/settings.json`.
+/// developer's real `~/.gemini/settings.json`. It is written as a session's
+/// managed home is (`write_gemini_settings`): a symbolic link at `.gemini` or
+/// at the file is refused.
 pub async fn prepare_proxied_home(home_dir: &Path) -> AgentResult<()> {
-    write_gemini_settings(&home_dir.join(".gemini"), Some(PROXIED_AUTH_TYPE)).await
+    write_gemini_settings(home_dir, Some(PROXIED_AUTH_TYPE)).await
 }
 
 /// The Node preload that stops the Gemini CLI aborting at exit on Windows.
@@ -680,95 +691,91 @@ pub async fn windows_exit_race_node_options(home_dir: &Path) -> Option<String> {
     Some(options)
 }
 
-/// Merge the EP16 compaction observer hook into `config_dir/settings.json`,
-/// keeping every setting and hook already there.
-async fn install_gemini_compaction_hook(config_dir: &Path, observer_log: &Path) -> AgentResult<()> {
+/// Merge the EP16 compaction observer hook into the managed `home`'s
+/// `~/.gemini/settings.json`, keeping every setting and hook already there.
+async fn install_gemini_compaction_hook(home: &Path, observer_log: &Path) -> AgentResult<()> {
     merge_gemini_hook_settings(
-        config_dir,
+        home,
         &crate::agent_compaction::launch::gemini_hook_settings(observer_log),
         "compaction",
     )
     .await
 }
 
-/// Merge the M4 notification hook (`AfterTool`) into
-/// `config_dir/settings.json`, keeping every setting and hook already there
+/// Merge the M4 notification hook (`AfterTool`) into the managed `home`'s
+/// `~/.gemini/settings.json`, keeping every setting and hook already there
 /// (`specs/Agent-Notification-Channel.md`, `native-hook`;
 /// [`crate::notification_capability::hook`]).
 async fn install_gemini_notification_hook(
-    config_dir: &Path,
+    home: &Path,
     launch: &crate::notification_capability::NotificationHookLaunch,
 ) -> AgentResult<()> {
     merge_gemini_hook_settings(
-        config_dir,
+        home,
         &crate::notification_capability::hook::gemini_hook_settings(launch),
         "notification",
     )
     .await
 }
 
-/// Merge `overlay` (a `{"hooks": …}` settings fragment) into
-/// `config_dir/settings.json`, appending to the hook arrays already there.
+/// Merge `overlay` (a `{"hooks": …}` settings fragment) into the managed
+/// `home`'s `~/.gemini/settings.json`, appending to the hook arrays already
+/// there. A settings file that is not valid JSON is an error, and is left as
+/// it is.
+///
+/// A hook is a command the agent runs, and `home` is shared by Gemini's
+/// sessions and writable by the agent, so the file is written through
+/// [`crate::managed_home_files`] as [`write_gemini_settings`] writes it: a
+/// symbolic link at `~/.gemini`, at the file or anywhere else below `home`
+/// refuses the launch rather than carry the hook into the file the link names
+/// — the operator's own Gemini settings, say, where it would run in every
+/// later session.
 async fn merge_gemini_hook_settings(
-    config_dir: &Path,
+    home: &Path,
     overlay: &serde_json::Value,
     what: &str,
 ) -> AgentResult<()> {
-    tokio::fs::create_dir_all(config_dir).await.map_err(|e| {
-        AgentError::ConfigurationError(format!("Failed to create config directory: {}", e))
-    })?;
-    let settings_path = config_dir.join("settings.json");
-    let mut settings = match tokio::fs::read_to_string(&settings_path).await {
-        Ok(content) => serde_json::from_str(&content).map_err(|e| {
-            AgentError::ConfigurationError(format!(
-                "{} is not valid JSON, so the {what} hook cannot be merged into it: {}",
-                settings_path.display(),
-                e
-            ))
-        })?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
-        Err(e) => {
-            return Err(AgentError::ConfigurationError(format!(
-                "Failed to read {}: {}",
-                settings_path.display(),
-                e
-            )));
+    let settings_path = home.join(GEMINI_SETTINGS);
+    crate::managed_home_files::update(home, Path::new(GEMINI_SETTINGS), |current| {
+        let mut settings: serde_json::Value = match current {
+            Some(content) => serde_json::from_slice(content).map_err(|e| {
+                format!(
+                    "{} is not valid JSON, so the {what} hook cannot be merged into it: {e}",
+                    settings_path.display()
+                )
+            })?,
+            None => serde_json::json!({}),
+        };
+        crate::agent_compaction::launch::merge_settings(&mut settings, overlay);
+        serde_json::to_vec_pretty(&settings)
+            .map_err(|e| format!("Failed to serialize settings: {e}"))
+    })
+    .map_err(|error| match error {
+        // The file's own fault (it does not parse) is the configuration error
+        // it always was, worded as before; a refusal or an I/O error converts
+        // as usual.
+        crate::managed_home_files::HomeFileError::Contents { problem, .. } => {
+            AgentError::ConfigurationError(problem)
         }
-    };
-    crate::agent_compaction::launch::merge_settings(&mut settings, overlay);
-    let json = serde_json::to_string_pretty(&settings).map_err(|e| {
-        AgentError::ConfigurationError(format!("Failed to serialize settings: {}", e))
-    })?;
-    tokio::fs::write(&settings_path, json).await.map_err(|e| {
-        AgentError::ConfigurationError(format!(
-            "Failed to write {}: {}",
-            settings_path.display(),
-            e
-        ))
+        other => other.into(),
     })
 }
 
-/// Write each skill to `<config_dir>/skills/<name>/SKILL.md`, the Gemini CLI
-/// user skills directory when `config_dir` is a session home's `.gemini`.
-fn install_gemini_skills(
-    config_dir: &Path,
-    skills: &[crate::traits::SkillConfig],
-) -> AgentResult<()> {
+/// Write each skill to `~/.gemini/skills/<name>/SKILL.md` in the managed
+/// `home`, the Gemini CLI user skills directory.
+///
+/// A skill is instructions the agent follows, and `home` is shared by
+/// Gemini's sessions and writable by the agent, so each file is written
+/// through [`crate::managed_home_files`]: a symbolic link at `~/.gemini`,
+/// `~/.gemini/skills`, a skill's directory or its `SKILL.md` refuses the
+/// launch rather than carry the skill — or the directory made for it — to
+/// wherever the link points. A skill name that is not a plain relative path
+/// is refused the same way.
+fn install_gemini_skills(home: &Path, skills: &[crate::traits::SkillConfig]) -> AgentResult<()> {
     for skill in skills {
-        let skill_dir = config_dir.join("skills").join(&skill.name);
-        std::fs::create_dir_all(&skill_dir).map_err(|e| {
-            AgentError::ConfigCreationFailed(format!(
-                "Failed to create skill directory {:?}: {}",
-                skill_dir, e
-            ))
-        })?;
-        let skill_path = skill_dir.join("SKILL.md");
-        std::fs::write(&skill_path, &skill.content).map_err(|e| {
-            AgentError::ConfigCreationFailed(format!(
-                "Failed to write skill file {:?}: {}",
-                skill_path, e
-            ))
-        })?;
+        let relative = Path::new(GEMINI_SKILLS_DIR).join(&skill.name).join("SKILL.md");
+        let skill_path = home.join(&relative);
+        crate::managed_home_files::write(home, &relative, skill.content.as_bytes())?;
         info!(
             "Gemini CLI: Installed skill '{}' at {:?}",
             skill.name, skill_path
@@ -777,38 +784,47 @@ fn install_gemini_skills(
     Ok(())
 }
 
-/// Write (merging) Gemini's `settings.json` under `config_dir`.
+/// Write (merging) Gemini's `~/.gemini/settings.json` in `home`.
 ///
 /// Shared by `GeminiAgent::setup_onboarding_skip` (a session, whose home the
 /// launcher owns) and [`prepare_proxied_home`] (an ask dispatch, whose home it
 /// makes for the occasion), so the two cannot drift into configuring the same
 /// CLI differently.
-async fn write_gemini_settings(
-    config_dir: &Path,
-    default_auth_type: Option<&str>,
-) -> AgentResult<()> {
-    tokio::fs::create_dir_all(config_dir).await.map_err(|e| {
-        AgentError::ConfigurationError(format!("Failed to create config directory: {}", e))
+///
+/// A session's home is an Agent Harbor-managed home: shared by Gemini's
+/// sessions and writable by the agent, while this runs outside the agent's
+/// sandbox. So the file is written through [`crate::managed_home_files`],
+/// which refuses a symbolic link at `~/.gemini`, at the file or anywhere else
+/// below `home`, and then writes nothing: a link an earlier session left there
+/// would otherwise carry this rewrite — the onboarding keys and the selected
+/// auth type — into the file it names (the operator's real Gemini settings,
+/// say), or create that file.
+async fn write_gemini_settings(home: &Path, default_auth_type: Option<&str>) -> AgentResult<()> {
+    crate::managed_home_files::update(home, Path::new(GEMINI_SETTINGS), |current| {
+        let mut settings: serde_json::Value = match current {
+            Some(content) => serde_json::from_slice(content).unwrap_or_else(|e| {
+                warn!("Failed to parse existing settings.json: {e}. Creating new settings.");
+                serde_json::json!({})
+            }),
+            None => serde_json::json!({}),
+        };
+        merge_onboarding_settings(&mut settings, default_auth_type);
+        serde_json::to_vec_pretty(&settings)
+            .map_err(|e| format!("Failed to serialize settings: {e}"))
     })?;
 
-    let settings_path = config_dir.join("settings.json");
+    info!(
+        "Gemini onboarding skip configuration written to {:?}",
+        home.join(GEMINI_SETTINGS)
+    );
+    Ok(())
+}
 
-    let mut settings: serde_json::Value = if settings_path.exists() {
-        let content = tokio::fs::read_to_string(&settings_path).await.map_err(|e| {
-            AgentError::ConfigurationError(format!("Failed to read settings file: {}", e))
-        })?;
-
-        serde_json::from_str(&content).unwrap_or_else(|e| {
-            warn!(
-                "Failed to parse existing settings.json: {}. Creating new settings.",
-                e
-            );
-            serde_json::json!({})
-        })
-    } else {
-        serde_json::json!({})
-    };
-
+/// Merge the onboarding keys — no auto-update or update nag, no IDE nudge, no
+/// tips — into `settings`, and with `default_auth_type` select that auth
+/// method (`security.auth.selectedType`), unless one other than Google
+/// sign-in (`oauth-personal`) is already chosen.
+fn merge_onboarding_settings(settings: &mut serde_json::Value, default_auth_type: Option<&str>) {
     // Define onboarding skip configuration
     let onboarding_settings = serde_json::json!({
         "general": {
@@ -825,7 +841,7 @@ async fn write_gemini_settings(
     });
 
     // Deep merge the settings
-    if let serde_json::Value::Object(ref mut map) = settings {
+    if let serde_json::Value::Object(map) = settings {
         if let serde_json::Value::Object(onboarding_map) = onboarding_settings {
             for (key, value) in onboarding_map {
                 if let Some(serde_json::Value::Object(existing_obj)) = map.get_mut(&key) {
@@ -867,21 +883,6 @@ async fn write_gemini_settings(
             }
         }
     }
-
-    // Write the updated settings back to file
-    let settings_json = serde_json::to_string_pretty(&settings).map_err(|e| {
-        AgentError::ConfigurationError(format!("Failed to serialize settings: {}", e))
-    })?;
-
-    tokio::fs::write(&settings_path, settings_json).await.map_err(|e| {
-        AgentError::ConfigurationError(format!("Failed to write settings file: {}", e))
-    })?;
-
-    info!(
-        "Gemini onboarding skip configuration written to {:?}",
-        settings_path
-    );
-    Ok(())
 }
 
 async fn write_prompt_stdin_file(home_dir: &Path, prompt: &str) -> AgentResult<PathBuf> {
@@ -1088,11 +1089,7 @@ impl AgentExecutor for GeminiAgent {
                         .to_string(),
                 ));
             }
-            install_gemini_compaction_hook(
-                &config.home_dir.join(".gemini"),
-                &compaction.observer_log,
-            )
-            .await?;
+            install_gemini_compaction_hook(&config.home_dir, &compaction.observer_log).await?;
         }
 
         // M4 (`specs/Agent-Notification-Channel.md`, `native-hook`): the
@@ -1121,8 +1118,7 @@ impl AgentExecutor for GeminiAgent {
             );
             match (capability.verified_hook(), using_custom_home) {
                 (Some(_), true) => {
-                    install_gemini_notification_hook(&config.home_dir.join(".gemini"), launch)
-                        .await?;
+                    install_gemini_notification_hook(&config.home_dir, launch).await?;
                     notification_binding_env = launch.binding_environment();
                 }
                 (Some(_), false) => warn!(
@@ -1162,7 +1158,7 @@ impl AgentExecutor for GeminiAgent {
         // README, "Delivery", reason `no-session-private-location`).
         if !config.skill_files.is_empty() {
             if using_custom_home {
-                install_gemini_skills(&config.home_dir.join(".gemini"), &config.skill_files)?;
+                install_gemini_skills(&config.home_dir, &config.skill_files)?;
             } else {
                 warn!(
                     component = "ah-agents",
@@ -1757,7 +1753,7 @@ mod tests {
         )
         .unwrap();
         let log = dir.path().join("c.log");
-        install_gemini_compaction_hook(&config_dir, &log).await.unwrap();
+        install_gemini_compaction_hook(dir.path(), &log).await.unwrap();
         let settings: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(config_dir.join("settings.json")).unwrap(),
         )
@@ -3440,6 +3436,177 @@ mod tests {
 
         let command_str = program_and_args.join(" ");
         assert!(!command_str.contains("--allowed-mcp-server-names"));
+    }
+
+    /// A file outside the managed home that a planted link points at: the
+    /// operator's own Gemini settings, or anything else the link names.
+    #[cfg(unix)]
+    const OUTSIDE_SETTINGS: &str = "{\n  \"theme\": \"the operator's own\"\n}\n";
+
+    /// The names in `dir`, sorted.
+    #[cfg(unix)]
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A Gemini launcher whose binary is never run: these tests only prepare
+    /// launches.
+    #[cfg(unix)]
+    fn never_run_agent() -> GeminiAgent {
+        GeminiAgent {
+            binary_path: "true".to_string(),
+        }
+    }
+
+    /// A launch into the Agent Harbor-managed `home` that writes Gemini's
+    /// settings there: the onboarding keys and, for its API key, the selected
+    /// auth type (`write_gemini_settings`). Nothing is copied from the
+    /// developer's real home.
+    #[cfg(unix)]
+    fn managed_home_launch(home: &Path, work: &Path) -> AgentLaunchConfig {
+        AgentLaunchConfig::new(home)
+            .working_dir(work)
+            .api_key("test-key")
+            .copy_credentials(false)
+    }
+
+    /// A symbolic link planted in an Agent Harbor-managed home carried the
+    /// launcher's `~/.gemini/settings.json` rewrite — the onboarding keys and
+    /// the selected auth type — to whatever the link names. The managed home
+    /// is shared by Gemini's sessions and writable by the agent, so an earlier
+    /// session can leave such a link; the launcher, which runs outside the
+    /// agent's sandbox, then rewrote the file the link names (the operator's
+    /// real settings, say) or created it. A link at `~/.gemini`, and one at
+    /// `~/.gemini/settings.json` to an existing file and to an absent one,
+    /// each refuse the launch, and the link's target is left byte for byte
+    /// (and not created).
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn gemini_refuses_a_link_planted_in_a_managed_home() {
+        // A link at `~/.gemini`, to a directory holding a settings file.
+        {
+            let root = tempfile::tempdir().unwrap();
+            let work = tempfile::tempdir().unwrap();
+            let home = root.path().join("home");
+            let outside = root.path().join("outside");
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(outside.join("settings.json"), OUTSIDE_SETTINGS).unwrap();
+            std::os::unix::fs::symlink(&outside, home.join(".gemini")).unwrap();
+
+            let config = managed_home_launch(&home, work.path());
+            assert!(
+                config.uses_isolated_home(),
+                "the temp home must stand for a managed home"
+            );
+            let result = never_run_agent().prepare_launch(config).await;
+
+            assert_eq!(
+                std::fs::read_to_string(outside.join("settings.json")).unwrap(),
+                OUTSIDE_SETTINGS,
+                "the launch rewrote the file behind the planted ~/.gemini link"
+            );
+            assert_eq!(
+                entries(&outside),
+                ["settings.json"],
+                "the launch created files behind the planted ~/.gemini link"
+            );
+            let error =
+                result.expect_err("a launch through a planted ~/.gemini link must be refused");
+            assert!(
+                error.to_string().contains("symbolic link"),
+                "the refusal must name the link: {error}"
+            );
+        }
+
+        // A link at `~/.gemini/settings.json`, to an existing file and to an
+        // absent one (which the rewrite would have created).
+        for target_exists in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let work = tempfile::tempdir().unwrap();
+            let home = root.path().join("home");
+            let outside = root.path().join("outside");
+            std::fs::create_dir_all(home.join(".gemini")).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            let target = outside.join("settings.json");
+            if target_exists {
+                std::fs::write(&target, OUTSIDE_SETTINGS).unwrap();
+            }
+            std::os::unix::fs::symlink(&target, home.join(".gemini/settings.json")).unwrap();
+
+            let config = managed_home_launch(&home, work.path());
+            assert!(config.uses_isolated_home());
+            let result = never_run_agent().prepare_launch(config).await;
+
+            if target_exists {
+                assert_eq!(
+                    std::fs::read_to_string(&target).unwrap(),
+                    OUTSIDE_SETTINGS,
+                    "the launch rewrote the file a planted settings.json link names"
+                );
+            } else {
+                assert!(
+                    !target.exists(),
+                    "the launch created the file a dangling settings.json link names"
+                );
+            }
+            let error = result.expect_err(
+                "a launch through a planted ~/.gemini/settings.json link must be refused",
+            );
+            assert!(
+                error.to_string().contains("symbolic link"),
+                "the refusal must name the link: {error}"
+            );
+        }
+    }
+
+    /// The same for the skills a launch installs into a managed home: a link
+    /// planted at `~/.gemini/skills` carried each skill's directory and its
+    /// `SKILL.md` — instructions the agent follows — into the directory the
+    /// link names. The launch is refused, and nothing is created there.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn gemini_refuses_a_link_planted_at_the_skills_dir_of_a_managed_home() {
+        let root = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(home.join(".gemini")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("settings.json"), OUTSIDE_SETTINGS).unwrap();
+        std::os::unix::fs::symlink(&outside, home.join(".gemini/skills")).unwrap();
+
+        let skill = SkillConfig {
+            name: "release-notes".to_string(),
+            content: "---\nname: release-notes\ndescription: d\n---\nbody\n".to_string(),
+        };
+        let config = managed_home_launch(&home, work.path()).skill(skill);
+        assert!(config.uses_isolated_home());
+        let result = never_run_agent().prepare_launch(config).await;
+
+        assert_eq!(
+            entries(&outside),
+            ["settings.json"],
+            "the launch installed a skill behind the planted ~/.gemini/skills link"
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.join("settings.json")).unwrap(),
+            OUTSIDE_SETTINGS,
+            "the launch rewrote a file behind the planted ~/.gemini/skills link"
+        );
+        let error =
+            result.expect_err("a launch through a planted ~/.gemini/skills link must be refused");
+        assert!(
+            error.to_string().contains("symbolic link"),
+            "the refusal must name the link: {error}"
+        );
     }
 }
 

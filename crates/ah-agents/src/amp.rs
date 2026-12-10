@@ -53,7 +53,22 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::fs;
 use tokio::process::Child;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
+
+/// Amp's data directory (`$XDG_DATA_HOME/amp`; the launcher points
+/// `XDG_DATA_HOME` at the launch home's `.local/share`), relative to that
+/// home: its `secrets.json` and its threads.
+const AMP_DATA_DIR: &str = ".local/share/amp";
+/// Amp's configuration directory (`$XDG_CONFIG_HOME/amp`; the launcher points
+/// `XDG_CONFIG_HOME` at the launch home's `.config`), relative to that home:
+/// its settings and its user skills.
+const AMP_CONFIG_DIR: &str = ".config/amp";
+
+/// A skill's `SKILL.md`, relative to the launch home:
+/// `$XDG_CONFIG_HOME/amp/skills/<name>/SKILL.md`, where Amp reads user skills.
+fn amp_skill_file(name: &str) -> PathBuf {
+    Path::new(AMP_CONFIG_DIR).join("skills").join(name).join("SKILL.md")
+}
 
 /// The Amp access token a stored Amp account holds: `AMP_API_KEY`, a bare
 /// `api_key` / `apiKey`, or an `apiKey@<server URL>` entry of Amp's own
@@ -108,6 +123,17 @@ fn home_dir() -> Option<PathBuf> {
 /// 2. Copies Amp credentials from the user's system home directory if `copy_credentials` is true
 /// 3. Creates the config directory at `.config/amp` for settings
 ///
+/// `session_home` is an Agent Harbor-managed home (`prepare_launch` calls
+/// this only when [`AgentLaunchConfig::uses_isolated_home`]): it is shared by
+/// the agent's sessions and writable by the agent, while the launcher runs
+/// outside the agent's sandbox with the operator's rights. Both directories
+/// are therefore created through [`crate::managed_home_files::create_dir`],
+/// which refuses a symbolic link, or a file, at `~/.local`, `~/.local/share`,
+/// `~/.local/share/amp`, `~/.config` or `~/.config/amp`. A link an earlier
+/// session planted there carried the credential copy (the operator's
+/// `secrets.json`) and the skill installation to wherever it pointed; the
+/// refusal fails the launch before anything is copied.
+///
 /// # Arguments
 /// * `session_home` - The session's HOME directory
 /// * `copy_credentials` - Whether to copy credentials from the user's system home
@@ -119,26 +145,10 @@ pub async fn prepare_session_amp_home(
     copy_credentials: bool,
 ) -> AgentResult<()> {
     // Create the data directory for secrets and threads
-    let amp_data_dir = session_home.join(".local/share/amp");
-    if !amp_data_dir.exists() {
-        fs::create_dir_all(&amp_data_dir).await.map_err(|e| {
-            AgentError::CredentialCopyFailed(format!(
-                "Failed to create Amp data directory {:?}: {}",
-                amp_data_dir, e
-            ))
-        })?;
-    }
+    create_amp_dir(session_home, AMP_DATA_DIR, "data")?;
 
     // Create the config directory for settings
-    let amp_config_dir = session_home.join(".config/amp");
-    if !amp_config_dir.exists() {
-        fs::create_dir_all(&amp_config_dir).await.map_err(|e| {
-            AgentError::CredentialCopyFailed(format!(
-                "Failed to create Amp config directory {:?}: {}",
-                amp_config_dir, e
-            ))
-        })?;
-    }
+    create_amp_dir(session_home, AMP_CONFIG_DIR, "config")?;
 
     // Copy credentials from system home if requested
     if copy_credentials {
@@ -158,6 +168,20 @@ pub async fn prepare_session_amp_home(
     }
 
     Ok(())
+}
+
+/// Create Amp's directory `relative` in the managed home `session_home`, and
+/// each missing directory on the way, through
+/// [`crate::managed_home_files::create_dir`]: a symbolic link or a file
+/// anywhere below the home is refused, naming it. `what` names the directory
+/// in the error.
+fn create_amp_dir(session_home: &Path, relative: &str, what: &str) -> AgentResult<()> {
+    crate::managed_home_files::create_dir(session_home, Path::new(relative)).map_err(|e| {
+        let path = session_home.join(relative);
+        AgentError::CredentialCopyFailed(format!(
+            "Failed to create Amp {what} directory {path:?}: {e}"
+        ))
+    })
 }
 
 /// Amp Code agent executor
@@ -656,23 +680,43 @@ impl AgentExecutor for AmpAgent {
             }
         }
 
-        // Install skill files
-        for skill in &config.skill_files {
-            let skill_dir = config.home_dir.join(format!(".config/amp/skills/{}", skill.name));
-            std::fs::create_dir_all(&skill_dir).map_err(|e| {
-                AgentError::ConfigCreationFailed(format!(
-                    "Failed to create skill directory {:?}: {}",
-                    skill_dir, e
-                ))
-            })?;
-            let skill_path = skill_dir.join("SKILL.md");
-            std::fs::write(&skill_path, &skill.content).map_err(|e| {
-                AgentError::ConfigCreationFailed(format!(
-                    "Failed to write skill file {:?}: {}",
-                    skill_path, e
-                ))
-            })?;
-            info!("Amp: Installed skill '{}' at {:?}", skill.name, skill_path);
+        // Skills go into the launch home's `$XDG_CONFIG_HOME/amp/skills`,
+        // where Amp reads user skills. A launch that runs in the operator's
+        // own home has no session-private location for them: writing the real
+        // `~/.config/amp/skills` would leave the skill in every later Amp
+        // session Agent Harbor did not launch, so nothing is written and the
+        // omission is logged (Shared-Agent-Configuration README, "Delivery",
+        // reason `no-session-private-location`). A managed home is shared by
+        // the agent's sessions and writable by the agent, so each file goes
+        // through `crate::managed_home_files`: a symbolic link on the way or
+        // at `SKILL.md`, or a skill name that is not a plain path, refuses the
+        // launch instead of carrying the write out of the home.
+        if !config.skill_files.is_empty() {
+            if using_custom_home {
+                for skill in &config.skill_files {
+                    let relative = amp_skill_file(&skill.name);
+                    crate::managed_home_files::write(
+                        &config.home_dir,
+                        &relative,
+                        skill.content.as_bytes(),
+                    )?;
+                    let skill_path = config.home_dir.join(relative);
+                    info!("Amp: Installed skill '{}' at {:?}", skill.name, skill_path);
+                }
+            } else {
+                let skills: Vec<&str> =
+                    config.skill_files.iter().map(|skill| skill.name.as_str()).collect();
+                warn!(
+                    component = "ah-agents",
+                    operation = "skill_install",
+                    agent = "amp",
+                    skills = ?skills,
+                    reason = "no-session-private-location",
+                    "not installing skills: Amp's user skills live in \
+                     $XDG_CONFIG_HOME/amp/skills, which this launch points at the operator's \
+                     real ~/.config/amp"
+                );
+            }
         }
 
         // The operator's arguments after `--`, verbatim. On the interactive
@@ -2473,6 +2517,225 @@ Done!"#;
                 assert_eq!(content, "Hello, 世界! 🌍");
             }
             _ => panic!("Expected Output event"),
+        }
+    }
+
+    // The helpers below serve only the `cfg(unix)` and Linux/macOS tests that
+    // follow, so they are gated the same way their users are.
+
+    /// What a planted link points at: the operator's own Amp settings (or
+    /// any other file the link names).
+    #[cfg(unix)]
+    const OUTSIDE_SETTINGS: &str = "{\n  \"amp.notifications.enabled\": false\n}\n";
+
+    /// The operator's Amp login (`~/.local/share/amp/secrets.json`).
+    #[cfg(unix)]
+    const OPERATORS_SECRETS: &str = "{\"apiKey@https://ampcode.com/\": \"the operator's key\"}";
+
+    /// A skill the operator installed themselves, which a launch must leave
+    /// as it is.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    const OPERATORS_SKILL: &str = "---\nname: amp-launch-skill\ndescription: theirs\n---\n";
+
+    /// The skill a launch installs.
+    #[cfg(unix)]
+    fn amp_skill() -> crate::traits::SkillConfig {
+        crate::traits::SkillConfig {
+            name: "amp-launch-skill".to_string(),
+            content: "---\nname: amp-launch-skill\ndescription: d\n---\nbody\n".to_string(),
+        }
+    }
+
+    /// The names in `dir`, sorted.
+    #[cfg(unix)]
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A symbolic link planted in an Agent Harbor-managed home carried the
+    /// launcher's skill installation to wherever it points. The managed home
+    /// is shared by the agent's sessions and writable by the agent, so an
+    /// earlier session can leave such a link, and the launcher runs outside
+    /// the agent's sandbox. With a link at `~/.config/amp` (to the operator's
+    /// real Amp configuration directory, say) or at `~/.config/amp/skills`,
+    /// the launch's `SKILL.md` landed in the directory the link names. The
+    /// launch is refused, and nothing behind the link is rewritten or
+    /// created.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn amp_refuses_a_link_planted_in_a_managed_home() {
+        for planted in [".config/amp", ".config/amp/skills"] {
+            let root = tempfile::TempDir::new().unwrap();
+            let work = tempfile::TempDir::new().unwrap();
+            let home = root.path().join("home");
+            let outside = root.path().join("outside");
+            let link = home.join(planted);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(outside.join("settings.json"), OUTSIDE_SETTINGS).unwrap();
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+            let mut config = create_test_config(&home, work.path());
+            config.skill_files = vec![amp_skill()];
+            assert!(
+                config.uses_isolated_home(),
+                "the temp home must stand for a managed home"
+            );
+            let result = create_test_agent().prepare_launch(config).await;
+
+            assert_eq!(
+                std::fs::read_to_string(outside.join("settings.json")).unwrap(),
+                OUTSIDE_SETTINGS,
+                "the launch rewrote the file behind the link planted at ~/{planted}"
+            );
+            assert_eq!(
+                entries(&outside),
+                ["settings.json"],
+                "the launch wrote behind the link planted at ~/{planted}"
+            );
+            let error = result.expect_err("a launch through a planted link must be refused");
+            assert!(
+                error.to_string().contains("symbolic link"),
+                "the refusal must name the link planted at ~/{planted}: {error}"
+            );
+        }
+    }
+
+    /// The credential projection into a managed home followed a link planted
+    /// at `~/.local/share/amp`: the operator's Amp `secrets.json`, their API
+    /// key, was copied into whatever directory the link names. The launch is
+    /// refused before anything is copied, and nothing is written behind the
+    /// link.
+    ///
+    /// `HOME` and `_AH_TEST_HOME` name a stand-in for the operator's home,
+    /// which the credential copy reads.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn amp_refuses_a_link_planted_at_the_data_dir_of_a_managed_home() {
+        use crate::test_support::EnvVarGuard;
+
+        let root = tempfile::TempDir::new().unwrap();
+        let work = tempfile::TempDir::new().unwrap();
+        let operator_home = root.path().join("operator-home");
+        std::fs::create_dir_all(operator_home.join(".local/share/amp")).unwrap();
+        std::fs::write(
+            operator_home.join(".local/share/amp/secrets.json"),
+            OPERATORS_SECRETS,
+        )
+        .unwrap();
+        let home = root.path().join("home");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(home.join(".local/share")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("settings.json"), OUTSIDE_SETTINGS).unwrap();
+        std::os::unix::fs::symlink(&outside, home.join(".local/share/amp")).unwrap();
+        let _operator_home_guard = HomeGuard::new(&operator_home);
+        let _api_key_guard = EnvVarGuard::remove("AMP_API_KEY");
+
+        let mut config = create_test_config(&home, work.path());
+        config.copy_credentials = true;
+        assert!(
+            config.uses_isolated_home(),
+            "the temp home must stand for a managed home"
+        );
+        let result = create_test_agent().prepare_launch(config).await;
+
+        assert_eq!(
+            entries(&outside),
+            ["settings.json"],
+            "the operator's Amp secrets were copied behind the link planted at ~/.local/share/amp"
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.join("settings.json")).unwrap(),
+            OUTSIDE_SETTINGS,
+            "the launch rewrote the file behind the link planted at ~/.local/share/amp"
+        );
+        let error = result.expect_err("a launch through a planted data-dir link must be refused");
+        assert!(
+            error.to_string().contains("symbolic link"),
+            "the refusal must name the link: {error}"
+        );
+    }
+
+    /// A host-home launch (`--home-isolation host`) runs in the operator's
+    /// own home, and Amp reads user skills from `$XDG_CONFIG_HOME/amp/skills`,
+    /// which the launcher points at that home's `.config`: the operator's
+    /// real `~/.config/amp/skills`. The launcher used to install the launch's
+    /// skills there: they outlived the session, loaded in every later Amp
+    /// session on the host, and overwrote the operator's own skill of the
+    /// same name. Nothing is written into the operator's home now (the
+    /// omission is logged with reason `no-session-private-location`), and the
+    /// launch is otherwise the same.
+    ///
+    /// `_AH_TEST_HOME` stands in for the passwd home (what
+    /// `build_agent_config` passes for `--home-isolation host`), and `HOME` is
+    /// redirected elsewhere, as a sandbox wrapper or a test does.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn amp_host_home_launch_installs_no_skill_in_the_operators_home() {
+        use crate::test_support::EnvVarGuard;
+
+        for existing in [Some(OPERATORS_SKILL), None] {
+            let real_home = tempfile::TempDir::new().unwrap();
+            let redirected_home = tempfile::TempDir::new().unwrap();
+            let work = tempfile::TempDir::new().unwrap();
+            let _home_guard = EnvVarGuard::set("HOME", redirected_home.path());
+            let _test_home_guard = EnvVarGuard::set("_AH_TEST_HOME", real_home.path());
+            let launch_home = ah_core::resolve_real_user_home().expect("real home");
+            assert_eq!(
+                launch_home,
+                real_home.path(),
+                "the stand-in must be in effect"
+            );
+            let skill = amp_skill();
+            let skill_file =
+                real_home.path().join(".config/amp/skills").join(&skill.name).join("SKILL.md");
+            if let Some(text) = existing {
+                std::fs::create_dir_all(skill_file.parent().unwrap()).unwrap();
+                std::fs::write(&skill_file, text).unwrap();
+            }
+
+            let mut config = create_test_config(&launch_home, work.path());
+            config.skill_files = vec![skill];
+            assert!(
+                !config.uses_isolated_home(),
+                "the stand-in must count as the operator's own home"
+            );
+            let cmd = create_test_agent().prepare_launch(config).await.unwrap();
+
+            match existing {
+                Some(text) => assert_eq!(
+                    std::fs::read_to_string(&skill_file).unwrap(),
+                    text,
+                    "a host-home launch overwrote the operator's own Amp skill"
+                ),
+                None => assert!(
+                    entries(real_home.path()).is_empty(),
+                    "a host-home launch installed a skill in the operator's ~/.config/amp"
+                ),
+            }
+            assert!(
+                entries(redirected_home.path()).is_empty(),
+                "a host-home launch wrote into the caller's HOME"
+            );
+            let xdg_config_home = cmd
+                .as_std()
+                .get_envs()
+                .find(|(key, _)| *key == "XDG_CONFIG_HOME")
+                .and_then(|(_, value)| value.map(PathBuf::from));
+            assert_eq!(
+                xdg_config_home.as_deref(),
+                Some(launch_home.join(".config").as_path()),
+                "the launch must still run Amp on the operator's own configuration"
+            );
         }
     }
 }

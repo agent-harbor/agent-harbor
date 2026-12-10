@@ -354,6 +354,21 @@ fn snapshot_command_argv(snapshot_cmd: &str) -> AgentResult<(String, Vec<String>
 ///
 /// This is used by `AcpAgent` when launching `opencode-local acp`.
 ///
+/// `session_home` must be an Agent Harbor-managed home
+/// ([`AgentLaunchConfig::uses_isolated_home`]). A host-home launch runs
+/// OpenCode in the operator's own home, on their own data, configuration and
+/// login, and its callers (`OpenCode::prepare_launch`, `AcpAgent`) leave that
+/// home as it is.
+///
+/// A managed home is shared by the agent's sessions and writable by the agent,
+/// while this runs outside the agent's sandbox, so the data directory is
+/// created with [`crate::managed_home_files::create_dir`]: a symbolic link (or
+/// a file) anywhere on the way, at `~/.local` or at `~/.local/share/opencode`
+/// say, is refused before anything is written. Such a link used to carry the
+/// directory, and the operator's login copied into it, wherever it pointed.
+/// The copies go through [`crate::credentials::copy_files`], which refuses a
+/// link at the file.
+///
 /// # Arguments
 /// * `session_home` - The session's HOME directory (e.g., `~/.agent-harbor/agents/opencode/`)
 /// * `copy_credentials` - Whether to copy credentials from the user's system home
@@ -364,17 +379,18 @@ pub async fn prepare_session_opencode_home(
     session_home: &Path,
     copy_credentials: bool,
 ) -> AgentResult<()> {
-    let opencode_data_dir = session_home.join(ah_core::agent_paths::opencode_data_dir_relative());
+    let data_dir_relative = ah_core::agent_paths::opencode_data_dir_relative();
+    let opencode_data_dir = session_home.join(&data_dir_relative);
 
-    // Create the data directory if it doesn't exist
-    if !opencode_data_dir.exists() {
-        fs::create_dir_all(&opencode_data_dir).await.map_err(|e| {
-            AgentError::CredentialCopyFailed(format!(
-                "Failed to create OpenCode data directory {:?}: {}",
-                opencode_data_dir, e
-            ))
-        })?;
-    }
+    // Create the data directory if it doesn't exist. Every directory on the
+    // way is checked even when it exists: `Path::exists` and `create_dir_all`
+    // follow links, which is how a planted link carried the writes elsewhere.
+    crate::managed_home_files::create_dir(session_home, &data_dir_relative).map_err(|e| {
+        AgentError::CredentialCopyFailed(format!(
+            "Failed to create OpenCode data directory {:?}: {}",
+            opencode_data_dir, e
+        ))
+    })?;
 
     // Copy credentials from system home if requested.
     // Always copy fresh credentials to ensure we have the latest tokens (they may have been
@@ -1865,5 +1881,87 @@ mod tests {
         let auth_json = "not valid json";
         let result = OpenCode::extract_api_key_from_auth(auth_json);
         assert!(result.is_err());
+    }
+
+    /// The operator's OpenCode login, in the stand-in for their real home.
+    #[cfg(unix)]
+    const OPERATORS_AUTH: &str = r#"{"openai":{"type":"api","key":"the operator's key"}}"#;
+
+    /// A file outside the managed home that a planted link points at.
+    #[cfg(unix)]
+    const OUTSIDE_FILE: &str = "the operator's own\n";
+
+    /// The names in `dir`, sorted.
+    #[cfg(unix)]
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A link planted in an Agent Harbor-managed home at `~/.local`, or at
+    /// OpenCode's data directory `~/.local/share/opencode`, carried the
+    /// launcher's writes to the directory it names: the data directory was
+    /// created behind a `~/.local` link, and the operator's OpenCode login
+    /// (`auth.json`) was copied behind either. The managed home is shared by
+    /// the agent's sessions and writable by the agent, so an earlier session
+    /// can leave such a link; the launcher, which runs outside the agent's
+    /// sandbox, then wrote wherever it pointed. The launch is refused, and
+    /// nothing is written behind the link.
+    ///
+    /// `_AH_TEST_HOME` stands in for the operator's real home, which the
+    /// credential copy reads.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn opencode_refuses_a_link_planted_in_a_managed_home() {
+        use crate::test_support::EnvVarGuard;
+
+        for link_at in [".local", ".local/share/opencode"] {
+            let root = TempDir::new().unwrap();
+            let work = TempDir::new().unwrap();
+            let real_home = root.path().join("real-home");
+            let home = root.path().join("home");
+            let outside = root.path().join("outside");
+            let real_data = real_home.join(ah_core::agent_paths::opencode_data_dir_relative());
+            std::fs::create_dir_all(&real_data).unwrap();
+            std::fs::write(real_data.join("auth.json"), OPERATORS_AUTH).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(outside.join("kept.txt"), OUTSIDE_FILE).unwrap();
+            let link = home.join(link_at);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            let _test_home = EnvVarGuard::set("_AH_TEST_HOME", &real_home);
+
+            let mut config = test_config(&home, work.path());
+            config.copy_credentials = true;
+            assert!(
+                config.uses_isolated_home(),
+                "the temp home must stand for a managed home"
+            );
+            let agent = OpenCode {
+                binary_path: "true".to_string(),
+            };
+            let result = agent.prepare_launch(config).await;
+
+            assert_eq!(
+                entries(&outside),
+                ["kept.txt"],
+                "the launch wrote behind a link planted at ~/{link_at}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(outside.join("kept.txt")).unwrap(),
+                OUTSIDE_FILE,
+                "the launch rewrote a file behind a link planted at ~/{link_at}"
+            );
+            let error = result.expect_err("a launch through a planted link must be refused");
+            assert!(
+                error.to_string().contains("symbolic link"),
+                "the refusal of a link at ~/{link_at} must name it: {error}"
+            );
+        }
     }
 }

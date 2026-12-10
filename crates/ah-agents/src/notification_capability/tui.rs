@@ -179,7 +179,7 @@ pub async fn install_turn_hooks(
                 json!(HOOK_TIMEOUT_SECS * 1000),
             );
             overlay["hooksConfig"] = json!({ "enabled": true });
-            merge_json_file(&home_dir.join(".gemini/settings.json"), &overlay).await?;
+            merge_json_file(home_dir, ".gemini/settings.json", &overlay).await?;
             if let Ok(socket) = std::env::var(RECORDER_SOCKET_ENV) {
                 environment.push((GEMINI_RECORDER_SOCKET_ENV.to_string(), socket));
             }
@@ -193,7 +193,7 @@ pub async fn install_turn_hooks(
                 ],
                 json!(HOOK_TIMEOUT_SECS),
             );
-            merge_json_file(&home_dir.join(".qwen/settings.json"), &overlay).await?;
+            merge_json_file(home_dir, ".qwen/settings.json", &overlay).await?;
         }
         TurnHookFormat::Goose => {
             let overlay = claude_style(
@@ -201,7 +201,8 @@ pub async fn install_turn_hooks(
                 json!(HOOK_TIMEOUT_SECS),
             );
             write_json_file(
-                &home_dir.join(format!(".agents/plugins/{HOOK_NAME}/hooks/hooks.json")),
+                home_dir,
+                &format!(".agents/plugins/{HOOK_NAME}/hooks/hooks.json"),
                 &overlay,
             )
             .await?;
@@ -216,16 +217,13 @@ pub async fn install_turn_hooks(
                 ],
                 json!(HOOK_TIMEOUT_SECS),
             );
-            write_json_file(
-                &home_dir.join(format!(".grok/hooks/{HOOK_NAME}.json")),
-                &overlay,
-            )
-            .await?;
+            write_json_file(home_dir, &format!(".grok/hooks/{HOOK_NAME}.json"), &overlay).await?;
         }
         TurnHookFormat::Copilot => {
             let hook = |command: &str| json!([{ "type": "command", "bash": command, "timeoutSec": HOOK_TIMEOUT_SECS }]);
             write_json_file(
-                &home_dir.join(format!(".copilot/hooks/{HOOK_NAME}.json")),
+                home_dir,
+                &format!(".copilot/hooks/{HOOK_NAME}.json"),
                 &json!({
                     "version": 1,
                     "hooks": { "userPromptSubmitted": hook(&start), "agentStop": hook(&end) },
@@ -235,7 +233,8 @@ pub async fn install_turn_hooks(
         }
         TurnHookFormat::Cursor => {
             merge_json_file(
-                &home_dir.join(".cursor/hooks.json"),
+                home_dir,
+                ".cursor/hooks.json",
                 &json!({
                     "version": 1,
                     "hooks": {
@@ -249,7 +248,8 @@ pub async fn install_turn_hooks(
         TurnHookFormat::AntiGravity => {
             let hook = |command: &str| json!([{ "type": "command", "command": command, "timeout": HOOK_TIMEOUT_SECS }]);
             merge_json_file(
-                &home_dir.join(".gemini/config/hooks.json"),
+                home_dir,
+                ".gemini/config/hooks.json",
                 &json!({
                     HOOK_NAME: { "enabled": true, "PreInvocation": hook(&start), "Stop": hook(&end) },
                 }),
@@ -257,8 +257,8 @@ pub async fn install_turn_hooks(
             .await?;
         }
         TurnHookFormat::OpenCode => {
-            let path = home_dir.join(format!(".config/opencode/plugin/{HOOK_NAME}.js"));
-            write_text_file(&path, &opencode_plugin(launch)?).await?;
+            let path = format!(".config/opencode/plugin/{HOOK_NAME}.js");
+            write_text_file(home_dir, &path, &opencode_plugin(launch)?).await?;
         }
     }
     Ok(environment)
@@ -347,51 +347,59 @@ export default plugin
     ))
 }
 
-async fn read_json(path: &Path) -> AgentResult<Value> {
-    match tokio::fs::read_to_string(path).await {
-        Ok(content) if content.trim().is_empty() => Ok(json!({})),
-        Ok(content) => serde_json::from_str(&content).map_err(|error| {
-            AgentError::ConfigurationError(format!(
+/// The JSON object `current` holds (an absent or empty file reads as `{}`),
+/// or why the hooks cannot be merged into it.
+fn parse_json(path: &Path, current: Option<&[u8]>) -> Result<Value, String> {
+    match current {
+        None => Ok(json!({})),
+        Some(content) if content.trim_ascii().is_empty() => Ok(json!({})),
+        Some(content) => serde_json::from_slice(content).map_err(|error| {
+            format!(
                 "{} is not valid JSON, so the turn-boundary hooks cannot be merged into it: \
                  {error}",
                 path.display()
-            ))
+            )
         }),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
-        Err(error) => Err(AgentError::ConfigurationError(format!(
-            "Failed to read {}: {error}",
-            path.display()
-        ))),
     }
 }
 
-/// Merge `overlay` into the JSON file at `path`, appending to hook arrays
-/// without duplicating an entry already there.
-async fn merge_json_file(path: &Path, overlay: &Value) -> AgentResult<()> {
-    let mut settings = read_json(path).await?;
-    crate::agent_compaction::launch::merge_settings(&mut settings, overlay);
-    write_json_file(path, &settings).await
-}
-
-async fn write_json_file(path: &Path, value: &Value) -> AgentResult<()> {
-    let text = serde_json::to_string_pretty(value).map_err(|error| {
-        AgentError::ConfigurationError(format!("Failed to serialize {}: {error}", path.display()))
-    })?;
-    write_text_file(path, &text).await
-}
-
-async fn write_text_file(path: &Path, text: &str) -> AgentResult<()> {
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await.map_err(|error| {
-            AgentError::ConfigCreationFailed(format!(
-                "Failed to create {}: {error}",
-                parent.display()
-            ))
-        })?;
-    }
-    tokio::fs::write(path, text).await.map_err(|error| {
-        AgentError::ConfigCreationFailed(format!("Failed to write {}: {error}", path.display()))
+/// Merge `overlay` into the JSON file `relative` under `home_dir`, appending
+/// to hook arrays without duplicating an entry already there.
+///
+/// Every file here is written through [`crate::managed_home_files`], which
+/// refuses a symbolic link on the way or at the file: the managed home is the
+/// agent's to write, and a link it left there would otherwise carry this
+/// unsandboxed write — and the hook it installs — into the file the link
+/// names, such as the operator's own agent settings.
+async fn merge_json_file(home_dir: &Path, relative: &str, overlay: &Value) -> AgentResult<()> {
+    let path = home_dir.join(relative);
+    crate::managed_home_files::update(home_dir, Path::new(relative), |current| {
+        let mut settings = parse_json(&path, current)?;
+        crate::agent_compaction::launch::merge_settings(&mut settings, overlay);
+        serde_json::to_vec_pretty(&settings)
+            .map_err(|error| format!("Failed to serialize {}: {error}", path.display()))
     })
+    .map_err(|error| match error {
+        crate::managed_home_files::HomeFileError::Contents { problem, .. } => {
+            AgentError::ConfigurationError(problem)
+        }
+        other => other.into(),
+    })
+}
+
+async fn write_json_file(home_dir: &Path, relative: &str, value: &Value) -> AgentResult<()> {
+    let text = serde_json::to_string_pretty(value).map_err(|error| {
+        AgentError::ConfigurationError(format!(
+            "Failed to serialize {}: {error}",
+            home_dir.join(relative).display()
+        ))
+    })?;
+    write_text_file(home_dir, relative, &text).await
+}
+
+async fn write_text_file(home_dir: &Path, relative: &str, text: &str) -> AgentResult<()> {
+    crate::managed_home_files::write(home_dir, Path::new(relative), text.as_bytes())
+        .map_err(AgentError::from)
 }
 
 #[cfg(test)]
@@ -612,5 +620,84 @@ mod tests {
             plugin.contains("child.once(\"exit\", resolve)") && plugin.contains("pending.then"),
             "each report waits for the previous one: {plugin}"
         );
+    }
+
+    /// The managed home is the agent's to write, so a symbolic link it left
+    /// there — at the hook file (to a file that exists, or to one that does
+    /// not) or at the first directory on the way — must not carry the
+    /// launcher's write, and the hook command it installs, anywhere else: the
+    /// install is refused, the file the link names is left byte for byte, and
+    /// nothing is created beside it.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn hooks_are_never_written_through_a_link_planted_in_the_managed_home() {
+        const OUTSIDE: &str = "{\"theme\": \"the operator's own\"}\n";
+        let cases = [
+            (TurnHookFormat::Gemini, ".gemini/settings.json"),
+            (TurnHookFormat::Qwen, ".qwen/settings.json"),
+            (
+                TurnHookFormat::Goose,
+                ".agents/plugins/agent-harbor-turns/hooks/hooks.json",
+            ),
+            (TurnHookFormat::Grok, ".grok/hooks/agent-harbor-turns.json"),
+            (
+                TurnHookFormat::Copilot,
+                ".copilot/hooks/agent-harbor-turns.json",
+            ),
+            (TurnHookFormat::Cursor, ".cursor/hooks.json"),
+            (TurnHookFormat::AntiGravity, ".gemini/config/hooks.json"),
+            (
+                TurnHookFormat::OpenCode,
+                ".config/opencode/plugin/agent-harbor-turns.js",
+            ),
+        ];
+        for (format, relative) in cases {
+            let relative = Path::new(relative);
+            let file_name = relative.file_name().expect("a file name");
+            for planted in ["at the file", "at a missing file", "at the first directory"] {
+                let root = tempfile::tempdir().expect("root");
+                let home = root.path().join("home");
+                let outside = root.path().join("outside");
+                std::fs::create_dir_all(&outside).unwrap();
+                std::fs::write(outside.join(file_name), OUTSIDE).unwrap();
+                if planted == "at the first directory" {
+                    std::fs::create_dir_all(&home).unwrap();
+                    let first = relative.components().next().expect("a component");
+                    std::os::unix::fs::symlink(&outside, home.join(first)).unwrap();
+                } else {
+                    let at = home.join(relative);
+                    std::fs::create_dir_all(at.parent().expect("a parent")).unwrap();
+                    let target = if planted == "at the file" {
+                        outside.join(file_name)
+                    } else {
+                        outside.join("absent")
+                    };
+                    std::os::unix::fs::symlink(target, at).unwrap();
+                }
+
+                let error = install_turn_hooks(&launch(format), &home)
+                    .await
+                    .expect_err("a planted link must be refused");
+                assert!(
+                    error.to_string().contains("is a symbolic link"),
+                    "{format:?}, link {planted}: {error}"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(outside.join(file_name)).unwrap(),
+                    OUTSIDE,
+                    "{format:?}, link {planted}: the file behind the link is untouched"
+                );
+                let beside: Vec<_> = std::fs::read_dir(&outside)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect();
+                assert_eq!(
+                    beside,
+                    [file_name],
+                    "{format:?}, link {planted}: nothing is created behind the link"
+                );
+            }
+        }
     }
 }

@@ -327,6 +327,18 @@ impl MuseAgent {
     /// hash in `settings.json`). Both are idempotent and rewrite the cached
     /// copy when the bundle changed, so every launch reinstalls the bundle
     /// with its own snapshot command.
+    ///
+    /// The bundle lies in Agent Harbor's managed home, which the Muse
+    /// sessions before this one could write while this launcher runs outside
+    /// their sandbox: a symbolic link one of them left at `~/.ah`, anywhere
+    /// on the way to the bundle or at one of its files used to get the file
+    /// written wherever the link points (a shell profile, say). Each file is
+    /// written through [`crate::managed_home_files::write`], which refuses
+    /// such a link and replaces the file by a rename, never through it. A new
+    /// file gets mode `0600`. The hook script needs no executable bit (it
+    /// never had one): the manifest runs it as `sh hooks/post-tool-use.sh`.
+    /// And it holds the launch's snapshot settings, which nobody else needs
+    /// to read.
     async fn install_snapshot_plugin(
         &self,
         config: &AgentLaunchConfig,
@@ -341,13 +353,12 @@ impl MuseAgent {
             ),
         ] {
             let path = bundle.join(relative);
-            let written = async {
-                if let Some(parent) = path.parent() {
-                    tokio::fs::create_dir_all(parent).await?;
-                }
-                tokio::fs::write(&path, content).await
-            };
-            written.await.map_err(|e| {
+            crate::managed_home_files::write(
+                &config.home_dir,
+                &Path::new(SNAPSHOT_PLUGIN_BUNDLE).join(relative),
+                content.as_bytes(),
+            )
+            .map_err(|e| {
                 AgentError::ConfigCreationFailed(format!(
                     "Failed to write the Muse snapshot plugin file {path:?}: {e}"
                 ))
@@ -449,24 +460,26 @@ impl MuseAgent {
     /// Write [`SEED_SETTINGS_JSON`] into an isolated home's config root unless
     /// a `settings.json` is already there (a prepared or imported home keeps
     /// its own). The caller's own home is never written to.
+    ///
+    /// The isolated home is Agent Harbor's managed home, which the Muse
+    /// sessions before this one could write while this launcher runs outside
+    /// their sandbox. A symbolic link one of them left at `~/.config/muse`, or
+    /// at `settings.json` itself, used to get the seed created wherever it
+    /// points (an existence check follows a link and finds a dangling one
+    /// absent). [`crate::managed_home_files::write_if_absent`] creates the file
+    /// exclusively below the home, keeps a regular file already there, and
+    /// refuses a link at its name or on the way.
     async fn seed_settings(config: &AgentLaunchConfig) -> AgentResult<()> {
         if !config.uses_isolated_home() {
             debug!("Muse launch uses the caller's own home; settings.json is left alone");
             return Ok(());
         }
-        let root = Self::config_root(&config.home_dir);
-        let settings = root.join("settings.json");
-        if tokio::fs::try_exists(&settings).await.unwrap_or(false) {
-            return Ok(());
-        }
-        tokio::fs::create_dir_all(&root).await.map_err(|e| {
-            AgentError::ConfigCreationFailed(format!(
-                "Failed to create Muse config root {root:?}: {e}"
-            ))
-        })?;
-        tokio::fs::write(&settings, SEED_SETTINGS_JSON).await.map_err(|e| {
-            AgentError::ConfigCreationFailed(format!("Failed to write {settings:?}: {e}"))
-        })
+        crate::managed_home_files::write_if_absent(
+            &config.home_dir,
+            &Path::new(CONFIG_ROOT).join("settings.json"),
+            SEED_SETTINGS_JSON.as_bytes(),
+        )?;
+        Ok(())
     }
 
     /// The `META_API_KEY` this launch hands Muse: a configured key, else (for
@@ -2814,5 +2827,90 @@ done
             !through(&[secret.as_os_str()]).status.success(),
             "the wrapped binary cannot read under the denied directory",
         );
+    }
+
+    /// A launch into an Agent Harbor-managed home writes `settings.json` and
+    /// the snapshot plugin's bundle into it. The managed home is shared by
+    /// the agent's sessions and writable by the agent, so an earlier session
+    /// can leave a symbolic link there, and the launcher, which runs outside
+    /// the agent's sandbox, wrote wherever the link pointed: the seed
+    /// settings into a directory of the operator's (a link at
+    /// `~/.config/muse`) or into the file a dangling link at `settings.json`
+    /// names, the plugin bundle into a directory of theirs (a link at
+    /// `~/.ah`), and the hook script over a file of theirs (a link at the
+    /// script). The launch is refused, and the link's target is left byte
+    /// for byte as it was (and not created).
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn muse_refuses_a_link_planted_in_a_managed_home() {
+        // A file of the operator's, beside what the planted links name.
+        const OUTSIDE: &str = "# the operator's own shell profile\n";
+
+        fn entries(dir: &Path) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        }
+
+        // Where the link is planted (below the managed home), the name in the
+        // outside directory it points at (`None`: the directory itself), and
+        // whether the launch takes snapshots, which writes the plugin bundle.
+        for (planted, name, snapshots) in [
+            (".config/muse", None, false),
+            (".config/muse/settings.json", Some("absent.json"), false),
+            (".ah", None, true),
+            (
+                ".ah/muse-plugins/ah-snapshot/hooks/post-tool-use.sh",
+                Some("profile.sh"),
+                true,
+            ),
+        ] {
+            let root = TempDir::new().unwrap();
+            let home = root.path().join("home");
+            let work = root.path().join("ws");
+            let outside = root.path().join("outside");
+            std::fs::create_dir_all(&work).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(outside.join("profile.sh"), OUTSIDE).unwrap();
+            let target = match name {
+                Some(name) => outside.join(name),
+                None => outside.clone(),
+            };
+            let link = home.join(planted);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+
+            let mut config = base_config(&home, &work).prompt("Invented prompt");
+            if snapshots {
+                config = config.snapshot_cmd("ah agent fs snapshot");
+            }
+            assert!(
+                config.uses_isolated_home(),
+                "the temp home must stand for a managed home"
+            );
+            let result = MuseAgent::with_binary("/nonexistent/invented-muse")
+                .prepare_launch(config)
+                .await;
+
+            assert_eq!(
+                entries(&outside),
+                ["profile.sh"],
+                "the launch created files behind a link planted at ~/{planted}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(outside.join("profile.sh")).unwrap(),
+                OUTSIDE,
+                "the launch rewrote the file a link planted at ~/{planted} names"
+            );
+            let error = result.expect_err("a launch through a planted link must be refused");
+            assert!(
+                error.to_string().contains("symbolic link"),
+                "the refusal of the link at ~/{planted} must name it: {error}"
+            );
+        }
     }
 }

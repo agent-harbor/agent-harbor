@@ -22,6 +22,17 @@ use tracing::{debug, info, warn};
 
 const AH_CLAUDE_CREDENTIALS_JSON_FILE_ENV: &str = "AH_CLAUDE_CREDENTIALS_JSON_FILE";
 
+/// Claude Code's user configuration directory, relative to its home.
+const CLAUDE_DIR: &str = ".claude";
+/// Claude Code's global configuration file (onboarding state, trusted
+/// projects, approved API keys), relative to its home.
+const CLAUDE_JSON: &str = ".claude.json";
+/// Claude Code's user settings file, relative to its home.
+const CLAUDE_SETTINGS: &str = ".claude/settings.json";
+/// Where Claude Code reads user skills (`<name>/SKILL.md`), relative to its
+/// home.
+const CLAUDE_SKILLS_DIR: &str = ".claude/skills";
+
 /// The Keychain item the Claude desktop app stores its OAuth login in. It is
 /// matched by service alone, as `security find-generic-password -s` does.
 #[cfg(target_os = "macos")]
@@ -238,6 +249,10 @@ fn launch_env_value(config: &AgentLaunchConfig, key: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+// Its one caller left is `materialize_macos_keychain_credentials`, compiled
+// for macOS tests alone; the managed home's `.claude.json` is written by
+// `write_claude_json`, which refuses a planted link instead of following it.
+#[cfg(all(target_os = "macos", test))]
 async fn write_owner_only_file(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -267,6 +282,54 @@ async fn write_owner_only_file(path: &Path, contents: impl AsRef<[u8]>) -> std::
         tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await?;
     }
 
+    Ok(())
+}
+
+/// Replace the managed home's `.claude.json` with `contents`, owner-only.
+///
+/// The file holds the launch's API key approval (`customApiKeyResponses`),
+/// so on unix it is left with mode `0600`, as it always was, whatever bits
+/// the file it replaces had. It is written through
+/// `crate::managed_home_files`: the managed home is shared by the agent's
+/// sessions and writable by the agent, while the launcher runs outside the
+/// agent's sandbox, and a symbolic link an earlier session left at
+/// `~/.claude.json` used to make this write (and the `chmod` before it) land
+/// on whatever file the link names, such as the operator's own
+/// `~/.claude.json` or a shell profile. Such a link is refused, and nothing
+/// is written behind it.
+fn write_claude_json(
+    home: &Path,
+    contents: &[u8],
+) -> Result<(), crate::managed_home_files::HomeFileError> {
+    crate::managed_home_files::write_with_mode(home, Path::new(CLAUDE_JSON), contents, 0o600)
+}
+
+/// Install `skills` in the managed `home`, each as
+/// `~/.claude/skills/<name>/SKILL.md`, where Claude Code reads user skills.
+///
+/// The home is shared by the agent's sessions and writable by the agent,
+/// while the launcher runs outside the agent's sandbox, so each file is
+/// written through `crate::managed_home_files`: a symbolic link on the way
+/// (`~/.claude`, `~/.claude/skills`, the skill's directory) or at the file is
+/// refused rather than followed, and so is a name that is not a plain
+/// relative path (`../x`, which used to put the file outside the skills
+/// directory, or `/x`). A refusal fails the launch, as a failed write did.
+fn install_claude_skills(home: &Path, skills: &[crate::traits::SkillConfig]) -> AgentResult<()> {
+    for skill in skills {
+        let relative = Path::new(CLAUDE_SKILLS_DIR).join(&skill.name).join("SKILL.md");
+        let skill_path = home.join(&relative);
+        crate::managed_home_files::write(home, &relative, skill.content.as_bytes()).map_err(
+            |e| {
+                AgentError::ConfigCreationFailed(format!(
+                    "Failed to write skill file {skill_path:?}: {e}"
+                ))
+            },
+        )?;
+        info!(
+            "Claude Code: Installed skill '{}' at {:?}",
+            skill.name, skill_path
+        );
+    }
     Ok(())
 }
 
@@ -383,6 +446,13 @@ async fn projected_claude_auth_token(config: &AgentLaunchConfig) -> AgentResult<
 /// This is used by both `ClaudeAgent` (for native Claude Code CLI) and `AcpAgent` (when launching
 /// `claude-code-acp`).
 ///
+/// Only an Agent Harbor-managed home is written. It is shared by the agent's sessions and
+/// writable by the agent, while the launcher runs outside the agent's sandbox, so `.claude` is
+/// created through `crate::managed_home_files`: a symbolic link an earlier session left there is
+/// an error, not followed. A host home (the caller's own, `AgentLaunchConfig::uses_isolated_home`
+/// false) is the operator's and is left as it is; Claude Code creates its `~/.claude` itself.
+/// `ClaudeAgent` calls this for a managed home only, `AcpAgent` for either.
+///
 /// # Arguments
 /// * `session_home` - The session's HOME directory (e.g., `~/.agent-harbor/agents/claude/`)
 /// * `copy_credentials` - Whether to copy credentials from the user's system home
@@ -393,17 +463,19 @@ pub async fn prepare_session_claude_home(
     session_home: &Path,
     copy_credentials: bool,
 ) -> AgentResult<()> {
-    let claude_dir = session_home.join(".claude");
-
-    // Create the .claude directory if it doesn't exist
-    if !claude_dir.exists() {
-        fs::create_dir_all(&claude_dir).await.map_err(|e| {
-            AgentError::CredentialCopyFailed(format!(
-                "Failed to create .claude directory {:?}: {}",
-                claude_dir, e
-            ))
-        })?;
+    if ah_core::is_callers_own_home(session_home) {
+        debug!(
+            home = %session_home.display(),
+            "Host-home Claude launch: leaving the operator's ~/.claude as it is"
+        );
+        return Ok(());
     }
+
+    // Create the .claude directory if it doesn't exist (a link there is
+    // refused, not followed).
+    crate::managed_home_files::create_dir(session_home, Path::new(CLAUDE_DIR)).map_err(|e| {
+        AgentError::CredentialCopyFailed(format!("Failed to create .claude directory: {e}"))
+    })?;
 
     // The agent's HOME is credential-isolated from the developer's interactive
     // login. Earlier versions symlinked (or copied) the developer's
@@ -699,6 +771,14 @@ impl ClaudeAgent {
     /// Set up Claude Code configuration to skip onboarding screens
     /// This creates a comprehensive .claude.json configuration file based on
     /// scripts/manual-test-agent-start.py _create_claude_config function
+    ///
+    /// Only an Agent Harbor-managed home gets here (`prepare_launch` calls
+    /// this for an isolated launch alone). That home is shared by the agent's
+    /// sessions and writable by the agent, while this launcher runs outside
+    /// the agent's sandbox, so `~/.claude` and `~/.claude.json` are written
+    /// through `crate::managed_home_files` (`write_claude_json`): a symbolic
+    /// link an earlier session left at either refuses the launch instead of
+    /// carrying the write wherever it points.
     async fn setup_onboarding_skip(
         &self,
         home_dir: &Path,
@@ -710,10 +790,9 @@ impl ClaudeAgent {
 
         debug!("Setting up Claude onboarding skip configuration");
 
-        // Create .claude directory
-        let claude_dir = home_dir.join(".claude");
-        tokio::fs::create_dir_all(&claude_dir).await.map_err(|e| {
-            AgentError::ConfigCreationFailed(format!("Failed to create .claude directory: {}", e))
+        // Create .claude directory (a link there is refused, not followed)
+        crate::managed_home_files::create_dir(home_dir, Path::new(CLAUDE_DIR)).map_err(|e| {
+            AgentError::ConfigCreationFailed(format!("Failed to create .claude directory: {e}"))
         })?;
 
         // Get current timestamp in ISO 8601 format with microseconds
@@ -814,14 +893,15 @@ impl ClaudeAgent {
             "fullscreenDownsellSeenCount": 5
         });
 
-        // Write .claude.json configuration file
-        let config_path = home_dir.join(".claude.json");
+        // Write .claude.json configuration file: owner-only, and refusing a
+        // link planted at it (`write_claude_json`)
+        let config_path = home_dir.join(CLAUDE_JSON);
         let config_json = serde_json::to_string_pretty(&config).map_err(|e| {
             AgentError::ConfigCreationFailed(format!("Failed to serialize config: {}", e))
         })?;
 
-        write_owner_only_file(&config_path, config_json).await.map_err(|e| {
-            AgentError::ConfigCreationFailed(format!("Failed to write .claude.json: {}", e))
+        write_claude_json(home_dir, config_json.as_bytes()).map_err(|e| {
+            AgentError::ConfigCreationFailed(format!("Failed to write .claude.json: {e}"))
         })?;
 
         debug!("Created Claude configuration at {:?}", config_path);
@@ -1086,18 +1166,21 @@ impl AgentExecutor for ClaudeAgent {
                         e
                     ))
                 })?;
-                let claude_dir = config.home_dir.join(".claude");
-                tokio::fs::create_dir_all(&claude_dir).await.map_err(|e| {
+                // The managed home is shared by the agent's sessions and
+                // writable by the agent, and this launcher runs outside the
+                // agent's sandbox: a link an earlier session left at
+                // `~/.claude` or at the settings file would carry these hooks
+                // wherever it points (the operator's own settings, where they
+                // would fire in every later Claude Code session on the host).
+                // The write refuses such a link (`crate::managed_home_files`).
+                crate::managed_home_files::write(
+                    &config.home_dir,
+                    Path::new(CLAUDE_SETTINGS),
+                    settings_json.as_bytes(),
+                )
+                .map_err(|e| {
                     AgentError::ConfigCreationFailed(format!(
-                        "Failed to create Claude settings dir {:?}: {}",
-                        claude_dir, e
-                    ))
-                })?;
-                let settings_path = claude_dir.join("settings.json");
-                tokio::fs::write(&settings_path, settings_json).await.map_err(|e| {
-                    AgentError::ConfigCreationFailed(format!(
-                        "Failed to write Claude settings.json {:?}: {}",
-                        settings_path, e
+                        "Failed to write Claude settings.json: {e}"
                     ))
                 })?;
             } else {
@@ -1695,26 +1778,29 @@ impl AgentExecutor for ClaudeAgent {
             }
         }
 
-        // Install skill files
-        for skill in &config.skill_files {
-            let skill_dir = config.home_dir.join(format!(".claude/skills/{}", skill.name));
-            std::fs::create_dir_all(&skill_dir).map_err(|e| {
-                AgentError::ConfigCreationFailed(format!(
-                    "Failed to create skill directory {:?}: {}",
-                    skill_dir, e
-                ))
-            })?;
-            let skill_path = skill_dir.join("SKILL.md");
-            std::fs::write(&skill_path, &skill.content).map_err(|e| {
-                AgentError::ConfigCreationFailed(format!(
-                    "Failed to write skill file {:?}: {}",
-                    skill_path, e
-                ))
-            })?;
-            info!(
-                "Claude Code: Installed skill '{}' at {:?}",
-                skill.name, skill_path
-            );
+        // Skills go into the session home's `~/.claude/skills`. A launch that
+        // runs in the operator's own home has no session-private location for
+        // them: writing the real `~/.claude/skills` left the skill in every
+        // later Claude Code session on the host, Agent Harbor's or not, so
+        // nothing is written and the omission is logged
+        // (Shared-Agent-Configuration README, "Delivery", reason
+        // `no-session-private-location`), as for Gemini CLI.
+        if !config.skill_files.is_empty() {
+            if using_custom_home {
+                install_claude_skills(&config.home_dir, &config.skill_files)?;
+            } else {
+                let skills: Vec<&str> =
+                    config.skill_files.iter().map(|skill| skill.name.as_str()).collect();
+                warn!(
+                    component = "ah-agents",
+                    operation = "skill_install",
+                    agent = "claude",
+                    ?skills,
+                    reason = "no-session-private-location",
+                    "not installing skills: Claude Code reads user skills from \
+                     ~/.claude/skills, and this launch uses the operator's real HOME"
+                );
+            }
         }
 
         let mut stdin_prompt_wrap_applied = false;
@@ -7010,5 +7096,179 @@ mod tests {
         let (settings, env) = launch_settings_and_env(&cmd);
         assert!(settings.get("statusLine").is_none(), "{settings}");
         assert!(!env.contains_key(STATUS_LINE_CHAIN_ENV));
+    }
+
+    /// A symbolic link planted in an Agent Harbor-managed home carried the
+    /// launcher's writes to whatever it names. The managed home
+    /// (`$AH_HOME/agents/claude`) is shared by the agent's sessions and
+    /// writable by the agent, so an earlier session can leave such a link;
+    /// the launcher, which runs outside the agent's sandbox, then wrote the
+    /// onboarding state (`~/.claude.json`, with its API key approval) and the
+    /// hook settings (`~/.claude/settings.json`) wherever it pointed: the
+    /// operator's own Claude configuration, a shell profile, any file. Each
+    /// placement refuses the launch and leaves what the link names as it was,
+    /// bytes and mode: `~/.claude` naming a directory elsewhere,
+    /// `~/.claude.json` naming a file elsewhere, and `~/.claude/settings.json`
+    /// naming a file elsewhere or an absent one (which the write would have
+    /// created).
+    #[tokio::test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[serial_test::serial(env)]
+    async fn claude_refuses_a_link_planted_in_a_managed_home() {
+        use crate::test_support::EnvVarGuard;
+        use tempfile::TempDir;
+
+        // The file a planted link names: the operator's own settings.
+        const OUTSIDE: &str = "{\n  \"theme\": \"the operator's own\"\n}\n";
+
+        // The names in `dir`, sorted.
+        fn entries(dir: &Path) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        }
+
+        // The preflight passes on an exported key, the Keychain is not read,
+        // and the hook command does not depend on the caller's recorder.
+        let _keychain_guard = EnvVarGuard::set("AH_DISABLE_KEYCHAIN_FALLBACK", "1");
+        let _anthropic_guard = EnvVarGuard::set("ANTHROPIC_API_KEY", "test-key");
+        let _recorder_guard = EnvVarGuard::remove("AH_RECORDER_IPC_SOCKET");
+
+        // Where the link is planted below the home, and what it names below
+        // `outside/` ("" for `outside/` itself). The launch sets a snapshot
+        // hook, so it writes `~/.claude/settings.json` as well as
+        // `~/.claude.json`.
+        let cases: [(&str, &str); 4] = [
+            (".claude", ""),
+            (".claude.json", "settings.json"),
+            (".claude/settings.json", "settings.json"),
+            (".claude/settings.json", "absent.json"),
+        ];
+        for (link, names) in cases {
+            let root = TempDir::new().unwrap();
+            let work = TempDir::new().unwrap();
+            let home = root.path().join("home");
+            let outside = root.path().join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            let outside_settings = outside.join("settings.json");
+            std::fs::write(&outside_settings, OUTSIDE).unwrap();
+            std::fs::set_permissions(&outside_settings, std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+            let planted = home.join(link);
+            std::fs::create_dir_all(planted.parent().unwrap()).unwrap();
+            let target = if names.is_empty() {
+                outside.clone()
+            } else {
+                outside.join(names)
+            };
+            std::os::unix::fs::symlink(target, planted).unwrap();
+
+            let config = snapshot_hook_launch_config(&home, work.path());
+            assert!(
+                config.uses_isolated_home(),
+                "{link}: the temp home must stand for a managed home"
+            );
+            let agent = ClaudeAgent {
+                binary_path: "true".to_string(),
+            };
+            let result = agent.prepare_launch(config).await;
+
+            assert_eq!(
+                std::fs::read_to_string(&outside_settings).unwrap(),
+                OUTSIDE,
+                "{link}: the launch rewrote the file behind the planted link"
+            );
+            assert_eq!(
+                mode_bits(&outside_settings),
+                0o644,
+                "{link}: the launch changed the mode of the file behind the planted link"
+            );
+            assert_eq!(
+                entries(&outside),
+                ["settings.json"],
+                "{link}: the launch created files behind the planted link"
+            );
+            let Err(error) = result else {
+                panic!("{link}: a launch through a planted link must be refused");
+            };
+            assert!(
+                error.to_string().contains("symbolic link"),
+                "{link}: the refusal must name the link: {error}"
+            );
+        }
+    }
+
+    /// A host-home launch (`--home-isolation host`) runs in the operator's own
+    /// home. Its skills used to be written to the operator's real
+    /// `~/.claude/skills/<name>/SKILL.md`, where they outlived the session and
+    /// loaded in every later Claude Code session on the host, Agent Harbor's
+    /// or not (and a skill name holding `../` put the file anywhere). Nothing
+    /// is written there now: the skill is left out and the omission logged
+    /// (reason `no-session-private-location`, as for Gemini CLI), and the
+    /// launch goes ahead.
+    ///
+    /// `_AH_TEST_HOME` stands in for the passwd home (what
+    /// `build_agent_config` passes for `--home-isolation host`), and `HOME` is
+    /// redirected elsewhere, as in
+    /// `test_prepare_launch_real_home_is_not_seeded_when_home_is_redirected`.
+    #[tokio::test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[serial_test::serial(env)]
+    async fn claude_host_home_launch_installs_no_skill_in_the_operators_home() {
+        use crate::test_support::EnvVarGuard;
+        use tempfile::TempDir;
+
+        let real_home = TempDir::new().unwrap();
+        let redirected_home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let _home_guard = EnvVarGuard::set("HOME", redirected_home.path());
+        let _test_home_guard = EnvVarGuard::set("_AH_TEST_HOME", real_home.path());
+        let _keychain_guard = EnvVarGuard::set("AH_DISABLE_KEYCHAIN_FALLBACK", "1");
+        let _anthropic_guard = EnvVarGuard::set("ANTHROPIC_API_KEY", "test-key");
+        let _recorder_guard = EnvVarGuard::remove("AH_RECORDER_IPC_SOCKET");
+        // A safety-prompt gate inherited from an enclosing session would add
+        // an MCP config file to the home; this test is about skills alone.
+        let _safety_guard =
+            EnvVarGuard::remove(crate::safety_permission_prompt::PERMISSION_PROMPT_SOCKET_ENV);
+
+        // What `build_agent_config` passes for `--home-isolation host`.
+        let launch_home = ah_core::resolve_real_user_home().expect("real home");
+        assert_eq!(
+            launch_home,
+            real_home.path(),
+            "the stand-in must be in effect"
+        );
+        let mut config = snapshot_hook_launch_config(&launch_home, work.path());
+        config.skill_files = vec![crate::traits::SkillConfig {
+            name: "ah-host-home-skill".to_string(),
+            content: "---\nname: ah-host-home-skill\ndescription: d\n---\nbody\n".to_string(),
+        }];
+        assert!(
+            !config.uses_isolated_home(),
+            "the stand-in must count as the operator's own home"
+        );
+        let agent = ClaudeAgent {
+            binary_path: "true".to_string(),
+        };
+        let _cmd = agent.prepare_launch(config).await.expect("the launch goes ahead");
+
+        assert!(
+            !real_home.path().join(".claude/skills").exists(),
+            "a host-home launch installed a skill in the operator's ~/.claude/skills"
+        );
+        // The one thing a host-home `--print` launch may put in the real home
+        // is its transient stdin prompt file (`write_prompt_stdin_file`).
+        assert_eq!(
+            seeded_entries(real_home.path()),
+            vec![".claude/agent-harbor-prompts".to_string()],
+            "a host-home launch seeded the operator's home"
+        );
+        assert!(
+            std::fs::read_dir(redirected_home.path()).unwrap().next().is_none(),
+            "a host-home launch wrote into the caller's HOME"
+        );
     }
 }

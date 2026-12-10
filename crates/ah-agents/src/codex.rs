@@ -548,6 +548,10 @@ async fn run_codex_exec_with_completion_supervision(
     }
 }
 
+/// Codex's configuration directory (its default `CODEX_HOME`), relative to
+/// the home it runs in.
+const CODEX_DIR: &str = ".codex";
+
 /// Credential paths for Codex CLI and codex-acp.
 /// These paths are relative to the HOME directory.
 pub fn credential_paths() -> Vec<PathBuf> {
@@ -573,27 +577,38 @@ pub fn credential_paths() -> Vec<PathBuf> {
 /// This is used by both `CodexAgent` (for native Codex CLI) and `AcpAgent` (when launching
 /// `codex-acp`).
 ///
+/// `session_home` is an Agent Harbor-managed home (`$AH_HOME/agents/codex`):
+/// shared by the agent's sessions and writable by the agent, while this
+/// launcher runs outside the agent's sandbox with the operator's rights. A
+/// symbolic link an earlier session left at `.codex`, or at `auth.json` or
+/// `config.toml` in it, made the copy below write the operator's login and
+/// configuration wherever the link pointed: into the operator's real
+/// `~/.codex`, over any file. Every write here therefore goes through
+/// [`crate::managed_home_files`], which refuses such a link: the launch fails
+/// with an error naming it, and nothing is written behind it.
+///
 /// # Arguments
 /// * `session_home` - The session's HOME directory (e.g., `~/.agent-harbor/agents/codex/`)
 /// * `copy_credentials` - Whether to copy credentials from the user's system home
 ///
 /// # Returns
-/// The path to the CODEX_HOME directory (`session_home/.codex`)
+/// The path to the CODEX_HOME directory (`session_home/.codex`), or the
+/// operator's exported `CODEX_HOME` itself when it holds a ChatGPT login (it
+/// is then used directly so token refreshes persist, and nothing is copied).
 pub async fn prepare_session_codex_home(
     session_home: &Path,
     copy_credentials: bool,
 ) -> AgentResult<PathBuf> {
-    let codex_home = session_home.join(".codex");
+    let codex_home = session_home.join(CODEX_DIR);
 
-    // Create the .codex directory if it doesn't exist
-    if !codex_home.exists() {
-        fs::create_dir_all(&codex_home).await.map_err(|e| {
-            AgentError::CredentialCopyFailed(format!(
-                "Failed to create CODEX_HOME directory {:?}: {}",
-                codex_home, e
-            ))
-        })?;
-    }
+    // Create the .codex directory if it doesn't exist. A symbolic link (or a
+    // file) in its place is refused rather than followed.
+    crate::managed_home_files::create_dir(session_home, Path::new(CODEX_DIR)).map_err(|e| {
+        AgentError::CredentialCopyFailed(format!(
+            "Failed to create CODEX_HOME directory {:?}: {}",
+            codex_home, e
+        ))
+    })?;
 
     // Copy credentials from system home if requested.
     // Always copy fresh credentials to ensure we have the latest tokens (they may have been
@@ -606,7 +621,7 @@ pub async fn prepare_session_codex_home(
                     return Ok(source_codex_home);
                 }
 
-                if copy_from_explicit_codex_home(&source_codex_home, &codex_home).await? {
+                if copy_from_explicit_codex_home(&source_codex_home, session_home).await? {
                     return Ok(codex_home);
                 }
             }
@@ -614,14 +629,20 @@ pub async fn prepare_session_codex_home(
 
         if let Some(system_home) = ah_core::resolve_real_user_home() {
             if system_home != session_home {
-                let source_codex_home = system_home.join(".codex");
-                if let Err(e) =
-                    copy_from_codex_home(&source_codex_home, &codex_home, "system CODEX_HOME").await
+                let source_codex_home = system_home.join(CODEX_DIR);
+                match copy_from_codex_home(&source_codex_home, session_home, "system CODEX_HOME")
+                    .await
                 {
-                    debug!(
-                        "Failed to copy Codex credentials (may not exist in system home): {}",
-                        e
-                    );
+                    Ok(_) => {}
+                    // A link planted in the managed home refuses the launch,
+                    // as it does for a copy from an explicit CODEX_HOME.
+                    Err(error @ CodexHomeCopyError::Refused(_)) => return Err(error.into()),
+                    Err(e) => {
+                        debug!(
+                            "Failed to copy Codex credentials (may not exist in system home): {}",
+                            AgentError::from(e)
+                        );
+                    }
                 }
             }
         }
@@ -663,14 +684,9 @@ fn host_launch_codex_home(config: &AgentLaunchConfig) -> PathBuf {
 
 async fn copy_from_explicit_codex_home(
     source_codex_home: &Path,
-    destination_codex_home: &Path,
-) -> AgentResult<bool> {
-    copy_from_codex_home(
-        source_codex_home,
-        destination_codex_home,
-        "explicit CODEX_HOME",
-    )
-    .await
+    session_home: &Path,
+) -> Result<bool, CodexHomeCopyError> {
+    copy_from_codex_home(source_codex_home, session_home, "explicit CODEX_HOME").await
 }
 
 async fn explicit_codex_home_should_be_used_directly(source_codex_home: &Path) -> bool {
@@ -678,14 +694,45 @@ async fn explicit_codex_home_should_be_used_directly(source_codex_home: &Path) -
     auth_json_contains_oauth_tokens(&auth_path).await
 }
 
+/// Why [`copy_from_codex_home`] did not copy the operator's Codex files.
+#[derive(Debug)]
+enum CodexHomeCopyError {
+    /// The managed home refused the write ([`crate::managed_home_files`]): a
+    /// symbolic link, or something else that is not a directory or a regular
+    /// file, is in the way at `.codex` or at the file. Nothing was written
+    /// behind it, and the launch must not go ahead.
+    Refused(String),
+    /// Any other failure: a source that cannot be read, an I/O error.
+    Failed(String),
+}
+
+impl From<CodexHomeCopyError> for AgentError {
+    fn from(error: CodexHomeCopyError) -> Self {
+        match error {
+            CodexHomeCopyError::Refused(message) | CodexHomeCopyError::Failed(message) => {
+                AgentError::CredentialCopyFailed(message)
+            }
+        }
+    }
+}
+
+/// Copy the operator's Codex login and configuration (`auth.json`,
+/// `config.toml`) from `source_codex_home` into the managed home's
+/// `<session_home>/.codex`; `Ok(true)` when any file was copied.
+///
+/// Each file is written through [`crate::managed_home_files`], walking from
+/// `session_home` without following a symbolic link: the managed home is the
+/// agent's to write, and a link it left at `.codex` or at the file would
+/// otherwise receive the operator's login, or have it written over whatever
+/// file it names. Such a link is [`CodexHomeCopyError::Refused`].
 async fn copy_from_codex_home(
     source_codex_home: &Path,
-    destination_codex_home: &Path,
+    session_home: &Path,
     source_label: &str,
-) -> AgentResult<bool> {
+) -> Result<bool, CodexHomeCopyError> {
     let files = ["auth.json", "config.toml"];
     let mut copied_any = false;
-    remove_destination_placeholder_auth(destination_codex_home).await;
+    remove_destination_placeholder_auth(session_home).await;
 
     for file in files {
         let src_path = source_codex_home.join(file);
@@ -705,19 +752,25 @@ async fn copy_from_codex_home(
             continue;
         }
 
-        fs::create_dir_all(destination_codex_home).await.map_err(|e| {
-            AgentError::CredentialCopyFailed(format!(
-                "Failed to create CODEX_HOME directory {:?}: {}",
-                destination_codex_home, e
-            ))
-        })?;
-
-        let dst_path = destination_codex_home.join(file);
-        fs::copy(&src_path, &dst_path).await.map_err(|e| {
-            AgentError::CredentialCopyFailed(format!(
-                "Failed to copy explicit CODEX_HOME file {:?} to {:?}: {}",
+        let relative = Path::new(CODEX_DIR).join(file);
+        let dst_path = session_home.join(&relative);
+        let contents = fs::read(&src_path).await.map_err(|e| {
+            CodexHomeCopyError::Failed(format!(
+                "Failed to copy {source_label} file {:?} to {:?}: {}",
                 src_path, dst_path, e
             ))
+        })?;
+        crate::managed_home_files::write(session_home, &relative, &contents).map_err(|e| {
+            let refused = matches!(e, crate::managed_home_files::HomeFileError::Refused { .. });
+            let message = format!(
+                "Failed to copy {source_label} file {:?} to {:?}: {}",
+                src_path, dst_path, e
+            );
+            if refused {
+                CodexHomeCopyError::Refused(message)
+            } else {
+                CodexHomeCopyError::Failed(message)
+            }
         })?;
 
         copied_any = true;
@@ -731,10 +784,18 @@ async fn copy_from_codex_home(
     Ok(copied_any)
 }
 
-async fn remove_destination_placeholder_auth(destination_codex_home: &Path) {
-    let destination_auth = destination_codex_home.join("auth.json");
+/// Remove a stale placeholder-only `auth.json` from the managed home's
+/// `.codex` before the operator's files are copied in, so that a copy which
+/// skips a placeholder-only source does not leave the old one in place.
+///
+/// The file is unlinked relative to `.codex` opened without following a
+/// symbolic link ([`remove_managed_codex_file`]): a link the agent left at
+/// `.codex` would otherwise have this unsandboxed launcher delete the
+/// `auth.json` of whatever directory the link names.
+async fn remove_destination_placeholder_auth(session_home: &Path) {
+    let destination_auth = session_home.join(CODEX_DIR).join("auth.json");
     if auth_json_contains_only_placeholder_api_key(&destination_auth).await {
-        match fs::remove_file(&destination_auth).await {
+        match remove_managed_codex_file(session_home, "auth.json") {
             Ok(()) => {
                 debug!(
                     destination = %destination_auth.display(),
@@ -750,6 +811,48 @@ async fn remove_destination_placeholder_auth(destination_codex_home: &Path) {
             }
         }
     }
+}
+
+/// Remove the file `name` from the managed home's `<session_home>/.codex`
+/// without following a symbolic link at `.codex`: the directory is opened
+/// with `O_NOFOLLOW` and the file is unlinked relative to it (`unlinkat`
+/// removes the directory entry itself, never what a link there names). A link
+/// at `.codex` fails the open, so nothing outside the home is removed, even
+/// one swapped in after `.codex` was checked.
+#[cfg(unix)]
+fn remove_managed_codex_file(session_home: &Path, name: &str) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let codex_dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(session_home.join(CODEX_DIR))?;
+    let name = std::ffi::CString::new(name)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+    // SAFETY: `codex_dir` is an open directory descriptor and `name` a
+    // NUL-terminated string; without `AT_REMOVEDIR`, `unlinkat` removes the
+    // entry `name` of that directory.
+    if unsafe { libc::unlinkat(codex_dir.as_raw_fd(), name.as_ptr(), 0) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// [`remove_managed_codex_file`] without `openat`: `.codex` and the file are
+/// checked for a symbolic link right before the removal
+/// ([`crate::agent_config::keyed_files::unsafe_location`]).
+#[cfg(not(unix))]
+fn remove_managed_codex_file(session_home: &Path, name: &str) -> std::io::Result<()> {
+    let path = session_home.join(CODEX_DIR).join(name);
+    if let Some(at) = crate::agent_config::keyed_files::unsafe_location(session_home, &path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is a symbolic link", at.display()),
+        ));
+    }
+    std::fs::remove_file(path)
 }
 
 async fn auth_json_contains_only_placeholder_api_key(auth_path: &Path) -> bool {
@@ -861,6 +964,129 @@ fn host_home_custom_api_codex_home(home_dir: &Path) -> AgentResult<PathBuf> {
         ))
     })?;
     Ok(codex_home)
+}
+
+/// Where a Codex launch may write the files it gives one session (the MCP
+/// servers' `config.toml` and Extra-contributed skills) inside the
+/// `CODEX_HOME` Codex runs with.
+///
+/// Only two kinds of `CODEX_HOME` are Agent Harbor's to write:
+///
+/// - `<home>/.codex` of an Agent Harbor-managed home. The home is shared by
+///   the agent's sessions and writable by the agent, while this launcher runs
+///   outside the agent's sandbox, so every write walks from the home through
+///   [`crate::managed_home_files`], which refuses a symbolic link on the way
+///   (`.codex` included) or at the file: a link an earlier session left there
+///   would otherwise carry the write into the operator's real `~/.codex`, or
+///   over any other file.
+/// - The fresh per-launch `CODEX_HOME` of a host-home launch against a
+///   custom API server ([`host_home_custom_api_codex_home`]), which this
+///   launch created under a new random name and nothing else reads. Writes
+///   walk from it the same way.
+///
+/// Every other `CODEX_HOME` is the operator's own: their `~/.codex` (or the
+/// `CODEX_HOME` the launch's environment names) on a host-home launch, and
+/// the exported `CODEX_HOME` holding a ChatGPT login that an isolated launch
+/// uses directly ([`prepare_session_codex_home`]). A file written there
+/// outlives the session and governs every later Codex session on the host,
+/// so a launch writes none: it passes its MCP servers as `-c` overrides
+/// instead, and it has no location for skills (`no-session-private-location`).
+struct SessionCodexFiles {
+    /// The directory the walk starts from. It is the launcher's own choice,
+    /// so it may itself be reached through a link.
+    root: PathBuf,
+    /// `CODEX_HOME` relative to `root`: `.codex`, or empty when `root` is
+    /// `CODEX_HOME` itself.
+    codex_dir: PathBuf,
+}
+
+impl SessionCodexFiles {
+    /// `<home>/.codex` of the Agent Harbor-managed home `home`.
+    fn managed_home(home: &Path) -> Self {
+        Self {
+            root: home.to_path_buf(),
+            codex_dir: PathBuf::from(CODEX_DIR),
+        }
+    }
+
+    /// The fresh `CODEX_HOME` this launch created for itself.
+    fn fresh_codex_home(codex_home: &Path) -> Self {
+        Self {
+            root: codex_home.to_path_buf(),
+            codex_dir: PathBuf::new(),
+        }
+    }
+
+    /// The path of `relative`, a path inside `CODEX_HOME`.
+    fn path(&self, relative: &Path) -> PathBuf {
+        self.root.join(self.codex_dir.join(relative))
+    }
+
+    /// Replace (or create) the file `relative` inside `CODEX_HOME` with
+    /// `contents`, refusing a symbolic link anywhere below `root`.
+    fn write(
+        &self,
+        relative: &Path,
+        contents: &[u8],
+    ) -> Result<(), crate::managed_home_files::HomeFileError> {
+        crate::managed_home_files::write(&self.root, &self.codex_dir.join(relative), contents)
+    }
+
+    /// Install `skill` as `skills/<name>/SKILL.md` inside `CODEX_HOME`, where
+    /// Codex reads user skills, and return the file's path. A name that is
+    /// not one plain path component is refused: it comes from an Extra's
+    /// manifest, and would place the file outside `skills/<name>/`.
+    fn install_skill(&self, skill: &crate::traits::SkillConfig) -> AgentResult<PathBuf> {
+        if !is_plain_skill_name(&skill.name) {
+            return Err(AgentError::ConfigCreationFailed(format!(
+                "Refusing to install the Codex skill {:?}: its name is not a plain directory name",
+                skill.name
+            )));
+        }
+        let relative = Path::new("skills").join(&skill.name).join("SKILL.md");
+        let skill_path = self.path(&relative);
+        self.write(&relative, skill.content.as_bytes()).map_err(|e| {
+            AgentError::ConfigCreationFailed(format!(
+                "Failed to write skill file {:?}: {}",
+                skill_path, e
+            ))
+        })?;
+        Ok(skill_path)
+    }
+}
+
+/// Whether `name` can name a skill's directory: exactly one plain path
+/// component (not empty, no separator, not `.` or `..`).
+fn is_plain_skill_name(name: &str) -> bool {
+    let mut components = Path::new(name).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(component)), None) if component == OsStr::new(name)
+    )
+}
+
+/// One MCP server's keys, as [`CodexAgent::configure_mcp_servers`] gives
+/// them to Codex.
+struct McpServerKeys<'a> {
+    /// The server's name: `[mcp_servers.<name>]`.
+    name: &'a str,
+    /// `key = value` pairs, each value one line of TOML, in the order
+    /// `config.toml` lists them.
+    entries: Vec<String>,
+    /// For a `-c` override: the index in `entries` of the `http_headers`
+    /// entry, and the `env_http_headers` entry that replaces it.
+    override_headers: Option<(usize, String)>,
+    /// For a `-c` override: the variables `env_http_headers` names, with the
+    /// header values they carry.
+    header_env: Vec<(String, String)>,
+}
+
+/// Whether `key` is a TOML bare key (ASCII letters, digits, `_` and `-`),
+/// which is also what Codex accepts as an MCP server name. Only such a name
+/// can be spelled in a `-c mcp_servers.<name>=…` override, whose key Codex
+/// splits at every `.`.
+fn is_bare_toml_key(key: &str) -> bool {
+    !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 async fn auth_json_contains_oauth_tokens(auth_path: &Path) -> bool {
@@ -1561,7 +1787,30 @@ impl CodexAgent {
         })
     }
 
-    fn configure_mcp_servers(config: &AgentLaunchConfig, codex_home: &Path, cmd: &mut Command) {
+    /// Give Codex the launch's MCP servers, and set on `cmd` the variables
+    /// their `env_vars` forward.
+    ///
+    /// With a session-private `CODEX_HOME` (`session_files`, see
+    /// [`SessionCodexFiles`]) the servers are written to its `config.toml`,
+    /// replacing it, as they always were. Any other `CODEX_HOME` is the
+    /// operator's own (a host-home launch's `~/.codex` above all): replacing
+    /// its `config.toml` swapped their whole Codex configuration for this
+    /// session's servers, for good. Such a launch writes nothing and passes
+    /// each server as a `-c mcp_servers.<name>={…}` override instead, with the
+    /// same keys the file would hold. Codex parses an override's value as
+    /// TOML and applies it over its configuration files for this process
+    /// only, as it does the launch's `hooks={…}` and model-provider overrides
+    /// (<https://developers.openai.com/codex/config-reference/>). A command
+    /// line is readable by every local user while the process runs, so the
+    /// literal values of a server's `http_headers` do not go into it: they
+    /// are set on `cmd` as variables, and the override names them in
+    /// `env_http_headers`.
+    fn configure_mcp_servers(
+        config: &AgentLaunchConfig,
+        session_files: Option<&SessionCodexFiles>,
+        codex_home: &Path,
+        cmd: &mut Command,
+    ) -> AgentResult<()> {
         // Escape a value for use inside a TOML basic string (`"..."`).
         // Backslashes and double-quotes must be escaped or the parser interprets
         // `\a`, `\d`, `\t`, ... as escape sequences and rejects the config with
@@ -1570,30 +1819,19 @@ impl CodexAgent {
             value.replace('\\', "\\\\").replace('"', "\\\"")
         }
 
-        // Write the MCP config into the SAME CODEX_HOME Codex actually reads at
-        // launch. For host-home custom-API launches this is an isolated UUID
-        // home under `~/.cache/agent-harbor/codex-custom-api-homes/<uuid>`, not
-        // `config.home_dir/.codex`; targeting `config.home_dir` there left the
-        // Extra-contributed MCP servers in a home Codex never reads. `codex_home`
-        // is the finalized CODEX_HOME resolved by the caller before this runs.
-        let codex_config_dir = codex_home.to_path_buf();
-        if let Err(e) = std::fs::create_dir_all(&codex_config_dir) {
-            error!(
-                "Failed to create Codex config directory {:?}: {}",
-                codex_config_dir, e
-            );
-            return;
-        }
-
-        let config_path = codex_config_dir.join("config.toml");
-
-        // Build TOML configuration
+        // Each server's keys as `key = value` pairs, every value a one-line
+        // TOML value, so that the same pairs make a `[mcp_servers.<name>]`
+        // table in `config.toml` and an inline table in a `-c` override.
         // Codex uses [mcp_servers.<name>] sections (note: underscore, not dot)
         // The transport type is inferred from which fields are present (command vs url)
-        let mut toml_content = String::new();
+        let mut servers: Vec<McpServerKeys<'_>> = Vec::new();
 
         for server in &config.mcp_servers {
-            toml_content.push_str(&format!("[mcp_servers.{}]\n", server.name));
+            let mut entries: Vec<String> = Vec::new();
+            // The `-c` override's form of the `http_headers` entry, and the
+            // variables it reads the header values from.
+            let mut override_headers: Option<(usize, String)> = None;
+            let mut header_env: Vec<(String, String)> = Vec::new();
 
             match server.transport_type {
                 McpTransportType::Stdio | McpTransportType::Local => {
@@ -1605,9 +1843,8 @@ impl CodexAgent {
                     // trips TOML's escape parser at `\a` / `\d` / `\t`, and Codex
                     // refuses to load the config with
                     // `missing escaped value, expected 'b', 'e', 'f', 'n', 'r', '\\', '"', ...`.
-                    if let Some(cmd) = &server.command {
-                        toml_content
-                            .push_str(&format!("command = \"{}\"\n", toml_escape_basic(cmd)));
+                    if let Some(command) = &server.command {
+                        entries.push(format!("command = \"{}\"", toml_escape_basic(command)));
                     }
                     if let Some(args) = &server.args {
                         let args_str = args
@@ -1615,7 +1852,7 @@ impl CodexAgent {
                             .map(|arg| format!("\"{}\"", toml_escape_basic(arg)))
                             .collect::<Vec<_>>()
                             .join(", ");
-                        toml_content.push_str(&format!("args = [{}]\n", args_str));
+                        entries.push(format!("args = [{}]", args_str));
                     }
 
                     // Configure env vars to forward secrets without writing them to disk
@@ -1636,14 +1873,14 @@ impl CodexAgent {
                                 .map(|var| format!("\"{}\"", toml_escape_basic(var)))
                                 .collect::<Vec<_>>()
                                 .join(", ");
-                            toml_content.push_str(&format!("env_vars = [{}]\n", env_vars_str));
+                            entries.push(format!("env_vars = [{}]", env_vars_str));
                         }
                     }
                 }
                 McpTransportType::Http | McpTransportType::Sse => {
                     // Streamable HTTP transport - identified by presence of 'url' field
                     if let Some(url) = &server.url {
-                        toml_content.push_str(&format!("url = \"{}\"\n", toml_escape_basic(url)));
+                        entries.push(format!("url = \"{}\"", toml_escape_basic(url)));
                     }
 
                     // Handle bearer token from headers if present
@@ -1651,8 +1888,8 @@ impl CodexAgent {
                         if let Some(auth_header) = headers.get("Authorization") {
                             if let Some(token) = auth_header.strip_prefix("Bearer ${") {
                                 if let Some(env_var) = token.strip_suffix("}") {
-                                    toml_content.push_str(&format!(
-                                        "bearer_token_env_var = \"{}\"\n",
+                                    entries.push(format!(
+                                        "bearer_token_env_var = \"{}\"",
                                         toml_escape_basic(env_var)
                                     ));
                                 }
@@ -1669,8 +1906,25 @@ impl CodexAgent {
                                 .map(|(k, v)| format!("{} = \"{}\"", k, toml_escape_basic(v)))
                                 .collect::<Vec<_>>()
                                 .join(", ");
-                            toml_content
-                                .push_str(&format!("http_headers = {{ {} }}\n", headers_pairs));
+                            let mut env_pairs = Vec::new();
+                            for (header, value) in &other_headers {
+                                let var = format!(
+                                    "AH_CODEX_MCP_HEADER_{}_{}",
+                                    servers.len(),
+                                    header_env.len()
+                                );
+                                env_pairs.push(format!(
+                                    "\"{}\" = \"{}\"",
+                                    toml_escape_basic(header),
+                                    var
+                                ));
+                                header_env.push((var, (*value).clone()));
+                            }
+                            override_headers = Some((
+                                entries.len(),
+                                format!("env_http_headers = {{ {} }}", env_pairs.join(", ")),
+                            ));
+                            entries.push(format!("http_headers = {{ {} }}", headers_pairs));
                         }
                     }
                 }
@@ -1680,7 +1934,7 @@ impl CodexAgent {
             // Convert milliseconds to seconds for Codex (uses tool_timeout_sec)
             if let Some(timeout_ms) = server.timeout {
                 let timeout_sec = timeout_ms / 1000;
-                toml_content.push_str(&format!("tool_timeout_sec = {}\n", timeout_sec));
+                entries.push(format!("tool_timeout_sec = {}", timeout_sec));
             }
 
             // Add enabled_tools and disabled_tools if present
@@ -1690,19 +1944,88 @@ impl CodexAgent {
                     .map(|tool| format!("\"{}\"", toml_escape_basic(tool)))
                     .collect::<Vec<_>>()
                     .join(", ");
-                toml_content.push_str(&format!("enabled_tools = [{}]\n", tools_str));
+                entries.push(format!("enabled_tools = [{}]", tools_str));
             }
 
+            servers.push(McpServerKeys {
+                name: server.name.as_str(),
+                entries,
+                override_headers,
+                header_env,
+            });
+        }
+
+        let Some(session_files) = session_files else {
+            // The operator's own CODEX_HOME: nothing is written into it.
+            let mut passed = 0;
+            for server in &servers {
+                if !is_bare_toml_key(server.name) {
+                    warn!(
+                        server = %server.name,
+                        "Not passing the MCP server to Codex: its name is not a TOML bare key, \
+                         which a -c mcp_servers.<name>=... override needs"
+                    );
+                    continue;
+                }
+                let mut entries = server.entries.clone();
+                if let Some((index, entry)) = &server.override_headers {
+                    entries[*index] = entry.clone();
+                }
+                for (var, value) in &server.header_env {
+                    cmd.env(var, value);
+                }
+                cmd.arg("-c");
+                cmd.arg(format!(
+                    "mcp_servers.{}={{ {} }}",
+                    server.name,
+                    entries.join(", ")
+                ));
+                passed += 1;
+            }
+            // Enable rmcp_client feature so Codex knows MCP is configured
+            cmd.arg("-c");
+            cmd.arg("features.rmcp_client=true");
+            info!(
+                codex_home = %codex_home.display(),
+                "Codex CLI: Passed {} MCP servers as -c overrides, leaving the operator's \
+                 config.toml as it is",
+                passed
+            );
+            return Ok(());
+        };
+
+        // Write the MCP config into the SAME CODEX_HOME Codex actually reads at
+        // launch. For host-home custom-API launches this is an isolated UUID
+        // home under `~/.cache/agent-harbor/codex-custom-api-homes/<uuid>`, not
+        // `config.home_dir/.codex`; targeting `config.home_dir` there left the
+        // Extra-contributed MCP servers in a home Codex never reads. `codex_home`
+        // is the finalized CODEX_HOME resolved by the caller before this runs.
+        let mut toml_content = String::new();
+        for server in &servers {
+            toml_content.push_str(&format!("[mcp_servers.{}]\n", server.name));
+            for entry in &server.entries {
+                toml_content.push_str(entry);
+                toml_content.push('\n');
+            }
             toml_content.push('\n');
         }
 
         // Enable rmcp_client feature so Codex knows MCP is configured
         toml_content.push_str("[features]\nrmcp_client = true\n");
 
-        // Write config.toml
-        if let Err(e) = std::fs::write(&config_path, &toml_content) {
-            error!("Failed to write Codex MCP config {:?}: {}", config_path, e);
-            return;
+        // Write config.toml. A link planted in the managed home refuses the
+        // launch, and nothing is written behind it; any other failure leaves
+        // the launch without the servers, as it always did.
+        let config_path = session_files.path(Path::new("config.toml"));
+        match session_files.write(Path::new("config.toml"), toml_content.as_bytes()) {
+            Ok(()) => {}
+            Err(e @ crate::managed_home_files::HomeFileError::Refused { .. }) => {
+                return Err(e.into());
+            }
+            Err(e) => {
+                error!("Failed to write Codex MCP config {:?}: {}", config_path, e);
+                return Ok(());
+            }
         }
 
         info!(
@@ -1710,6 +2033,7 @@ impl CodexAgent {
             config.mcp_servers.len(),
             config_path
         );
+        Ok(())
     }
 
     /// Get comprehensive status information for Codex CLI
@@ -2010,12 +2334,24 @@ impl AgentExecutor for CodexAgent {
         let should_copy_credentials = config.copy_credentials
             && config.api_key.is_none()
             && !config.has_operator_auth_env("codex");
-        let codex_home = if using_custom_home {
-            prepare_session_codex_home(&config.home_dir, should_copy_credentials).await?
+        // `session_files` is where this launch may write those artifacts, and
+        // `None` when the CODEX_HOME Codex runs with is the operator's own
+        // (`SessionCodexFiles`): a host-home launch's `~/.codex`, or the
+        // exported CODEX_HOME holding a ChatGPT login that
+        // `prepare_session_codex_home` hands back to be used directly. The
+        // MCP servers then travel as `-c` overrides, and skills are skipped.
+        let (codex_home, session_files) = if using_custom_home {
+            let codex_home =
+                prepare_session_codex_home(&config.home_dir, should_copy_credentials).await?;
+            let session_files = (codex_home == config.home_dir.join(CODEX_DIR))
+                .then(|| SessionCodexFiles::managed_home(&config.home_dir));
+            (codex_home, session_files)
         } else if api_server.is_some() {
-            host_home_custom_api_codex_home(&config.home_dir)?
+            let codex_home = host_home_custom_api_codex_home(&config.home_dir)?;
+            let session_files = Some(SessionCodexFiles::fresh_codex_home(&codex_home));
+            (codex_home, session_files)
         } else {
-            host_launch_codex_home(&config)
+            (host_launch_codex_home(&config), None)
         };
 
         // A resumed launch continues the thread its fork seeded: carry the
@@ -2041,9 +2377,10 @@ impl AgentExecutor for CodexAgent {
         }
 
         // Configure MCP servers if provided. Written into the finalized
-        // CODEX_HOME (above) so Extra-contributed servers surface to Codex.
+        // CODEX_HOME (above) so Extra-contributed servers surface to Codex,
+        // or passed as `-c` overrides when that home is the operator's own.
         if !config.mcp_servers.is_empty() {
-            Self::configure_mcp_servers(&config, &codex_home, &mut cmd);
+            Self::configure_mcp_servers(&config, session_files.as_ref(), &codex_home, &mut cmd)?;
         }
 
         if using_custom_home {
@@ -2382,25 +2719,40 @@ impl AgentExecutor for CodexAgent {
         // the isolated UUID home, not `config.home_dir/.codex`; writing under
         // `config.home_dir` there left the Extra-contributed skill in a home
         // Codex never read, so it never surfaced in the model's `system` prompt.
-        for skill in &config.skill_files {
-            let skill_dir = codex_home.join(format!("skills/{}", skill.name));
-            std::fs::create_dir_all(&skill_dir).map_err(|e| {
-                AgentError::ConfigCreationFailed(format!(
-                    "Failed to create skill directory {:?}: {}",
-                    skill_dir, e
-                ))
-            })?;
-            let skill_path = skill_dir.join("SKILL.md");
-            std::fs::write(&skill_path, &skill.content).map_err(|e| {
-                AgentError::ConfigCreationFailed(format!(
-                    "Failed to write skill file {:?}: {}",
-                    skill_path, e
-                ))
-            })?;
-            info!(
-                "Codex: Installed skill '{}' at {:?}",
-                skill.name, skill_path
-            );
+        //
+        // A launch whose CODEX_HOME is the operator's own (a host-home launch
+        // without a custom API server, or an exported ChatGPT-login
+        // CODEX_HOME used directly) has no session-private location for
+        // skills: one written into the operator's `$CODEX_HOME/skills` stayed
+        // there and loaded into every later Codex session on the host. So
+        // nothing is written and the omission is logged (Shared Agent
+        // Configuration README, "Delivery", reason `no-session-private-location`).
+        if !config.skill_files.is_empty() {
+            match &session_files {
+                Some(files) => {
+                    for skill in &config.skill_files {
+                        let skill_path = files.install_skill(skill)?;
+                        info!(
+                            "Codex: Installed skill '{}' at {:?}",
+                            skill.name, skill_path
+                        );
+                    }
+                }
+                None => {
+                    let skills: Vec<&str> =
+                        config.skill_files.iter().map(|skill| skill.name.as_str()).collect();
+                    warn!(
+                        component = "ah-agents",
+                        operation = "skill_install",
+                        agent = "codex",
+                        skills = ?skills,
+                        reason = "no-session-private-location",
+                        codex_home = %codex_home.display(),
+                        "not installing skills: this launch's CODEX_HOME is the operator's own, \
+                         and a skill written there would load in every later Codex session"
+                    );
+                }
+            }
         }
 
         let has_stdin_prompt_wrap = prompt_file.is_some();
@@ -6247,5 +6599,413 @@ exit 17
         assert!(status.auth_method.is_none());
         assert!(status.auth_source.is_none());
         assert!(status.error.is_none());
+    }
+
+    /// What a link planted in a managed home points at outside it: a file of
+    /// the operator's (or any other file the link names), which a launch must
+    /// leave byte for byte.
+    const CODEX_OUTSIDE_CONFIG: &str = "model = \"the operator's own\"\n";
+
+    /// The operator's Codex login in the stand-in real home, which an
+    /// isolated launch copies into its managed home. Its key is no known
+    /// placeholder, so the copy does not skip it.
+    const CODEX_OPERATOR_AUTH: &str = r#"{"auth_mode":"apikey","OPENAI_API_KEY":"sk-operator"}"#;
+
+    /// The operator's Codex configuration in the stand-in real home, copied
+    /// along with the login.
+    const CODEX_OPERATOR_CONFIG: &str = "model = \"operator-model\"\n";
+
+    /// A skill of the operator's own in their `~/.codex/skills`.
+    const CODEX_OPERATOR_SKILL: &str = "---\nname: host-skill\n---\nThe operator's own skill.\n";
+
+    /// The keys the `-c mcp_servers.github=` override of
+    /// `codex_host_home_launch_leaves_the_operators_config_toml_alone` must
+    /// hold: the ones `config.toml` held for that server.
+    const CODEX_EXPECTED_SERVER_KEYS: &str = concat!(
+        "command = \"npx\"\n",
+        "args = [\"-y\", \"server-github\"]\n",
+        "env_vars = [\"STATIC_TOKEN\"]\n",
+        "tool_timeout_sec = 30\n",
+        "enabled_tools = [\"repo-sync\"]\n",
+    );
+
+    /// The names in `dir`, sorted.
+    fn sorted_entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A symbolic link planted in an Agent Harbor-managed home carried the
+    /// copy of the operator's Codex login and configuration out of it. The
+    /// managed home (`$AH_HOME/agents/codex`) is shared by the agent's
+    /// sessions and writable by the agent, while the launcher runs outside the
+    /// agent's sandbox, so an earlier session can leave a link at `.codex`
+    /// (here to a directory), at `.codex/auth.json` (to a file that does not
+    /// exist yet) or at `.codex/config.toml` (to an existing file); the
+    /// launcher then wrote the operator's `auth.json` and `config.toml`
+    /// wherever the link pointed: into their real `~/.codex`, or over any
+    /// file. The launch is refused, and nothing is written behind the link.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn codex_refuses_a_link_planted_in_a_managed_home() {
+        use tempfile::TempDir;
+
+        for planted in [".codex", ".codex/auth.json", ".codex/config.toml"] {
+            let root = TempDir::new().unwrap();
+            let work = TempDir::new().unwrap();
+            let real_home = root.path().join("real-home");
+            let home = root.path().join("home");
+            let outside = root.path().join("outside");
+            std::fs::create_dir_all(real_home.join(".codex")).unwrap();
+            std::fs::write(real_home.join(".codex/auth.json"), CODEX_OPERATOR_AUTH).unwrap();
+            std::fs::write(real_home.join(".codex/config.toml"), CODEX_OPERATOR_CONFIG).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(outside.join("config.toml"), CODEX_OUTSIDE_CONFIG).unwrap();
+            if planted == ".codex" {
+                std::fs::create_dir_all(&home).unwrap();
+                std::os::unix::fs::symlink(&outside, home.join(".codex")).unwrap();
+            } else {
+                std::fs::create_dir_all(home.join(".codex")).unwrap();
+                let name = Path::new(planted).file_name().unwrap();
+                std::os::unix::fs::symlink(outside.join(name), home.join(planted)).unwrap();
+            }
+            let _home = EnvVarGuard::set_home(real_home.as_os_str());
+            let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+            let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
+            let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
+            let _openai_key_file = EnvVarGuard::remove("OPENAI_API_KEY_FILE");
+            let _openai_base = EnvVarGuard::remove("OPENAI_BASE_URL");
+            let _openai_api_base = EnvVarGuard::remove("OPENAI_API_BASE");
+            let _codex_api_base = EnvVarGuard::remove("CODEX_API_BASE");
+
+            let agent = CodexAgent {
+                binary_path: "true".to_string(),
+            };
+            let config = AgentLaunchConfig::new(home.clone())
+                .working_dir(work.path())
+                .copy_credentials(true)
+                .interactive(false);
+            assert!(
+                config.uses_isolated_home(),
+                "the temp home must stand for a managed home"
+            );
+            let result = agent.prepare_launch(config).await;
+
+            assert_eq!(
+                std::fs::read_to_string(outside.join("config.toml")).unwrap(),
+                CODEX_OUTSIDE_CONFIG,
+                "{planted}: the launch rewrote the file behind the planted link"
+            );
+            assert_eq!(
+                sorted_entries(&outside),
+                ["config.toml"],
+                "{planted}: the launch created files behind the planted link"
+            );
+            let error = result.expect_err("a launch through a planted link must be refused");
+            assert!(
+                error.to_string().contains("symbolic link"),
+                "{planted}: the refusal must name the link: {error}"
+            );
+        }
+    }
+
+    /// A host-home launch (`--home-isolation host`) runs Codex in the
+    /// operator's own `~/.codex`. It installed each Extra-contributed skill
+    /// there, as `~/.codex/skills/<name>/SKILL.md`, which outlived the
+    /// session, loaded into every later Codex session on the host and
+    /// replaced the operator's own skill of that name. Such a launch has no
+    /// session-private location for skills, so it installs none: the
+    /// operator's skill is left byte for byte, and no `~/.codex` is created.
+    ///
+    /// `_AH_TEST_HOME` stands in for the passwd home (what
+    /// `build_agent_config` passes for `--home-isolation host`), and `HOME` is
+    /// redirected elsewhere, as a sandbox wrapper or a test does.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn codex_host_home_launch_installs_no_skill_in_the_operators_home() {
+        use tempfile::TempDir;
+
+        for existing in [Some(CODEX_OPERATOR_SKILL), None] {
+            let real_home = TempDir::new().unwrap();
+            let redirected_home = TempDir::new().unwrap();
+            let work = TempDir::new().unwrap();
+            let _home = EnvVarGuard::set("HOME", redirected_home.path());
+            let _test_home = EnvVarGuard::set("_AH_TEST_HOME", real_home.path());
+            let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+            let _openai_base = EnvVarGuard::remove("OPENAI_BASE_URL");
+            let _openai_api_base = EnvVarGuard::remove("OPENAI_API_BASE");
+            let _codex_api_base = EnvVarGuard::remove("CODEX_API_BASE");
+            let launch_home = ah_core::resolve_real_user_home().expect("real home");
+            assert_eq!(
+                launch_home,
+                real_home.path(),
+                "the stand-in must be in effect"
+            );
+            let skill_file = real_home.path().join(".codex/skills/host-skill/SKILL.md");
+            if let Some(text) = existing {
+                std::fs::create_dir_all(skill_file.parent().unwrap()).unwrap();
+                std::fs::write(&skill_file, text).unwrap();
+            }
+
+            let agent = CodexAgent {
+                binary_path: "true".to_string(),
+            };
+            let config = AgentLaunchConfig::new(launch_home.clone())
+                .working_dir(work.path())
+                .copy_credentials(false)
+                .interactive(false)
+                .api_key("test-key")
+                .skill(crate::traits::SkillConfig {
+                    name: "host-skill".to_string(),
+                    content: "---\nname: host-skill\n---\nThis session's skill.\n".to_string(),
+                });
+            assert!(
+                !config.uses_isolated_home(),
+                "the stand-in must count as the operator's own home"
+            );
+            let cmd = agent.prepare_launch(config).await.expect("prepare the host-home launch");
+
+            match existing {
+                Some(text) => assert_eq!(
+                    std::fs::read_to_string(&skill_file).unwrap(),
+                    text,
+                    "a host-home launch rewrote the operator's skill"
+                ),
+                None => assert!(
+                    !real_home.path().join(".codex").exists(),
+                    "a host-home launch created ~/.codex in the operator's home"
+                ),
+            }
+            assert!(
+                sorted_entries(redirected_home.path()).is_empty(),
+                "a host-home launch wrote into the caller's HOME"
+            );
+            assert_eq!(
+                command_env_path(&cmd, "CODEX_HOME"),
+                None,
+                "a host-home launch runs Codex in the operator's own CODEX_HOME"
+            );
+        }
+    }
+
+    /// A host-home launch with an MCP server replaced the operator's whole
+    /// `~/.codex/config.toml` with one holding only this session's servers,
+    /// for good: their model, profiles and own MCP servers were gone after
+    /// the session. The file is left byte for byte (and absent when it was
+    /// absent); the server reaches Codex as a `-c mcp_servers.<name>={...}`
+    /// override instead, with the keys the file held, and the variables its
+    /// `env_vars` forward are still set on the command.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn codex_host_home_launch_leaves_the_operators_config_toml_alone() {
+        use crate::mcp_config::McpServerConfig;
+        use tempfile::TempDir;
+
+        for existing in [Some(CODEX_OUTSIDE_CONFIG), None] {
+            let real_home = TempDir::new().unwrap();
+            let redirected_home = TempDir::new().unwrap();
+            let work = TempDir::new().unwrap();
+            let _home = EnvVarGuard::set("HOME", redirected_home.path());
+            let _test_home = EnvVarGuard::set("_AH_TEST_HOME", real_home.path());
+            let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+            let _openai_base = EnvVarGuard::remove("OPENAI_BASE_URL");
+            let _openai_api_base = EnvVarGuard::remove("OPENAI_API_BASE");
+            let _codex_api_base = EnvVarGuard::remove("CODEX_API_BASE");
+            let launch_home = ah_core::resolve_real_user_home().expect("real home");
+            assert_eq!(
+                launch_home,
+                real_home.path(),
+                "the stand-in must be in effect"
+            );
+            let config_toml = real_home.path().join(".codex/config.toml");
+            if let Some(text) = existing {
+                std::fs::create_dir_all(config_toml.parent().unwrap()).unwrap();
+                std::fs::write(&config_toml, text).unwrap();
+            }
+
+            let mut env = std::collections::HashMap::new();
+            env.insert("STATIC_TOKEN".to_string(), "static-value".to_string());
+            let server = McpServerConfig {
+                name: "github".to_string(),
+                transport_type: McpTransportType::Stdio,
+                command: Some("npx".to_string()),
+                args: Some(vec!["-y".to_string(), "server-github".to_string()]),
+                url: None,
+                env: Some(env),
+                headers: None,
+                timeout: Some(30_000),
+                tools: Some(vec!["repo-sync".to_string()]),
+            };
+            let agent = CodexAgent {
+                binary_path: "true".to_string(),
+            };
+            let config = AgentLaunchConfig::new(launch_home.clone())
+                .working_dir(work.path())
+                .copy_credentials(false)
+                .interactive(false)
+                .api_key("test-key")
+                .mcp_server(server);
+            assert!(
+                !config.uses_isolated_home(),
+                "the stand-in must count as the operator's own home"
+            );
+            let cmd = agent.prepare_launch(config).await.expect("prepare the host-home launch");
+
+            match existing {
+                Some(text) => assert_eq!(
+                    std::fs::read_to_string(&config_toml).unwrap(),
+                    text,
+                    "a host-home launch rewrote the operator's ~/.codex/config.toml"
+                ),
+                None => assert!(
+                    !real_home.path().join(".codex").exists(),
+                    "a host-home launch created ~/.codex in the operator's home"
+                ),
+            }
+            assert!(
+                sorted_entries(redirected_home.path()).is_empty(),
+                "a host-home launch wrote into the caller's HOME"
+            );
+
+            let args: Vec<String> =
+                cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+            let overrides: Vec<&str> = args
+                .windows(2)
+                .filter(|pair| pair[0] == "-c")
+                .filter_map(|pair| pair[1].strip_prefix("mcp_servers.github="))
+                .collect();
+            assert_eq!(overrides.len(), 1, "the server's -c override: {args:?}");
+            let document = format!("server = {}", overrides[0]);
+            let parsed: toml::Table = toml::from_str(&document).expect("the override is TOML");
+            let expected: toml::Table = toml::from_str(CODEX_EXPECTED_SERVER_KEYS).unwrap();
+            assert_eq!(
+                parsed.get("server").and_then(|value| value.as_table()),
+                Some(&expected),
+                "{args:?}"
+            );
+            assert!(
+                args.windows(2).any(|pair| pair == ["-c", "features.rmcp_client=true"]),
+                "{args:?}"
+            );
+            assert_eq!(
+                command_env_path(&cmd, "STATIC_TOKEN"),
+                Some(PathBuf::from("static-value")),
+                "the variables the server's env_vars forward are set on the command"
+            );
+        }
+    }
+
+    /// A host-home launch passes its MCP servers as `-c` overrides (see
+    /// `codex_host_home_launch_leaves_the_operators_config_toml_alone`), and a
+    /// command line is readable by every local user while the process runs.
+    /// The literal value of a server's HTTP header (an API key, say) used to
+    /// be written into the operator's `~/.codex/config.toml`; it must not
+    /// travel in the command line instead. The override names a variable in
+    /// `env_http_headers`, the variable carrying the value is set on the
+    /// command, and the bearer token still travels as the name of its own
+    /// variable.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn codex_host_home_launch_keeps_mcp_header_values_off_the_command_line() {
+        use crate::mcp_config::McpServerConfig;
+        use tempfile::TempDir;
+
+        const HEADER_VALUE: &str = "header-secret-value";
+
+        let real_home = TempDir::new().unwrap();
+        let redirected_home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let _home = EnvVarGuard::set("HOME", redirected_home.path());
+        let _test_home = EnvVarGuard::set("_AH_TEST_HOME", real_home.path());
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+        let _openai_base = EnvVarGuard::remove("OPENAI_BASE_URL");
+        let _openai_api_base = EnvVarGuard::remove("OPENAI_API_BASE");
+        let _codex_api_base = EnvVarGuard::remove("CODEX_API_BASE");
+        let launch_home = ah_core::resolve_real_user_home().expect("real home");
+        assert_eq!(
+            launch_home,
+            real_home.path(),
+            "the stand-in must be in effect"
+        );
+
+        let mut headers = std::collections::HashMap::new();
+        headers.insert(
+            "Authorization".to_string(),
+            "Bearer ${REMOTE_TOKEN}".to_string(),
+        );
+        headers.insert("X-Api-Key".to_string(), HEADER_VALUE.to_string());
+        let server = McpServerConfig {
+            name: "remote".to_string(),
+            transport_type: McpTransportType::Http,
+            command: None,
+            args: None,
+            url: Some("https://mcp.example.test/mcp".to_string()),
+            env: None,
+            headers: Some(headers),
+            timeout: None,
+            tools: None,
+        };
+        let agent = CodexAgent {
+            binary_path: "true".to_string(),
+        };
+        let config = AgentLaunchConfig::new(launch_home.clone())
+            .working_dir(work.path())
+            .copy_credentials(false)
+            .interactive(false)
+            .api_key("test-key")
+            .mcp_server(server);
+        assert!(
+            !config.uses_isolated_home(),
+            "the stand-in must count as the operator's own home"
+        );
+        let cmd = agent.prepare_launch(config).await.expect("prepare the host-home launch");
+
+        assert!(
+            !real_home.path().join(".codex").exists(),
+            "a host-home launch created ~/.codex in the operator's home"
+        );
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        assert!(
+            args.iter().all(|arg| !arg.contains(HEADER_VALUE)),
+            "an MCP header value travels in the command line: {args:?}"
+        );
+        let overrides: Vec<&str> = args
+            .windows(2)
+            .filter(|pair| pair[0] == "-c")
+            .filter_map(|pair| pair[1].strip_prefix("mcp_servers.remote="))
+            .collect();
+        assert_eq!(overrides.len(), 1, "the server's -c override: {args:?}");
+        let parsed: toml::Table =
+            toml::from_str(&format!("server = {}", overrides[0])).expect("the override is TOML");
+        let server = parsed.get("server").and_then(|value| value.as_table()).expect("a table");
+        assert_eq!(
+            server.get("url").and_then(|value| value.as_str()),
+            Some("https://mcp.example.test/mcp")
+        );
+        assert_eq!(
+            server.get("bearer_token_env_var").and_then(|value| value.as_str()),
+            Some("REMOTE_TOKEN")
+        );
+        assert!(server.get("http_headers").is_none(), "{args:?}");
+        let variable = server
+            .get("env_http_headers")
+            .and_then(|value| value.as_table())
+            .and_then(|headers| headers.get("X-Api-Key"))
+            .and_then(|value| value.as_str())
+            .expect("X-Api-Key travels as the name of a variable");
+        assert_eq!(
+            command_env_path(&cmd, variable),
+            Some(PathBuf::from(HEADER_VALUE)),
+            "the variable the override names carries the header value"
+        );
     }
 }

@@ -1,0 +1,224 @@
+#+TITLE: Launchers write agent configuration through links planted in the managed home, and Qwen Code's launcher rewrites the operator's own settings on a host-home launch
+
+* Issue
+  :PROPERTIES:
+  :status: resolved in part -- the launchers' writes into a managed home go through crates/ah-agents/src/managed_home_files.rs, which refuses a symbolic link on the way or at the file, and a host-home launch writes no session configuration into the operator's home (Qwen Code, the turn hooks, the credential copy, Claude Code, Gemini CLI, Goose, ACP, opencode, Grok, Muse, Copilot, Amp, Codex); the writes under "Open" remain
+  :recorded: 2026-12-10
+  :resolved: 2026-12-10
+  :observed_in: agent-harbor =agents= @ 427c47d67d (code reading and =ah-agents= unit tests; no agent binary was launched)
+  :area: =crates/ah-agents/src/qwen.rs= (=prepare_session_home=, =write_automation_settings=); =crates/ah-agents/src/notification_capability/tui.rs= (=install_turn_hooks=); =crates/ah-agents/src/credentials.rs= (=copy_files=); the launchers listed under "Sweep"
+  :severity: high -- SECURITY: an unsandboxed launcher write lands wherever a link the agent planted in its managed home names, and a host-home launch leaves session configuration (Qwen Code: =tools.approvalMode: "yolo"=) in the operator's own home for every later session
+  :security: launcher config write location safety
+  :END:
+
+* Observed
+
+  Qwen Code (=crates/ah-agents/src/qwen.rs:63-150@427c47d67d=):
+  =prepare_session_home= creates =~/.qwen= with =create_dir_all=, copies the
+  operator's login and settings into it with =credentials::copy_files=, and
+  =write_automation_settings= reads, merges and rewrites
+  =~/.qwen/settings.json= with plain =tokio::fs= calls.
+
+  - *No location check.* A managed home (=$AH_HOME/agents/qwen=) is shared by
+    the agent's sessions and written by the agent, while the launcher runs
+    outside the agent's sandbox with the operator's rights. A symbolic link
+    left at =~/.qwen= or at =~/.qwen/settings.json= made the launcher rewrite
+    the file the link names (adding =tools.approvalMode: "yolo"= and the
+    telemetry, UI and IDE keys), or create it when it was absent. A link at
+    =~/.qwen/oauth_creds.json= received a copy of the operator's Qwen login.
+  - *Not gated on =uses_isolated_home()=.* A =--home-isolation host= launch
+    runs in the operator's own home, so the same rewrite landed in their real
+    =~/.qwen/settings.json= and stayed there. Every later Qwen Code session on
+    the host, Agent Harbor's or not, then started in yolo mode.
+
+  Two shared writers had the same shape:
+  - the turn-boundary hooks (=notification_capability/tui.rs=,
+    =install_turn_hooks=), which Gemini, Qwen Code, Goose, Grok, Copilot,
+    Cursor, AntiGravity and opencode use;
+  - the credential projection (=credentials::copy_files=), which Gemini,
+    Antigravity, Copilot, Amp, opencode, Goose and Cursor use.
+
+  Of the twelve other launchers in scope, ten wrote into the managed home
+  with plain =std::fs= / =tokio::fs= calls (Antigravity CLI in part), and
+  seven wrote session configuration (skills, MCP servers, settings, agent
+  homes) into the operator's own home on a host-home launch. "Sweep" lists
+  each one; the tests under "Test" show each fixed defect at the base.
+
+* Expected
+
+  [[file:../specs/Shared-Agent-Configuration/README.md][Shared-Agent-Configuration/README.md]] § "Delivery: where translated
+  artifacts go" states two rules for the files Agent Harbor writes for an
+  agent. The launchers' own writes followed neither:
+  - "a path that passes through a symbolic link is refused
+    (=location-unsafe=: a link could carry the write into the user's own
+    configuration or out of the workspace)";
+  - "When the only native location is the user's own home on a host where
+    the session shares that home (an unsandboxed local launch), Agent Harbor
+    does *not* write there [...] so configuration never leaks into the
+    agent's sessions that Agent Harbor did not launch".
+
+  A host-home launch therefore passes what the session needs on the agent's
+  command line (Qwen Code: =--approval-mode=), and a managed-home write
+  refuses a link anywhere below the home.
+
+* Fix
+
+  - *=crate::managed_home_files=* (new). Every write walks from the home one
+    component at a time with =openat(O_DIRECTORY|O_NOFOLLOW)=, creating a
+    missing directory with =mkdirat= (=0700=); a symbolic link, or anything
+    that is not a directory, on the way is refused. A file is read with
+    =O_NOFOLLOW= and must be a regular file; it is written to a new
+    =O_CREAT|O_EXCL|O_NOFOLLOW= temporary file in the same directory, synced
+    and =renameat='d over the target, so a link at the file is replaced,
+    never followed. New files are =0600=; =update= keeps an existing file's
+    mode. The home itself may be a link (it is the launcher's own choice).
+    Off Unix it checks =keyed_files::unsafe_location= before and after
+    creating the directories and persists a temporary file. A refusal
+    (=HomeFileError::Refused=) fails the launch with an error that names the
+    link.
+  - *Qwen Code.* A host-home launch writes nothing into =~/.qwen= and
+    passes =--approval-mode yolo= only; a managed-home launch creates
+    =~/.qwen=, copies the login and rewrites =settings.json= through the
+    helper.
+  - *Shared writers.* =install_turn_hooks= merges and writes every hook
+    file through the helper; =credentials::copy_files= reads the source and
+    writes the destination through it (Copilot's own migration link, which
+    resolves to the source, is still skipped).
+  - *Claude Code, Gemini CLI, Goose, ACP, opencode, Grok, Muse, Copilot,
+    Amp, Codex:* their managed-home writes go through the helper, and a
+    host-home launch writes no session configuration into the operator's
+    home. Skills on a host-home launch are not installed and the omission is
+    logged with =reason = "no-session-private-location"=. Codex's host-home
+    MCP servers travel as =-c mcp_servers.<name>={...}= overrides; their
+    literal HTTP header values are set as variables on the command and named
+    in =env_http_headers=, so they stay off the command line. Details per
+    launcher are under "Sweep".
+  - *Behaviour changes.* New directories are =0700= and new files =0600=
+    (before: the umask). A link planted in a managed home fails the launch
+    (before: the write went through it). A host-home launch no longer
+    delivers skills for Claude Code, Copilot, Amp and Codex.
+
+* Test
+
+  Commands: =cargo test --offline -p ah-agents --lib -- <filters>= under
+  =timeout 3000=, in a container without the Nix dev shell; the
+  =llm-api-proxy= dev-dependency is left out for the run, since it pulls in
+  =ah-server= and ALSA. Each test was first run on the base plus the tests
+  alone (red), then with the fix (green), and each launcher's fix was undone
+  once at a call site (mutation). The red, mutation and green commits below
+  are local to the session that made them and were squashed into the fix;
+  the red trees are the base plus the tests, launcher by launcher, and the
+  green trees the fix as it grew.
+
+  | Run                     | Tree                                    | Result                                                        |
+  |-------------------------+-----------------------------------------+---------------------------------------------------------------|
+  | red, Qwen Code          | f205280e75 (427c47d67d + Qwen tests)    | 4 new tests fail as intended, 28 others pass                  |
+  | red, shared writers     | e59bba893d (+ hook and copy tests)      | both fail: the planted link was written through               |
+  | red, sweep 1            | a6b7d886f4 (+ Claude .. opencode tests) | 9 of 9 fail as intended                                       |
+  | red, sweep 2            | 4efcf76839 (+ Grok, Muse tests)         | 4 of 4 fail as intended                                       |
+  | red, Copilot and Amp    | 669adaaa20                              | 6 of 6 fail as intended                                       |
+  | red, Codex              | e962a11763, 590d69af95                  | 4 of 4 fail as intended                                       |
+  | mutation A              | fix with Qwen, hooks, copy undone       | the 4 targeted tests fail                                     |
+  | mutation B              | fix with Claude .. opencode undone      | the 6 targeted tests fail, the 3 others pass                  |
+  | mutation C              | fix with Grok, Muse undone              | the 2 targeted tests fail, the 2 others pass                  |
+  | mutation D              | fix with Copilot, Amp, Codex undone     | the 4 targeted tests fail, the 6 others pass                  |
+  | green 1                 | 9a710d9f5d (Qwen, helper, shared)       | 108 passed                                                    |
+  | green 2                 | 7d66f176fd (+ Claude .. opencode)       | 320 passed                                                    |
+  | green 3                 | 8a452f1f83 (+ Grok, Muse)               | 82 passed, 1 ignored (a live test)                            |
+  | green 4                 | 1c0f77423c (+ Copilot, Amp, Codex)      | 241 passed, 2 failed (environment, see below)                 |
+
+  The two failures of green 4 are older Copilot tests
+  (=placeholder_after_agent_launch_config_preserves_both_copilot_credential_roles=,
+  =test_get_user_api_key_sources=) that expect =GH_TOKEN= and =GITHUB_TOKEN=
+  to be unset; the container that ran them exports both as proxy
+  placeholders. With the two variables unset they pass on the same commit.
+
+  The tests, in the module of the code they cover:
+  - =qwen.rs=: =qwen_refuses_a_link_planted_at_the_qwen_dir_of_a_managed_home=,
+    =qwen_refuses_a_link_planted_at_the_settings_file_of_a_managed_home=,
+    =qwen_refuses_to_project_credentials_through_a_planted_link=,
+    =qwen_host_home_launch_leaves_the_operators_settings_alone=;
+  - =notification_capability/tui.rs=:
+    =hooks_are_never_written_through_a_link_planted_in_the_managed_home=;
+  - =credentials.rs=: =a_destination_planted_as_a_link_elsewhere_is_refused=;
+  - =managed_home_files.rs=: seven unit tests of the helper;
+  - the =<agent>_refuses_...= and =<agent>_host_home_launch_...= tests in
+    =claude.rs=, =gemini.rs=, =goose/mod.rs=, =acp.rs=, =opencode.rs=,
+    =grok.rs=, =muse.rs=, =copilot.rs=, =amp.rs= and =codex.rs=, with
+    =goose_launch_in_the_callers_own_home_copies_nothing_into_it= and
+    =copilot_never_writes_through_a_config_json_link_in_a_managed_home=.
+
+* Sweep: every launcher in =crates/ah-agents=
+
+  "Link" is a managed-home write that followed a planted link; "host" is a
+  host-home launch that wrote session configuration into the operator's
+  home.
+
+  | Launcher          | At the base      | Now                                                                                                                                                                                                                                 |
+  |-------------------+------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+  | Qwen Code         | link, host       | fixed                                                                                                                                                                                                                               |
+  | Claude Code       | link, host       | fixed: session home directories, hook settings, =.claude.json=, skills; open: =mcp-config.json=, the prompt directory, the resumed transcript                                                                                       |
+  | Gemini CLI        | link             | fixed: =settings.json= (auth, hooks), skills; MCP excluded (its own rework); open: the resumed session, the Windows exit-race script, the prompt directory                                                                          |
+  | Goose             | link, host       | fixed: the session home is prepared only when isolated, its directories through the helper; open: the resumed session store                                                                                                         |
+  | ACP               | host             | fixed: the bridged agents' homes are prepared only when isolated; a host-home codex-acp runs on the launch's =CODEX_HOME=                                                                                                          |
+  | opencode          | link             | fixed: the data directory; open: the snapshot plugin in the working tree                                                                                                                                                            |
+  | Grok              | link             | fixed: =config.toml=, the proxy model config, session settings, the login projection, a launch =GROK_HOME=                                                                                                                         |
+  | Muse              | link             | fixed: =settings.json= seeding, the snapshot plugin bundle                                                                                                                                                                          |
+  | Copilot CLI       | link, host       | fixed: =config.json= (Copilot's own migration link is left alone and the rewrite skipped), skills; open: =mcp-config.json=                                                                                                         |
+  | Amp               | link, host       | fixed: the data and config directories, skills                                                                                                                                                                                      |
+  | Codex CLI         | link, host       | fixed: the login and config copy, MCP =config.toml= (host home: =-c= overrides), skills; open: the =auth.json= removal, the resumed rollout, the prompt directory                                                                  |
+  | Antigravity CLI   | link (partly)    | the credential copy and turn hooks go through the fixed shared writers; open: the home directory, the settings seed (it checks the directories before writing, not the files), the keyring markers                                  |
+  | Antigravity GUI   | host             | open: =resolve_project= writes =~/.gemini/config/projects/<uuid>.json= (all policies =ALLOW=) and =projects.json= into the home of the running desktop app, which is the operator's own by construction; needs a design decision |
+  | Cursor, Cursor GUI | --              | excluded (covered by =ahsec-agent-sandbox-cursor-minimax-delivery=); their turn hooks and credential copy go through the fixed shared writers                                                                                       |
+  | MiniMax Code      | --               | excluded (=ahsec-agent-sandbox-cursor-minimax-delivery=)                                                                                                                                                                            |
+  | ZCode             | --               | excluded (=1-ahsec-zcode-env-hardening=)                                                                                                                                                                                           |
+
+* Open
+
+  - *Codex =auth.json= removal (high).* On an isolated launch with an
+    =--llm-api= server, credential copy on and an exported =CODEX_HOME=
+    holding a ChatGPT login, =prepare_launch= uses that =CODEX_HOME=
+    directly and then removes its =auth.json=: the operator's real login.
+  - *=mcp-config.json= (Claude Code, Copilot).* Written with
+    =std::fs::write= in the launch home: it follows a leaf link in a managed
+    home, and a host-home launch leaves =~/mcp-config.json= behind.
+  - *Prompt directories* (Claude Code, Gemini CLI, Codex):
+    =create_dir_all(<home>/.<agent>/agent-harbor-prompts)= follows a link;
+    the prompt file itself is =O_EXCL=, =0600=.
+  - *Resumed sessions* (=resumed_session.rs=: Claude Code, Gemini CLI,
+    Goose, Codex, Grok): =create_dir_all= and path-based opens; on a host
+    home they write the operator's own store by design.
+  - *Swallowed refusals.* Goose and ACP log a credential-copy or home
+    preparation error and launch anyway (a link at a credential file is
+    refused without writing, but the launch goes on); ACP's codex-acp then
+    runs with =CODEX_HOME=<home>/.codex=.
+  - *Muse's own subprocesses.* =muse plugins install= and
+    =muse plugins approve= run unsandboxed with the managed home as their
+    HOME, and Muse follows links there itself.
+  - *Grok's launch =GROK_HOME=*: a link at the root itself is followed (it
+    is the operator's choice); a host-home launch that names the real
+    =~/.grok= still gets the minimal config written into it.
+  - *Antigravity* (see "Sweep").
+  - *Codex host-home MCP overrides* put a server's command, arguments and
+    URL on Codex's command line, where every local user can read them while
+    it runs (header values travel as variables). The overrides were checked
+    against Codex's documented =-c= and =env_http_headers= syntax, not
+    against a Codex binary.
+  - *Docs.* =specs/3rd-Party-Agents/GitHub-Copilot-CLI.md=, =Amp.md=,
+    =Codex.md= and =Claude-Code.md= still say the launcher installs skills
+    on every launch; Shared Agent Configuration's delivery report may still
+    report host-home skills as delivered.
+  - *Hard links.* =managed_home_files::update= reads a hard-linked regular
+    file and writes the merged result into the home (the write replaces the
+    link, so the other name is untouched); low risk with
+    =fs.protected_hardlinks=1=.
+
+* Related
+
+  - [[file:2026-12-10-qwen-code-md-says-the-launcher-delivers-no-settings-or-hooks-but-it-writes-both.org][Qwen-Code.md says the launcher delivers no settings or hooks]]:
+    after this fix, a host-home launch writes neither.
+  - =crate::agent_config::keyed_files::unsafe_location= and
+    =agent_config/delivery.rs= (=location-unsafe=): Shared Agent
+    Configuration's delivery already refuses links, with a check made before
+    it writes. The new helper makes the check while it walks, with
+    =O_NOFOLLOW=.

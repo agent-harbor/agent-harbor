@@ -168,6 +168,9 @@ pub mod fake_agent_cli;
 /// launcher.
 pub mod launcher_lifecycle;
 pub mod llm_credentials;
+/// Writes into an Agent Harbor-managed home that refuse a symbolic link on the
+/// way or at the file, so nothing the agent left there redirects them.
+pub mod managed_home_files;
 pub mod mcp_config;
 pub mod message_rewriter;
 pub mod message_router;

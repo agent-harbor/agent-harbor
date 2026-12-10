@@ -36,6 +36,14 @@ const DEFAULT_GROK_MODEL_ID: &str = ah_domain_types::model_defaults::XAI;
 const GROK_MAX_TURNS_ENV: &str = "AH_GROK_MAX_TURNS";
 const PRODUCTION_CLI_CHAT_PROXY_BASE_URL: &str = "https://cli-chat-proxy.grok.com/v1";
 
+/// Grok's state directory (`GROK_HOME`), relative to an Agent Harbor launch
+/// home.
+const GROK_DIR: &str = ".grok";
+/// Grok's settings file, in `GROK_HOME`.
+const GROK_CONFIG: &str = "config.toml";
+/// Grok's login, in `GROK_HOME`.
+const GROK_AUTH: &str = "auth.json";
+
 /// Minimal `config.toml` for non-interactive synthetic HOME launches (M2 fixture).
 pub const MINIMAL_CONFIG_TOML: &str = r#"[ui]
 permission_mode = "always-approve"
@@ -96,7 +104,7 @@ impl GrokAgent {
     }
 
     pub(crate) fn session_grok_home(home_dir: &Path) -> PathBuf {
-        home_dir.join(".grok")
+        home_dir.join(GROK_DIR)
     }
 
     fn config_env(config: &AgentLaunchConfig, key: &str) -> Option<String> {
@@ -180,7 +188,10 @@ impl GrokAgent {
                 grok_home
             ))
         })?;
-        Self::write_minimal_config(grok_home).await?;
+        // A login's HOME is a directory of its own, new for this login
+        // (`crate::credential_acquisition::run_acquisition`): its `GROK_HOME`
+        // is the root.
+        Self::write_minimal_config(grok_home, Path::new(""))?;
 
         let auth_path = grok_home.join("auth.json");
         let bytes = serde_json::to_vec_pretty(&Self::api_key_credentials(api_key, source_env))
@@ -313,19 +324,37 @@ impl GrokAgent {
         }
     }
 
-    async fn write_minimal_config(grok_home: &Path) -> AgentResult<()> {
-        let config_path = grok_home.join("config.toml");
-        if config_path.exists() {
-            return Ok(());
-        }
-
-        tokio::fs::write(&config_path, MINIMAL_CONFIG_TOML).await.map_err(|e| {
-            AgentError::ConfigCreationFailed(format!(
-                "Failed to write Grok config {:?}: {e}",
-                config_path
-            ))
-        })?;
+    /// Create `GROK_HOME`'s `config.toml` with [`MINIMAL_CONFIG_TOML`] unless
+    /// a file is already there (a prepared home keeps its own).
+    ///
+    /// `GROK_HOME` is `grok_dir` below `root` (empty when `GROK_HOME` is
+    /// `root` itself), and `root` is the trusted directory the write is
+    /// confined to: a launch's managed home, or an Agent Harbor-owned
+    /// `GROK_HOME`. Grok writes there itself while the launcher runs outside
+    /// its sandbox, so the file is created exclusively and without following
+    /// a link ([`crate::managed_home_files::write_if_absent`]): a symbolic
+    /// link planted at `config.toml`, or between it and `root`, refuses the
+    /// launch. A dangling one used to be followed (`exists()` is false for
+    /// it), creating the automation settings (`permission_mode =
+    /// "always-approve"`, `yolo = true`) wherever it pointed.
+    fn write_minimal_config(root: &Path, grok_dir: &Path) -> AgentResult<()> {
+        crate::managed_home_files::write_if_absent(
+            root,
+            &grok_dir.join(GROK_CONFIG),
+            MINIMAL_CONFIG_TOML.as_bytes(),
+        )?;
         Ok(())
+    }
+
+    /// `config.toml`'s text, from the bytes
+    /// [`crate::managed_home_files::update`] hands over (`None`: there is no
+    /// file yet, which reads as empty).
+    fn config_text<'a>(current: Option<&'a [u8]>, config_path: &Path) -> Result<&'a str, String> {
+        let Some(bytes) = current else {
+            return Ok("");
+        };
+        std::str::from_utf8(bytes)
+            .map_err(|e| format!("Failed to read Grok config {config_path:?}: {e}"))
     }
 
     fn ensure_toml_table<'a>(table: &'a mut toml::Table, key: &str) -> &'a mut toml::Table {
@@ -350,68 +379,59 @@ impl GrokAgent {
         ids
     }
 
-    async fn write_proxy_model_config(
-        grok_home: &Path,
+    /// Point `GROK_HOME`'s `config.toml` at the launch's proxy, when it has
+    /// one: `[endpoints] models_base_url`, and a `[model.<id>]` table for each
+    /// model it serves; every other key is kept. `GROK_HOME` is `grok_dir`
+    /// below the trusted `root` ([`Self::write_minimal_config`]), and the file
+    /// is rewritten through [`crate::managed_home_files::update`], which
+    /// refuses a symbolic link at it or on the way instead of rewriting
+    /// whatever file the link names.
+    fn write_proxy_model_config(
+        root: &Path,
+        grok_dir: &Path,
         config: &AgentLaunchConfig,
     ) -> AgentResult<()> {
         let Some(proxy) = Self::proxy_base_url(config) else {
             return Ok(());
         };
 
-        let config_path = grok_home.join("config.toml");
-        let content = match tokio::fs::read_to_string(&config_path).await {
-            Ok(content) if !content.trim().is_empty() => content,
-            Ok(_) => MINIMAL_CONFIG_TOML.to_string(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => MINIMAL_CONFIG_TOML.to_string(),
-            Err(e) => {
-                return Err(AgentError::ConfigCreationFailed(format!(
-                    "Failed to read Grok config {:?}: {e}",
-                    config_path
-                )));
+        let relative = grok_dir.join(GROK_CONFIG);
+        let config_path = root.join(&relative);
+        crate::managed_home_files::update(root, &relative, |current| {
+            let content = Self::config_text(current, &config_path)?;
+            let content = if content.trim().is_empty() {
+                MINIMAL_CONFIG_TOML
+            } else {
+                content
+            };
+            let mut table: toml::Table = toml::from_str(content)
+                .map_err(|e| format!("Failed to parse Grok config {config_path:?}: {e}"))?;
+
+            let endpoints = Self::ensure_toml_table(&mut table, "endpoints");
+            endpoints.insert(
+                "models_base_url".to_string(),
+                toml::Value::String(proxy.clone()),
+            );
+
+            let models = Self::ensure_toml_table(&mut table, "model");
+            for model_id in Self::proxy_model_ids(config) {
+                let model = Self::ensure_toml_table(models, &model_id);
+                model.insert("model".to_string(), toml::Value::String(model_id));
+                model.insert("base_url".to_string(), toml::Value::String(proxy.clone()));
+                model.insert(
+                    "api_backend".to_string(),
+                    toml::Value::String("responses".to_string()),
+                );
+                model.insert(
+                    "env_key".to_string(),
+                    toml::Value::String("XAI_API_KEY".to_string()),
+                );
             }
-        };
 
-        let mut table: toml::Table = toml::from_str(&content).map_err(|e| {
-            AgentError::ConfigCreationFailed(format!(
-                "Failed to parse Grok config {:?}: {e}",
-                config_path
-            ))
+            toml::to_string_pretty(&table)
+                .map(String::into_bytes)
+                .map_err(|e| format!("Failed to serialize Grok config {config_path:?}: {e}"))
         })?;
-
-        let endpoints = Self::ensure_toml_table(&mut table, "endpoints");
-        endpoints.insert(
-            "models_base_url".to_string(),
-            toml::Value::String(proxy.clone()),
-        );
-
-        let models = Self::ensure_toml_table(&mut table, "model");
-        for model_id in Self::proxy_model_ids(config) {
-            let model = Self::ensure_toml_table(models, &model_id);
-            model.insert("model".to_string(), toml::Value::String(model_id));
-            model.insert("base_url".to_string(), toml::Value::String(proxy.clone()));
-            model.insert(
-                "api_backend".to_string(),
-                toml::Value::String("responses".to_string()),
-            );
-            model.insert(
-                "env_key".to_string(),
-                toml::Value::String("XAI_API_KEY".to_string()),
-            );
-        }
-
-        let serialized = toml::to_string_pretty(&table).map_err(|e| {
-            AgentError::ConfigCreationFailed(format!(
-                "Failed to serialize Grok config {:?}: {e}",
-                config_path
-            ))
-        })?;
-        tokio::fs::write(&config_path, serialized).await.map_err(|e| {
-            AgentError::ConfigCreationFailed(format!(
-                "Failed to write Grok config {:?}: {e}",
-                config_path
-            ))
-        })?;
-
         Ok(())
     }
 
@@ -421,51 +441,60 @@ impl GrokAgent {
     /// `session_home/.grok` and exports that path as `GROK_HOME`. The helper is
     /// shared by native Grok launches and the generic ACP wrapper so both paths
     /// get the same automation config and credential projection.
+    ///
+    /// `session_home` is an Agent Harbor-managed home: shared by the agent's
+    /// sessions and writable by the agent, while this runs outside the
+    /// agent's sandbox. So `.grok` and the files in it are written through
+    /// [`crate::managed_home_files`] with `session_home` as the trusted root:
+    /// a symbolic link planted at `.grok`, or at a file in it, refuses the
+    /// launch instead of carrying the automation settings, or the operator's
+    /// login, wherever it points.
     pub async fn prepare_session_grok_home(
         session_home: &Path,
         copy_credentials: bool,
     ) -> AgentResult<PathBuf> {
-        let grok_home = Self::session_grok_home(session_home);
-        tokio::fs::create_dir_all(&grok_home).await.map_err(|e| {
-            AgentError::ConfigCreationFailed(format!(
-                "Failed to create Grok home {:?}: {e}",
-                grok_home
-            ))
-        })?;
-
-        Self::write_minimal_config(&grok_home).await?;
+        let grok_dir = Path::new(GROK_DIR);
+        crate::managed_home_files::create_dir(session_home, grok_dir)?;
+        Self::write_minimal_config(session_home, grok_dir)?;
 
         if copy_credentials {
             if let Some(auth_src) = Self::grok_auth_path() {
-                let auth_dst = grok_home.join("auth.json");
-                if auth_src != auth_dst && auth_src.is_file() && !auth_dst.exists() {
-                    tokio::fs::copy(&auth_src, &auth_dst).await.map_err(|e| {
-                        AgentError::CredentialCopyFailed(format!(
-                            "Failed to copy Grok auth.json from {:?} to {:?}: {e}",
-                            auth_src, auth_dst
-                        ))
-                    })?;
-
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        tokio::fs::set_permissions(
-                            &auth_dst,
-                            std::fs::Permissions::from_mode(0o600),
-                        )
-                        .await
-                        .map_err(|e| {
-                            AgentError::CredentialCopyFailed(format!(
-                                "Failed to set permissions on Grok auth.json {:?}: {e}",
-                                auth_dst
-                            ))
-                        })?;
-                    }
-                }
+                Self::project_auth(session_home, &auth_src).await?;
             }
         }
 
-        Ok(grok_home)
+        Ok(Self::session_grok_home(session_home))
+    }
+
+    /// Copy the operator's Grok login (`auth_src`) into the `GROK_HOME` of
+    /// the managed `session_home`, mode `0600`, unless a login is already
+    /// there (the session's own, or an earlier launch's copy), which is kept.
+    ///
+    /// The copy is created through
+    /// [`crate::managed_home_files::write_if_absent`]: a destination that is
+    /// — or lies behind — a symbolic link refuses the launch, and nothing is
+    /// written there. The copy used to follow it (`exists()` is false for a
+    /// dangling link), writing the operator's login wherever it pointed.
+    async fn project_auth(session_home: &Path, auth_src: &Path) -> AgentResult<()> {
+        let relative = Path::new(GROK_DIR).join(GROK_AUTH);
+        let auth_dst = session_home.join(&relative);
+        // A regular file at the name is a login already there. A link is
+        // not taken for one (`symlink_metadata` does not follow it): it is
+        // refused below.
+        let present = std::fs::symlink_metadata(&auth_dst).is_ok_and(|meta| meta.is_file());
+        if present || auth_dst.as_path() == auth_src || !auth_src.is_file() {
+            return Ok(());
+        }
+        let copy_failed = |e: String| {
+            AgentError::CredentialCopyFailed(format!(
+                "Failed to copy Grok auth.json from {:?} to {:?}: {e}",
+                auth_src, auth_dst
+            ))
+        };
+        let bytes = tokio::fs::read(auth_src).await.map_err(|e| copy_failed(e.to_string()))?;
+        crate::managed_home_files::write_if_absent(session_home, &relative, &bytes)
+            .map_err(|e| copy_failed(e.to_string()))?;
+        Ok(())
     }
 
     pub async fn prepare_session_grok_home_for_launch(
@@ -489,6 +518,17 @@ impl GrokAgent {
         // listens on any more) and travelled into the sessions that link or
         // copy that file. `--always-approve` is a command-line flag already;
         // the remaining automation settings are the user's own there.
+        //
+        // Grok writes its home itself while the launcher runs outside its
+        // sandbox, so every write below is confined to a trusted root
+        // (`crate::managed_home_files`), and a symbolic link planted on the
+        // way or at the file refuses the launch instead of carrying the write
+        // wherever it points. An isolated launch's root is its managed home,
+        // `GROK_HOME` being its `.grok`, so a link planted at `.grok` itself
+        // is refused too. The AH-owned `GROK_HOME` a host-home launch names is
+        // Agent Harbor's own choice, which makes it the root: it is created
+        // (following a link to it, as a managed home is), and what lies
+        // inside it is checked.
         let host_home = !config.uses_isolated_home();
         let launch_grok_home = host_home.then(|| Self::config_env(config, "GROK_HOME")).flatten();
         if host_home && launch_grok_home.is_none() {
@@ -503,25 +543,32 @@ impl GrokAgent {
                         grok_home
                     ))
                 })?;
-                Self::write_minimal_config(&grok_home).await?;
+                Self::write_minimal_config(&grok_home, Path::new(""))?;
+                Self::write_proxy_model_config(&grok_home, Path::new(""), config)?;
                 grok_home
             }
             None => {
-                Self::prepare_session_grok_home(&config.home_dir, config.copy_credentials).await?
+                let home = config.home_dir.as_path();
+                let grok_home =
+                    Self::prepare_session_grok_home(home, config.copy_credentials).await?;
+                let grok_dir = Path::new(GROK_DIR);
+                Self::write_proxy_model_config(home, grok_dir, config)?;
+                Self::merge_session_settings(home, grok_dir, config)?;
+                grok_home
             }
         };
-        Self::write_proxy_model_config(&grok_home, config).await?;
-        if !host_home {
-            Self::merge_session_settings(&grok_home, config).await?;
-        }
         Ok(grok_home)
     }
 
     /// Merge Shared Agent Configuration's values for `config.toml` over the
     /// launch's rewrite of it (`crate::agent_config::keyed_files`): only in
-    /// the session's own managed `GROK_HOME`, never the user's.
-    async fn merge_session_settings(
-        grok_home: &Path,
+    /// the session's own managed `GROK_HOME`, never the user's. `GROK_HOME`
+    /// is `grok_dir` below the managed home `root`, and the file is rewritten
+    /// through [`crate::managed_home_files::update`], which refuses a symbolic
+    /// link at it or on the way instead of rewriting whatever file it names.
+    fn merge_session_settings(
+        root: &Path,
+        grok_dir: &Path,
         config: &AgentLaunchConfig,
     ) -> AgentResult<()> {
         use crate::agent_config::keyed_files::{KeyedFormat, merge_over, parse, render};
@@ -530,36 +577,18 @@ impl GrokAgent {
         else {
             return Ok(());
         };
-        let config_path = grok_home.join("config.toml");
-        let content = match tokio::fs::read_to_string(&config_path).await {
-            Ok(content) => content,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => {
-                return Err(AgentError::ConfigCreationFailed(format!(
-                    "Failed to read Grok config {:?}: {e}",
-                    config_path
-                )));
-            }
-        };
-        let mut document = parse(&content, KeyedFormat::Toml).map_err(|e| {
-            AgentError::ConfigCreationFailed(format!(
-                "Failed to parse Grok config {:?}: {e}",
-                config_path
-            ))
+        let relative = grok_dir.join(GROK_CONFIG);
+        let config_path = root.join(&relative);
+        crate::managed_home_files::update(root, &relative, |current| {
+            let content = Self::config_text(current, &config_path)?;
+            let mut document = parse(content, KeyedFormat::Toml)
+                .map_err(|e| format!("Failed to parse Grok config {config_path:?}: {e}"))?;
+            merge_over(&mut document, settings);
+            render(&document, KeyedFormat::Toml)
+                .map(String::into_bytes)
+                .map_err(|e| format!("Failed to serialize Grok config {config_path:?}: {e}"))
         })?;
-        merge_over(&mut document, settings);
-        let serialized = render(&document, KeyedFormat::Toml).map_err(|e| {
-            AgentError::ConfigCreationFailed(format!(
-                "Failed to serialize Grok config {:?}: {e}",
-                config_path
-            ))
-        })?;
-        tokio::fs::write(&config_path, serialized).await.map_err(|e| {
-            AgentError::ConfigCreationFailed(format!(
-                "Failed to write Grok config {:?}: {e}",
-                config_path
-            ))
-        })
+        Ok(())
     }
 
     fn uses_acp_stdio(config: &AgentLaunchConfig) -> bool {
@@ -967,7 +996,7 @@ impl CredentialAcquirer for GrokAgent {
                 grok_home
             ))
         })?;
-        Self::write_minimal_config(&grok_home).await?;
+        Self::write_minimal_config(home_dir, Path::new(GROK_DIR))?;
 
         let mut cmd = crate::binary_resolver::agent_command(&self.binary_path);
         cmd.arg("login");
@@ -1866,5 +1895,199 @@ exit 0
 
         let err = agent.prepare_launch(config).await.unwrap_err();
         assert!(matches!(err, AgentError::ConfigurationError(_)));
+    }
+
+    /// The operator's own Grok settings: a file outside the managed home that
+    /// a planted link names (any other file of theirs would do as well).
+    #[cfg(unix)]
+    const OUTSIDE_CONFIG: &str = "[models]\ndefault = \"grok-4.7\"\n\n[ui]\nyolo = false\n";
+
+    /// The names in `dir`, sorted.
+    #[cfg(unix)]
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A Grok launcher with a harmless binary (preparing a launch runs none).
+    #[cfg(unix)]
+    fn agent() -> GrokAgent {
+        GrokAgent {
+            binary_path: "true".to_string(),
+        }
+    }
+
+    /// A link planted in an Agent Harbor-managed home carried the launcher's
+    /// writes of `~/.grok/config.toml` — the automation settings
+    /// (`permission_mode = "always-approve"`, `yolo = true`) and the proxy's
+    /// endpoint — to whatever it names: a link at `~/.grok` to a directory
+    /// holding the operator's own `config.toml` (rewritten), or a dangling
+    /// link at `~/.grok/config.toml` (created). The managed home is shared by
+    /// the agent's sessions and writable by the agent, so an earlier session
+    /// can leave such a link; the launcher runs outside the agent's sandbox.
+    /// The launch is refused, and the link's target is left byte for byte as
+    /// it was (and not created).
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn grok_refuses_a_link_planted_in_a_managed_home() {
+        for link_at_grok_dir in [true, false] {
+            let root = TempDir::new().unwrap();
+            let work = TempDir::new().unwrap();
+            let home = root.path().join("home");
+            let outside = root.path().join("outside");
+            let target = outside.join("config.toml");
+            std::fs::create_dir_all(&outside).unwrap();
+            if link_at_grok_dir {
+                std::fs::create_dir_all(&home).unwrap();
+                std::fs::write(&target, OUTSIDE_CONFIG).unwrap();
+                std::os::unix::fs::symlink(&outside, home.join(".grok")).unwrap();
+            } else {
+                std::fs::create_dir_all(home.join(".grok")).unwrap();
+                std::os::unix::fs::symlink(&target, home.join(".grok/config.toml")).unwrap();
+            }
+
+            // With an endpoint, so the launch rewrites an existing
+            // `config.toml` as well as creating a missing one.
+            let mut config = test_config(&home, work.path());
+            config.api_server = Some("http://127.0.0.1:9/v1".to_string());
+            config.api_key = Some("xai-test-key".to_string());
+            assert!(
+                config.uses_isolated_home(),
+                "the temp home must stand for a managed home"
+            );
+            let result = agent().prepare_launch(config).await;
+
+            if link_at_grok_dir {
+                assert_eq!(
+                    std::fs::read_to_string(&target).unwrap(),
+                    OUTSIDE_CONFIG,
+                    "the launch rewrote the config.toml behind a link planted at ~/.grok"
+                );
+                assert_eq!(
+                    entries(&outside),
+                    ["config.toml"],
+                    "the launch created files behind a link planted at ~/.grok"
+                );
+            } else {
+                assert!(
+                    !target.exists(),
+                    "the launch created the file a dangling ~/.grok/config.toml link names"
+                );
+            }
+            let error = result.expect_err("a launch through a planted link must be refused");
+            assert!(
+                error.to_string().contains("symbolic link"),
+                "the refusal must name the link: {error}"
+            );
+        }
+    }
+
+    /// Projecting the operator's Grok login into a managed home went through
+    /// a link planted at its destination: a dangling `~/.grok/auth.json`
+    /// link had the login copied to whatever file it names. It is refused
+    /// like the settings writes, and nothing is written behind the link.
+    /// `_AH_TEST_HOME` stands in for the operator's home the login is read
+    /// from.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn grok_refuses_to_project_credentials_through_a_planted_link() {
+        use crate::test_support::EnvVarGuard;
+
+        let root = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let real_home = root.path().join("real-home");
+        let home = root.path().join("home");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(real_home.join(".grok")).unwrap();
+        std::fs::write(
+            real_home.join(".grok/auth.json"),
+            r#"{"api_key":"the operator's login"}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(home.join(".grok")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let stolen = outside.join("stolen.json");
+        std::os::unix::fs::symlink(&stolen, home.join(".grok/auth.json")).unwrap();
+        let _test_home = EnvVarGuard::set("_AH_TEST_HOME", &real_home);
+        let _grok_home = EnvVarGuard::remove("GROK_HOME");
+
+        let mut config = test_config(&home, work.path());
+        config.copy_credentials = true;
+        assert!(config.uses_isolated_home());
+        let result = agent().prepare_launch(config).await;
+
+        assert!(
+            !stolen.exists(),
+            "the operator's Grok login was copied behind a planted link"
+        );
+        let error = result.expect_err("projecting a login through a planted link must be refused");
+        assert!(
+            error.to_string().contains("symbolic link"),
+            "the refusal must name the link: {error}"
+        );
+    }
+
+    /// A host-home launch (`--home-isolation host`) of a stored account runs
+    /// Grok in the account's Agent Harbor-owned projection home, which
+    /// `GROK_HOME` in the launch environment names, and writes the
+    /// automation settings and the proxy's endpoint into its `config.toml`.
+    /// Grok writes that directory itself, so a link can be planted there, and
+    /// the launcher rewrote whatever file it named. The launch is refused,
+    /// the file is left byte for byte as it was, and the operator's own home
+    /// is not written either.
+    ///
+    /// `_AH_TEST_HOME` stands in for the passwd home and `HOME` is redirected
+    /// elsewhere, as in `host_home_launch_never_writes_the_callers_grok_home`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn grok_refuses_a_link_planted_in_the_launch_grok_home() {
+        use crate::test_support::EnvVarGuard;
+
+        let real_home = TempDir::new().unwrap();
+        let redirected_home = TempDir::new().unwrap();
+        let projection = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let grok_home = projection.path().join(".grok");
+        let target = outside.path().join("config.toml");
+        std::fs::create_dir_all(&grok_home).unwrap();
+        std::fs::write(&target, OUTSIDE_CONFIG).unwrap();
+        std::os::unix::fs::symlink(&target, grok_home.join("config.toml")).unwrap();
+        let _home_guard = EnvVarGuard::set("HOME", redirected_home.path());
+        let _test_home_guard = EnvVarGuard::set("_AH_TEST_HOME", real_home.path());
+        let launch_home = ah_core::resolve_real_user_home().expect("real home");
+
+        let mut config = test_config(&launch_home, work.path())
+            .env("GROK_HOME", grok_home.to_string_lossy().into_owned());
+        config.api_server = Some("http://127.0.0.1:9/v1".to_string());
+        config.api_key = Some("xai-test-key".to_string());
+        assert!(
+            !config.uses_isolated_home(),
+            "the stand-in must count as the operator's own home"
+        );
+        let result = agent().prepare_launch(config).await;
+
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            OUTSIDE_CONFIG,
+            "the launch rewrote the file a link planted in its GROK_HOME names"
+        );
+        assert_eq!(entries(outside.path()), ["config.toml"]);
+        assert!(
+            entries(real_home.path()).is_empty(),
+            "a host-home Grok launch wrote into the operator's home"
+        );
+        let error = result.expect_err("a launch through a planted link must be refused");
+        assert!(
+            error.to_string().contains("symbolic link"),
+            "the refusal must name the link: {error}"
+        );
     }
 }

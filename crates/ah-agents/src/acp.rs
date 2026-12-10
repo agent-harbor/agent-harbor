@@ -423,15 +423,43 @@ impl AgentExecutor for AcpAgent {
 
         cmd.arg("--acp-agent-cmd").arg(launch.to_command_string());
 
+        // The bridged agent runs with the launch home as its HOME
+        // (`--session-home` above). Only an Agent Harbor-managed home
+        // (`AgentLaunchConfig::uses_isolated_home`) is prepared for it below. A
+        // host-home launch (`--home-isolation host`) runs it in the operator's
+        // own home, on the operator's own configuration and login, and writes
+        // nothing there: preparing that home left `~/.codex`, `~/.claude` and
+        // `~/.local/share/opencode` behind in it, and in a caller's `$HOME`
+        // that is not the real (passwd) home, copied the real home's Codex and
+        // OpenCode logins into it.
+        let isolated_home = config.uses_isolated_home();
+        if !isolated_home {
+            debug!(
+                home = %config.home_dir.display(),
+                binary = %binary_name,
+                "Host-home ACP launch: not preparing the bridged agent's home; it uses the \
+                 operator's own configuration"
+            );
+        }
+
         // codex-acp: Set up CODEX_HOME
         let bridged_codex_home = if binary_name.contains("codex-acp") {
-            let codex_home =
+            let codex_home = if isolated_home {
                 crate::codex::prepare_session_codex_home(&config.home_dir, config.copy_credentials)
                     .await
                     .unwrap_or_else(|e| {
                         warn!("Failed to prepare CODEX_HOME: {}", e);
                         config.home_dir.join(".codex")
-                    });
+                    })
+            } else {
+                // The Codex home of a host-home launch, chosen as the native
+                // Codex launcher chooses it (`codex::host_launch_codex_home`):
+                // one this launch's environment names (a stored account's
+                // projection home), else the caller's exported one, else
+                // `~/.codex`.
+                crate::resumed_session::child_env(&config, "CODEX_HOME")
+                    .unwrap_or_else(|| config.home_dir.join(".codex"))
+            };
             cmd.env("CODEX_HOME", &codex_home);
             Some(codex_home)
         } else {
@@ -439,7 +467,9 @@ impl AgentExecutor for AcpAgent {
         };
 
         // claude-code-acp: Set up Claude credentials in session home
-        if binary_name.contains("claude-code-acp") || binary_name.contains("claude-acp") {
+        if isolated_home
+            && (binary_name.contains("claude-code-acp") || binary_name.contains("claude-acp"))
+        {
             if let Err(e) = crate::claude::prepare_session_claude_home(
                 &config.home_dir,
                 config.copy_credentials,
@@ -454,7 +484,7 @@ impl AgentExecutor for AcpAgent {
         // OpenCode uses XDG directories on every platform, so with the session
         // home as HOME (and XDG_DATA_HOME unset or pinned below it) it uses
         // $HOME/.local/share/opencode/ (`ah_core::agent_paths`).
-        if binary_name == "opencode" {
+        if isolated_home && binary_name == "opencode" {
             if let Err(e) = crate::opencode::prepare_session_opencode_home(
                 &config.home_dir,
                 config.copy_credentials,
@@ -1552,5 +1582,157 @@ mod tests {
                 assert_eq!(response.get(), "true");
             })
             .await;
+    }
+
+    /// The tree under `dir` as sorted `(relative path, content)` pairs.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn tree_snapshot(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+            let Ok(listing) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in listing.flatten() {
+                let path = entry.path();
+                let relative = path.strip_prefix(root).unwrap().display().to_string();
+                if path.is_dir() {
+                    out.push((format!("{relative}/"), Vec::new()));
+                    walk(root, &path, out);
+                } else {
+                    out.push((relative, std::fs::read(&path).unwrap_or_default()));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(dir, dir, &mut out);
+        out.sort();
+        out
+    }
+
+    /// The operator's OpenCode and Codex logins, relative to the stand-in for
+    /// their real home.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    const OPERATORS_LOGINS: [(&str, &str); 2] = [
+        (
+            ".local/share/opencode/auth.json",
+            r#"{"openai":{"type":"api","key":"k"}}"#,
+        ),
+        (".codex/auth.json", r#"{"OPENAI_API_KEY":"k"}"#),
+    ];
+
+    /// An ACP launch whose home is the caller's own runs the bridged agent in
+    /// that home: `ah tui acp-client` gives it the launch home as `HOME`
+    /// (`--session-home`), where it reads the operator's own configuration and
+    /// login. The launcher still prepared that home as if Agent Harbor owned
+    /// it: `~/.local/share/opencode` for `opencode acp`, `~/.codex` for
+    /// `codex-acp`, `~/.claude` for `claude-code-acp`. A host-home launch
+    /// (`--home-isolation host`) left them behind in the operator's real home,
+    /// and a launch in a caller's `$HOME` that is not the real (passwd) home
+    /// also had the real home's OpenCode and Codex logins copied into it.
+    /// Neither home is written now; `codex-acp` is still pointed at the launch
+    /// home's `~/.codex`, and an Agent Harbor-managed home is still prepared.
+    ///
+    /// `_AH_TEST_HOME` stands in for the passwd home (what
+    /// `build_agent_config` passes for `--home-isolation host`), and `HOME` is
+    /// redirected elsewhere, as a sandbox wrapper or a test does.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(env)]
+    async fn acp_host_home_launch_prepares_no_agent_home() {
+        use crate::test_support::EnvVarGuard;
+
+        // (binary, arguments, the directory the launcher prepares for it).
+        let bridged: [(&str, &[&str], &str); 3] = [
+            ("opencode", &["acp"], ".local/share/opencode"),
+            ("codex-acp", &[], ".codex"),
+            ("claude-code-acp", &[], ".claude"),
+        ];
+        for (binary, args, agent_dir) in bridged {
+            for launch_in_real_home in [true, false] {
+                let real_home = TempDir::new().expect("real home");
+                let callers_home = TempDir::new().expect("caller's HOME");
+                let work = TempDir::new().expect("work tempdir");
+                if !launch_in_real_home {
+                    // The logins a launch in the caller's own HOME copied there.
+                    for (login, content) in OPERATORS_LOGINS {
+                        let path = real_home.path().join(login);
+                        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                        std::fs::write(&path, content).unwrap();
+                    }
+                }
+                let _home_guard = EnvVarGuard::set("HOME", callers_home.path());
+                let _test_home_guard = EnvVarGuard::set("_AH_TEST_HOME", real_home.path());
+                let _codex_home_guard = EnvVarGuard::remove("CODEX_HOME");
+                let real_before = tree_snapshot(real_home.path());
+                let launch_home = if launch_in_real_home {
+                    ah_core::resolve_real_user_home().expect("real home")
+                } else {
+                    callers_home.path().to_path_buf()
+                };
+
+                let config = AgentLaunchConfig::new(&launch_home)
+                    .working_dir(work.path())
+                    .copy_credentials(true)
+                    .acp_stdio_command_with_args(binary, args.iter().copied());
+                assert!(
+                    !config.uses_isolated_home(),
+                    "{} must count as the caller's own home",
+                    launch_home.display()
+                );
+                let cmd = AcpAgent::with_binary("true")
+                    .prepare_launch(config)
+                    .await
+                    .expect("prepare_launch");
+
+                assert_eq!(
+                    tree_snapshot(real_home.path()),
+                    real_before,
+                    "a `{binary}` ACP launch wrote into the real home \
+                     (launched in it: {launch_in_real_home})"
+                );
+                let written = tree_snapshot(callers_home.path());
+                assert!(
+                    written.is_empty(),
+                    "a `{binary}` ACP launch wrote into the caller's HOME \
+                     (launched in the real home: {launch_in_real_home}): {written:?}"
+                );
+                let launch_args = command_args(&cmd);
+                assert!(
+                    launch_args
+                        .windows(2)
+                        .any(|w| w == ["--session-home", launch_home.to_str().unwrap()]),
+                    "the bridged agent must run in the launch home: {launch_args:?}"
+                );
+                if binary == "codex-acp" {
+                    assert_eq!(
+                        command_envs(&cmd).get("CODEX_HOME").map(String::as_str),
+                        launch_home.join(".codex").to_str(),
+                        "codex-acp must run on the launch home's own Codex home"
+                    );
+                }
+            }
+
+            // An Agent Harbor-managed home is still prepared for the agent.
+            let managed_home = TempDir::new().expect("managed home");
+            let real_home = TempDir::new().expect("real home");
+            let work = TempDir::new().expect("work tempdir");
+            let _test_home_guard = EnvVarGuard::set("_AH_TEST_HOME", real_home.path());
+            let _codex_home_guard = EnvVarGuard::remove("CODEX_HOME");
+            let config = AgentLaunchConfig::new(managed_home.path())
+                .working_dir(work.path())
+                .copy_credentials(false)
+                .acp_stdio_command_with_args(binary, args.iter().copied());
+            assert!(
+                config.uses_isolated_home(),
+                "the temp home must stand for a managed home"
+            );
+            let _cmd = AcpAgent::with_binary("true")
+                .prepare_launch(config)
+                .await
+                .expect("prepare_launch");
+            assert!(
+                managed_home.path().join(agent_dir).is_dir(),
+                "a `{binary}` ACP launch no longer prepares {agent_dir} in a managed home"
+            );
+        }
     }
 }

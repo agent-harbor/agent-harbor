@@ -11,22 +11,20 @@ use tracing::{debug, warn};
 ///
 /// This is a helper function for copying credential files and configurations
 /// from the user's home directory to a custom agent HOME directory.
+///
+/// `dst_base` is an Agent Harbor-managed home, which the agent itself can
+/// write: each file is written there through [`crate::managed_home_files`],
+/// which refuses a symbolic link on the way or at the file (the copy fails
+/// with an error naming it, and nothing is written behind the link). A link
+/// left there would otherwise have the operator's credentials copied over —
+/// or next to — whatever file it names. `files` are plain paths relative to
+/// both bases.
 pub async fn copy_files(files: &[PathBuf], src_base: &Path, dst_base: &Path) -> AgentResult<()> {
     for file in files {
         let src_path = src_base.join(file);
         let dst_path = dst_base.join(file);
 
         if src_path.exists() {
-            // Create parent directory if needed
-            if let Some(parent) = dst_path.parent() {
-                fs::create_dir_all(parent).await.map_err(|e| {
-                    AgentError::CredentialCopyFailed(format!(
-                        "Failed to create directory {:?}: {}",
-                        parent, e
-                    ))
-                })?;
-            }
-
             // Copying a file onto itself is not a copy, and must not be an
             // error.
             //
@@ -41,7 +39,8 @@ pub async fn copy_files(files: &[PathBuf], src_base: &Path, dst_base: &Path) -> 
             // starts — every `ah copilot` session after the first one in a
             // given `AH_HOME` failed this way. POSIX is worse rather than
             // better: `copy` there SUCCEEDS and truncates the file to nothing,
-            // silently discarding the configuration.
+            // silently discarding the configuration. Nothing is written in
+            // that case, so the link is not followed for a write either.
             let same_file = match (
                 std::fs::canonicalize(&src_path),
                 std::fs::canonicalize(&dst_path),
@@ -57,8 +56,10 @@ pub async fn copy_files(files: &[PathBuf], src_base: &Path, dst_base: &Path) -> 
                 continue;
             }
 
-            // Copy the file
-            fs::copy(&src_path, &dst_path).await.map_err(|e| {
+            let contents = fs::read(&src_path).await.map_err(|e| {
+                AgentError::CredentialCopyFailed(format!("Failed to read {:?}: {}", src_path, e))
+            })?;
+            crate::managed_home_files::write(dst_base, file, &contents).map_err(|e| {
                 AgentError::CredentialCopyFailed(format!(
                     "Failed to copy {:?} to {:?}: {}",
                     src_path, dst_path, e
@@ -202,6 +203,57 @@ mod tests {
             r#"{"theme":"dark"}"#,
             "the file must survive the copy that had nothing to do"
         );
+    }
+
+    /// A destination the managed home's agent replaced with a link to a file
+    /// elsewhere — one that exists, or one that does not — or a directory on
+    /// the way it made a link, is refused: the operator's credentials are
+    /// neither copied over the file the link names nor next to it.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_destination_planted_as_a_link_elsewhere_is_refused() {
+        const OUTSIDE: &str = "the operator's other file\n";
+        for planted in ["at the file", "at a missing file", "at the directory"] {
+            let temp = TempDir::new().unwrap();
+            let src = temp.path().join("src");
+            let dst = temp.path().join("dst");
+            let outside = temp.path().join("outside");
+            std::fs::create_dir_all(src.join(".agent")).unwrap();
+            write(src.join(".agent/creds.json"), "secret").unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            write(outside.join("creds.json"), OUTSIDE).unwrap();
+            if planted == "at the directory" {
+                std::fs::create_dir_all(&dst).unwrap();
+                std::os::unix::fs::symlink(&outside, dst.join(".agent")).unwrap();
+            } else {
+                std::fs::create_dir_all(dst.join(".agent")).unwrap();
+                let target = if planted == "at the file" {
+                    outside.join("creds.json")
+                } else {
+                    outside.join("stolen.json")
+                };
+                std::os::unix::fs::symlink(target, dst.join(".agent/creds.json")).unwrap();
+            }
+
+            let error = copy_files(&[PathBuf::from(".agent/creds.json")], &src, &dst)
+                .await
+                .expect_err("a planted link must be refused");
+            assert!(
+                error.to_string().contains("is a symbolic link"),
+                "link {planted}: {error}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(outside.join("creds.json")).unwrap(),
+                OUTSIDE,
+                "link {planted}"
+            );
+            let beside: Vec<_> = std::fs::read_dir(&outside)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert_eq!(beside, ["creds.json"], "link {planted}: nothing created");
+        }
     }
 
     /// Verifies directory copied recursively including subdirectories.

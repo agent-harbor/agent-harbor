@@ -13,6 +13,20 @@ use std::process::Stdio;
 use tokio::process::Child;
 use tracing::{debug, info, warn};
 
+/// Copilot CLI's configuration and state directory, relative to the launch
+/// home: the launcher points `$COPILOT_HOME` at it.
+const COPILOT_DIR: &str = ".copilot";
+/// Copilot CLI's internal state file, relative to the launch home
+/// (`$COPILOT_HOME/config.json`): its stored logins, trusted folders and theme.
+const COPILOT_CONFIG: &str = ".copilot/config.json";
+
+/// A skill's `SKILL.md`, relative to the launch home:
+/// `$COPILOT_HOME/skills/<name>/SKILL.md`, where Copilot CLI reads personal
+/// skills.
+fn copilot_skill_file(name: &str) -> PathBuf {
+    Path::new(COPILOT_DIR).join("skills").join(name).join("SKILL.md")
+}
+
 pub struct CopilotAgent {
     binary_path: String,
 }
@@ -107,6 +121,24 @@ impl CopilotAgent {
     /// session values (`crate::agent_config::keyed_files`) over this rewrite,
     /// so they win over the launcher's own keys (its `theme`) and every other
     /// key of the file, Copilot's login among them, is kept.
+    ///
+    /// `home_dir` is an Agent Harbor-managed home (`prepare_launch` calls this
+    /// only when [`AgentLaunchConfig::uses_isolated_home`]): it is shared by
+    /// the agent's sessions and writable by the agent, while the launcher runs
+    /// outside the agent's sandbox with the operator's rights. The rewrite
+    /// therefore goes through [`crate::managed_home_files::update`], which
+    /// refuses a symbolic link at `~/.copilot` or at `config.json` and then
+    /// writes nothing: a link an earlier session planted there used to carry
+    /// the launcher's read and rewrite of the file to wherever it pointed.
+    ///
+    /// One link there is Copilot's own: its start-up migration moves
+    /// `config.json` out of the session home and leaves behind a link that
+    /// resolves to the operator's own Copilot configuration
+    /// (`crate::credentials::copy_files` skips copying onto it for the same
+    /// reason). Writing through that link rewrites the operator's real
+    /// `config.json`; refusing it fails every launch after the first. It is
+    /// left as it is and the rewrite is skipped, with a warning
+    /// ([`Self::copilots_own_config_link`]).
     async fn setup_onboarding_skip_with(
         &self,
         home_dir: &Path,
@@ -115,28 +147,79 @@ impl CopilotAgent {
     ) -> AgentResult<()> {
         debug!("Setting up Copilot CLI configuration to skip onboarding");
 
-        let config_dir = self.config_dir(home_dir);
+        let cfg_path = home_dir.join(COPILOT_CONFIG);
+        if let Some(resolved) = Self::copilots_own_config_link(home_dir) {
+            warn!(
+                component = "ah-agents",
+                operation = "copilot_config_rewrite",
+                agent = "copilot",
+                link = %cfg_path.display(),
+                resolves_to = %resolved.display(),
+                session_settings_skipped = session_settings.is_some(),
+                "not rewriting the session's Copilot config.json: it is the link Copilot's \
+                 start-up migration leaves to the operator's own configuration, which the \
+                 launcher never writes through; this launch gets no theme, trusted folders or \
+                 session settings from the launcher"
+            );
+            return Ok(());
+        }
 
-        tokio::fs::create_dir_all(&config_dir).await.map_err(|e| {
-            AgentError::ConfigCreationFailed(format!(
-                "Failed to create Copilot config directory: {}",
-                e
-            ))
+        crate::managed_home_files::update(home_dir, Path::new(COPILOT_CONFIG), |current| {
+            Self::onboarding_config(current, working_dir, session_settings)
         })?;
 
-        let cfg_path = config_dir.join("config.json");
+        debug!("Created/updated Copilot configuration at {:?}", cfg_path);
+        Ok(())
+    }
 
+    /// What the managed home's `~/.copilot/config.json` resolves to when it is
+    /// the link Copilot CLI's start-up migration leaves there: a symbolic link,
+    /// in a real `~/.copilot` directory, that resolves to the same file as the
+    /// operator's own `.copilot/config.json` (in `$HOME`, which the credential
+    /// copy reads, or in the real user home). `None` for anything else (no
+    /// file, a regular file, a link at `~/.copilot`, a link to another file
+    /// or to nothing), which [`crate::managed_home_files::update`] then
+    /// rewrites or refuses.
+    ///
+    /// The answer only ever leads to writing nothing, so a link swapped in
+    /// after this check is still never written through.
+    fn copilots_own_config_link(home: &Path) -> Option<PathBuf> {
+        let dir = std::fs::symlink_metadata(home.join(COPILOT_DIR)).ok()?;
+        let link = home.join(COPILOT_CONFIG);
+        let file = std::fs::symlink_metadata(&link).ok()?;
+        if !dir.file_type().is_dir() || !file.file_type().is_symlink() {
+            return None;
+        }
+        let resolved = std::fs::canonicalize(&link).ok()?;
+        let operator_homes = std::env::var_os("HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .into_iter()
+            .chain(ah_core::resolve_real_user_home());
+        let is_the_operators = operator_homes
+            .filter_map(|own_home| std::fs::canonicalize(own_home.join(COPILOT_CONFIG)).ok())
+            .any(|own_config| own_config == resolved);
+        is_the_operators.then_some(resolved)
+    }
+
+    /// The managed home's `~/.copilot/config.json` after the launcher's
+    /// rewrite, made from its `current` bytes (`None`: there is no file yet):
+    /// every key kept (Copilot's login among them), `theme` set to `dark`,
+    /// the session home's entries and `working_dir` added to
+    /// `trusted_folders`, then Shared Agent Configuration's
+    /// `session_settings` merged over the result. Bytes that are not a JSON
+    /// object are replaced, as before.
+    fn onboarding_config(
+        current: Option<&[u8]>,
+        working_dir: &Path,
+        session_settings: Option<serde_json::Value>,
+    ) -> Result<Vec<u8>, String> {
         let mut obj = serde_json::Map::new();
-        if cfg_path.exists() {
-            match tokio::fs::read_to_string(&cfg_path).await {
-                Ok(content) => {
-                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
-                        if let Some(map) = val.as_object() {
-                            obj = map.clone();
-                        }
-                    }
-                }
-                Err(e) => warn!("Failed to read existing Copilot config.json: {}", e),
+        if let Some(content) = current {
+            if let Ok(serde_json::Value::Object(map)) =
+                serde_json::from_slice::<serde_json::Value>(content)
+            {
+                obj = map;
             }
         }
 
@@ -170,22 +253,8 @@ impl CopilotAgent {
         if let Some(settings) = session_settings {
             crate::agent_config::keyed_files::merge_over(&mut document, settings);
         }
-        let out = serde_json::to_string_pretty(&document).map_err(|e| {
-            AgentError::ConfigCreationFailed(format!(
-                "Failed to serialize Copilot config.json: {}",
-                e
-            ))
-        })?;
-
-        tokio::fs::write(&cfg_path, out).await.map_err(|e| {
-            AgentError::ConfigCreationFailed(format!(
-                "Failed to write Copilot config.json at {:?}: {}",
-                cfg_path, e
-            ))
-        })?;
-
-        debug!("Created/updated Copilot configuration at {:?}", cfg_path);
-        Ok(())
+        serde_json::to_vec_pretty(&document)
+            .map_err(|e| format!("Failed to serialize Copilot config.json: {e}"))
     }
 
     /// Get structured Copilot CLI status information
@@ -590,26 +659,47 @@ impl AgentExecutor for CopilotAgent {
             );
         }
 
-        // Install skill files
-        for skill in &config.skill_files {
-            let skill_dir = config.home_dir.join(format!(".copilot/skills/{}", skill.name));
-            std::fs::create_dir_all(&skill_dir).map_err(|e| {
-                AgentError::ConfigCreationFailed(format!(
-                    "Failed to create skill directory {:?}: {}",
-                    skill_dir, e
-                ))
-            })?;
-            let skill_path = skill_dir.join("SKILL.md");
-            std::fs::write(&skill_path, &skill.content).map_err(|e| {
-                AgentError::ConfigCreationFailed(format!(
-                    "Failed to write skill file {:?}: {}",
-                    skill_path, e
-                ))
-            })?;
-            info!(
-                "Copilot CLI: Installed skill '{}' at {:?}",
-                skill.name, skill_path
-            );
+        // Skills go into the launch home's `$COPILOT_HOME/skills`, where
+        // Copilot CLI reads personal skills. A launch that runs in the
+        // operator's own home has no session-private location for them:
+        // writing the real `~/.copilot/skills` would leave the skill in every
+        // later Copilot session Agent Harbor did not launch, so nothing is
+        // written and the omission is logged (Shared-Agent-Configuration
+        // README, "Delivery", reason `no-session-private-location`). A managed
+        // home is shared by the agent's sessions and writable by the agent,
+        // so each file goes through `crate::managed_home_files`: a symbolic
+        // link on the way or at `SKILL.md`, or a skill name that is not a
+        // plain path, refuses the launch instead of carrying the write out of
+        // the home.
+        if !config.skill_files.is_empty() {
+            if using_custom_home {
+                for skill in &config.skill_files {
+                    let relative = copilot_skill_file(&skill.name);
+                    crate::managed_home_files::write(
+                        &config.home_dir,
+                        &relative,
+                        skill.content.as_bytes(),
+                    )?;
+                    let skill_path = config.home_dir.join(relative);
+                    info!(
+                        "Copilot CLI: Installed skill '{}' at {:?}",
+                        skill.name, skill_path
+                    );
+                }
+            } else {
+                let skills: Vec<&str> =
+                    config.skill_files.iter().map(|skill| skill.name.as_str()).collect();
+                warn!(
+                    component = "ah-agents",
+                    operation = "skill_install",
+                    agent = "copilot",
+                    skills = ?skills,
+                    reason = "no-session-private-location",
+                    "not installing skills: Copilot CLI's personal skills live in \
+                     $COPILOT_HOME/skills, which this launch points at the operator's real \
+                     ~/.copilot"
+                );
+            }
         }
 
         // The operator's arguments after `--`, verbatim. The prompt travels as
@@ -2164,5 +2254,259 @@ mod tests {
             "--no-auto-update must be the first Copilot argument, before any subcommand or \
              prompt; node-wrap prefix was {node_wrap_prefix} arg(s), got {args:?}"
         );
+    }
+
+    // The helpers below serve only the `cfg(unix)` and Linux/macOS tests that
+    // follow, so they are gated the same way their users are.
+
+    /// What a planted link points at: the operator's own Copilot
+    /// `config.json` (or any other file the link names).
+    #[cfg(unix)]
+    const OUTSIDE_CONFIG: &str = "{\n  \"theme\": \"the operator's own\"\n}\n";
+
+    /// A skill the operator installed themselves, which a launch must leave
+    /// as it is.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    const OPERATORS_SKILL: &str = "---\nname: copilot-launch-skill\ndescription: theirs\n---\n";
+
+    /// A Copilot launcher whose binary is harmless (`prepare_launch` never
+    /// runs it).
+    #[cfg(unix)]
+    fn harmless_copilot() -> CopilotAgent {
+        CopilotAgent {
+            binary_path: "true".to_string(),
+        }
+    }
+
+    /// The skill a launch installs.
+    #[cfg(unix)]
+    fn copilot_skill() -> crate::traits::SkillConfig {
+        crate::traits::SkillConfig {
+            name: "copilot-launch-skill".to_string(),
+            content: "---\nname: copilot-launch-skill\ndescription: d\n---\nbody\n".to_string(),
+        }
+    }
+
+    /// The names in `dir`, sorted.
+    #[cfg(unix)]
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A symbolic link planted in an Agent Harbor-managed home carried the
+    /// launcher's writes to wherever it points. The managed home is shared by
+    /// the agent's sessions and writable by the agent, so an earlier session
+    /// can leave such a link, and the launcher runs outside the agent's
+    /// sandbox. A link at `~/.copilot` had the `config.json` rewrite (theme,
+    /// trusted folders, session settings) land in the file the linked
+    /// directory holds — the operator's real `~/.copilot/config.json`, say —
+    /// and a link at `~/.copilot/skills` had the launch's skill installed in
+    /// the directory it names. The launch is refused, and nothing behind the
+    /// link is rewritten or created.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn copilot_refuses_a_link_planted_in_a_managed_home() {
+        for planted in [".copilot", ".copilot/skills"] {
+            let root = tempfile::TempDir::new().unwrap();
+            let work = tempfile::TempDir::new().unwrap();
+            let home = root.path().join("home");
+            let outside = root.path().join("outside");
+            let link = home.join(planted);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(outside.join("config.json"), OUTSIDE_CONFIG).unwrap();
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+            let mut config = interactive_copilot_launch_config(&home, work.path());
+            config.skill_files = vec![copilot_skill()];
+            assert!(
+                config.uses_isolated_home(),
+                "the temp home must stand for a managed home"
+            );
+            let result = harmless_copilot().prepare_launch(config).await;
+
+            assert_eq!(
+                std::fs::read_to_string(outside.join("config.json")).unwrap(),
+                OUTSIDE_CONFIG,
+                "the launch rewrote the file behind the link planted at ~/{planted}"
+            );
+            assert_eq!(
+                entries(&outside),
+                ["config.json"],
+                "the launch wrote behind the link planted at ~/{planted}"
+            );
+            let error = result.expect_err("a launch through a planted link must be refused");
+            assert!(
+                error.to_string().contains("symbolic link"),
+                "the refusal must name the link planted at ~/{planted}: {error}"
+            );
+        }
+    }
+
+    /// `~/.copilot/config.json` in a managed home is a symbolic link in
+    /// normal use too: Copilot CLI's start-up migration moves the file out of
+    /// the session home and leaves a link behind that resolves to the
+    /// operator's own Copilot configuration (`crate::credentials::copy_files`
+    /// skips copying onto it). The launcher read and rewrote whatever such a
+    /// link names: the operator's real `config.json` (theme, trusted folders,
+    /// session settings) through Copilot's own link, any file through a
+    /// planted one. Copilot's own link is now left alone and the launch goes
+    /// on, since refusing it would fail every launch after the first; any
+    /// other link, to a file or to nothing, refuses the launch. The file
+    /// behind the link keeps its bytes, and a dangling link's target is not
+    /// created.
+    ///
+    /// `HOME` and `_AH_TEST_HOME` name a stand-in for the operator's home.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn copilot_never_writes_through_a_config_json_link_in_a_managed_home() {
+        use crate::test_support::EnvVarGuard;
+
+        let root = tempfile::TempDir::new().unwrap();
+        let work = tempfile::TempDir::new().unwrap();
+        let operator_home = root.path().join("operator-home");
+        let operators_config = operator_home.join(".copilot/config.json");
+        std::fs::create_dir_all(operators_config.parent().unwrap()).unwrap();
+        std::fs::write(&operators_config, OUTSIDE_CONFIG).unwrap();
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("config.json"), OUTSIDE_CONFIG).unwrap();
+        let _operator_home_guard = EnvVarGuard::set_home(&operator_home);
+
+        // Copilot's own link, to the operator's configuration: left alone.
+        let home = root.path().join("home");
+        std::fs::create_dir_all(home.join(".copilot")).unwrap();
+        std::os::unix::fs::symlink(&operators_config, home.join(".copilot/config.json")).unwrap();
+        let config = interactive_copilot_launch_config(&home, work.path());
+        assert!(
+            config.uses_isolated_home(),
+            "the temp home must stand for a managed home"
+        );
+        let result = harmless_copilot().prepare_launch(config).await;
+        assert_eq!(
+            std::fs::read_to_string(&operators_config).unwrap(),
+            OUTSIDE_CONFIG,
+            "the launch rewrote the operator's config.json through Copilot's own link"
+        );
+        result.expect("Copilot's own config.json link must not fail the launch");
+        assert!(
+            std::fs::symlink_metadata(home.join(".copilot/config.json"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "Copilot's own config.json link must be left in place"
+        );
+
+        // Any other link, to a file or to nothing: refused.
+        for (name, target) in [
+            ("home-linked-to-a-file", outside.join("config.json")),
+            ("home-linked-to-nothing", outside.join("absent.json")),
+        ] {
+            let home = root.path().join(name);
+            std::fs::create_dir_all(home.join(".copilot")).unwrap();
+            std::os::unix::fs::symlink(&target, home.join(".copilot/config.json")).unwrap();
+            let config = interactive_copilot_launch_config(&home, work.path());
+            assert!(config.uses_isolated_home());
+            let result = harmless_copilot().prepare_launch(config).await;
+
+            assert_eq!(
+                std::fs::read_to_string(outside.join("config.json")).unwrap(),
+                OUTSIDE_CONFIG,
+                "the launch rewrote the file a planted config.json link names ({name})"
+            );
+            assert!(
+                !outside.join("absent.json").exists(),
+                "the launch created the file a dangling config.json link names ({name})"
+            );
+            let error =
+                result.expect_err("a launch through a planted config.json link must be refused");
+            assert!(
+                error.to_string().contains("symbolic link"),
+                "the refusal must name the link ({name}): {error}"
+            );
+        }
+    }
+
+    /// A host-home launch (`--home-isolation host`) runs in the operator's
+    /// own home, where `$COPILOT_HOME/skills` is the operator's real
+    /// `~/.copilot/skills`. The launcher used to install the launch's skills
+    /// there: they outlived the session, loaded in every later Copilot
+    /// session on the host, and overwrote the operator's own skill of the
+    /// same name. Nothing is written into the operator's home now (the
+    /// omission is logged with reason `no-session-private-location`), and the
+    /// launch is otherwise the same.
+    ///
+    /// `_AH_TEST_HOME` stands in for the passwd home (what
+    /// `build_agent_config` passes for `--home-isolation host`), and `HOME` is
+    /// redirected elsewhere, as a sandbox wrapper or a test does.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn copilot_host_home_launch_installs_no_skill_in_the_operators_home() {
+        use crate::test_support::EnvVarGuard;
+
+        for existing in [Some(OPERATORS_SKILL), None] {
+            let real_home = tempfile::TempDir::new().unwrap();
+            let redirected_home = tempfile::TempDir::new().unwrap();
+            let work = tempfile::TempDir::new().unwrap();
+            let _home_guard = EnvVarGuard::set("HOME", redirected_home.path());
+            let _test_home_guard = EnvVarGuard::set("_AH_TEST_HOME", real_home.path());
+            let launch_home = ah_core::resolve_real_user_home().expect("real home");
+            assert_eq!(
+                launch_home,
+                real_home.path(),
+                "the stand-in must be in effect"
+            );
+            let skill = copilot_skill();
+            let skill_file =
+                real_home.path().join(".copilot/skills").join(&skill.name).join("SKILL.md");
+            if let Some(text) = existing {
+                std::fs::create_dir_all(skill_file.parent().unwrap()).unwrap();
+                std::fs::write(&skill_file, text).unwrap();
+            }
+
+            let mut config = interactive_copilot_launch_config(&launch_home, work.path());
+            config.skill_files = vec![skill];
+            assert!(
+                !config.uses_isolated_home(),
+                "the stand-in must count as the operator's own home"
+            );
+            let cmd = harmless_copilot().prepare_launch(config).await.unwrap();
+
+            match existing {
+                Some(text) => assert_eq!(
+                    std::fs::read_to_string(&skill_file).unwrap(),
+                    text,
+                    "a host-home launch overwrote the operator's own Copilot skill"
+                ),
+                None => assert!(
+                    entries(real_home.path()).is_empty(),
+                    "a host-home launch installed a skill in the operator's ~/.copilot"
+                ),
+            }
+            assert!(
+                entries(redirected_home.path()).is_empty(),
+                "a host-home launch wrote into the caller's HOME"
+            );
+            let copilot_home = launch_home.join(".copilot").to_string_lossy().into_owned();
+            assert_eq!(
+                command_envs(&cmd).get("COPILOT_HOME").map(String::as_str),
+                Some(copilot_home.as_str()),
+                "the launch must still run Copilot in the operator's own home"
+            );
+            let args = command_args(&cmd);
+            let prompt = ["--interactive", "Test prompt"];
+            assert!(
+                args.windows(2).any(|pair| pair == prompt),
+                "the prompt must still reach the agent: {args:?}"
+            );
+        }
     }
 }
