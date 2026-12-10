@@ -53,18 +53,29 @@
    :END:
 
 *** Deliverables
-    - [ ] The members of an expanded Compact group and the entries of an unfolded Executive turn are windowed with the top-level rows, so the DOM stays bounded when one parent holds thousands of children; the expanded header keeps focus and its place ([[file:../specs/Design-System/WebUI/activity-feed-gui.md][activity-feed-gui.md]] FST-B-55).
+    - [X] The members of an expanded Compact group and the entries of an unfolded Executive turn are windowed with the top-level rows, so the DOM stays bounded when one parent holds thousands of children; the expanded header keeps focus and its place ([[file:../specs/Design-System/WebUI/activity-feed-gui.md][activity-feed-gui.md]] FST-B-55).
 
 *** Verification
     - test_name: expanding_a_three_thousand_call_group_keeps_the_dom_bounded
+      file: webui/app/src/components/activity-feed/__tests__/expanded-group-windowing.test.tsx
       description: A session of 3,000 consecutive tool calls with no prose, Compact style, the group expanded; the rendered member rows stay under the same bound as the top-level window. Control: the same session collapsed renders one group row.
-      status: pending
+      status: passing 2026-12-10 on 2a09ba151 (first on 0cae782ac; fewer than 80 member rows rendered, the header keeps focus, scrolling to the end renders call 2,999); failing on agents 0bd84ae1f with all 3,000 members rendered ("expected 3000 to be less than 80"), committed as =it.fails= in cef7c6747. The same file's Executive case renders fewer than 80 of a turn's 601 entries (601 on 0bd84ae1f).
+
+*** Implementation Details
+    - =WindowedRowList= (=ActivityFeedView.tsx=) renders the rows inside an expanded row: a Compact group's members, an unfolded Executive turn's entries and a sub-agent's steps. From =VIRTUAL_FROM= (150, the top-level threshold) visible rows it creates its own =createRowVirtualizer= over the feed's scroll container, which the row context now carries (=Ctx.scroller=, from the view's =scroller= prop), and renders only the window between two spacers; the top spacer is the virtualizer's list element, so row 0's offset is measured from it. Rows are measured as they render (=ResizeObserver=), estimated at 28 px (one 24 px line and its gap) until then.
+    - The nested rows stay inside their parent row's DOM (=.af-members=, =.af-exec-entries=), so no fork point stands between them. The parent's header is above the nested list, which only grows and shrinks below it, so the header keeps its place and keeps focus as rows mount and unmount.
+    - Without a scroll container (a page that gives none), every row renders, as at the top level. With one, every nested row is measured even below the threshold, so a list that grows past it in a live session keeps the heights it measured.
+    - The same list renders a sub-agent's steps and an opened run of hidden events. A collapsed Executive turn builds its entries only when opened. The list reads its row context once under its owner (=GroupRow= passes a derived =oneLineCtx=), so scroll events create no computations.
 
 *** Key Source Files
-    - webui/shared/src/components/activity-feed/ActivityFeedView.tsx - =RowList= with =nested=, which renders all of a parent's children.
+    - webui/shared/src/components/activity-feed/ActivityFeedView.tsx - =WindowedRowList=, the windowed list inside an expanded row; =RowList= renders a window of it; =Ctx.scroller=.
+    - webui/shared/src/hooks/createRowVirtualizer.ts - the virtualizer both levels use (unchanged).
+    - webui/app/src/components/activity-feed/__tests__/expanded-group-windowing.test.tsx - the milestone's test and the Executive case.
 
 *** Outstanding Tasks
-    - [ ] Write the test above first; it fails on today's code, where the nested =RowList= is not windowed.
+    - [X] Write the test above first; it fails on today's code, where the nested =RowList= is not windowed.
+    - [ ] Decision for the owner: while the feed follows the bottom (=createStickToBottom=, whose content growth never changes following), expanding a row near the bottom grows the content and the feed scrolls to the new bottom, so the expanded header leaves its place on screen (FST-B-24, FST-B-55). This is so with or without windowing. Should expanding a row stop following (as the round-4 note in activity-feed-gui.md records for the prototype), or keep following and skip that one scroll? The spec does not say; nothing was changed for it.
+    - [ ] Not run here (fleet host): the Storybook =LongSession*= measurement and the WebUI Playwright suites, which need the served stack.
 
 ** WBG-M3: API keys show Expired, and a lost create answer sends the user to the list
    :PROPERTIES:
@@ -249,18 +260,24 @@
    :END:
 
 *** Deliverables
-    - [ ] When a list answer is =truncated=, the count reads =N of the first 5,000 indexed= and a notice under the toolbar says the workspace's other files are not indexed ([[file:../specs/Design-System/WebUI/workspace-index.md][workspace-index.md]] WSI-13); today the page reads only the per-file =truncated= of an issue's text and an AREQ's section.
+    - [X] When a list answer is =truncated=, the count reads =N of the first 5,000 indexed= and a notice under the toolbar says the workspace's other files are not indexed ([[file:../specs/Design-System/WebUI/workspace-index.md][workspace-index.md]] WSI-13); today the page reads only the per-file =truncated= of an issue's text and an AREQ's section.
 
 *** Verification
     - test_name: a_truncated_issue_list_shows_the_index_limit
+      file: webui/app/src/pages/workspace-index/__tests__/workspace-index-page.test.tsx
       description: Services whose issue list answer has =truncated: true=; the page shows the first-5,000 count and the notice. Control: an untruncated answer shows =N of M= and no notice.
-      status: pending
+      status: passing 2026-12-10 on b479d9d1e (with its control, =an_untruncated_issue_list_shows_n_of_m_and_no_index_limit_notice=); failing on agents 0bd84ae1f with "expected '45 of 60 issues' to match /^\d+ of the first 5,000 indexed issues$/", committed as =it.fails= in aa2fcbc4c.
+
+*** Implementation Details
+    - =WorkspaceIndexPageView= reads the list answer's =truncated= for the open tab: the count reads =N of the first 5,000 indexed issues= (or AREQs), and a one-line note (=workspace-index-truncated=, =role="note"=) under the toolbar's rule says the index holds the first 5,000 issue (or spec) files and the workspace's other files are not indexed, so no filter can find them. =INDEX_LIMIT= (5,000) is the daemon index's limit from Agentic-Issue-Tracking.md § The Daemon's In-Memory Index; the list answer carries only the flag.
 
 *** Key Source Files
     - webui/app/src/pages/workspace-index/WorkspaceIndexPageView.tsx - the count (=shown() of total()=) and the notices.
 
 *** Outstanding Tasks
-    - [ ] Write the test above first; it fails on today's page.
+    - [X] Write the test above first; it fails on today's page.
+    - [ ] WSI-13 also says a story whose fixture shows =45 of 60= beside a switcher counter of =809= without a truncation notice fails: the stand-in (=webui/app/src/stand-ins/workspace-index.ts=) answers =truncated: false= while its list and the switcher's summary disagree. Making the generated fixture consistent (or truncated) is not in this milestone's deliverable; left for the owner to schedule.
+    - [ ] Not run here (fleet host): the workspace-index Storybook captures and Playwright suites.
 
 ** WBG-M12: At 900 px the task page opens with the right sidebar collapsed
    :PROPERTIES:
