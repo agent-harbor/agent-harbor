@@ -236,15 +236,21 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
   // alternating tint for rhythm. Dimmed (after a pending fork point,
   // FEED-40, `data-dimmed`), activity-feed.css draws its text in --text-muted
   // and fades its tint, edge and inner fills to 45 %; the card itself is
-  // never faded.
-  const frameClass = () =>
+  // never faded. `data-frame` names the frame for that sheet.
+  const frame = (): 'tint' | 'box' | undefined =>
     props.senderName
       ? (props.index ?? 0) % 2 === 0
-        ? 'bg-surface-hover/20'
-        : ''
+        ? 'tint'
+        : undefined
       : props.frameless
-        ? ''
-        : 'rounded-lg border border-bdr-interactive';
+        ? undefined
+        : 'box';
+  const frameClass = () =>
+    frame() === 'tint'
+      ? 'bg-surface-hover/20'
+      : frame() === 'box'
+        ? 'rounded-lg border border-bdr-interactive'
+        : '';
 
   return (
     <article
@@ -256,6 +262,7 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
       data-testid="activity-card"
       data-card-type={props.type}
       data-dimmed={props.isDimmed ? '' : undefined}
+      data-frame={frame()}
       aria-label={`${props.type} activity card: ${props.title}`}
     >
       {/* Chat-style header: avatar + sender name + action label left, controls right */}

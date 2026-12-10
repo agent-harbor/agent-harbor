@@ -129,6 +129,30 @@ describe('M0.6: ActivityCard Component Tests', () => {
       const indicator = screen.queryByTestId('dimmed-indicator');
       expect(indicator).toBeFalsy();
     });
+
+    it('names its frame in data-frame, which the dimmed sheet selects on', () => {
+      const frameOf = (props: { senderName?: string; index?: number; frameless?: boolean }) => {
+        render(() => (
+          <ActivityCard type="thought" title="Card" timestamp="10:00:00" {...props}>
+            <div>Content</div>
+          </ActivityCard>
+        ));
+        const card = screen.getByTestId('activity-card');
+        const found = [card.getAttribute('data-frame'), card.className.replace(/\s+/g, ' ')];
+        cleanup();
+        return found;
+      };
+      // A speaker's even row is tinted; the tint's class and its name go together.
+      const [tint, tintClass] = frameOf({ senderName: 'Agent', index: 0 });
+      expect(tint).toBe('tint');
+      expect(tintClass).toMatch(/(^|\s)bg-surface-hover\/20(\s|$)/);
+      expect(frameOf({ senderName: 'Agent', index: 1 })[0]).toBeNull();
+      // A kind card is a framed box; a frameless one has no frame.
+      const [box, boxClass] = frameOf({});
+      expect(box).toBe('box');
+      expect(boxClass).toMatch(/(^|\s)border-bdr-interactive(\s|$)/);
+      expect(frameOf({ frameless: true })[0]).toBeNull();
+    });
   });
 
   describe('Copy Functionality', () => {

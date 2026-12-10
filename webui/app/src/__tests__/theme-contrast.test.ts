@@ -30,8 +30,8 @@
  * @vitest-environment node
  */
 
-import { readdirSync, readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
@@ -688,39 +688,50 @@ describe('dimmed fork rows (FEED-40)', () => {
     const muted = feedRules
       .filter(([, body]) => valueOf(body, 'color') === 'var(--text-muted) !important')
       .flatMap(([selectors]) => selectors);
-    // Everything in the row but its marks and avatars, which fade instead, and
-    // its pseudo-elements' glyphs but the question badge's; a production card
-    // drawn as a row, and everything in it but its avatar, pseudo-elements too.
+    // Everything in the row but its marks and avatars, which fade instead, its
+    // pseudo-elements' glyphs too; a production card drawn as a row, and
+    // everything in it but its avatar, pseudo-elements too.
     const row = '.af[data-dimmed] :not(.af-mark, .af-mark *, [data-avatar], [data-avatar] *)';
     const card = '[data-card-type][data-dimmed] :not([data-avatar], [data-avatar] *)';
     expect(muted).toEqual(
       expect.arrayContaining([
         row,
         `${row}::after`,
-        '.af[data-dimmed] :not(.af-mark, .af-mark *, [data-avatar], [data-avatar] *, .af-question-label)::before',
+        `${row}::before`,
         '[data-card-type][data-dimmed]',
         card,
         `${card}::before`,
         `${card}::after`,
       ]),
     );
-    // Every pseudo-element that draws a glyph (`content` with text) under a
-    // dimmed row draws it in a colour the muted rule overrides, or is the badge that fades.
+    // Every pseudo-element that draws a glyph (`content` with text) sits on an
+    // element the muted `::before`/`::after` rules reach: one inside the row,
+    // neither the row itself (the rules match descendants) nor a mark or an
+    // avatar (which they skip).
     const glyphs = feedRules
       .filter(([, body]) => /(?:^|;)\s*content\s*:\s*'[^']+'/.test(body))
       .flatMap(([selectors]) => selectors)
       .filter(selector => /::?(before|after)$/.test(selector));
     expect(glyphs.length).toBeGreaterThan(0);
     for (const glyph of glyphs) {
-      const faded = rulesFor(`.af[data-dimmed] ${glyph}`).some(
-        body => valueOf(body, 'opacity') === '0.45',
+      const element = glyph.replace(/::?(before|after)$/, '');
+      const subject = element.split(/\s*[\s>+~]\s*/).pop() ?? '';
+      expect(subject, `${glyph} is drawn on the row itself`).not.toMatch(/^\.af(?![\w-])/);
+      expect(element, `${glyph} is drawn in a mark or an avatar`).not.toMatch(
+        /\.af-mark(?![\w-])|\[data-avatar\]/,
       );
-      expect(faded || !glyph.startsWith('.af-question-label'), glyph).toBe(true);
     }
+    // The question badge's disc, dimmed, is an outline in its faded edge: no
+    // filled disc under a "?" that the muted rule recolours.
+    const badge = rulesFor('.af[data-dimmed] .af-question-label::before');
+    expect(badge.some(body => valueOf(body, 'background') === 'transparent')).toBe(true);
+    expect(badge.some(body => /var\(--question-edge\)/.test(valueOf(body, 'border') ?? ''))).toBe(
+      true,
+    );
   });
 
   it('fades only the graphics of a dimmed row or card, and its fills, edges and guides to 45 %', () => {
-    // Every `opacity` under a dimmed selector lands on a mark, an avatar, a dot or the question badge.
+    // Every `opacity` under a dimmed selector lands on a mark, an avatar or a dot.
     const faded = feedRules.filter(
       ([selectors, body]) =>
         selectors.some(selector => DIMMED.test(selector)) && valueOf(body, 'opacity') !== undefined,
@@ -730,7 +741,7 @@ describe('dimmed fork rows (FEED-40)', () => {
       expect(valueOf(body, 'opacity')).toBe('0.45');
       for (const selector of selectors) {
         expect(selector).toMatch(
-          /(?::is\(\.af-mark, \[data-avatar\], \.af-dot\)|\[data-avatar\]|\.af-question-label::before)$/,
+          /(?::is\(\.af-mark, \[data-avatar\], \.af-dot\)|\[data-avatar\])$/,
         );
       }
     }
@@ -765,7 +776,7 @@ describe('dimmed fork rows (FEED-40)', () => {
       [...THEME.matchAll(/--color-([\w-]+):\s*([^;]+);/g)].map(m => [m[1]!, m[2]!.trim()]),
     );
     const SHARED = resolve(__dirname, '../../../shared/src/components');
-    const sources = [
+    const roots = [
       'task-details/ActivityCard.tsx',
       'task-details/HarnessActivityCards.tsx',
       ...readdirSync(resolve(SHARED, 'task-details/cards'))
@@ -774,14 +785,33 @@ describe('dimmed fork rows (FEED-40)', () => {
       ...readdirSync(resolve(SHARED, 'activity-feed'))
         .filter(name => name.endsWith('.tsx'))
         .map(name => `activity-feed/${name}`),
-    ].map(path => readFileSync(resolve(SHARED, path), 'utf8'));
+    ].map(path => resolve(SHARED, path));
+    // With the component modules they import (a class map such as
+    // status-tone.ts, a child such as CitationChips.tsx), one level deep, but
+    // those rendered in a Portal, outside the row (the output inspector).
+    const PORTALLED = [resolve(SHARED, 'task-details/OutputInspectionModal.tsx')];
+    const files = new Set(roots);
+    for (const root of roots) {
+      for (const m of readFileSync(root, 'utf8').matchAll(/from '(\.\.?\/[^']+)'/g)) {
+        const base = resolve(dirname(root), m[1]!.replace(/\.js$/, ''));
+        const found = ['.tsx', '.ts'].map(ext => base + ext).find(path => existsSync(path));
+        if (found && found.startsWith(SHARED) && !PORTALLED.includes(found)) files.add(found);
+      }
+    }
+    const sources = [...files].map(path => readFileSync(path, 'utf8'));
+    // A fill or an edge: `bg-*`, `border-*` and its sides (`border-l-*`).
+    const FILL = /(?<![\w-])(?:bg|border(?:-(?:x|y|t|r|b|l))?)-/.source;
     const fillAliases = new Set<string>();
+    const arbitraryVars = new Set<string>();
     for (const source of sources) {
-      for (const m of source.matchAll(/(?<![\w-])(?:bg|border)-([a-z][a-z0-9-]*)/g)) {
+      for (const m of source.matchAll(new RegExp(`${FILL}([a-z][a-z0-9-]*)`, 'g'))) {
         const value = themeAliases.get(m[1]!);
         if (value && !/^var\(--surface-(page|inset|overlay|active|section)\)$/.test(value)) {
           fillAliases.add(`--color-${m[1]!}`);
         }
+      }
+      for (const m of source.matchAll(new RegExp(`${FILL}\\[var\\((--[\\w-]+)\\)\\]`, 'g'))) {
+        if (!/^--surface-(page|inset|overlay)$/.test(m[1]!)) arbitraryVars.add(m[1]!);
       }
     }
     expect(mixedFromText.length).toBeGreaterThan(0);
@@ -793,7 +823,7 @@ describe('dimmed fork rows (FEED-40)', () => {
     )[0];
     expect(children, "a rule for a dimmed row's or card's children").toBeDefined();
     expect(outermost, 'a rule for the outermost dimmed row or card').toBeDefined();
-    for (const name of [...mixedFromText, ...fillAliases]) {
+    for (const name of [...mixedFromText, ...fillAliases, ...arbitraryVars]) {
       const dim = /^var\((--af-dim-[\w-]+)\)$/.exec(valueOf(children!, name) ?? '')?.[1];
       expect(dim, `${name} in a dimmed row's children`).toBeDefined();
       // Any colour space: 45 % of the token as the row inherits it, mixed with transparent.

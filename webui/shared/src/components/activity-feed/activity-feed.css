@@ -1533,13 +1533,12 @@ button.af-divider-label:hover {
 
 /*
  * `!important`: the dimmed state overrides every colour rule inside the row,
- * Tailwind's utilities and inline styles included. Marks, avatars and the
- * question badge keep their own colours and fade instead.
+ * Tailwind's utilities and inline styles included. Marks and avatars keep
+ * their own colours and fade instead.
  */
 .af[data-dimmed] :not(.af-mark, .af-mark *, [data-avatar], [data-avatar] *),
 .af[data-dimmed] :not(.af-mark, .af-mark *, [data-avatar], [data-avatar] *)::after,
-.af[data-dimmed]
-  :not(.af-mark, .af-mark *, [data-avatar], [data-avatar] *, .af-question-label)::before,
+.af[data-dimmed] :not(.af-mark, .af-mark *, [data-avatar], [data-avatar] *)::before,
 [data-card-type][data-dimmed],
 [data-card-type][data-dimmed] :not([data-avatar], [data-avatar] *),
 [data-card-type][data-dimmed] :not([data-avatar], [data-avatar] *)::before,
@@ -1548,9 +1547,18 @@ button.af-divider-label:hover {
 }
 
 .af[data-dimmed] :is(.af-mark, [data-avatar], .af-dot),
-.af[data-dimmed] .af-question-label::before,
 [data-card-type][data-dimmed] [data-avatar] {
   opacity: 0.45;
+}
+
+/*
+ * The question badge, dimmed, is drawn as the question mark of a row is: an
+ * outline in the faded edge around a muted "?". Its filled disc would put a
+ * page-coloured "?" on a 45 % fill, which nearly vanishes.
+ */
+.af[data-dimmed] .af-question-label::before {
+  background: transparent;
+  border: 1.5px solid var(--question-edge);
 }
 
 /*
@@ -1559,7 +1567,8 @@ button.af-divider-label:hover {
  * (a custom property cannot read its own inherited value): the feed's own,
  * the question's, and the Tailwind colour aliases the cards fill and edge
  * with (`bg-*`, `border-*`; `@theme` resolves them at the root; the opaque
- * surfaces, `surface-page`, `-inset`, `-overlay`, stay opaque). The
+ * surfaces, `surface-page`, `-inset`, `-overlay`, stay opaque), and the lane
+ * colours the cards fill with as arbitrary values (`bg-[var(--lane-9)]`). The
  * children of every dimmed row or card take them under the original names,
  * so a dimmed row or card nested in another fades nothing twice.
  */
@@ -1589,6 +1598,16 @@ button.af-divider-label:hover {
     transparent
   );
   --af-dim-color-brand-primary: color-mix(in oklch, var(--color-brand-primary) 45%, transparent);
+  --af-dim-color-bdr-subtle: color-mix(in oklch, var(--color-bdr-subtle) 45%, transparent);
+  --af-dim-color-brand: color-mix(in oklch, var(--color-brand) 45%, transparent);
+  --af-dim-color-status-active: color-mix(in oklch, var(--color-status-active) 45%, transparent);
+  --af-dim-color-status-queued: color-mix(in oklch, var(--color-status-queued) 45%, transparent);
+  --af-dim-color-status-warning: color-mix(in oklch, var(--color-status-warning) 45%, transparent);
+  --af-dim-color-status-paused: color-mix(in oklch, var(--color-status-paused) 45%, transparent);
+  --af-dim-color-status-skipped: color-mix(in oklch, var(--color-status-skipped) 45%, transparent);
+  --af-dim-color-status-neutral: color-mix(in oklch, var(--color-status-neutral) 45%, transparent);
+  --af-dim-lane-9: color-mix(in oklch, var(--lane-9) 45%, transparent);
+  --af-dim-lane-10: color-mix(in oklch, var(--lane-10) 45%, transparent);
   --af-dim-color-status-success: color-mix(in oklch, var(--color-status-success) 45%, transparent);
   --af-dim-color-status-error: color-mix(in oklch, var(--color-status-error) 45%, transparent);
   --af-dim-color-status-waiting: color-mix(in oklch, var(--color-status-waiting) 45%, transparent);
@@ -1649,6 +1668,16 @@ button.af-divider-label:hover {
   --color-bdr: var(--af-dim-color-bdr);
   --color-bdr-interactive: var(--af-dim-color-bdr-interactive);
   --color-brand-primary: var(--af-dim-color-brand-primary);
+  --color-bdr-subtle: var(--af-dim-color-bdr-subtle);
+  --color-brand: var(--af-dim-color-brand);
+  --color-status-active: var(--af-dim-color-status-active);
+  --color-status-queued: var(--af-dim-color-status-queued);
+  --color-status-warning: var(--af-dim-color-status-warning);
+  --color-status-paused: var(--af-dim-color-status-paused);
+  --color-status-skipped: var(--af-dim-color-status-skipped);
+  --color-status-neutral: var(--af-dim-color-status-neutral);
+  --lane-9: var(--af-dim-lane-9);
+  --lane-10: var(--af-dim-lane-10);
   --color-status-success: var(--af-dim-color-status-success);
   --color-status-error: var(--af-dim-color-status-error);
   --color-status-waiting: var(--af-dim-color-status-waiting);
@@ -1678,7 +1707,7 @@ button.af-divider-label:hover {
   border-color: var(--af-dim-color-bdr-interactive);
 }
 
-[data-card-type][data-dimmed]:not(.af[data-dimmed] *)[class~='bg-surface-hover/20'] {
+[data-card-type][data-dimmed]:not(.af[data-dimmed] *)[data-frame='tint'] {
   background-color: color-mix(in oklch, var(--af-dim-color-surface-hover) 20%, transparent);
 }
 
