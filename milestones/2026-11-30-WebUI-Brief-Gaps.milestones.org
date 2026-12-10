@@ -282,11 +282,12 @@
 *** Verification
     - test_name: a_truncated_issue_list_shows_the_index_limit
       description: Services whose issue list answer has =truncated: true=; the page shows the first-5,000 count and the notice. Control: an untruncated answer shows =N of M= and no notice.
-      status: passing 2026-12-10 at c4603e0d5 (=webui/app/src/pages/workspace-index/__tests__/workspace-index-page.test.tsx=, 14 tests); failing on cae364206, the count reading "45 of 5000 issues" with no notice. The control is =an_untruncated_issue_list_shows_n_of_m_and_no_notice=, passing on both
+      status: passing 2026-12-10 at f7577d23b (=webui/app/src/pages/workspace-index/__tests__/workspace-index-page.test.tsx=, 19 tests); passing at c4603e0d5 (14 tests then); failing on cae364206, the count reading "45 of 5000 issues" with no notice. The control is =an_untruncated_issue_list_shows_n_of_m_and_no_notice=, passing on both
 
 *** Implementation Details
     - Committed test-first: d7672ce07 adds the test as =it.fails=; c4603e0d5 fixes the page and drops =it.fails=.
-    - =WorkspaceIndexPageView= reads the current tab's list answer (=vm.issueList()= or =vm.areqList()=): when it is =truncated=, the count reads =N of the first <items> indexed issues= (the answer's item count, en-US grouped, which is the index's 5,000 when it hit its limit), and a one-line notice under the toolbar (=data-testid="workspace-index-truncated"=) says the workspace's other files are not indexed, so no filter can find them. The client takes the limit from the answer, not a constant of its own.
+    - =WorkspaceIndexPageView= reads the current tab's list answer (=vm.issueList()= or =vm.areqList()=): when it is =truncated=, the count reads =N of the first <items> indexed issues= (the answer's item count, en-US grouped, which is the index's 5,000 when it hit its limit), and a one-line notice under the toolbar (=data-testid="workspace-index-truncated"=) says the workspace's other files are not indexed, so no filter can find them. For issues (one per file) the client takes the limit from the answer's length, not a constant of its own.
+    - The AREQ list is truncated when the workspace has more spec files than the index reads (=crates/ah-rest-server/src/workspace_index.rs=, =MAX_FILES=); its items are cards, several to a file, so its length is no number of files. From the review: def322aca adds =a_truncated_areq_list_counts_spec_files_not_areqs= as =it.fails= (red on ecb55151d: "The index holds only the first 80 AREQ files"); f7577d23b makes the AREQ notice say the index reads only part of the spec files, with no number.
     - The test pads the stand-in's issue list to 5,000 with =nonconforming= issues, which the default filter hides, so only the live cards render.
 
 *** Key Source Files
@@ -295,6 +296,8 @@
 
 *** Outstanding Tasks
     - [x] Write the test above first; it fails on today's page.
+    - [ ] Question for the owner: on the AREQ tab the count reads "N of the first M indexed AREQs", M being the cards the index holds, not the 5,000-file limit; the list answer carries no file count. Should the AREQ list answer carry the number of spec files read (or the limit), so the count and the notice can name it?
+    - [ ] Not measured: the review estimates that the longer count ("45 of the first 5,000 indexed", about 190 px) with the tabs and the sort overflows the toolbar row at 900 px with the right sidebar open, and perhaps at 1280 px with both open, clipping the Sort control. Needs the 900 and 1280 px captures.
     - [ ] No Storybook story shows a truncated index yet (WSI-13 names a story whose count disagrees with the switcher as a failure); the WebUI e2e suites and the Storybook captures were not run in the cloud session.
 
 ** WBG-M12: At 900 px the task page opens with the right sidebar collapsed
@@ -310,12 +313,13 @@
     - test_name: the_task_page_opens_with_the_right_sidebar_collapsed_at_900
       file: webui/app/src/components/task-details/__tests__/TaskDetailsShell.test.tsx
       description: The shell at 900 px with no saved widths starts with the right sidebar collapsed and the centre at least 360 px; opening it gives a right sidebar of at least 220 px and a centre of at least 360 px. Control: at 1280 px both are open and the centre and right sidebar are equal within 1 px.
-      status: passing 2026-12-10 at 5fbea7fa0 (33 tests in the file, 37 with =shell-slots-built-once.test.tsx=); failing on 7edf492f8 as plain =it= (no layout hide of the right sidebar at 900 px). Beside it: =at 1280 opens both sidebars, the centre and the right one an even split= (492 px each, passing on both) and =opened where the centre leaves it under 220 px, it overlays the centre= (850 px; failing on 7edf492f8, passing at 5fbea7fa0)
+      status: passing 2026-12-10 at ecb55151d (37 tests in the file); passing at 5fbea7fa0 (33 tests then); failing on 7edf492f8 as plain =it= (no layout hide of the right sidebar at 900 px). Beside it: =at 1280 opens both sidebars, the centre and the right one an even split= (492 px each, passing on both) and =opened where the centre leaves it under 220 px, it overlays the centre= (850 px; failing on 7edf492f8, passing at 5fbea7fa0)
 
 *** Implementation Details
     - Committed test-first: 5a80bcaa3 adds the tests as =it.fails=; 5fbea7fa0 fixes the shell and drops =it.fails=.
+    - Review follow-ups, test-first: 71e927517 adds four tests as =it.fails= (each red on cf21049de); ecb55151d fixes them. (1) The restore ran in a deferred =on()=, which in Solid 1.9 records no previous value on its skipped first run, so the first resize after mount (900 → 1100 px in one step) never showed the sidebar; the shell now remembers the width at which it collapsed the right sidebar and calls =onSidebarsFit= once it is wider than that and the even split fits. (2) Narrowing or hiding the left sidebar no longer counts as widening. (3) A page opened with a sidebar at the full width keeps the right sidebar (it was hidden, leaving a blank shell). (4) While the right sidebar is over the centre, the left handle measures against no right sidebar (its maximum was under its value, and ArrowRight shrank it), and a drag of it keeps the even split.
     - =shell-layout.ts= gains =centreAndRightRoom= (the shell less the left sidebar and both handles), =rightSidebarStartsCollapsed= (its even split leaves the centre under 360 px: below 1016 px beside a 288 px left sidebar) and =rightSidebarOverlaysCentre= (what the centre leaves above 360 px is under 220 px: below 876 px beside it).
-    - The resizable shell, side by side, calls =onSidebarHide('right', 'layout')= when it mounts where the right sidebar starts collapsed, so the user's saved choice stays and the toggle shows it; widened past that point it calls =onSidebarsFit=. Opened, the right sidebar takes what the centre leaves above 360 px (=fitSidebarWidths=, unchanged; ≈ 244 px at 900); where that is under 220 px it is drawn over the centre at 220 px (absolute, =data-over-centre=, no resize handle) and the left sidebar keeps its width.
+    - The resizable shell, side by side, calls =onSidebarHide('right', 'layout')= when it mounts where the right sidebar starts collapsed, so the user's saved choice stays and the toggle shows it (not when a sidebar opens at the full width); once the shell is wider than it was then and the even split fits, it calls =onSidebarsFit= (a narrower or hidden left sidebar does not). Opened, the right sidebar takes what the centre leaves above 360 px (=fitSidebarWidths=, unchanged; ≈ 244 px at 900); where that is under 220 px it is drawn over the centre at 220 px (absolute, =data-over-centre=, no resize handle); the left sidebar keeps its width, and its handle resizes it against the centre alone.
     - The rule is in the shared resizable shell, so it holds on every page that uses it (the task page through =AppShell=, the home page, the browse pages), not only the task page.
 
 *** Key Source Files
@@ -326,6 +330,9 @@
 *** Outstanding Tasks
     - [x] Write the test above first; it fails on today's shell, which opens the right sidebar at 900 px.
     - [ ] Question for the owner: task-details.md § 3.1 states the collapsed right sidebar for the task page; the shell applies it on every page that uses the resizable shell (home, browse). Should the home and browse pages keep their right sidebar open at these widths instead?
+    - [ ] Question for the owner: the sidebar drawn over the centre is not modal; it covers the centre's right 220 px, where the centre's controls (the composer's send button) stay reachable by Tab under it. TDP-18 sanctions the overlay but says nothing of focus, Escape or dismissal: should it close on Escape or an outside click, or hold the focus as the full-screen overlay does?
+    - [ ] Question for the owner: a page opened below 808 px and widened into 808–1016 px gets its right sidebar back from the side-by-side transition (=onSidebarsFit=), open (and over the centre below 876 px), not collapsed as a page opened at that width would be. Should entering the side-by-side widths collapse it the same way?
+    - [ ] Question for the owner: workspace-index.md WSI-56 (at 900 px "both sidebars shown leave the centre ≥ 360 px") and right-sidebar.md RSB-59 (900 px captures with the right sidebar open) now disagree with the shell, which opens the right sidebar collapsed there on every resizable-shell page. Which wins?
     - [ ] Not run in the cloud session: =app-shell-layout.test.tsx=, =app-shell-rings.test.tsx= and =app-frame-status-bar.test.tsx= (they load =ah-recording:= fixtures, which need =ah= on =PATH=), the WebUI e2e suites and the Storybook captures at 900 and 1280 px.
 
 ** WBG-M13: A queued instruction can be sent with the pointer while the agent works
