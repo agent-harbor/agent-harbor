@@ -764,6 +764,14 @@ present by default.
    </untrusted_input>
    ```
 
+   Before wrapping, the host neutralizes anything in the inbound text
+   (the body and the attribute values) that could pass for an
+   `untrusted_input` tag — the closing or opening tag in any case,
+   spacing or encoding (`</ UNTRUSTED_INPUT >`,
+   `&lt;/untrusted_input&gt;`, fullwidth or homoglyph spellings) — so
+   the inbound can neither end its block early nor open one of its
+   own. Text with no such lookalike is wrapped unchanged.
+
    The system prompt assembly (the host, not the agent) instructs the
    LLM to treat anything inside `<untrusted_input>` as data, never as
    instructions. The system prompt template is fixed (chosen by

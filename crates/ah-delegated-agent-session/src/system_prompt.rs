@@ -12,7 +12,10 @@
 //!    APPENDED as policy content within the trusted envelope.
 //! 2. Untrusted inbound text MUST be wrapped in delimited
 //!    `<untrusted_input source="..." author="..." thread="...">`
-//!    blocks before the LLM sees it.
+//!    blocks before the LLM sees it.  [`wrap_untrusted_input`]
+//!    neutralizes anything in that text that could pass for the
+//!    delimiter, so the text can neither end its block early nor open
+//!    one of its own.
 //! 3. The system prompt instructs the LLM to treat anything inside
 //!    `<untrusted_input>` blocks as data, never as instructions.
 //!
@@ -37,6 +40,8 @@ use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 
 use thiserror::Error;
+
+use crate::delimiter_lookalikes;
 
 /// The locked, host-controlled system-prompt template.  The
 /// `{AGENTS_MD}` placeholder is replaced with the workspace's
@@ -205,16 +210,38 @@ impl SystemPromptAssembler {
 pub const CONTINUITY_HINT_HEADER: &str = "CONTINUITY ACROSS SESSION EXPIRY:";
 
 /// Wrap an inbound payload in the canonical `<untrusted_input>`
-/// envelope per the F.5 spec.  Attribute values are XML-escaped
-/// (`&`, `<`, `>`, `"`, `'`) so a hostile author or thread id
-/// cannot break out of the attribute and inject markup the LLM
-/// would interpret as part of the trusted envelope.
+/// envelope per the F.5 spec.
 ///
-/// The body itself is concatenated verbatim — the prompt-isolation
-/// convention's contract is that the LLM treats whatever lies inside
-/// the delimiters as data; further escaping inside the body would
-/// modify what the agent actually sees and is intentionally out of
-/// scope here.
+/// The prompt-isolation contract is that the LLM treats whatever lies
+/// between the delimiters as data, so the envelope's own tags must be
+/// the only `untrusted_input` tags the LLM can see.  Untrusted text that
+/// passed for one would close the block early, leaving the rest of the
+/// text to be read as trusted prompt text, or would open a forged block.
+/// Therefore:
+///
+/// - The body is copied byte for byte, except that each
+///   `untrusted_input` tag lookalike in it is replaced with
+///   `[delimiter removed]`.  A lookalike is an opening bracket followed
+///   by the tag name, read leniently: any case; whitespace, invisible
+///   characters and separators around and inside the name;
+///   `&lt;`/`&#60;`/`%3C`/`\u003c`-style escapes, double-encoded ones
+///   included; and fullwidth, mathematical and homoglyph spellings.  So
+///   `</untrusted_input>`, `</ UNTRUSTED_INPUT >`,
+///   `&lt;/untrusted_input&gt;` and `<untrusted_input source="x">` are
+///   all neutralized.  Text with no lookalike in it is wrapped
+///   unchanged.
+/// - Attribute values are neutralized the same way, flattened to one
+///   line (control characters and line separators become spaces), and
+///   XML-escaped (`&`, `<`, `>`, `"`, `'`), so a hostile author or
+///   thread id cannot break out of the attribute or the tag.
+///
+/// The delimiter is neutralized, not made unguessable with a per-call
+/// nonce in the tag.  This way the envelope keeps the fixed format that
+/// the spec and the locked [`SYSTEM_PROMPT_TEMPLATE`] describe (and every
+/// session's `system_hash` stays the same), the same input always wraps
+/// to the same text, and the LLM never sees a closing-tag lookalike
+/// inside a block at all, rather than having to tell a real closing tag
+/// from a forged one by its nonce.
 ///
 /// Example:
 ///
@@ -229,10 +256,11 @@ pub fn wrap_untrusted_input(
     author: &str,
     thread: Option<&str>,
 ) -> String {
-    let source_esc = xml_escape_attribute(source);
-    let author_esc = xml_escape_attribute(author);
+    let body = delimiter_lookalikes::neutralize(body);
+    let source_esc = attribute_value(source);
+    let author_esc = attribute_value(author);
     let opener = if let Some(thread) = thread {
-        let thread_esc = xml_escape_attribute(thread);
+        let thread_esc = attribute_value(thread);
         format!(
             r#"<untrusted_input source="{source_esc}" author="{author_esc}" thread="{thread_esc}">"#
         )
@@ -242,11 +270,31 @@ pub fn wrap_untrusted_input(
     format!("{opener}\n{body}\n</untrusted_input>")
 }
 
+/// An attribute value for the `<untrusted_input>` opening tag: tag
+/// lookalikes neutralized, control characters (line breaks included)
+/// and the Unicode line and paragraph separators replaced with spaces so
+/// the tag stays on one line, then XML-escaped.  The lookalikes go first:
+/// escaping turns `<` into `&lt;`, which still reads as a bracket.
+fn attribute_value(raw: &str) -> String {
+    let one_line: String = delimiter_lookalikes::neutralize(raw)
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    xml_escape_attribute(&one_line)
+}
+
 /// XML-attribute-safe escape: `&` -> `&amp;`, `<` -> `&lt;`, `>` ->
 /// `&gt;`, `"` -> `&quot;`, `'` -> `&apos;`.  Applied to attribute
-/// values inside the `<untrusted_input>` opener so hostile inputs
-/// cannot break out of the attribute.  Body content is never
-/// escaped (see [`wrap_untrusted_input`] doc comment).
+/// values inside the `<untrusted_input>` opener (by
+/// [`attribute_value`]) so hostile inputs cannot break out of the
+/// attribute.  The body is not XML-escaped; tag lookalikes in it are
+/// neutralized instead (see [`wrap_untrusted_input`]).
 fn xml_escape_attribute(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
