@@ -102,6 +102,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use ah_domain_types::notification_notice::AgentNotice;
 use ah_domain_types::notification_readers::TUI_INJECT_FLOORS;
 use ah_domain_types::tui_inject::{
     INJECTION_ID_PREFIX, InjectionBoundary, MAX_EVENTS_PER_INJECTION, TUI_INJECT_READER,
@@ -664,6 +665,17 @@ pub const TUI_READER: InjectionReader = InjectionReader {
     reader: TUI_INJECT_READER,
     floors: &TUI_INJECT_FLOORS,
     batch: MAX_EVENTS_PER_INJECTION,
+    backstop: false,
+};
+
+/// The reader the recorder's idle backstop claims for: TUI injection's own
+/// position, past what the hook or the Active Proxy note delivered, and not
+/// refused by the session's monitor ([`InjectionReader::backstop`]).
+pub const TUI_BACKSTOP_READER: InjectionReader = InjectionReader {
+    reader: TUI_INJECT_READER,
+    floors: &ah_domain_types::notification_readers::TUI_BACKSTOP_FLOORS,
+    batch: MAX_EVENTS_PER_INJECTION,
+    backstop: true,
 };
 
 /// One notice the injector claimed and asks the recorder to type.
@@ -708,6 +720,70 @@ pub struct Injector {
     /// offering until the daemon says the queue changed
     /// ([`crate::injection_wake`]).
     idle: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Set when this injector is the idle backstop ([`Injector::backstop`]).
+    backstop: Option<std::sync::Arc<BackstopClock>>,
+}
+
+/// The kind of a message another session sent (ANC-AREQ7), which the idle
+/// backstop waits for.
+pub const SESSION_MESSAGED_KIND: &str = "session.messaged";
+
+/// What the idle backstop knows about time (`specs/Agent-Notification-Channel.md`
+/// ANC-AREQ7, "Every channel has an idle backstop"): when it first saw each
+/// queued event, and when the agent's last turn started. A message is due once
+/// it has waited the grace and no turn has started since it was seen; a turn
+/// that starts first ends the wait for good (the approved limit: a later turn
+/// that did not surface it does not bring it back).
+#[derive(Debug)]
+pub struct BackstopClock {
+    grace: Duration,
+    seen: std::sync::Mutex<BackstopSeen>,
+}
+
+#[derive(Debug, Default)]
+struct BackstopSeen {
+    first_seen: std::collections::HashMap<u64, Instant>,
+    turn_started: Option<Instant>,
+}
+
+impl BackstopClock {
+    /// A clock whose messages are due `grace` after they were first seen.
+    #[must_use]
+    pub fn new(grace: Duration) -> Self {
+        Self {
+            grace,
+            seen: std::sync::Mutex::default(),
+        }
+    }
+
+    /// The agent started a turn at `now`.
+    pub fn turn_started(&self, now: Instant) {
+        let mut seen = self.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        seen.turn_started = Some(now);
+    }
+
+    /// How many of `notices`, from the start, the backstop types at `now`:
+    /// through the last `session.messaged` event that is due, so the events
+    /// before it in the queue (which the cursor passes) are typed with it.
+    /// `0` when no message is due.
+    pub fn due_prefix(&self, notices: &[AgentNotice], now: Instant) -> usize {
+        let mut seen = self.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ids: std::collections::HashSet<u64> = notices.iter().map(|notice| notice.id).collect();
+        seen.first_seen.retain(|id, _| ids.contains(id));
+        for notice in notices {
+            seen.first_seen.entry(notice.id).or_insert(now);
+        }
+        let turn_started = seen.turn_started;
+        notices
+            .iter()
+            .rposition(|notice| {
+                let first = seen.first_seen[&notice.id];
+                notice.kind == SESSION_MESSAGED_KIND
+                    && now.saturating_duration_since(first) >= self.grace
+                    && turn_started.is_none_or(|started| started < first)
+            })
+            .map_or(0, |index| index + 1)
+    }
 }
 
 impl Injector {
@@ -732,6 +808,31 @@ impl Injector {
             endpoint,
             warned: std::sync::atomic::AtomicBool::new(false),
             idle: std::sync::Arc::default(),
+            backstop: None,
+        }
+    }
+
+    /// The idle backstop for `scope` (ANC-AREQ7): it claims as
+    /// [`TUI_BACKSTOP_READER`], on the daemon database only (the drain
+    /// endpoint's claim has no backstop form), types only what `clock` says is
+    /// due, and gives each element its event's id.
+    pub fn backstop(
+        scope: InjectionScope,
+        boundary: InjectionBoundary,
+        clock: std::sync::Arc<BackstopClock>,
+    ) -> Self {
+        let database = InjectionClaimer::new(TUI_BACKSTOP_READER, scope.database_route())
+            .with_forwarder(std::sync::Arc::new(
+                ah_server::queue_forwarder::DaemonQueueForwarder::for_database(&scope.database),
+            ));
+        Self {
+            scope,
+            boundary,
+            database,
+            endpoint: None,
+            warned: std::sync::atomic::AtomicBool::new(false),
+            idle: std::sync::Arc::default(),
+            backstop: Some(clock),
         }
     }
 
@@ -781,12 +882,26 @@ impl Injector {
                 return;
             }
         };
-        let Some(batch) = peeked else {
+        let Some(mut batch) = peeked else {
             self.idle.store(true, std::sync::atomic::Ordering::Release);
             return;
         };
+        let text = if let Some(clock) = &self.backstop {
+            // The idle backstop types only a message that waited its grace
+            // with no turn started; until then the queue is not idle, so
+            // the recorder keeps offering while the gate is open.
+            let due = clock.due_prefix(&batch.notices, Instant::now());
+            if due == 0 {
+                return;
+            }
+            batch.remaining += batch.notices.len() - due;
+            batch.notices.truncate(due);
+            ah_domain_types::tui_inject::render_backstop_injection(&batch.notices)
+        } else {
+            render_injection(&batch.notices)
+        };
         let injection_id = format!("{INJECTION_ID_PREFIX}{}", uuid::Uuid::new_v4().simple());
-        let Some(text) = render_injection(&batch.notices) else {
+        let Some(text) = text else {
             return;
         };
         match claimer.claim(&batch).await {
@@ -1109,6 +1224,8 @@ pub struct TuiInjectionHost {
     prompts: BoundaryPrompts,
     in_flight: Option<InFlight>,
     verifying: Option<Verifying>,
+    /// The idle backstop's clock, when the decision armed the backstop.
+    backstop: Option<std::sync::Arc<BackstopClock>>,
     /// Whether this recording already took its launch prompt
     /// ([`Self::enqueue_launch_prompt`]): it takes one.
     launch_prompt_taken: bool,
@@ -1124,6 +1241,7 @@ impl Default for TuiInjectionHost {
             prompts: BoundaryPrompts::default(),
             in_flight: None,
             verifying: None,
+            backstop: None,
             launch_prompt_taken: false,
         }
     }
@@ -1194,17 +1312,28 @@ impl TuiInjectionHost {
                 decision.session_id
             ));
         }
-        let Some(boundary) = decision.boundary else {
-            info!(
-                component = COMPONENT,
-                operation = OPERATION,
-                session_id = %recorder_session,
-                agent = %decision.agent,
-                reason = decision.reason.as_deref().unwrap_or_default(),
-                "the launch declined TUI injection for this session"
-            );
-            self.state = HostState::Declined;
-            return Ok(false);
+        // A session another channel serves gets the idle backstop
+        // (ANC-AREQ7) at its verified TUI boundary, when the launch armed it.
+        let (boundary, backstop) = match (decision.boundary, decision.idle_backstop) {
+            (Some(boundary), _) => (boundary, None),
+            (None, Some(backstop)) => (
+                backstop.boundary,
+                Some(std::sync::Arc::new(BackstopClock::new(
+                    Duration::from_millis(backstop.after_ms),
+                ))),
+            ),
+            (None, None) => {
+                info!(
+                    component = COMPONENT,
+                    operation = OPERATION,
+                    session_id = %recorder_session,
+                    agent = %decision.agent,
+                    reason = decision.reason.as_deref().unwrap_or_default(),
+                    "the launch declined TUI injection for this session"
+                );
+                self.state = HostState::Declined;
+                return Ok(false);
+            }
         };
         let Some(scope) = scope(recorder_session) else {
             self.state = HostState::Declined;
@@ -1222,9 +1351,15 @@ impl TuiInjectionHost {
             tier = boundary.tier_name(),
             database = %scope.database.display(),
             endpoint = scope.endpoint.as_ref().map(|path| path.display().to_string()).unwrap_or_default(),
-            "TUI injection armed: queued events are typed into the agent at its boundary"
+            backstop_ms = decision.idle_backstop.map(|backstop| backstop.after_ms),
+            "TUI injection armed: queued events are typed into the agent at its boundary (as \
+             the idle backstop when backstop_ms is set: only a message no turn picked up)"
         );
-        let injector = Injector::new(scope, boundary);
+        let injector = match &backstop {
+            Some(clock) => Injector::backstop(scope, boundary, std::sync::Arc::clone(clock)),
+            None => Injector::new(scope, boundary),
+        };
+        self.backstop = backstop;
         let idle = injector.idle_flag();
         let (offers, events) = spawn_injector(injector);
         // What the gate has observed so far (the composer, the boundary) is
@@ -1259,6 +1394,9 @@ impl TuiInjectionHost {
     /// turn it submitted: the prompt is processed.
     pub fn turn_started(&mut self) {
         self.gate.observe_turn_started();
+        if let Some(clock) = &self.backstop {
+            clock.turn_started(Instant::now());
+        }
         if self.in_flight.is_some() {
             return;
         }
@@ -1918,6 +2056,60 @@ mod tests {
     /// confirms its Enter: nothing is answered at the carriage return; an
     /// empty composer confirms it; text that stays gets the submit key again,
     /// up to three presses, and then the prompt is not delivered.
+    /// ANC-AREQ7's idle backstop: a message is due once it has waited the
+    /// grace with no turn started since it was seen; it is typed with the
+    /// events before it; a turn that starts first ends its wait for good.
+    #[test]
+    fn the_backstop_types_a_message_no_turn_picked_up_once_its_grace_passed() {
+        let notice = |id: u64, kind: &str| AgentNotice {
+            id,
+            kind: kind.to_string(),
+            severity: "info".to_string(),
+            source: "session:ses-sender".to_string(),
+            summary: "words".to_string(),
+            follow_up: None,
+            trust: ah_domain_types::notification_notice::NoticeTrust::External,
+            retracted: false,
+            supersedes: None,
+            supersession: None,
+        };
+        let clock = BackstopClock::new(Duration::from_secs(10));
+        let start = Instant::now();
+        let queued = [
+            notice(1, "session.finished"),
+            notice(2, SESSION_MESSAGED_KIND),
+        ];
+        assert_eq!(clock.due_prefix(&queued, start), 0, "first seen now");
+        assert_eq!(clock.due_prefix(&queued, start + Duration::from_secs(9)), 0);
+        assert_eq!(
+            clock.due_prefix(&queued, start + Duration::from_secs(10)),
+            2,
+            "the message is due, with the event before it"
+        );
+        // Only progress, no message: nothing is ever due.
+        let progress = BackstopClock::new(Duration::ZERO);
+        assert_eq!(
+            progress.due_prefix(&[notice(3, "session.finished")], start),
+            0
+        );
+        // A turn that starts before the grace passes ends the wait.
+        let turned = BackstopClock::new(Duration::from_secs(10));
+        assert_eq!(turned.due_prefix(&queued, start), 0);
+        turned.turn_started(start + Duration::from_secs(1));
+        assert_eq!(
+            turned.due_prefix(&queued, start + Duration::from_secs(60)),
+            0
+        );
+        // A message that arrives after that turn has a wait of its own.
+        let later = [
+            notice(2, SESSION_MESSAGED_KIND),
+            notice(4, SESSION_MESSAGED_KIND),
+        ];
+        let seen = start + Duration::from_secs(2);
+        assert_eq!(turned.due_prefix(&later, seen), 0);
+        assert_eq!(turned.due_prefix(&later, seen + Duration::from_secs(10)), 2);
+    }
+
     #[test]
     fn a_prompt_is_delivered_only_once_its_submit_is_confirmed() {
         let mut host = TuiInjectionHost::default();
@@ -2756,6 +2948,7 @@ mod tests {
             agent_version: Some("2.1.272".to_string()),
             boundary,
             reason: None,
+            idle_backstop: None,
         }
         .to_bytes()
     }

@@ -335,6 +335,23 @@ pub fn render_harness_elements(notices: &[AgentNotice]) -> Option<String> {
 /// <https://www.w3.org/TR/xml/#syntax>), so no event text can end its element
 /// early, open another or start a line: the only `<` and `>` on the line are
 /// the element's own tags.
+/// [`harness_element`] with the event's id on its opening tag:
+/// `<harness-info id="42">…</harness-info>`, the idle backstop's element
+/// (ANC-AREQ5). The element's own tag is the line's first `>`, since the kind
+/// and summary are escaped.
+pub fn harness_element_with_id(notice: &AgentNotice) -> String {
+    let element = harness_element(notice);
+    match element.find('>') {
+        Some(end) => format!(
+            "{} id=\"{}\"{}",
+            &element[..end],
+            notice.id,
+            &element[end..]
+        ),
+        None => element,
+    }
+}
+
 pub fn harness_element(notice: &AgentNotice) -> String {
     let kind = escape_markup(&one_line(&notice.kind));
     let withdrawal = matches!(notice.superseded(), Some((_, SupersessionKind::Retraction)));

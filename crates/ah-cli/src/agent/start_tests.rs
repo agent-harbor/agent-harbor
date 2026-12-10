@@ -16131,6 +16131,7 @@ async fn the_tui_injection_decision_is_handed_to_the_recorder_over_its_ipc_socke
         agent_version: Some("2.1.272".into()),
         boundary: Some(InjectionBoundary::NextTurn),
         reason: None,
+        idle_backstop: None,
     };
     let recorder = tokio::spawn(async move {
         let mut seen = Vec::new();

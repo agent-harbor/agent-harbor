@@ -58,7 +58,8 @@ pub const MAX_EVENTS_PER_INJECTION: usize = 8;
 pub const INJECTION_ID_PREFIX: &str = "ahevent_";
 
 /// The version of [`TuiInjectDecision`]'s wire shape.
-pub const DECISION_PROTOCOL: u32 = 1;
+/// Protocol 2 adds [`TuiInjectDecision::idle_backstop`] (ANC-AREQ7, M16).
+pub const DECISION_PROTOCOL: u32 = 2;
 
 /// The longest serialized [`TuiInjectDecision`] the recorder reads.
 pub const MAX_DECISION_BYTES: usize = 4 * 1024;
@@ -114,6 +115,25 @@ pub struct TuiInjectDecision {
     /// Why the session is not served, when it is not; for the log.
     #[serde(default)]
     pub reason: Option<String>,
+    /// The idle backstop (`specs/Agent-Notification-Channel.md` ANC-AREQ7,
+    /// "Every channel has an idle backstop"): set for a session another
+    /// channel serves (`native-hook`, `proxy-inject`, `native-stream`) whose
+    /// agent's TUI contract is verified, so a message to it that no turn
+    /// picks up is typed at its prompt. `None` when it has none.
+    #[serde(default)]
+    pub idle_backstop: Option<IdleBackstopDecision>,
+}
+
+/// Where and after how long the recorder types a message no turn picked up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdleBackstopDecision {
+    /// The agent's verified TUI boundary, which the backstop types at through
+    /// the same gate as TUI injection.
+    pub boundary: InjectionBoundary,
+    /// `[notifications] idle-backstop`, in milliseconds: how long a message
+    /// waits, with no turn started, before it is typed.
+    pub after_ms: u64,
 }
 
 /// Why a [`TuiInjectDecision`] cannot be used.
@@ -200,6 +220,23 @@ pub fn is_injection_id(id: &str) -> bool {
 /// command, a shell escape or a memory note.
 pub fn render_injection(notices: &[AgentNotice]) -> Option<String> {
     let text = render_harness_elements(notices)?;
+    Some(inert_mentions(&paste_safe(&text)))
+}
+
+/// [`render_injection`] for the idle backstop: each element carries its
+/// event's id, `<harness-info id="42">…`, the `"id"` of the same event's line
+/// on `ah agent notifications`, so an agent that reads both can tell them
+/// apart (ANC-AREQ5, "The note's text"). The id is digits only, so it cannot
+/// end the tag.
+pub fn render_backstop_injection(notices: &[AgentNotice]) -> Option<String> {
+    if notices.is_empty() {
+        return None;
+    }
+    let text = notices
+        .iter()
+        .map(crate::notification_notice::harness_element_with_id)
+        .collect::<Vec<_>>()
+        .join("\n");
     Some(inert_mentions(&paste_safe(&text)))
 }
 
@@ -329,6 +366,32 @@ mod tests {
         }
     }
 
+    /// The idle backstop's element carries its event's id on its opening tag,
+    /// and nothing else changes.
+    #[test]
+    fn a_backstop_element_carries_its_events_id() {
+        let notice = AgentNotice {
+            id: 42,
+            kind: "session.messaged".into(),
+            severity: "info".into(),
+            source: "session:ses-a".into(),
+            summary: "please rebase".into(),
+            follow_up: None,
+            trust: crate::notification_notice::NoticeTrust::External,
+            retracted: false,
+            supersedes: None,
+            supersession: None,
+        };
+        let plain = render_injection(std::slice::from_ref(&notice)).expect("text");
+        let with_id = render_backstop_injection(std::slice::from_ref(&notice)).expect("text");
+        assert!(with_id.starts_with("<harness-info id=\"42\">"), "{with_id}");
+        assert_eq!(with_id.replacen(" id=\"42\"", "", 1), plain);
+        assert!(
+            !plain.contains("id="),
+            "only the backstop carries the id: {plain}"
+        );
+    }
+
     #[test]
     fn a_decision_round_trips_and_refuses_what_it_does_not_know() {
         let decision = TuiInjectDecision {
@@ -338,6 +401,7 @@ mod tests {
             agent_version: Some("2.1.272".into()),
             boundary: Some(InjectionBoundary::NextTurn),
             reason: None,
+            idle_backstop: None,
         };
         assert_eq!(
             TuiInjectDecision::from_bytes(&decision.to_bytes()),
@@ -349,10 +413,24 @@ mod tests {
             Err(InvalidTuiInjectDecision::Malformed(_))
         ));
         let mut other = decision.clone();
-        other.protocol = 2;
+        other.protocol = DECISION_PROTOCOL + 1;
         assert_eq!(
             TuiInjectDecision::from_bytes(&other.to_bytes()),
-            Err(InvalidTuiInjectDecision::Protocol(2))
+            Err(InvalidTuiInjectDecision::Protocol(DECISION_PROTOCOL + 1))
+        );
+        // A declined session with the idle backstop (ANC-AREQ7) round-trips.
+        let backstop = TuiInjectDecision {
+            boundary: None,
+            reason: Some("the agent's verified notification hook delivers".into()),
+            idle_backstop: Some(IdleBackstopDecision {
+                boundary: InjectionBoundary::MidTurnSteer,
+                after_ms: 10_000,
+            }),
+            ..decision.clone()
+        };
+        assert_eq!(
+            TuiInjectDecision::from_bytes(&backstop.to_bytes()),
+            Ok(backstop.clone())
         );
         let mut blank = decision;
         blank.session_id = " ses-1".into();

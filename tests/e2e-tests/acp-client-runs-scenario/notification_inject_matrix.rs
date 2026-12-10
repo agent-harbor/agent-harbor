@@ -61,6 +61,17 @@ use serde_json::Value;
 const ORG: &str = "55555555-5555-5555-5555-555555555555";
 const SUBSTRATE_KIND: &str = "session.finished";
 const EXTERNAL_KIND: &str = "message.received";
+/// The kind of a message another session sent (ANC-AREQ7).
+const MESSAGED_KIND: &str = "session.messaged";
+
+/// A Claude Code past the verified stream-watching range (so a proxied launch
+/// is `proxy-inject`, not `native-stream`) and inside the verified TUI range
+/// (so its recorder can type the M16 backstop).
+const CLAUDE_PROXY_INJECT_VERSION: &str = "2.1.305";
+
+/// The idle backstop these cells configure, short so a cell is quick; the
+/// default is 10 s.
+const SHORT_BACKSTOP: &str = "1s";
 
 /// The versions the fake agents report: inside the verified TUI ranges, and —
 /// for Codex — outside its verified hook range, so the session is served by
@@ -303,6 +314,43 @@ impl Fixture {
             .id
     }
 
+    /// A message another session sent `session_id` on its channel: the
+    /// `session.messaged` event the ANC-AREQ7 route publishes (external, as a
+    /// session sender's inline frame is).
+    async fn append_message(&self, session_id: &str, summary: &str) -> u64 {
+        let mut allowlist = AdmissionAllowlist::new();
+        allowlist.register(
+            EventKind::new(MESSAGED_KIND).expect("kind"),
+            AdmissionClass::MessagesAddressedToThisAgent,
+        );
+        AgentEventQueue::new(self.store.pool().clone(), allowlist)
+            .append(
+                ORG,
+                session_id,
+                NewEvent::substrate(
+                    EventKind::new(MESSAGED_KIND).expect("kind"),
+                    EventSeverity::Info,
+                    "session:ses-sender",
+                    summary,
+                )
+                .external()
+                .with_follow_up(format!("ah session delivery op-{session_id}")),
+            )
+            .await
+            .expect("append a message")
+            .id
+    }
+
+    /// Set `[notifications] idle-backstop` in the user configuration every
+    /// launch of this fixture reads (`$AH_HOME/config.toml`).
+    fn set_idle_backstop(&self, value: &str) {
+        std::fs::write(
+            self.ah_home.join("config.toml"),
+            format!("[notifications]\nidle-backstop = \"{value}\"\n"),
+        )
+        .expect("write the user configuration");
+    }
+
     /// `reader`'s position in `session_id`'s queue.
     async fn position(&self, session_id: &str, reader: &str) -> u64 {
         self.queue().reader_position(ORG, session_id, reader).await.expect("position")
@@ -410,6 +458,12 @@ impl Fixture {
                 "info,ah_tui::notification_inject=debug".to_string(),
             ),
             ("AH_CMDTRACE_LOG".to_string(), "0".to_string()),
+            // The agent runs unsandboxed. The sandbox is not under test here,
+            // and launches now default to it: it hides the per-run temporary
+            // directory as an Agent Harbor endpoint directory ("not carried
+            // into the sandbox"), and that directory holds this fixture's
+            // fake agent and its wrapper, so the fake would exit at once.
+            ("AH_SANDBOX_PROFILE".to_string(), "disabled".to_string()),
             ("STACKABLE_HOOKS_LOG".to_string(), "0".to_string()),
             // TUI injection serves a session whose model traffic passes no
             // Agent Harbor proxy (§ "TUI injection"): a proxied one gets the
@@ -1633,4 +1687,172 @@ async fn test_session_prompt_of_a_launch_no_reader_reaches_has_no_notification_s
         None,
     )
     .await;
+}
+
+/// **M16, native-hook.** A message from another session to a `native-hook`
+/// session whose agent is idle at its prompt is typed there once, after the
+/// idle backstop, as the event with its id, and starts a turn
+/// (`specs/Agent-Notification-Channel.md` ANC-AREQ7, "A channel that cannot
+/// wake the agent has a backstop", approved 2026-12-10 by ZK, relayed by
+/// agent-upgrades). Before M16 the hook delivered it only on the agent's next
+/// tool call, so an agent at its prompt never received it.
+///
+/// The same message, once the hook has passed it, is not typed: a turn the
+/// hook served already reached the agent.
+///
+/// @tag notifications
+/// @tag agent-notification-channel
+/// @tag e2e
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_message_to_an_idle_native_hook_session_is_typed_once() {
+    let mut log = TestLog::new("an_agent_message_to_an_idle_native_hook_session_is_typed_once");
+    let fixture = Fixture::new().await;
+    fixture.set_idle_backstop(SHORT_BACKSTOP);
+    let session = "ses-backstop-hooked";
+    fixture.record_session(session).await;
+    let mut launched = fixture
+        .launch(Fake::Codex, CODEX_HOOKED_VERSION, session, 1_000, &mut log)
+        .await;
+    run_one_turn_without_hooks(&mut launched, &mut log, "a task").await;
+    let started = count(&launched.events(), "turn_started");
+
+    // Idle at its prompt; the message arrives and no turn starts.
+    let message = fixture.append_message(session, "please rebase on main").await;
+    let events = launched
+        .wait_for(&mut log, "the backstop types the message", |events| {
+            !notices(events).is_empty()
+        })
+        .await;
+    let typed = text(notices(&events)[0]).to_string();
+    assert!(typed.contains("please rebase on main"), "{typed}");
+    assert!(
+        typed.contains(&format!("id=\"{message}\"")),
+        "the typed element carries the event's id: {typed}"
+    );
+    launched
+        .wait_for(&mut log, "the typed message starts a turn", |events| {
+            count(events, "turn_started") > started
+        })
+        .await;
+    assert_eq!(fixture.position(session, TUI_INJECT_READER).await, message);
+
+    // A message the hook passed before the backstop ran is not typed.
+    let hook = ah_domain_types::notification_readers::HOOK_READER;
+    let served = fixture.append_message(session, "the hook already delivered this").await;
+    fixture
+        .queue()
+        .advance_reader_cursor(ORG, session, hook, 0, served)
+        .await
+        .expect("the hook passes the message");
+    tokio::time::sleep(WELL_PAST_THE_GATE).await;
+    let events = launched.events();
+    assert_eq!(
+        notices(&events).len(),
+        1,
+        "typed once: {:?}",
+        submissions(&events)
+    );
+    assert!(
+        !notices(&events)
+            .iter()
+            .any(|notice| text(notice).contains("the hook already delivered this")),
+        "{:?}",
+        submissions(&events)
+    );
+    launched.stop(&mut log).await;
+}
+
+/// **M16, proxy-inject.** The same for a `proxy-inject` session (a proxied
+/// Claude Code past the verified stream-watching range): idle at its prompt,
+/// its proxy note never runs, so the backstop types the message once, with its
+/// id, and it starts a turn. A message a proxy note delivered first is not
+/// typed.
+///
+/// @tag notifications
+/// @tag agent-notification-channel
+/// @tag e2e
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_message_to_an_idle_proxy_inject_session_is_typed_once() {
+    let mut log = TestLog::new("an_agent_message_to_an_idle_proxy_inject_session_is_typed_once");
+    let fixture = Fixture::new().await;
+    fixture.set_idle_backstop(SHORT_BACKSTOP);
+    let session = "ses-backstop-proxied";
+    fixture.record_session(session).await;
+    let mut launched = fixture
+        .launch_with(
+            Fake::Claude,
+            CLAUDE_PROXY_INJECT_VERSION,
+            session,
+            1_000,
+            LaunchOptions {
+                request_capture: true,
+                prompt: None,
+            },
+            &mut log,
+        )
+        .await;
+    run_one_turn(&mut launched, &mut log, "a task").await;
+    let started = count(&launched.events(), "turn_started");
+
+    // The session's own `ah agent notifications` is attached and writes the
+    // message out at once, as a monitor whose harness cannot wake the agent
+    // does: it is still an active channel, and the backstop types the message
+    // all the same (ANC-AREQ7, "Every channel has an idle backstop").
+    let presence = MonitorPresence::new(fixture.store.pool().clone());
+    let heartbeat = {
+        let presence = presence.clone();
+        tokio::spawn(async move {
+            loop {
+                let _ =
+                    presence.heartbeat(ORG, "ses-backstop-proxied", 0, chrono::Utc::now()).await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        })
+    };
+    let message = fixture.append_message(session, "the review is done").await;
+    presence
+        .record_delivery_above(
+            ORG,
+            session,
+            &ah_domain_types::tui_inject::AGENT_INJECTING_READERS,
+            message,
+            chrono::Utc::now(),
+        )
+        .await
+        .expect("the monitor writes the message out");
+    let events = launched
+        .wait_for(&mut log, "the backstop types the message", |events| {
+            !notices(events).is_empty()
+        })
+        .await;
+    let typed = text(notices(&events)[0]).to_string();
+    assert!(typed.contains("the review is done"), "{typed}");
+    assert!(
+        typed.contains(&format!("id=\"{message}\"")),
+        "the typed element carries the event's id: {typed}"
+    );
+    let events = launched
+        .wait_for(&mut log, "the typed message's turn ends", |events| {
+            count(events, "turn_started") > started && count(events, "turn_ended") > started
+        })
+        .await;
+    assert_eq!(notices(&events).len(), 1);
+    assert_eq!(fixture.position(session, TUI_INJECT_READER).await, message);
+
+    let noted = fixture.append_message(session, "the note already carried this").await;
+    fixture
+        .queue()
+        .advance_reader_cursor(ORG, session, PROXY_INJECT_READER, 0, noted)
+        .await
+        .expect("the note passes the message");
+    tokio::time::sleep(WELL_PAST_THE_GATE).await;
+    let events = launched.events();
+    assert_eq!(
+        notices(&events).len(),
+        1,
+        "typed once: {:?}",
+        submissions(&events)
+    );
+    heartbeat.abort();
+    launched.stop(&mut log).await;
 }
