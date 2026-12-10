@@ -178,7 +178,7 @@ use and keep the record. _Approved 2026-12-07 by ZK (VUC correction: all live, l
   the purpose `voice.contextual_pass`, the `fast` tier, `answer = json` (the `Correction` records) and
   the deadline below, in a warm one-shot session where the agent offers one; the conversation-kind
   router makes the same kind of call
-  ([External-Conversation-Routing.md → CKR-AREQ1](External-Conversation-Routing.md#ckr-areq1-a-cheap-model-sends-a-new-conversation-to-the-manager-or-to-web-chat)).
+  ([External-Conversation-Routing.md → CKR-AREQ1](External-Conversation-Routing.md#ckr-areq1-one-routing-call-sends-a-new-conversation-to-the-manager-or-to-web-chat)).
   Its typed failures are logged as rejections (`late` for `timeout`, `no_model` for
   `no_fast_model` and `no_one_shot_mode`, `failed` otherwise).
   The account or subscription is chosen automatically by the
@@ -195,11 +195,11 @@ use and keep the record. _Approved 2026-12-07 by ZK (VUC correction: all live, l
 - **A pin, by configuration only:** `contextual_pass_model` may name another tier or a model, and
   `contextual_pass_agent` another agent than the user's default. An endpoint such as an inference
   node is pinned through an agent that supports it itself, or with `contextual_pass_provider`, the
-  user's own `[[llm-provider]]` entry, through the direct path
-  ([One-Shot-LLM-Calls.md → A pinned endpoint](One-Shot-LLM-Calls.md#a-pinned-endpoint)). Agent
-  Harbor never presents a harness's subscription credential to it. _The agent pin: approved
-  2026-12-08 by ZK (one-shot calls through the harness, warm sessions, client-side router)._
-  _The direct path: approved 2026-12-08 by ZK (One-Shot-LLM-Calls, final)._
+  user's own `[[llm-provider]]` entry, which the launch gives the LLM API proxy as its upstream
+  ([One-Shot-LLM-Calls.md → A configured provider as the proxy's upstream](One-Shot-LLM-Calls.md#a-configured-provider-as-the-proxys-upstream)).
+  Agent Harbor never presents a harness's subscription credential to it. _The agent pin: approved
+  2026-12-08 by ZK (one-shot calls through the harness, warm sessions, client-side router)._ _The
+  provider pin: approved 2026-12-09 by ZK (One-Shot: provider as proxy upstream; warm recorded)._
 - **Redaction:** it receives only text, never audio, and that text and its context pass first through
   the redaction of [Real-Use Data Collection](#real-use-data-collection) (the secret scanner and the
   context exclusion list), whether or not collection is enabled. This matters more here than for a
@@ -409,7 +409,7 @@ compound_terms = true            # strategy 3
 contextual_pass = true           # strategy 4, a one-shot call of the user's agent (Strategy 4 live)
 contextual_pass_model = "fast"   # a model tier (agent-config.model-tiers) or a model name
 contextual_pass_agent = ""       # the agent to launch; "" = the user's default agent (One-Shot-LLM-Calls)
-contextual_pass_provider = ""    # the user's own [[llm-provider]] for the direct path; "" = launch the agent
+contextual_pass_provider = ""    # the user's own [[llm-provider]], the proxy's upstream for the call; "" = the agent's own provider
 contextual_pass_budget_ms = 800  # the read-back waits no longer for strategy 4
 log = true                       # the correction log (The correction log)
 

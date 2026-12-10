@@ -565,6 +565,43 @@ async fn prewarm_before_scheduled_task_fires() {
     );
 }
 
+/// FHA-M8: pre-warm dedupes by a unique key in the database, not by listing
+/// the cloud and creating when nothing is found. Two pre-warmers on one
+/// database (two hub replicas overlapping across a lease handover) each have
+/// their own warm pool here, so neither pool's own check can see the other's
+/// instance, which is exactly the list-then-create race.
+///
+/// Fails if both pre-warmers warm the same fire.
+#[tokio::test]
+async fn two_prewarmers_on_one_database_warm_each_fire_once() {
+    let db = Database::open_in_memory().await.expect("in-memory db");
+    let fire_at = t0() + ChronoDuration::hours(1);
+    ScheduledTasksStore::new(db.pool())
+        .create_task(&enabled_task_firing_at("nightly-build", fire_at))
+        .await
+        .expect("create task");
+    let clock = StubClock::new(fire_at - ChronoDuration::minutes(3));
+    let pools = [
+        RecordingWarmPool::new(clock.clone()),
+        RecordingWarmPool::new(clock.clone()),
+    ];
+    let mut warmed = 0;
+    for pool in &pools {
+        let prewarmer = PreWarmer::new(
+            db.pool().clone(),
+            pool.clone(),
+            clock.clone(),
+            PreWarmConfig {
+                lead: ChronoDuration::minutes(5),
+            },
+        );
+        warmed += prewarmer.tick().await.expect("pre-warm tick").len();
+    }
+    let created: usize = pools.iter().map(|pool| pool.warmed.lock().unwrap().len()).sum();
+    assert_eq!(warmed, 1, "exactly one pre-warmer reports the warm");
+    assert_eq!(created, 1, "exactly one warm instance exists for the fire");
+}
+
 /// M7 production-wiring gate: drive the SPAWNED pre-warm cadence loop
 /// (`prewarm::spawn_prewarmer`) — the SAME detached-task entry point
 /// `daemon::runtime` now uses — rather than calling `PreWarmer::tick` in
@@ -595,6 +632,7 @@ async fn prewarm_loop_spawn_warms_before_fire() {
             lead: ChronoDuration::minutes(5),
         },
         std::time::Duration::from_millis(20),
+        ah_cli::daemon::replica::SingletonGate::always("prewarm"),
     );
 
     // Poll until the spawned loop warms the imminent task (bounded so a

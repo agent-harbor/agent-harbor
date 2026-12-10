@@ -21260,6 +21260,13 @@
             ],
             "description": "Bound channel platform (e.g. `slack`, `matrix`, `email`), if any."
           },
+          "peer_host": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The host the server records for the peer session, for a `PeerAgent`\nsender the server authenticated as a session (ANC-AREQ7); named in its\ntag line. `None` when the server records none."
+          },
           "peer_session_id": {
             "type": [
               "string",
@@ -26381,6 +26388,51 @@
           }
         }
       },
+      "SessionBudgetConstraintExpiredEvent": {
+        "type": "object",
+        "description": "Spend circuit-breaker: no cap blocks a session paused by budget any more,\nso its budget hold is cleared without an approval\n(`specs/Spend-Circuit-Breakers.md` § \"Release when no cap blocks\"). The\nwindow it was paused by rolled over, or the policy no longer caps that\nwindow in the tripped unit. It names the ceiling that tripped; no\n`spend_budget_overrides` row stands behind it. It releases the session's\nbudget pause as [`SessionBudgetOverrideApprovedEvent`] does, and the\nsession's `SessionResumed` (deliverer `system`) follows it.",
+        "required": [
+          "scope",
+          "window",
+          "unit",
+          "timestamp"
+        ],
+        "properties": {
+          "scope": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The scope of the ceiling that tripped, spelled as in\n[`SessionBudgetCircuitBreakerTrippedEvent::scope`]. UTF-8."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the hold was cleared: Unix timestamp in milliseconds, like the\nother session-lifecycle events.",
+            "minimum": 0
+          },
+          "unit": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The unit that tripped. UTF-8."
+          },
+          "window": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The window of the ceiling that tripped. UTF-8."
+          }
+        }
+      },
       "SessionBudgetOverrideApprovedEvent": {
         "type": "object",
         "description": "Spend circuit-breaker: a person with `spend.approve` authority raised the\ntripped ceiling, and the session is resumed\n(`specs/Spend-Circuit-Breakers.md` § \"Authority Check and Audit Trail\").\nThe audit row is the `spend_budget_overrides` row named by\n`override_id`.",
@@ -28885,6 +28937,75 @@
           {
             "allOf": [
               {
+                "$ref": "#/components/schemas/SessionBudgetConstraintExpiredEvent",
+                "description": "Spend circuit-breaker: no cap blocks the budget-paused session any\nmore, and its hold is cleared without an approval\n(`specs/Spend-Circuit-Breakers.md` § \"Release when no cap blocks\").\nAppended last so every earlier SSZ union index is unchanged; a reader\nthat does not know it drops it."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "budget_constraint_expired"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Spend circuit-breaker: no cap blocks the budget-paused session any\nmore, and its hold is cleared without an approval\n(`specs/Spend-Circuit-Breakers.md` § \"Release when no cap blocks\").\nAppended last so every earlier SSZ union index is unchanged; a reader\nthat does not know it drops it."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionProxyOverloadHoldEvent",
+                "description": "A held provider-overload sequence: a hand-off the proxy delivered to\nthe agent, or the answer that ended the sequence (HD-AREQ6,\n`specs/Halt-Discovery.md` § \"Resuming after an overload the proxy\ncould not absorb\"). Appended last so every earlier SSZ union index is\nunchanged; a reader that does not know it drops it."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "proxy_overload_hold"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "A held provider-overload sequence: a hand-off the proxy delivered to\nthe agent, or the answer that ended the sequence (HD-AREQ6,\n`specs/Halt-Discovery.md` § \"Resuming after an overload the proxy\ncould not absorb\"). Appended last so every earlier SSZ union index is\nunchanged; a reader that does not know it drops it."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionOverloadResumeEvent",
+                "description": "An overload-resume episode opened or closed by the recorder (HD-AREQ6,\n`specs/Halt-Discovery.md` § \"The recorder resumes the session\").\nAppended last so every earlier SSZ union index is unchanged; a reader\nthat does not know it drops it."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "overload_resume"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "An overload-resume episode opened or closed by the recorder (HD-AREQ6,\n`specs/Halt-Discovery.md` § \"The recorder resumes the session\").\nAppended last so every earlier SSZ union index is unchanged; a reader\nthat does not know it drops it."
+          },
+          {
+            "allOf": [
+              {
                 "$ref": "#/components/schemas/SessionIdentifierSpansEvent",
                 "description": "Clickable identifiers: the annotation stage's marks of one terminal\nline or one event's text, with their kinds and targets, and the\ntargets it retracts (`specs/Clickable-Identifiers.md` § \"Source-map\nformat\"). A batch with file marks follows a `LinkSpans` batch of its\nfile marks with the same `timestamp`, which a reader that knows this\nvariant drops. Persisted as an AHR `RecAgentEvent` under its own\nevent-kind tag. Appended last so every earlier SSZ union index is\nunchanged; a reader that does not know it drops it and keeps the\n`LinkSpans` batch."
               },
@@ -31047,6 +31168,100 @@
           }
         }
       },
+      "SessionOverloadResumeEvent": {
+        "type": "object",
+        "description": "An overload-resume episode of the session (HD-AREQ6,\n`specs/Halt-Discovery.md` § \"The recorder resumes the session\").\n\nThe recorder opens one when the agent's turn ends after the proxy handed\nit a provider overload, with no successful LLM traffic since; the\nepisode is what the recorder then retries the session under, and it\ncloses for one of the stop conditions the spec lists.",
+        "required": [
+          "episodeId",
+          "state",
+          "reason",
+          "sequenceId",
+          "handoffs",
+          "heldMs",
+          "timestamp"
+        ],
+        "properties": {
+          "attempt": {
+            "type": "integer",
+            "format": "int32",
+            "description": "A wake: which scheduled wake of the episode this is, from 1. `0`\notherwise.",
+            "minimum": 0
+          },
+          "attempts": {
+            "type": "integer",
+            "format": "int32",
+            "description": "A close: the scheduled wakes the episode took. `0` otherwise.",
+            "minimum": 0
+          },
+          "episodeId": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The episode; its `opened` and `closed` events share it. UTF-8."
+          },
+          "handoffs": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Hand-offs the sequence had delivered when the turn ended.",
+            "minimum": 0
+          },
+          "heldMs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How long the sequence had held the turn at its last hand-off, ms.",
+            "minimum": 0
+          },
+          "probe": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "A wake: what the provider probe found (`recovered`, `overloaded`,\n`failed`, `unanswered` or `no_sequence`). Empty otherwise. UTF-8."
+          },
+          "prompted": {
+            "type": "boolean",
+            "description": "A wake: whether the probe's outcome has the recorder type the resume\nprompt next (only a `recovered` probe). The event is written before\nthe prompt is typed: it records the decision, not the keystrokes.\n`false` otherwise."
+          },
+          "reason": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Why it opened ([`OVERLOAD_RESUME_OPENED_TURN_ENDED_AFTER_HANDOFF`]) or\nclosed (`llm_traffic_succeeded`, `human_input`, `session_ended`,\n`attempts_exhausted`, `abandoned`); empty for a\n[`OVERLOAD_RESUME_STATE_WAKE`]. UTF-8."
+          },
+          "sequenceId": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The held sequence whose hand-off stopped the turn\n([`SessionProxyOverloadHoldEvent::sequence_id`]). UTF-8."
+          },
+          "state": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "[`OVERLOAD_RESUME_STATE_OPENED`], [`OVERLOAD_RESUME_STATE_WAKE`] or\n[`OVERLOAD_RESUME_STATE_CLOSED`]. UTF-8."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp (milliseconds).",
+            "minimum": 0
+          }
+        }
+      },
       "SessionParticipantEvent": {
         "type": "object",
         "description": "Session-lifecycle event: a **roster transition** for a session participant\n(Multi-Participant-Sessions M0). Emitted when a participant joins (first\ndelivery or drive-grant open), is refreshed active, goes idle, or leaves.\n\nThe durable session roster is reconstructable purely by folding these events\nover the recorded stream (see [`SessionRoster::from_events`]), so a resumed\nor OS-migrated session restores the same roster. Fields are flat\nbyte-string / scalar values so the SSZ union stays a flat list, while the\nJSON surface round-trips the structured [`Participant`].",
@@ -31369,12 +31584,12 @@
         "type": "object",
         "description": "Response payload for session prompt injection.",
         "required": [
-          "sessionId",
-          "accepted"
+          "sessionId"
         ],
         "properties": {
           "accepted": {
-            "type": "boolean"
+            "type": "boolean",
+            "description": "Absent from a `202` relayed answer (`relayed`), which commits nothing:\nit reads as `false`, and `relayed` says why."
           },
           "currentChars": {
             "type": [
@@ -31421,6 +31636,10 @@
               "null"
             ],
             "description": "How far the message got into the agent: `accepted`, `delivered` or\n`processed` (`specs/REST-Service/API.md` § Send Prompt to Existing\nSession, `promptStatus`, a proposed amendment of 2026-12-08). Absent\nwhen the prompt was not accepted, and from servers that predate it."
+          },
+          "relayed": {
+            "type": "boolean",
+            "description": "`true` on a direct session's `202` answer: the hub handed the prompt\nto the session's machine, which has not answered yet. Neither a\ncommit nor a refusal; the machine's answer arrives on the session's\nevent stream as a [`PromptDeliveryEvent`] and answers a retry with\nthe same `operationId` (`specs/REST-Service/API.md` § Send Prompt to\nExisting Session, \"A direct session\"). Absent otherwise."
           },
           "remainingChars": {
             "type": [
@@ -31503,6 +31722,96 @@
               "minimum": 0
             },
             "description": "The upstream request whose retry succeeded after the rotation. UTF-8\nencoded for SSZ compatibility. Part of the metric dedup key so all\ninternal retries of one request fold into one count."
+          }
+        }
+      },
+      "SessionProxyOverloadHoldEvent": {
+        "type": "object",
+        "description": "A held provider-overload sequence of the session (HD-AREQ6,\n`specs/Halt-Discovery.md` § \"Resuming after an overload the proxy could\nnot absorb\").\n\nA sequence is the overload hold of one agent turn across every request\nthe agent sends for it: it begins with the first overload of a request\nthe proxy hands back to the agent (each re-send then opens a fresh proxy\nbudget) and ends when a successful answer reaches the agent. One\n`handed_off` event is recorded per delivered hand-off, one `failed` event\nper other error answering a request of the sequence (which goes on), and\none `ended` event when the sequence ends; each carries how long the\nsequence has held the turn so far (`heldMs`). A hand-off is not a prevented halt:\nthe overload reached the agent.",
+        "required": [
+          "sequenceId",
+          "phase",
+          "outcome",
+          "transport",
+          "attempts",
+          "waitedMs",
+          "retryAfterSecs",
+          "handoffs",
+          "heldMs",
+          "timestamp"
+        ],
+        "properties": {
+          "attempts": {
+            "type": "integer",
+            "format": "int32",
+            "description": "For `handed_off`: the overloads the proxy retried for this request\nbefore handing the next one back. Zero for `ended`.",
+            "minimum": 0
+          },
+          "handoffs": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Hand-offs delivered in the sequence so far, this one included.",
+            "minimum": 0
+          },
+          "heldMs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How long the sequence has held the turn: from the first overload of\nits first handed-off request to this event, ms (on the proxy's\nclock).",
+            "minimum": 0
+          },
+          "outcome": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "For `ended`: [`OVERLOAD_HOLD_OUTCOME_ANSWERED`]; empty for\n`handed_off` and `failed`. UTF-8."
+          },
+          "phase": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "[`OVERLOAD_HOLD_PHASE_HANDED_OFF`], [`OVERLOAD_HOLD_PHASE_FAILED`] or\n[`OVERLOAD_HOLD_PHASE_ENDED`]. UTF-8."
+          },
+          "retryAfterSecs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "For `handed_off`: the retry delay handed to the agent, seconds.",
+            "minimum": 0
+          },
+          "sequenceId": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The sequence; every event of one sequence carries it, and an\n`OverloadResume` episode opened after it names it. UTF-8."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp (milliseconds).",
+            "minimum": 0
+          },
+          "transport": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The proxy path and transport of the request: `rewriting-http`,\n`rewriting-websocket`, `mitm-http` or `mitm-websocket`. UTF-8."
+          },
+          "waitedMs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "For `handed_off`: the backoff this request waited, ms.",
+            "minimum": 0
           }
         }
       },
@@ -31633,7 +31942,7 @@
               "format": "int32",
               "minimum": 0
             },
-            "description": "The `interventionId` of the open `AntiHaltingMonitor` incident this\nsilence is linked to, when one explains it; empty otherwise. UTF-8."
+            "description": "The open incident this silence is linked to, when one explains it;\nempty otherwise. UTF-8. Either the `interventionId` of an open\n`AntiHaltingMonitor` incident, or the provider overload the session\nis held or stopped on: `overload-resume:<episodeId>` for an open\n`OverloadResume` episode, `overload-sequence:<sequenceId>` for a held\nsequence."
           },
           "silentMs": {
             "type": "integer",

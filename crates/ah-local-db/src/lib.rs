@@ -30,10 +30,12 @@ pub mod config_fragments;
 pub mod connection;
 pub mod connector_proposals;
 pub mod conversation_dispatches;
+pub mod coordination_mode;
 pub mod crash_recovery;
 pub mod credential_pool_claims;
 pub mod daemon_db_conversion;
 pub mod daemon_db_key;
+pub mod db_status;
 pub mod db_time;
 pub mod delegated_agents;
 pub mod dialect;
@@ -95,6 +97,7 @@ pub mod session_fence;
 pub mod session_git_state;
 pub mod session_handles;
 pub mod session_obligations;
+pub mod session_owners;
 pub mod session_parentage;
 pub mod session_responsibilities;
 pub mod session_suggestions;
@@ -103,6 +106,7 @@ pub mod session_workspace_cleanups;
 pub mod shard_coordinator;
 pub mod shards;
 pub mod share_grants;
+pub mod singleton_leases;
 pub mod spend_admission_lock;
 pub mod spend_ledger;
 pub mod sqlcipher;
@@ -121,6 +125,7 @@ mod test_log;
 pub mod vault_storage;
 pub mod vcs_activity;
 pub mod vm_lifecycle;
+pub mod voice_call_records;
 pub mod webui_sessions;
 pub mod workflow_runs;
 pub mod workspace_breakers;
@@ -432,6 +437,7 @@ pub use approval_front_ends::{
 /// The passkeys people register to confirm themselves on a hosted deployment
 /// (APR-AREQ6).
 pub use person_passkeys::{MAX_CREDENTIAL_ID_LEN, PersonPasskey, PersonPasskeys, Registered};
+pub use voice_call_records::{CallRecordStore, MAX_CALL_RECORDS_PER_READ, StoredCallRecord};
 
 /// Scheduled Tasks persistence (Phase S.1).
 pub use scheduled_tasks::{
@@ -711,6 +717,22 @@ pub use shards::{
     SalvageWindowStore, ServerNodeStore, Shard, ShardError, ShardResult, ShardStore, SplitState,
     shard_id_for,
 };
+
+/// The explicit write-coordination mode of a deployment and one replica's
+/// identity in it (Durable-HA M14's selector, pulled forward by FHA-M8).
+pub use coordination_mode::{CoordinationMode, ReplicaIdentity, ReplicaIdentityError};
+
+/// Database leases with fencing terms for the jobs one hub replica runs at a
+/// time (FHA-M8 G5, FHA-AREQ8) and Durable-HA M17's single inventory worker
+/// per cloud account.
+pub use singleton_leases::{
+    InventoryLeaseStore, InventoryScope, LeaseTerm, PrewarmClaimStore, SingletonLeaseStore,
+};
+
+/// Which hub replica owns each session (Durable-Execution-State-and-HA § 10,
+/// FHA-M8 G1): the `session_owners` rows a replica's startup reconciliation
+/// is scoped by, and the adoption of sessions whose owner's node lease expired.
+pub use session_owners::{AdoptedSession, SessionOwnerStore};
 
 /// Team-actor shard ownership (Durable-Execution-State-and-HA M11 §4, axis 1):
 /// the *optional, off-by-default* long-lived in-memory single-writer added only

@@ -273,6 +273,7 @@ export type {
   AuthUser,
   BrowserSignInResponse,
   AcceptInvitationResponse,
+  InvitationDetailsResponse,
   RefreshTokenRequest,
   ResetPasswordRequest,
   ResetPasswordConfirmRequest,
@@ -1137,6 +1138,12 @@ export type {
 
 // Rings of calls (REST-Service/API.md § Voice Input, TTS, and Calls)
 export { VOICE_RING_SSE_EVENTS, parseVoiceRingEvent } from './voice-rings.js';
+export { readVoiceCallRecords } from './voice-call-records.js';
+export type {
+  VoiceCallRecord,
+  VoiceCallRecordVerdict,
+  VoiceUrgentMark,
+} from './voice-call-records.js';
 export type {
   VoiceRing,
   VoiceRingEvent,

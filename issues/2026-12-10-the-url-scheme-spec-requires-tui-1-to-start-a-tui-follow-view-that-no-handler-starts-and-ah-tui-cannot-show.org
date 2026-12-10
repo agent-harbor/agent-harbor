@@ -1,0 +1,59 @@
+#+TITLE: The URL scheme spec requires tui=1 to start a TUI follow view that no handler starts and ah tui cannot show
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 180492580f (spec-vs-implementation audit, code reading; not run)
+  :area: electron-app/src/main/index.ts (=openLinkInApp=); crates/ah-cli/src/open.rs (=open_link=); crates/ah-cli/src/tui.rs (=ah tui= arguments)
+  :spec: specs/Handling-AH-URL-Scheme.md § URL shapes (required), § Action Mapping per URL (=task/<id>?tui=1=), § TUI Window Reuse (required); fact U4/U5
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-top-4b, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Found by reading code; nothing was run.
+
+  Both parsers accept =tui=1= (=launchTui= / =launch_tui=), and no handler acts
+  on it. The app logs "TUI launch requested (not yet implemented)" and opens
+  the task page. =ah open= ignores the flag: =route_for= and the app fallback
+  open the task page, and nothing in =ah-cli/src= reads =launch_tui=. =ah tui=
+  has no =--follow= argument. No TUI control socket or =tui-sessions.json=
+  index exists (=rg 'tui-sessions|tui.sock' crates/=: none).
+
+* Expected
+
+  The spec states both sides. § URL shapes, headed "(required)":
+  "=agent-harbor://task/<id>?tui=1= → Also launch the TUI follow view". § Action
+  Mapping per URL: reuse the terminal already following the task, "Otherwise
+  start: =ah tui --follow <id>=". § TUI Window Reuse is headed "(required)".
+  But the investigation table of the proposed § Portal pages section says, as
+  facts U4 and U5, that =tui=1= is "documented as not yet implemented in the
+  handler" and that the socket and index "are specified here only; no code
+  writes or reads them". The required sections carry no status marker, so they
+  read as current behaviour. Either they get a ☐ marker (or move to the
+  proposed design next to =surface=tui=), or the handlers implement them.
+
+* Evidence
+
+  At agents 180492580f:
+  - electron-app/src/main/index.ts:1016-1017 (the log line).
+  - crates/ah-cli/src/open.rs (no use of =launch_tui=); crates/ah-cli/src/open_fallback.rs:46-81 (=route_for= ignores it).
+  - crates/ah-intents/src/parse.rs:293 (=launch_tui= parsed).
+  - =rg -n follow crates/ah-cli/src/tui.rs=: no =--follow= argument.
+  - specs/Handling-AH-URL-Scheme.md:166-171, 1044-1049, 1080-1095 (required text), 393 (U4), 394 (U5).
+
+* Related
+
+  None.
+
+* Confirmation
+
+  With the app running, open =agent-harbor://task/<id>?tui=1=. Check: a
+  terminal with a TUI following =<id>= appears, or an existing one is focused.
+  Today only the task page opens and the main log shows "TUI launch requested
+  (not yet implemented)". Also run =ah tui --follow <id>=: clap refuses the
+  argument. Negative control: the same link without =tui=1= opens the task
+  page, as specified.

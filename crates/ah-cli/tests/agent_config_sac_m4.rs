@@ -261,11 +261,12 @@ model = "strongest"
 subagent = "scout"
 "#;
 
-/// The model tiers that ship in ah-lib reach the launched agent with no
-/// `model-tiers` configured: the real loader merges them into the built-in
-/// defaults layer, and the one resolver gives Claude Code's subagent `haiku`
+/// The model tiers that ship in ah-lib (its world data since SAC-M14) reach
+/// the launched agent with no `model-tiers` configured: the one resolver
+/// reads Anthropic's provider catalog through the launch's ah-lib chain,
+/// limited to Claude Code 2.1.322's catalog, and gives its subagent `haiku`
 /// and its command `opus`; the command runs in its subagent (`context: fork`,
-/// `agent`). The report names the shipped value and what used it.
+/// `agent`). The report names the world-data tier model and what used it.
 #[test]
 fn sac_m4_shipped_model_tiers_reach_the_launched_agent() {
     let mut log = FailureLog::new(SUITE, "shipped-model-tiers-reach-the-launched-agent");
@@ -300,5 +301,10 @@ fn sac_m4_shipped_model_tiers_reach_the_launched_agent() {
     assert!(
         !stderr.contains("model-tiers.fast.gemini"),
         "an unused shipped value is not reported:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("world data ah-lib://world-data/providers/anthropic.toml")
+            && stderr.contains("anthropic's `fast` tier as of"),
+        "the report names the world data the tier came from:\n{stderr}"
     );
 }

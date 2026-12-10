@@ -4168,7 +4168,14 @@
       rather than the plumbing: the set of out-of-workspace changes is complete
       (a change the review never sees is a change nobody decided about), and a
       session whose review has not happened is not one whose out-of-workspace
-      changes have been accepted.
+      changes have been accepted. "Keep" means export: nothing from a discard
+      branch is merged into the host. The Git part of the review --- which
+      repositories, what would be lost, the push, export and acknowledge
+      outcomes, =ah session discard-review=, and the automatic export at the
+      session's end --- is specified in
+      specs/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md § 3.2 (approved by
+      the operator, Zahary Karadjov, 2026-12-10), and this deliverable carries
+      it.
     - [ ] **Package-manager caches stay write-through**, as
       specs/Sandboxing/Local-Sandboxing-on-Linux.md § 8 and
       specs/Sandboxing/Local-Sandboxing-on-macOS.md § 8 already require. This
@@ -4283,6 +4290,9 @@
       changed.
     - =crates/ah-cli/src/session_cmd.rs= --- the session surface the
       end-of-session review is reached through.
+    - specs/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md § 3.2 --- the
+      review of Git repositories on discard branches, the part of the
+      end-of-session review that covers Git.
     - =crates/ah-cli/tests/sandbox_path_classes.rs= --- the path classification
       the write-through package-manager caches are asserted against.
     - specs/Sandboxing/Local-Sandboxing-on-Linux.md § 8,

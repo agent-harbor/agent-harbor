@@ -120,7 +120,7 @@ pub(crate) async fn read_caller_inbox(
         ..FilterQuery::default()
     };
     let notes = crate::inbox::NoteReader {
-        user: crate::handlers::voice_notes::note_user(state, principal),
+        caller: crate::handlers::voice_notes::note_caller(state, principal),
     };
     let inbox = crate::inbox::caller_inbox_for(
         state,

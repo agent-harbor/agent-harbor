@@ -831,6 +831,38 @@ a simple, task-focused design with two main areas:
     matches the expected states at any time."
   - _Observed by:_ `tests/scenarios/session-state/*.yaml` and the tests that
     play them (milestones NI-M1 and NI-M3).
+
+  ###### NI-AREQ3: A session whose agent's login expired waits on the operator, and its wait goes to credential rotation
+
+  _Approved 2026-12-10 by ZK (login_expired)._ Relayed by fm-mgr.
+
+  A turn that ends because the agent's login expired puts the session in
+  `waiting_on_operator` with the wait reason `login_expired`. It is shown as
+  "Needs your input", it is an inbox item of kind `login_expired`, and Prev /
+  Next stop on it, as for the other wait reasons (a question, a permission
+  gate, a login request, an ended turn). It is never shown as `idle`, and it is
+  not answered by typing a reply: its item is routed to credential rotation,
+  which renews or replaces the session's login and then resumes the session
+  by itself with a continuation prompt. A Manager may run the whole rotation.
+  The detector recognises the expiry from the agent's own expired-login
+  message and from the `401` the LLM proxy passed to the agent
+  ([Session-Activity-States.md § An expired login](Session-Activity-States.md#an-expired-login)).
+  - _Rationale:_ on 2026-12-08 four Claude Code sessions on home-pc ended
+    their turns on "Login reached its time limit · Please run /login" and were
+    reported as IDLE, so nothing showed that they needed the operator or that
+    a credential had to be renewed.
+  - _Consistency:_ `login_expired` is the agent's own login lapsing mid-session.
+    It differs from `login_request`, a login Agent Harbor itself needs
+    ([Interactive-Login-Requests.md](Interactive-Login-Requests.md)), and from
+    a sign-in dialog the agent shows on its screen, which is an
+    [AQA-AREQ4](Agent-Question-Automation.md#aqa-areq4) prompt of kind `login`
+    (`promptKind: login`). Credential rotation can raise a `login_request`, and
+    `/login` can make the agent show its `login` prompt. Each is then its own
+    wait, and the `login_expired` wait stays open until the session is resumed.
+  - _Observed by:_ a scenario of NI-AREQ2 that plays Claude Code's
+    expired-login transcript line and a proxy-passed `401`, and expects
+    `waiting_on_operator` / `login_expired` after the turn end and `working`
+    after the resume.
   - **Search Bar** (centered): Trigger button with search icon + "⌘K" shortcut hint.
     ☐ Amended (operator, 2026-11-19): on the home, Manager conversation and task-details pages the search box opens no full-screen overlay; completion results appear in a popup anchored below it as the operator types ([TDP-AREQ20](WebUI-Task-Details-Page.md#tdp-areq20-the-search-box-completes-in-a-dropdown-below-it)).
     The completion popup searches across (the full-screen `GlobalSearchPanel` it replaced was removed, 2026-11-24):
@@ -3686,13 +3718,18 @@ rings that are still ringing, and never shows a ring that has ended.
 Within one browser, the tabs agree over a `BroadcastChannel`
 ([MDN](https://developer.mozilla.org/docs/Web/API/Broadcast_Channel_API)) that
 exactly one of them, the one focused last, plays the ring tone and shows the
-system notification (WCALL-AREQ3). The product never shows how many tabs are
+system notification (WCALL-AREQ3). ✓ When that tab closes or stops answering
+the others, another takes over within 15 seconds. The product never shows how many tabs are
 open: the labs page's "open in N tabs" notice is not carried over.
+_Approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 4)._
 
 ### WCALL-AREQ3: The microphone is asked on Answer; notifications from the settings `[status:proposed]`
 
 - **The microphone** is asked for (`getUserMedia`) on the first Answer or
   Accept, from that click or key, and never when a page loads.
+  ✓ It is asked for as the call uses it (with echo cancellation), and the call
+  captures from that same microphone, so the browser opens it once per call.
+  _Approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 4)._
   - If it is refused or there is none, the call is not answered. The toast
     reads "The microphone is blocked", keeps **Later** and **Text me
     instead**, and links to how to allow it in this browser.
@@ -3853,8 +3890,9 @@ page with `?display=large`. A surface in it declares `screen = "large"`
   - contrast at least 7:1 ([WCAG 2.2, 1.4.6](https://www.w3.org/TR/WCAG22/#contrast-enhanced)):
     text is drawn only in `--text-primary` on `--surface-*`, and status only with an icon and a
     word. A theme whose primary text is below 7:1 on its surface is replaced, in this mode, by
-    the matching high-contrast theme. The theme test checks 7:1 for each theme's large-screen
-    pair;
+    its base theme (Neon Cyan or Figma Clean, both above 17:1), since the WebUI has no
+    high-contrast themes. The theme test checks 7:1 for each theme's large-screen pair, and
+    that each theme under it, and only such a theme, is listed as substituted (none is today);
   - no text over images, and no meaning carried by colour alone.
 - **Layout:**
   - one column of at most 40 characters per line;
@@ -3880,7 +3918,10 @@ page with `?display=large`. A surface in it declares `screen = "large"`
   shows the call held on another of the user's surfaces, with no audio of its own.
   - **Show on…** in the call panel lists the user's online surfaces that have a screen, and
     sends the call to the one chosen.
-  - That surface opens `/calls/{id}?display=large` (WCALL-AREQ7).
+  - That surface opens `/calls/{id}?display=large` (WCALL-AREQ7). ☐ The hub tells it
+    on the ring stream, which each page subscribes to as its surface; a page that is not
+    open on that surface then misses it, and **Show on…** can be chosen again.
+    _Approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 5)._
 - **Older TV browsers.** Large-screen mode is part of the ordinary WebUI and runs in any current
   browser (a computer or a streaming box on the TV, or a cast tab). For a TV whose built-in
   browser engine is too old for the WebUI's bundle, a **display-only page** shows the call and

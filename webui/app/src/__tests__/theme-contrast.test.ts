@@ -35,7 +35,9 @@ import { resolve } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { THEMES, type ThemeInfo } from '@agent-harbor/webui-shared/lib/themes';
+import { THEMES, themeInfo, type ThemeInfo } from '@agent-harbor/webui-shared/lib/themes';
+
+import { LARGE_SCREEN_THEME_SUBSTITUTES } from '~/lib/voice/calls/large-screen-theme';
 
 const CSS = readFileSync(resolve(__dirname, '../app.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
 
@@ -240,7 +242,8 @@ const SYNTAX_TEXT = [
 const LANES = Array.from({ length: 12 }, (_, i) => `--lane-${i + 1}`);
 /** The `:root` tokens that are layout, not colour: the same in every theme (the focus ring
  * width is one token for every theme; large-screen mode widens it, Design-System.md). */
-const NOT_THEMED = /^--(card-|content-|center-column-|window-|motion-|focus-ring-)/;
+const NOT_THEMED =
+  /^--(card-|content-|center-column-|window-|motion-|focus-ring-|touch-target|safe-area-inset-)/;
 /** Derived tokens, one rule for every theme: the syntax colours are the command line's. */
 const DERIVED = /^--syntax-/;
 
@@ -633,6 +636,41 @@ describe('dimmed fork rows (FEED-40)', () => {
         const ratio = contrast(shown, page);
         if (ratio < 3) failures.push(`${theme.id} ${text}: ${ratio.toFixed(2)} < 3`);
       }
+    }
+    expect(failures).toEqual([]);
+  });
+});
+
+/**
+ * Large-screen mode (specs/WebUI-PRD.md WCALL-AREQ9) draws text only in
+ * `--text-primary` on `--surface-page`, at 7:1 (WCAG 2.2, 1.4.6). A theme
+ * whose pair is below that is shown in this mode as its base theme, listed in
+ * LARGE_SCREEN_THEME_SUBSTITUTES; a theme that meets it is never substituted.
+ * The buttons' edges (`--brand-primary`, `--status-success`) are held to 3:1
+ * on the page by `pairs()` above.
+ */
+describe('large-screen mode (WCALL-AREQ9)', () => {
+  const pagePair = (theme: ThemeInfo) => {
+    const tokens = effectiveTokens(theme);
+    return contrast(
+      parseMixedColour(resolveVar(tokens, tokens['--text-primary']!)),
+      parseMixedColour(resolveVar(tokens, tokens['--surface-page']!)),
+    );
+  };
+
+  it("each theme's primary text is 7:1 on the page, or the theme is substituted by its base", () => {
+    const failures: string[] = [];
+    for (const theme of THEMES) {
+      const ratio = pagePair(theme);
+      const substitute = LARGE_SCREEN_THEME_SUBSTITUTES[theme.id];
+      if (ratio >= 7) {
+        if (substitute !== undefined) failures.push(`${theme.id} is 7:1 yet substituted`);
+        continue;
+      }
+      if (substitute !== theme.base)
+        failures.push(`${theme.id}: ${ratio.toFixed(2)}:1, substitute ${substitute ?? 'none'}`);
+      else if (pagePair(themeInfo(substitute)) < 7)
+        failures.push(`${theme.id}'s substitute ${substitute} is under 7:1`);
     }
     expect(failures).toEqual([]);
   });

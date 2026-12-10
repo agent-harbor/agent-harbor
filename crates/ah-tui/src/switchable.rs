@@ -3389,6 +3389,19 @@ impl SwitchableSession {
         self.navigator = navigator;
     }
 
+    /// Show `notice` (a launch prompt the recorder did not type, or none) on
+    /// both views' status rows. Returns whether it changed, so the caller
+    /// redraws only then.
+    pub fn set_launch_prompt_notice(&mut self, notice: Option<&str>) -> bool {
+        if self.native.launch_prompt_notice.as_deref() == notice {
+            return false;
+        }
+        let notice = notice.map(str::to_string);
+        self.native.launch_prompt_notice = notice.clone();
+        self.activity.set_launch_prompt_notice(notice);
+        true
+    }
+
     /// The status-row notice of the last navigation step, if its focus
     /// command failed.
     fn set_navigation_notice(&mut self, notice: Option<String>) {

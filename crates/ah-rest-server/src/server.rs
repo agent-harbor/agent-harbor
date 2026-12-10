@@ -118,6 +118,7 @@ mod task_names {
         "named starting-point maintenance worker";
     pub(super) const FEEDBACK_DELIVERY_RECOVERY: &str = "feedback delivery recovery";
     pub(super) const INBOX_CACHE_EXPIRY_NOTIFIER: &str = "inbox cache-expiry notifier";
+    pub(super) const CALL_RECORDER: &str = "call recorder";
     pub(super) const FLEET_BALANCE_AGGREGATOR: &str = "fleet balance aggregator";
     pub(super) const AREQ_LEDGER_REFRESHER: &str = "AREQ ledger refresher";
     pub(super) const CONVERSATION_SUMMARY_SWEEPER: &str = "conversation summary sweeper";
@@ -607,6 +608,15 @@ impl Server {
                 notifier.abort_handle(),
             );
         }
+
+        // The call records (Voice-Channel.md § Records): every call request's
+        // and urgent call's record, written to the store on each change so the
+        // call history outlives a restart.
+        let recorder = crate::call_records::spawn_recorder(
+            std::sync::Arc::clone(&state.db),
+            std::sync::Arc::clone(&state.voice_rings),
+        );
+        dependency_tasks.push(task_names::CALL_RECORDER, recorder.abort_handle());
 
         // FBAL-M2: the fleet balance, sampled on its interval and on relevant
         // changes, when a computed source is installed (the daemon and the
@@ -1556,13 +1566,22 @@ impl Server {
             )
             .route(
                 "/manager/urgent-calls",
-                post(handlers::voice_rings::create_urgent_call),
+                post(handlers::voice_rings::create_urgent_call)
+                    .get(handlers::voice_rings::list_urgent_calls),
+            )
+            .route(
+                "/manager/urgent-calls/:call_id/mark",
+                post(handlers::voice_rings::mark_urgent_call),
             )
             .route(
                 "/manager/urgent-calls/:call_id/respond",
                 post(handlers::voice_rings::respond_urgent_call),
             )
             .route("/voice/rings", get(handlers::voice_rings::list_rings))
+            .route(
+                "/voice/call-records",
+                get(handlers::voice_rings::list_call_records),
+            )
             .route(
                 "/voice/rings/events",
                 get(handlers::voice_rings::stream_ring_events),
@@ -2858,6 +2877,25 @@ impl Server {
                 "/sessions/:id/pty",
                 get(handlers::sessions::stream_session_pty),
             )
+            // ICH1 D6: an `interactive_command` inbox item's actions on the
+            // command it names, and its PTY stream (specs/REST-Service/API.md
+            // § Commands Handed to a Person).
+            .route(
+                "/sessions/:id/commands/:command_id/keys",
+                post(handlers::session_commands::post_keys),
+            )
+            .route(
+                "/sessions/:id/commands/:command_id/kill",
+                post(handlers::session_commands::post_kill),
+            )
+            .route(
+                "/sessions/:id/commands/:command_id/hand-back",
+                post(handlers::session_commands::post_hand_back),
+            )
+            .route(
+                "/sessions/:id/commands/:command_id/pty",
+                get(handlers::session_commands::stream_pty),
+            )
             // M8 — WebUI live terminal (xterm.js): bidirectional WS that streams
             // PtyData/PtyResize outbound and forwards keystrokes/resize inbound.
             .route(
@@ -2970,6 +3008,10 @@ impl Server {
             .route(
                 "/daemon-channel/:request_id",
                 post(handlers::direct_sessions::daemon_channel_answer),
+            )
+            .route(
+                "/daemon-channel/prompt-status",
+                post(handlers::direct_sessions::daemon_channel_prompt_status),
             )
             // M10 — AHR upstream streaming
             // The default 2 MiB body limit would refuse a single large frame

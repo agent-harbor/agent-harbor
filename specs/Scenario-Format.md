@@ -266,6 +266,16 @@ expect:
     defaults to `openai`).
   - `coalesceThinkingWithToolUse`: `true|false` (only used for Anthropic,
     defaults to `true`).
+  - `replayRetries`: `true|false` (default `false`). A real agent sends a
+    request again, unchanged, when it lost the answer (a timeout, a dropped
+    connection). Played from the cursor, the retry gets the NEXT turn, and the
+    turn it asked for is lost: the agent never runs it, and the test fails far
+    from the cause. With `replayRetries: true` a request whose conversation (whether it
+    streams, its `system`, and its `messages` or Responses `input`) is identical to one
+    already answered successfully is answered with that same response again
+    (and the same `hold`), and the cursor does not move. A pending answer
+    (see [Runtime Placeholders](#runtime-placeholders)) is not remembered, so a
+    retry of it is answered afresh.
   - `roles`: Map of role name → role configuration, for a scenario whose
     timeline is played by more than one concurrent agent session. Each role
     holds an INDEPENDENT playback cursor, which is what lets two reviewers that
@@ -406,7 +416,8 @@ with preserved timing.
 tool use suggestions in the LLM response using the appropriate API format
 (OpenAI `tool_calls` array or Anthropic `tool_use` content blocks). This
 ensures that real agents receive tool use instructions as part of their LLM
-responses.
+responses. The one exception is a response with a `hold` element, which is a
+turn of its own (see `hold` below).
 
 Scenarios **MUST** place `agentToolUse` events outside `llmResponse` blocks as
 separate `agentActions` events. Inline tool use inside `llmResponse` is no
@@ -442,6 +453,15 @@ longer supported.
     the failure arrives before any output. Other clients get the HTTP error.
     Over the Responses WebSocket an HTTP-status error is sent as the wrapped
     `{"type": "error", "status": …, "error": {…}}` event.
+  - `repeatForMs`: Optional milliseconds (default: none). Without it the error
+    answers one request and the next request gets the following step. With
+    it the step keeps answering every request with the same error until
+    `repeatForMs` after the step first matched one, and the first request
+    after that gets the following step: a provider that stays overloaded
+    until a set time, however often the client, or a proxy retrying in front
+    of it, asks. The requests answered inside the window do not count toward
+    the mock's runaway-session bound (three requests per timeline event plus
+    ten). `0` is the same as omitting it.
 - `usage`: What this turn COST, as a **directive** to the mocked provider rather
   than an assertion about what the agent reports. The `LlmMockServer` emits
   exactly these numbers in the `usage` block of the response it serves, in
@@ -506,6 +526,54 @@ longer supported.
           cacheReadTokens: 100000
           cacheWrite5mTokens: 20000
           cacheWrite1hTokens: 10000
+  ```
+
+- `hold`: Hold THIS response for a stretch of wall-clock time before the
+  `LlmMockServer` delivers it. Field: `ms` (milliseconds, required, greater
+  than zero). It is the per-response form of a role's `responseDelayMs`, for a
+  test that needs a session to stay alive at a known turn while it inspects the
+  running system (a sandbox's mounts, a task's files) or stops the agent's
+  server under it.
+  - The request is recorded in the request log, and the response is assembled
+    (and recorded as a `response` entry), when the request ARRIVES; only the
+    delivery waits. A test therefore sees in the log that the agent reached the
+    held turn, with every earlier tool result in the request, while the agent
+    is still waiting for its answer.
+  - The hold is served after the scenario player's lock is released, like
+    `responseDelayMs`, so it never stalls another session's playback.
+  - With a role's `responseDelayMs` as well, the longer of the two applies.
+  - A held response is a turn of its own: a tool call that follows it in the
+    timeline is answered on the agent's next request, never bundled into the
+    held response.
+  - A client that gives up on the request before the hold ends (its own
+    timeout, a killed process) never receives the response. The scenario
+    cursor has nevertheless moved past it, so a later request that resumes the
+    conversation is answered from the next event.
+
+  ```yaml
+  - llmResponse:
+      - hold:
+          ms: 60000
+      - assistant:
+          - relativeTime: 0
+            content: 'held'
+  ```
+
+- An empty `llmResponse` whose `_meta` carries `toolRoundBoundaryFor: [AGENT, ...]`
+  is a tool-round boundary for those agents (names as `--agent-type` takes
+  them, e.g. `claude`): the `LlmMockServer` ends the response before it there,
+  instead of bundling consecutive `agentToolUse` events into one response or
+  a text-only turn with the tool call that follows it. For other agents the
+  event is skipped. A scenario that scripts one tool call per turn puts one
+  before each call.
+
+  ```yaml
+  - llmResponse: []
+    _meta:
+      toolRoundBoundaryFor: [claude]
+  - agentToolUse:
+      toolName: Read
+      args: { path: 'a.txt' }
   ```
 
 #### Meta Fields in Timeline Events
@@ -748,8 +816,38 @@ actual work the agent does in response to LLM instructions.
   - `args`: Tool-specific arguments object
   - `progress`: Array of `[milliseconds, message]` pairs for execution progress
     updates
+  - `toolCallId`: Optional stable id for the tool call. The `LlmMockServer`
+    sends the call under this id, and recognises the agent's result for it by
+    the id rather than by its content. Required by `capture`.
   - `result`: Expected result string
-  - `status`: Expected execution status (`ok`, `error`)
+  - `status`: Expected execution status. In real-agent tests the
+    `LlmMockServer` checks it against the result the agent sends back:
+    - `ok` (the default): a result that reports a failure (an `is_error`
+      result, a non-zero exit, a failure sentence) stops playback with an
+      error naming the call, rather than answering the next turn as if the
+      call had worked;
+    - `error`: the call is expected to fail; nothing is checked;
+    - `any`: the scenario takes no position, because the test judges the
+      outcome itself (a call into a sandbox that may or may not refuse it, a
+      tool the test does not control). Nothing is checked.
+  - `verbatim`: `true` sends the call under exactly `toolName` with exactly
+    `args` (after placeholders are resolved), with no agent tool-profile
+    mapping and no reconciliation against the tools the agent declared. It is
+    how a scenario scripts a model that attempts a tool it was NOT offered (an
+    adversarial or negative-control test that observes the agent refuse it),
+    or a third-party tool (an MCP server's `mcp__<server>__<tool>`) whose name
+    no profile knows. Without it a call to a tool the agent did not declare is
+    not sent. Default `false`.
+  - `capture`: A map of `NAME: REGEX`. Each name becomes a value a LATER
+    scripted string can use as `${capture:NAME}` (see
+    [Runtime Placeholders](#runtime-placeholders)): the first capture group of
+    REGEX's first match in the result the agent sent back for this call (the
+    whole match when REGEX has no group), as the live request carries it. This
+    is how a scripted model cites a value a tool answered, which the scenario
+    cannot know in advance. Requires `toolCallId`. Names match
+    `[A-Za-z_][A-Za-z0-9_]*` and are unique across the scenario; REGEX uses
+    the Rust `regex` crate syntax (<https://docs.rs/regex/latest/regex/#syntax>).
+    A scenario that breaks any of these rules is refused at load.
   - `toolExecution`: Detailed tool execution specification (see below)
 - `agentEdits`: File modification event with path and change metrics. Gets
   mapped to appropriate file editing tools for the target agent. Fields:
@@ -1036,6 +1134,88 @@ Execution model: the `AcpScenarioPlaybackAgent` (`mock-agent`) plays the **agent
   the session list upon completion. When present, the scenario session will be
   marked as completed but remain visible in session listings. When omitted,
   completed scenarios are not shown in session listings.
+
+#### Runtime Placeholders
+
+Some values a scripted response has to carry are not known when the scenario
+is written: a path the caller chose, a value a tool answered, a value the test
+learns only after the agent has started. The `LlmMockServer` fills them in
+from placeholders, resolved each time the response that holds them is served.
+They apply to tool-call arguments (strings at any depth), to `agentEdits` paths
+and contents, and to assistant text.
+
+| Placeholder                       | Value                                                                                                                                                                                                                                                                       |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `${prompt_between:AFTER\|BEFORE}` | The text of the live prompt between the literals AFTER and BEFORE (the system prompt, then the user messages, then every `role: "system"` message). Claude Code's `Primary working directory: …` line, for example, is `${prompt_between:Primary working directory: \|\n}`. |
+| `${match:NAME}`                   | A value a role's `promptContains` captured (see `roles`).                                                                                                                                                                                                                   |
+| `${spawn_agent_id:CALL_ID}`       | The agent id a `spawn_agent` call returned.                                                                                                                                                                                                                                 |
+| `${capture:NAME}`                 | What an earlier `agentToolUse`'s `capture` took from that call's result (see `agentToolUse`).                                                                                                                                                                               |
+| `${var:NAME}`                     | NAME's value in the test server's variables file (below).                                                                                                                                                                                                                   |
+
+A string is resolved in one pass, left to right: the value a placeholder
+inserts (a tool's answer, a variable, a slice of the prompt) is never read
+again as a placeholder, so captured data cannot smuggle a placeholder of its
+own into the response.
+
+`${capture:…}` and `${var:…}` take an optional `|json` suffix,
+`${capture:NAME|json}`, which writes the value escaped as the inside of a JSON
+string (without the quotes). A scripted file whose body is a JSON document
+needs it, because a captured value may hold quotes, backslashes or newlines.
+
+**Variables file.** `llm-api-proxy test-server --scenario-vars FILE` names a
+file holding one JSON object of string (or number) values. The file is read
+each time a response that uses `${var:…}` is served, so a test can write a
+value it learns after the agent started (an id or a directory the system under
+test created) before the turn that needs it. Replace the file atomically
+(write a sibling, then rename it over), so a read never sees half of it. A
+missing file holds no variables.
+
+**A value that is not there yet.** A `${capture:NAME}` whose call has no result
+in the live request yet, or whose result REGEX does not match, and a
+`${var:NAME}` the variables file does not hold, are PENDING, not authoring
+errors. The request is answered with a retryable error (HTTP 503, the client's
+error shape, `retry-after: 1`, a message naming the placeholder), the scenario
+cursor stays where it was, and the request does not count against the
+"scenario exhausted" limit. The agent's own retry is answered with the same
+turn once the value exists. This makes a variable a barrier: a test that writes
+a file and then sets the variable naming it knows the agent reads the file only
+after it exists. An agent that gives up retrying ends its turn on the error,
+which a test observes as the turn never being answered.
+
+Placeholders that are malformed (unterminated, an unknown kind, a `${capture:…}`
+name no `capture` declares, a `${match:…}` name the role does not capture) and
+a `${prompt_between:…}` the prompt does not satisfy are authoring errors, as
+before: playback stops with an error naming the placeholder.
+
+#### Test Server Request Log
+
+`llm-api-proxy test-server --request-log FILE` appends one `request` entry per
+request the server receives, and with `--log-responses` one `response` entry
+per response, both carrying the request's `request_id`. `--log-body` adds the
+full request body (`body`), `--minimize-logs` writes one JSON value per line.
+Besides the `api_key` the session is keyed by, both entries carry
+`api_key_sha256`, the lowercase hex SHA-256 of the API key the request arrived
+with (the bearer token of `authorization`, else the `api-key` header, else
+`x-api-key`), or `null` when it carried none. A test that checks which credential reached the
+provider compares that digest with the digest of the key it expects, and need
+not keep or print the key itself.
+
+#### Model catalog
+
+The test server's model catalog (`GET /models`, `GET /v1/models`) lists one
+model by default: the agent's provider default (`grok`: the xAI default).
+`llm-api-proxy test-server --catalog-model ID` (repeatable) lists `ID` after
+it, for a client that runs only a model its catalog offers: Copilot CLI 1.0.105
+given `--model` for a model its catalog did not list ran another one
+(measured 2026-12-09). Each entry has the fields Codex reads; for
+`--agent-type copilot` it also has those of a GitHub Copilot catalog entry
+(`name`, `vendor`, `version`, `capabilities` of type `chat` with `limits` and
+`supports`, `policy.state: enabled`, `model_picker_enabled`,
+`supported_endpoints`).
+
+The server also answers MiniMax's Anthropic-compatible Messages path,
+`POST /anthropic/v1/messages`, as `POST /v1/messages`, so MiniMax Code on a
+Token Plan key reaches it through the capture's redirect of the MiniMax hosts.
 
 #### Tool Execution Details (`toolExecution`)
 

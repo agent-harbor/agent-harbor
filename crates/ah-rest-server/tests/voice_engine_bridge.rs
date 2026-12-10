@@ -29,6 +29,11 @@
 //!   text or an edited one, tells the engine once, and a second confirm is a
 //!   no-op; discarding keeps its text; a decided verdict cannot be decided the
 //!   other way. Each change reaches the call's event stream.
+//! - **The call records outlive a restart** (VCP-M1e; `specs/Voice-Channel.md`
+//!   § Records; API.md `GET /voice/call-records`): an answered urgent call and
+//!   a declined call request are listed newest first, with the outcome, the
+//!   surface, the call's end reason and its verdict's state, and a hub started
+//!   again on the same database lists them as they were.
 //! - **A confirmed verdict goes back to the call's origin** (`specs/Voice-
 //!   Channel.md` § The Prepared Call; API.md `origin`): a call request or
 //!   urgent call may name the conversation or session that raises it; on the
@@ -369,6 +374,11 @@ struct Hub {
 
 impl Hub {
     async fn start(engine_url: &str) -> Self {
+        Self::start_on(engine_url, None).await
+    }
+
+    /// A hub on `database`, which another hub may have used before: a restart.
+    async fn start_on(engine_url: &str, database: Option<Arc<ah_local_db::Database>>) -> Self {
         let config = ServerConfig {
             bind_addr: "127.0.0.1:0".parse().expect("bind addr"),
             deployment_mode: DeploymentMode::SingleUser,
@@ -384,8 +394,13 @@ impl Hub {
             },
             ..ServerConfig::default()
         };
-        let harness =
-            RestHarness::start_with_config(Arc::new(TestTaskController::new()), config).await;
+        let controller = Arc::new(TestTaskController::new());
+        let harness = match database {
+            Some(database) => {
+                RestHarness::start_with_config_and_database(controller, config, database).await
+            }
+            None => RestHarness::start_with_config(controller, config).await,
+        };
         Self {
             harness,
             client: reqwest::Client::new(),
@@ -1249,4 +1264,237 @@ async fn vcp_1e_a_delegated_decision_is_recorded_as_decided() {
         verdict_answers(&engine).is_empty(),
         "the engine is told nothing"
     );
+}
+
+/// A call's verdict that waits to be confirmed is an inbox item
+/// (`specs/Inbox-Prioritization.md` § Inbox Items, `call_verdict`;
+/// `specs/REST-Service/API.md` § Inbox): `verdict:<callId>`, no session (no
+/// session raised the call), with its `call` block, "Call verdict · <title>",
+/// and it leaves the inbox once the verdict is confirmed.
+#[tokio::test]
+async fn vcp_1e_a_verdict_to_confirm_is_an_inbox_item() {
+    let (engine_addr, engine) = scripted_engine_with(Script::KeepsOpenAfterVerdict).await;
+    let hub = Hub::start(&format!("ws://{engine_addr}/engine")).await;
+    let (call, _events, _media) = a_hung_up_call_with_its_verdict(&hub, &engine).await;
+
+    let (status, inbox) = hub.get("/inbox").await;
+    assert_eq!(status, StatusCode::OK, "{inbox}");
+    let items = inbox["items"].as_array().expect("items");
+    let item = items
+        .iter()
+        .find(|item| item["kind"] == "call_verdict")
+        .unwrap_or_else(|| panic!("the verdict is listed: {inbox}"));
+    assert_eq!(item["id"], format!("verdict:{call}"));
+    assert_eq!(
+        item["call"],
+        json!({ "callId": call, "n": 1, "title": "A force-push to dev" })
+    );
+    assert!(
+        item.get("session").is_none(),
+        "no session raised the call: {item}"
+    );
+    assert!(
+        item["explanation"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("Call verdict · A force-push to dev")),
+        "{item}"
+    );
+
+    let (status, body) = hub
+        .post(
+            &format!("/voice/calls/{call}/verdicts/1"),
+            json!({ "action": "confirm" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, inbox) = hub.get("/inbox").await;
+    assert!(
+        inbox["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .all(|item| item["kind"] != "call_verdict"),
+        "a confirmed verdict leaves the inbox: {inbox}"
+    );
+}
+
+/// The hub's call records, until `done` says they are complete or 20 s pass.
+async fn call_records_until(hub: &Hub, done: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let (status, body) = hub.get("/voice/call-records").await;
+        let records = body["records"].as_array().cloned().unwrap_or_default();
+        if status == StatusCode::OK && done(&records) {
+            return records;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the call records never settled: {status} {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+async fn vcp_1e_call_records_outlive_a_restart() {
+    let mut log = TestLog::new("vcp_1e_call_records_outlive_a_restart");
+    let (engine_addr, engine) = scripted_engine_with(Script::KeepsOpenAfterVerdict).await;
+    let engine_url = format!("ws://{engine_addr}/engine");
+    let dir = tempfile::tempdir().expect("a database directory");
+    let path = dir.path().join("hub.sqlite");
+    let open = || async {
+        Arc::new(
+            ah_local_db::Database::open_sqlite_path(&path, &ah_local_db::PoolConfig::default())
+                .await
+                .expect("open the hub's database"),
+        )
+    };
+    let hub = Hub::start_on(&engine_url, Some(open().await)).await;
+
+    // A call request, declined on the laptop.
+    let (status, body) = hub
+        .post(
+            "/manager/call-requests",
+            json!({ "title": "Which branch to promote", "situation": "s" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let request = body["requestId"].as_str().expect("request id").to_string();
+    let (status, body) = hub
+        .post(
+            &format!("/manager/call-requests/{request}/decline"),
+            json!({ "surface": { "id": "laptop", "label": "laptop" } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Then an urgent call, answered on the phone, hung up, its verdict confirmed.
+    let ring = hub.urgent_call().await;
+    let (call, _events, _media) = a_hung_up_ring_with_its_verdict(&hub, &engine, &ring).await;
+    let (status, body) = hub
+        .post(
+            &format!("/voice/calls/{call}/verdicts/1"),
+            json!({ "action": "confirm" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let settled = |records: &[Value]| {
+        records.len() == 2
+            && records[0]["endReason"] == "user_requested"
+            && records[0]["verdicts"] == json!([{ "n": 1, "state": "confirmed" }])
+    };
+    let before = call_records_until(&hub, settled).await;
+    log.line(format!("before: {}", Value::Array(before.clone())));
+    let urgent = &before[0];
+    assert_eq!(
+        urgent["recordId"],
+        ring.as_str(),
+        "newest first: the urgent call"
+    );
+    assert_eq!(urgent["kind"], "urgent_call");
+    assert_eq!(urgent["outcome"], "answered");
+    assert_eq!(urgent["callId"], call.as_str());
+    assert_eq!(urgent["answeredOn"], "phone");
+    for at in ["rangAt", "answeredAt", "endedAt"] {
+        assert!(
+            urgent[at].is_string(),
+            "the urgent call has its {at}: {urgent}"
+        );
+    }
+    let declined = &before[1];
+    assert_eq!(declined["recordId"], request.as_str());
+    assert_eq!(declined["kind"], "call_request");
+    assert_eq!(declined["outcome"], "declined");
+    assert_eq!(declined["answeredOn"], "laptop");
+    assert!(
+        declined.get("callId").is_none_or(Value::is_null),
+        "no call: {declined}"
+    );
+
+    // A hub started again on the same database lists them as they were.
+    hub.harness.shutdown();
+    let again = Hub::start_on(&engine_url, Some(open().await)).await;
+    let after = call_records_until(&again, |records| !records.is_empty()).await;
+    log.line(format!("after: {}", Value::Array(after.clone())));
+    assert_eq!(after, before, "the records outlive the restart");
+}
+
+/// The user's "was this urgent?" mark of the urgent call `id`.
+async fn mark(hub: &Hub, id: &str, value: &str) -> (StatusCode, Value) {
+    hub.post(
+        &format!("/manager/urgent-calls/{id}/mark"),
+        json!({ "mark": value }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn vcp_1e_an_urgent_call_is_marked_and_listed_apart() {
+    let (engine_addr, _engine) = scripted_engine_with(Script::KeepsOpenAfterVerdict).await;
+    let hub = Hub::start(&format!("ws://{engine_addr}/engine")).await;
+    let (status, body) = hub
+        .post(
+            "/manager/call-requests",
+            json!({ "title": "Which branch to promote", "situation": "Two branches are ready." }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let request = body["requestId"].as_str().expect("request id").to_string();
+    let urgent = hub.urgent_call().await;
+
+    // Marked while it rings, then declined: the decline's write keeps the mark.
+    let (status, body) = mark(&hub, &urgent, "no").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["urgentMark"], "no");
+    let (status, body) = hub
+        .post(
+            &format!("/manager/urgent-calls/{urgent}/respond"),
+            json!({ "response": "decline", "surface": { "id": "phone", "label": "phone" } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = mark(&hub, &request, "yes").await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "a call request has no mark: {body}"
+    );
+    let (status, body) = mark(&hub, &urgent, "maybe").await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "yes or no only: {body}"
+    );
+
+    let records = call_records_until(&hub, |records| {
+        records.len() == 2 && records.iter().any(|r| r["outcome"] == "declined")
+    })
+    .await;
+    let by_id = |id: &str| records.iter().find(|r| r["recordId"] == id).cloned().expect(id);
+    let declined = by_id(&urgent);
+    assert_eq!(
+        declined["urgentMark"], "no",
+        "kept through the decline's write: {declined}"
+    );
+    assert_eq!(declined["reason"], "irreversible_soon");
+    assert_eq!(declined["urgency"], "critical");
+    assert_eq!(declined["whyNow"], "It starts in ten minutes.");
+    assert_eq!(
+        declined["situation"],
+        "A session is about to force-push dev."
+    );
+    assert_eq!(by_id(&request)["situation"], "Two branches are ready.");
+    assert!(by_id(&request)["urgentMark"].is_null());
+
+    let (status, body) = hub.get("/manager/urgent-calls").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let ids: Vec<&str> = body["records"]
+        .as_array()
+        .expect("records")
+        .iter()
+        .filter_map(|r| r["recordId"].as_str())
+        .collect();
+    assert_eq!(ids, [urgent.as_str()], "only the urgent calls: {body}");
 }

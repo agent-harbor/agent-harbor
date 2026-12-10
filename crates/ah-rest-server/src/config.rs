@@ -581,6 +581,13 @@ pub struct ServerConfig {
     /// plain PostgreSQL `database_path` keeps its multi-tenant meaning.
     pub single_owner_postgres: bool,
 
+    /// This hub replica's node id when the hub runs as one of several
+    /// replicas on one database (`specs/Durable-Execution-State-and-HA.md`
+    /// § 10, FHA-M8): every session this server inserts is recorded as owned
+    /// by it (`ah_local_db::SessionOwnerStore`), so a peer's restart leaves
+    /// it alone. `None` on a single-node server, which owns every session.
+    pub replica_node_id: Option<String>,
+
     /// Enable CORS headers for development
     pub enable_cors: bool,
 
@@ -1315,6 +1322,16 @@ pub struct ServerConfig {
     /// orphan of an operation nobody reads can run.
     pub operation_orphan_sweep_interval: std::time::Duration,
 
+    /// How often the budget-pause worker passes over the sessions paused by
+    /// budget (`specs/Spend-Circuit-Breakers.md` § "Graceful Pause, Smart
+    /// Inbox Escalation, and Resumption Flow"): each pass releases every
+    /// session no cap blocks any more (§ "Release when no cap blocks";
+    /// `crate::budget_release`) and then retires the idle agent processes
+    /// whose grace period has run out (`crate::budget_pause`). The first
+    /// pass runs when the server starts. A window that rolls over or a
+    /// policy change is acted on by the next pass.
+    pub budget_pause_poll_interval: std::time::Duration,
+
     /// The non-global hosts and networks a multi-tenant server's repository
     /// state fetcher, which the workspace feed consumes, may fetch from
     /// (`[workspace-feed] fetch-allow`, `specs/Configuration.md`;
@@ -1750,6 +1767,7 @@ impl Default for ServerConfig {
             metrics_listen: None,
             database_path,
             single_owner_postgres: false,
+            replica_node_id: None,
             enable_cors: false,
             jwt_secret: None,
             jwt_issuers: None,
@@ -1880,6 +1898,7 @@ impl Default for ServerConfig {
             hosted_pg_names: None,
             operation_dispatch_lease: DEFAULT_OPERATION_DISPATCH_LEASE,
             operation_orphan_sweep_interval: DEFAULT_OPERATION_ORPHAN_SWEEP_INTERVAL,
+            budget_pause_poll_interval: crate::budget_pause::BUDGET_PAUSE_POLL_INTERVAL,
             workspace_feed_fetch_allow: crate::outbound_address::OutboundAllowList::none(),
             repository_fetcher: ah_repository_fetcher::FetcherConfig::server(),
             badge_merge_detector: Some(Default::default()),
@@ -2669,6 +2688,15 @@ pub struct RateLimitConfig {
 
     /// Burst size
     pub burst_size: u64,
+
+    /// Messages one session may send as itself per minute
+    /// (`specs/REST-Service/API.md` § Send Prompt, "A session as the
+    /// sender"); TOML `rate_limit.session_messages_per_minute`.
+    pub session_messages_per_minute: u32,
+
+    /// Messages from sessions one target session takes per minute; TOML
+    /// `rate_limit.session_messages_per_target_per_minute`.
+    pub session_messages_per_target_per_minute: u32,
 }
 
 impl Default for RateLimitConfig {
@@ -2676,6 +2704,9 @@ impl Default for RateLimitConfig {
         Self {
             requests_per_minute: 60,
             burst_size: 10,
+            session_messages_per_minute: crate::session_sender::DEFAULT_MESSAGES_PER_MINUTE,
+            session_messages_per_target_per_minute:
+                crate::session_sender::DEFAULT_MESSAGES_PER_TARGET_PER_MINUTE,
         }
     }
 }
@@ -3264,6 +3295,12 @@ pub struct TomlRateLimitConfig {
 
     /// Burst size
     pub burst_size: Option<u64>,
+
+    /// [`RateLimitConfig::session_messages_per_minute`].
+    pub session_messages_per_minute: Option<u32>,
+
+    /// [`RateLimitConfig::session_messages_per_target_per_minute`].
+    pub session_messages_per_target_per_minute: Option<u32>,
 }
 
 /// Platform section of TOML config
@@ -3751,6 +3788,14 @@ impl ServerConfig {
 
         if let Some(burst) = toml.rate_limit.burst_size {
             config.rate_limit.burst_size = burst;
+        }
+
+        if let Some(bound) = toml.rate_limit.session_messages_per_minute {
+            config.rate_limit.session_messages_per_minute = bound.max(1);
+        }
+
+        if let Some(bound) = toml.rate_limit.session_messages_per_target_per_minute {
+            config.rate_limit.session_messages_per_target_per_minute = bound.max(1);
         }
 
         // Merge platform config

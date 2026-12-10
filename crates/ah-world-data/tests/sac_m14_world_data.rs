@@ -164,7 +164,7 @@ fn openai_variant(version: &str, fast: &str) -> String {
             1,
         )
         .replace(
-            "[tiers.fast]\nmodels = [\"gpt-6-luna\"]",
+            "[tiers.fast]\nmodels = [\"gpt-6-luna\", \"gpt-5.6-luna\"]",
             &format!("[tiers.fast]\nmodels = [\"{fast}\"]"),
         )
 }
@@ -361,55 +361,10 @@ fn sac_m14_world_data_unparsable_or_invalid_file_refused() {
     });
 }
 
-/// Replacing the provider catalog in an ah-lib overlay changes the loaded
-/// fast model with no rebuild: one process, one `AhLib`, successive reads.
-///
-/// SAC-M14 deliverable 4 extends this to the resolved fast model of an agent
-/// once the tier resolver reads world data; until then it is checked at the
-/// loader, which is what the resolver will call on every use.
-#[test]
-fn sac_m14_world_data_update_without_release() {
-    TestLog::new("sac_m14_world_data_update_without_release").run(|log| {
-        let chain = Chain::new();
-        let ah_lib = chain.ah_lib();
-
-        let before = load_provider_catalog(&ah_lib, "openai").ok_or("catalog name")?;
-        log.line(format!("before: {}", describe(&before)));
-        let fast = first_tier_model(&before, ModelTier::Fast);
-        ensure(fast.as_deref() == Some("gpt-6-luna"), || {
-            format!("before: {fast:?}")
-        })?;
-
-        write_catalog(
-            &chain.overlay,
-            "openai",
-            &openai_variant("1", "gpt-6.1-terra"),
-        );
-        let after = load_provider_catalog(&ah_lib, "openai").ok_or("catalog name")?;
-        log.line(format!("after overlay: {}", describe(&after)));
-        ensure(
-            after.loaded.as_ref().is_some_and(|file| file.tier == AssetTier::Overlay),
-            || describe(&after),
-        )?;
-        let fast = first_tier_model(&after, ModelTier::Fast);
-        ensure(fast.as_deref() == Some("gpt-6.1-terra"), || {
-            format!("after: {fast:?}")
-        })?;
-
-        write_catalog(&chain.overlay, "openai", &openai_variant("1", "gpt-6-sol"));
-        let replaced = load_provider_catalog(&ah_lib, "openai").ok_or("catalog name")?;
-        log.line(format!(
-            "after replacing the overlay: {}",
-            describe(&replaced)
-        ));
-        let fast = first_tier_model(&replaced, ModelTier::Fast);
-        ensure(fast.as_deref() == Some("gpt-6-sol"), || {
-            format!("replaced: {fast:?}")
-        })?;
-        ensure(replaced.refusals.is_empty(), || describe(&replaced))?;
-        Ok(())
-    });
-}
+// `sac_m14_world_data_update_without_release` (replacing the overlay catalog
+// changes the loaded and the resolved fast model in one process) is in
+// `crates/ah-agents/tests/agent_config_sac_m14.rs`, beside the tier resolver
+// it exercises.
 
 /// The seeded catalogs parse, both from the repository's `ah-lib/` and from
 /// the copy embedded in the binary (the bottom of the chain); every tier model

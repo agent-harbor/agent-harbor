@@ -1,0 +1,43 @@
+#+TITLE: ah zcode --output-format json, stream-json or basic-text without --non-interactive opens the TUI instead of a headless run
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a29 (read, not run)
+  :area: =specs/3rd-Party-Agents/Zai-ZCode.md= (§ Agent Harbor Output Options Mapping); =ZcodeLaunchMode::for_config= in =crates/ah-agents/src/zcode.rs=
+  :END:
+
+* Observed
+
+  The spec maps =--output-format=basic-text= to "=--prompt … --output-format
+  text --no-color= | headless", =json= and =stream-json= to =--prompt …
+  --output-format json|stream-json=, and marks interactive basic-text "✗ —
+  headless is single-turn", fallback =--non-interactive=.
+
+  =ZcodeLaunchMode::for_config= picks headless only from
+  =output_config.non_interactive= or =!interactive=; the output format is
+  ignored, and the TUI path does not use it. So =ah zcode --output-format
+  json= opens the TUI, and with =--prompt= added fails with "ZCode's TUI
+  takes no initial prompt". Claude's adapter, for comparison, switches to
+  =--print= for =BasicText= (=uses_print_mode= in =claude.rs=).
+
+* Expected
+
+  A non-=text= output format selects the headless =--prompt= run (or, for
+  interactive basic-text, the documented fallback), as the mapping table
+  says. The table's rows are still marked "(measure in M1)"; if the TUI is
+  intended, the table must say so.
+
+* Evidence
+
+  - =grep -n -A10 'impl ZcodeLaunchMode' crates/ah-agents/src/zcode.rs=
+  - =grep -n 'output-format=json\|basic-text' specs/3rd-Party-Agents/Zai-ZCode.md=
+  - Test idea: =prepare_launch= with =interactive: true=,
+    =non_interactive: false=, =output_format: Json=; assert the argv holds
+    =--prompt= and =--output-format json=.
+
+  Severity: low.
+
+* Related
+
+  - Audit ledger =Measurements/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).

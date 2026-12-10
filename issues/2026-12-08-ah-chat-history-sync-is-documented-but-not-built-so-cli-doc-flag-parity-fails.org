@@ -1,0 +1,47 @@
+#+TITLE: =ah chat-history sync= is documented but not built, so =cli_doc_flag_parity= fails
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-08
+  :observed_in: agent-harbor @ 43054234ce1 (origin/agents)
+  :area: crates/ah-cli/tests/cli_doc_flag_parity.rs, specs/CLI/chat-history.md
+  :found_by: SAC-M12 implementation round (Shared Agent Configuration), xps-nixos
+  :END:
+
+* Observed
+
+  =every_command_the_specs_document_is_a_command_the_binary_accepts= in
+  =crates/ah-cli/tests/cli_doc_flag_parity.rs= fails on a clean worktree of
+  =origin/agents= =43054234ce1= (xps-nixos, 2026-12-08,
+  =just test-rust-package-focused ah-cli -E 'binary(=cli_doc_flag_parity)'=,
+  the =ah= built from that tree; 3 run, 2 passed, 1 failed):
+
+  #+begin_example
+  the CLI specs document these commands but `ah` does not accept them: ["ah chat-history sync"]. Implement them, or add them to DOCUMENTED_BUT_UNIMPLEMENTED with a note saying why.
+  #+end_example
+
+  =specs/CLI/chat-history.md= § "ah chat-history sync" was added with the
+  HSS6 design (=67afefbb19a=, =specs(hss): approve the HSS6 chat sync design
+  and record operator decisions=, 2026-12-08); the command is not built yet
+  and the test's =DOCUMENTED_BUT_UNIMPLEMENTED= list has no row for it.
+
+  The two failures this test showed on the earlier base =dcfd91e100a=
+  (="ah agent notifications"= documented but not built, and no heading
+  ="ah agent monitor"=) are gone on =origin/agents=: =678c622ba64=
+  (=feat(anc): name the notification channel `ah agent notifications`=)
+  resolved them. No issue recorded either (searched =issues/= and
+  =git log -S'chat-history sync' -- issues/=).
+
+* Expected
+
+  The test's own rule (=crates/ah-cli/tests/cli_doc_flag_parity.rs=,
+  =DOCUMENTED_BUT_UNIMPLEMENTED=): a command a CLI spec documents and the
+  binary does not yet accept is listed there "with a note saying why", until
+  the change that implements it removes the row. A design approved ahead of
+  its implementation adds the row in the same change as the spec section.
+
+* Not fixed here
+
+  The SAC-M12 round touches neither the HSS specs nor =ah chat-history=; the
+  owner of HSS6 adds the row (or the command).

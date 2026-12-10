@@ -642,6 +642,17 @@ enum LiveInput {
         ah_background_proc::ControlOp,
         std::sync::mpsc::Sender<ah_background_proc::ControlAnswer>,
     ),
+    /// A watch of a taken-over command's terminal (the inbox card's PTY
+    /// stream, through the control endpoint's `watch_terminal`): the watch
+    /// goes back on the reply channel, and the endpoint's connection thread
+    /// streams it from there, so the monitor task is not held.
+    #[cfg(unix)]
+    Watch(
+        String,
+        std::sync::mpsc::Sender<
+            Result<ah_background_proc::TerminalWatch, Box<ah_background_proc::ControlAnswer>>,
+        >,
+    ),
     /// The recorded agent has exited: terminate every taken-over command now
     /// ([`LiveAntiHaltingInput::end_taken_over`]), and answer once their
     /// hand-over items are closed. The monitor keeps running until
@@ -976,6 +987,29 @@ impl ah_background_proc::BackgroundControl for ControlBridge {
                     CONTROL_ANSWER_TIMEOUT.as_secs()
                 ),
             },
+        }
+    }
+
+    fn watch(
+        &self,
+        id: String,
+    ) -> Result<ah_background_proc::TerminalWatch, Box<ah_background_proc::ControlAnswer>> {
+        let (reply, watch) = std::sync::mpsc::channel();
+        if self.input.sender.send(LiveInput::Watch(id, reply)).is_err() {
+            return Err(Box::new(ah_background_proc::ControlAnswer::Refused {
+                message: "this session's anti-halting monitor has stopped; its background \
+                          processes were terminated with it"
+                    .to_string(),
+            }));
+        }
+        match watch.recv_timeout(CONTROL_ANSWER_TIMEOUT) {
+            Ok(watch) => watch,
+            Err(_) => Err(Box::new(ah_background_proc::ControlAnswer::Refused {
+                message: format!(
+                    "this session's anti-halting monitor did not answer within {}s",
+                    CONTROL_ANSWER_TIMEOUT.as_secs()
+                ),
+            })),
         }
     }
 }
@@ -1504,7 +1538,7 @@ impl LiveCommands {
         // `interactive_command` item (ICH1 D0). The manager calls the
         // observer synchronously, from this task, so it only sends.
         // The same transitions reach the agent as `command.returned` lines on
-        // its `ah agent monitor` (ICH1 D5).
+        // its `ah agent notifications` (ICH1 D5).
         #[cfg(unix)]
         let background = if session_events.is_some() || command_returns.is_some() {
             let events = session_events.clone();
@@ -1671,6 +1705,11 @@ impl LiveCommands {
                 // The caller may have given up (its deadline, a Ctrl-C);
                 // the work is done either way.
                 let _ = reply.send(answer);
+            }
+            #[cfg(unix)]
+            LiveInput::Watch(id, reply) => {
+                // A watcher that gave up drops the watch with the reply.
+                let _ = reply.send(self.background.watch_control(&id));
             }
             LiveInput::EndTakenOver(done) => {
                 self.terminate_taken_over();
