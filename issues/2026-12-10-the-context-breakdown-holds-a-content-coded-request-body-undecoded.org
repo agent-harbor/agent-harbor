@@ -1,0 +1,44 @@
+#+TITLE: The context breakdown holds a content-coded request body undecoded, so a zstd request gets no breakdown
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =saas-m7b= at =4689b58d8e4= (review of the content-coded request body fix), by reading the code
+  :area: =crates/llm-api-proxy/src/mitm.rs= (=hold_in_flight= in both MITM paths, before the body is decoded)
+  :END:
+
+* Observed
+
+  Both MITM paths (HTTP/1.1 and HTTP/2) hand the request body to the
+  context holder (=holder.hold_in_flight(…, &request.body)=) as the agent
+  sent it, before the body is decoded from its =Content-Encoding=. Secret
+  shielding and the capture read the decoded body
+  (=specs/Outbound-Secret-Shielding.md= § Content-coded request bodies), but
+  the holder does not. A request coded =zstd=, =br= or =gzip= (Copilot CLI's
+  interactive session sends every model request as a zstd frame) is held as
+  compressed bytes; the holder parses nothing out of them, so asking for the
+  context breakdown of such a session finds no plaintext to break down.
+
+  Nothing leaks: the holder keeps the body in memory only and ignores bytes
+  that are not JSON. The same pre-decoding position applies to the
+  =UpstreamRequestHooks::observe_agent_request= and =answer_locally= hooks;
+  =path_policy::rpc_allowed= refuses a body it cannot parse, so a coded body
+  there is refused rather than passed.
+
+* Expected
+
+  =specs/LLM-Request-Capture.md= LRC-AREQ4: "the component that holds the
+  plaintext of the session's last =main= request computes the context
+  breakdown of that request". The held body is the plaintext, decoded as
+  the capture decodes it (=specs/LLM-Request-Capture.md=, step 4 of the
+  transparent interpose path).
+
+* Notes
+
+  - Likely fix: hold the decoded body (the same
+    =content_coding::decode_content_coding= read the capture uses), and hand
+    the hooks the decoded body or state that they see it coded.
+  - Not observed in a run; found while reviewing the fix of the zstd shield
+    gap. A test would drive a zstd-coded =main= request through the MITM
+    and ask for its breakdown.
