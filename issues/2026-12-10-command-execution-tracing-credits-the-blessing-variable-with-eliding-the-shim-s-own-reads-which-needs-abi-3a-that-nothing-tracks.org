@@ -4,12 +4,12 @@
   :PROPERTIES:
   :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents @ 85225edc (read, not run); reprobuild-pm latest @ 56b9e70e
-  :area: specs/Command-Execution-Tracing.md (§ Build-tool monitors beside the shim); specs/Stackable-Hooks-Coordination-ABI.md (§ 3a); crates/stackable-hooks
-  :spec: specs/Command-Execution-Tracing.md § Build-tool monitors beside the shim
+  :observed_in: agent-harbor @ 85225edc
+  :area: specs/Command-Execution-Tracing.md, specs/Stackable-Hooks-Coordination-ABI.md, crates/stackable-hooks
   :kind: gap
   :severity: medium
   :source: review-xc-rb-ah, cross-repo consistency review Reprobuild ↔ Agent Harbor, 2026-12-10
+  :spec: specs/Command-Execution-Tracing.md § Build-tool monitors beside the shim
   :END:
 
 * Observed
@@ -48,12 +48,13 @@
 
   The obligation is written, but only in the ABI, and nothing schedules it:
   - =specs/Stackable-Hooks-Coordination-ABI.md= § "3a. The participant-busy
-    depth (new)" (:238-308) requires every participant to export
-    =__STACKABLE_BUSY= and raise it around its own work. The header
+    depth (new)" (:224-381) requires every participant to export
+    =__STACKABLE_BUSY= (:240-241) and raise it around its own work. The header
     (:16-19) says a *new* item is one "no build ships yet", and :638 expects
     conformance check C12 to fail on today's crate.
-  - CET links the ABI (:376-377) only for the shared registry ("Both hook
-    through one registry"), not for the depth.
+  - CET cites the ABI for the shared registry (:376-377, "Both hook through
+    one registry") and its § 3 for the monitor observing the shim's own
+    calls (:379). It never cites § 3a and never mentions the depth.
   - No milestone or issue mentions §3a, the busy depth or C12
     (=git grep -i -E 'STACKABLE_BUSY|participant-busy|busy depth' 85225edc -- milestones issues=
     finds nothing).
@@ -78,7 +79,8 @@
 
 * Evidence
 
-  Inferred from reading; nothing was run. At 85225edc, =__STACKABLE_BUSY=
+  Inferred from reading; nothing was run. Read at agent-harbor 85225edc and
+  reprobuild-pm 56b9e70e. At 85225edc, =__STACKABLE_BUSY=
   appears only in the ABI spec. The blessing itself is not on =agents= either
   (=REPRO_MONITOR_BLESSED_DAEMON= and =monitor_blessing= appear only in specs
   and issues). issues/2026-11-08-the-command-trace-shim-follows-a-process-started-without-the-session-environment.org

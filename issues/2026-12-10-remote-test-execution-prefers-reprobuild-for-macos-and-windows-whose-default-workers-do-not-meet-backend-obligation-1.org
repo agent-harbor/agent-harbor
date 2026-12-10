@@ -4,12 +4,13 @@
   :PROPERTIES:
   :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents @ 85225edc (read, not run); reprobuild-pm latest @ 56b9e70e; reprobuild agents @ 2075be954a78
-  :area: specs/Remote-Test-Execution.md (§ Backend Contract: capabilities, Selection, obligation 1; § Backend: Reprobuild)
-  :spec: specs/Remote-Test-Execution.md § Backend Contract
+  :observed_in: agent-harbor @ 85225edc
+  :area: specs/Remote-Test-Execution.md
   :kind: contradiction
   :severity: medium
   :source: review-xc-rb-ah, cross-repo consistency review Reprobuild ↔ Agent Harbor, 2026-12-10
+  :class: security
+  :spec: specs/Remote-Test-Execution.md § Backend Contract
   :END:
 
 * Observed
@@ -65,7 +66,7 @@
   It is not a placement control.
 
   Linux workers are not affected: a trusted Linux lease is a new root holding
-  only the closure (threat model :268-271).
+  only the closure (threat model §3a, row "Linux lease", :168; and :268-271).
 
 * Expected
 

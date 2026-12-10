@@ -1,6 +1,8 @@
 # Cross-repo consistency review: Reprobuild ↔ Agent Harbor (review-xc-rb-ah), 2026-12-10
 
-Session `review-xc-rb-ah@audit-mgr` on nixos-ci-bare-003. Read at:
+<!-- cspell:ignore ahsbx decbfc unpushed repro -->
+
+Session `review-xc-rb-ah`. Read at:
 
 - agent-harbor `agents` = `85225edc199bd793ca6ec6db4e1463d5612666dd` (cited `@85225edc`);
 - reprobuild-pm `latest` = `56b9e70eba159f23d7759e84dc2a228448e80680` (cited `@56b9e70e`);
@@ -8,36 +10,36 @@ Session `review-xc-rb-ah@audit-mgr` on nixos-ci-bare-003. Read at:
   `8decbfc5`, nim-stackable-hooks `agents` `af4cc49a`.
 
 Method: two finder passes over the shared-interface sections of each pair, then an independent reader re-read
-every cited text at the tips (confirmation). Nothing was built or run. Every filed issue is `provisional`, and
-each was de-duplicated against `issues/` in both repositories and audit-mgr's claim ledger (area
-`review-xc-rb-ah`). The cap was 6 issues; the rest are deferred below, ranked. This ledger has a twin in
+every cited text at the tips (the check before filing; no finding has been confirmed by a test). Nothing was
+built or run. Every filed issue is `provisional`, and each was de-duplicated against `issues/` in both
+repositories and audit-mgr's claim ledger (area `review-xc-rb-ah`). The cap was 6 issues; the rest are deferred below, ranked. This ledger has a twin in
 reprobuild-pm `Measurements/2026-12-10-consistency-review-xc-rb-ah.md`.
 
 ## Document pairs checked
 
-| Reprobuild side (reprobuild-pm `spec/`) | Agent Harbor side (`specs/`) | Result |
-|---|---|---|
-| Agents-Landing-Queue.md (§0–§2, §3.2–§3.6, §4, §5.1–§5.4, §6.1–§6.2, §7, §9, §10 T6, §11, §13.2–§13.3) | Agents-Branch-Gates.md (AGG-AREQ1–3), with AGENTS.md § "Landing on `agents`" and the landing hooks for feasibility | B4 (deferred) |
-| Monitor-Hook-Shim.md (foreign preloads; § "Agent Harbor's shim and the blessed daemon connection"; § "Linux nested shims") | Command-Execution-Tracing.md (§ Runtime Modes, § Several copies of the shim, § Build-tool monitors beside the shim, § 2, § 7, § 8), followed into Stackable-Hooks-Coordination-ABI.md | A1, A2 filed; A3, A5, A6 deferred |
-| Sandbox-And-Monitoring.md (§ Primary Design Choice, § Existing Hooking Library Reference, § The Network Dimension, § Remote Workers) | Command-Execution-Tracing.md, the ABI, Sandboxing/Local-Sandboxing-on-Linux.md § 5.4 | A5 (deferred) |
-| ReproOS-Agent-Integration-Protocol.md (whole) | ReproOS-Integration.md (whole), Negotiated-Access-Standard (levels, NS2) | A4 (deferred) |
-| Sovereign-CI-Fleet.md (whole) | Repository-State-Fetcher.md, Workspace-Repositories.md, Remote-Test-Execution.md | no mismatch |
-| Distributed-Execution.md, Distributed-Execution-Threat-Model.md, Test-Certificates.md, CLI/test.md, CLI/certify.md | Remote-Test-Execution.md (whole) | B1, B2 filed; B5 deferred |
-| Shared-Clone-Pool-Integrity.md, Workspace-And-Develop-Mode.md, CLI/workspace.md, Workspace-Manifests.md, Retired-Names.md, Tool-Owned-Caches.md | Repository-State-Fetcher.md (§ Reprobuild clone-cache mode), Workspace-Repositories.md | B3 filed; B6, B7 deferred |
+| Reprobuild side (reprobuild-pm `spec/`)                                                                                                         | Agent Harbor side (`specs/`)                                                                                                                                                          | Result                            |
+| ----------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------- |
+| Agents-Landing-Queue.md (§0–§2, §3.2–§3.6, §4, §5.1–§5.4, §6.1–§6.2, §7, §9, §10 T6, §11, §13.2–§13.3)                                          | Agents-Branch-Gates.md (AGG-AREQ1–3), with AGENTS.md § "Landing on `agents`" and the landing hooks for feasibility                                                                    | B4 (deferred)                     |
+| Monitor-Hook-Shim.md (foreign preloads; § "Agent Harbor's shim and the blessed daemon connection"; § "Linux nested shims")                      | Command-Execution-Tracing.md (§ Runtime Modes, § Several copies of the shim, § Build-tool monitors beside the shim, § 2, § 7, § 8), followed into Stackable-Hooks-Coordination-ABI.md | A1, A2 filed; A3, A5, A6 deferred |
+| Sandbox-And-Monitoring.md (§ Primary Design Choice, § Existing Hooking Library Reference, § The Network Dimension, § Remote Workers)            | Command-Execution-Tracing.md, the ABI, Sandboxing/Local-Sandboxing-on-Linux.md § 5.4                                                                                                  | A5 (deferred)                     |
+| ReproOS-Agent-Integration-Protocol.md (whole)                                                                                                   | ReproOS-Integration.md (whole), Negotiated-Access-Standard (levels, NS2)                                                                                                              | A4 (deferred)                     |
+| Sovereign-CI-Fleet.md (whole)                                                                                                                   | Repository-State-Fetcher.md, Workspace-Repositories.md, Remote-Test-Execution.md                                                                                                      | no mismatch                       |
+| Distributed-Execution.md, Distributed-Execution-Threat-Model.md, Test-Certificates.md, CLI/test.md, CLI/certify.md                              | Remote-Test-Execution.md (whole)                                                                                                                                                      | B1, B2 filed; B5 deferred         |
+| Shared-Clone-Pool-Integrity.md, Workspace-And-Develop-Mode.md, CLI/workspace.md, Workspace-Manifests.md, Retired-Names.md, Tool-Owned-Caches.md | Repository-State-Fetcher.md (§ Reprobuild clone-cache mode), Workspace-Repositories.md                                                                                                | B3 filed; B6, B7 deferred         |
 
-## Filed (6)
+## Filed (5 findings, 6 records)
 
-| # | Severity / kind | Finding | Issue(s) |
-|---|---|---|---|
-| B1 | medium, contradiction | RTX prefers Reprobuild for macOS and Windows test runs. Reprobuild's default `trusted` macOS/Windows leases do not meet RTX backend obligation 1, and RTX's capabilities and selection carry no isolation level. Both sides change. | agent-harbor `issues/2026-12-10-remote-test-execution-prefers-reprobuild-for-macos-and-windows-whose-default-workers-do-not-meet-backend-obligation-1.org`; reprobuild-pm `issues/2026-12-10-agent-harbor-would-send-agent-written-tests-to-trusted-macos-and-windows-leases-that-confine-nothing-the-worker-s-user-can-read.md` |
-| B2 | medium, gap | RTX's default certified reuse names no registered-key store, key class or test-id-to-certificate mapping, which Reprobuild's Test-Certificates makes decisive. AH changes. | agent-harbor `issues/2026-12-10-certified-reuse-names-no-key-store-key-class-or-test-id-mapping-for-reprobuild-certificates.org` |
-| A1 | medium, stale | MHS (and io-mon, following it) reads one "canonical" `__STACKABLE_BUSY` through `RTLD_DEFAULT`. The approved ABI v1 §3a has one instance per participant, read per client image. Reprobuild changes. The issue also covers MHS's stale "only after the operator approves v1". | reprobuild-pm `issues/2026-12-10-io-mon-reads-one-canonical-stackable-busy-through-rtld-default-but-the-approved-abi-has-one-instance-per-client.md` |
-| A2 | medium, gap | CET credits the blessing variable with attributing the shim's own reads and entropy. The monitor does that only through the ABI §3a busy depth, which nothing in AH tracks. AH changes (Reprobuild's stale sentence is folded into A1). | agent-harbor `issues/2026-12-10-command-execution-tracing-credits-the-blessing-variable-with-eliding-the-shim-s-own-reads-which-needs-abi-3a-that-nothing-tracks.org` |
-| B3 | medium, gap | AH session baselines and instances keep alternates into the Reprobuild clone pool but are unregistered borrowers, which the pool's gc does not protect. AH changes. Reprobuild's side is the open interface issue `2026-11-21-the-shared-clone-pool-lock-and-foreign-refs-in-a-pool-are-not-a-stated-interface.md`. | agent-harbor `issues/2026-12-10-session-baselines-borrow-from-the-reprobuild-clone-pool-as-unregistered-leaves-whose-objects-its-gc-does-not-keep.org` |
+| #   | Severity / kind                 | Finding                                                                                                                                                                                                                                                                                                             | Issue(s)                                                                                                                                                                                                                                                                                                                         |
+| --- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| B1  | medium, contradiction, security | RTX prefers Reprobuild for macOS and Windows test runs. Reprobuild's default `trusted` macOS/Windows leases do not meet RTX backend obligation 1, and RTX's capabilities and selection carry no isolation level. Both sides change.                                                                                 | agent-harbor `issues/2026-12-10-remote-test-execution-prefers-reprobuild-for-macos-and-windows-whose-default-workers-do-not-meet-backend-obligation-1.org`; reprobuild-pm `issues/2026-12-10-agent-harbor-would-send-agent-written-tests-to-trusted-macos-and-windows-leases-that-confine-nothing-the-worker-s-user-can-read.md` |
+| B2  | medium, gap, security           | RTX's default certified reuse names no registered-key store, key class or test-id-to-certificate mapping, which Reprobuild's Test-Certificates makes decisive. AH changes.                                                                                                                                          | agent-harbor `issues/2026-12-10-certified-reuse-names-no-key-store-key-class-or-test-id-mapping-for-reprobuild-certificates.org`                                                                                                                                                                                                 |
+| A1  | medium, stale                   | MHS (and io-mon, following it) reads one "canonical" `__STACKABLE_BUSY` through `RTLD_DEFAULT`. The approved ABI v1 §3a has one instance per participant, read per client image. Reprobuild changes. The issue also covers MHS's stale "only after the operator approves v1".                                       | reprobuild-pm `issues/2026-12-10-io-mon-reads-one-canonical-stackable-busy-through-rtld-default-but-the-approved-abi-has-one-instance-per-client.md`                                                                                                                                                                             |
+| A2  | medium, gap                     | CET credits the blessing variable with attributing the shim's own reads and entropy. The monitor does that only through the ABI §3a busy depth, which nothing in AH tracks. AH changes (Reprobuild's stale sentence is folded into A1).                                                                             | agent-harbor `issues/2026-12-10-command-execution-tracing-credits-the-blessing-variable-with-eliding-the-shim-s-own-reads-which-needs-abi-3a-that-nothing-tracks.org`                                                                                                                                                            |
+| B3  | medium, gap                     | AH session baselines and instances keep alternates into the Reprobuild clone pool but are unregistered borrowers, which the pool's gc does not protect. AH changes. Reprobuild's side is the open interface issue `2026-11-21-the-shared-clone-pool-lock-and-foreign-refs-in-a-pool-are-not-a-stated-interface.md`. | agent-harbor `issues/2026-12-10-session-baselines-borrow-from-the-reprobuild-clone-pool-as-unregistered-leaves-whose-objects-its-gc-does-not-keep.org`                                                                                                                                                                           |
 
 Each record says under `* Evidence` what the independent check changed.
 
-## Deferred (confirmed, not filed: over the cap), ranked
+## Deferred (checked, not filed: over the cap), ranked
 
 1. **B5, medium, contradiction (both).** RTX's Reprobuild backend assumes Reprobuild runs an extension's test
    runner by test id, supports `discover`, and needs no push. Reprobuild's worker runs only nodes of the
@@ -73,9 +75,11 @@ Each record says under `* Evidence` what the independent check changed.
    (Workspace-Settings-Files §6 against SPI :259 and its code).
 
 Not cross-repo, passed on as notes:
-- AH's landing-queue GitHub App mints tokens with `contents: write` only (`scripts/land_queue.py`
-  :1123, :1172). Reprobuild's queue §13.3 found that a batch touching `.github/workflows/*` then needs
-  Workflows: write.
+
+- AH's landing queue requests its GitHub App installation tokens with the `contents: write` permission
+  only (`scripts/land_queue.py`, `GitHubApp.token`, :1172). Reprobuild's queue §13.3 notes that GitHub
+  refuses an App's push that changes `.github/workflows/*` without the `workflows: write` permission, so a
+  batch touching workflows could not land through AH's queue as configured.
 - AH's queue strips session handles from merge messages on public repositories. Reprobuild's shared queue names
   the session in every merge message.
 

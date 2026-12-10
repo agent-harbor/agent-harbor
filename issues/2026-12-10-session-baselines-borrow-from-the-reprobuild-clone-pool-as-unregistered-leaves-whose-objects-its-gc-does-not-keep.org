@@ -4,12 +4,12 @@
   :PROPERTIES:
   :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents @ 85225edc (read, not run); reprobuild-pm latest @ 56b9e70e
-  :area: specs/Workspace-Repositories.md (§ Current State; § Full workspace starting points and session subsets: baselines, Git metadata); crates/ah-session-subset (layout.rs, view.rs)
-  :spec: specs/Workspace-Repositories.md § Full workspace starting points and session subsets
+  :observed_in: agent-harbor @ 85225edc
+  :area: specs/Workspace-Repositories.md, crates/ah-session-subset/src/layout.rs, crates/ah-session-subset/src/view.rs
   :kind: gap
   :severity: medium
   :source: review-xc-rb-ah, cross-repo consistency review Reprobuild ↔ Agent Harbor, 2026-12-10
+  :spec: specs/Workspace-Repositories.md § Full workspace starting points and session subsets
   :END:
 
 * Observed

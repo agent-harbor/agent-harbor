@@ -4,12 +4,13 @@
   :PROPERTIES:
   :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents @ 85225edc (read, not run); reprobuild-pm latest @ 56b9e70e
-  :area: specs/Remote-Test-Execution.md (§ REST Surface =reuse=; § Backend: Reprobuild; § Reuse)
-  :spec: specs/Remote-Test-Execution.md § Reuse
+  :observed_in: agent-harbor @ 85225edc
+  :area: specs/Remote-Test-Execution.md
   :kind: gap
   :severity: medium
   :source: review-xc-rb-ah, cross-repo consistency review Reprobuild ↔ Agent Harbor, 2026-12-10
+  :class: security
+  :spec: specs/Remote-Test-Execution.md § Reuse
   :END:
 
 * Observed
@@ -33,7 +34,7 @@
   signing key it accepts, and no mapping from a test id (=<runner>/<id>=) to
   what a certificate covers. Reprobuild's spec makes all three decisive:
 
-  - reprobuild-pm =spec/Test-Certificates.md= § "What a certificate attests"
+  - reprobuild-pm =spec/Test-Certificates.md= § "What a certificate attests (summary)"
     (:226-228 at 56b9e70e): "On platform =P=, the required test targets =T=
     for project =prj= passed". =spec/CLI/test.md= (:38-40): a certificate's
     "=targets= is =[<name>]=" of a certificate-producing node, and (:110-117)
