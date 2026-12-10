@@ -241,7 +241,9 @@ _Proposed 2026-12-10 for the security finding #138 (the auto-submit and go-ahead
 ambient desk wake commit without waiting for OK); not approved._ The finding's record,
 [#138](../issues/2026-12-10-auto-submit-and-go-ahead-now-phrases-let-an-ambient-desk-wake-commit-without-waiting-for-ok.org),
 names the code that commits ambient input today: the always-on listener creates a task from any
-utterance that starts with the leader phrase, with no read-back.
+utterance that starts with the leader phrase, with no read-back. The questions left to the owner
+(the window's and the expiry's values, voice-app sessions) are listed in
+[Voice Apps → Open decisions for the owner](Voice-Apps.md#open-decisions-for-the-owner).
 
 ## Answering a Read-Back
 

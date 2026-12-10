@@ -598,6 +598,64 @@ RULES: tuple[Rule, ...] = (
         "4. **How long a child's session record is kept.**",
         "open: the bound on a child's session records",
     ),
+    Rule(
+        "OD.ambient-values",
+        APPS,
+        "5. **The ambient confirmation's values.**",
+        "open: the 30 s window and the 120 s expiry are proposed values",
+    ),
+    Rule(
+        "OD.ambient-values-unmeasured",
+        APPS,
+        "Both are proposed values, not measured ones, for the owner to set.",
+        "the window and the expiry are not presented as measured",
+    ),
+    Rule(
+        "OD.voice-app-sessions",
+        APPS,
+        "6. **Voice-app sessions.**",
+        "open: whether a voice app may let a turn go ahead at once",
+    ),
+    Rule(
+        "OD.home-local-pass",
+        APPS,
+        "7. **A contextual pass inside the home, for a child.**",
+        "open: a home-only contextual pass for a child",
+    ),
+    Rule(
+        "OD.terminal-screen",
+        APPS,
+        "8. **The terminal's screen.** [Phone PWA → The listening indicator]"
+        "(Phone-PWA.md#the-listening-indicator) reverses the operator's approved request that the "
+        "terminal listen with its screen off",
+        "open: the indicator reverses the operator's approved screen-off request",
+    ),
+    Rule(
+        "OD.android-inferred",
+        APPS,
+        "9. **Two inferred Android points.**",
+        "open: the two Android points that no page documents",
+    ),
+    Rule(
+        "OD.who-plans",
+        APPS,
+        "10. **Who plans the code.**",
+        "open: which plans carry #139b's and #139a's code",
+    ),
+    Rule(
+        "OD.read-back-link",
+        READ_BACK,
+        "are listed in [Voice Apps → Open decisions for the owner]"
+        "(Voice-Apps.md#open-decisions-for-the-owner).",
+        "the ambient-input section points to the open decisions",
+    ),
+    Rule(
+        "OD.phone-link",
+        PHONE,
+        "the two inferred Android points) are listed in [Voice Apps → Open decisions for the owner]"
+        "(Voice-Apps.md#open-decisions-for-the-owner).",
+        "the listening indicator points to the open decisions",
+    ),
     # --- #139a: a child-audience session's speech stays on the device ---
     Rule(
         "P1.correction-on-device",
@@ -1138,6 +1196,32 @@ MUTATIONS: tuple[Mutation, ...] = (
         APPS,
         "It does not cover collecting and processing a child's speech at all",
         "It covers collecting and processing a child's speech",
+    ),
+    Mutation(
+        "od-terminal-screen-dropped",
+        APPS,
+        "8. **The terminal's screen.**",
+        "8.",
+    ),
+    Mutation(
+        "od-values-called-measured",
+        APPS,
+        "Both are proposed values, not measured ones, for the owner to set.",
+        "Both are measured values.",
+    ),
+    Mutation(
+        "od-read-back-link-dropped",
+        READ_BACK,
+        "are listed in [Voice Apps → Open decisions for the owner]"
+        "(Voice-Apps.md#open-decisions-for-the-owner).",
+        "are open.",
+    ),
+    Mutation(
+        "od-phone-link-dropped",
+        PHONE,
+        "are listed in [Voice Apps → Open decisions for the owner]"
+        "(Voice-Apps.md#open-decisions-for-the-owner).",
+        "are open.",
     ),
     Mutation(
         "p1-correction-anywhere",

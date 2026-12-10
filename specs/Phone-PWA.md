@@ -368,6 +368,10 @@ them; P2c checks both on each phone model.
   screen off while capture is enabled and holds the three Lock Task features and the permission
   grant. The mutation that restores "start the service, then turn the screen off" fails it.
 
+The questions left to the owner (the screen, which reverses the operator's approved request, and
+the two inferred Android points) are listed in
+[Voice Apps → Open decisions for the owner](Voice-Apps.md#open-decisions-for-the-owner).
+
 ## Cross-References
 
 - [Communication-Channels.md](Communication-Channels.md#rough-notes) — rough notes.

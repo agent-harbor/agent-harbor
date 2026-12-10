@@ -948,6 +948,35 @@ says what the text does until it is decided.
    a child's usage: which app, where, when, for how long, and how often the safety gate fired.
    Today it is kept "as long as the hub keeps session records", with no bound. A bound, and
    whether a parent may delete the records sooner, is open.
+5. **The ambient confirmation's values.** The text makes a confirm on the device the default for
+   ambient input and a spoken OK the user's opt-in
+   ([Voice Read-Back → Ambient input waits for the enrolled user](Voice-Read-Back.md#ambient-input-waits-for-the-enrolled-user)),
+   so a user with no enrolled voice confirms on the device. A spoken OK counts for 30 s after the
+   latest read-back (`ambient_ok_window_secs`), and an unconfirmed read-back is cancelled after
+   120 s (`ambient_pending_secs`). Both are proposed values, not measured ones, for the owner to
+   set.
+6. **Voice-app sessions.** `auto_submit` and the go-ahead-now phrases are off inside a voice app's
+   own sessions too, because what their microphones hear is ambient. Whether an app may let a turn
+   go ahead at once (a game's turn, say) is open; until it is decided, they stay off.
+7. **A contextual pass inside the home, for a child.** Rules b and h forbid strategy 4 even when
+   its model runs on the user's own hosts, as the prototype's does
+   (`PoC/voice-mode/correction/contextual_pass.py`, a self-hosted model). Whether a home-only
+   contextual pass may run for a child is open; until it is decided, it never runs.
+8. **The terminal's screen.** [Phone PWA → The listening indicator](Phone-PWA.md#the-listening-indicator)
+   reverses the operator's approved request that the terminal listen with its screen off (made
+   2026-11-29, approved 2026-12-01): it listens only with its screen on and dimmed. The
+   alternative is a dark screen with another indicator that everyone in the room can always
+   perceive, such as a light or a periodic tone. Until the owner decides, the approved text
+   stands, and so does the terminal's screen-off listening, which the #139b record describes.
+9. **Two inferred Android points.** That a Device Owner may grant `POST_NOTIFICATIONS` to its own
+   app, and that Android's microphone indicator shows in Lock Task, follow from Android's
+   documentation and source, but no page says them. P2c checks both on each phone model before
+   it serves as a terminal; whether that is enough to proceed is the owner's call.
+10. **Who plans the code.** #138's fix is planned as STL-M23 in
+    [the Slint tray plan](../milestones/2026-11-18-Slint-Tray-and-Launcher.milestones.org). The
+    terminal's changes for #139b (P2a to P2d) and the hub's check (P2e) have no milestone yet.
+    #139a has no issue record because no code implements a child audience yet, so its rules (P1a
+    to P1d) bind code that no plan builds. Which plans carry them is open.
 
 ## Cross-References
 
