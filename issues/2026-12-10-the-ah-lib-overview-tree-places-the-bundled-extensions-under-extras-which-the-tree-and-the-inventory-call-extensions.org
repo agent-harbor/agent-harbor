@@ -1,0 +1,46 @@
+#+TITLE: The ah-lib overview tree places the bundled extensions under =extras/=, which the tree and the inventory call =extensions/=
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 8928ea2630 (spec-vs-implementation audit, file listing; not run)
+  :area: =specs/ah-lib/ah-lib-overview.md= § 2, =specs/ah-lib/ah-lib-file-inventory.md= § 11, =ah-lib/extensions/=
+  :spec: specs/ah-lib/ah-lib-overview.md § 2 Directory Topology & Resource Taxonomy
+  :kind: contradicts
+  :severity: low
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-harness
+  :END:
+
+* Observed
+
+  =ah-lib/extras/= does not exist. The Figma bundle is at
+  =ah-lib/extensions/figma-wireframing/= (=extra.toml=, =README.md=,
+  =skills/=), moved there by 135d81fce5 (2026-10-09) with the other
+  built-in extensions; =ah-lib/loops/program/workspace.ts:213-215= notes
+  "it was =extras= before the Extensions rename", and the loader's test
+  reads the embedded =extensions/figma-wireframing=
+  (=crates/ah-lib-loader/src/lib.rs:661-671=).
+
+* Expected
+
+  The two ah-lib specs disagree:
+  - specs/ah-lib/ah-lib-overview.md:124-125@8928ea2630, § 2 Directory
+    Topology & Resource Taxonomy: "├── extras/  # First-class bundled
+    extensions │ └── figma-wireframing/  # Shipped Figma MCP + credential
+    mapping + skill".
+  - specs/ah-lib/ah-lib-file-inventory.md:373@8928ea2630, § 11: the bundle
+    path is =extensions/figma-wireframing/=; and the overview itself, at
+    line 388, names =ah-lib/extensions/<name>/=.
+
+* Evidence
+
+  At agents 8928ea2630: =ls ah-lib/extras= fails; =ls ah-lib/extensions/figma-wireframing=
+  lists =README.md extra.toml skills=.
+
+* Confirmation
+
+  A vitest case in =ah-lib/tests/= (any platform) that extracts the
+  directory names from the overview's § 2 tree block and asserts each
+  exists under =ah-lib/=. Today it fails on =extras/=; every other entry of
+  that block passes.
