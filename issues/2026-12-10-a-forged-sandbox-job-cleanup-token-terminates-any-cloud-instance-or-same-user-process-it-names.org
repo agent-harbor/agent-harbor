@@ -1,0 +1,100 @@
+#+TITLE: A forged sandbox-job cleanup token terminates any cloud instance or same-user process it names
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a (spec-vs-implementation audit, code reading; not run)
+  :area: =crates/ah-rest-server/src/sandbox_jobs/mod.rs= (=token_for=, =parse_token=, =SandboxJobManager::cleanup_token=), =crates/ah-cli/src/sandbox_jobs_cloud_vm.rs= (=cleanup_from_token=, =Shared::terminate_job=), =crates/ah-rest-server/src/sandbox_jobs/process_backend.rs= (=teardown_from_payload=)
+  :spec: =specs/REST-Service/Direct-Sandbox-Launch.md= § The =cloud-vm= substrate (AH6), § =cleanupToken=, § Cleanup-token teardown
+  :kind: differs
+  :severity: high (security)
+  :security: yes
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p6
+  :END:
+
+* Expected
+
+  =specs/REST-Service/Direct-Sandbox-Launch.md= at e6e2e741a:
+
+  - line 333@e6e2e741a, § The =cloud-vm= substrate (AH6), Teardown: "It never
+    terminates an instance carrying another server's id."
+  - lines 376-378@e6e2e741a, § =cleanupToken=, item 3: "*Safe against reuse* —
+    it identifies the resource precisely (e.g. PID plus process start time,
+    VM/instance id plus owner tag) so a recycled PID or a foreign instance is
+    never killed."
+  - lines 389-390@e6e2e741a, § =cleanupToken=: "Tokens are only redeemable on
+    the server that issued them and within the issuing tenant."
+  - lines 904-905@e6e2e741a, § Cleanup-token teardown: "Malformed tokens →
+    =400=; tokens of another server or tenant → =404=."
+
+* Observed
+
+  A cleanup token is unauthenticated base64url JSON, so the server cannot tell
+  a token it issued from one a caller wrote:
+
+  - =token_for= / =parse_token= (=crates/ah-rest-server/src/sandbox_jobs/mod.rs:441-459@e6e2e741a=)
+    encode and decode =<substrate>.v1.<base64url(JSON)>= with no MAC or
+    signature.
+  - =SandboxJobManager::cleanup_token= (=mod.rs:1300-1355@e6e2e741a=) checks
+    =tenant= and =serverId= only when the payload carries them
+    (=if let Some(t) = payload.get("tenant")…=, =if let Some(s) = payload.get("serverId")…=),
+    so a payload that omits =tenant= passes for any tenant, and the server id
+    is public in the capability manifest. With no ledger entry for =jobId=,
+    the payload goes to the substrate backend unchanged
+    (=backend.cleanup_from_token(&payload, …)=).
+  - cloud-vm: =cleanup_from_token= (=crates/ah-cli/src/sandbox_jobs_cloud_vm.rs:518-533@e6e2e741a=)
+    passes the token's =vmId= to =Shared::terminate_job= (=:257-297@e6e2e741a=),
+    which puts it into =targets= next to the tag-listed instances and calls
+    =orch.delete_vm(vm, true)= on every target. Only the tag-listed instances
+    are filtered by =ah-server-id= (=job_instances=, =:236-249@e6e2e741a=);
+    the token's =vmId= is never checked against =ah-owner=, =ah-job-id= or
+    =ah-server-id=. Any instance the orchestrator credentials can terminate,
+    including another tenant's job VM or an instance Agent Harbor never
+    created, is terminated.
+  - local-sandbox: =teardown_from_payload=
+    (=crates/ah-rest-server/src/sandbox_jobs/process_backend.rs:403-423@e6e2e741a=)
+    signals the process group of the token's =pid= when its start time
+    matches the token's =startTime=. A process's start time is world-readable
+    in =/proc/<pid>/stat=, so a caller can name any process of the service
+    user, outside every sandbox.
+
+  Cleanup needs a mutating role (=require_mutating_role=,
+  =crates/ah-rest-server/src/handlers/sandbox_jobs.rs:81,327@e6e2e741a=), but a
+  job launched with that role runs isolated (a sandbox or a separate VM); the
+  forged token reaches outside that isolation and across tenants.
+
+  The only token test, =cleanup_token_frees_a_job_whose_ledger_is_lost=
+  (=crates/ah-rest-server/src/sandbox_jobs/tests.rs:429@e6e2e741a=), redeems a
+  genuine token and a token of another server identity; none forges a payload.
+
+* Reproduction / test idea
+
+  - Repository: agent-harbor. Entry point: =POST /api/v1/sandbox-jobs/cleanup=.
+  - cloud-vm (test home =crates/ah-cli/tests/sandbox_jobs_cloud_vm.rs=, the
+    =FakeEc2= harness, Linux): create an instance with no =ah-*= tags in the
+    fake, read =serverId= from =GET /api/v1/sandbox/capabilities= (or any job record's =host.serverId=), and
+    post =cloud-vm.v1.= + base64url of
+    ={"jobId":"sbj_00000000000000000000000000000000","serverId":<serverId>,"vmId":<foreign id>}=
+    (no =tenant=). Expect =404= and the instance untouched; today the fake
+    records a terminate of the foreign instance and the answer is
+    ={"outcome":"freed"}= (or 500 once the confirm loop times out).
+  - local-sandbox (test home =crates/ah-rest-server/src/sandbox_jobs/tests.rs=,
+    Linux): spawn an unrelated =sleep 300= as the test user, read its start
+    time from =/proc/<pid>/stat= field 22, and redeem
+    =local-sandbox.v1.= + base64url of ={"jobId":"sbj_…","pid":<pid>,"startTime":<t>}=.
+    Expect =404=; today the =sleep= receives =SIGTERM= and the answer is
+    =freed=.
+  - Negative control: a genuine token returned by a launch still frees its job.
+
+* Notes
+
+  A fix needs the token authenticated (for example a MAC under the server's
+  manifest signing key, covering tenant and server id) and, for cloud-vm, the
+  instance's =ah-owner=, =ah-job-id= and =ah-server-id= tags verified before
+  any terminate. The spec states the requirement; the mechanism is the
+  owner's choice.
+
+  De-dup: searched =issues/= at agents 5f2166e60 and the =origin/audit/*=
+  branches for =cleanup_token=, =cleanupToken=, =cleanup_from_token=,
+  =sandbox-jobs/cleanup=, =cloud-vm.v1=; nothing records this.

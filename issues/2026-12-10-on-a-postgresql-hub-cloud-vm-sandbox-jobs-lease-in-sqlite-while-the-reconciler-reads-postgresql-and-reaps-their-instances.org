@@ -1,0 +1,74 @@
+#+TITLE: On a PostgreSQL hub, cloud-vm sandbox jobs write their leases to SQLite while the reconciler reads PostgreSQL and reaps their instances
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a (spec-vs-implementation audit, code reading; not run)
+  :area: =crates/ah-cli/src/sandbox_jobs.rs= (=cloud_vm_backend=), =crates/ah-cli/src/daemon/runtime.rs= (lease reconciler start-up), =crates/ah-cli/src/sandbox_jobs_cloud_vm.rs= (lease writes), =crates/ah-cli/src/agent/reconciler.rs=
+  :spec: =specs/REST-Service/Direct-Sandbox-Launch.md= § The =cloud-vm= substrate (AH6): Create (R1, R2), Reconcile (R5)
+  :kind: differs
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p6
+  :END:
+
+* Expected
+
+  =specs/REST-Service/Direct-Sandbox-Launch.md@e6e2e741a=, § The =cloud-vm= substrate (AH6):
+
+  - lines 303-305, Create (R1, R2): "Before the provider call, the server
+    commits both the job's ledger record (=pending=) and an instance lease".
+  - lines 340-349, Reconcile (R5): "The server's lease reconciler … inventories
+    the orchestrator by =ah-owner=: a sandbox-job lease is *live* exactly while
+    its job is non-terminal in the ledger. … an instance tagged =ah-owner= with
+    *no lease* (the lease database was lost or restored) is quarantined. It is
+    terminated after it has been seen in at least 2 scans and is older than
+    =AH_RECONCILE_QUARANTINE_MIN_AGE_SECS= (default 3600)".
+
+  The lease the job commits is the lease the reconciler reads.
+
+* Observed
+
+  - =cloud_vm_backend= (=crates/ah-cli/src/sandbox_jobs.rs:333-353@e6e2e741a=)
+    always opens =sqlite:{default_daemon_db_path()}= and gives that pool to
+    =CloudVmSubstrateBackend=, whose =LeaseStore= writes the job's lease
+    (=crates/ah-cli/src/sandbox_jobs_cloud_vm.rs:264,393@e6e2e741a=).
+  - The daemon starts the lease reconciler on =hub_database.open()=
+    (=crates/ah-cli/src/daemon/runtime.rs:3190-3205@e6e2e741a=), which is the
+    PostgreSQL database when =AH_HUB_POSTGRES_URL= is set
+    (=crates/ah-cli/src/daemon/hub_database.rs:60-86@e6e2e741a=,
+    =HubDatabase::SingleOwnerPostgres=). Cloud-VM /sessions/ already lease in
+    that database (=runtime.rs:2985@e6e2e741a=, =vm_hub_database.open()=).
+  - So on a PostgreSQL hub a running job's instance, tagged =ah-owner=, has no
+    lease in the database the reconciler reads. The reconciler treats it as
+    unknown, quarantines it, and terminates it after two scans and the
+    quarantine age (=reconciler.rs:229-230@e6e2e741a=, 3600 s by default),
+    while the job's TTL (default 21600 s) is still running. The
+    =desired=terminated= marks the backend writes in SQLite are never driven
+    by this reconciler either.
+
+  No test runs the cloud-vm substrate against a PostgreSQL hub.
+
+* Reproduction / test idea
+
+  - Repository: agent-harbor; test home =crates/ah-cli/tests/sandbox_jobs_cloud_vm.rs=
+    under =scripts/with-ephemeral-postgres.sh= (or the harness the PostgreSQL
+    hub tests use); Linux.
+  - Start the daemon with =AH_HUB_POSTGRES_URL=, the =FakeEc2= orchestrator,
+    =AH_RECONCILE_INTERVAL_SECS=1= and =AH_RECONCILE_QUARANTINE_MIN_AGE_SECS=0=;
+    launch a cloud-vm job with a long TTL.
+  - Expected: after several reconcile passes the job is still =running= and
+    the fake still lists its instance, and =instance_leases= in PostgreSQL has
+    the job's lease. Today: no lease row in PostgreSQL, and the instance is
+    quarantined and then terminated (the job ends =exited=, "the instance
+    powered off" or absent).
+
+* Notes
+
+  De-dup: searched =issues/= at agents 5f2166e60 and =origin/audit/*= for
+  =HUB_POSTGRES= with sandbox jobs, =instance_leases=, =cloud_vm_backend=.
+  =issues/2026-12-01-hub-ha-g6-the-server-keeps-state-in-local-files-in-postgresql-mode.org=
+  lists other per-host SQLite state in PostgreSQL mode, not this lease, and
+  =milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org= (M1-M3) covers
+  the session launcher's lease store, not the sandbox-job backend.
+  Confidence: medium (traced in code, not run).
