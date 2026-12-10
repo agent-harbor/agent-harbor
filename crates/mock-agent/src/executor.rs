@@ -9,8 +9,8 @@ use agent_client_protocol_schema::{
     LoadSessionRequest, LoadSessionResponse, ModelId, ModelInfo as SchemaModelInfo,
     NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionId,
     PermissionOptionKind, PromptRequest, PromptResponse, ReadTextFileRequest, ReadTextFileResponse,
-    RequestPermissionRequest, SessionModelState, StopReason, ToolCallId, ToolCallUpdate,
-    ToolCallUpdateFields, WriteTextFileRequest,
+    RequestPermissionRequest, SessionModelState, SetSessionModelRequest, SetSessionModelResponse,
+    StopReason, ToolCallId, ToolCallUpdate, ToolCallUpdateFields, WriteTextFileRequest,
 };
 use agent_client_protocol_schema::{
     ContentBlock, RequestPermissionOutcome, SessionId, SessionNotification, SessionUpdate,
@@ -766,6 +766,52 @@ impl Agent for ScenarioAgent {
         agent_client_protocol_schema::Error,
     > {
         Ok(agent_client_protocol_schema::SetSessionModeResponse { meta: None })
+    }
+
+    /// `session/set_model`: select one of the models the session advertised.
+    ///
+    /// The catalog is the `models` state `session/new` returned for this
+    /// session (the scenario's `acp.models`, see [`build_model_state`]), or
+    /// the scenario's catalog for a session this agent has not created. A
+    /// model outside a non-empty catalog is refused with invalid params
+    /// (-32602) naming it; with no catalog any model id is accepted, since a
+    /// scenario that lists no models makes no claim about which exist.
+    /// Harnesses name a model (`test-model`) on every launch and `ah acp
+    /// client` fails a session whose explicitly named model the agent
+    /// rejects, so answering -32601 here (the SDK default) failed them all.
+    ///
+    /// `acp.unstable` is not consulted: it gates the scenario's own
+    /// `setModel` timeline events, not a client's request (see
+    /// specs/Scenario-Format.md § ACP Direction of Events, where `setModel`
+    /// maps to the client-to-agent `session/set_model`).
+    async fn set_session_model(
+        &self,
+        args: SetSessionModelRequest,
+    ) -> Result<SetSessionModelResponse, agent_client_protocol_schema::Error> {
+        let session_id = args.session_id.0.to_string();
+        let mut sessions = self.sessions.lock().await;
+        let advertised = match sessions.get_mut(&session_id) {
+            Some(state) => state.transcript.new_session_response.models.as_mut(),
+            None => None,
+        };
+        match advertised {
+            Some(state) => {
+                check_model_selection(Some(&*state), &args.model_id)?;
+                // Remember the choice, so a later session/new for this
+                // session id reports the model the client selected.
+                state.current_model_id = args.model_id.clone();
+            }
+            None => {
+                let fallback = self.scenario.as_deref().and_then(build_model_state);
+                check_model_selection(fallback.as_ref(), &args.model_id)?;
+            }
+        }
+        tracing::info!(
+            session_id = %session_id,
+            model_id = %args.model_id.0,
+            "session/set_model accepted"
+        );
+        Ok(SetSessionModelResponse::default())
     }
 }
 
@@ -2717,6 +2763,34 @@ fn build_model_state(scenario: &ah_scenario_format::Scenario) -> Option<SessionM
         current_model_id: current,
         available_models: available,
         meta: None,
+    })
+}
+
+/// Accept `model_id` when `catalog` lists it or when there is no catalog (or
+/// an empty one); otherwise an ACP invalid-params error (-32602) that names
+/// the model and the models on offer, in the message and in `data`.
+fn check_model_selection(
+    catalog: Option<&SessionModelState>,
+    model_id: &ModelId,
+) -> Result<(), agent_client_protocol_schema::Error> {
+    let Some(catalog) = catalog.filter(|c| !c.available_models.is_empty()) else {
+        return Ok(());
+    };
+    if catalog.available_models.iter().any(|m| m.model_id == *model_id) {
+        return Ok(());
+    }
+    let available: Vec<&str> = catalog.available_models.iter().map(|m| &*m.model_id.0).collect();
+    Err(agent_client_protocol_schema::Error {
+        code: agent_client_protocol_schema::ErrorCode::INVALID_PARAMS.code,
+        message: format!(
+            "model {} is not in this session's model catalog (available: {})",
+            model_id.0,
+            available.join(", ")
+        ),
+        data: Some(serde_json::json!({
+            "modelId": &*model_id.0,
+            "availableModels": available,
+        })),
     })
 }
 
