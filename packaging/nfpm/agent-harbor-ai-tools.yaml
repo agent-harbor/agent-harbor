@@ -50,24 +50,28 @@ license: 'AGPL-3.0-only'
 section: 'devel'
 priority: 'optional'
 
-# Hard dependencies, both for the packaged Codex CLI; the Nix build provided them
-# through the wrapper's PATH prefix, the portable repackaging relies on the
-# system packages instead.
-#   - ripgrep: codex shells out to rg.
-#   - bubblewrap: ONLY for Codex's own command sandbox. Agent Harbor's own
-#     sandbox is native and runs no bwrap (Bwrap-Retirement M4). Codex prefers
-#     a system bwrap on PATH. The Codex packaged here (0.128.0) can fall back
-#     to a bubblewrap linked into its binary, but then warns on every
-#     sandboxed session to install bubblewrap; from 0.129.0 on, Codex links
-#     none and needs a system bwrap or a `codex-resources/bwrap` next to its
-#     executable, which this repackaging does not ship. The packaged codex-acp
-#     links its own vendored bubblewrap (`bwrap_main`) and does not need it.
+# System dependencies, both for the packaged Codex CLI (codex-default, 0.154.0
+# when this was written); the Nix build provided them through the wrapper's
+# PATH prefix, the portable repackaging relies on the system packages instead
+# (specs/Packaging.md § System Dependencies, "agent-harbor-ai-tools").
+#   - bubblewrap, hard: ONLY for Codex's own command sandbox. Agent Harbor's
+#     own sandbox is native and runs no bwrap (Bwrap-Retirement M4). From
+#     0.129.0 on, Codex links no bubblewrap and needs a system bwrap or a
+#     `codex-resources/bwrap` next to its executable, which this repackaging
+#     does not ship. The packaged codex-acp links its own vendored bubblewrap
+#     (`bwrap_main`) and does not need it.
+#   - ripgrep, soft in every format (operator decision, Zahary Karadjov,
+#     2026-12-10): RHEL 9 and its rebuilds ship it only in EPEL. Without `rg`
+#     nothing fails: Codex searches its session history itself, and its model
+#     falls back to grep and find. `ah health` and the install script name the
+#     fix. A Recommends in the .deb and .rpm, an Arch optdepend (nFPM writes
+#     one for every recommends), and not declared in the .apk.
 depends:
-  - ripgrep
   - bubblewrap
 
-# Recommended packages (nodejs for claude-code-acp)
+# Soft dependencies: ripgrep (above) and nodejs (for claude-code-acp).
 recommends:
+  - ripgrep
   - nodejs
 
 # Package contents

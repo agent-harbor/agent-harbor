@@ -55,3 +55,24 @@
   Option 3 keeps every distribution's install a single repository and
   matches how the package already stages its own binaries. Options 1 and 3
   need a spec change approved by the operator.
+
+* Status after the operator's decision (2026-12-10)
+
+  Option 2, widened: the operator made =ripgrep= soft in every format on
+  2026-12-10, as one rule for all of them (Zahary Karadjov, relayed by
+  voice-mgr). [[file:../specs/Packaging.md][Packaging.md]] § System
+  Dependencies records it (approved 2026-12-10). Implemented on branch
+  =bpp-ripgrep-recommends=:
+  - =agent-harbor-ai-tools= recommends =ripgrep= (=Recommends= in the =.deb=
+    and =.rpm=, an Arch =optdepend=, not declared in the =.apk=), and keeps
+    =bubblewrap= hard;
+  - nFPM writes Arch =optdepend= lines through upstream's fix (nfpm#1131,
+    v2.48.0), applied to nixpkgs' 2.46.3 in =nix/devshell.nix=; the
+    =agent-harbor= package's other soft dependencies become Arch optdepends
+    under their Arch names;
+  - the install script and =ah health= name the fix when =rg= is missing
+    (on RHEL 9: enable EPEL, then =dnf install ripgrep=).
+
+  Still open until a release carries it, together with the signed RPMs
+  (=2026-11-19-the-installers-dnf-and-yum-path-requires-package-signatures-...=),
+  and the distro test's Rocky, Alma and CentOS Stream 9 rows install.
