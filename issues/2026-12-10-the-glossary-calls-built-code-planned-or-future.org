@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: resolved -- each listed Glossary entry's Code field names its built code; "Planned" stays only for practice-owned schedules and persistent agents, the operator-signal source and attention collection
+  :status: resolved -- each listed Glossary entry names its built code, and "Planned" marks only its unbuilt parts (among them the =fleet.compute-acquisition.guide-path= key and voice, which this record called built)
   :recorded: 2026-12-10
   :observed_in: agent-harbor agents @ 180492580f (spec-vs-implementation audit, code reading; not run)
   :area: specs/Glossary.md (=Code:= / =Notes:= fields); crates/ah-fleet-balance, crates/ah-domain-types/src/sandbox.rs (=SandboxSpec=, =SandboxBackend=), crates/ah-extensions, crates/ah-cli/src/lint.rs, crates/ah-core/src/*_channel.rs

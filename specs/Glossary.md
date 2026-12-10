@@ -42,14 +42,15 @@ refer to the canonical term and include the legacy name in parentheses.
 
 - **Definition**: _How_ a unit of work ended — succeeded, failed, cancelled,
   stopped or interrupted. `stopped` and `interrupted` are the dormant ends: the
-  session can be resumed with its context (`ah session resume <id>`), and a
-  roll-up (a run, a fan-out's tally, a parent's outcome) counts them as
-  `cancelled`
+  session can be resumed with its context (`ah session resume <id>`), its
+  parent is told which of the two it was, and a fan-out folds them into its
+  run's outcome as it folds `cancelled`
   ([Session-Activity-States.md § How an execution ends](Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12),
   decision 3).
 - **Code**: `TerminalOutcome` (`crates/ah-notification-routing/src/agent_session_producers.rs`),
   read from a status by `TerminalOutcome::from_status`; `TerminalOutcome::resumable`
-  marks the dormant two, and `TerminalOutcome::folded` gives a roll-up's word.
+  marks the dormant two, and `TerminalOutcome::folded` counts them as `cancelled`
+  in a fan-out's tally (`RunTally::of`).
 - **Notes**: A strict **subset** of the terminal statuses. `finished` and
   `reclaimed` are terminal and carry no outcome, so `from_status` answers `None`
   for both; a caller that needs the verdict reads the run's report, and a caller
@@ -312,7 +313,7 @@ refer to the canonical term and include the legacy name in parentheses.
 **Enabled Practice**
 
 - **Definition**: A development convention a user opts into, delivered as an **Extension** that declares `categories = ["practice"]`. It may contribute prompt fragments, owned schedules and persistent agents, and may fill an exclusive slot such as `branching-model`.
-- **Code**: An Extension of the registered `practice` category (`REGISTERED_CATEGORIES`, `crates/ah-extensions/src/schema.rs`), enabled with `extensions.<name>.enabled`. The built-in practices are under `ah-lib/extensions/` (the default-enabled `spec-driven-development`, and opt-in ones such as `feature-branches`), loaded by `BuiltinCatalog` (`crates/ah-extensions/src/builtin.rs`). Planned: practice-owned schedules and persistent agents (EP5 and EP11 of `milestones/2026-10-06-Enabled-Practices.milestones.org`).
+- **Code**: An Extension of the registered `practice` category (`REGISTERED_CATEGORIES`, `crates/ah-extensions/src/schema.rs`), enabled with `extensions.<name>.enabled`. The built-in practices are under `ah-lib/extensions/` (the default-enabled `spec-driven-development`, and opt-in ones such as `feature-branches`), loaded by `BuiltinCatalog` (`crates/ah-extensions/src/builtin.rs`). A practice's owned schedules (`[[schedules]]`, `SchedulePart` in `crates/ah-extensions/src/owned_parts.rs`) are reconciled by the REST server (`crates/ah-rest-server/src/practice_resources/`). Planned: schedules that launch a workflow, firing owned schedules as `extension:<name>`, and persistent agents (EP5 and EP11 of `milestones/2026-10-06-Enabled-Practices.milestones.org`).
 - **Notes**: See [Enabled-Practices.md](Enabled-Practices.md). Not a skill (a capability an agent may invoke) and not a separate configuration namespace.
 
 ## Memory & Knowledge
@@ -341,9 +342,9 @@ refer to the canonical term and include the legacy name in parentheses.
 
 **Heartbeat**
 
-- **Definition**: A proactive invocation of the Manager Agent to check on in-progress tasks, surface issues, and suggest actions, not made by user request. The events that call for a decision wake the manager (a question asked, a session finished, feedback received, an error threshold and the others of [Manager-Agent.md → Triggers](Manager-Agent.md#triggers)); a timer is only a fallback.
-- **Code**: `ManagerHeartbeatRunner` (`packages/loop-driver/src/manager-heartbeat.ts`), the heartbeat decision the `SMART` strategy runs after each implementation session (`packages/loop-driver/src/strategies/smart-loop.ts`). Planned (`HeartbeatPolicy`, Manager-Agent.md).
-- **Notes**: The fallback timer wakes a manager after 4 hours without another wake (`heartbeat_interval_secs = 14400`, [Manager-Agent.md → Configuration](Manager-Agent.md#configuration)). `ah manager heartbeat` provides on-demand triggering for scripting and debugging.
+- **Definition**: A proactive invocation of the Manager Agent to check on in-progress tasks, surface issues, and suggest actions, not only on user request. The events that call for a decision wake the manager (a question asked, a session finished, feedback received, an error threshold and the others of [Manager-Agent.md → Triggers](Manager-Agent.md#triggers)); a timer is only a fallback.
+- **Code**: `ManagerHeartbeatRunner` (`packages/loop-driver/src/manager-heartbeat.ts`), the heartbeat decision the `SMART` strategy runs after each implementation phase (`packages/loop-driver/src/strategies/smart-loop.ts`). Planned (`HeartbeatPolicy`, Manager-Agent.md): the event wakes and the fallback timer.
+- **Notes**: Manager-Agent.md sets the fallback timer to wake a manager after 4 hours without another wake (`heartbeat_interval_secs = 14400`, [Manager-Agent.md → Configuration](Manager-Agent.md#configuration)). `ah manager heartbeat` is the on-demand trigger for scripting and debugging. Without `--remote-server` it reports a basic system-health check; with it, it calls a loop-driver `heartbeat` command that `packages/loop-driver/src/cli.ts` does not have yet.
 
 **Dreaming Session**
 
@@ -398,7 +399,7 @@ refer to the canonical term and include the legacy name in parentheses.
 
 - **Definition**: An abstract interface for delivering messages between Agent Harbor and users. Each channel implements `send()`, `receive()`, and `subscribe()` with declared capabilities (rich content, real-time, threading).
 - **Code**: `CommunicationChannel` trait (`crates/ah-core/src/communication.rs`).
-- **Notes**: See [Communication-Channels.md](Communication-Channels.md). Built-in channels: CLI, WebUI, REST API, the launcher and the tray (`CliChannel`, `WebUiChannel`, `RestApiChannel`, `LauncherChannel`, `TrayChannel`). Slack, email and Telegram are channels too (`SlackChannel`, `EmailChannel`, `TelegramChannel` in `ah-core`), and so is voice (the **Voice Channel**, `VoiceChannel` in `ah-voice`).
+- **Notes**: See [Communication-Channels.md](Communication-Channels.md). Built-in channels: CLI, WebUI, REST API, the launcher and the tray (`CliChannel`, `WebUiChannel`, `RestApiChannel`, `LauncherChannel`, `TrayChannel`). Slack, email and Telegram are channels too (`SlackChannel`, `EmailChannel`, `TelegramChannel` in `ah-core`). Planned: voice, the **Voice Channel**; `VoiceChannel` (`ah-voice`) implements the trait only behind the crate's `communication-channel` feature, which no crate enables, and its `send` is a stub.
 
 **Voice Channel**
 
@@ -516,7 +517,7 @@ agentic` sits inside.
 **Execution Strategy**
 
 - **Definition**: The approach the Start-Up Agent / Manager Agent selects for a task. One of: ONE-OFF (single session), PLANNING (milestone-driven iteration), RESEARCH (web search then plan), CUSTOM LOOP (specialized iteration), or SPEC_WRITING (generate specs then plan).
-- **Code**: Not in the database: in the files the **Loop Driver** writes to its dump directory under `.ah/loop-state/` (`packages/loop-driver/src/dump/recorder.ts`). The Start-Up Agent's decision is `startup-decision.json` (`StartupDecision`), the selected strategy is `strategy` in `loop-state.json` (`LoopState`), and a strategy forced instead of the Start-Up Agent's choice is `forceStrategy` in `task-config.json`.
+- **Code**: Not in the database: in the files the **Loop Driver** writes to its dump directory under `.ah/loop-state/` (`packages/loop-driver/src/dump/recorder.ts`, and `packages/loop-driver/src/state-machine.ts` for `loop-state.json`). The Start-Up Agent's decision is `startup-decision.json` (`StartupDecision`), the selected strategy is `strategy` in `loop-state.json` (`LoopState`), and a strategy forced instead of the Start-Up Agent's choice is `forceStrategy` in `task-config.json`.
 
 **Loop Driver**
 
@@ -977,7 +978,7 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
 - **Definition**: The one of inference, compute, backlog and operator capacity
   whose sustainable sessions are fewest in a pool, and which therefore sets the
   pool's throughput. (Operator capacity proposed 2026-11-24.)
-- **Code**: `binding_resources` and `Resource` (`crates/ah-fleet-balance/src/state.rs`); a pool's `state` in the snapshot names it.
+- **Code**: `classify` decides which resources bind, and `binding_resources` lists the `Resource`s a state names (`crates/ah-fleet-balance/src/state.rs`); a pool's `state` in the snapshot names it.
 - **Notes**: See [Balance-Model.md → Binding resource and state](Fleet-Balance/Balance-Model.md#binding-resource-and-state).
   Distinct from the **bottleneck** named by Fleet-Capacity's backlog-pressure
   signal, which the balance model generalizes.
@@ -1057,7 +1058,7 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
   more compute and give it back: their situation, the options they consider,
   how they read Agent Harbor's measurements, and which steps agents and people
   take. Acquisition reviews follow it.
-- **Code**: The REST server reads it from `fleet.compute-acquisition.guide-path` (`compute_acquisition_guide`, `crates/ah-rest-server/src/config.rs`) and prepares compute orders from it (`POST /api/v1/compute-orders`, `crates/ah-rest-server/src/compute_orders.rs`).
+- **Code**: The REST server prepares compute orders from the document at `ServerConfig::compute_acquisition_guide` (`crates/ah-rest-server/src/config.rs`; `POST /api/v1/compute-orders`, `crates/ah-rest-server/src/compute_orders.rs`). Planned: setting that path from `fleet.compute-acquisition.guide-path`; no configuration sets it yet, so a server prepares no order.
 - **Notes**: Written with the ah-lib guide
   [Acquiring-Compute.md](../ah-lib/guides/Acquiring-Compute.md) and its template.
   Agent Harbor defines the measurements, not the decision rule.

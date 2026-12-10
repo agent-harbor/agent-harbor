@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: resolved -- the Glossary's Heartbeat is woken by events with a 4-hour fallback timer (=heartbeat_interval_secs = 14400=), as Manager-Agent.md specifies
+  :status: resolved -- the Glossary's Heartbeat follows Manager-Agent.md (events wake the manager, a 4-hour fallback timer, =heartbeat_interval_secs = 14400=) and marks both as planned
   :recorded: 2026-12-10
   :observed_in: agent-harbor agents @ 180492580f (spec-vs-implementation audit, code reading; not run)
   :area: specs/Glossary.md (=Heartbeat= entry)
