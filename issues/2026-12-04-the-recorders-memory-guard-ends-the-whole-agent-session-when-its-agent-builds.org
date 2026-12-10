@@ -211,8 +211,10 @@
 
    The operator also asked whether the cap is reasonable. It stays at the
    smaller of 25 % of available memory and 8 GiB: the growth was the
-   unbounded command-trace queue, bounded in =2e8567ec45= (0.6.22 on), not
-   a cap too low for a recorder's normal work.
+   recorder's own unbounded queue of the events it holds while the daemon
+   is away (=DaemonSessionClient.pending=, bounded in =2e8567ec45=, 0.6.22
+   on; this paragraph first called it the command-trace queue, which is
+   bounded separately), not a cap too low for a recorder's normal work.
 
    Recorded in the specs: =specs/Process-Memory-Bounds.md= PMB-AREQ6
    (approved), PMB-AREQ2 and PMB-AREQ3 amended for the recorder, and
@@ -229,10 +231,19 @@
   the recorder runs in this process) was at 4.78 GB RSS (high-water mark
   5.14 GB), all anonymous, after 3 h 21 min, while its agent ran heavy
   cargo and nix builds (clippy over the workspace, musl measurements of
-  the sandbox crates): 23 threads, 49 sockets. The command-trace queue is
+  the sandbox crates): 23 threads, 49 sockets. The producer queue is
   bounded since 2e8567ec45, so something else in the recorder grows by
   gigabytes during builds; candidates to check with PMB-AREQ6 are the
   terminal model's scrollback and the per-command trace state.
+
+  Checked on 2026-12-10: the terminal model's scrollback is bounded (10,000
+  lines); the Claude task ledger was not. It kept every tool call's whole
+  input for the recorder's life, the content of every file a =Write= or
+  =Edit= wrote among them, and a building agent writes and edits many
+  (=issues/2026-12-10-the-claude-task-ledger-keeps-every-tool-calls-whole-input-for-the-recorders-life.org=,
+  fixed). Whether it accounts for the 4.78 GB was not measured. The guard's
+  shed step frees nothing in the recorder: no structure registers a
+  shedder, so it only calls =malloc_trim=.
 
 * Further occurrence, 2026-12-08: voice-mgr's notification-routing session
 
@@ -262,6 +273,19 @@
   - *Ruled out:* a kernel OOM kill (kernel log), a =systemd-oomd= action, the
     session cgroup's =memory.events= (no =oom= or =oom_kill=), a systemd stop
     job for the scope, and RunQuota (no action in its logs at those times).
+  - *Also ruled out (checked 2026-12-10): a transient scope failing on its
+    own =MemoryMax=.* mobile-pwa traced identical status-143 kills to that:
+    the kernel OOM-kills one process in a heavy-slot scope, systemd fails the
+    scope with result =oom-kill= and SIGTERMs the rest, and only the user
+    journal (=journalctl --user=) records it. Here the user journal shows the
+    two session scopes ending at 18:33:24 and 18:39:20 EET with only their
+    =Consumed ...= lines (memory peaks 11.8 GB and 11.3 GB, against the
+    scope's 75 GiB =memory.max=). No "OOM killer killed some processes" line
+    and no =Failed with result 'oom-kill'= for any unit near either time; the
+    nearest host OOM events were at 16:54:20 and 22:20:34. The commits ran in
+    the session's own scope, not a =MemoryMax= scope. No session scope on
+    2026-12-07 or 2026-12-08 logged an OOM kill. So that mechanism does not
+    explain these kills; the recorder's guard remains the probable sender.
   - *The step itself sends nothing outside its tree.* The same commit, rerun
     detached in its own scope (=systemd-run --user --scope --collect -- setsid=)
     under =strace -f= of =kill=, =tkill=, =tgkill=, =pidfd_send_signal= and

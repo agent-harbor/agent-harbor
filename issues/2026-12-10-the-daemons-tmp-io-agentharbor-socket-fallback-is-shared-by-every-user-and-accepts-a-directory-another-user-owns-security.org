@@ -1,0 +1,167 @@
+#+TITLE: The daemon's =/tmp/io.agentharbor= socket fallback is shared by every user and accepts a directory another user owns (security)
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ b52caa772a
+  :area: crates/ah-server/src/paths.rs, crates/ah-server/src/lifecycle.rs, crates/ah-acp-bridge/src/lib.rs, crates/ah-cli/src/acp.rs
+  :kind: divergence
+  :severity: medium
+  :source: tm-ah-ipc, threat-model audit, 2026-12-10
+  :class: security
+  :spec: specs/Auto-Daemonization.md § Non-goals (multi-user), § Sockets and ports, § The two-process model; specs/Local-State-Channels.md (long socket path fallback row)
+  :END:
+
+* Observed
+
+  When the preferred path of the daemon's control socket or ACP socket is too
+  long for =sun_path= (104 bytes on macOS, 108 on Linux), both fall back to a
+  directory directly under the host's =/tmp= whose name carries no user:
+  =/tmp/io.agentharbor/daemon.sock= and =/tmp/io.agentharbor/acp.sock=, or a
+  worktree-suffixed directory below it in a development build in dev mode.
+  Every user's daemon on the host computes the same directory. (With neither
+  a runtime directory nor a home directory, Linux also uses
+  =/tmp/agentharbor/=.)
+
+  Three helpers create the parent directory, and all three do
+  =create_dir_all= and then ~let _ = set_permissions(parent, 0o700)~:
+  =ah_server::paths::ensure_parent_dir=, the private copy in
+  =ah_server::lifecycle= (the one =bind_paths_adopting= runs at bind time), and
+  =ah_acp_bridge::ensure_uds_parent=. =create_dir_all= succeeds on a directory
+  that already exists, and a failed =chmod= is discarded. Nothing checks the
+  directory's owner, its mode or a symbolic link. The socket file itself is
+  bound owner-only (=0600=), but the directory it lives in may belong to
+  another account, which then controls the name the socket is reached by.
+
+  Several clients connect to these sockets by path with plain
+  =ah_ipc::connect= and do not verify who is listening: =ah acp= (the
+  IDE-facing forwarder) for the ACP socket, and a number of control-socket
+  clients (listed under * Evidence). The main CLI client,
+  =ah_server::client::ensure_daemon_running=, uses =connect_trusted= and is
+  not affected. So on a host with more than one account, a listener that is
+  not the user's daemon can end up behind a path these clients trust.
+
+  The repository already hardens the same pattern elsewhere, but not here:
+  - =ah_core::task_manager_wire::portable_socket_path_in= validates every
+    component of its base, relocates a shared sticky base to a per-uid
+    directory, and fails closed. Only =task_manager_socket_path= uses it.
+  - =ensure_local_session_socket_dir= (=crates/ah-cli/src/session_cmd.rs=,
+    =create_private_dir=) refuses a session-socket root another account
+    created.
+
+  The fallback is taken only when the preferred path is too long: in practice
+  long home directories, and development builds in dev mode with long
+  worktree names. A Linux release build with =XDG_RUNTIME_DIR= set never
+  takes it.
+
+  Severity: medium. The actor is another local user on the same host. It is
+  latent: it needs a socket path too long for =sun_path= and a host with more
+  than one account.
+
+* Expected
+
+  specs/Auto-Daemonization.md § Non-goals (lines 116-118): "Multi-user / shared
+  daemons. One daemon per OS user. Permissions on the UDS remain =0o600=."
+
+  specs/Auto-Daemonization.md § Sockets and ports (line 881): "Control socket
+  (=control_sock=): a per-user UDS dedicated to CLI-initiated RPC."
+
+  specs/Auto-Daemonization.md § The two-process model (lines 1512-1522): "a
+  client that sends a listener secrets or output, or acts on its answers,
+  first asks the kernel who is listening [...] the CLI's daemon control
+  connection and =ah session attach=/=view= connect only to a listener that
+  runs as their user [...] Anything else gets a closed connection and nothing
+  more."
+
+  The same spec holds the =run/task-manager/= leaf (lines 446-453) to: "An
+  existing entry is accepted only as a real directory this user owns with mode
+  exactly =0700=; anything else (another user's directory, a wider mode, a
+  symbolic link) is refused and never tightened." The same rule should hold
+  for the control and ACP sockets' directory.
+
+  specs/Local-State-Channels.md line 319 prescribes =/tmp/io.agentharbor/= as
+  the "long socket path fallback (Unix)" with no user in the name and no
+  validation, so that row needs amending with the fix.
+  specs/Sandboxing/Local-Sandboxing-on-Linux.md § 5.4.1 (line 183) lists this
+  fallback under "Not covered" for a sandboxed workload only. The other-user
+  case is covered nowhere.
+
+* Evidence
+
+  Found by reading code at b52caa772a; nothing was run.
+
+  Confirmed by a second independent reader of the same code. The cited files
+  are unchanged at the current origin/agents.
+  - =crates/ah-server/src/paths.rs=: =default_control_socket_path= 166-218
+    (macOS fallback 182-190, Linux 203-216, =/tmp= at 185, 205, 211);
+    =ensure_parent_dir= 268-285, discarded =chmod= at 281.
+  - =crates/ah-server/src/lifecycle.rs=: =ensure_parent_dir= 155-169 (discarded
+    =chmod= at 166); bind 311-317 (=remove_file=, then
+    =bind_ipc_listener_private=, which is =IpcListener::bind_owner_only= at 345).
+  - =crates/ah-acp-bridge/src/lib.rs=: =default_uds_path= 1869-1931 (fallbacks
+    at 1890, 1916, 1923); =ensure_uds_parent= 1935-1945 (discarded =chmod= at
+    1941).
+  - =crates/ah-ipc/src/lib.rs=: =bind_unix_owner_only= 207-235 (=0600= socket;
+    no check on the parent).
+  - =crates/ah-cli/src/daemon/runtime.rs=: 1658-1662 (=ensure_parent_dir= for
+    the control and ACP sockets); =remove_stale_socket_file= 577-596.
+  - =crates/ah-cli/src/acp.rs=: 1334-1341 (=ensure_daemon_running=, then the
+    PID file's =acp_sock=); 1406 (plain =ah_ipc::connect=).
+  - Plain =ah_ipc::connect= control clients: =crates/ah-server/src/rpc/client.rs:1011=,
+    =crates/ah-cli/src/session_write.rs:409=,
+    =crates/ah-server/src/queue_forwarder.rs:110=,
+    =crates/ah-cli/src/fleet/mod.rs:1873=,
+    =crates/ah-cli/src/browser_handoff.rs:506=,
+    =crates/ah-cli/src/breakage_reports_cmd.rs:235=,
+    =crates/ah-cli/src/manager_seeded_launch.rs:333=. Verifying client:
+    =crates/ah-server/src/client.rs:853=, 1309, 1550 (=connect_trusted=);
+    =crates/ah-ipc/src/peer.rs:258= (=trusted_listener=).
+  - Hardened counterparts: =crates/ah-core/src/task_manager_wire.rs=
+    (=portable_socket_path_in= 1788-1861, the per-uid fallback 1897-1910, the
+    validation 1965-2008); =crates/ah-cli/src/session_cmd.rs= 4739-4790
+    (=ensure_local_session_socket_dir=, =create_private_dir=).
+  - The dev-mode suffix: =crates/ah-domain-types/src/workspace.rs= 200-267
+    (=workspace_identifier=, =worktree_suffix_for=).
+
+* Suggested direction
+
+  - Give the control and ACP sockets the task-manager socket's treatment:
+    build their fallback with =portable_socket_path_in= (or its validator), so
+    the shared-=/tmp= case lands in the same owner-only, per-uid, fail-closed
+    directory. Amend the Local-State-Channels.md row to match.
+  - Collapse the three parent-directory helpers into one that, after creating
+    the directory, =lstat=s it and refuses it unless it is a real directory
+    owned by the effective uid with no group or other write bit. Never discard
+    the =chmod= error.
+  - Make every control and ACP client use =connect_trusted=, as the spec
+    already requires: =ah acp='s forwarder first.
+
+* Related
+
+  - =docs/audits/2026-12-10-threat-audit-tm-ah-ipc.md= (finding F4, and its
+    deferred item 5 on the plain-connect clients, folded into this fix).
+  - =specs/Sandboxing/Local-Sandboxing-on-Linux.md= § 5.4.1, which tracks the
+    sandboxed-workload side of the same fallback directory in an
+    agent-harbor-pm issue of 2026-11-28.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Unit tests beside the parent-directory helper (in =crates/ah-server=, and
+  the same for =ah_acp_bridge::ensure_uds_parent= until the helpers are one)
+  assert the expected behaviour, so they fail today and pass once fixed:
+  - an existing parent directory with a group- or world-writable mode is
+    refused, the error names the path, and its mode is left unchanged;
+  - a symbolic link at the parent path is refused;
+  - where the test can create a directory owned by another uid (as root, or
+    in a user namespace), that directory is refused and the daemon does not
+    bind under it.
+
+  A client test asserts that =ah acp='s forwarder connects through
+  =connect_trusted=, so a listener that does not run as the user is refused.
+
+  Control: a parent path that does not exist is created =0700= and accepted,
+  and an existing real directory the user owns with mode =0700= is accepted;
+  =ah acp= connects to the user's own daemon's ACP socket as before.

@@ -581,14 +581,18 @@ Configuration keys (re-read on every scheduler tick):
 - `cloud.launch.preflight-max-age`, `cloud.launch.canary-timeout`, `cloud.launch.min-spacing`,
   `cloud.launch.launch-timeout` (durations, defaults `6h`, `15m`, `20s`, `3m`) - The preflight's
   validity, the canary's bound, the spacing between launches on a host and one run's bound
+- `cloud.launch.provision-wait` (duration, default `60s`) - How long a launch follows its new
+  session until the sandbox is provisioned or refused
 - `cloud.launch.max-in-flight` (integer, default 1), `cloud.launch.max-load` (number, default the
   logical CPU count) - The host gate's concurrency and load threshold
 - `cloud.launch.clones-dir` (string path, default `<state dir>/cloud-clones`) - The
   shared clones, one per repository per host
 - `cloud.launch.headroom-floor`, `cloud.launch.session-share` (numbers, defaults `0.05`, `0.003`) -
   The usage floor and the per-session share of the weekly window
+- `cloud.launch.environment` (string, an environment id or name, default none) - The cloud
+  environment launched sessions run in (Claude Code's `remote.defaultEnvironmentId`)
 - `cloud.accounts.<label>` (table `{claude-config-dir, limits-account, headroom-floor,
-session-share}`) - One account the launcher may use, its config dir and its overrides
+session-share, environment}`) - One account the launcher may use, its config dir and its overrides
   - **Sources**: Configuration.md §"`[cloud]` Section", 3rd-Party-Agents/Claude-Code-Web.md
     §"Design: preflight, launcher and depletion policy (CLD-M3)"
 
@@ -743,6 +747,50 @@ resolves and floors them and passes them to the recorder, which owns the launch:
 **Subsystem Config Type**: `ProxySilenceSettings` and `InvestigatorSettings` (inside
 `AntiHaltingSettings`)
 
+### 6f1. Overload Resume (ah-command-trace-server, ah-recorder, ah-cli, ah-tui crates)
+
+**Primary Crate**: `ah-command-trace-server` (`OverloadResumeSettings`, `settings_notices`);
+handed to the recorder by `ah-cli` (`live_anti_halting::overload_resume_config`, for
+`ah agent record` and the direct launchers) as `ah_recorder::overload_resume::OverloadResumeConfig`,
+which the recorder's overload-resume rule runs under
+
+Configuration keys (under `[anti_halting.overload_resume]`; `max_attempts`, `prompt` and
+`max_hold` are read from trusted scopes only by `ah-cli`'s `security_floor::floor_overload_resume`, the same
+mechanism as the investigator subsection: a repository's value is ignored and reported). The
+underscore spelling is the only one accepted, because the floor matches the literal dotted
+path. A refused value makes `[anti_halting]` unusable, and the recorder then runs with the
+defaults and says so:
+
+- `anti_halting.overload_resume.max_attempts` (integer, default `1000`) - Scheduled wakes an
+  overload-resume episode may take before it closes as `attempts_exhausted`; `0` disables
+  overload resume, and a turn that ends after a hand-off then opens no episode. Trusted scopes
+  only
+  - **Sources**: Halt-Discovery.md §"Resuming after an overload the proxy could not absorb"
+    (HD-AREQ6), Configuration.md §"`[anti_halting.overload_resume]` Section"
+- `anti_halting.overload_resume.first_interval` (duration text, default `"2m"`) - The first
+  wait after the stopped turn; the wait doubles after each wake. Needs a unit (a bare number
+  is refused) and must be longer than zero and no longer than `max_interval`
+  - **Sources**: Halt-Discovery.md §"The recorder resumes the session" (Schedule)
+- `anti_halting.overload_resume.max_interval` (duration text, default `"15m"`) - The longest
+  wait; the schedule stays at it once the doubling reaches it. Needs a unit
+  - **Sources**: Halt-Discovery.md §"The recorder resumes the session" (Schedule)
+- `anti_halting.overload_resume.prompt` (string, default `"The session was interrupted due to
+Codex server overload. Please resume all work. (Sent automatically by Agent Harbor.)"`) -
+  What the recorder types into the session to resume it; must not be empty. Trusted scopes
+  only
+  - **Sources**: Halt-Discovery.md §"The recorder resumes the session" (Resume)
+- `anti_halting.overload_resume.max_hold` (duration text, default `"60m"`) - The longest the
+  capture proxy holds one agent turn in total on provider overloads, across the agent's
+  re-sends; past it each overload is handed back at once and the resume schedule takes over.
+  Counted afresh for each turn the recorder begins (its resume prompt, a human's input).
+  Needs a unit and must be at least 1ms. Not read by the recorder's schedule: `ah agent
+record` declares it to the capture proxy of the command it records
+  (`AH_OVERLOAD_MAX_TURN_HOLD_MS`, `llm-api-proxy`'s `OverloadPolicy::max_turn_hold_ms`), and
+  only while the resume is on. Trusted scopes only
+  - **Sources**: Halt-Discovery.md §"One turn's hold is capped" (HD-AREQ7)
+
+**Subsystem Config Type**: `OverloadResumeSettings` (inside `AntiHaltingSettings`)
+
 ### 6g. Repository State Fetcher (ah-config-types, ah-repository-fetcher, ah-rest-server, ah-cli crates)
 
 **Primary Crate**: `ah-config-types` (`RepositoryFetcherConfig`, its `validate`, and
@@ -875,8 +923,10 @@ start` it turns only the consumer off (logged with the key). A multi-tenant serv
 parsing, bounds and the runner flags); the daemon reads the `host` keys in `ah-cli`
 (`daemon::supervision_settings`) and hands them to each runner it starts as `ah agent record`
 flags (`ah-tui` `RecordArgs`); `supervision.launch` is read by `ah-cli`
-(`supervised_cli_launch`). Spec: Configuration.md § "`[supervision]` Section",
-Agent-Session-Supervision.md §3.2 and §3.3 (operator decision 2026-11-26).
+(`supervised_cli_launch`); the four recovery keys are read by the daemon's supervisor, which
+hands them to no runner. Spec: Configuration.md § "`[supervision]` Section",
+Agent-Session-Supervision.md §3.2 and §3.3 (operator decision 2026-11-26), §4 and SS-19
+(operator decisions 2026-12-09).
 
 Configuration keys:
 
@@ -896,10 +946,25 @@ Configuration keys:
 - `supervision.report-spool-retention` (duration, default `7d`; scope `host`; no flag) - Age
   after which rehydration removes an undelivered spool of a terminal session (manager
   decision 2026-11-26, not yet seen by the operator)
+- `supervision.recovery-max-attempts` (integer, default `3`; scope `host`; no flag) - Automatic
+  recovery attempts in a row before recovery is blocked (Agent-Session-Supervision.md SS-19),
+  1 to 20 (bounds proposed by sup-recover; the operator approved the defaults on 2026-12-09)
+- `supervision.recovery-backoff-initial` (duration, default `5s`; scope `host`; no flag) - The
+  delay after the first failed recovery attempt, doubled after each further one with full
+  jitter (SS-19), 1 s to 5 min (bounds proposed by sup-recover; the operator approved the
+  defaults on 2026-12-09)
+- `supervision.recovery-backoff-max` (duration, default `5m`; scope `host`; no flag) - The cap on
+  the recovery backoff, and how long a recovered execution stays live before its attempt count
+  resets (SS-19), at least the initial delay and at most 1 h (bounds proposed by sup-recover;
+  the operator approved the defaults on 2026-12-09)
+- `supervision.reconcile-interval` (duration, default `30s`; scope `host`; no flag) - The
+  periodic supervisor pass (Agent-Session-Supervision.md §4), 5 s to 10 min
 
 Tests of the `host` keys: `runner_settings::tests` (defaults, each key, `ah config set` strings,
 bounds, the flag round trip) and `ah-cli` `daemon::supervision_settings::tests`. Not a key: the
-runner's `--execution-epoch`, the daemon-to-runner hand-off of the launch fence's epoch.
+runner's `--execution-epoch`, the daemon-to-runner hand-off of the launch fence's epoch. The
+four recovery keys have no reader or test yet (milestone M5a,
+Agent-Session-Supervision.milestones.org deliverable 8).
 
 ### Fleet Configuration
 

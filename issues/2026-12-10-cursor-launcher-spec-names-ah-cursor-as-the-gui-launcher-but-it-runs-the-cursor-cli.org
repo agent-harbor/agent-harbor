@@ -1,0 +1,46 @@
+#+TITLE: Cursor-Launcher.md names =ah cursor= as the GUI launcher, but =ah cursor= runs the Cursor CLI and the GUI path is =ah cursor-gui=; the spec still says RESEARCH
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a29
+  :area: specs/Cursor-Launcher.md; crates/ah-cli/src/lib.rs (Commands::Cursor, CursorGui); crates/ah-agents/src/cursor.rs (CursorGuiAgent)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-2, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - =#[command(name = "cursor", visible_alias = "cursor-cli")] Cursor(agent_launchers::CursorArgs)= (=crates/ah-cli/src/lib.rs:811@0abed1535a29=) maps to =AgentSoftware::CursorCli= (=crates/ah-cli/src/agent_launchers.rs:5957@0abed1535a29=). The GUI launcher is the separate =#[command(name = "cursor-gui")]= (=lib.rs:821=), =AgentSoftware::Cursor= (=agent_launchers.rs:5958=), implemented by =CursorGuiAgent= (=crates/ah-agents/src/cursor.rs:1555@0abed1535a29=). specs/CLI/direct-launchers.md and milestone CU6 already use =ah cursor-gui=.
+  - =CursorGuiAgent::deliver_prompt= submits with =gui_launcher::press_key("Return")= (=cursor.rs:1646@0abed1535a29=) only; no accessibility action on the composer element is attempted.
+
+  Severity: following the spec's founder flow (=ah branch create --exec -- ah
+  cursor "<prompt>"=) starts a headless CLI agent, not the GUI window the spec
+  describes.
+
+* Expected
+
+  =specs/Cursor-Launcher.md:3@0abed1535a29=: "Status: RESEARCH … Implementation is planned". Line 18 (Overview): "*GUI path* (the founder flow): =ah branch create --exec -- ah cursor \"<prompt>\"= opens a *fresh* Cursor window"; line 120: heading "GUI path (=ah cursor=)". OQ6 verdict (line 203): "Submit action should prefer the accessibility action (=AXPress= / =AXPerformAction=) on the verified composer element. Keystroke (=Enter= or =Cmd+Enter=) serves as a secondary fallback."
+  milestones/Cursor-Launcher.milestones.org CU6 ticks "Cursor-Launcher.md status + open questions reconciled", which the status line and the command name contradict.
+
+* Evidence
+
+  Found by reading code at 0abed1535a29; nothing was run. Re-checked unchanged
+  at 3ea0520f0533.
+
+  Read the clap definitions, the launcher mapping table and =CursorGuiAgent=. Not run. A doc check like =verify_docs_and_capability_registry_consistency= (=crates/ah-agents/tests/antigravity_discovery.rs=) extended to Cursor-Launcher.md would fail today on "GUI path (=ah cursor=)". Fix: update the spec (status, =ah cursor-gui=, the actual submit mechanism) or implement the OQ6 preference.
+
+* Related
+
+  specs/CLI/direct-launchers.md; milestones/Cursor-Launcher.milestones.org CU1, CU2, CU6. Composer read-back (spec step 5) and =--resume <chatId>= follow-ups are open deliverables of CU2/CU3 and are not part of this issue.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate this: it is documentation text the code has
+  moved past. It is confirmed by an independent reader re-checking the quotes
+  in * Observed against the cited code at the current tip, and closed by the
+  edit to the document.

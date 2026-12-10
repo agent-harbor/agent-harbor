@@ -1,0 +1,68 @@
+#+TITLE: AgentHarborFS-Core.md says FsConfig::for_workspace selects Eager materialization; it selects Lazy, as AgentHarborFS.md says
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/agentharborfs-core/src/config.rs= (=FsConfig::for_workspace=, =MaterializationMode= doc comment)
+  :spec: =specs/AgentHarborFS/AgentHarborFS-Core.md= (§ Configuration, =MaterializationMode::Eager=) vs =specs/AgentHarborFS/AgentHarborFS.md= (§ Overlay Materialization Modes; § Branch Isolation Guarantees)
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - =FsConfig::for_workspace= ("the constructor that all real entry points
+    ... should use") sets =materialization: MaterializationMode::Lazy=
+    (=crates/agentharborfs-core/src/config.rs:647-664@3ea0520f05=, line
+    660). Its doc comment says this is the spec default, citing
+    AgentHarborFS.md and Branch-Directory-Architecture.md (=:631-641=). The
+    test =for_workspace_defaults_to_lazy_materialization= pins it
+    (=:1436-1445=: "spec default is lazy").
+  - =MaterializationMode='s =#[default]= is =Lazy= (=config.rs:1052-1053=).
+  - The doc comment on =MaterializationMode::Eager= in the same file says
+    the opposite: "This is the user-facing default selected by
+    =FsConfig::for_workspace=." (=config.rs:1068-1071=).
+
+  Severity: the specs contradict each other on the default isolation strength of
+  a user workspace. The code follows one of them, and its own doc comment
+  follows the other.
+
+* Expected
+
+  The specs disagree:
+
+  - =specs/AgentHarborFS/AgentHarborFS-Core.md:362-367@3ea0520f05= (on
+    =Eager=): "*Best for*: End-user workstations ... this is the user-facing
+    default selected by =FsConfig::for_workspace=."
+  - =specs/AgentHarborFS/AgentHarborFS.md:130@3ea0520f05=: "Base layer
+    visibility (default lazy mode)". =:139=: the table row
+    "*Lazy* (default)". =:150=: Eager "is recommended for user machines".
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  - Code and AgentHarborFS.md agree, so Core.md is probably what needs
+    changing: drop the sentence or reword it to "recommended for end-user
+    workstations". Fix the =Eager= doc comment in =config.rs= the same way.
+    If the intent really is Eager for user machines (AgentHarborFS.md:150
+    recommends it), that is a product decision that also has to change the
+    test and the AgentHarborFS.md table.
+  - The REST snapshot service already opts into =Eager= explicitly
+    (=ah-rest-server/src/agentharborfs_snapshots.rs= =WorkspaceGraph::new=).
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =FsConfig::for_workspace("/w").overlay.materialization == MaterializationMode::Lazy=
+  (the existing test). A doc lint: =rg -n "default selected by .FsConfig::for_workspace"=
+  over =specs/= and =crates/agentharborfs-core/src/config.rs= should agree
+  with that test.

@@ -1,0 +1,71 @@
+#+TITLE: The balance model reuses Signal 1's time-share headroom threshold as a share of the cores
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-fleet-balance/src/compute.rs (=spare_sessions=), crates/ah-fleet-balance/src/config.rs (=BalanceConfig::min_headroom=)
+  :spec: specs/Fleet-Balance/Balance-Model.md § Compute supply C; specs/Fleet-Capacity.md § Signal 1; specs/Fleet-Balance/Fleet-Balance.md § Relationship to existing specs
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-fb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Balance-Model.md computes =spare_cpu = max(0, cores × (1 − min_headroom) −
+  busy_cores)= with =min_headroom= = =fleet.capacity.min-headroom=, which it
+  calls Signal 1's threshold: "it keeps mean use below the share of the cores
+  that Signal 1's headroom rule leaves free" (lines 116-120, 130-136). The code
+  follows it with that one value (=spare_sessions=; =BalanceConfig::min_headroom=,
+  "the share of the cores Signal 1's headroom rule leaves free").
+
+  Fleet-Capacity.md defines that key as a threshold on =cpu_headroom=, "The
+  share of the window during which the host's cores were *not* all saturated"
+  (line 80): an executor is =full= when =cpu_headroom= is under 0.30 (line 93;
+  key at line 240). That is a share of time, not of cores; Signal 1's rule
+  leaves no share of the cores free.
+
+  So one key means two things. A 64-core host averaging 46 busy cores and
+  never saturated has =cpu_headroom= near 1 (Signal 1: =room=) and no spare
+  session in the balance (=64 × 0.7 − 46 < 0=). Tuning =min-headroom= for
+  Signal 1's saturation rule rescales every executor's compute supply. This
+  also contradicts Fleet-Balance.md lines 521-523: the balance model "reads
+  those verdicts and does not redefine them".
+
+* Expected
+
+  The compute supply's CPU floor gets its own definition in core units (its
+  own key, or a stated derivation from Signal 1's measures), or Fleet-Capacity
+  defines =min-headroom= as a share of the cores. Either way one key has one
+  meaning.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - =specs/Fleet-Balance/Balance-Model.md=: lines 116-120, 130-136
+  - =specs/Fleet-Capacity.md=: line 80 (=cpu_headroom=), line 93 (=full=), line 240 (=fleet.capacity.min-headroom=)
+  - =specs/Fleet-Balance/Fleet-Balance.md=: lines 521-523
+  - =crates/ah-fleet-balance/src/compute.rs=: lines 150-167 (=spare_sessions=)
+  - =crates/ah-fleet-balance/src/config.rs=: lines 36-38 (=min_headroom=)
+
+* Related
+
+  None found (searched issues/ for min-headroom, min_headroom, headroom). No
+  Signal 1 measures exist yet (Fleet-Capacity.md lines 171-173; FM8 of
+  milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org), which is
+  the time to settle it.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A documentation check: after the fix, the value the compute supply's CPU
+  floor reads is defined in core units in exactly one spec, and
+  =fleet.capacity.min-headroom= keeps one meaning. Then a model test: with
+  =busy_cores= fixed, changing Signal 1's time-share threshold leaves =C=
+  unchanged (unless the spec ties them). Negative control: changing the core
+  floor changes =spare_sessions= as =compute.rs='s existing cases expect.

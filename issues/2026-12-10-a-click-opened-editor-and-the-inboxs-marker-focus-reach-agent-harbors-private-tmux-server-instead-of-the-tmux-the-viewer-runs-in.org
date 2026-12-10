@@ -1,0 +1,87 @@
+#+TITLE: A click-opened editor and the inbox's marker focus reach Agent Harbor's private tmux server, not the tmux server the viewer runs in
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726
+  :area: crates/ah-tui/src/agent_session_loop.rs (=dispatch_external_editor_open=), crates/ah-tui/src/external_focus.rs (=MarkerFocus::enclosing=)
+  :spec: =specs/Clickable-Identifiers.md= § Split routine; =specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md= § External focus commands
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-tmux, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  Both call sites build the tmux adapter with =ah_mux::multiplexer_by_name("tmux")=:
+  - =crates/ah-tui/src/agent_session_loop.rs:683@6f500b6726= (click-to-open editor:
+    =open_window= at :692, =split_beside_viewer= at :704);
+  - =crates/ah-tui/src/external_focus.rs:299-301@6f500b6726= (=MarkerFocus::enclosing=, the
+    "focus a local pane that carries the session's marker" step).
+
+  =multiplexer_by_name("tmux")= is =TmuxMultiplexer::new()= (=crates/ah-mux/src/lib.rs:229-231@6f500b6726=),
+  i.e. =TmuxMultiplexer::default()= (=crates/ah-mux/src/tmux.rs:754-762@6f500b6726=). Its socket is
+  =resolve_tmux_socket()=: =AH_TMUX_SOCKET=, else the private socket =agent-harbor=
+  (=tmux.rs:26,93-96@6f500b6726=), and its session is =ah=. It does not look at =$TMUX=.
+
+  So when the viewer runs in a pane of the user's own tmux server (the default socket, e.g. an
+  =ah claude= pane), the backend name is "tmux" (=select_backend= defers to the active external
+  multiplexer, =crates/ah-mux/src/lib.rs:470-496@6f500b6726=), but:
+  - =new-window= placement runs =ensure_session= and =new-window= on the private server, in a
+    detached session =ah= nobody is looking at;
+  - =split= placement takes the anchor from =$TMUX_PANE=
+    (=crates/ah-tui-multiplexer/src/view_placement.rs:140-142@6f500b6726=), a pane id of the user's
+    server, and runs =split-window -t <that id>= on the private server: it fails ("can't find pane")
+    or splits an unrelated private pane. The failure is only logged (=agent_session_loop.rs:706-708=);
+  - =MarkerFocus= searches =@ah_attach_session= markers only on the private server, while
+    =ah session attach= places and marks its pane on the user's server
+    (=crates/ah-cli/src/session_attach_placement.rs:146@6f500b6726=, =build_user_multiplexer=).
+
+  The workspace tools of the same viewer already do this right: =this_terminals_tool_target=
+  (=crates/ah-tui/src/workspace_tools.rs:486-495@6f500b6726=) uses =build_user_multiplexer=
+  (=crates/ah-tui-multiplexer/src/task_manager_init.rs:293-309@6f500b6726=), which targets the
+  server and session of the current client (=TmuxMultiplexer::for_current_client=).
+
+  Impact: Under the user's own tmux, a click on a file link opens the editor in a hidden server (or
+  fails, logged only), and Next cannot focus a pane that =ah session attach= placed.
+
+* Expected
+  =specs/Clickable-Identifiers.md:705-706@6f500b6726=: "The **anchor** is the pane of the viewer that
+  makes the first request (=$TMUX_PANE= and the equivalents for an outer multiplexer ...)", and
+  :749-751 names =dispatch_external_editor_open= as a consumer of the outer applier. The split must
+  happen in the server that owns that pane. =crates/ah-mux/src/lib.rs:473-475@6f500b6726=: "an
+  already-active external multiplexer ... when Agent Harbor already runs under one, always defer
+  to it".
+  =specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md:194@6f500b6726=: Navigation's first step
+  is to "focus a local pane that carries the session's marker".
+
+* Evidence
+  Nothing was run: the finding is inferred from reading the code and the specifications at
+  agent-harbor 6f500b6726. It was first read at 3ea0520f05; none of the files it cites changed
+  between the two commits, so its line numbers hold at 6f500b6726.
+  - =git show 6f500b6726:crates/ah-tui/src/agent_session_loop.rs | sed -n 672,710p=
+  - =git show 6f500b6726:crates/ah-tui/src/external_focus.rs | sed -n 295,315p=
+  - =sed -n 51,97p crates/ah-mux/src/tmux.rs=; =sed -n 754,762p crates/ah-mux/src/tmux.rs=
+  - =sed -n 293,309p crates/ah-tui-multiplexer/src/task_manager_init.rs=
+
+* Suggested direction
+  Build both adapters with =build_user_multiplexer= (or =TmuxMultiplexer::for_current_client=) as
+  =workspace_tools.rs= does.
+
+* Related
+  - =issues/2026-12-02-new-conversation-does-nothing-without-a-snapshot-moment-and-otherwise-launches-a-codex-task-in-agent-harbors-private-tmux.org=
+    (the same root, =TmuxMultiplexer::default()= instead of the user's server, at another call
+    site: the live recorder's New conversation)
+  - =specs/Terminal-Multiplexers/tmux.md= § Opening a Workspace Tool (same routine, correct server)
+  - =specs/Session-Viewer-Status-Bar.md:564= (names the private server, =agent-harbor= or =AH_TMUX_SOCKET=)
+
+* Confirmation
+  Not yet confirmed.
+
+  Start a tmux server on a private test socket standing in for the user's (=tmux -L user-test=), run
+  a session viewer in one of its panes with =AH_TMUX_SOCKET= unset (or set to another test socket),
+  and click a file link with =editor.placement= = new-window, then = split. Expected: a new window /
+  a split beside the viewer pane on =user-test=. Today: nothing on =user-test=; a window in session
+  =ah= on the other socket, or a logged "can't find pane". For focus: =ah session attach X= from a
+  =user-test= pane, then Next to X from another =user-test= pane: today it does not focus the marked
+  pane.

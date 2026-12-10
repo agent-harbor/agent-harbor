@@ -1,0 +1,70 @@
+#+TITLE: Cloud instance-identity enrollment issues an SVID for whatever tenant the signed document names, without binding it to an AH-provisioned VM
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: crates/ah-rest-server/src/handlers/executor_enrollment.rs, crates/ah-rest-server/src/enrollment/iid.rs
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :class: security
+  :END:
+
+* Observed
+
+  =handle_gcp_iid= (=executor_enrollment.rs:1786@3f2dea326c=),
+  =handle_azure_iid= (:1848), =handle_workload_identity= (:1916) and
+  =handle_aws_iid= (:1978) verify a signature, check freshness, spend a
+  single-use key derived from the document hash (=bind_jwt_proof= /
+  =bind_aws_proof=) and call =issue_svid_for(..., &doc.org_id, ...)=,
+  where =org_id= is the document's own =tenantId= field
+  (=enrollment/iid.rs:44-55=). Nothing in =ah-rest-server= references
+  =vm_lifecycle=, an owner nonce or =enrollment_already_consumed=.
+
+  The verifiers accept a simplified Ed25519 "structural" document, not
+  real AWS PKCS7 or Google/Azure JWTs, and their trusted-key tables are
+  empty in production (=EnrollmentService= builds them with =::new()=;
+  =add_trusted_key= is called only in tests), so every IID enrollment
+  fails today with =untrusted_signer=. Meanwhile
+  =crates/ah-cloud-bootstrap/src/launcher.rs:516-527= emits
+  =IidAws/IidGcp/IidAzure/IidOci= payloads for one-click launches that
+  cannot enroll.
+
+  Severity: medium (security, latent: opens when trusted keys are
+  loaded).
+
+* Expected
+
+  =specs/Executor-Enrollment.md= §3.7 "Binding the IID to the
+  AH-provisioned VM" (:1575-1606@3f2dea326c): the server "MUST therefore
+  additionally match the presented instance against the daemon's durable
+  =vm_lifecycle= row ... before issuing an SVID", refusing reuse with
+  =enrollment_already_consumed=; :1572 "The server validates against the
+  cloud's signing keys" is stated as current behaviour.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only. Audit item EE-1 of
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A test in =crates/ah-rest-server/tests= with a key added through
+  =add_trusted_key=: =POST /api/v1/executors/enroll= with
+  ={method: "iid_aws"}= and a signed document whose =tenantId= names an
+  org with no provisioned VM row. Assert that it is refused and no SVID
+  is issued. It fails today: the code issues an SVID scoped to that org.
+  Control: a document matching a =vm_lifecycle= row of that org enrolls
+  once, and a second document for the same instance is refused with
+  =enrollment_already_consumed=. Repeat for =iid_gcp=, =iid_azure= and
+  workload identity.

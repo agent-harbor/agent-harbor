@@ -19,7 +19,7 @@
 import { createEffect, createSignal, onCleanup, Show, type JSX } from 'solid-js';
 import { Portal } from 'solid-js/web';
 
-import { createCallVM } from '../../lib/voice/calls/call';
+import { createCallVM, type CallVM } from '../../lib/voice/calls/call';
 import type { AnsweredCallServices } from '../../lib/voice/calls/answered';
 import type { CallMedia } from '../../lib/voice/calls/media';
 import { createCallActivation } from '../../lib/voice/calls/activation';
@@ -45,6 +45,8 @@ export interface ActiveCallProps {
   panelPlace?: (() => HTMLElement | undefined) | undefined;
   /** Whether the panel is open (not collapsed into the bar), so it wants a place. */
   onPanelOpen?: ((open: boolean) => void) | undefined;
+  /** The call's ViewModel, shared with the shell's pages; `undefined` once it is gone. */
+  onCallVM?: ((vm: CallVM | undefined) => void) | undefined;
 }
 
 export function ActiveCall(props: ActiveCallProps): JSX.Element {
@@ -66,6 +68,8 @@ export function ActiveCall(props: ActiveCallProps): JSX.Element {
       releaseAnswerMicrophone();
     },
   });
+  props.onCallVM?.(vm);
+  onCleanup(() => props.onCallVM?.(undefined));
   // The call captures from the microphone the answer opened (asked once).
   const media = props.services.startMedia?.(
     answered.callId,

@@ -1,0 +1,35 @@
+#+TITLE: The draft save status reads "Unsaved" and "Save failed" where CARD-38 asks for "Draft" and "Not saved — Retry"
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/shared/src/components/task-feed/draft/SaveStatus.tsx= (=SaveStatus=)
+  :spec: =specs/Design-System/WebUI/instruction-card.md= CARD-38, § 2.6 States of the card
+  :severity: low -- copy
+  :END:
+
+* Observed
+
+  =getStatusConfig= returns ={ text: 'Unsaved', icon: '○' ...}= and
+  ={ text: 'Save failed', icon: '✗' ...}= (SaveStatus.tsx:35, 41-43@0abed1535a); Retry is a
+  separate link shown only when =onRetry= is passed.
+
+* Expected
+
+  specs/Design-System/WebUI/instruction-card.md:364-368@0abed1535a (CARD-38): "unsaved, saving, saved, error, each with a glyph and a word
+  ("Draft", "Saving…", "Saved", "Not saved — Retry"), ≥ 11 px (today 9 px), the error with
+  a retry action".
+
+* Evidence
+
+  Code reading; size (12 px) and glyphs are fine.
+
+* Reproduction / test idea
+
+  Story play on =components-taskfeed-draft-savestatus--unsaved= / =--save-error=: assert text.
+
+* Related
+
+  —

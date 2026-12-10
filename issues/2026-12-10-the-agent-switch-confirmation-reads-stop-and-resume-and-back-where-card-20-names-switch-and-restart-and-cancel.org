@@ -1,0 +1,35 @@
+#+TITLE: The agent-switch confirmation's buttons read "Stop and resume under X" and "Back" where CARD-20 names "Switch and restart" and Cancel
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/components/task-details/ModelSwitchDialog.tsx= (=ModelSwitchDialog=)
+  :spec: =specs/Design-System/WebUI/instruction-card.md= CARD-20, § 2.4 The popups and the model dialog
+  :severity: low -- copy
+  :END:
+
+* Observed
+
+  On the confirm step the secondary reads ={vm.step() === 'confirm' ? 'Back' : 'Cancel'}=
+  (webui/app/src/components/task-details/ModelSwitchDialog.tsx:196@0abed1535a) and the primary =`Stop and resume under ${vm.chosenAgent()?.name ?? 'it'}`=
+  (webui/app/src/components/task-details/ModelSwitchDialog.tsx:210@0abed1535a).
+
+* Expected
+
+  specs/Design-System/WebUI/instruction-card.md:225-227@0abed1535a (CARD-20): "The agent-switch confirmation states that the session
+  stops and resumes and that tool-history fidelity may be lost, in plain prose ≤ 75 ch,
+  with a primary "Switch and restart" and Cancel."
+
+* Evidence
+
+  Code reading. Either the spec adopts the code's labels or the code adopts the spec's.
+
+* Reproduction / test idea
+
+  Story =pages-taskdetails--model-dialog-agent-switch= play: assert button names.
+
+* Related
+
+  —

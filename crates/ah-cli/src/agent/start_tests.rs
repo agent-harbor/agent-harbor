@@ -2815,13 +2815,14 @@ fn request_capture_env_zero_disables_default_capture() {
     );
 }
 
-/// A launch that points the agent at an endpoint of its own keeps it: the
-/// default does not wrap it, because capture routes only production hosts
-/// and Claude's wrapper would replace `ANTHROPIC_BASE_URL`. Requiring
-/// capture still wraps it, which hermetic tests rely on.
+/// A launch that points the agent at an endpoint of its own is captured by
+/// default, and its traffic goes to that endpoint (HL24,
+/// specs/LLM-Request-Capture.md § "When capture runs"); a launch given an
+/// Agent Harbor proxy (`--llm-api-proxy-url`) is not wrapped, since that proxy
+/// captures itself, and requiring capture does not change either.
 #[test]
 #[serial_test::serial(env)]
-fn request_capture_default_keeps_a_launch_with_its_own_endpoint() {
+fn request_capture_default_wraps_a_launch_with_its_own_endpoint() {
     let _env = crate::test_env::EnvSnapshot::take();
     let _log = create_test_log("request-capture-default-own-endpoint");
     let _env = clear_request_capture_env();
@@ -2829,20 +2830,16 @@ fn request_capture_default_keeps_a_launch_with_its_own_endpoint() {
     let llm_api = capture_test_args("claude", &["--llm-api", "http://127.0.0.1:18081"]);
     let proxy_url = capture_test_args("claude", &["--llm-api-proxy-url", "http://127.0.0.1:18082"]);
     let plain = capture_test_args("claude", &[]);
-    assert!(!llm_api.request_capture_should_wrap_agent(AgentSoftware::Claude));
+    assert!(llm_api.request_capture_should_wrap_agent(AgentSoftware::Claude));
     assert!(!proxy_url.request_capture_should_wrap_agent(AgentSoftware::Claude));
     {
         let _base = EnvVarGuard::set("ANTHROPIC_BASE_URL", "http://127.0.0.1:18083");
-        assert!(!plain.request_capture_should_wrap_agent(AgentSoftware::Claude));
-        // Another agent's base-URL variable is not this agent's endpoint.
-        assert!(
-            capture_test_args("codex", &[]).request_capture_should_wrap_agent(AgentSoftware::Codex)
-        );
+        assert!(plain.request_capture_should_wrap_agent(AgentSoftware::Claude));
     }
 
     let _required = EnvVarGuard::set("AH_REQUEST_CAPTURE", "1");
     assert!(llm_api.request_capture_should_wrap_agent(AgentSoftware::Claude));
-    assert!(proxy_url.request_capture_should_wrap_agent(AgentSoftware::Claude));
+    assert!(!proxy_url.request_capture_should_wrap_agent(AgentSoftware::Claude));
 }
 
 #[test]
@@ -4250,6 +4247,34 @@ fn sandbox_environment_keeps_the_developers_tool_cache_locations() {
         Some("/home/dev/.cache/ah/cargo-target/0123"),
         "FSS-AREQ-WARM5: the launcher's build-output location is preserved unchanged"
     );
+}
+
+/// HD-AREQ7: the recorder's cap on one turn's total overload hold reaches
+/// the capture proxy inside the Linux sandbox, beside its declaration that
+/// it reads the overload notices.
+#[cfg(target_os = "linux")]
+#[test]
+#[serial_test::parallel(env)]
+fn sandbox_environment_keeps_the_recorders_overload_declarations() {
+    let parent = [
+        (
+            ah_domain_types::overload_timing::OVERLOAD_MAX_TURN_HOLD_ENV,
+            "3600000",
+        ),
+        ("AH_NOTIFICATION_OVERLOAD_HOLD", "/run/notify/events.sock"),
+    ]
+    .map(|(key, value)| (key.to_string(), value.to_string()));
+    let environment: HashMap<String, String> =
+        build_sandbox_process_environment(parent, std::iter::empty())
+            .into_iter()
+            .collect();
+    assert_eq!(
+        environment
+            .get(ah_domain_types::overload_timing::OVERLOAD_MAX_TURN_HOLD_ENV)
+            .map(String::as_str),
+        Some("3600000")
+    );
+    assert!(environment.contains_key("AH_NOTIFICATION_OVERLOAD_HOLD"));
 }
 
 /// Exercise launch resolution, not just the native-policy helper.
@@ -8539,6 +8564,7 @@ async fn test_mcp_config_tilde_expansion() {
         prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        launch_prompt_recorder: None,
         notification_section_follow_up: None,
         adopted_session_row: None,
         launch_stop_signals: None,
@@ -8697,6 +8723,7 @@ async fn test_mcp_config_absolute_path() {
         prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        launch_prompt_recorder: None,
         notification_section_follow_up: None,
         adopted_session_row: None,
         launch_stop_signals: None,
@@ -12550,6 +12577,7 @@ fn vm_orch_test_args(
         prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        launch_prompt_recorder: None,
         notification_section_follow_up: None,
         adopted_session_row: None,
         launch_stop_signals: None,
@@ -20031,6 +20059,112 @@ async fn the_seeded_launch_never_chooses_a_disabled_account() {
     );
 }
 
+/// SAC-M8 (operator decision, 2026-12-09; Commands.md "A command as the
+/// launch prompt"): a headless launch whose prompt names a delivered command
+/// reports it `partial` exactly when the first turn the launch composes
+/// carries the session preamble in front of the line. Claude Code has a
+/// system-prompt channel, so its headless turn is the line alone and the
+/// command stays `delivered`; Codex and Gemini CLI have none, so the
+/// preamble precedes the line and the command is `partial`. The compositions
+/// are the launch's own (`build_agent_config`), not restated.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn a_headless_command_prompt_is_partial_only_behind_the_preamble() {
+    use ah_agents::agent_config::report::{LaunchReport, ReportLine, ReportResult};
+    let _env = crate::test_env::EnvSnapshot::take();
+    let _profile = crate::test_env::TestUserProfile::enter();
+    use super::super::account_resolution::ResolvedCredentials;
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+    const TYPED: &str = "/review src/lib.rs";
+    for (agent, name, expected) in [
+        (AgentSoftware::Claude, "claude", ReportResult::Delivered),
+        (AgentSoftware::Codex, "codex", ReportResult::Partial),
+        (AgentSoftware::Gemini, "gemini", ReportResult::Partial),
+    ] {
+        let args = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            name,
+            "--prompt",
+            TYPED,
+            "--non-interactive",
+        ])
+        .args;
+        assert!(args.launch_is_one_shot(agent), "{name}: headless");
+        let config = args
+            .build_agent_config(agent, &ResolvedCredentials::EnvironmentFallback)
+            .await
+            .unwrap();
+        let mut report = LaunchReport::new(name, None);
+        report.push(ReportLine {
+            key: "agent-config.commands.review".into(),
+            kind: "command".into(),
+            name: "review".into(),
+            result: ReportResult::Delivered,
+            detail: "written".into(),
+            native_name: Some("/review".into()),
+            layer: "user layer".into(),
+            required: false,
+        });
+        crate::agent_config_launch::report_headless_command_prompt(
+            &mut report,
+            TYPED,
+            config.prompt.as_deref(),
+            false,
+        );
+        assert_eq!(
+            report.lines[0].result, expected,
+            "{name}: first turn {:?}",
+            config.prompt
+        );
+    }
+}
+
+/// SAC-M8 (operator decision, 2026-12-09; `specs/Configuration.md` § "The
+/// launch prompt of an `assembly` launch"): the launch that handed the
+/// recorder its prompt tells it when the agent starts, with the token the
+/// recorder handed it, so the prompt's hold starts then. A launch that handed
+/// over nothing sends nothing.
+#[tokio::test]
+async fn the_recorder_holding_the_launch_prompt_learns_when_the_agent_starts() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let socket = tmp.path().join("recorder.sock");
+    let (server, mut commands) = ah_recorder::ipc::IpcServer::start(
+        ah_recorder::ipc::IpcServerConfig {
+            socket_path: socket.clone(),
+            daemon_spawner: None,
+        },
+        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+    )
+    .await
+    .expect("start the recorder's IPC server");
+    let recorder = tokio::spawn(async move {
+        let mut tokens = Vec::new();
+        while let Some(command) = commands.recv().await {
+            match command {
+                ah_recorder::ipc::IpcCommand::LaunchPromptAgentStarted { token, response_tx } => {
+                    tokens.push(token);
+                    let _ = response_tx.send(ah_recorder::ipc::Response::success(0, 0, 0));
+                }
+                ah_recorder::ipc::IpcCommand::Shutdown => break,
+                other => panic!("unexpected request {other:?}"),
+            }
+        }
+        tokens
+    });
+    report_agent_start_to_recorder(None).await;
+    report_agent_start_to_recorder(Some(&(socket.clone(), "token-1".to_string()))).await;
+    server.shutdown().await;
+    assert_eq!(
+        recorder.await.expect("recorder task"),
+        vec!["token-1".to_string()]
+    );
+}
+
 /// SAC-M8 (`specs/Configuration.md` § "The launch prompt of an `assembly`
 /// launch"): which launches have their prompt typed as a user message of its
 /// own after the session preamble's turn.
@@ -20161,17 +20295,23 @@ async fn a_launch_prompt_is_typed_only_where_the_recorder_sees_the_first_turn_en
         launch_prompt_turn_signal(AgentSoftware::Amp, Some("0.0.1794369644"), true).is_err(),
         "no contract for Amp"
     );
-    // Grok Build's turn signal is its installed hooks, verified up to 1.0.52.
-    // The installed 1.0.77, whose first turn end the recorder did not see
-    // when measured in SAC-M8, must keep the prompt behind the preamble: a
-    // prompt handed to a recorder that never sees the turn end is not typed.
+    // Grok Build's turn signal is its installed hooks, verified from 1.0.40
+    // to the installed 1.0.77 (measured in SAC-M8: the recorder saw its first
+    // turn end through them and typed the prompt as a turn of its own); a
+    // later release is not verified, so it keeps the prompt behind the
+    // preamble.
     assert_eq!(
         launch_prompt_turn_signal(AgentSoftware::Grok, Some("1.0.52"), true),
         Ok(TuiTurnSignal::Install(TurnHookFormat::Grok))
     );
+    assert_eq!(
+        launch_prompt_turn_signal(AgentSoftware::Grok, Some("1.0.77"), true),
+        Ok(TuiTurnSignal::Install(TurnHookFormat::Grok)),
+        "Grok Build 1.0.77, the highest verified version"
+    );
     assert!(
-        launch_prompt_turn_signal(AgentSoftware::Grok, Some("1.0.77"), true).is_err(),
-        "Grok Build 1.0.77 is outside its verified range"
+        launch_prompt_turn_signal(AgentSoftware::Grok, Some("1.0.78"), true).is_err(),
+        "a Grok Build release after the verified range"
     );
 
     // Only a turn that ends with the prompt, on a line of its own, behind

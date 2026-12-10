@@ -1,0 +1,61 @@
+#+TITLE: The WebUI names its capacity rows "Show the details of Ready work" where the summary specifies "Show the backlog details", so the two presentations speak differently
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: webui/app/src/components/fleet-pulse/FleetDialog.tsx (=Capacities=), crates/ah-background/src/fleet_popup/view_model.rs (=capacity_rows=)
+  :spec: specs/Fleet-Balance/Fleet-Summary.md § Accessibility
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-fb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The WebUI dialog's capacity row button is named
+  "${CAPACITY_NAME[f]}: … . Show the details of ${CAPACITY_NAME[f]}", for
+  example "Ready work: 6 sessions, the bottleneck. Show the details of
+  Ready work".
+
+  The tray names the same row "Ready work: 6 sessions, the bottleneck. Show
+  the backlog details". It uses the factor's wire name: "operator",
+  "inference", "compute", "backlog". Its STL-M12 test asserts that form.
+  A screen-reader user hears two different names for one row in the two
+  presentations.
+
+* Expected
+
+  Accessibility (lines 1965-1966): "each capacity row is a button named
+  'Ready work: 6 sessions, the bottleneck. Show the backlog details'".
+
+  That example uses the technical factor name. Words (lines 1856-1863)
+  makes You, Inference, Machines and Ready work the capacity words
+  "everywhere in the dialog". So the spec should pick one form, and both
+  presentations should use it (line 285: "two presentations of one
+  snapshot never disagree").
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - =specs/Fleet-Balance/Fleet-Summary.md=: lines 1965-1966, 1856-1863
+  - =webui/app/src/components/fleet-pulse/FleetDialog.tsx=: line 1957 (=aria-label=)
+  - =crates/ah-background/src/fleet_popup/view_model.rs=: lines 1123-1129
+  - =crates/ah-background/tests/stl_m12_fleet_popup.rs=: lines 265-272 (the tray's expected names)
+
+* Related
+
+  None found (searched issues/ for "Show the backlog details", "accessible
+  name"; audit-claim check on =FleetDialog.tsx=).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A FleetDialog component test asserting the Ready work row's accessible
+  name equals the tray's (the =calm= scenario's "Ready work: 7 sessions, the
+  bottleneck. Show the backlog details", or the amended form). It fails
+  today. Negative control: the visible label stays "Ready work".

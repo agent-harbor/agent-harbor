@@ -1,0 +1,91 @@
+#+TITLE: After an account merge, policies, default-accounts and affinity naming the old name do not resolve through the alias
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f0
+  :area: crates/ah-credentials/src/routing.rs (ConfiguredAccount::matches_token, from_account); crates/ah-cli/src/agent/account_resolution.rs (config default account); crates/llm-api-proxy/src/remote/selection.rs (default and affinity hints); crates/ah-credentials/src/vault_account/view.rs (carry_vault_aliases)
+  :spec: specs/Vault-Account-Credentials.md § Account identity (Q82 rule 5); specs/Vault-Account-Credentials-Operations.md § Selection and limits per account (Q86)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =ah credentials merge OLD --into TARGET= tombstones =OLD= with =merged_into= and adds
+  =OLD= to =TARGET='s aliases. On a device that holds no credential of =OLD=, the view
+  removes =OLD='s metadata entry and adds the alias to =TARGET=
+  (=crates/ah-credentials/src/vault_account/view.rs:459-465@3ea0520f0= and
+  =carry_vault_aliases=, =view.rs:598=). On a device that holds one, =OLD='s entry stays,
+  with =merged_into= set (=view.rs:471=).
+
+  The code that applies selection configuration compares the account's own name and
+  never its aliases:
+  - =ConfiguredAccount= has no alias field, and =from_account= copies only agent and name.
+    =matches_token= is =token == self.name= or =<agent>:<name>=
+    (=crates/ah-credentials/src/routing.rs:144@3ea0520f0=). Every =allowed-accounts=,
+    =preferred-accounts= and repository-policy check goes through it
+    (=crates/ah-credentials/src/config.rs:881=, =:889=, =:1136=, =:1147=, =:1369=;
+    =remote_policy.rs:83=; =account_policy.rs:172=).
+  - The CLI's =default-accounts= step looks the name up with
+    =find_account_by_name_and_agent= (=crates/ah-cli/src/agent/account_resolution.rs:459@3ea0520f0=),
+    which matches the name only (=crates/ah-credentials/src/types.rs:702=). The
+    alias-aware =find_account= is not used there.
+  - The proxy compares =default_account=, =session_affinity=,
+    =native_session_affinity= and =associated_account= with =account.name=
+    (=crates/llm-api-proxy/src/remote/selection.rs:1717= and =:1738-1752@3ea0520f0=).
+
+  Inferred effects after a merge, on a device without =OLD='s credential:
+  =default-accounts.codex = "OLD"= is not found and is skipped with a warning;
+  =preferred-accounts = ["OLD"]= ranks nothing; =allowed-accounts = ["codex:OLD"]=
+  permits no account, so that repository's sessions get no permitted account. On a holder
+  device the reverse holds: a policy naming =TARGET= does not cover the =OLD= entry
+  that still launches there. A denial policy naming the old name fails open after a
+  merge: =denial_for= (=crates/ah-credentials/src/account_policy.rs:172@3ea0520f0=) also
+  matches with =matches_token=, so a denial of =OLD= excludes nothing and =TARGET= is
+  admitted.
+
+* Expected
+
+  =specs/Vault-Account-Credentials.md:424-427@3ea0520f0= (Q82 rule 5, the merge):
+  "Policies, `default-accounts` and affinity records naming the old name resolve through
+  the alias, and the account-limits rows of the old id are read as the target's".
+
+  =specs/Vault-Account-Credentials-Operations.md:176-179@3ea0520f0=: "**Selection
+  configuration** (`default-accounts`, the policy's `preferred-accounts`,
+  `allowed-accounts`) names accounts, as today; it applies to all of an account's
+  credentials and through the alias of a merged account (Q82 rule 5)."
+
+  The account-limits half of the rule is implemented: =AccountNames= in
+  =crates/ah-cli/src/credentials/custodian_sync.rs:100-135@3ea0520f0= maps an alias and
+  an old name to the target's rows.
+
+* Evidence
+
+  Found by reading code at 3ea0520f0; nothing was run.
+
+  - Searches: =rg -n 'alias' crates/llm-api-proxy/src/remote/selection.rs= (only enum
+    serde aliases); =rg -n 'has_alias|aliases' crates/ah-credentials/src/selection.rs
+    crates/ah-credentials/src/account_policy.rs crates/ah-credentials/src/routing.rs= (no
+    hits); =rg -n 'matches_token\(' --type rust crates= (all callers listed above);
+    =rg -n 'default_account_for_agent' --type rust crates= (two consumers, both by name).
+  - No implementation note in either spec says the alias rule is left out.
+  - Inferred from the code, not measured.
+
+* Related
+
+  - specs/Vault-Account-Credentials.md implementation note 5 of phase 2 (the absorbed entry stays on a holder)
+  - specs/Credentials-Management.md § Declarative routing rules (the token grammar)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: in =crates/ah-cli/tests/vault_account_credentials_e2e.rs= (the merge test
+  =merge_joins_two_accounts_of_one_identity_and_refuses_two_identities= already builds
+  the merge), set =default-accounts.codex= to the absorbed name on the device that holds
+  neither credential, run =ah credentials resolve --agent codex= (or the launch's
+  account resolution) and assert that it resolves to the target. Add a unit test that
+  =ConfiguredAccount= built from an account with alias =old= matches the token =old=.

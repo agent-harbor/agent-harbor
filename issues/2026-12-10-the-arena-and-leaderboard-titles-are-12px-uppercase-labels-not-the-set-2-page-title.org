@@ -1,0 +1,42 @@
+#+TITLE: The Arena and Leaderboard page titles are 12 px uppercase secondary-text labels, not the SET-2 page title
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/pages/arena/ArenaPageView.tsx= (=ArenaPageView=), =webui/app/src/pages/leaderboard/LeaderboardPageView.tsx= (=LeaderboardPageView=)
+  :spec: =specs/Design-System/WebUI/arena-leaderboard.md= ARENA-1, ARENA-20, ARENA-60, § 2.1–2.2
+  :severity: medium -- visible deviation from numbered requirements; the pages do not match the secondary-page family
+  :END:
+
+* Observed
+
+  Both pages render the title as
+
+  #+begin_src tsx
+  <h2 class="pt-4 pb-2 text-xs font-semibold uppercase tracking-wide text-secondary">Arena</h2>
+  #+end_src
+
+  (webui/app/src/pages/arena/ArenaPageView.tsx:140-142@0abed1535a, =ArenaPageView=;
+  webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:69-71@0abed1535a, =LeaderboardPageView=): 12 px, uppercase,
+  =--text-secondary=, an =h2= with no =h1= on the page.
+
+* Expected
+
+  specs/Design-System/WebUI/arena-leaderboard.md:60-61@0abed1535a (ARENA-1): "Page title "Arena" (SET-2 size, shared
+  with the other secondary pages)"; ARENA-20 (line 119) the same for "Leaderboard"; ARENA-60 (line 209) "Page title per
+  SET-2". specs/Design-System/WebUI/settings.md:63-64@0abed1535a (SET-2): "One `h1`/`h2` page title (20–24 px, 600–700,
+  `--text-heading`)".
+
+* Evidence
+
+  Read of both Views. Inferred from code reading.
+
+* Reproduction / test idea
+
+  Parity/vitest: the page's heading "Arena"/"Leaderboard" has a 20–24 px class (=text-xl=/=text-2xl=), =text-heading=, no =uppercase=.
+
+* Related
+
+  ARENA-53 (header ≤ 104 px).

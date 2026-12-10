@@ -1,0 +1,134 @@
+#+TITLE: ah agent issue new must push every filing to a hard-coded latest branch, which a default sandboxed session cannot do
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 85225edc19
+  :area: specs/Agentic-Issue-Tracking.md, ah-lib/guides/Configuring-Issue-Filing.md
+  :spec: specs/Agentic-Issue-Tracking.md § "Repository Policy", § "The four states", § "Keys and their layers"
+  :kind: gap
+  :severity: medium
+  :source: review-ah-p6, spec deep review of planned specs, 2026-12-10
+  :END:
+
+* Observed
+
+  Inferred from reading; nothing was run. =ah agent issue new= is planned and
+  not implemented.
+
+  Agentic-Issue-Tracking.md § "Repository Policy" makes the push part of
+  filing: "**A filing is not complete at the write.** The command writes the
+  file and pushes it to the tracker repository's =latest= branch." It adds:
+  "a push from inside a CoW branch reaches the real remote — which is
+  correct". The spec never mentions the sandbox. Three problems follow.
+
+  1. *A default session cannot push.*
+     - =crates/ah-cli/src/session_fork.rs= documents the sandbox as "the
+       default for =ah claude=, =ah codex= and =ah review=".
+     - The open issue
+       =2026-10-29-a-sandboxed-session-cannot-push-or-fetch-its-branch-…=
+       records that a default-sandboxed session's =git push= fails with
+       =CONNECT tunnel failed, response 502=, and that no spec says how a
+       session publishes its work.
+     - ah-lib/guides/Configuring-Issue-Filing.md recommends the =files=
+       backend because "It works in a sandbox with egress denied". Under the
+       spec's own rule, the filing never completes there.
+
+  2. *The outcome of a failed push is ambiguous.* § "The four states" has
+     "configured" ("its backend is reachable") and "configured but
+     unreachable" (remedy "**Fix the credential**"). The spec treats =files=
+     as the backend that is never unreachable, and a missing route out of the
+     sandbox is not a credential problem. The plan supplies a third reading,
+     "leaves the command reporting the record as unpublished rather than
+     exiting zero", a fifth outcome the spec does not name. The plan also
+     starts the investigating fork only after the record is "filed (M4) and
+     published (M5)", so what happens to the fork after an unpublished filing
+     is undefined.
+
+  3. *The branch is hard-coded.* No key names the branch (§ "Keys and their
+     layers"). ah-lib/guides/Recording-Issues.md says "An issue is recorded
+     when it is on the mainline branch". The spec's own example tracker is
+     =repo = "."=, which the guide calls "perfectly workable". In that setup
+     the command pushes to a =latest= branch of the code repository that is
+     not its mainline. In this repository the mainline is =agents= (AGENTS.md
+     § "Landing on =agents="), and in queue mode a direct push to it is
+     refused.
+
+* Expected
+
+  Agentic-Issue-Tracking.md § "Repository Policy": a filing that only wrote
+  the working tree leaves the record "invisible to every other agent".
+  Recording-Issues.md: recorded means "on the mainline branch".
+
+  Not specified. Proposed:
+  - Say how a session publishes a filing: a host-mediated publication, or a
+    route out of the sandbox.
+  - Name the outcome when publication fails ("written, not published") and
+    its remedy in § "The four states", and say whether the fork still runs.
+  - Add a per-tracker branch key that defaults to the tracker repository's
+    mainline.
+  - Correct the guide's sandbox claim, or make it true.
+
+* Evidence
+
+  Read at agent-harbor agents 85225edc19:
+  - specs/Agentic-Issue-Tracking.md:188-193 (=repo = "."=), :223-235 (no branch
+    key), :306-309 (separate repositories, each with =latest=), :328-331 (the
+    push to =latest=), :339-340 (push from a CoW branch), :604, :607 (states),
+    :659-663 (the unreachable state lists hosted backends only).
+  - =rg -n -i sandbox specs/Agentic-Issue-Tracking.md=: one unrelated hit
+    (:269).
+  - crates/ah-cli/src/session_fork.rs:21 (the sandbox is the default).
+  - issues/2026-10-29-a-sandboxed-session-cannot-push-or-fetch-its-branch-because-git-egress-has-no-sanctioned-route.org:
+    status =open=; the push failure at :97-99.
+  - ah-lib/guides/Configuring-Issue-Filing.md:61-62 (sandbox claim), :88-89
+    ("perfectly workable").
+  - ah-lib/guides/Recording-Issues.md:33-34 (mainline).
+  - milestones/2026-10-07-agentic-issue-tracking.milestones.org:1058-1059
+    ("unpublished"), :1086-1088 (fork after "filed … and published"),
+    :287-293 (tests use a local bare remote).
+  - AGENTS.md:165, :244-245 (=agents= is the landing branch; a direct push is
+    refused in queue mode).
+
+  An independent reader re-read the citations at 85225edc19 and upheld
+  the finding. It corrected the citations (the push failure is at :97-99 of
+  the 2026-10-29 issue, not :24). It changed "unclassified" to "ambiguously
+  classified". It noted that the sandbox default also covers =ah task= with
+  no profile (specs/CLI/task.md:408-409, specs/CLI/sandbox.md:188-190).
+
+* Related
+
+  - issues/2026-10-29-a-sandboxed-session-cannot-push-or-fetch-its-branch-because-git-egress-has-no-sanctioned-route.org
+    (the substrate cause; it does not mention this spec).
+  - milestones/2026-10-07-agentic-issue-tracking.milestones.org (M4, M5, M6).
+
+* Confirmation
+
+  Not yet confirmed. Once M5 exists, a test in agent-harbor's ah-cli
+  integration tests can drive it. Configure a =files= tracker whose =repo=
+  has a reachable bare remote, and run
+  =ah agent issue new --title t --area crates/x= inside the default sandbox
+  profile.
+
+  - Claim 1: the filing is published from the default sandbox. Assert that
+    the remote has the new commit and that the command reports the filing
+    complete. Today the push is expected to fail with
+    =CONNECT tunnel failed, response 502=.
+  - Claim 2: the outcome is defined. Assert that the exit code and message
+    match one documented state. Today the spec names none.
+  - Claim 3: the branch. With =repo = "."= and a mainline named =agents=,
+    assert that the record lands on =agents=, not on a new =latest= branch.
+    This claim waits on the decision below.
+  - Negative control: the same command run outside the sandbox completes and
+    the remote has the commit.
+
+* Decision needed
+
+  When the tracker repository is the code repository (=repo = "."=), which
+  branch does a filing push to: the spec's =latest=
+  (Agentic-Issue-Tracking.md:328-329), the mainline (Recording-Issues.md:33),
+  or a per-tracker branch key defaulting to the mainline? Both lines are at
+  85225edc19. The spec outranks the guide, so as written =latest= governs,
+  though nothing reads that branch in this repository. Claim 3's test waits
+  on this answer; Claims 1-2 do not.

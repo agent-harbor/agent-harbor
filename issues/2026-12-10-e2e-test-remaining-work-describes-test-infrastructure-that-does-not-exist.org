@@ -1,0 +1,52 @@
+#+TITLE: E2E-Test-Remaining-Work reports test infrastructure as done that does not exist
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: specs/E2E-Test-Remaining-Work.md, webui/e2e-tests
+  :kind: stale
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =specs/E2E-Test-Remaining-Work.md:15-17@3f2dea326c= marks "Created
+  global-setup.ts", "Created default_test_data.yaml" and "Updated
+  playwright.config.ts to use global setup" done; none exists
+  (=webui/e2e-tests/playwright.config.ts= has no =globalSetup=; the suite
+  seeds through the mock control API and =MockServerClient=). It proposes
+  =POST /api/v1/__test__/state= (only in this file) and cites commits that
+  are not in the repository's history. Its arithmetic at :146-148 sums to
+  102%.
+
+  Severity: low (a dated report presented as current).
+
+* Expected
+
+  Specs describe target reality
+  (=ah-lib/guides/Spec-Driven-Development.md=): update the file, or move
+  it out of =specs/= as a dated report.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only. Audit item E2E-4 of
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  - =milestones/2026-11-25-Spec-Review-Campaign.data/clusters/clusters-agent-harbor.md= (:836, :1069) calls it a "dated report".
+  - =issues/2026-12-10-e2e-test-migration-report-contradicts-itself-and-its-companion-report.org= (E2E-5).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate this: it is documentation text the code has
+  moved past. It is confirmed by an independent reader re-checking the quotes
+  in * Observed against the cited code at the current tip, and closed by the
+  edit to the document.

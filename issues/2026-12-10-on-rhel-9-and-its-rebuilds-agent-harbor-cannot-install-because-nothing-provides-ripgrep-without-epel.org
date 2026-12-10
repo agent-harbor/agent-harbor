@@ -1,0 +1,57 @@
+#+TITLE: On RHEL 9 and its rebuilds, agent-harbor cannot install because nothing provides ripgrep without EPEL
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: v0.6.19 on yum.agent-harbor.com (release run 48330124163); the install-script distro test (=tests/install-script-distro-test/distro-test.sh run all=, agents @ 4094ffc7c8c9's bundle) on nixos-ci-bare-001, 2026-12-10
+  :area: =packaging/nfpm/agent-harbor-ai-tools.yaml= (=depends=); =install/install-native.sh= (=install_dnf()=, =install_yum()=); [[file:../specs/Packaging.md][Packaging.md]] § Install Script
+  :kind: defect
+  :severity: high
+  :END:
+
+* Observed
+
+  On =rockylinux:9=, =almalinux:9= and =quay.io/centos/centos:stream9=, the
+  install script adds the YUM repository and imports its key. Then
+  =dnf install -y agent-harbor tmux= fails during dependency resolution:
+
+  #+begin_example
+  Problem: package agent-harbor-0.6.19-1.x86_64 from agent-harbor requires agent-harbor-ai-tools = 0.6.19-1, but none of the providers can be installed
+    - nothing provides ripgrep needed by agent-harbor-ai-tools-0.6.19-1.x86_64 from agent-harbor
+  #+end_example
+
+  =agent-harbor-ai-tools= has hard-depended on =ripgrep= since f0d320a0522
+  (2026-06-19, for the packaged Codex CLI, which shells out to =rg=).
+  RHEL 9 and its rebuilds ship =ripgrep= only in EPEL, not in BaseOS or
+  AppStream. Neither the installer nor Packaging.md mentions EPEL. Fedora
+  ships =ripgrep= in its own repositories; there the install fails later,
+  on the separate unsigned-RPM issue
+  (=2026-11-19-the-installers-dnf-and-yum-path-requires-package-signatures-that-the-published-rpms-do-not-carry.org=).
+
+  The distro test's rows for these three distributions expect =installed=,
+  so all three fail.
+
+* Expected
+
+  The install script's native path works on every listed distribution
+  ([[file:../specs/Packaging.md][Packaging.md]] § Install Script, IS-M3),
+  and the listed distributions include Rocky Linux, AlmaLinux and CentOS
+  Stream 9.
+
+* Options
+
+  1. On the RHEL family, the installer enables EPEL (=dnf install
+     epel-release=, plus CRB where EPEL needs it) before it installs, and
+     says so in its plan. This changes the user's system beyond our own
+     repository, so the spec has to name it.
+  2. Make =ripgrep= a weak dependency (=recommends=) of
+     =agent-harbor-ai-tools=, and have the Codex launcher report a missing
+     =rg= clearly.
+  3. Ship =rg= inside =agent-harbor-ai-tools= (a static ripgrep, like the
+     other staged payloads), so the package depends only on base
+     repositories.
+
+  Option 3 keeps every distribution's install a single repository and
+  matches how the package already stages its own binaries. Options 1 and 3
+  need a spec change approved by the operator.

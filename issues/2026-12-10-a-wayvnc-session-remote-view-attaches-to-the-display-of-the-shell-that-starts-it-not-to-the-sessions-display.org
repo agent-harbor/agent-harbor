@@ -1,0 +1,108 @@
+#+TITLE: A wayvnc session remote view attaches to the display of the shell that starts it, not to the session's display
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: crates/ah-cli/src/use_cmd/desktop/session_remote_view.rs (=build_provider=, =start_surface=), crates/ah-cli/src/use_cmd/desktop/wayvnc_provider.rs (=WayvncProvider::wayland_display=, =start=)
+  :spec: specs/Computer-Use/GuiAssert-Substrate.md § Sessions (remote view); specs/Computer-Use/Computer-Use.md § Diagnostic Fallback: VNC + noVNC
+  :kind: divergence
+  :severity: medium
+  :class: security
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =ah desktop session remote-view start --session <id> --provider wayvnc= (with its required
+  =--server-endpoint <host:port>=), and the =desktop_remote_view_start= MCP tool, go through
+  =start_surface=, which builds its provider with =build_provider=. For RustDesk,
+  =build_provider= reads the session's persisted =displayHandle= and hands it to the host
+  (=with_session_display=). For wayvnc it calls
+  =WayvncProvider::new()= and nothing else. =WayvncProvider::start= then takes the display from
+  the =WAYLAND_DISPLAY= and =XDG_RUNTIME_DIR= of the =ah= process that runs the verb, and starts
+  =wayvnc= on it. The override that would name the session's display, =with_session_env=, is
+  called only by the login-session path (=login_session_cmd.rs=).
+
+  The code's own comment on =session_display_handle= states the consequence for RustDesk: "The
+  =ah= process serving this verb is an operator's shell — usually over ssh — and its own
+  =DISPLAY=/=WAYLAND_DISPLAY= name the operator's desktop, not the session's". For wayvnc that is
+  still what happens:
+  - Run from a terminal on a wlroots desktop (sway and the like), wayvnc serves the *operator's own
+    desktop* on =--server-endpoint= (=--access-token= is optional and "Defaults to none"), and the
+    surface is registered and reported as session =<id>='s remote view. Whoever is given that
+    session's remote view sees the operator's screen.
+  - Run over ssh, it fails with "WAYLAND_DISPLAY is not set" although the session has a display.
+  - For a GuiAssert session whose display is X11 (=DISPLAY= in =Session.env=, the =linux-xvfb=
+    backend), wayvnc can never serve the session's display, and the verb still starts it on the
+    caller's display as above instead of refusing.
+
+  It is correct only when the caller's environment already names the session's display, as it
+  does for an agent's own desktop MCP server, which receives =Session.env=. This holds on both
+  substrates.
+
+* Expected
+
+  GuiAssert-Substrate.md § Sessions: "Remote view stays Agent Harbor's: its wayvnc and RustDesk
+  providers attach to the display named by =Session.env=, exactly as they attach to the native
+  session's display today." Computer-Use.md § Diagnostic Fallback: "Linux: wayvnc attaches to the
+  agent's wlroots compositor for diagnostic use." The session's display is persisted as
+  =displayHandle= (filled from =Session.env= on the GuiAssert substrate, =substrate_session.rs=
+  =display_handle=), and the RustDesk path already reads it from there. A display the provider
+  cannot serve (X11 for wayvnc) should be refused with that reason, not replaced by another one.
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  Inferred from reading the code and the specifications at agents 3ea0520f; nothing was run.
+  - =specs/Computer-Use/GuiAssert-Substrate.md=: lines 293-296.
+  - =specs/Computer-Use/Computer-Use.md=: line 1057.
+  - =crates/ah-cli/src/use_cmd/desktop/session_remote_view.rs=: lines 131-157
+    (=SurfaceStartArgs=: =--provider=, =--server-endpoint=, =--access-token= optional), lines
+    293-351 (=start_surface= calls =build_provider=), lines 600-628 (=session_display_handle= and
+    its comment), lines 630-641 (=build_provider=: line 639 =Wayvnc => WayvncProvider::new()=).
+  - =crates/ah-cli/src/use_cmd/desktop/wayvnc_provider.rs=: lines 16-31 (module doc: the
+    endpoint may be =0.0.0.0:5900=, the password is optional, the display "is taken from
+    =WAYLAND_DISPLAY= in the environment"), lines 337-345 (=with_session_env=), lines 348-364
+    (=wayland_display=, =xdg_runtime_dir= read the process environment), lines 409-460 (=start=
+    passes them to =wayvnc=).
+  - =rg with_session_env crates/=: the only caller is =login_session_cmd.rs= line 524.
+  - =crates/ah-cli/src/use_cmd/desktop/substrate_session.rs=: =display_handle= (the GuiAssert
+    session's display from =Session.env=: a Wayland socket path or an X display).
+  - =milestones/Computer-Use/Computer-Use.milestones.org= (M2.e outstanding tasks) records the
+    RustDesk fix ("=start_surface= reads it from the session's persisted metadata rather than from
+    the ambient environment") and has no task for wayvnc;
+    =tests/computer-use/e2e_linux_remote_view_start_stop_preserves_session_identity.sh= still drives
+    the retired global verbs (recorded there as pending).
+
+* Suggested direction
+
+  In =build_provider=, read the session's =displayHandle= for wayvnc too
+  (=SessionDisplay::from_session_handle=): a Wayland handle goes to =with_session_env= (with the
+  session's runtime directory, which an absolute socket path makes unnecessary), and an X display
+  is refused with a message naming the RustDesk provider (or, later, GuiAssert's =Session.vnc=). A
+  session with no persisted display is refused rather than served from the caller's environment.
+
+* Related
+
+  - =milestones/Computer-Use/Computer-Use.milestones.org=, M2.e: the session-scoped remote-view
+    verbs and the RustDesk display declaration; the stale
+    =e2e_linux_remote_view_start_stop_preserves_session_identity.sh= task there.
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a unit test in
+  =crates/ah-cli/src/use_cmd/desktop/session_remote_view.rs=, beside
+  =the_started_host_is_told_this_sessions_display_and_no_one_elses= (which does the same for
+  RustDesk). It puts a stub =wayvnc= first on =PATH= that writes the =WAYLAND_DISPLAY= it was
+  started with to a file (=AH_REMOTE_VIEW_DRY_RUN= must stay unset: the dry run returns before the
+  display is read). It plants a session's metadata with =displayHandle=
+  =/run/user/<uid>/ah-session/wayland-7=, sets the test process's =WAYLAND_DISPLAY= to
+  =wayland-operator=, and calls =start_surface= for that session with the wayvnc provider and a
+  =unix:= endpoint in its temporary directory. Whether or not the stub then listens, the recorded
+  display must be the session's; today it is =wayland-operator=. A second case plants an X
+  =displayHandle= (=:99=) and expects a refusal before any =wayvnc= is started; today the stub is
+  started on the caller's display. Negative control: the existing RustDesk test, which passes the
+  session's display today. Linux only.

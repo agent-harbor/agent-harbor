@@ -1,0 +1,68 @@
+#+TITLE: The desktop app drops the host of a shared link and opens the share on its local WebUI
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 180492580f (spec-vs-implementation audit, code reading; not run)
+  :area: electron-app/src/main/protocol-handler.ts (=parseSharedSessionUrl=, =getWebuiRoute=); electron-app/src/main/tui-delivery.ts (=tuiOpenArgs=)
+  :spec: specs/Handling-AH-URL-Scheme.md § URL shapes (=shared/= with =host==), § URL Forms and Validation, § Finding and focusing the hosting window (Delivery as implemented, M11)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-4b, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Found by reading code; nothing was run.
+
+  =parseSharedSessionUrl= reads =st=, =owner=, =scope= and =surface= and
+  nothing else. =SharedSessionUrlAction= has no host field, and =host= is
+  neither read, validated nor refused. =getWebuiRoute= returns
+  =/shared/<id>?st=…= and =DeepLinkNavigator= loads it on the app's own WebUI
+  origin. For =surface=tui=, =tuiOpenArgs= builds
+  =ah tui open --json --shared <id> --st <token>= with no =--host=, although
+  =ah tui open= takes =--host= (=TuiOpenArgs.host=).
+
+  So with the app installed (it is the scheme's handler then), a cross-machine
+  link =agent-harbor://shared/<id>?st=<t>&host=https://other.example= opens
+  =/shared/<id>= on the local WebUI, which does not hold the share. The
+  dashboard path joins against the dashboard's default origin instead of the
+  link's. No test in =electron-app/src/main/__tests__= covers =host= on a
+  shared link.
+
+* Expected
+
+  Handling-AH-URL-Scheme.md § URL shapes: "The optional =host=<origin>=
+  parameter names the server origin to reach the share at when it is not the
+  local WebUI — it makes the link resolvable cross-machine ... When =host= is
+  omitted the origin defaults to the local WebUI". § URL Forms and Validation:
+  "the =host== value is validated as an absolute origin". § Delivery as
+  implemented (M11): the handler runs =ah tui open … --shared <id> --st <token>
+  [--host <origin>]=. The Rust parser (=parse_shared=) does validate and carry
+  =host=; the app is the only handler that drops it.
+
+* Evidence
+
+  At agents 180492580f:
+  - electron-app/src/main/protocol-handler.ts:849-896 (=parseSharedSessionUrl=, reads at 871-873), 919-939 (=getWebuiRoute= for =shared=).
+  - electron-app/src/main/tui-delivery.ts:61-65 (=tuiOpenArgs=, no =--host=).
+  - crates/ah-cli/src/tui.rs:450-452 (=TuiOpenArgs.host=).
+  - crates/ah-intents/src/parse.rs:335-360 (=parse_shared= keeps =host=).
+  - =rg 'host=' electron-app/src/main/__tests__/{protocol-handler,tui-delivery,protocol-handler-surface-parity}.test.ts=: only an =ide= link.
+  - specs/Handling-AH-URL-Scheme.md:180-189, 967-977, 569-572.
+
+* Related
+
+  - the draft about =ah open= sending the user's REST credential to a shared link's origin (2026-12-10): whichever way =host= is honoured, the credential rule applies.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Unit test: =parseAgentHarborUrl('agent-harbor://shared/abcdef?st=t&host=https://other.example')=
+  and =getWebuiRoute= on the result. Check: the route or action names
+  =https://other.example= (or the link is refused). Today the route is
+  =/shared/abcdef?st=t= and the host is gone. Second check: =tuiOpenArgs= on the
+  same action contains =--host https://other.example=. Negative control: the
+  same link without =host= gives =/shared/abcdef?st=t= in both builds.

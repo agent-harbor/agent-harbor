@@ -1,0 +1,56 @@
+#+TITLE: The monitoring-transport research doc recommends a per-agent `[agent_transport.<id>] monitoring_mode` config, which its own later section (and the code) replaced with a boolean `--no-monitoring` contract
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (spec-vs-implementation audit ah-3p-b, code reading)
+  :area: =crates/ah-cli/src/agent_launchers.rs= (transparent capture wrapping, per-agent trust flags); =crates/ah-cli/src/common_agent_flags.rs= (=no_monitoring=)
+  :spec: =specs/3rd-Party-Agents/Monitoring-Transport-Trust-and-Proxy-Research.md= §5 Linux implementation sketch step 5, §7 Recommended AH policy vs §9 "2026-05-14 production monitoring design update"
+  :severity: low -- research doc self-contradiction; an implementer could build the rejected config surface
+  :classification: CONTRADICTS
+  :END:
+
+* Observed
+  No =agent_transport= table, =monitoring_mode=, =proxy_capability=,
+  =trust_injection= or =transparent_capture= config key exists anywhere in
+  crates/. Monitoring is a boolean: =--no-monitoring=
+  (crates/ah-cli/src/common_agent_flags.rs, e.g. :1605 =if start.no_monitoring=),
+  and the per-agent trust/transport choice is hard-coded in
+  =crates/ah-cli/src/agent_launchers.rs= (:2754-2817@0abed1535a:
+  =--inject-node-extra-ca= / =--inject-curl-ca= / =--inject-codex-ca= /
+  =--inject-goose-ca=, proxy env for Grok/AntiGravity/Codex). Nothing records
+  a transport mode named =explicit_proxy= / =local_capture= /
+  =transparent_redirect=.
+
+* Expected
+  Side A, §7 (Monitoring-Transport-Trust-and-Proxy-Research.md:157-166@0abed1535a):
+  "Add an explicit per-agent transport policy in launcher configuration:
+  =[agent_transport.<agent_id>] monitoring_mode = "explicit_proxy" #
+  explicit_proxy | local_capture | transparent_redirect | disabled= …", with
+  §5 step 5 (:107) "Record which transport mode was used: `explicit_proxy`,
+  `local_capture`, or `transparent_redirect`", and an "Initial defaults" table
+  (:170-180) making =explicit_proxy= the default for Claude/Copilot/OpenCode/Goose/Gemini.
+
+  Side B, §9 (:479-495): "The desired production path is transparent
+  monitoring, enabled by default through a boolean launcher contract …
+  The CLI should not require users to choose `mitm` as a separate mode.
+  Agent Harbor may internally choose …", and :474-476 names
+  specs/LLM-Request-Capture.md canonical.
+
+  The doc never marks §7 superseded, so it both requires and rejects a
+  user-facing transport-mode setting.
+
+* Evidence
+  Inferred from code reading, not executed.
+  - =rg -n 'agent_transport|monitoring_mode|transparent_redirect|explicit_proxy' crates specs/LLM-Request-Capture.md= → no config surface
+  - =rg -n 'no-monitoring' crates/ah-cli/src/common_agent_flags.rs=
+
+* Reproduction / test idea
+  Doc fix: mark §5 step 5 and §7 as superseded by §9 and
+  specs/LLM-Request-Capture.md (or state that the per-agent policy is an
+  internal table, not configuration). No code test applies.
+
+* Related
+  - specs/LLM-Request-Capture.md, specs/AHR-Event-Fusion.md
+  - drafts: 2026-12-10-monitoring-transport-research-doc-states-stale-limitations-of-our-capture-code.org

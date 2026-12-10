@@ -1,0 +1,101 @@
+#+TITLE: Computer-Use.md's MCP table gives desktop_click and desktop_scroll a coordinate array and regions as corners, while the tool schemas take x and y and regions as width and height
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: specs/Computer-Use/Computer-Use.md (§ MCP Tools), crates/ah-cli/src/use_cmd/desktop/mcp_tools.rs (=desktop_mcp_tools=, =mcp_input_to_request=), crates/ah-domain-types/src/desktop_requests.rs (=DesktopRequest::Screenshot=, =DesktopRequest::Ocr=)
+  :spec: specs/Computer-Use/Computer-Use.md § MCP Tools, Tier 2: Input Simulation and Tier 3: Visual (Screenshot / OCR)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The schemas =ah desktop mcp-server= lists in =tools/list= (=desktop_mcp_tools=), and the
+  conversion of a =tools/call= (=mcp_input_to_request=), use other parameters than the table
+  that defines the tools:
+
+  - =desktop_click= takes numeric =x= and =y=, both required. A call shaped like the table,
+    ={"coordinate": [450, 320]}=, is refused with =Invalid params: missing required field: x=.
+  - =desktop_scroll= takes optional =x= and =y= and never reads =coordinate=. A call with
+    ={"coordinate": [400, 300], "direction": "down", "amount": 3}= converts without error to a
+    scroll request that has no position; nothing reports the dropped field. No MCP path executes
+    =desktop_scroll= yet (see the next item), so the loss shows once it is routed: the scroll
+    then happens at the default origin, not at (400, 300).
+  - =desktop_screenshot= and =desktop_ocr= describe =region= as ="Region [x, y, width, height]"=.
+    The table gives =[x1, y1, x2, y2]=, and so do the CLI's =--region= (=parse_region=, "Expected
+    region as 'x1,y1,x2,y2'") and GuiAssert's =mapping::region_from_corners=. No MCP path executes
+    these two tools yet (the GuiAssert executor refuses them by name and the native server only
+    describes a call), so nothing in the code decides which reading of a four-number region the
+    tools will use. A client that reads the schema sends width and height; a server built from
+    the table reads corners. The two differ for every region not anchored at the origin: the
+    schema's =[100, 100, 200, 50]= is an empty, refused rectangle as corners.
+
+  (=desktop_mouse_move=, whose row also takes =coordinate=, does not exist yet; it is planned,
+  see Related.)
+
+* Expected
+
+  Computer-Use.md § MCP Tools, Tier 2:
+  "| =desktop_click= | =coordinate: [x, y]=, =button?: string=, =modifiers?: string= | Click at
+  pixel coordinates ..." and "| =desktop_scroll= | =coordinate?: [x, y]=, =direction: string=,
+  =amount: number= | Scroll at a position or the current focus. |". Tier 3:
+  "| =desktop_screenshot= | =app?: string=, =region?: [x1, y1, x2, y2]= | ..." and
+  "| =desktop_ocr= | =region?: [x1, y1, x2, y2]=, =app?: string= | ...". The same table gives
+  =desktop_drag= =from: [x, y]= and =to: [x, y]=, which the schema does follow.
+
+  The tool contract and the shipped schema should name the same parameters, and a region should
+  have one convention. Not specified which side moves; see Suggested direction.
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  At agents 3ea0520f, inferred from reading; nothing was run:
+  - =specs/Computer-Use/Computer-Use.md=: lines 257-260 (Tier 2 table), 286-287 (Tier 3 table).
+  - =crates/ah-cli/src/use_cmd/desktop/mcp_tools.rs=: lines 181-195 (=desktop_click= schema,
+    =required: ["x", "y"]=), 197-210 (=desktop_scroll= schema), 301-333 (=desktop_screenshot=,
+    =desktop_ocr= schemas; ="Region [x, y, width, height]"= at 313 and 329), 649-668 (click
+    conversion: =input["x"].as_f64().ok_or("missing required field: x")=), 669-679 (scroll
+    conversion reads =x= / =y= only), 732-761 (region arrays passed through unchanged).
+  - =crates/ah-cli/src/use_cmd/desktop/capture.rs=: lines 43-45 and 134-146 (CLI =--region=
+    is =x1,y1,x2,y2=); =crates/ah-cli/src/use_cmd/desktop/ocr.rs=: lines 29-32.
+  - =crates/ah-desktop-guiassert/src/mapping.rs=: lines 189-212 (=region_from_corners=).
+  - =crates/ah-cli/src/use_cmd/desktop/substrate.rs=: lines 1579-1583 (any tool other than the
+    eleven routed ones is refused); =crates/ah-cli/src/use_cmd/desktop/mcp_server.rs=: lines
+    155-163 (the native server returns the request itself when no route runs it).
+
+* Suggested direction
+
+  Either change the table to the shipped shape (=x= / =y=, and say whether a region is corners
+  or a size), or make the tools accept =coordinate= (as an alias at least) and take corners for
+  =region=, matching the CLI. The second keeps the agent-facing contract and the cookbook as
+  written, at the cost of widening the schema. Whichever is chosen, routing =desktop_screenshot=
+  and =desktop_ocr= (a GA5a outstanding task) should not start before the region convention is
+  settled, or the first routed version fixes it by accident.
+
+* Related
+
+  - =issues/2026-12-10-the-agent-cookbook-passes-coordinate-arrays-and-wildcard-names-that-the-desktop-tools-do-not-accept.org=:
+    the same click and scroll mismatch seen from Agent-Cookbook.md. Its Expected section takes
+    Computer-Use.md's table as the reference for x / y parameter names; the table in fact uses
+    =coordinate=, so the cookbook agrees with the table and both disagree with the code.
+  - milestones/2026-10-20-GuiAssert-Desktop-Substrate.milestones.org GA5a Outstanding Tasks (the
+    MCP tools refused on the GuiAssert default, =desktop_screenshot= and =desktop_ocr= among
+    them).
+  - milestones/Computer-Use/Computer-Use.milestones.org M8.a (=desktop_mouse_move= "surfaces when
+    the runtime lands").
+
+* Confirmation
+
+  Not yet confirmed. Unit tests beside the existing ones in =mcp_tools.rs=, written to the table:
+  =mcp_input_to_request("desktop_click", {"coordinate": [450, 320]})= returns
+  =Click { x: 450.0, y: 320.0, .. }= (today: =Err("missing required field: x")=), and
+  =mcp_input_to_request("desktop_scroll", {"coordinate": [400, 300], "direction": "down",
+  "amount": 3})= returns =x: Some(400.0), y: Some(300.0)= (today: =None=, =None=). For the region,
+  a check over =desktop_mcp_tools()= and the Computer-Use.md table that fails while one says
+  width/height and the other says corners. Negative control: =desktop_click {x: 450, y: 320}= and
+  =desktop_drag {from: [1, 2], to: [3, 4]}= convert today and must keep converting.

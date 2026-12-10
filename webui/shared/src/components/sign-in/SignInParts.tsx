@@ -113,7 +113,7 @@ export function SignInMessage(props: SignInMessageProps): JSX.Element {
       <Show when={props.title} fallback={<div class="min-w-0 flex-1">{props.children}</div>}>
         {title => (
           <div class="min-w-0 flex-1">
-            <p class="font-medium text-text-heading">{title()}</p>
+            <p class="font-medium break-words text-text-heading">{title()}</p>
             <Show when={props.children}>
               <div class="mt-0.5 text-text-secondary">{props.children}</div>
             </Show>

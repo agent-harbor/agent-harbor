@@ -566,6 +566,57 @@ async fn run_without_terminal(
     }
 }
 
+/// Run `ah args` with stdin a pipe this test writes `input` to and then
+/// closes, and stdout a pipe.
+async fn run_with_piped_stdin(
+    world: &World,
+    args: &[String],
+    env: (Vec<(String, String)>, Vec<&'static str>),
+    input: &[u8],
+    limit: Duration,
+    label: &str,
+) -> Outcome {
+    use tokio::io::AsyncWriteExt as _;
+    let log_path = unique_log(label);
+    let mut cmd = Command::new(ah_path());
+    clear_enclosing_session_env(&mut cmd);
+    cmd.args(args).current_dir(&world.workspace);
+    for key in env.1 {
+        cmd.env_remove(key);
+    }
+    for (key, value) in env.0 {
+        cmd.env(key, value);
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().unwrap_or_else(|error| panic!("run ah ({label}): {error}"));
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    stdin.write_all(input).await.expect("write the launch's input");
+    drop(stdin);
+    match timeout(limit, child.wait_with_output()).await {
+        Ok(output) => {
+            let output = output.unwrap_or_else(|error| panic!("run ah ({label}): {error}"));
+            write_command_log(&log_path, &output);
+            let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+            text.push_str(&String::from_utf8_lossy(&output.stderr));
+            Outcome {
+                success: Some(output.status.success()),
+                output: text,
+                stdout: output.stdout,
+                log_path,
+            }
+        }
+        Err(_) => Outcome {
+            success: None,
+            output: String::new(),
+            stdout: Vec::new(),
+            log_path,
+        },
+    }
+}
+
 /// Run `ah args` on a pseudo-terminal this test allocates, with no keystroke
 /// ever written to it. A terminal query for the cursor position is answered,
 /// as a terminal would, so only a prompt waiting for a human can block it.
@@ -2441,6 +2492,80 @@ async fn overlay_key_reaches_the_agent_when_stdout_is_not_a_terminal() {
         outcome.success,
         stdout.chars().take(400).collect::<String>().escape_default(),
         outcome.stdout.len(),
+        outcome.log_path.display()
+    );
+}
+
+/// A recorded launch fed from a pipe gives the agent that pipe itself, and
+/// still records the session (specs/CLI/direct-launchers.md § "One-shot
+/// launches fail fast"): the agent reads each line the caller writes, sees
+/// end-of-file when the caller closes it, and its stdin is not a terminal.
+/// A recorded launch whose stdin is `/dev/null` keeps the terminal as its
+/// agent's input, as before.
+#[cfg(unix)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
+#[tokio::test(flavor = "multi_thread")]
+async fn recorded_launch_gives_the_agent_its_piped_stdin() {
+    // The stand-in says what its stdin is, answers each line, then says it
+    // reached the end.
+    const BODY: &str = "if [ -t 0 ]; then echo stdin=terminal; else echo stdin=stream; fi\n\
+                        while IFS= read -r line; do printf 'ans:%s\\n' \"$line\"; done\n\
+                        echo eof\n";
+    let piped = SilenceRow::new("claude", BODY);
+    let (args, env) = quiet_shim(piped.interactive_launch());
+    let outcome = run_with_piped_stdin(
+        &piped.world,
+        &args,
+        env,
+        b"first question\nsecond question\n",
+        LAUNCH_TIMEOUT,
+        "recorded-piped-stdin",
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&outcome.stdout).replace("\r\n", "\n");
+    assert_eq!(
+        outcome.success,
+        Some(true),
+        "the launch ends once the caller closes its input; log={}",
+        outcome.log_path.display()
+    );
+    for expected in [
+        "stdin=stream",
+        "ans:first question",
+        "ans:second question",
+        "eof",
+    ] {
+        assert!(
+            stdout.lines().any(|line| line == expected),
+            "the agent printed {expected:?}: {stdout:?}; log={}",
+            outcome.log_path.display()
+        );
+    }
+    let recording = piped.world.workspace.parent().expect("temp root").join("session.ahr");
+    assert!(
+        std::fs::metadata(&recording).is_ok_and(|meta| meta.len() > 0),
+        "the session is recorded at {}",
+        recording.display()
+    );
+
+    // Only says what its stdin is: on a terminal nothing would end its reads.
+    let closed = SilenceRow::new(
+        "claude",
+        "if [ -t 0 ]; then echo stdin=terminal; else echo stdin=stream; fi\n",
+    );
+    let (args, env) = quiet_shim(closed.interactive_launch());
+    let outcome = run_without_terminal(
+        &closed.world,
+        &args,
+        env,
+        LAUNCH_TIMEOUT,
+        "recorded-null-stdin",
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&outcome.stdout).replace("\r\n", "\n");
+    assert!(
+        stdout.lines().any(|line| line == "stdin=terminal"),
+        "a /dev/null stdin keeps the terminal as the agent's input: {stdout:?}; log={}",
         outcome.log_path.display()
     );
 }

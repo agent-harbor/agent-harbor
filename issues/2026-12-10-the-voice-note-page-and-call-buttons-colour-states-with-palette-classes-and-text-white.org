@@ -1,0 +1,63 @@
+#+TITLE: The voice-note page and the call buttons colour states with Tailwind palette classes and =text-white= instead of the status and text tokens
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/pages/notes/NewNotePageView.tsx= (=NewNotePageView=); =webui/app/src/components/call(s)/*= (=CallPanel=, =IncomingCall=)
+  :spec: =specs/Design-System/Design-System.md= (no id), § Semantic Color Tokens, § Status
+  :severity: low -- the colours do not follow the theme (e.g. =red-600= on every theme, white on a light status fill) and bypass the shared status map; no contrast test covers them
+  :END:
+
+* Observed
+
+  Palette classes (the only four in app/src and shared/src outside tests/stories):
+  - webui/app/src/pages/notes/NewNotePageView.tsx:27@0abed1535a (=NewNotePageView=, the record button):
+    =classList={{ 'bg-red-600 text-white': vm.recording(), 'btn-primary': !vm.recording() }}=
+  - NewNotePageView.tsx:51: level meter =class="h-full bg-green-500"=
+  - NewNotePageView.tsx:64 and :79: =<p class="text-sm text-red-600" role="alert" ...>= (unsaved / error messages)
+
+  =text-white= on status/brand fills (12 lines), e.g.:
+  - webui/app/src/components/call/CallPanel.tsx:119, :131 (=bg-status-error text-white=)
+  - webui/app/src/components/call/IncomingCall.tsx:60 (=bg-status-success text-white=), :68
+  - webui/app/src/components/calls/CallPanel.tsx:72, :279 (=bg-brand text-white=)
+  - webui/app/src/components/calls/IncomingCall.tsx:163, :174
+  - webui/app/src/pages/notes/NotesPageView.tsx:155; webui/app/src/pages/call-demo/CallDemoPageView.tsx:86;
+    webui/app/src/components/portal/AccountLimitsDashboard.tsx:266
+
+  On a light theme the brand fill is a light-on-dark pair by design (=--text-inverse= is the
+  label colour on brand), so =bg-brand text-white= on Neon Cyan (#8ff5ff) is white on pale cyan.
+
+* Expected
+
+  specs/Design-System/Design-System.md:45@0abed1535a: "All colors in the UI are referenced through
+  semantic tokens. Components use Tailwind utility classes mapped to these tokens ... Never
+  hardcode raw hex values in components."
+  Design-System.md:177-181 (§ Status): "components map a state to them through one shared map
+  (`webui/shared/src/components/common/status-tone.ts`), never through palette classes."
+  Design-System.md:64: =--text-inverse= "Text on brand-colored backgrounds".
+
+  Proposed: recording = =bg-status-error= with =text-on-brand=/=--text-inverse= (or a
+  =--status-error= label token), meter = =bg-status-success=, alerts =
+  =text-status-error-text=; replace =text-white= on fills with =text-inverse= / =text-on-brand=.
+
+* Evidence
+
+  =grep -rnE "\b(text|bg|border|ring|fill|stroke)-(red|green|blue|...)-[0-9]{2,3}\b" webui/app/src webui/shared/src=
+  (excluding tests/stories) → 4 hits, all NewNotePageView.tsx;
+  =grep -rnE "\b(text|bg|border)-(white|black)\b"= → 13 hits (12 =text-white=, 1 =bg-black=
+  image letterbox in FeedbackFullScreen.tsx:228). Raw hex: 0 in webui/app/src/components and
+  app/src/pages; 4 in webui/shared/src/components/sign-in/AgentHarborMark.tsx:35-38 (logo art).
+  No test guards palette classes (grep of __tests__/architecture for palette class patterns).
+  Inferred from code reading.
+
+* Reproduction / test idea
+
+  Architecture test (like no-left-accent-bars.test.ts): scan app/src and shared/src .tsx/.ts
+  (no stories/tests) and fail on =/(bg|text|border|ring|fill|stroke)-(red|green|...|slate|gray)-\d{2,3}/=
+  and on =text-white|bg-white|text-black= outside an allow-list.
+
+* Related
+
+  status-tone.ts; theme-contrast.test.ts (THM-6); settings.md SET-75 also cites palette classes.

@@ -1,0 +1,74 @@
+#+TITLE: A one-shot call by tier reads only configured model-tiers and never the world data's tier models
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 2c65104bce56
+  :area: crates/ah-llm-oneshot/src/lib.rs (=TierModels=, =OneShot::call=), specs/One-Shot-LLM-Calls.md § Settings ("The model")
+  :END:
+
+* Observed
+
+  - A one-shot call that names a tier (=ModelChoice::Tier=) takes its model
+    only from =ah_llm_oneshot::TierModels=, which its doc comment describes as
+    "the caller's resolved =agent-config.model-tiers= ..., shipped defaults and
+    the user's own entries merged". When that map has no entry for the agent,
+    =OneShot::call= fails with =NoTierModel= ("agent-config.model-tiers.<tier>
+    names no model for <agent>; configure one").
+  - SAC-M14 retired the shipped defaults (=ah-lib/agent-config/model-tiers.toml=):
+    a tier with no configured value now resolves from the world data's
+    provider catalogs, limited to the agent version's built-in model catalog
+    (=ah_agents::agent_config::model_tiers=). The one-shot path does not use
+    that resolver, so with no =agent-config.model-tiers= configured every
+    tier call fails, where an agent launch with the same settings gets
+    =gpt-6-luna= for Codex 0.167.1's =fast= or =gemini-4-hydrogen-low= for
+    Antigravity CLI 1.5.18's.
+  - [[file:../specs/One-Shot-LLM-Calls.md][One-Shot-LLM-Calls.md]] § Settings,
+    "The model", still states the old rule: the tier's model comes from
+    =agent-config.model-tiers.<tier>.<agent>=, and "Where the table has no
+    entry for the agent, the call fails with =no_fast_model=".
+
+* Expected
+
+  [[file:../specs/Shared-Agent-Configuration/Session-Settings.md][Session-Settings.md]]
+  § Model and reasoning effort: a tier resolves to the configured
+  =agent-config.model-tiers= value when there is one, otherwise to the first
+  of the world data's tier models for the agent's provider that the agent
+  version's built-in catalog offers, otherwise it is a =partial= loss. Which
+  model fills a tier is world data
+  ([[file:../specs/ah-lib/ah-lib-overview.md][ah-lib-overview.md]] AHLIB-AREQ1),
+  so a one-shot call by tier should get the same model an agent launch gets
+  for that agent version, and fail with =no_fast_model= / =no_tier_model= only
+  when that resolution finds none. One-Shot-LLM-Calls.md has to say so too: its
+  "The model" bullet predates SAC-M14.
+
+* Evidence
+
+  Read, not run: =crates/ah-llm-oneshot/src/lib.rs= (=TierModels::model=, the
+  =ModelChoice::Tier= arm of =OneShot::call=) at =2c65104bce56=; no crate
+  outside =ah-llm-oneshot= builds a =TierModels= or depends on the crate yet,
+  so no shipped caller hits this today. Found during the SAC-M14 step-5 review
+  (upkeep tier coverage).
+
+* Suggested direction
+
+  Resolve a one-shot tier through =ah_agents::agent_config::model_tiers= (the
+  configured value, then the world data against the probed agent version's
+  catalog), and keep =TierModels= only for the configured overrides; or have
+  the caller pass an already-resolved per-version map. The first keeps one
+  resolver for launches and one-shot calls; the second keeps =ah-llm-oneshot=
+  free of an =ah-agents= dependency.
+
+* Related
+
+  - [[file:2026-12-07-the-shipped-model-tiers-leave-out-codex-whose-own-model-catalog-names-gpt-6-luna-its-fast-model.org][2026-12-07 the shipped model tiers leave out Codex]]
+    (the issue SAC-M14 answers).
+  - milestones/2026-12-04-Shared-Agent-Configuration.milestones.org, SAC-M14.
+
+* Confirmation
+
+  A test in =ah-llm-oneshot= (or its caller) that makes a =fast= call for an
+  agent whose =agent-config.model-tiers= has no entry, against a world-data
+  catalog and an agent version whose catalog offers the tier model, and
+  expects that model in the launch rather than =NoTierModel=.
