@@ -1,0 +1,78 @@
+#+TITLE: An agent end with no exit status is published failed, although Agent Session Supervision makes a vanished execution interrupted
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Agent-Session-Supervision.md, specs/Session-Activity-States.md, crates/ah-tui/src/record/terminal_status.rs
+  :kind: contradiction
+  :severity: medium
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Session-Supervision.md vs ah-tui recorder terminal status
+  :END:
+
+* Observed
+  Two specs give different statuses for an agent execution that ended without a reported exit
+  status, and the recorder follows the one that conflicts with Agent Session Supervision.
+
+  - =specs/Session-Activity-States.md= § "How an execution ends (operator decisions, 2026-11-12)",
+    decision 2, lines 482-484@0abed1535a: "An exit whose code the recorder never saw (its terminal
+    closed first: =agent ended without reporting an exit status=) has no code to read, and stays
+    =failed=."
+  - =specs/Agent-Session-Supervision.md=:
+    - SS-6, lines 168-174@0abed1535a: "A *lost* execution is recorded =interrupted=. The causes are a
+      crash of the agent by a signal, a non-zero exit code that no stop explains, a recorder that
+      vanished ..., a launch that lost its terminal, ..."
+    - § 5 classification, lines 1090-1093@0abed1535a: "*Unexpected termination.* Everything else
+      except a zero exit: ... and a process that vanished without a status." The table row "Process
+      vanished without stronger evidence" (line 1059) requires "treat as unexpected termination and
+      recover".
+    - § 2.1, lines 232-236@0abed1535a: the outcome statuses (=completed=, =failed=, =cancelled=)
+      "carry the claim that nothing of that session's is still allocated"; SS-2 (line 125): "A
+      process exit, closed PTY, ... is not completion proof by itself."
+  - Code: =crates/ah-tui/src/record/terminal_status.rs=, =terminal_status_for_exit= (lines
+    73-95@0abed1535a): with no stop, no signal and =code = None= it returns
+    =SessionStatus::Failed= (line 92); =waits_for_manager= (line 105) is false for =None=, so a
+    supervised session gets no SS-15 wait either. The daemon's matching failure reason is
+    =agent_exit_failure_reason(EXIT_STATUS_UNKNOWN)= in =crates/ah-server/src/recorder.rs= line
+    3478@0abed1535a.
+
+* Expected
+  The two specs must agree. Under Agent Session Supervision, an execution whose end AH did not
+  observe with a status is a lost execution ("a process that vanished without a status"): for a
+  supervised session it should be published =interrupted= (dormant, resumable, holding its
+  resources, its turn-end wait left open), never an outcome status that claims resources released
+  and ends the wait. Session-Activity-States keeps =failed= for it.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read: the cited sections of both specs,
+  =crates/ah-tui/src/record/terminal_status.rs= (=terminal_status_for_exit=, =waits_for_manager=,
+  =settle_terminal_status=), its two callers in =crates/ah-tui/src/record.rs= (lines 10703 and
+  15641), and =crates/ah-server/src/recorder.rs= (=agent_exit_failure_reason=). Searches:
+  =rg -il 'without reporting an exit|never saw' issues/= and =audit-claim check= found no existing
+  record.
+  Re-checked at f358c1fb7f: still present. =specs/Session-Activity-States.md= changed in this
+  range (the =login_expired= wait); decision 2's sentence is now at lines 573-575 of the tip,
+  and SS-6's "lost execution" list is at line 171 of Agent-Session-Supervision.md.
+  =terminal_status.rs= is unchanged.
+
+* Suggested direction
+  Decide in one place. Either (a) amend Session-Activity-States decision 2 so an unseen exit is
+  =interrupted= like the other lost executions (at least for a supervised session) and change
+  =terminal_status_for_exit='s =None= arm, or (b) amend Agent Session Supervision SS-6 / § 5 to
+  carve out "the terminal closed before the exit status was read" as a non-lost end with the
+  =failed= outcome, and say why closing the turn-end wait is acceptable there. (a) follows SS-2's
+  rule that a closed PTY is not a terminal fact.
+
+* Related
+  specs/Session-Activity-States.md (NI-OD5, decision 2); milestones/2026-11-05-Needs-Input-Classifier.milestones.org
+  (NI-M3); milestones/Agent-Session-Supervision.milestones.org M3/M5. Issue
+  2026-11-29-session-lifecycle-calls-an-ended-session-dormant-and-resumable-... (neighbouring
+  terminology question, different defect).
+
+* Confirmation
+  Not yet confirmed. Unit test in =crates/ah-tui/src/record/terminal_status.rs= tests:
+  =settle_terminal_status(None, false, None, true, None).status= — expected by Agent Session
+  Supervision: =Interrupted=; actual: =Failed= (exact comparison, all platforms). An end-to-end
+  check: a supervised launch on Linux whose agent's PTY is closed before its exit status is read
+  (kill the PTY master side in the recorder test harness) should leave the session row
+  =interrupted= with an open inbox wait; today it reads =failed=.
