@@ -16,7 +16,12 @@
 //! session.
 //!
 //! Its lifetime is the session's ([`crate::models::DatabaseSessionStore`]):
-//! - sealed when the session is created;
+//! - sealed when the session is created, *before* anything of it exists
+//!   (Agent Session Supervision §3.1 rule 3): a vault that exists but does
+//!   not unlock refuses the creation ([`locked_vault_refusal`]), and an
+//!   entry whose session row then fails to commit is removed;
+//! - referred to, never copied, by a supervised launch's capsule
+//!   ([`session_credential_reference`], a `vault://` reference);
 //! - read only by a relaunch that has no key in memory (after a restart);
 //! - removed when the session completes, fails (a task refused before it
 //!   starts included), is cancelled or is deleted. The removal is made by
@@ -40,9 +45,9 @@ pub trait SessionCredentials: Send + Sync + std::fmt::Debug {
     ///
     /// # Errors
     ///
-    /// When it cannot be kept (no vault, a vault that does not unlock, a write
-    /// that fails).
-    fn store(&self, session_id: &str, secret: &str) -> Result<(), String>;
+    /// When it cannot be kept, and why ([`StoreFailure`]): no vault, a vault
+    /// that does not unlock, a write that fails.
+    fn store(&self, session_id: &str, secret: &str) -> Result<(), StoreFailure>;
 
     /// The secret kept for `session_id`.
     ///
@@ -64,6 +69,67 @@ pub trait SessionCredentials: Send + Sync + std::fmt::Debug {
     ///
     /// When they cannot be listed.
     fn held_sessions(&self) -> Result<Vec<String>, String>;
+
+    /// Whether a secret is kept for `session_id`, without reading it (no
+    /// unlock).
+    ///
+    /// # Errors
+    ///
+    /// When the held sessions cannot be listed.
+    fn holds(&self, session_id: &str) -> Result<bool, String> {
+        Ok(self.held_sessions()?.iter().any(|held| held == session_id))
+    }
+}
+
+/// Why [`SessionCredentials::store`] kept nothing. Every message is free of
+/// the secret. The kinds are told apart because a session creation treats
+/// them differently (`crate::models::DatabaseSessionStore`): a vault that
+/// exists and does not unlock refuses the creation (Agent Session
+/// Supervision §3.1 rule 3), the others do not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreFailure {
+    /// There is no vault to keep it in.
+    NoVault(String),
+    /// The vault exists and did not unlock.
+    Locked(String),
+    /// The vault unlocked and could not keep it.
+    Failed(String),
+}
+
+impl std::fmt::Display for StoreFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoVault(reason) | Self::Locked(reason) | Self::Failed(reason) => {
+                f.write_str(reason)
+            }
+        }
+    }
+}
+
+impl std::error::Error for StoreFailure {}
+
+impl From<VaultUnlockFailure> for StoreFailure {
+    fn from(failure: VaultUnlockFailure) -> Self {
+        match failure {
+            VaultUnlockFailure::NoVault(reason) => Self::NoVault(reason),
+            VaultUnlockFailure::Locked(reason) => Self::Locked(reason),
+        }
+    }
+}
+
+/// The refusal of a session creation whose one-off LLM credential cannot be
+/// held because the vault is locked (`reason`, from [`StoreFailure::Locked`]):
+/// Agent Session Supervision §3.1 rule 3, "A launch with a one-off key is
+/// refused, before anything starts, when the vault is locked; the error asks
+/// the owner to unlock it." The daemon unlocks its vault as
+/// [`unlock_vault`] does, so that is what the owner is told to provide.
+pub fn locked_vault_refusal(reason: &str) -> String {
+    format!(
+        "the vault is locked, so the task's one-off LLM provider key cannot be held for its \
+         session and nothing was created: unlock the vault for this daemon (give it \
+         AH_VAULT_PASSPHRASE or AH_VAULT_PASSPHRASE_FILE, or enroll the OS keystore) and \
+         create the task again ({reason})"
+    )
 }
 
 /// The lifecycle journal's observer that forgets a session's kept credential
@@ -136,14 +202,11 @@ impl VaultSessionCredentials {
         Self::new(credentials_dir, ah_vault::passphrase_from_environment())
     }
 
-    fn unlocked(&self) -> Result<ah_vault::Vault, String> {
+    fn unlocked(&self) -> Result<ah_vault::Vault, VaultUnlockFailure> {
         unlock_vault(
             &self.credentials_dir,
             self.passphrase.as_ref().map(|passphrase| passphrase.as_str()),
         )
-        .map_err(|failure| match failure {
-            VaultUnlockFailure::NoVault(reason) | VaultUnlockFailure::Locked(reason) => reason,
-        })
     }
 }
 
@@ -186,19 +249,20 @@ pub fn unlock_vault(
 }
 
 impl SessionCredentials for VaultSessionCredentials {
-    fn store(&self, session_id: &str, secret: &str) -> Result<(), String> {
+    fn store(&self, session_id: &str, secret: &str) -> Result<(), StoreFailure> {
         let _turn = self.writes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut vault = self.unlocked()?;
         let sealed = vault
             .seal_session_credential(session_id, secret.as_bytes())
             .map(|_| ())
-            .map_err(|error| format!("the vault could not keep it: {error}"));
+            .map_err(|error| StoreFailure::Failed(format!("the vault could not keep it: {error}")));
         vault.lock();
         sealed
     }
 
     fn load(&self, session_id: &str) -> Result<zeroize::Zeroizing<String>, String> {
-        let mut vault = self.unlocked()?;
+        let mut vault =
+            self.unlocked().map_err(|failure| StoreFailure::from(failure).to_string())?;
         let opened = vault.open_session_credential(session_id);
         vault.lock();
         let bytes = zeroize::Zeroizing::new(opened.map_err(|error| match error {
@@ -232,6 +296,37 @@ impl SessionCredentials for VaultSessionCredentials {
             .session_credential_ids()
             .map_err(|error| format!("the vault could not list them: {error}"))
     }
+}
+
+/// The scheme of [`session_credential_reference`].
+const SESSION_CREDENTIAL_REFERENCE_PREFIX: &str = "vault://session/";
+/// What follows the session id in [`session_credential_reference`].
+const SESSION_CREDENTIAL_REFERENCE_SUFFIX: &str = "/llm";
+
+/// The `vault://` reference a supervised launch's capsule records for the
+/// one-off LLM credential held for `session_id`
+/// (`specs/Agent-Session-Supervision.md` §3.1 rule 3: "the capsule records the
+/// variable name and a `vault://` reference to the entry, never the value").
+///
+/// It names the entry by its canonical vault id, `session/{session_id}/llm`,
+/// the id `ah_vault::session_credential_object_id` sanitizes into the entry's
+/// file name, so the reference reads as the entry it points at. The ledger's
+/// capsule validator accepts any `vault://` reference without whitespace
+/// (`ah_local_db::session_obligations`); a session id has none.
+/// [`session_of_credential_reference`] reads it back.
+pub fn session_credential_reference(session_id: &str) -> String {
+    format!(
+        "{SESSION_CREDENTIAL_REFERENCE_PREFIX}{session_id}{SESSION_CREDENTIAL_REFERENCE_SUFFIX}"
+    )
+}
+
+/// The session whose held credential `reference` names, when it is a
+/// [`session_credential_reference`]; `None` for any other reference.
+pub fn session_of_credential_reference(reference: &str) -> Option<&str> {
+    reference
+        .strip_prefix(SESSION_CREDENTIAL_REFERENCE_PREFIX)?
+        .strip_suffix(SESSION_CREDENTIAL_REFERENCE_SUFFIX)
+        .filter(|session_id| !session_id.is_empty() && !session_id.contains('/'))
 }
 
 /// Whether a session in `status` has ended for good, so its credential is no
@@ -360,7 +455,7 @@ mod tests {
     struct Recorded(std::sync::Mutex<Vec<String>>);
 
     impl SessionCredentials for Recorded {
-        fn store(&self, _session_id: &str, _secret: &str) -> Result<(), String> {
+        fn store(&self, _session_id: &str, _secret: &str) -> Result<(), StoreFailure> {
             Ok(())
         }
         fn load(&self, _session_id: &str) -> Result<zeroize::Zeroizing<String>, String> {

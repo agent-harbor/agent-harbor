@@ -168,12 +168,34 @@ struct LaunchFixture {
     _ah_home: tempfile::TempDir,
     _workspace: tempfile::TempDir,
     workspace_path: PathBuf,
+    /// The directory of the database file, for a fixture over one
+    /// ([`Self::with_session_credentials`]); `None` for an in-memory one.
+    db_dir: Option<tempfile::TempDir>,
     _restore: EnvRestore,
 }
 
 #[cfg(unix)]
 impl LaunchFixture {
     async fn new(env_overrides: Vec<(String, String)>) -> anyhow::Result<Self> {
+        Self::build(env_overrides, None).await
+    }
+
+    /// The fixture over a database *file* (so a test can read every byte the
+    /// server wrote) and a store that keeps each session's one-off LLM
+    /// credential in `credentials` (`crate::session_credentials`), as a
+    /// daemon with a credential registry does.
+    #[cfg(target_os = "linux")]
+    async fn with_session_credentials(
+        env_overrides: Vec<(String, String)>,
+        credentials: crate::session_credentials::SharedSessionCredentials,
+    ) -> anyhow::Result<Self> {
+        Self::build(env_overrides, Some(credentials)).await
+    }
+
+    async fn build(
+        env_overrides: Vec<(String, String)>,
+        credentials: Option<crate::session_credentials::SharedSessionCredentials>,
+    ) -> anyhow::Result<Self> {
         let mut names: Vec<&'static str> = vec!["AH_HOME", "AH_BIN"];
         names.extend_from_slice(RUNTIME_MARKERS);
         let restore = EnvRestore::take(&names);
@@ -192,8 +214,20 @@ impl LaunchFixture {
         let sockets = tempfile::tempdir()?;
         let workspace = tempfile::tempdir()?;
         let workspace_path = workspace.path().to_path_buf();
-        let db = Arc::new(Database::open_in_memory().await?);
-        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let (db, db_dir) = match credentials {
+            None => (Arc::new(Database::open_in_memory().await?), None),
+            Some(_) => {
+                let db_dir = tempfile::tempdir()?;
+                let url = format!("sqlite:{}", db_dir.path().join("daemon.sqlite").display());
+                (
+                    Arc::new(Database::open(&url, &Default::default()).await?),
+                    Some(db_dir),
+                )
+            }
+        };
+        let store = Arc::new(
+            DatabaseSessionStore::new(Arc::clone(&db)).with_session_credentials(credentials),
+        );
         let executor = TaskExecutor::with_agent_env_overrides(
             Arc::clone(&db),
             Arc::clone(&store),
@@ -211,6 +245,7 @@ impl LaunchFixture {
             _ah_home: ah_home,
             _workspace: workspace,
             workspace_path,
+            db_dir,
             _restore: restore,
         })
     }
@@ -500,7 +535,215 @@ async fn test_session_supervision_rest_capsule_never_holds_secret_values() -> an
     );
     assert!(
         capsule.credential_references.is_empty(),
-        "an unregistered one-off key has no credential reference to record"
+        "a one-off key this server keeps no vault for has no entry to refer to"
+    );
+    Ok(())
+}
+
+/// Whether any file directly in `dir` holds `needle`, and which.
+#[cfg(target_os = "linux")]
+fn files_holding(dir: &Path, needle: &str) -> anyhow::Result<Vec<PathBuf>> {
+    let mut holding = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if !path.is_file() {
+            continue;
+        }
+        let bytes = std::fs::read(&path)?;
+        if bytes.windows(needle.len()).any(|window| window == needle.as_bytes()) {
+            holding.push(path);
+        }
+    }
+    Ok(holding)
+}
+
+/// Agent Session Supervision §3.1 rule 3 and SS-2, on the daemon's REST-task
+/// path (the one `LaunchSupervisedSession`, and so `ah <agent> --supervised`,
+/// reaches): a one-off provider key (`llmProvider.apiKey`) is held in the
+/// vault as an entry associated with its session, and the capsule records the
+/// variable name and a `vault://` reference to that entry, never the value.
+///
+/// a. The key is sealed when the session is created; the launched agent gets
+///    it, the capsule names `ANTHROPIC_API_KEY` and the reference, the entry
+///    the reference names opens to the key, and no byte of the database file
+///    (session row, launch parameters, ledger, capsule) holds it.
+/// b. A locked vault (the server's passphrase is wrong) refuses the creation
+///    with an error asking the owner to unlock it, before anything exists: no
+///    session row, no obligation, nothing the executor can claim, no
+///    workspace, no launcher process, no vault entry.
+/// c. A session that completes (the recorder's terminal publication, the
+///    path a REST session's normal end takes) leaves no entry behind, so the
+///    capsule's reference never outlives the session on success.
+///
+/// The vault is real, in a temporary directory, as the session-credential
+/// tests of `executor/tests/mod.rs` use it; the launcher is the fixture's
+/// stand-in `ah` (see the module comment).
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn test_session_supervision_rest_one_off_key_is_held_in_the_vault_with_its_session()
+-> anyhow::Result<()> {
+    use crate::session_credentials::{
+        session_credential_reference, session_of_credential_reference,
+    };
+    const PASS: &str = "one-off-key-vault-pass";
+
+    // a. The flag key is held in the vault, and the capsule refers to it.
+    let (vault_dir, credentials) = session_vault(PASS);
+    let fixture = LaunchFixture::with_session_credentials(Vec::new(), credentials.clone()).await?;
+    let session_id = fixture
+        .create_session(
+            AgentSoftware::Claude,
+            Some(provider_with_key(PLANTED_PROVIDER_SECRET)),
+        )
+        .await?;
+    assert!(
+        vault_holds(vault_dir.path(), &session_id),
+        "the one-off key is sealed in the vault when the session is created"
+    );
+    fixture.executor.start_task(&session_id).await?;
+    let pid = wait_for_launcher_pid(fixture.launcher_dir.path()).await?;
+    let child_env = std::fs::read_to_string(fixture.launcher_dir.path().join("env"))?;
+    assert!(
+        child_env.contains(&format!("ANTHROPIC_API_KEY={PLANTED_PROVIDER_SECRET}")),
+        "control: the launched agent really got the key"
+    );
+
+    let obligation = fixture.obligation(&session_id).await?;
+    assert_eq!(obligation.start_phase, StartPhase::Live);
+    let capsule = obligation.launch_capsule.as_ref().expect("a persisted launch capsule");
+    assert!(
+        capsule.environment_key_allowlist.iter().any(|name| name == "ANTHROPIC_API_KEY"),
+        "the capsule records the key's variable name: {:?}",
+        capsule.environment_key_allowlist
+    );
+    let reference = session_credential_reference(&session_id);
+    assert!(
+        reference.starts_with("vault://"),
+        "a vault reference: {reference}"
+    );
+    assert_eq!(
+        capsule.credential_references,
+        vec![reference.clone()],
+        "the capsule records the vault reference to the session's entry"
+    );
+    // Recovery reads the entry through the reference (§3.1 rule 3): the
+    // session it names is this one, and its entry opens to the key.
+    let referenced =
+        session_of_credential_reference(&capsule.credential_references[0]).expect("a session");
+    assert_eq!(referenced, session_id);
+    let mut vault = ah_vault::Vault::open(vault_dir.path());
+    vault.unlock(PASS)?;
+    let held = zeroize::Zeroizing::new(vault.open_session_credential(referenced)?);
+    vault.lock();
+    assert_eq!(
+        held.as_slice(),
+        PLANTED_PROVIDER_SECRET.as_bytes(),
+        "the referenced entry holds the key"
+    );
+    // The value is nowhere at rest but sealed in the vault: not in the
+    // capsule or any ledger column, and not in any byte of the database file
+    // (or its journal), whose session row and launch parameters are there.
+    let persisted = fixture.persisted_text(&session_id).await?;
+    assert!(
+        !persisted.contains(PLANTED_PROVIDER_SECRET),
+        "the key reached the durable supervision record"
+    );
+    let db_dir = fixture.db_dir.as_ref().expect("a database file").path();
+    assert!(
+        db_dir.join("daemon.sqlite").is_file(),
+        "vacuity guard: the database is a file"
+    );
+    assert!(
+        !files_holding(db_dir, &session_id)?.is_empty(),
+        "vacuity guard: the session's row is in the database files"
+    );
+    assert_eq!(
+        files_holding(db_dir, PLANTED_PROVIDER_SECRET)?,
+        Vec::<PathBuf>::new(),
+        "the key reached the database"
+    );
+    assert_eq!(
+        files_holding(
+            &vault_dir.path().join("vault").join("objects"),
+            PLANTED_PROVIDER_SECRET
+        )?,
+        Vec::<PathBuf>::new(),
+        "the vault holds the key sealed, not in the clear"
+    );
+
+    // c. The session completes: its entry goes, so the reference does not
+    // outlive it. The recorder publishes the terminal status before the
+    // launcher exits.
+    fixture
+        .store
+        .publish_recorder_terminal_status(&session_id, SessionStatus::Completed)
+        .await?;
+    assert!(
+        !vault_holds(vault_dir.path(), &session_id),
+        "a completed session's entry stayed in the vault"
+    );
+    std::fs::write(fixture.launcher_dir.path().join("go"), b"go")?;
+    wait_until_gone(pid).await?;
+    drop(fixture);
+
+    // b. A locked vault refuses the creation before anything exists.
+    let (vault_dir, _unlocking) = session_vault(PASS);
+    let locked: crate::session_credentials::SharedSessionCredentials =
+        Arc::new(crate::session_credentials::VaultSessionCredentials::new(
+            vault_dir.path().to_path_buf(),
+            Some("not-the-vault-pass".to_string()),
+        ));
+    let fixture = LaunchFixture::with_session_credentials(Vec::new(), locked.clone()).await?;
+    // A worktree session, so a launch would also allocate a workspace.
+    fixture.init_git_workspace()?;
+    let mut request = make_request();
+    request.workspace_path = Some(fixture.workspace_path.to_string_lossy().into_owned());
+    request.working_copy_mode = Some("git_worktree".to_string());
+    request.agents[0].agent.software = AgentSoftware::Claude;
+    request.llm_provider = Some(provider_with_key(PLANTED_PROVIDER_SECRET));
+    let refusal = match fixture.store.create_session(&request).await {
+        Ok(ids) => panic!("a task with a one-off key was created under a locked vault: {ids:?}"),
+        Err(error) => format!("{error:#}"),
+    };
+    assert!(
+        refusal.contains("the vault is locked") && refusal.contains("unlock"),
+        "the refusal asks the owner to unlock the vault: {refusal}"
+    );
+    assert!(
+        !refusal.contains(PLANTED_PROVIDER_SECRET),
+        "the refusal holds no secret"
+    );
+    let rows = |table: &'static str| {
+        let pool = fixture.db.pool().clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM {table}"))
+                .fetch_one(&pool)
+                .await
+        }
+    };
+    assert_eq!(rows("sessions").await?, 0, "no session row");
+    assert_eq!(rows("task_launch_params").await?, 0, "no launch parameters");
+    assert_eq!(rows("session_obligations").await?, 0, "no obligation");
+    assert!(
+        fixture.store.list_sessions(&Default::default()).await?.is_empty(),
+        "no session the executor could claim"
+    );
+    // The executor's own poll finds nothing to launch.
+    fixture.executor.process_queued_tasks().await?;
+    assert!(
+        !fixture.launcher_dir.path().join("pid").exists()
+            && !fixture.launcher_dir.path().join("branch-create-args").exists(),
+        "no launcher process and no workspace allocation ran"
+    );
+    assert!(
+        !fixture.launcher_dir.path().join("worktrees").exists(),
+        "no workspace was created"
+    );
+    assert_eq!(
+        locked.held_sessions().map_err(anyhow::Error::msg)?,
+        Vec::<String>::new(),
+        "no vault entry"
     );
     Ok(())
 }

@@ -1591,6 +1591,15 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
     ) -> Result<Option<zeroize::Zeroizing<String>>, String> {
         Ok(None)
     }
+
+    /// The `vault://` reference to the one-off LLM credential this store
+    /// holds for `session_id` ([`crate::session_credentials::session_credential_reference`]),
+    /// which a supervised launch's capsule records in the value's place
+    /// (Agent Session Supervision §3.1 rule 3); `None` when it holds none, so
+    /// no capsule names an entry that does not exist.
+    async fn session_llm_credential_reference(&self, _session_id: &str) -> Option<String> {
+        None
+    }
     async fn list_sessions(&self, filters: &FilterQuery) -> anyhow::Result<Vec<Session>>;
     async fn list_sessions_for_tenant(
         &self,
@@ -3099,6 +3108,11 @@ struct UncommittedSessionCache {
     /// keeps one: the row is created before the insert commits, so a failed
     /// insert removes it (review of milestone M16, finding 8).
     wait_state_pool: Option<sqlx::AnyPool>,
+    /// The vault that holds the session's one-off LLM credential, sealed
+    /// before this insert began ([`DatabaseSessionStore::seal_session_credential`]):
+    /// the entry goes with a row that never commits, so no key outlives a
+    /// session that never existed (Agent Session Supervision §3.1 rule 3).
+    held_credential: Option<crate::session_credentials::SharedSessionCredentials>,
     armed: bool,
 }
 
@@ -3118,8 +3132,18 @@ impl UncommittedSessionCache {
             broadcasters: Arc::clone(&store.broadcasters),
             active_sessions: Arc::clone(&store.active_sessions),
             events: Arc::clone(&store.events),
+            held_credential: None,
             armed: true,
         }
+    }
+
+    /// The insert's session has a credential sealed in `credentials`.
+    fn holding_credential(
+        mut self,
+        credentials: Option<crate::session_credentials::SharedSessionCredentials>,
+    ) -> Self {
+        self.held_credential = credentials;
+        self
     }
 
     /// The row committed: the cache entries are the session's own.
@@ -3132,6 +3156,32 @@ impl UncommittedSessionCache {
         self.armed = false;
         self.remove(true).await;
         self.forget_wait_state().await;
+        self.forget_credential().await;
+    }
+
+    /// Remove the credential sealed for the session before its row was
+    /// written: the session does not exist. A failure is logged without the
+    /// secret; the start-up sweep removes the entry of a session that is
+    /// gone ([`DatabaseSessionStore::sweep_session_credentials`]).
+    async fn forget_credential(&self) {
+        let Some(credentials) = self.held_credential.clone() else {
+            return;
+        };
+        let session_id = self.session_id.clone();
+        let removed = tokio::task::spawn_blocking(move || credentials.remove(&session_id)).await;
+        match removed {
+            Ok(Ok(_)) => {}
+            Ok(Err(reason)) => warn!(
+                session_id = %self.session_id,
+                %reason,
+                "the LLM credential of a session whose insert failed could not be removed"
+            ),
+            Err(error) => warn!(
+                session_id = %self.session_id,
+                %error,
+                "removing the LLM credential of a session whose insert failed failed"
+            ),
+        }
     }
 
     /// Remove the wait-state row the insert created before its row
@@ -3189,6 +3239,7 @@ impl Drop for UncommittedSessionCache {
             active_sessions: Arc::clone(&self.active_sessions),
             events: Arc::clone(&self.events),
             wait_state_pool: self.wait_state_pool.take(),
+            held_credential: self.held_credential.take(),
             armed: false,
         };
         runtime.spawn(async move {
@@ -3200,6 +3251,7 @@ impl Drop for UncommittedSessionCache {
                 Ok(false) => {
                     pending.remove(false).await;
                     pending.forget_wait_state().await;
+                    pending.forget_credential().await;
                 }
                 Ok(true) => {}
                 Err(error) => warn!(
@@ -3530,33 +3582,68 @@ impl DatabaseSessionStore {
         removed
     }
 
-    /// Keep `request`'s configured LLM credential for `session_id`. A store
-    /// that fails is logged, without the secret: the session runs (the key is
-    /// in its in-memory record), and a relaunch after a restart is refused.
-    async fn keep_session_credential(&self, session_id: &str, request: &CreateTaskRequest) {
+    /// Seal `request`'s one-off LLM credential (`llmProvider.apiKey`) in the
+    /// vault as `session_id`'s entry, before anything of the session exists
+    /// (Agent Session Supervision §3.1 rule 3). `Ok(Some(credentials))` when
+    /// it was sealed there: the caller removes the entry if the session never
+    /// commits ([`UncommittedSessionCache::holding_credential`]); `Ok(None)`
+    /// when nothing was sealed and the session may still be created.
+    ///
+    /// - A vault that exists and does not unlock refuses the creation, with
+    ///   an error that asks the owner to unlock it
+    ///   ([`crate::session_credentials::locked_vault_refusal`]): rule 3
+    ///   refuses a launch with a one-off key "before anything starts, when the
+    ///   vault is locked".
+    /// - No vault on this device, or a vault that unlocked and could not
+    ///   write the entry, is logged without the secret and the session is
+    ///   created as before rule 3 was built (the key is in its in-memory
+    ///   record; a relaunch after a restart is refused, and a supervised
+    ///   launch's capsule records no reference). M4 BLOCKED (box 10) Q2:
+    ///   whether a daemon with no vault should instead refuse the launch is an
+    ///   open operator question (milestone M4, deliverable 10), so this
+    ///   behaviour is kept until it is answered. A failed write of an unlocked
+    ///   vault is not covered by rule 3 either and keeps it too.
+    ///
+    /// A future dropped while the seal runs leaves the entry of a session that
+    /// never existed; the start-up sweep removes it.
+    async fn seal_session_credential(
+        &self,
+        session_id: &str,
+        request: &CreateTaskRequest,
+    ) -> anyhow::Result<Option<crate::session_credentials::SharedSessionCredentials>> {
+        use crate::session_credentials::StoreFailure;
         let (Some(credentials), Some(provider)) = (
             self.session_credentials.clone(),
             request.llm_provider.as_ref(),
         ) else {
-            return;
+            return Ok(None);
         };
+        // A placeholder is the operator's own credential, resolved at launch,
+        // never a key the task carries.
         if provider.api_key_is_placeholder || provider.api_key.is_empty() {
-            return;
+            return Ok(None);
         }
         let secret = zeroize::Zeroizing::new(provider.api_key.clone());
         let id = session_id.to_string();
-        let kept =
-            tokio::task::spawn_blocking(move || credentials.store(&id, secret.as_str())).await;
+        let sealing = credentials.clone();
+        let kept = tokio::task::spawn_blocking(move || sealing.store(&id, secret.as_str())).await;
         match kept {
-            Ok(Ok(())) => {}
-            Ok(Err(reason)) => warn!(
-                session_id = %session_id,
-                %reason,
-                "the session's LLM credential is not kept; a relaunch after a server restart \
-                 will be refused"
-            ),
+            Ok(Ok(())) => Ok(Some(credentials)),
+            Ok(Err(StoreFailure::Locked(reason))) => Err(anyhow::anyhow!(
+                crate::session_credentials::locked_vault_refusal(&reason)
+            )),
+            Ok(Err(failure @ (StoreFailure::NoVault(_) | StoreFailure::Failed(_)))) => {
+                warn!(
+                    session_id = %session_id,
+                    reason = %failure,
+                    "the session's LLM credential is not kept; a relaunch after a server restart \
+                     will be refused"
+                );
+                Ok(None)
+            }
             Err(error) => {
-                warn!(session_id = %session_id, %error, "keeping the session's LLM credential failed")
+                warn!(session_id = %session_id, %error, "keeping the session's LLM credential failed");
+                Ok(None)
             }
         }
     }
@@ -5749,10 +5836,19 @@ impl DatabaseSessionStore {
                 );
 
                 let runtime_config_json = persisted_runtime_config_json(&internal_session);
-                // Taken back out of the cache if the row below never commits,
-                // as in `insert_session_for_team`.
+                // The task's one-off LLM credential, at rest only in the vault
+                // (`crate::session_credentials`), never in this row: sealed
+                // before the session is in the cache the executor claims from
+                // or in the database, so a locked vault refuses the creation
+                // before anything of the session exists (Agent Session
+                // Supervision §3.1 rule 3).
+                let held_credential = self.seal_session_credential(&session_id, request).await?;
+                // Taken back out of the cache, and its credential out of the
+                // vault, if the row below never commits, as in
+                // `insert_session_for_team`.
                 let uncommitted =
-                    UncommittedSessionCache::new(self, &session_id, request.org_id.as_deref());
+                    UncommittedSessionCache::new(self, &session_id, request.org_id.as_deref())
+                        .holding_credential(held_credential);
                 // Publish the authoritative nullable team scope before the
                 // cache row. A concurrent team-scoped list can therefore never
                 // observe a team-owned session as an unscoped cache-only row.
@@ -5909,9 +6005,6 @@ impl DatabaseSessionStore {
                     Some(owning_team.as_ref().map(|team| team.as_str().to_string())),
                 );
                 self.record_session_git(&internal_session.session).await;
-                // The configured LLM credential, at rest only in the vault
-                // (`crate::session_credentials`); never in this row.
-                self.keep_session_credential(&session_id, request).await;
 
                 session_ids.push(session_id.clone());
             }
@@ -6744,6 +6837,39 @@ impl SessionStore for DatabaseSessionStore {
             .await
             .map_err(|error| format!("reading the vault failed: {error}"))?
             .map(Some)
+    }
+
+    async fn session_llm_credential_reference(&self, session_id: &str) -> Option<String> {
+        let credentials = self.session_credentials.clone()?;
+        let id = session_id.to_string();
+        // Whether the entry exists, read without unlocking the vault. One
+        // that cannot be told is recorded as none: recovery then reports the
+        // missing credential (§3.1 rule 3) rather than following a reference
+        // that may name nothing.
+        match tokio::task::spawn_blocking(move || credentials.holds(&id)).await {
+            Ok(Ok(true)) => Some(crate::session_credentials::session_credential_reference(
+                session_id,
+            )),
+            Ok(Ok(false)) => None,
+            Ok(Err(reason)) => {
+                warn!(
+                    session_id = %session_id,
+                    %reason,
+                    "could not tell whether the vault holds the session's LLM credential; its \
+                     launch records no reference to it"
+                );
+                None
+            }
+            Err(error) => {
+                warn!(
+                    session_id = %session_id,
+                    %error,
+                    "looking up the session's LLM credential in the vault failed; its launch \
+                     records no reference to it"
+                );
+                None
+            }
+        }
     }
 
     async fn delete_session(&self, session_id: &str) -> anyhow::Result<()> {

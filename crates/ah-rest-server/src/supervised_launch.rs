@@ -187,6 +187,11 @@ impl SupervisedLaunchService {
             origin,
         )
         .await
+        // A task that was not created started nothing, so it is `refused`
+        // with the reason. That includes a one-off provider key under a
+        // locked vault: the session store refuses it before the session
+        // exists, with the message asking the owner to unlock the vault
+        // (§3.1 rule 3; `crate::session_credentials::locked_vault_refusal`).
         .map_err(|error| {
             SupervisedLaunchRefusal::new(CODE_REFUSED, format!("the task was not created: {error}"))
         })?;
@@ -675,6 +680,92 @@ mod tests {
         let mut none = sub_session_task(workspace, "s");
         none.agents.clear();
         assert!(one_session(&none).is_err());
+    }
+
+    /// Agent Session Supervision §3.1 rule 3 and §3.2 "Request and reply":
+    /// a supervised launch whose task carries a one-off provider key, on a
+    /// daemon whose vault does not unlock, is answered `refused` (a code
+    /// that started nothing) with the message asking the owner to unlock the
+    /// vault, and leaves no session and no obligation behind. The daemon's
+    /// state is the production one (`DefaultServerDependencies`) over an
+    /// in-memory database, its session store keeping credentials in a real
+    /// vault in a temporary directory, opened with the wrong passphrase.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
+    async fn test_session_supervision_a_one_off_key_launch_under_a_locked_vault_is_refused() {
+        const KEY: &str = "sk-supervised-one-off-3f1e9a77c2";
+        let vault_dir = tempfile::tempdir().expect("tempdir");
+        let mut vault = ah_vault::Vault::open(vault_dir.path());
+        vault.create("the-vault-pass").expect("create the vault");
+        vault.lock();
+        let locked: crate::session_credentials::SharedSessionCredentials =
+            std::sync::Arc::new(crate::session_credentials::VaultSessionCredentials::new(
+                vault_dir.path().to_path_buf(),
+                Some("not-the-vault-pass".to_string()),
+            ));
+        let config = crate::config::ServerConfig {
+            session_credentials: Some(locked.clone()),
+            ..crate::config::ServerConfig::default()
+        };
+        let (state, aborts) = crate::dependencies::DefaultServerDependencies::new(config)
+            .await
+            .expect("the daemon's state")
+            .into_state_with_abort_handles();
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let task: CreateTaskRequest = serde_json::from_value(serde_json::json!({
+            "prompt": "p",
+            "repo": { "mode": "none" },
+            "runtime": { "type": "local" },
+            "agents": [{
+                "agent": { "software": "claude", "version": "latest" },
+                "model": "",
+                "count": 1,
+            }],
+            "output": { "format": "text", "flavor": "native" },
+            "workspace_path": workspace.path().to_string_lossy(),
+            "working_copy_mode": "in_place",
+            "llmProvider": { "baseUrl": "http://127.0.0.1:9/v1", "apiKey": KEY },
+        }))
+        .expect("a task");
+
+        let refusal = SupervisedLaunchService::new(state.clone())
+            .with_live_timeout(Duration::from_secs(5))
+            .launch(
+                "one-off-key-locked-vault",
+                SupervisedLaunchRequest { task },
+                SupervisedLaunchCaller::User,
+            )
+            .await
+            .expect_err("a launch with a one-off key under a locked vault is refused");
+        for aborted in aborts {
+            aborted.abort();
+        }
+        assert_eq!(refusal.code, CODE_REFUSED, "{refusal:?}");
+        assert!(
+            refusal.message.contains("the vault is locked") && refusal.message.contains("unlock"),
+            "the refusal asks the owner to unlock the vault: {}",
+            refusal.message
+        );
+        assert!(
+            !refusal.message.contains(KEY),
+            "the refusal holds no secret"
+        );
+        assert!(
+            state
+                .session_store
+                .list_sessions(&Default::default())
+                .await
+                .expect("sessions")
+                .is_empty(),
+            "no session"
+        );
+        let obligations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM session_obligations")
+            .fetch_one(state.db.pool())
+            .await
+            .expect("count obligations");
+        assert_eq!(obligations, 0, "no obligation");
+        assert_eq!(locked.held_sessions(), Ok(Vec::new()), "no vault entry");
     }
 
     #[test]

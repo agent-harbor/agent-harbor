@@ -8007,6 +8007,15 @@ impl TaskExecutor {
         // committed and the one-shot launch fence consumed before the process
         // exists (`managed_launch`, Agent Session Supervision SS-1).
         let task_id = self.session_task_id(&internal_session.session).await.ok().flatten();
+        // The vault entry of the task's one-off provider key, which the
+        // capsule names instead of the value (Agent Session Supervision §3.1
+        // rule 3).
+        let credential_references = self
+            .session_store
+            .session_llm_credential_reference(&internal_session.session.id)
+            .await
+            .into_iter()
+            .collect();
         let managed = managed_launch::ManagedSpawn {
             session: internal_session.session.clone(),
             task_id,
@@ -8022,6 +8031,7 @@ impl TaskExecutor {
             extra_cli_args, // Pass sandbox and ACP configuration as CLI args
             headless: true, // REST API execution has no terminal
             secrets: launch_secrets,
+            credential_references,
         };
         // From the spawn until the process is registered in `running_tasks` the
         // launch is not cancellable: it runs in a task of its own, which
