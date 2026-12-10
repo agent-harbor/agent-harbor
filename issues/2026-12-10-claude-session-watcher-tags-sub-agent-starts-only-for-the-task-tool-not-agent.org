@@ -1,0 +1,65 @@
+#+TITLE: The Claude Code session watcher tags a sub-agent start only for a =Task= call, but Claude Code 2.1.312 names the tool =Agent=, and the specs disagree on the name
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading in a spec-vs-implementation audit; not measured)
+  :area: crates/ah-agents/src/session_watchers/claude_code.rs (=parse_record=, sub-agent tagging)
+  :spec: specs/3rd-Party-Agents/Claude-Code-Recording-Notes.md § Tools "Task (Sub-Agent)", § Sub-Agent Dispatch
+  :severity: low -- the launching call of a current Claude Code sub-agent is not tagged; spec text contradicts itself
+  :END:
+
+* Observed
+
+  The watcher marks a =tool_use= as the start of a sub-agent only when its name
+  is =Task= (session_watchers/claude_code.rs:616-627@0abed1535a):
+  #+begin_example
+  // Also detect Task tool_use entries — these mark the START of a sub-agent.
+  if tool_name == "Task" {
+      if let Some(id) = tool_id { event.sub_agent_id = Some(id.clone()); }
+  }
+  #+end_example
+
+  The live-upgrade sub-agent code in the same repository uses =Agent=
+  (crates/ah-agent-activity/src/subagent.rs:8-15@0abed1535a: "Measured on
+  Claude Code 2.1.312 ... a =PreToolUse= hook for the =Agent= tool";
+  =pub const AGENT_TOOL: &str = "Agent";=), and the launcher's hook matcher is
+  ="Agent"= (crates/ah-agents/src/claude.rs =snapshot_hook_settings=,
+  claude.rs:2449@0abed1535a). So for 2.1.312 transcripts the watcher's
+  =Task= branch never fires.
+
+* Expected
+
+  The specs disagree:
+
+  - specs/3rd-Party-Agents/Claude-Code-Recording-Notes.md:79-83@0abed1535a and
+    :100@0abed1535a: "Claude Code uses the =Task= tool to spawn sub-agents."
+  - specs/3rd-Party-Agents/Claude-Code-Hooks.md:105@0abed1535a: matcher
+    "=Task= - Subagent tasks".
+  - specs/3rd-Party-Agents/Claude-Code.md:729@0abed1535a (§ Live-upgrade
+    declaration, =sub_agent_report=): "The =PreToolUse= (matcher =Agent=) and
+    =SubagentStop= hooks also fire for it (verified, 2.1.312 ...)".
+  - specs/LLM-Traffic-Visualizer.md:210@0abed1535a: "a =Task= or =Agent= tool
+    call".
+
+  The Recording Notes should name both (=Task= for older releases, =Agent= for
+  current ones), and the watcher should accept both.
+
+* Evidence
+
+  Code reading. Test idea: feed the watcher the 2.1.312 assistant record
+  ={"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Agent","input":{...}}]}}=
+  and assert the resulting =ToolUse= event has =sub_agent_id == Some("t1")=.
+  Today it is =None=; with =name: "Task"= it is =Some("t1")=.
+
+  Before changing the tag, check its consumer
+  =ah_llm_usage::claude_transcript_usage_event= (called from
+  crates/ah-tui/src/record.rs:4043@0abed1535a with =event.sub_agent_id.is_some()=):
+  a tagged launching call would mark the parent's own request as a sub-agent
+  request. The tag on the launching call and the role of the request may need
+  to be separated.
+
+* Related
+
+  specs/Sub-Session-Reporting.md, specs/Live-Upgrades.md (LU-M5 sub-agent tracking).

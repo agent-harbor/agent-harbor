@@ -1,0 +1,37 @@
+#+TITLE: FEED-44 shows "Save as default" only when the style differs, while ETS-AREQ3 (and the code) keep it disabled with a check
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =specs/Design-System/WebUI/activity-feed.md= (FEED-44) vs =specs/Executive-Turn-Summary.md= (ETS-AREQ3)
+  :spec: =specs/Design-System/WebUI/activity-feed.md= FEED-44, § 2.4 GUI styles
+  :severity: low -- spec contradiction; the code follows ETS-AREQ3
+  :END:
+
+* Observed
+
+  =GuiStyleControl.tsx:134-151@0abed1535a= always renders the item; while
+  =props.level === props.saved= it is =aria-disabled=, shows "✓" and reads
+  "Saved as default". (Its =title= names =ui.activity.verbosity=, while ETS-AREQ3 names =ui.activity.style=.)
+
+* Expected
+
+  =activity-feed.md:404-405@0abed1535a= (FEED-44): ""Save as default"
+  (ETS-AREQ3) appears only when the style differs from the saved one."
+  =specs/Executive-Turn-Summary.md:155-156@0abed1535a= (ETS-AREQ3): "The item is
+  disabled, with a check, while the current style is the saved one." Align
+  FEED-44 with ETS-AREQ3 (FEED-44 defers to ETS for the menu).
+
+* Evidence
+
+  Spec reading; code as cited.
+
+* Reproduction / test idea
+
+  n/a (spec edit).
+
+* Related
+
+  —

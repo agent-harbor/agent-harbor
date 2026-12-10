@@ -1,0 +1,74 @@
+#+TITLE: ah account-limits exits 1, not the usage status 2, for an invalid --history window or --since value
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (spec-vs-implementation audit, code reading)
+  :area: =crates/ah-cli/src/credentials/status.rs= (=HistoryRequest::parse=, =parse_since=), =crates/ah-cli/src/account_limits.rs= (=AccountLimitsArgs::options=, =AccountLimitsArgs::run=)
+  :spec: =specs/CLI/account-limits.md= § "Exit status"
+  :severity: low
+  :END:
+
+* Observed
+
+  =--history <WINDOW>= and =--since= are free strings to clap. They are
+  validated after parsing, in =HistoryRequest::parse= and =parse_since=
+  (crates/ah-cli/src/credentials/status.rs:201-229 and :246-269@0abed1535a),
+  which return a plain =anyhow= error:
+
+  #+begin_src rust
+  let kind = ah_account_limits::WindowKind::parse(&spelling).map_err(|_| {
+      anyhow!("--history takes a window kind: 5h, {}", ...)
+  })?;
+  ...
+  let invalid =
+      || anyhow!("--since takes a duration back from now (90m, 36h, 7d, 2w) or an RFC 3339 time");
+  #+end_src
+
+  =AccountLimitsArgs::run= propagates the error with =?=
+  (crates/ah-cli/src/account_limits.rs:138-145@0abed1535a). It is not a
+  =LimitsExit=, so =main= returns it as an ordinary error
+  (crates/ah-cli/src/main.rs:1393-1398@0abed1535a) and the process exits 1.
+  Other invalid option values, such as =--sort bankable=, =--timeout-seconds 0=,
+  =--hub-timeout 0s= or =--limit 0=, are refused by clap with status 2. The test
+  =the_argument_guards_refuse_what_the_spec_refuses= (account_limits.rs:323-345) asserts
+  status 2 for the first three (=--limit= is held by its clap range) and has
+  no invalid =--history= or =--since= case.
+
+* Expected
+
+  specs/CLI/account-limits.md:85-91@0abed1535a, § "Exit status":
+
+  #+begin_quote
+  | 1 | An error: an unknown or ambiguous ACCOUNT, an unreadable answer, a `--refresh` no daemon could make |
+  | 2 | A usage error, a URL given to `--hub`, a `--hub` name the catalog does not have, a `--hub-timeout` out of range |
+  #+end_quote
+
+  A WINDOW that is not one of the listed kinds ("5h (or rolling_5h),
+  weekly, daily, monthly, per_minute, credits, overage, other", :156-160)
+  and a =--since= that is neither a duration nor an RFC 3339 time are
+  usage errors. A script that tells "bad invocation" (2) apart from
+  "the account does not exist / the read failed" (1) gets the wrong answer.
+
+* Evidence
+
+  Inferred from code reading, not measured. Followed the call chain
+  =AccountLimitsArgs::run= → =options()= → =HistoryRequest::parse= /
+  =parse_since=, and from there to the =main= dispatch; nothing maps these errors to =EXIT_USAGE=
+  (=grep -n "EXIT_USAGE" crates/ah-cli/src/credentials/*.rs= finds only the
+  unknown =--hub= name in hub_view.rs).
+
+* Reproduction or test idea
+
+  =ah account-limits claude:work --history fortnightly; echo $?= and
+  =ah account-limits claude:work --history 5h --since yesterday; echo $?= both print 1
+  today, and the spec says 2. Test: add both argument vectors to
+  =the_argument_guards_refuse_what_the_spec_refuses=, or give =--history= and
+  =--since= clap =value_parser=s that wrap =WindowKind::parse= and the
+  duration/RFC 3339 grammar, so clap refuses them with status 2.
+
+* Related
+
+  - =ah credentials status --history= shares =HistoryRequest::parse=
+    (specs/CLI/credentials.md lists "2 usage error" too).

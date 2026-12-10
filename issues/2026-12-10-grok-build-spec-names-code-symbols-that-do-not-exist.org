@@ -1,0 +1,39 @@
+#+TITLE: Grok-Build.md names acp_binary_name() and test_grok_prepare_launch_noninteractive, neither of which exists
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (spec-vs-implementation audit ah-3p-b, code reading)
+  :area: =tests/e2e-tests/acp-client-runs-scenario/src/agent_types.rs= (=AgentType::binary_name=, =acp_args=); =crates/ah-agents/src/grok.rs= tests
+  :spec: =specs/3rd-Party-Agents/Grok-Build.md= § Integration Path Decision ("AH mapping"); § Empirical verification ("Rust verification")
+  :severity: low -- stale symbol names in a spec; a reader cannot find the cited code
+  :classification: DIFFERS
+  :END:
+
+* Observed
+  - No =acp_binary_name= exists anywhere in the code (=rg acp_binary_name crates tests= finds nothing).
+    The ACP mapping lives in =AgentType::binary_name()= / =acp_args()= of the scenario harness
+    (tests/e2e-tests/acp-client-runs-scenario/src/agent_types.rs:466, test at :1698-1700) and in
+    =get_acp_launch_command=, =AcpLaunchCommand { binary: "grok", args: ["agent", "stdio"] }=
+    (crates/ah-core/src/agent_catalog.rs:964-967@0abed1535a).
+  - No =test_grok_prepare_launch_noninteractive= exists. The grok.rs tests that do what the spec
+    describes are =test_grok_prepare_launch_headless= and =test_grok_prepare_launch_headless_live=
+    (crates/ah-agents/src/grok.rs, =#[cfg(all(test, feature = "grok-build"))]=).
+
+* Expected
+  Grok-Build.md:46@0abed1535a: "**AH mapping:** `acp_binary_name()` → `\"grok\"`, `acp_args()` → `[\"agent\", \"stdio\"]`."
+  Grok-Build.md:346: "Rust verification: `test_grok_prepare_launch_noninteractive` in `crates/ah-agents/src/grok.rs`
+  (build with `--features grok-build`) asserts command args/env and spawns `grok -p` ..."
+
+* Evidence
+  Inferred from code reading, not executed.
+  - =rg -n 'acp_binary_name|test_grok_prepare_launch_noninteractive' crates tests= (no hits)
+  - =rg -n 'fn test_grok_prepare_launch' crates/ah-agents/src/grok.rs=
+
+* Reproduction / test idea
+  A spec-symbol lint (or a grep in =just lint-specs=) that fails when a backticked =test_*= or
+  =fn()= name in specs/3rd-Party-Agents/*.md has no definition in the tree.
+
+* Related
+  milestones/Grok-Build-Integration.milestones.org (M0/M2 deliverables use the same old names).

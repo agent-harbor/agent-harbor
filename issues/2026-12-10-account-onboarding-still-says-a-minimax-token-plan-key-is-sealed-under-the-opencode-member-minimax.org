@@ -1,0 +1,51 @@
+#+TITLE: Account-Onboarding.md still says a MiniMax Token Plan key is sealed under the OpenCode member =minimax=, which M22 re-keyed to =minimax-coding-plan=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (spec-vs-implementation audit ah-3p-b, code reading)
+  :area: =crates/ah-credentials/src/onboarding.rs= (=KeyPlan::opencode_member=, =opencode_member_for=); =crates/ah-agents/src/opencode.rs= (=provider_env_keys= doc comment)
+  :spec: =specs/Account-Onboarding.md= § Coding-plan providers; =specs/3rd-Party-Agents/MiniMax-Code.md= § OpenCode provider-mapping path, gap 1
+  :severity: low -- stale spec and doc comment; an integrator reading the account payload shape looks for the wrong member
+  :classification: CONTRADICTS
+  :END:
+
+* Observed
+  The code seals a new MiniMax key under =minimax-coding-plan= (=minimax-cn-coding-plan= for =region=cn=):
+  #+begin_example
+  crates/ah-credentials/src/onboarding.rs:143   KeyPlan::Minimax => "minimax-coding-plan",
+  crates/ah-credentials/src/onboarding.rs:151-157  opencode_member_for: region=cn -> "minimax-cn-coding-plan"
+  #+end_example
+  =account_ref.rs:211-229= (=OPENCODE_COLLECTOR_KEYS=) reads =minimax-coding-plan= first, then legacy =minimax=.
+
+  The doc comment of =provider_env_keys= (=crates/ah-agents/src/opencode.rs:114@0abed1535a=) still says
+  "=minimax= is the member onboarding seals a MiniMax Token Plan key under".
+
+* Expected
+  The two specs disagree:
+  - =specs/3rd-Party-Agents/MiniMax-Code.md:488-495@0abed1535a=: "Member id -- decided: re-key to
+    =minimax-coding-plan=. ... =ah accounts add minimax= seals new keys there (=KeyPlan::opencode_member=); the limit
+    collector ... and the coding-plan member list ... read both ids, so an account sealed under =minimax= before the
+    change keeps working." Gap 2 (=:496-503=) adds =minimax-cn-coding-plan= for a China key.
+  - =specs/Account-Onboarding.md:144-152@0abed1535a=: "Their keys are sealed as an OpenCode account payload keyed by
+    models.dev provider id (=moonshotai=, =zai-coding-plan=, =minimax=)", with the example
+    ={ "minimax": { "type": "api", "key": "<sealed>", "group_id": "<id>" } }=.
+  The code follows MiniMax-Code.md. Account-Onboarding.md (and the opencode.rs comment) should name
+  =minimax-coding-plan= / =minimax-cn-coding-plan= and keep =minimax= as the legacy id that is still read.
+
+* Evidence
+  Inferred from code reading, not executed.
+  #+begin_example
+  rg -n "KeyPlan::Minimax =>" crates/ah-credentials/src/onboarding.rs
+  rg -n "zai-coding-plan., .minimax" specs/Account-Onboarding.md
+  rg -n "member onboarding seals a MiniMax" crates/ah-agents/src/opencode.rs
+  #+end_example
+
+* Reproduction / test idea
+  Documentation fix. A unit test in =crates/ah-credentials/src/onboarding.rs= already pins the member
+  (=a_china_region_minimax_key_is_sealed_under_its_own_member_unprobed=); no code test shows the spec drift.
+
+* Related
+  =milestones/2026-11-23-MiniMax-Code-Integration.milestones.org= M22 (closed; re-key done in code);
+  =specs/3rd-Party-Agents/Zai-ZCode.md= (same pattern for =zai-coding-plan=, which Account-Onboarding names correctly).

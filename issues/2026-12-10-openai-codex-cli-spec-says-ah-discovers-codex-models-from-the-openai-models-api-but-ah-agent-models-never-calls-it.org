@@ -1,0 +1,48 @@
+#+TITLE: OpenAI-Codex-CLI.md says Agent Harbor discovers Codex models from the OpenAI models API, but =ah agent models= never calls it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (spec-vs-implementation audit ah-3p-b, code reading)
+  :area: =crates/ah-cli/src/agent/models.rs= (=AgentModelsArgs::list_models=), =crates/ah-core/src/agent_catalog.rs= (=acp_stdio_launch_command= for =AgentSoftware::Codex=)
+  :spec: =specs/3rd-Party-Agents/OpenAI-Codex-CLI.md= § Model Selection, "Programmatic Model Discovery"
+  :severity: low -- stale description of our own model listing; no wrong data, but an integrator relying on it expects the live OpenAI list
+  :classification: DIFFERS
+  :END:
+
+* Observed
+  =ah agent models --agent codex= (=models.rs:86@0abed1535a=, =list_models=)
+  probes the agent over ACP when =acp_stdio_launch_command= is set and
+  otherwise falls back to the static catalog (=source: "catalog"=). For Codex
+  the ACP command is =codex-acp= only when it is on =PATH=
+  (=agent_catalog.rs:946@0abed1535a=: =if which::which("codex-acp").is_ok()=),
+  else =None=, so the result is the catalog's single
+  =model_defaults::agent_model(AgentSoftware::Codex)= entry
+  (=agent_catalog.rs:465@0abed1535a=). No code path issues
+  =GET https://api.openai.com/v1/models=, parses a documented model list, or
+  queries an Ollama endpoint.
+
+* Expected
+  =specs/3rd-Party-Agents/OpenAI-Codex-CLI.md:224@0abed1535a=:
+  "Codex CLI doesn't expose a direct model listing command. Agent Harbor uses:
+  - Query OpenAI API: =GET https://api.openai.com/v1/models= (requires =OPENAI_API_KEY=)
+  - Parse known model list from documentation
+  - For third-party providers (Ollama), query their model endpoints"
+
+* Evidence
+  Inferred from code reading, not executed.
+  - =rg -n 'v1/models' crates/ah-cli crates/ah-core/src/acp_probing.rs crates/ah-core/src/agent_catalog.rs crates/ah-agents/src/codex.rs= -> no hits
+  - =sed -n 79,175p crates/ah-cli/src/agent/models.rs= (ACP probe, then catalog)
+  - =sed -n 946,955p crates/ah-core/src/agent_catalog.rs=
+
+* Reproduction / test idea
+  With =codex-acp= absent from =PATH= and =OPENAI_API_KEY= set, run
+  =ah agent models --agent codex --output-format json=: =source= is ="catalog"=
+  and one model is listed. Either fix the spec to describe the ACP-probe /
+  catalog sources (as =models.rs= module docs do), or add the API query; a test
+  in =crates/ah-cli/src/agent/models.rs= could pin the chosen source.
+
+* Related
+  - Same pattern for Claude Code (claimed by area 3p-a, =Claude-Code.md:591=).
+  - =specs/Model-Selection.md=
