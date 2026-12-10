@@ -72,6 +72,11 @@ const MAX_IDEMPOTENCY_KEY_CHARS: usize = 256;
 /// validated; never on a single-user hub's open tenant-zero path, since a
 /// token issued there would let anyone who can reach the port write into an
 /// agent's context.
+///
+/// The route handlers read it as the tenant-administrator signal as well:
+/// only a request carrying it may create, change or delete a `tenant` or
+/// `delegated_agent` route on a hub that authenticates its callers
+/// (`handlers::authorize_route_mutation`).
 #[derive(Debug, Clone, Copy)]
 pub struct OperatorCredential;
 
