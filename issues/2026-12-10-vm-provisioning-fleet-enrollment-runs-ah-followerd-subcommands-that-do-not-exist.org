@@ -1,0 +1,50 @@
+#+TITLE: VM provisioning's fleet-enrollment step runs =ah-followerd enroll= / =status=, which do not exist
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: crates/ah-vm-provision/src/steps/fleet_enroll.rs, crates/ah-followerd/src/lib.rs
+  :kind: divergence
+  :severity: high
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =crates/ah-vm-provision/src/steps/fleet_enroll.rs:290-347@3f2dea326c=
+  runs =ah-followerd enroll --fleet ... --name ... --os ...= and
+  =ah-followerd status=; =ah-followerd='s clap =Args=
+  (=crates/ah-followerd/src/lib.rs:73-117=) has no subcommands. The mock
+  tests assert only the command string.
+
+  Severity: high. Enrollment fails on every real VM.
+
+* Expected
+
+  =specs/Existing-VM-Fleet-Setup.md:207@3f2dea326c= "Step 7: Fleet
+  Enrollment" enrolls the VM (it runs
+  =ah-followerd --fleet <name> --name <vm-name> --os <os> --tag <tags>=).
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only. Audit item VF-2 in
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test, in =crates/ah-vm-provision/tests/=: take the command lines
+  =FleetEnrollStep= builds for enrollment and status and parse each with
+  =ah_followerd::Args::try_parse_from=, asserting both parse. Both fail
+  today on the unexpected =enroll= / =status= argument. Control: the
+  spec's form, =ah-followerd --fleet dev-fleet --name test-host --os linux=,
+  parses today.

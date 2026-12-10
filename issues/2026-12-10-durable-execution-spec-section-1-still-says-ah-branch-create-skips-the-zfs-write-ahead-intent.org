@@ -1,0 +1,52 @@
+#+TITLE: Durable-Execution-State-and-HA §1 still says =ah branch create= skips the ZFS write-ahead intent that M19 added
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: specs/Durable-Execution-State-and-HA.md
+  :kind: stale
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =specs/Durable-Execution-State-and-HA.md:99-103@3f2dea326c= (§1) says
+  the non-AgentHarborFS =ah branch create= path "does not yet commit a
+  matching write-ahead =ResourceIntent= ... this critical gap is recorded
+  below"; :193-200 of the same spec says M19 closed it, and
+  =BranchCreateArgs::run_local=
+  (=crates/ah-cli/src/rest_branch_cmd.rs:1533-1540@3f2dea326c=) calls
+  =prepare_with_zfs_intent= / =prepare_with_persistent_zfs_intent=;
+  =milestones/Task-Resource-Management.milestones.org= M19 is ticked with
+  =production_zfs_intent_precedes_substrate_allocation= passing. "Recorded
+  below" points at no gap.
+
+  Severity: low (it overstates an open data-integrity gap).
+
+* Expected
+
+  Replace the §1 sentence with what is still open (M20, the live
+  killed-process acceptance).
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only. Audit item DUR-1 of
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate this: it is documentation text the code has
+  moved past. It is confirmed by an independent reader re-checking the quotes
+  in * Observed against the cited code at the current tip, and closed by the
+  edit to the document.
