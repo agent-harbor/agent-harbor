@@ -479,6 +479,9 @@ jobs:
       - name: Verify content-bound large-file hook policy
         run: just test-large-file-hook
 
+      - name: Verify the AMPA handoff spec keeps its URL a bearer secret
+        run: just check-ampa-handoff-doc
+
       # Fail the merge on a lock file that does not satisfy `--locked`. This
       # is first because it is seconds long and because while it is broken
       # NOTHING in the workspace builds `--locked` — every later step in every

@@ -5924,6 +5924,16 @@ test-large-file-hook:
 check-connector-host-doc:
     @python3 "{{root-dir}}/tests/connector_host_doc_contract.py"
 
+# The proposed AMPA amendment that makes an attention request's handoff URL a
+# bearer secret (AMPA § 10.7), and the Notification Routing, UI-automation and
+# Computer Use text that points at it, checked against the router's `SinkKind`.
+# The first run is the docs check, which calibrates its matchers on known text
+# before it believes a result. The second proves it: each mutation, starting
+# with § 10.7 taken out again, must make the check fail.
+check-ampa-handoff-doc:
+    @python3 "{{root-dir}}/tests/ampa_handoff_secret_doc_contract.py"
+    @python3 "{{root-dir}}/tests/ampa_handoff_secret_doc_contract.py" --mutations
+
 # Real hosted production-readiness browser gate: build the exact CSR bundle,
 # serve it from the production Server path over a fresh PostgreSQL database,
 # and drive it with Chromium using a real DB-backed cookie session.
