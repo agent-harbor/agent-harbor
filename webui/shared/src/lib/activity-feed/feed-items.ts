@@ -286,7 +286,9 @@ export interface FeedOptions {
   self?: { id?: string; name?: string };
   /**
    * The account id of the session's owner, a human participant even before
-   * they write anything (FST-1).
+   * they write anything (FST-1). Give it with `self`: without the viewer's
+   * id the owner counts as another participant, so the owner's own
+   * unattributed inputs would not be `self`.
    */
   ownerId?: string;
   /** Strip this prefix from paths; detected from the events when absent. */
@@ -996,7 +998,7 @@ interface Context {
   events: AnyEvent[];
   root: string;
   self: { id?: string; name?: string };
-  /** The account ids of the session's human participants: its owner and its user inputs' authors. */
+  /** The account ids of the session's human participants (humanParticipants). */
   participants: ReadonlySet<string>;
   /** Session model at each event, sub-agent events left out. */
   models: string[];
@@ -1038,14 +1040,24 @@ function subagentModels(events: readonly AnyEvent[]): Map<string, string> {
   return out;
 }
 
-/** The account ids of the session's human participants (FST-1): the owner and the authors of its user inputs. */
+/**
+ * The account ids of the session's human participants (FST-1): the owner,
+ * the authors of its user inputs and whoever resumed it.
+ */
 function humanParticipants(events: readonly AnyEvent[], ownerId: string | undefined): Set<string> {
   const out = new Set<string>();
   const owner = ownerId?.trim();
   if (owner) out.add(owner);
   for (const event of events) {
+    const type = str(event['type']);
+    // A resume names the human who resumed the session by account id.
+    if (type === 'session_resumed') {
+      const id = str(event['participant_id']).trim();
+      if (id) out.add(id);
+      continue;
+    }
     // A sub-agent's prompt is a `user_input` too, written by the agent.
-    if (str(event['type']) !== 'user_input' || subagentCallOf(event)) continue;
+    if (type !== 'user_input' || subagentCallOf(event)) continue;
     const id = str(event['user_id']).trim();
     if (id) out.add(id);
   }

@@ -106,6 +106,15 @@ describe('the author of an unattributed message (FST-1)', () => {
     expect(rows.map(row => row.author.role)).toEqual(['operator']);
   });
 
+  it('is not the viewer after another operator resumed the session', () => {
+    // A resume names its participant by account id (session_resumed.participant_id).
+    const rows = humanRows([
+      { type: 'session_resumed', participant_id: ALICE.user_id, timestamp: T0 },
+      userInput(5, 'Skip the slow suite'),
+    ]);
+    expect(rows.map(row => row.author.role)).toEqual(['operator']);
+  });
+
   it('is the viewer in a session the viewer owns, with no one else in it', () => {
     const rows = humanRows([userInput(0, 'Skip the slow suite')], SELF.id);
     expect(rows.map(row => row.author.role)).toEqual(['self']);

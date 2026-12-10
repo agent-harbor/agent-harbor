@@ -167,7 +167,11 @@ export interface ActivityFeedProps {
   spacing?: FeedSpacing;
   /** The viewer: user inputs with this account id are "you" (FST-1). */
   self?: { id?: string; name?: string };
-  /** The session owner's account id, a human participant of the session (FST-1). */
+  /**
+   * The session owner's account id, a human participant of the session
+   * (FST-1). Give it with `self`, or the owner's own unattributed inputs
+   * read as another operator's.
+   */
   ownerId?: string;
   /**
    * The events are a conversation's turns (`lib/conversation-events.ts`): the
