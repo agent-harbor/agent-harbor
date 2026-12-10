@@ -3748,7 +3748,7 @@ where
         &request_body,
         first_headers,
         "forward upstream request",
-        inference_endpoint && is_responses_inference_request(&request.method, &request.target),
+        inference_endpoint && is_responses_inference_request(&request.method, upstream_url.path()),
     )
     .await?;
     if let Some(deferred_tool_results) = deferred_tool_results {
@@ -4228,7 +4228,7 @@ async fn handle_h2_request(
         &request_body,
         first_headers,
         "forward upstream h2 request",
-        inference_endpoint && is_responses_inference_request(&method, target),
+        inference_endpoint && is_responses_inference_request(&method, upstream_url.path()),
     )
     .await?;
     if let Some(deferred_tool_results) = deferred_tool_results {
@@ -5777,27 +5777,37 @@ fn upstream_url(base_url: &str, target: &str) -> Result<reqwest::Url> {
         .with_context(|| format!("join upstream base {} and target {}", base_url, target))
 }
 
+/// The URL a request is forwarded to, and whether it is an inference request.
+///
+/// The decision is made on the path of the URL [`upstream_url`] resolves the
+/// target to on the route's upstream, never on the target's own spelling, so
+/// the path judged and the path forwarded cannot disagree. Parsed alone, a
+/// scheme-only target such as `https:/v1/messages` names host `v1` and path
+/// `/messages`, yet joined onto an `https` base it is forwarded to
+/// `/v1/messages`; a relative target (`messages`) joined onto a base with a
+/// path (`https://host/v1/`) is forwarded to `/v1/messages` (issue
+/// 2026-11-15, `specs/Active-Proxy.md` § "Transformation ordering with secret
+/// shielding", `specs/Spend-Circuit-Breakers.md` § "Boundary 1"). A backend
+/// endpoint of a route with a custom backend goes to that backend at the
+/// same resolved path and query.
 fn upstream_url_for_request(
     route: &MitmRoute,
     origin_host: &str,
     method: &str,
     target: &str,
 ) -> Result<(reqwest::Url, bool)> {
-    let inference_endpoint = is_known_llm_inference_endpoint(origin_host, method, target);
+    let upstream = upstream_url(&route.upstream_base_url, target)?;
+    let path = upstream.path();
+    let inference_endpoint = is_known_llm_inference_endpoint(origin_host, method, path);
     let backend_endpoint =
-        inference_endpoint || is_known_llm_backend_support_endpoint(origin_host, method, target);
-    let custom_backend_selected = backend_endpoint && route.custom_backend_base_url.is_some();
-    let base_url = if backend_endpoint {
-        route.custom_backend_base_url.as_deref().unwrap_or(&route.upstream_base_url)
-    } else {
-        &route.upstream_base_url
-    };
-    let target = if custom_backend_selected {
-        origin_form_target(target)
-    } else {
-        target.to_string()
-    };
-    Ok((upstream_url(base_url, &target)?, inference_endpoint))
+        inference_endpoint || is_known_llm_backend_support_endpoint(origin_host, method, path);
+    match route.custom_backend_base_url.as_deref().filter(|_| backend_endpoint) {
+        Some(custom_backend) => Ok((
+            upstream_url(custom_backend, &origin_form_target(upstream.as_str()))?,
+            inference_endpoint,
+        )),
+        None => Ok((upstream, inference_endpoint)),
+    }
 }
 
 /// Fail unless `upstream_url` is on the origin (scheme, host, port) of
@@ -13824,8 +13834,115 @@ data: [DONE]
         assert_eq!(request_path("/.."), "/");
     }
 
+    /// Spellings of `POST /v1/messages` that name a scheme without an
+    /// authority (`https:/…`, `https:…`, backslashes, upper-case scheme).
+    /// [`upstream_url`] joins each onto the route's base, so the provider
+    /// receives `/v1/messages`; parsed alone, `https:/v1/messages` names host
+    /// `v1` and path `/messages`. HTTP/2 refuses them as `:path` values, so
+    /// they reach the MITM over HTTP/1.1 only.
+    const SCHEME_ONLY_MESSAGES_TARGETS: &[&str] = &[
+        "https:/v1/messages",
+        "https:v1/messages",
+        "https:\\v1\\messages",
+        "HTTPS:/v1/messages",
+        "https:/v1/x/../messages",
+    ];
+
+    /// [`SCHEME_ONLY_MESSAGES_TARGETS`] in the scheme of the plain-HTTP
+    /// stand-in backend, for `transport`. A scheme-only target is joined onto
+    /// the route's base only when it names the base's own scheme (WHATWG URL,
+    /// <https://url.spec.whatwg.org/#scheme-state>); `https:/v1/messages` on
+    /// an `http` base is the absolute `https://v1/messages`. HTTP/2 refuses
+    /// these targets, so they are sent over HTTP/1.1 only.
+    fn scheme_only_targets_for_plain_http_backend(transport: AgentTransport) -> Vec<String> {
+        match transport {
+            AgentTransport::Http11 => SCHEME_ONLY_MESSAGES_TARGETS
+                .iter()
+                .map(|target| {
+                    let (scheme, rest) = target.split_once(':').expect("a scheme-only target");
+                    let scheme = if scheme == "HTTPS" { "HTTP" } else { "http" };
+                    format!("{scheme}:{rest}")
+                })
+                .collect(),
+            AgentTransport::Http2 => Vec::new(),
+        }
+    }
+
     /// The origin every dot-segment test request names.
     const DOT_SEGMENT_HOST: &str = "api.anthropic.com";
+
+    /// The inference decision of [`upstream_url_for_request`] is made on the
+    /// path of the URL it returns, the one the request is forwarded to, so
+    /// the two never disagree: for dot-segment and scheme-only targets, and
+    /// for a relative target joined onto a base URL that has a path.
+    #[test]
+    fn mitm_upstream_url_for_request_classifies_the_forwarded_path() {
+        let route = |base: &str| MitmRoute {
+            upstream_base_url: base.to_string(),
+            custom_backend_base_url: None,
+        };
+        let anthropic = "https://api.anthropic.com";
+        let mut cases: Vec<(&str, &str, &str, &str, bool)> = std::iter::once("/v1/messages")
+            .chain(DOT_SEGMENT_MESSAGES_TARGETS.iter().copied())
+            .chain(SCHEME_ONLY_MESSAGES_TARGETS.iter().copied())
+            .map(|target| (anthropic, DOT_SEGMENT_HOST, target, "/v1/messages", true))
+            .collect();
+        cases.extend([
+            (
+                "https://api.openai.com",
+                "api.openai.com",
+                "https:/v1/responses",
+                "/v1/responses",
+                true,
+            ),
+            (
+                "https://api.anthropic.com/v1/",
+                DOT_SEGMENT_HOST,
+                "messages",
+                "/v1/messages",
+                true,
+            ),
+            (
+                anthropic,
+                DOT_SEGMENT_HOST,
+                "https:/v1/models",
+                "/v1/models",
+                false,
+            ),
+            (
+                anthropic,
+                DOT_SEGMENT_HOST,
+                "/v1/messages/count_tokens",
+                "/v1/messages/count_tokens",
+                false,
+            ),
+        ]);
+        for (base, host, target, forwarded_path, inference) in cases {
+            let (url, judged) = upstream_url_for_request(&route(base), host, "POST", target)
+                .unwrap_or_else(|error| panic!("{base} {target}: {error:#}"));
+            assert_eq!(
+                url.path().trim_end_matches('/'),
+                forwarded_path,
+                "{base} {target}: the forwarded path"
+            );
+            assert_eq!(
+                url.origin(),
+                reqwest::Url::parse(base).expect("base URL").origin(),
+                "{base} {target}: forwarded on the route's origin"
+            );
+            assert_eq!(
+                request_path(url.path()),
+                forwarded_path,
+                "{base} {target}: request_path agrees with the forwarded URL"
+            );
+            assert_eq!(
+                judged,
+                inference,
+                "{base} {target}: judged on {}",
+                url.path()
+            );
+        }
+    }
 
     /// A plain-HTTP provider stand-in: answers every request `200` with a
     /// small JSON body and keeps each request's target and body.
@@ -14036,8 +14153,10 @@ data: [DONE]
                 "{transport:?}: a non-inference body is relayed as sent"
             );
 
-            for target in
-                std::iter::once("/v1/messages").chain(DOT_SEGMENT_MESSAGES_TARGETS.iter().copied())
+            let scheme_only = scheme_only_targets_for_plain_http_backend(transport);
+            for target in std::iter::once("/v1/messages")
+                .chain(DOT_SEGMENT_MESSAGES_TARGETS.iter().copied())
+                .chain(scheme_only.iter().map(String::as_str))
             {
                 let (upstream_target, relayed) = shielded_upstream(target, transport).await;
                 log.record(&format!("{transport:?} {target}"), &upstream_target);
@@ -14116,8 +14235,10 @@ data: [DONE]
             );
             assert_eq!(received.lock().expect("backend record lock").len(), 1);
 
-            for target in
-                std::iter::once("/v1/messages").chain(DOT_SEGMENT_MESSAGES_TARGETS.iter().copied())
+            let scheme_only = scheme_only_targets_for_plain_http_backend(transport);
+            for target in std::iter::once("/v1/messages")
+                .chain(DOT_SEGMENT_MESSAGES_TARGETS.iter().copied())
+                .chain(scheme_only.iter().map(String::as_str))
             {
                 received.lock().expect("backend record lock").clear();
                 let status = mitm_post_status(context.clone(), transport, target, body).await;
