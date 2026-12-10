@@ -40,6 +40,10 @@ pub(crate) async fn load_session_events_batch(
     let state = state.clone();
     let session_ids = session_ids.to_vec();
     let recorders = recorder_processes().await;
+    // As in [`load_ahr_session_events`]: the decodes stop once this page's
+    // load is no longer awaited.
+    let awaited = AwaitedLoad::default();
+    let still_awaited = awaited.flag();
     let ahr_events = tokio::task::spawn_blocking(move || -> ServerResult<_> {
         let mut events_by_session = HashMap::with_capacity(session_ids.len());
         for session_id in session_ids {
@@ -53,7 +57,9 @@ pub(crate) async fn load_session_events_batch(
                 state.config.recordings_dir.as_deref(),
                 &session_id,
             ) {
-                Some(path) => match load_ahr_session_events_from_path(&path, &session_id) {
+                Some(path) => match load_ahr_session_events_from_path(&path, &session_id, || {
+                    still_awaited.load(std::sync::atomic::Ordering::Relaxed)
+                }) {
                     Ok(events) => events,
                     Err(error) => {
                         warn!(
@@ -473,10 +479,20 @@ async fn load_ahr_session_events(
 
     // Decoding a recording is blocking work proportional to its size, so it
     // runs on the blocking pool, never on an async worker (agent-harbor#667).
+    // Dropping this future (a caller's timeout, an aborted task, a request
+    // whose client left) does not stop a blocking task, so the decode asks
+    // before each block whether this load is still awaited, and stops once it
+    // is not: a timed-out daemon upload step otherwise kept decoding a 6 GB
+    // recording into memory (2026-12-09).
+    let awaited = AwaitedLoad::default();
+    let still_awaited = awaited.flag();
     let path = events_path.clone();
     let owned_session_id = session_id.to_string();
     let events = match tokio::task::spawn_blocking(move || {
-        load_ahr_session_events_from_path(&path, &owned_session_id).unwrap_or_default()
+        load_ahr_session_events_from_path(&path, &owned_session_id, || {
+            still_awaited.load(std::sync::atomic::Ordering::Relaxed)
+        })
+        .unwrap_or_default()
     })
     .await
     {
@@ -505,11 +521,36 @@ pub(super) fn select_ahr_events_path(
         .or_else(|| recordings_dir.map(|dir| ahr_events::events_ahr_path(dir, session_id)))
 }
 
+/// Whether a history load is still awaited: `true` until the load's future
+/// is dropped, finished or not ([`load_ahr_session_events`]).
+struct AwaitedLoad(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Default for AwaitedLoad {
+    fn default() -> Self {
+        Self(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            true,
+        )))
+    }
+}
+
+impl AwaitedLoad {
+    fn flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        std::sync::Arc::clone(&self.0)
+    }
+}
+
+impl Drop for AwaitedLoad {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 fn load_ahr_session_events_from_path(
     events_path: &FsPath,
     session_id: &str,
+    wanted: impl Fn() -> bool,
 ) -> anyhow::Result<Vec<SessionEvent>> {
-    match ahr_events::reconstruct_session_events(events_path) {
+    match ahr_events::reconstruct_session_events_while(events_path, wanted) {
         Ok(events) => Ok(events),
         Err(err) => {
             tracing::debug!(
@@ -520,5 +561,73 @@ fn load_ahr_session_events_from_path(
             );
             Err(err)
         }
+    }
+}
+
+#[cfg(test)]
+mod abandoned_load_tests {
+    use super::*;
+
+    /// A history load whose caller gave up stops decoding: a daemon's upload
+    /// step that timed out at 30 s left the decode of a 6 GB recording
+    /// running on the blocking pool, into one vector, until the memory guard
+    /// stopped the daemon (gpu-server-002 and arch, 2026-12-09).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
+    async fn a_history_load_its_caller_dropped_stops_decoding() {
+        const BLOCKS: u32 = 40;
+        let temp = tempfile::TempDir::new().expect("recordings tempdir");
+        let dir = temp.path().join("recordings");
+        let id = "abandoned-load";
+        let registry = crate::ahr_events::AhrEventWriterRegistry::new(
+            dir.clone(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        for idx in 0..BLOCKS {
+            registry
+                .write_event(
+                    id,
+                    &SessionEvent::status(
+                        SessionStatus::Running,
+                        1_786_000_000_000 + u64::from(idx),
+                    ),
+                    idx,
+                )
+                .expect("write recording event");
+            // One block per event.
+            registry.flush_session(id);
+        }
+        let path = crate::ahr_events::events_ahr_path(&dir, id);
+
+        // The decode pauses after its first block until the caller is gone.
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel::<()>();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+        let reached_tx = std::sync::Mutex::new(Some(reached_tx));
+        let resume_rx = std::sync::Mutex::new(resume_rx);
+        crate::ahr_events::event_block_decodes::on_block(&path, move || {
+            if let Some(reached) = reached_tx.lock().expect("hook").take() {
+                let _ = reached.send(());
+                let _ = resume_rx.lock().expect("hook").recv();
+            }
+        });
+
+        let loading = {
+            let dir = dir.clone();
+            tokio::spawn(async move { load_ahr_session_events(Some(&dir), id).await })
+        };
+        tokio::task::spawn_blocking(move || reached_rx.recv().expect("the decode started"))
+            .await
+            .expect("join");
+        loading.abort();
+        let _ = loading.await;
+        resume_tx.send(()).expect("resume the decode");
+
+        // The decoder notices at its next block, well before the last.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let decoded = crate::ahr_events::event_block_decodes::count(&path);
+        assert!(
+            decoded <= 2,
+            "the decode went on after its caller dropped the load: {decoded} of {BLOCKS} blocks"
+        );
     }
 }

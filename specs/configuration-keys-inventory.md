@@ -581,14 +581,18 @@ Configuration keys (re-read on every scheduler tick):
 - `cloud.launch.preflight-max-age`, `cloud.launch.canary-timeout`, `cloud.launch.min-spacing`,
   `cloud.launch.launch-timeout` (durations, defaults `6h`, `15m`, `20s`, `3m`) - The preflight's
   validity, the canary's bound, the spacing between launches on a host and one run's bound
+- `cloud.launch.provision-wait` (duration, default `60s`) - How long a launch follows its new
+  session until the sandbox is provisioned or refused
 - `cloud.launch.max-in-flight` (integer, default 1), `cloud.launch.max-load` (number, default the
   logical CPU count) - The host gate's concurrency and load threshold
 - `cloud.launch.clones-dir` (string path, default `<state dir>/cloud-clones`) - The
   shared clones, one per repository per host
 - `cloud.launch.headroom-floor`, `cloud.launch.session-share` (numbers, defaults `0.05`, `0.003`) -
   The usage floor and the per-session share of the weekly window
+- `cloud.launch.environment` (string, an environment id or name, default none) - The cloud
+  environment launched sessions run in (Claude Code's `remote.defaultEnvironmentId`)
 - `cloud.accounts.<label>` (table `{claude-config-dir, limits-account, headroom-floor,
-session-share}`) - One account the launcher may use, its config dir and its overrides
+session-share, environment}`) - One account the launcher may use, its config dir and its overrides
   - **Sources**: Configuration.md §"`[cloud]` Section", 3rd-Party-Agents/Claude-Code-Web.md
     §"Design: preflight, launcher and depletion policy (CLD-M3)"
 

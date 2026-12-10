@@ -330,6 +330,12 @@ pub struct LaunchFacts<'a> {
     pub extensions: &'a [ResolvedExtension],
     /// The `ah` hook registrations run and the command execution shell.
     pub hook_runtime: HookRuntime,
+    /// The prompt the user gave a headless (one-shot) launch that composes
+    /// its first turn from it, as given: its one turn is whatever the launch
+    /// puts in front of it followed by this line
+    /// ([`report_headless_command_prompt`]). `None` for an interactive
+    /// launch, a continuation and a launch without a prompt.
+    pub headless_launch_prompt: Option<&'a str>,
 }
 
 /// Shared Agent Configuration for one launch: plan, report, refuse a launch
@@ -406,11 +412,19 @@ pub async fn apply_to_launch(
         }
     }
     let plan = planned.plan;
-    let report = if facts.remote {
+    let mut report = if facts.remote {
         for_remote_executor(plan.report.clone())
     } else {
         plan.report.clone()
     };
+    if let Some(typed) = facts.headless_launch_prompt {
+        report_headless_command_prompt(
+            &mut report,
+            typed,
+            config.prompt.as_deref(),
+            plan.delivery.first_turn.is_some(),
+        );
+    }
     if report.is_empty() {
         return Ok(None);
     }
@@ -453,6 +467,53 @@ pub async fn apply_to_launch(
     // of the variables above.
     config.agent_config_hooks = plan.delivery.launch_hooks.clone();
     Ok(Some(AgentConfigSessionGuard { delivered }))
+}
+
+/// A command named by the launch prompt of a headless launch whose one turn
+/// carries text in front of that line is `partial`, not `delivered`
+/// (operator decision, 2026-12-09;
+/// `specs/Shared-Agent-Configuration/Commands.md` "A command as the launch
+/// prompt"). A headless launch has no running session for the recorder to
+/// type the line into, so the line follows the session preamble (and any
+/// other launch-time text) in the same turn, where an agent that recognises a
+/// command only at the start of a turn does not expand it: the command is in
+/// the agent, but the launch prompt does not run it.
+///
+/// `typed` is the prompt as the user gave it; the line names the command
+/// whose `native_name` (`/review`, `/prompts:review`) is its first word.
+/// `composed` is the first turn the launch built, and `first_turn_text`
+/// whether the delivery plan prepends instructions to it as well. Text is in
+/// front of the line when either holds: the composed turn is more than the
+/// line, or the plan adds to it. An agent with a system-prompt channel
+/// (`lite`, `full`) gets the system text there, so its composed turn is the
+/// line alone and, with no first-turn instructions, its command stays
+/// `delivered`: the line starts its turn and is expanded.
+pub(crate) fn report_headless_command_prompt(
+    report: &mut LaunchReport,
+    typed: &str,
+    composed: Option<&str>,
+    first_turn_text: bool,
+) {
+    let line = typed.trim();
+    let Some(word) = line.split_whitespace().next().filter(|word| word.starts_with('/')) else {
+        return;
+    };
+    let in_front = first_turn_text || composed.is_some_and(|composed| composed.trim() != line);
+    if !in_front {
+        return;
+    }
+    for item in report.lines.iter_mut().filter(|item| {
+        item.kind == "command"
+            && item.result == ReportResult::Delivered
+            && item.native_name.as_deref() == Some(word)
+    }) {
+        item.result = ReportResult::Partial;
+        item.detail = format!(
+            "the headless launch's prompt {word:?} follows Agent Harbor's session preamble in \
+             its one turn, and an agent that recognises a command only at the start of a turn \
+             does not expand it there"
+        );
+    }
 }
 
 /// Hand the plan's text to the launch: the text appended to the system
@@ -586,6 +647,9 @@ impl start::AgentStartArgs {
                 layers: config_result.effective.layers(),
                 extensions,
                 hook_runtime: hook_runtime(&config_result),
+                headless_launch_prompt: self.prompt.as_deref().filter(|_| {
+                    self.launch_is_one_shot(agent_software) && self.composes_first_turn()
+                }),
             },
             config,
         )
@@ -842,6 +906,82 @@ mod tests {
         assert_eq!(system.text, "INSTRUCTIONS");
         assert!(system.append);
         assert!(config.prompt.is_none());
+    }
+
+    /// A headless launch whose prompt names a delivered command reports it
+    /// `partial` when its one turn carries anything in front of the line
+    /// (operator decision, 2026-12-09; Commands.md "A command as the launch
+    /// prompt"); the line alone keeps `delivered`, and every other line is
+    /// left as it was.
+    #[test]
+    fn a_headless_command_prompt_behind_the_preamble_is_partial() {
+        const TYPED: &str = "/review src/lib.rs";
+        let other = |name: &str, result| ReportLine {
+            key: format!("agent-config.commands.{name}"),
+            name: name.into(),
+            native_name: Some(format!("/{name}")),
+            ..line(result, false)
+        };
+        let report = || {
+            let mut report = LaunchReport::new("gemini", None);
+            report.push(line(ReportResult::Delivered, true));
+            report.push(other("deploy", ReportResult::Delivered));
+            report.push(ReportLine {
+                kind: "rule".into(),
+                native_name: Some("/review".into()),
+                ..line(ReportResult::Delivered, false)
+            });
+            report
+        };
+        let behind = format!("# Agent Harbor Environment System Instructions\n\n{TYPED}");
+
+        let mut partial = report();
+        report_headless_command_prompt(&mut partial, TYPED, Some(&behind), false);
+        assert_eq!(partial.lines[0].result, ReportResult::Partial);
+        assert!(
+            partial.lines[0].detail.contains("session preamble")
+                && partial.lines[0].detail.contains("\"/review\""),
+            "{}",
+            partial.lines[0].detail
+        );
+        assert!(
+            required_failure(&partial).is_none(),
+            "a partial command reached the agent"
+        );
+        assert_eq!(
+            partial.lines[1].result,
+            ReportResult::Delivered,
+            "another command"
+        );
+        assert_eq!(
+            partial.lines[2].result,
+            ReportResult::Delivered,
+            "not a command"
+        );
+
+        // Only first-turn instructions in front: partial too.
+        let mut instructions = report();
+        report_headless_command_prompt(&mut instructions, TYPED, Some(TYPED), true);
+        assert_eq!(instructions.lines[0].result, ReportResult::Partial);
+
+        // The line alone (an agent with a system-prompt channel): delivered.
+        for alone in [TYPED, " /review src/lib.rs\n"] {
+            let mut bare = report();
+            report_headless_command_prompt(&mut bare, TYPED, Some(alone), false);
+            assert_eq!(bare, report(), "{alone:?}");
+        }
+        // A prompt that names no command, or another one, changes nothing.
+        for typed in ["review src/lib.rs", "/missing src/lib.rs", "  "] {
+            let mut untouched = report();
+            report_headless_command_prompt(&mut untouched, typed, Some(&behind), true);
+            assert_eq!(untouched, report(), "{typed:?}");
+        }
+        // A command already reported otherwise keeps its line.
+        let mut unsupported = LaunchReport::new("copilot", None);
+        unsupported.push(line(ReportResult::Unsupported, false));
+        let before = unsupported.clone();
+        report_headless_command_prompt(&mut unsupported, TYPED, Some(&behind), true);
+        assert_eq!(unsupported, before);
     }
 
     #[test]
