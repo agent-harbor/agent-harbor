@@ -1,0 +1,81 @@
+#+TITLE: On a single-user daemon the PWA files its push subscription under operator, while notifications and calls address local-user
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 85225edc199b (spec deep review, read, not run; cited files unchanged at e7c67102079b)
+  :area: =webui/app/src/lib/push/push-devices.ts= (=SINGLE_USER_NAME=); =crates/ah-notification-routing= (=SINGLE_USER_ID=, push sink, reach order)
+  :spec: specs/Phone-PWA.md § Push; specs/Notification-Routing.md § Whereabouts; specs/UI-Introspection-and-Steering-Broker.md § Client Attention Reports
+  :kind: contradiction
+  :severity: medium
+  :source: review-review-ah-p2, spec deep review of Phone-PWA, 2026-12-10
+  :END:
+
+* Observed
+
+  Found by reading specs and code; nothing was run. Two approved rules name
+  different ids for the same person.
+
+  - specs/Phone-PWA.md § Push (142-144): "when the daemon answers that no user is
+    known, the PWA names =operator=, the role the WebUI's notifications already
+    address. /Approved 2026-12-03 by ZK/".
+  - specs/Notification-Routing.md § Whereabouts (682-691): "On a single-user
+    daemon, which authenticates nobody, the operator's user id is =local-user=.
+    … an urgent call addresses =User(<the owning session's user id>)=, which on
+    a single-user daemon is =local-user=. Presence, push and the reach order then
+    find the operator's devices". /Approved 2026-12-02 by ZK./ The device is
+    "reachable by push" when it "has a live =push_subscriptions= row" (700).
+  - specs/UI-Introspection-and-Steering-Broker.md (273-277): notifications that
+    follow the user's whereabouts on such a daemon address that same id.
+
+  The code follows both rules: =push-devices.ts:25= has =SINGLE_USER_NAME =
+  'operator'=, while =attention_handlers.rs:27= has =SINGLE_USER_ID =
+  "local-user"=. Push lookups are by user id, so =User(local-user)= finds no
+  subscription. Addressing the role does not help: the push sink refuses any
+  recipient that is not a user (=sinks/push/mod.rs:372-375=, "push goes to a
+  user recipient only").
+
+  The PHN-M2 tests pass because they send through
+  =/push/subscriptions/{id}/test=, which goes straight to the subscription.
+
+* Expected
+
+  The two specs agree on one id for the single-user operator. Which text
+  changes is ZK's decision: Notification-Routing's rule is the general one
+  (2026-12-02), and Phone-PWA's (2026-12-03) cites no change to it. Proposed:
+  Phone-PWA names =local-user= (or the push routes default to it, as the
+  attention route does), and existing =operator= rows are migrated.
+
+* Evidence
+
+  Inferred from reading at agents 85225edc199b; nothing was run.
+  - specs/Phone-PWA.md:142-144; specs/Notification-Routing.md:682-691, 700;
+    specs/UI-Introspection-and-Steering-Broker.md:273-277; specs/Voice-Channel.md:1016-1017.
+  - webui/app/src/lib/push/push-devices.ts:25 (used at 101-102);
+    crates/ah-notification-routing/src/attention_handlers.rs:27 (used at 122);
+    crates/ah-notification-routing/src/sinks/push/mod.rs:372-375.
+  - An independent checker (a separate sub-agent) re-read every quote at the
+    tip and upheld the finding. Its added evidence: the push routes store
+    whatever user the request names (=push_handlers.rs:93-105=); lookups go by
+    user id (=store/push.rs:279-287=, =presence.rs:241-242=, =reach.rs:229-237=).
+    It rated the finding medium: urgent-call delivery beyond the ring stream is
+    not wired yet (=handlers/voice_rings.rs:23-25=), and it becomes high once it is.
+
+* Related
+
+  - issues/2026-11-26-no-spec-covers-a-phone-voice-surface-for-the-inbox-voice-mode.org
+    (a different gap; Phone-PWA now exists).
+
+* Confirmation
+
+  Not yet confirmed. Owning repository: agent-harbor, a Rust integration test
+  beside the existing push tests in =crates/ah-notification-routing= (or the
+  PHN-M2 e2e). Start a single-user daemon with a VAPID key, register a
+  subscription through the WebUI's flow (which names =operator=), point it at a
+  local RFC 8030 receiver, then publish a High notification to
+  =User(local-user)= with reach order =["push"]=. Assertions: the receiver gets
+  one request; the delivery record shows a push delivery. Today the receiver gets
+  nothing and the push target is skipped as having no device. Negative control:
+  "Send a test notification" for the same subscription id arrives. Exact
+  comparison on the receiver's request count.
