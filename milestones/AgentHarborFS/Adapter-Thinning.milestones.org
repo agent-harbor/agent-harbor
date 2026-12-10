@@ -114,20 +114,21 @@
     - test_name: adapter_swallow_count_does_not_regress
       file: crates/agentharborfs-core/tests/adapter_thinness/main.rs
       description: Parses each adapter for discarded core results and compares against the recorded baseline; fails on increase.
-      status: passing 2026-12-10 at 8a130e97f2 (timeout 3000 cargo test -p agentharborfs-core --locked adapter_swallow_count: exit 0; fuse 23, winfsp 6, fskit 17 = baseline)
-      negative_control: Unmodified copy of the adapter tree under AH_ADAPTER_THINNESS_ROOT passes (exit 0) at 8a130e97f2.
-      falsifying_mutation: `let _ = af_fs_destroy(self.handle);` planted in a temporary copy of crates/agentharborfs-fskit-bridge/src/lib.rs fails it (exit 101, "fskit: 18 swallow sites, baseline 17", the planted line listed) at 8a130e97f2.
+      status: passing 2026-12-10 at a505b217b8 (timeout 3000 cargo test -p agentharborfs-core --locked adapter_swallow_count: exit 0; fuse 24, winfsp 7, fskit 17 = baseline)
+      negative_control: Unmodified copy of the adapter tree under AH_ADAPTER_THINNESS_ROOT passes (exit 0) at a505b217b8.
+      falsifying_mutation: `let _ = af_fs_destroy(self.handle);` added in a temporary copy of crates/agentharborfs-fskit-bridge/src/lib.rs fails it (exit 101, "fskit: 18 swallow sites, baseline 17", the planted line listed as rust.let-underscore) at a505b217b8.
     - test_name: planted_swallow_is_caught_in_a_copy_of_the_adapter
       file: crates/agentharborfs-core/tests/adapter_thinness/main.rs
       description: The control as a test: a `let _ = af_close(..)` planted in a temporary copy of the FSKit Swift volume raises FSKit's count by exactly one and no other adapter's, and the regression comparison rejects it.
-      status: passing 2026-12-10 at 8a130e97f2
+      status: passing 2026-12-10 at a505b217b8
     - test_name: adapter_swallow_baseline_is_current
       file: crates/agentharborfs-core/tests/adapter_thinness/main.rs
       description: The other half of the ratchet: fails when an adapter's swallow count is below its baseline, so the change that removes a swallow lowers the baseline with it.
-      status: passing 2026-12-10 at 8a130e97f2
+      status: passing 2026-12-10 at a505b217b8
     - test_name: cargo test -p agentharborfs-core --locked --test adapter_thinness
-      description: The whole harness, including one fixture per counting rule and every_adapter_part_is_found_and_measured (a moved adapter directory cannot measure 0 and pass); 16 tests.
-      status: passing 2026-12-10 at 8a130e97f2
+      file: crates/agentharborfs-core/tests/adapter_thinness/main.rs
+      description: The whole harness, including one fixture per counting rule and every_adapter_part_is_found_and_measured (a moved adapter directory cannot measure 0 and pass); 18 tests.
+      status: passing 2026-12-10 at a505b217b8
 
 *** Implementation Details
     Counting must include the Swift adapter, which `cargo test` cannot
@@ -140,20 +141,32 @@
     the test needs no interpreter on any CI host: a lexer for Rust, Swift
     and C (comments, string literals, bracket nesting, Rust test items)
     and the counting rules in the README. A Rust core call is an `FsCore`
-    method on a `core` receiver, with the method list read from `impl
-    FsCore` in =vfs.rs= on every run; an FFI core call is any `af_*` call.
-    A swallow is one of ten rules (discard, `.ok()`, `.unwrap_or*`, `if
-    let Ok` without `else`, an `Err` branch that neither exits nor uses
-    the error, an unused FFI status in Rust/Swift/C, and a Swift status
-    whose failure branch is only logged); the regression test's log lists
-    every site with its rule.
+    method on a `core` receiver, with the method list read from every
+    `impl FsCore` block under =crates/agentharborfs-core/src= on every run;
+    an FFI core call is any `af_*` call. A swallow is one of thirteen rules
+    (discard, `.ok()`, `.unwrap_or*`, `.is_ok()` collapsed into a bool,
+    `if let Ok` without `else`, an `Err` branch or a failed status test
+    that neither exits nor uses the error, an unused FFI status in
+    Rust/Swift/C, and a Swift status whose failure branch is only logged);
+    the regression test's log lists every site with its rule.
 
-    Today's baseline (2026-12-10, =c8c26f326c95=): FUSE 5750 non-test
-    lines (4463 code) / 119 core calls / 180 decisions / 23 swallows;
-    WinFsp 8052 (4654) / 82 / 104 / 6; FSKit 8327 (6456) / 194 / 100 / 17,
-    of which the Swift/C extension is 3095 (2290) / 71 / 26 / 11. The same
-    method on the audit's tree (=2345789a73=): FUSE 24 swallows, WinFsp 3,
-    FSKit 14. WinFsp has grown from 3036 to 8052 non-test lines since.
+    One review subagent read the harness against the milestone. Its
+    blocking finding was that a status tested inline (`if af_close(..) !=
+    0 { log }`) and `.is_ok()` collapses were not counted; both are rules
+    now. It also found `drop(..)`, `unsafe { af_x() };`, Swift
+    single-statement blocks and `os_log`/`Self.log.x(..)` logging being
+    missed, a `'\''` lexing bug, a brace search that ran past a match
+    guard's scope, and a C false positive (`if (af_x(..) == 0) { return h;
+    }`). Each has a fixture; the README lists the shapes still not
+    followed.
+
+    Today's baseline (2026-12-10, adapter sources of =c8c26f326c95=,
+    recorded at =a18af23364=): FUSE 5750 non-test lines (4463 code) / 119
+    core calls / 174 decisions / 24 swallows; WinFsp 8052 (4654) / 82 /
+    102 / 7; FSKit 8327 (6456) / 194 / 100 / 17, of which the Swift/C
+    extension is 3095 (2290) / 71 / 26 / 12. The same method on the
+    audit's tree (=2345789a73=): FUSE 25 swallows, WinFsp 3, FSKit 14.
+    WinFsp has grown from 3036 to 8052 non-test lines since.
 
     Validation: on M0's =e2f5a4283= and its parent FSKit's count goes
     18 -> 13, and the five sites that disappear are exactly the five that
@@ -175,8 +188,9 @@
 
 *** Outstanding Tasks
     - [ ] Decision for the owner: the milestone asks only for a failure on an increase. The harness also fails on a DECREASE (`adapter_swallow_baseline_is_current`), so a removed swallow's slot cannot be re-filled silently later. Keep the two-sided ratchet, or drop that test?
-    - [ ] Decision for the owner: the audit's definition of a decision site was not recorded, and the one documented here (a branch naming a path class, an error class or an existence test, by identifier) counts far more than the audit did (FUSE 180 vs 11). Accept it as the reference definition for M2-M7, or narrow it?
+    - [ ] Decision for the owner: the audit's definition of a decision site was not recorded, and the one documented here (a branch naming a path class, an error class or an existence test, by identifier) counts far more than the audit did (FUSE 174 vs 11). Accept it as the reference definition for M2-M7, or narrow it?
     - [ ] Decision for the owner: the "thin adapter" contract and this metric live only in this milestones file and the harness README. Should specs/AgentHarborFS/AgentHarborFS.md state the contract (what an adapter may and may not own) and name the metric? That is a spec change needing approval; none was made here.
+    - [ ] Decision for the owner: FSKit is measured with =agentharborfs-ffi= (the FFI layer only FSKit traverses; the 2026-07-30 audit counted it with the adapter, and three of today's 17 FSKit swallows are there). Keep it in FSKit, or measure it as a part of its own?
     - [ ] Not run in the cloud VM: the pre-commit hook set (prek: cspell, markdownlint, taplo, milestone-lint, clippy-workspace) and the full adapter builds; run them at landing.
 
 ** M2: WinFsp adapter — delete the second implementation (WINDOWS)
