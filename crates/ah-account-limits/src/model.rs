@@ -165,13 +165,23 @@ impl WindowKind {
 /// kind list stay as they are).
 pub const RESET_CREDITS_SCOPE: &str = "reset_credits";
 
+/// The scope of an account's **banked-expiry** row (milestone CLD-M10,
+/// AL-AREQ17; spec § Banked resets): a `credits` window beside the
+/// banked-reset row whose `limit_value` is every banked reset of the account
+/// (usable now or not) and whose `reset_at_ms` is when the soonest of them
+/// expires. Claude's `cedar_ember` grants state it; it is a balance like
+/// [`RESET_CREDITS_SCOPE`] and is read by no limit rule.
+pub const RESET_CREDITS_EXPIRY_SCOPE: &str = "reset_credits_expiry";
+
 /// The unit of the banked-reset row ([`RESET_CREDITS_SCOPE`]).
 pub const RESET_CREDITS_UNIT: &str = "resets";
 
-/// Whether a window of `kind` and `scope` is the banked-reset row
-/// ([`RESET_CREDITS_SCOPE`]).
+/// Whether a window of `kind` and `scope` is a banked-reset row
+/// ([`RESET_CREDITS_SCOPE`] or [`RESET_CREDITS_EXPIRY_SCOPE`]): a count of
+/// resets, never a balance or a limit.
 pub fn is_reset_credits_window(kind: WindowKind, scope: &str) -> bool {
-    kind == WindowKind::Credits && scope == RESET_CREDITS_SCOPE
+    kind == WindowKind::Credits
+        && (scope == RESET_CREDITS_SCOPE || scope == RESET_CREDITS_EXPIRY_SCOPE)
 }
 
 stored_enum! {

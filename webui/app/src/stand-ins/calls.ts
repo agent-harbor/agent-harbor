@@ -11,17 +11,21 @@
  * Never imported by production code (architecture/stand-in-imports.test.ts).
  */
 
-import type {
-  CallsServices,
-  RespondResult,
-  Ring,
-  RingEvent,
-  RingResponse,
-  Surface,
+import {
+  createRingsVM,
+  type AnsweredCall,
+  type CallsServices,
+  type RespondResult,
+  type Ring,
+  type RingEvent,
+  type RingResponse,
+  type Surface,
 } from '~/lib/voice/calls/rings';
 import type { CallEvent, CallServices, CallVerdict } from '~/lib/voice/calls/call';
 import type { VoiceCallRecord, VoiceUrgentMark } from '@agent-harbor/rest-client';
 import type { CallsPageServices } from '~/pages/calls/calls-page-vm';
+import type { CallPageServices } from '~/pages/calls/call-page-vm';
+import { createCallVM } from '~/lib/voice/calls/call';
 import { createFixtureHomeApi } from './home';
 import { createStandInWorkspaceSidebarServices } from './sidebar';
 
@@ -395,5 +399,43 @@ export function createStandInCallsPageServices(
       navigate: path => navigate(path),
       pollMs: 0,
     }),
+  };
+}
+
+/**
+ * The `/calls/{id}` page's services over the stand-ins, for stories and tests:
+ * the shell's calls (the rings that ring, and the call this tab answered, if
+ * any) and the hub's records, which `records` may change between reads.
+ */
+export function createStandInCallPageServices(
+  options: {
+    rings?: Ring[];
+    /** This tab answered this ring: the shell holds its call. */
+    answered?: Ring;
+    records?: () => VoiceCallRecord[];
+    listFails?: boolean;
+    pollMs?: number;
+  } = {},
+): CallPageServices {
+  const rings = createRingsVM(createStandInCalls({ rings: options.rings ?? [] }).services);
+  const answered: AnsweredCall | undefined = options.answered
+    ? { ring: options.answered, callId: 'call-1', releaseMicrophone: () => undefined }
+    : undefined;
+  const call = answered
+    ? createCallVM(createStandInCall().services, {
+        callId: answered.callId,
+        title: answered.ring.title,
+        answeredAt: STORY_ANSWERED_AT,
+      })
+    : undefined;
+  return {
+    shell: { rings, answered: () => answered, call: () => call },
+    records: {
+      list: () =>
+        options.listFails
+          ? Promise.reject(new Error('the hub is unreachable'))
+          : Promise.resolve(options.records ? options.records() : STORY_CALL_RECORDS),
+    },
+    pollMs: options.pollMs ?? 3_600_000,
   };
 }
