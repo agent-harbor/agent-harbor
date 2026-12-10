@@ -1,0 +1,68 @@
+#+TITLE: An empty project plans an empty closure, whose materialize answer can only violate the materializer schema
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a (spec-vs-implementation audit, code and spec reading; not run)
+  :area: crates/ah-git-materializer/src/{membership.rs,lib.rs} (=ProjectEntry=, =plan_from=, =GitMaterializer::materialize=), crates/ah-project-materializer/src/{validate.rs,preparer.rs} (=validate_plan=, the materialize invocation)
+  :spec: specs/Schemas/project-materializer.v1.schema.json =$defs/plan.repositories=, =$defs/materialize_response=
+  :kind: differs
+  :severity: low
+  :needs: owner decision
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p7
+  :END:
+
+  Status: provisional, needs a confirmation test. Waits on an owner decision (see Notes).
+
+* Expected
+
+  =specs/Schemas/project-materializer.v1.schema.json:237-241@e6e2e741a= (=$defs/plan=, property
+  =repositories=):
+
+  #+begin_quote
+  The dependency closure: every repository the materialization creates. Empty only when the
+  request selected no project.
+  #+end_quote
+
+  and =:515-535@e6e2e741a= (=$defs/materialize_response.result=): =repositories= and =evidence=
+  each have ="minItems": 1=.
+
+* Observed
+
+  - plain-git's membership allows a project with no members: =ProjectEntry.repositories:
+    Vec<String>= (=crates/ah-git-materializer/src/membership.rs:118-122@e6e2e741a=) and
+    =Membership::check= (:176-185) only checks that listed members are defined.
+  - =plan_from= (=crates/ah-git-materializer/src/lib.rs:341-466@e6e2e741a=) plans a selected
+    empty project to =repositories: []=, which contradicts "Empty only when the request
+    selected no project".
+  - =validate_plan= (=crates/ah-project-materializer/src/validate.rs:135-364@e6e2e741a=) does
+    not refuse an empty closure for a non-empty selection (its =IncompleteClosure= check
+    covers the catalog's members, and there are none), so the preparer stages a destination
+    and invokes =materialize= (=preparer.rs:633-645=).
+  - =GitMaterializer::materialize= (=lib.rs:256-313=) iterates the empty plan and answers
+    =repositories: []=, =evidence: []=, which the client refuses as a schema violation
+    (=client.rs:570-571=); the invocation is recorded as failed (=preparer.rs:646-657=).
+
+  So a selected empty project passes =resolve=, =plan= and =authorize=, and then fails at
+  =materialize= with a protocol error after the materializer ran, instead of being refused
+  up front.
+
+* Reproduction / test idea
+
+  - Repository: agent-harbor. Entry point: =ah workspace materialize <dest> --project empty=,
+    or the harness of =crates/ah-cli/tests/wa2_workspace_materialize_e2e.rs= (Linux).
+  - Provocation: =.agents/projects.toml= holding =[projects.empty] repositories = []= next to
+    one real repository.
+  - Expected failing output today: plan and authorization succeed, then "the materialize
+    response violates the schema: [] has less than 1 item". Per the schema: the plan is not
+    an empty closure for a selected project, so either =resolve=/=plan= refuses
+    (=invalid-membership=) or the preparer refuses before invoking =materialize=.
+
+* Notes
+
+  Owner decision: (a) an empty project is a membership error (refuse in
+  =Membership::check=, and in =validate_plan= when a non-empty selection plans an empty
+  closure); or (b) an empty project is legitimate, and then the schema's "Empty only when the
+  request selected no project" and the =minItems: 1= of the materialize response change (or
+  the preparer skips =materialize= for an empty plan).

@@ -1,0 +1,59 @@
+#+TITLE: The fleet balance's operator block says nothing waits on the operator while sessions wait in the inbox
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a (spec-vs-implementation audit, code and spec reading; not run)
+  :area: crates/ah-rest-server/src/fleet_balance/providers.rs (=UnmeasuredOperator=, =unknown_operator=), crates/ah-fleet-balance/src/balance.rs (=operator_block=)
+  :spec: specs/Schemas/fleet-balance-snapshot.v1.schema.json =$defs/operator_block.oldest_wait_seconds=
+  :kind: differs
+  :severity: low
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p7
+  :END:
+
+  Status: provisional, needs a confirmation test.
+
+* Expected
+
+  =specs/Schemas/fleet-balance-snapshot.v1.schema.json:667-670@e6e2e741a= (the operator block,
+  =oldest_wait_seconds=):
+
+  #+begin_quote
+  Present age of the oldest item waiting on the operator; null when none waits.
+  #+end_quote
+
+  The root description (:5) makes the operator block optional "so that snapshots without
+  them, such as those of a server that does not measure the operator, remain valid".
+
+* Observed
+
+  - Production installs =UnmeasuredOperator= (=crates/ah-rest-server/src/fleet_balance/providers.rs:102-110@e6e2e741a=),
+    whose =unknown_operator()= (:114-130) sets =verdict: Unknown= and =oldest_wait_seconds:
+    None= whatever the inbox holds.
+  - =BalanceModel= always emits the block (=crates/ah-fleet-balance/src/balance.rs:421=,
+    =operator: operator_block(...)=), and =operator_block= (:649-666) copies
+    =input.oldest_wait_seconds= into it.
+
+  So every production snapshot in which =waiting_on_operator.inbox > 0= (counted in the same
+  document, =gather.rs:131-135=) also says =operator.oldest_wait_seconds: null=, which the
+  schema defines as "none waits". The server neither omits the block (the route the root
+  description gives an unmeasuring server) nor fills the field from the inbox it reads. No
+  client reads this field from the snapshot today (the tray takes the oldest wait from the
+  inbox), so the impact is latent, but a consumer of the documented contract is misled.
+
+* Reproduction / test idea
+
+  - Repository: agent-harbor. Entry point: =GET /api/v1/fleet/balance= with the default
+    providers (=crates/ah-rest-server/tests/fleet_balance_live.rs=, Linux).
+  - Provocation: one session blocked in the inbox.
+  - Expected failing output today: =total.waiting_on_operator.inbox == 1= and
+    =operator.oldest_wait_seconds == null= in the same body. Per the schema: a number (the
+    age of that item), or no operator block at all.
+
+* Notes
+
+  Related, recorded in the audit ledger only: in the same state the block's
+  =attention_available_minutes_per_hour= (described as "A_H: operator attention available per
+  hour over the horizon") carries the per-present-hour prior, flagged by =basis: priors=
+  (=crates/ah-fleet-balance/src/operator.rs:115-127=).

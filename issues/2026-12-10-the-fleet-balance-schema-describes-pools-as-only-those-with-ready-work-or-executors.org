@@ -1,0 +1,55 @@
+#+TITLE: The fleet balance schema describes pools as only those with ready work or executors; the balance model and its spec also report running- and waiting-only pools
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a (spec-vs-implementation audit, code and spec reading; not run)
+  :area: specs/Schemas/fleet-balance-snapshot.v1.schema.json (=pools=), crates/ah-fleet-balance/src/balance.rs (=PoolAcc::reported=)
+  :spec: specs/Schemas/fleet-balance-snapshot.v1.schema.json =pools=; specs/Fleet-Balance/Balance-Model.md § Capacity pools
+  :kind: contradiction
+  :severity: low
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p7
+  :END:
+
+  Status: provisional, needs a confirmation test.
+
+* Expected
+
+  The schema and its prose agree on which pools a snapshot lists.
+
+  - =specs/Schemas/fleet-balance-snapshot.v1.schema.json:33@e6e2e741a= (property =pools=):
+    "Every capacity pool that has ready work or executors, plus the pool any, which is always
+    present: the popup's headline reads it."
+  - =specs/Fleet-Balance/Balance-Model.md:78-82@e6e2e741a= (§ Capacity pools): "The model
+    reports every pool that has ready, running or waiting work, or executors, and a fleet
+    total. /Decided by the operator 2026-11-27:/ a pool whose only work waits on the operator
+    is reported too, with no supply and the state =balanced=, so the total's and
+    =fleet.work='s waiting counts stay the sums over the pools."
+
+* Observed
+
+  =PoolAcc::reported= (=crates/ah-fleet-balance/src/balance.rs:177-183@e6e2e741a=) follows the
+  prose: =self.class.is_any() || self.ready > 0 || self.running > 0 || waiting_sum(self.waiting)
+  > 0 || self.executors > 0=, and =crates/ah-rest-api-contract/tests/fleet_balance_fixtures.rs=
+  checks totals as sums over exactly these pools.
+
+  b5eaf244ac ("docs(fleet-balance): record the 2026-11-27 balance decisions", 2026-11-27)
+  updated Balance-Model.md and resolved the issue on waiting-only pools, but did not touch the
+  schema (=git show b5eaf244ac -- specs/Schemas/= is empty). A consumer that implements the
+  schema's description (for example a check that every listed pool has ready work or
+  executors, or the FBAL-M10 aggregation of other servers' snapshots) disagrees with every
+  snapshot that holds a running-only or waiting-only pool.
+
+* Reproduction / test idea
+
+  - Static: =rg -n 'ready work or executors' specs/Schemas/fleet-balance-snapshot.v1.schema.json=
+    against =specs/Fleet-Balance/Balance-Model.md:78=.
+  - Behavioural (any platform, =crates/ah-fleet-balance/tests/=): =BalanceModel::snapshot= over
+    inputs in which one non-=any= class has only =waiting.inbox = 1= (no ready work, no
+    executors). Observed: the snapshot lists that pool, which the schema's description
+    excludes.
+
+* Notes
+
+  The operator decided the behaviour (2026-11-27); only the schema's description lags.

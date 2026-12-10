@@ -1,0 +1,61 @@
+#+TITLE: The materializer preparer refuses build inputs with a trailing slash, which the schema's path_prefix allows
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a (spec-vs-implementation audit, code and spec reading; not run)
+  :area: crates/ah-project-materializer/src/preparer.rs (=ProjectMaterializerPreparer::plan_with_paths=)
+  :spec: specs/Schemas/project-materializer.v1.schema.json =$defs/path_prefix=, =$defs/plan= → =path_selection.inputs=
+  :kind: differs
+  :severity: low
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p7
+  :END:
+
+  Status: provisional, needs a confirmation test.
+
+* Expected
+
+  =specs/Schemas/project-materializer.v1.schema.json:42-47@e6e2e741a= (=$defs/path_prefix=):
+
+  #+begin_quote
+  Schema version 2: a path inside a repository, relative to its root and '/'-separated, with no
+  empty, '.', '..' or '.git' component (one trailing '/' is allowed).
+  #+end_quote
+
+  (pattern =^[^/\\\u0000]+(/[^/\\\u0000]+)*/?$=), and =:267-272@e6e2e741a=, the plan's
+  =path_selection.inputs=: "The build inputs of the prefixes: other directories of the
+  repository the selected paths need to build, sorted and unique, none equal to or below a
+  prefix", with =items= =path_prefix=. A plan whose =inputs= are =["libs/core/"]= is valid.
+
+* Observed
+
+  =ProjectMaterializerPreparer::plan_with_paths=
+  (=crates/ah-project-materializer/src/preparer.rs:494-514@e6e2e741a=) counts an input as bad
+  when =crate::validate::classify_path(input).is_err() || input.ends_with('/') || ...= and
+  answers =Error::MalformedResponse { operation: Plan, ... }= ("the plan's path selection
+  reports build inputs [...] that are not sorted, unique paths inside the repository outside
+  every prefix"). (=classify_path("libs/core/")= also fails, on the empty last component.)
+
+  The same crate's =PlannedPathSelection::sparse_directories=
+  (=crates/ah-project-materializer/src/protocol.rs:85-98@e6e2e741a=) strips a trailing =/=
+  from the inputs, so the type expects the form the preparer refuses. plain-git is not
+  affected (it trims the slash); a third-party schema-version-2 materializer that reports
+  =inputs= with a trailing =/= cannot plan any path selection.
+
+* Reproduction / test idea
+
+  - Repository: agent-harbor. Entry point: =ProjectMaterializerPreparer::plan_with_paths= with
+    a fixture materializer (the =ah-materializer-fixture= binary or a scripted transport) that
+    describes schema version 2.
+  - Provocation: answer the =paths= plan with =path_selection = {repository: "mono", prefixes:
+    ["apps/web"], isolation: "focus-only", inputs: ["libs/core/"]}= (schema-valid).
+  - Expected failing output today: =MalformedResponse= "... build inputs [\"libs/core/\"] that
+    are not sorted, unique paths ... (offending: [\"libs/core/\"])". Per the schema: accepted
+    (and =sparse_directories()= yields =["apps/web", "libs/core"]=).
+  - Test home: =crates/ah-project-materializer/tests/= (the plan refusal tests). Platform: any.
+
+* Notes
+
+  Either normalize the inputs (strip one trailing =/=) before the sorted/unique/inside checks,
+  or give =inputs= a stricter item definition without the trailing =/=.

@@ -1,0 +1,59 @@
+#+TITLE: The fleet balance reports zero specs and plans waiting on the operator without counting them
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a (spec-vs-implementation audit, code and spec reading; not run)
+  :area: crates/ah-rest-server/src/fleet_balance/gather.rs (=gather_inputs=, =class_work=)
+  :spec: specs/Schemas/fleet-balance-snapshot.v1.schema.json =$defs/waiting_on_operator=, =fleet.work.waiting_on_operator=
+  :kind: differs
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p7
+  :END:
+
+  Status: provisional, needs a confirmation test.
+
+* Expected
+
+  =specs/Schemas/fleet-balance-snapshot.v1.schema.json:266-290@e6e2e741a= (=$defs/waiting_on_operator=):
+  "Work that waits on the operator and is not in the backlog supply (Balance-Model.md, Backlog
+  supply), by kind", all five counts required, with =specs=: "Specs awaiting approval." and
+  =plans=: "Plans awaiting review."; and =:491-494@e6e2e741a= (=fleet.work.waiting_on_operator=):
+  "The sum of total.waiting_on_operator's kinds; the popup's on you."
+
+  The schema has no "unknown" form for these counts (=$defs/count= is a non-negative integer),
+  so =0= asserts that nothing of that kind waits.
+
+* Observed
+
+  =crates/ah-rest-server/src/fleet_balance/gather.rs:18@e6e2e741a= (module input table): "the
+  other kinds (specs, plans, initiatives) are not counted by any code yet and are 0".
+  =gather_inputs= (=gather.rs:120-172@e6e2e741a=) increments only =waiting.inbox= (:134) and
+  =waiting.issues= (:166-169); =class_work= starts every pool with
+  =WaitingOnOperator::default()=, so =specs= and =plans= are always 0 on a live server, and
+  =fleet.work.waiting_on_operator= (the popup's "on you") and the operator supply's demand
+  omit them.
+
+  The limit is not in any spec: =specs/Fleet-Balance/Balance-Model.md:252-262@e6e2e741a=
+  ("Known limits ... documented and not yet solved") records only that initiatives without a
+  =:manager:= are not counted; specs awaiting approval and plans awaiting review are listed as
+  waiting work at :264-268 with no such caveat, and no milestone of
+  =milestones/2026-11-18-Fleet-Balance-Feed.milestones.org= lists counting them as open.
+
+* Reproduction / test idea
+
+  - Repository: agent-harbor. Entry point: =GET /api/v1/fleet/balance= of a server hosting a
+    checkout (=crates/ah-rest-server/tests/fleet_balance_live.rs=, Linux).
+  - Provocation: the hosted checkout holds one spec with a Draft / awaiting-approval status and
+    one plan awaiting review.
+  - Expected failing output today: =total.waiting_on_operator.specs == 0=,
+    =total.waiting_on_operator.plans == 0=. Per the schema: =>= 1= each (or, if no source can
+    count them yet, a spec-recorded limit and a representation that does not claim zero).
+
+* Notes
+
+  Initiatives are left out of this issue: Balance-Model.md's known limits already record that
+  initiatives without a manager are not counted. Either count specs and plans from the
+  checkout the server hosts (the daemon's workspace index already parses specs), or record
+  the limit beside the initiatives one.

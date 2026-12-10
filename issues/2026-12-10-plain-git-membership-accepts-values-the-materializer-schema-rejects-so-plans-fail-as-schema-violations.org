@@ -1,0 +1,72 @@
+#+TITLE: plain-git's membership check accepts values the materializer schema rejects, so a repeated entry makes every plan fail as a schema violation
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a (spec-vs-implementation audit, code and spec reading; not run)
+  :area: crates/ah-git-materializer/src/membership.rs (=Membership::check=), crates/ah-git-materializer/src/lib.rs (=plan_from=), crates/ah-project-materializer/src/client.rs (=parse_response=)
+  :spec: specs/Schemas/project-materializer.v1.schema.json =$defs/planned_repository=, =$defs/catalog_project=, =$defs/project_name=
+  :kind: differs
+  :severity: low
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p7
+  :END:
+
+  Status: provisional, needs a confirmation test.
+
+* Expected
+
+  =specs/Schemas/project-materializer.v1.schema.json@e6e2e741a=, the =plan= response the
+  reference materializer must produce:
+
+  - =$defs/planned_repository.depends_on= (:159-163): ="type": "array", "items": {"$ref":
+    "#/$defs/repository_id"}, "uniqueItems": true=;
+  - =$defs/catalog_project.repositories= (:189-193): ="uniqueItems": true=;
+  - =$defs/project_name= (:31-35): ="minLength": 1, "maxLength": 128=;
+  - =$defs/planned_repository.credential= (:169-173): "Credential reference (never a secret)
+    needed to fetch this repository." with ="minLength": 1=.
+
+  A membership the materializer cannot turn into a valid plan is a membership error: the
+  schema's error codes include =invalid-membership=, which plain-git uses for every other
+  inconsistency it finds.
+
+* Observed
+
+  - =Membership::check= (=crates/ah-git-materializer/src/membership.rs:133-187@e6e2e741a=)
+    checks IDs, paths, =url=, =ref=, =track= and that every reference is defined. It does not
+    refuse a repeated =depends-on= entry (:168-174), a repeated project member (:176-185), an
+    empty or over-128-character project name, or =credential = ""=.
+  - =RepositoryEntry.depends_on= and =ProjectEntry.repositories= are =Vec<String>= and are
+    copied verbatim into the plan (=crates/ah-git-materializer/src/lib.rs:430=, =depends_on:
+    entry.depends_on.clone()=; :451, =repositories: project.repositories.clone()=;
+    =credential: entry.credential.clone()= at :432).
+  - The client validates the response and refuses it as a protocol violation
+    (=crates/ah-project-materializer/src/client.rs:570-571@e6e2e741a=,
+    =schema::validate_response= → =Error::SchemaViolation=), not as =invalid-membership=
+    naming the entry.
+
+  Consequence: a repeated member in =[projects.<name>] repositories= breaks even the
+  catalog-only plan (=plan(snapshot, &[], None)=), which the server's workspace feed sweep
+  reads first (=crates/ah-rest-server/src/workspace_feed_sweep.rs:210-213@e6e2e741a=, "cannot
+  read the project catalog: ..."), so the whole workspace goes unswept; named starting-point
+  preparation and =ah workspace materialize= fail the same way. A repeated =depends-on= entry
+  breaks every plan whose closure holds that repository.
+
+* Reproduction / test idea
+
+  - Repository: agent-harbor. Entry point: plain-git's =resolve= then =plan= (through
+    =ProjectMaterializerPreparer=), e.g. in
+    =crates/ah-git-materializer/tests/wa2_materializer_e2e.rs= (Linux).
+  - Provocation: a membership with =[repositories.app] ... depends-on = ["lib", "lib"]=, or
+    =[projects.web] repositories = ["app", "app"]=, or =[repositories.app] credential = ""=.
+  - Expected failing output today: =resolve= succeeds; =plan= fails with
+    =ProjectMaterializerError::SchemaViolation= (=... has non-unique elements= at
+    =/result/repositories/0/depends_on= or =/result/catalog/0/repositories=). Per spec:
+    =resolve= (or =plan=) answers =invalid-membership= naming the repeated entry.
+  - Cheaper half: a unit test of =Membership::parse= + =check= in =membership.rs=.
+
+* Notes
+
+  Related edge, recorded in the audit ledger rather than here: =check_tracked_branch=
+  (=crates/ah-project-materializer/src/track.rs:243-247=) accepts non-ASCII whitespace, which
+  the schema's =tracked_branch= =\s= refuses under a Unicode-aware regex.

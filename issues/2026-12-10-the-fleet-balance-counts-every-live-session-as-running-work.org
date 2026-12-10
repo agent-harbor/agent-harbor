@@ -1,0 +1,58 @@
+#+TITLE: The fleet balance counts every live session as running work, not only implementation, fix and hunting sessions
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a (spec-vs-implementation audit, code and spec reading; not run)
+  :area: crates/ah-rest-server/src/fleet_balance/gather.rs (=gather_inputs=, =LIVE_STATUSES=)
+  :spec: specs/Schemas/fleet-balance-snapshot.v1.schema.json =fleet.work.running=
+  :kind: differs
+  :severity: low
+  :needs: owner decision
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p7
+  :END:
+
+  Status: provisional, needs a confirmation test. Waits on an owner decision (see Notes).
+
+* Expected
+
+  =specs/Schemas/fleet-balance-snapshot.v1.schema.json:476-479@e6e2e741a= (=fleet.work=,
+  property =running=):
+
+  #+begin_quote
+  running_work: live implementation, fix and hunting sessions, excluding sessions blocked in
+  the inbox.
+  #+end_quote
+
+  The same definition is at =specs/Fleet-Balance/Balance-Model.md:224-225@e6e2e741a=
+  ("=running_work= is the live implementation, fix and hunting sessions").
+
+* Observed
+
+  =gather_inputs= (=crates/ah-rest-server/src/fleet_balance/gather.rs:136-157@e6e2e741a=)
+  reads every session of the organization (=list_sessions_for_tenant=, "The full list: the
+  balance counts every live session") and counts each one whose status is in =LIVE_STATUSES=
+  (=Provisioning=, =Running=, =Resuming=, :69) and that is not in the inbox as
+  =running += 1= in its placement's pool, with no filter on what the session is for. Running
+  work feeds =fleet.work.running=, each pool's backlog supply =B= and the split of the
+  inference and operator shares (=crates/ah-fleet-balance/src/balance.rs=, =PoolAcc::work=).
+
+  So an interactive chat, an =ah ask= session, a manager agent's own session or a
+  review/planning session counts as running work and as backlog supply; =B= is inflated and a
+  binding backlog can be masked. The known limits of Balance-Model.md (:252-262) do not
+  mention this. The session record carries no field naming its kind of work to filter on.
+
+* Reproduction / test idea
+
+  - Repository: agent-harbor. Entry point: =GET /api/v1/fleet/balance=
+    (=crates/ah-rest-server/tests/fleet_balance_live.rs=, Linux).
+  - Provocation: one live implementation session and one live ad-hoc chat (or manager)
+    session in the organization, neither in the inbox.
+  - Expected failing output today: =fleet.work.running == 2=. Per the schema: =1=.
+
+* Notes
+
+  Owner decision: give sessions a kind of work the balance can filter on (implementation,
+  fix, hunting versus the rest), or accept "every live session" and record it as a known
+  limit (and in the schema's description).
