@@ -1038,12 +1038,21 @@ function subagentModels(events: readonly AnyEvent[]): Map<string, string> {
   return out;
 }
 
-/** The account ids of the session's human participants: its owner and its user inputs' accounts. */
+/**
+ * The account ids of the session's human participants: its owner, the
+ * accounts of its user inputs and the accounts that resumed it.
+ */
 function humanParticipants(events: readonly AnyEvent[], owner: string | undefined): Set<string> {
   const ids = new Set<string>();
   if (owner?.trim()) ids.add(owner.trim());
   for (const event of events) {
-    const id = str(event['type']) === 'user_input' ? str(event['user_id']).trim() : '';
+    const type = str(event['type']);
+    const id =
+      type === 'user_input'
+        ? str(event['user_id']).trim()
+        : type === 'session_resumed'
+          ? str(event['participant_id']).trim()
+          : '';
     if (id) ids.add(id);
   }
   return ids;
@@ -1062,7 +1071,7 @@ const UNKNOWN_HUMAN = { name: 'Unknown', initials: '?' };
 function humanAuthor(event: AnyEvent, ctx: Context): FeedAuthor {
   const userId = str(event['user_id']).trim();
   const userName = str(event['user_name']).trim();
-  const isSelf = userId ? userId === ctx.self.id : !ctx.otherHuman;
+  const isSelf = userId ? userId === ctx.self.id?.trim() : !ctx.otherHuman;
   if (isSelf) {
     return { role: 'self', name: 'You', initials: initialsOf(ctx.self.name ?? 'You') };
   }
@@ -1211,9 +1220,10 @@ function authorOf(row: ActivityRow, ctx: Context, children: FeedItem[]): FeedAut
     return AGENT;
   }
   const event = ctx.events[row.primary]!;
-  if (row.category === 'user') return humanAuthor(event, ctx);
-  if (row.category === 'subagent') return subagentAuthorOf(callIdOf(event), ctx);
+  // A sub-agent's input (its prompt, a follow-up) is the sub-agent's, never a human's.
   const call = subagentCallOf(event);
+  if (row.category === 'user') return call ? subagentAuthorOf(call, ctx) : humanAuthor(event, ctx);
+  if (row.category === 'subagent') return subagentAuthorOf(callIdOf(event), ctx);
   if (call) return subagentAuthorOf(call, ctx);
   if (row.category === 'other' && SYSTEM_TYPES.has(str(event['type']))) return SYSTEM;
   return AGENT;
@@ -1420,7 +1430,7 @@ export function toFeedItems(
     self,
     models: sessionModels(list),
     operatorIndex: new Map(),
-    otherHuman: [...humanParticipants(list, opts.owner)].some(id => id !== self.id),
+    otherHuman: [...humanParticipants(list, opts.owner)].some(id => id !== self.id?.trim()),
     subagentModels: subagentModels(list),
     answerEvents: new Map(),
   };

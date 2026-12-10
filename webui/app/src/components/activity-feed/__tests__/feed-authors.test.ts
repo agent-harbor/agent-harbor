@@ -85,6 +85,59 @@ describe('the author of an unattributed message (FST-1)', () => {
   });
 });
 
+describe('the participants of a session (FST-1)', () => {
+  it('count the account that resumed it', () => {
+    const rows = humanRows([
+      { type: 'session_resumed', participant_id: ALICE.user_id, timestamp: T0 },
+      userInput(5, 'Skip the slow suite'),
+    ]);
+    expect(rows.map(row => row.author.role)).toEqual(['operator']);
+  });
+
+  it('with no viewer account, any account id is another participant', () => {
+    const rows: FeedItem[] = [];
+    const events = [userInput(0, 'Use the staging database', ALICE), userInput(5, 'Go on')];
+    walkItems(toFeedItems(events, DEFAULT_VERBOSITY), item => {
+      if (item.author.role === 'self' || item.author.role === 'operator') rows.push(item);
+    });
+    expect(rows.map(row => [row.author.role, row.author.name])).toEqual([
+      ['operator', ALICE.user_name],
+      ['operator', 'Unknown'],
+    ]);
+  });
+
+  it("match the viewer's account id however its spaces fall", () => {
+    const rows: FeedItem[] = [];
+    const events = [
+      userInput(0, 'Run the tests', { user_id: ` ${SELF.id} ` }),
+      userInput(5, 'Go on'),
+    ];
+    walkItems(toFeedItems(events, DEFAULT_VERBOSITY, { self: { id: `${SELF.id} ` } }), item => {
+      if (item.author.role === 'self' || item.author.role === 'operator') rows.push(item);
+    });
+    expect(rows.map(row => row.author.role)).toEqual(['self', 'self']);
+  });
+});
+
+describe('a sub-agent input (FST-1)', () => {
+  it('is the sub-agent, not a human, in a shared session', () => {
+    const events = [
+      userInput(0, 'Use the staging database', ALICE),
+      userInput(5, 'Continue from the last file you read', {
+        user_name: 'native-session',
+        parent_tool_use_id: 'call-explore-1',
+      }),
+    ];
+    const roles: string[] = [];
+    walkItems(toFeedItems(events, DEFAULT_VERBOSITY, { self: SELF }), item => {
+      if (item.kind === 'user' || item.author.role === 'subagent') roles.push(item.author.role);
+    });
+    expect(roles).not.toContain('self');
+    expect(roles.filter(role => role === 'operator')).toHaveLength(1);
+    expect(roles).toContain('subagent');
+  });
+});
+
 describe('a display name (FST-1)', () => {
   it("never makes another account's message the viewer's", () => {
     const rows = humanRows([
