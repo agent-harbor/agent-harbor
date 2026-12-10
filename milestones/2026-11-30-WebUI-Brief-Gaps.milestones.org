@@ -60,21 +60,29 @@
       file: webui/app/src/components/activity-feed/__tests__/expanded-group-windowing.test.tsx
       description: A session of 3,000 consecutive tool calls with no prose, Compact style, the group expanded; the rendered member rows stay under the same bound as the top-level window. Control: the same session collapsed renders one group row.
       status: passing 2026-12-10 on 2a09ba151 (first on 0cae782ac; fewer than 80 member rows rendered, the header keeps focus, scrolling to the end renders call 2,999); failing on agents 0bd84ae1f with all 3,000 members rendered ("expected 3000 to be less than 80"), committed as =it.fails= in cef7c6747. The same file's Executive case renders fewer than 80 of a turn's 601 entries (601 on 0bd84ae1f).
+    - test_name: expanding_a_group_while_following_the_bottom_keeps_its_header_in_place
+      file: webui/app/src/components/activity-feed/__tests__/expanded-group-windowing.test.tsx
+      description: The 3,000-call session, scrolled to the bottom and following it; the group's header is expanded. The header's offset in the scroll container's viewport is unchanged, Jump to latest is offered (follow mode is off) and the header keeps focus. Control: before the expand, Jump to latest is not offered. the test environment has no layout or =ResizeObserver=, so the test stands in for them (a 600 px container, content growing from 1,200 px to 90,000 px when the members render, the header at 1,172 px in the content, observers that report when the content grew). The same file's =unfolding_an_executive_turn_while_following_the_bottom_keeps_its_header_in_place= is the Executive case.
+      status: passing 2026-12-10 on 778a8079f (both cases); failing on 2ee7ec61c with "expected -88228 to be 572" in both (the feed scrolled to the new bottom, taking the header 88,800 px off screen), committed as =it.fails= in d660b4c1a.
 
 *** Implementation Details
     - =WindowedRowList= (=ActivityFeedView.tsx=) renders the rows inside an expanded row: a Compact group's members, an unfolded Executive turn's entries and a sub-agent's steps. From =VIRTUAL_FROM= (150, the top-level threshold) visible rows it creates its own =createRowVirtualizer= over the feed's scroll container, which the row context now carries (=Ctx.scroller=, from the view's =scroller= prop), and renders only the window between two spacers; the top spacer is the virtualizer's list element, so row 0's offset is measured from it. Rows are measured as they render (=ResizeObserver=), estimated at 28 px (one 24 px line and its gap) until then.
     - The nested rows stay inside their parent row's DOM (=.af-members=, =.af-exec-entries=), so no fork point stands between them. The parent's header is above the nested list, which only grows and shrinks below it, so the header keeps its place and keeps focus as rows mount and unmount.
     - Without a scroll container (a page that gives none), every row renders, as at the top level. With one, every nested row is measured even below the threshold, so a list that grows past it in a live session keeps the heights it measured.
+    - Expanding leaves follow mode (FST-B-55's "keeps its place on screen"; the FST-B-24 round-4 note, "expanding now leaves follow mode"). =openingExpansion= (=expansion.ts=) wraps an =Expansion= and calls a callback before each change that opens an item further (a higher ladder step, or =expandAll=); a collapse calls nothing. The task page's =ActivityFeed= passes =stick.pause=, so the content's growth after an expand no longer scrolls the feed to the bottom, and Jump to latest is offered (778a8079f).
     - The same list renders a sub-agent's steps and an opened run of hidden events. A collapsed Executive turn builds its entries only when opened. The list reads its row context once under its owner (=GroupRow= passes a derived =oneLineCtx=), so scroll events create no computations.
 
 *** Key Source Files
     - webui/shared/src/components/activity-feed/ActivityFeedView.tsx - =WindowedRowList=, the windowed list inside an expanded row; =RowList= renders a window of it; =Ctx.scroller=.
     - webui/shared/src/hooks/createRowVirtualizer.ts - the virtualizer both levels use (unchanged).
-    - webui/app/src/components/activity-feed/__tests__/expanded-group-windowing.test.tsx - the milestone's test and the Executive case.
+    - webui/shared/src/components/activity-feed/expansion.ts - =openingExpansion=.
+    - webui/app/src/components/task-details/ActivityFeed.tsx - the feed's expansion leaves follow mode on an expand.
+    - webui/app/src/components/activity-feed/__tests__/expanded-group-windowing.test.tsx - the milestone's test, the Executive case, and the two expand-while-following cases.
+    - webui/app/src/components/activity-feed/__tests__/opening-expansion.test.ts - =openingExpansion=: an opening change calls the callback first; a collapse or a step back to rest calls nothing.
 
 *** Outstanding Tasks
     - [X] Write the test above first; it fails on today's code, where the nested =RowList= is not windowed.
-    - [ ] Decision for the owner: while the feed follows the bottom (=createStickToBottom=, whose content growth never changes following), expanding a row near the bottom grows the content and the feed scrolls to the new bottom, so the expanded header leaves its place on screen (FST-B-24, FST-B-55). This is so with or without windowing. Should expanding a row stop following (as the round-4 note in activity-feed-gui.md records for the prototype), or keep following and skip that one scroll? The spec does not say; nothing was changed for it.
+    - [X] Expanding while the feed follows the bottom moved the header off screen. The manager answered (2026-12-10) that FST-B-55 ("the expanded row's header keeps focus and its place on screen") and the FST-B-24 round-4 note ("expanding now leaves follow mode") decide it: expanding leaves follow mode. Test first (d660b4c1a), fix in 778a8079f.
     - [ ] Not run here (fleet host): the Storybook =LongSession*= measurement and the WebUI Playwright suites, which need the served stack.
 
 ** WBG-M3: API keys show Expired, and a lost create answer sends the user to the list
