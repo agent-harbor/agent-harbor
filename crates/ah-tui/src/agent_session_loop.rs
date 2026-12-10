@@ -1056,10 +1056,10 @@ fn run_agent_activity_loop_sync(
 
     // Live-PTY follower channel (Session-Sharing M12). When attached, the
     // in-process follower (owned by the caller) sends decoded `PtyData` chunks
-    // here; the select loop feeds them into the native viewer's vt100 grid. When
-    // absent, we still create a channel and keep its sender alive so the select
-    // arm simply never fires (a disconnected receiver would busy-spin the loop).
-    let mut rx_pty_bytes: chan::Receiver<Vec<u8>> = live_pty_rx.unwrap_or_else(chan::never);
+    // here; the select loop feeds them into the native viewer's vt100 grid, and
+    // its disconnecting (the follower ended) closes the viewer. When absent, the
+    // arm reads a never-firing channel.
+    let rx_pty_bytes: chan::Receiver<Vec<u8>> = live_pty_rx.unwrap_or_else(chan::never);
     // Session-Sharing M14: live follower backlog-floor updates. `never()` when
     // there is no follower stream (leader / mock), so the arm never fires.
     let mut rx_backlog_floor: chan::Receiver<u64> = backlog_floor_rx.unwrap_or_else(chan::never);
@@ -1496,11 +1496,20 @@ fn run_agent_activity_loop_sync(
                         needs_redraw = true;
                     }
                     Err(_) => {
-                        // The follower exited (remote session ended / socket EOF).
-                        // Park this arm on a never-firing receiver so the
-                        // now-disconnected channel stops waking the select loop in
-                        // a busy spin.
-                        rx_pty_bytes = chan::never();
+                        // The follower exited: the followed session ended (its
+                        // runner's exit frame, e.g. after `ah session stop`) or
+                        // its stream closed. Nothing more can reach this
+                        // terminal, so the viewer ends with it rather than
+                        // staying open until it is killed (`specs/CLI/session.md`
+                        // § "Leaving the viewer"). Only a live follower's
+                        // receiver disconnects; without one this arm reads a
+                        // never-firing channel.
+                        tracing::info!("the followed session's stream ended; closing the viewer");
+                        if let Some(ref tx) = shutdown_tx {
+                            let _ = tx.send(());
+                        }
+                        crate::terminal::cleanup_terminal();
+                        return Ok(());
                     }
                 }
             }
@@ -1524,7 +1533,7 @@ fn run_agent_activity_loop_sync(
                         // The shared stream ended (session finished / replay
                         // complete / socket EOF). Park the arm on a never-firing
                         // receiver so the disconnected channel stops waking the
-                        // select loop in a busy spin (mirrors `rx_pty_bytes`).
+                        // select loop in a busy spin.
                         rx_session_event = chan::never();
                     }
                 }

@@ -2023,6 +2023,23 @@ encoded and forwarded to the remote agent's PTY. History navigation uses the
 viewer's scroll/scrollback path. Press <kbd>F4</kbd> to switch to the Agent
 Activity view and back; <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Q</kbd> detaches.
 
+**Leaving the viewer.** In the native view, <kbd>q</kbd>, <kbd>Esc</kbd> and
+<kbd>Ctrl</kbd>+<kbd>C</kbd> are the agent's keys and are forwarded to it;
+<kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Q</kbd> is the viewer's own. The viewer
+ends in two ways, and both are clean exits (status 0):
+
+- **Detach** (<kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Q</kbd>). The session keeps
+  running. The viewer restores the terminal, stops its follower and exits
+  promptly. The follower stops because the viewer is gone, not because the
+  session told it anything: a quiet session sends nothing that would end it.
+  The viewer waits for the follower for at most 5 s, then exits without it
+  and logs that it did.
+- **The session ends.** When the followed session's stream ends (the runner's
+  exit frame, `PtyExit` or `ExitStatus`, which `ah session stop` and the
+  agent's own exit both produce, or the stream closing), the viewer restores
+  the terminal and exits. It does not stay open over a terminal that will
+  receive nothing more.
+
 The native view of a followed session is a **live** terminal, as in the
 recorder's own viewer: it has no task-entry composer, its grid starts empty
 (the follower's backlog replays the session's terminal from its start), and it
