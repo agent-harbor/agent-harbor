@@ -985,30 +985,14 @@ async fn primary_window_after(
     read
 }
 
-/// AL48 (`specs/Account-Limits-Dashboard.md` § "Accounts with no 5-hour
-/// limit"; `specs/Spend-Circuit-Breakers.md` § "Precision and Accounting
-/// Rules", item 3): the spend breaker's primary window reads an account's
-/// account-wide `rolling_5h` row only while its 5-hour limit is not
-/// `absent`. The row of an account whose limit is absent stays in the store
-/// (the headers keep recording it) but is superseded: a 95 % reading there
-/// must not refuse an account whose only binding window, the weekly one, is
-/// at 20 %. The state is the one every surface derives
-/// (`ah_account_limits::five_hour_limit_state`): the controls, a `present`
-/// marker and no marker at all, read the 5-hour row; a non-header 5-hour
-/// reading observed after an `absent` marker flips the state back and is
-/// read again. Regression test for the issue recorded 2026-12-05, "The spend
-/// breaker's primary window reads the superseded five-hour row of an account
-/// with no five-hour limit".
-#[tokio::test]
-async fn test_account_limits_subscription_window_skips_a_superseded_five_hour_row() {
-    let mut log = TestLog::new("account-limits-subscription-window-five-hour-marker");
-    let dir = tempfile::tempdir().expect("tempdir");
-    let db = open_sqlite(&dir.path().join("daemon.sqlite")).await;
-
+/// The AL48 primary-window checks of
+/// `test_account_limits_subscription_window_skips_a_superseded_five_hour_row_on_both_backends`,
+/// against `db`.
+async fn exercise_subscription_window_five_hour(log: &mut TestLog, db: &Database) {
     // Controls: the 5-hour limit is present, so the 5-hour row binds.
     let present = primary_window_after(
-        &mut log,
-        &db,
+        log,
+        db,
         "marker present",
         vec![five_hour_marker("present", NOW + MINUTE_MS)],
     )
@@ -1018,7 +1002,7 @@ async fn test_account_limits_subscription_window_skips_a_superseded_five_hour_ro
         Some(95.0),
         "5-hour marker present: the primary window must read 95 %"
     );
-    let unmarked = primary_window_after(&mut log, &db, "no marker", Vec::new()).await;
+    let unmarked = primary_window_after(log, db, "no marker", Vec::new()).await;
     assert_eq!(
         unmarked,
         Some(95.0),
@@ -1027,8 +1011,8 @@ async fn test_account_limits_subscription_window_skips_a_superseded_five_hour_ro
 
     // The case under test: the limit is absent, so the row is superseded.
     let absent = primary_window_after(
-        &mut log,
-        &db,
+        log,
+        db,
         "marker absent",
         vec![five_hour_marker("absent", NOW + MINUTE_MS)],
     )
@@ -1052,8 +1036,8 @@ async fn test_account_limits_subscription_window_skips_a_superseded_five_hour_ro
     reappeared.values.source = LimitSource::ProviderApi;
     reappeared.values.source_detail = Some("/api/oauth/usage".into());
     let flipped = primary_window_after(
-        &mut log,
-        &db,
+        log,
+        db,
         "marker absent, then a usage-API 5-hour reading",
         vec![five_hour_marker("absent", NOW + MINUTE_MS), reappeared],
     )
@@ -1063,6 +1047,32 @@ async fn test_account_limits_subscription_window_skips_a_superseded_five_hour_ro
         Some(96.0),
         "a 5-hour reading after the absent verdict: the primary window must read 96 %"
     );
+}
+
+/// AL48 (`specs/Account-Limits-Dashboard.md` § "Accounts with no 5-hour
+/// limit"; `specs/Spend-Circuit-Breakers.md` § "Precision and Accounting
+/// Rules", item 3): the spend breaker's primary window reads an account's
+/// account-wide `rolling_5h` row only while its 5-hour limit is not
+/// `absent`. The row of an account whose limit is absent stays in the store
+/// (the headers keep recording it) but is superseded: a 95 % reading there
+/// must not refuse an account whose only binding window, the weekly one, is
+/// at 20 %. The state is the one every surface derives
+/// (`ah_account_limits::five_hour_limit_state`): the controls, a `present`
+/// marker and no marker at all, read the 5-hour row; a non-header 5-hour
+/// reading observed after an `absent` marker flips the state back and is
+/// read again. Regression test for the issue recorded 2026-12-05, "The spend
+/// breaker's primary window reads the superseded five-hour row of an account
+/// with no five-hour limit". Both backends: the store code is shared, and the
+/// marker and window rows go through each backend's own SQL.
+#[tokio::test]
+async fn test_account_limits_subscription_window_skips_a_superseded_five_hour_row_on_both_backends()
+{
+    let mut log = TestLog::new("account-limits-subscription-window-five-hour-marker");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sqlite = open_sqlite(&dir.path().join("daemon.sqlite")).await;
+    exercise_subscription_window_five_hour(&mut log, &sqlite).await;
+    let postgres = open_postgres().await;
+    exercise_subscription_window_five_hour(&mut log, &postgres).await;
 }
 
 /// AL27: the banked-reset row is stored by the existing schema on both
