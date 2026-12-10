@@ -844,4 +844,66 @@ mod tests {
         ));
         assert!(!is_credential_path(Path::new(".config"), &credential));
     }
+
+    /// Windows drops trailing dots and spaces from a name component, so
+    /// `.credentials.json.` and `.credentials.json ` open `.credentials.json`
+    /// there. An import refuses such an entry, on every platform.
+    #[cfg(feature = "claude")]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn claude_session_import_refuses_credential_paths_with_trailing_dots_or_spaces() {
+        use crate::claude::ClaudeAgent;
+        use crate::traits::AgentExecutor;
+
+        let temp = TempDir::new().unwrap();
+        let agent = ClaudeAgent::new();
+        for (index, name) in [
+            "./.credentials.json.",
+            "./.credentials.json ",
+            "./.Credentials.json. .",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let archive_path = temp.path().join(format!("trailing-{index}.tar.gz"));
+            write_archive(&archive_path, &[(name, br#"{"secret":"from-archive"}"#)]);
+            let home = temp.path().join(format!("home-{index}"));
+            let credential = home.join(".claude/.credentials.json");
+            fs::create_dir_all(credential.parent().unwrap()).unwrap();
+            write(&credential, r#"{"secret":"original"}"#).unwrap();
+
+            assert!(
+                agent.import_session(&archive_path, &home).await.is_err(),
+                "import must refuse the entry {name:?}"
+            );
+            assert_eq!(
+                fs::read_dir(home.join(".claude")).unwrap().count(),
+                1,
+                "a refused import must write nothing for {name:?}"
+            );
+            assert_eq!(
+                fs::read_to_string(&credential).unwrap(),
+                r#"{"secret":"original"}"#
+            );
+        }
+    }
+
+    /// Trailing dots and spaces are ignored in each component, and only
+    /// at its end.
+    #[test]
+    fn session_credential_path_match_ignores_trailing_dots_and_spaces() {
+        let credential = [PathBuf::from(".config/gcloud")];
+        assert!(is_credential_path(
+            Path::new(".config. /gcloud . /token"),
+            &credential
+        ));
+        assert!(!is_credential_path(
+            Path::new(".config/gcloud.d/token"),
+            &credential
+        ));
+        assert!(!is_credential_path(
+            Path::new(".config/g cloud"),
+            &credential
+        ));
+    }
 }
