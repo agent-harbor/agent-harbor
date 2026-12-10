@@ -1855,6 +1855,291 @@ fn test_a_progressing_command_gets_its_deadline_extended() {
     );
 }
 
+/// Deadlines a progressing command passes in the `AAH-AREQ3` tests, each
+/// with an extension: the first within their maximum of one, the others
+/// beyond it.
+const DEADLINES_PAST_THE_MAXIMUM: u32 = 3;
+
+/// The monitor configuration of the `AAH-AREQ3` tests: a short deadline, a
+/// maximum of one extension, and short extensions, so that several
+/// deadlines pass within a test.
+fn one_extension_config(evidence: &std::path::Path) -> AntiHaltingConfig {
+    AntiHaltingConfig::default()
+        .with_initial_timeout(Duration::from_millis(200))
+        .with_max_timeout_extensions(1)
+        .with_extension_increment(Duration::from_millis(300))
+        .with_evidence_dir(evidence)
+}
+
+/// What [`check_through_deadlines`] saw.
+struct DeadlineRun {
+    /// Every result a check returned, in order.
+    results: Vec<HangCheckResult>,
+    /// The deadlines that started a diagnosis.
+    diagnosed: u32,
+    /// The diagnoses that ended in an extension.
+    extended: u32,
+}
+
+/// Check `monitor` until its command has had `extensions` deadline
+/// extensions, a check decides anything else (a conclusion), or `within`
+/// has passed, logging each result.
+fn check_through_deadlines(
+    monitor: &mut AntiHaltingMonitor,
+    extensions: u32,
+    within: Duration,
+    log: &mut TestLog,
+) -> DeadlineRun {
+    let mut run = DeadlineRun {
+        results: Vec::new(),
+        diagnosed: 0,
+        extended: 0,
+    };
+    let until = Instant::now() + within;
+    while run.extended < extensions && Instant::now() < until {
+        if let Some(result) = monitor.check_hang_conditions().expect("check") {
+            let decided_otherwise = match result.action {
+                HangAction::TriggerDiagnosis => {
+                    run.diagnosed += 1;
+                    false
+                }
+                HangAction::ExtendDeadline(_) => {
+                    run.extended += 1;
+                    false
+                }
+                _ => true,
+            };
+            log.line(format!(
+                "deadline {}, extension {}: {result:#?}",
+                run.diagnosed, run.extended
+            ));
+            run.results.push(result);
+            if decided_otherwise {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    run
+}
+
+/// The `AAH-AREQ3` outcome: across [`DEADLINES_PAST_THE_MAXIMUM`]
+/// deadlines, under a maximum of one extension, the command was extended at
+/// each and never concluded.
+fn assert_extended_past_the_maximum(
+    monitor: &AntiHaltingMonitor,
+    run: &DeadlineRun,
+    events: &[ah_hang_diag::LadderEvent],
+    log: &TestLog,
+) {
+    use ah_hang_diag::{EscalationStep, LadderEvent};
+
+    let DeadlineRun {
+        results,
+        diagnosed,
+        extended,
+    } = run;
+    assert!(
+        results.iter().all(|result| result.conclusion.is_none()
+            && !matches!(result.action, HangAction::Kill)),
+        "a command that keeps working is never concluded stalled, past its maximum of one \
+         extension too (AAH-AREQ3); deadlines {diagnosed}, extensions {extended}: {log}"
+    );
+    assert!(
+        events.iter().all(|event| !event.is_conclusion()),
+        "no stall.concluded reached the ladder: {log}"
+    );
+    assert!(monitor.concluded().is_none(), "{log}");
+    assert_eq!(
+        *extended, DEADLINES_PAST_THE_MAXIMUM,
+        "each of {DEADLINES_PAST_THE_MAXIMUM} deadlines ended in an extension within the time \
+         allowed (deadlines diagnosed: {diagnosed}): {log}"
+    );
+    assert!(*diagnosed >= DEADLINES_PAST_THE_MAXIMUM, "{log}");
+    for count in 1..=DEADLINES_PAST_THE_MAXIMUM {
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                LadderEvent::Escalating {
+                    step: EscalationStep::DeadlineExtended { extension_count },
+                    ..
+                } if *extension_count == count
+            )),
+            "extension #{count} was relayed (the maximum is 1): {log}"
+        );
+    }
+    assert!(
+        monitor.time_until_deadline().is_some(),
+        "the deadline moved: {log}"
+    );
+}
+
+/// `AAH-AREQ3`: a command whose tree keeps working is never concluded
+/// stalled, however many extensions it has had. Once
+/// `max_timeout_extensions` are used, each later deadline runs the full
+/// ladder (`specs/Agent-Anti-Halting.md` § "The conclusion, and what reaches
+/// the agent's queue"), and a command the ladder finds progressing is
+/// extended again. Regression test for
+/// `issues/2026-11-30-anti-halting-concludes-a-progressing-command-stalled-once-its-timeout-extensions-run-out-which-aah-areq3-forbids.org`:
+/// the monitor turned progress awareness off with the last extension, so
+/// the second deadline here concluded a command that was writing.
+#[test]
+fn test_a_progressing_command_is_extended_beyond_its_maximum_extensions() {
+    use ah_hang_diag_fixtures::{FixtureCommand, FixtureStdin};
+
+    let mut log =
+        TestLog::new("test_a_progressing_command_is_extended_beyond_its_maximum_extensions");
+    // Writes 4 KiB every 50 ms into a file it holds open, for 120 s, from
+    // the moment it signals READY: a silent build writing its outputs.
+    let mut fixture = FixtureCommand::new("progress_tmpfs_write")
+        .stdin(FixtureStdin::Null)
+        .spawn_ready(Duration::from_secs(15))
+        .unwrap_or_else(|error| panic!("fixture: {error} ({log})"));
+    let evidence = tempfile::tempdir().expect("evidence dir");
+    let (mut monitor, mut ladder) = monitor_with_ladder(one_extension_config(evidence.path()));
+    monitor
+        .start_command(fixture.pid(), "cargo build --release > build.log 2>&1")
+        .expect("start");
+    drain_ladder(&mut ladder);
+    // Past the first deadline, so the first check diagnoses.
+    std::thread::sleep(Duration::from_millis(250));
+
+    let run = check_through_deadlines(
+        &mut monitor,
+        DEADLINES_PAST_THE_MAXIMUM,
+        Duration::from_secs(90),
+        &mut log,
+    );
+    let events = drain_ladder(&mut ladder);
+    log.line(format!("ladder: {events:#?}"));
+
+    assert!(
+        fixture.is_running(),
+        "the fixture wrote throughout (it stops by itself after 120 s): {log}"
+    );
+    assert_extended_past_the_maximum(&monitor, &run, &events, &log);
+}
+
+/// [`test_a_progressing_command_is_extended_beyond_its_maximum_extensions`]
+/// over a scripted engine, so that it holds on every host: the command's
+/// tree writes 4 KiB every 50 ms by the wall clock, and the ladder levels
+/// find nothing confident. The real-process test needs the platform's
+/// progress sampler to see the fixture's writes; this one pins the
+/// monitor's own rule wherever that sampler cannot.
+#[test]
+fn test_a_progressing_command_is_extended_beyond_its_maximum_extensions_scripted() {
+    use ah_hang_diag::progress::{ProgressSample, ProgressSampler, SamplerError};
+    use ah_hang_diag::{EngineConfig, HangDiagnosticEngine, MockBackend};
+
+    /// A tree that writes one 4 KiB chunk every 50 ms since it started.
+    struct SteadyWriter(Instant);
+
+    impl ProgressSampler for SteadyWriter {
+        fn sample(&self, _pid: u32) -> Result<ProgressSample, SamplerError> {
+            let chunks = self.0.elapsed().as_millis() / 50;
+            Ok(ProgressSample::builder()
+                .io_bytes(4096 * u64::try_from(chunks).unwrap_or(u64::MAX))
+                .build())
+        }
+    }
+
+    const PID: u32 = 4_000_777;
+    let mut log = TestLog::new(
+        "test_a_progressing_command_is_extended_beyond_its_maximum_extensions_scripted",
+    );
+    let backend = MockBackend::new()
+        .with_process(PID, 1, "cargo")
+        .with_progress_sampler(SteadyWriter(Instant::now()));
+    let engine = Arc::new(HangDiagnosticEngine::new(
+        Arc::new(backend),
+        EngineConfig::default(),
+    ));
+    let evidence = tempfile::tempdir().expect("evidence dir");
+    let (forwarder, mut ladder) = LadderEventForwarder::channel();
+    let mut monitor =
+        AntiHaltingMonitor::with_engine(one_extension_config(evidence.path()), engine);
+    monitor.set_event_emitter(Arc::new(forwarder));
+    monitor
+        .start_command(PID, "cargo build --release > build.log 2>&1")
+        .expect("start");
+    drain_ladder(&mut ladder);
+    std::thread::sleep(Duration::from_millis(250));
+
+    let run = check_through_deadlines(
+        &mut monitor,
+        DEADLINES_PAST_THE_MAXIMUM,
+        Duration::from_secs(90),
+        &mut log,
+    );
+    let events = drain_ladder(&mut ladder);
+    log.line(format!("ladder: {events:#?}"));
+    assert_extended_past_the_maximum(&monitor, &run, &events, &log);
+}
+
+/// The control for
+/// [`test_a_progressing_command_is_extended_beyond_its_maximum_extensions`]:
+/// a command that makes no progress is still concluded once its extensions
+/// are used up, and its bundle says how many it was granted.
+#[test]
+fn test_a_stalled_command_is_concluded_once_its_extensions_are_used() {
+    use ah_hang_diag::HangEvidenceBundle;
+    use ah_hang_diag_fixtures::{FixtureCommand, FixtureStdin};
+
+    let mut log = TestLog::new("test_a_stalled_command_is_concluded_once_its_extensions_are_used");
+    // Blocks forever in a read of a pipe whose write end it holds and never
+    // writes.
+    let fixture = FixtureCommand::new("hang_pipe_read")
+        .stdin(FixtureStdin::Null)
+        .spawn_ready(Duration::from_secs(15))
+        .unwrap_or_else(|error| panic!("fixture: {error} ({log})"));
+    let evidence = tempfile::tempdir().expect("evidence dir");
+    let (mut monitor, mut ladder) = monitor_with_ladder(one_extension_config(evidence.path()));
+    monitor.start_command(fixture.pid(), "./wait-for-peer").expect("start");
+    // A command that never progresses earns no extension, so its one
+    // extension is marked as used rather than earned.
+    monitor.use_up_timeout_extensions();
+    drain_ladder(&mut ladder);
+    std::thread::sleep(Duration::from_millis(250));
+
+    let results = check_until_decided(&mut monitor, Duration::from_secs(30));
+    let events = drain_ladder(&mut ladder);
+    log.line(format!("results: {results:#?}\nladder: {events:#?}"));
+
+    assert!(
+        results
+            .iter()
+            .all(|result| !matches!(result.action, HangAction::ExtendDeadline(_))),
+        "a command that is not progressing is not extended: {log}"
+    );
+    let decided = results.last().unwrap_or_else(|| panic!("nothing decided: {log}"));
+    assert_eq!(decided.action, HangAction::Kill, "{log}");
+    let conclusion = decided
+        .conclusion
+        .clone()
+        .unwrap_or_else(|| panic!("the stall was concluded: {log}"));
+    assert_eq!(
+        events.iter().filter(|event| event.is_conclusion()).count(),
+        1,
+        "exactly one conclusion: {log}"
+    );
+    let path = conclusion
+        .bundle_path
+        .clone()
+        .unwrap_or_else(|| panic!("the bundle was persisted: {log}"));
+    let raw = std::fs::read_to_string(&path).expect("read the bundle");
+    log.line(format!("bundle {}:\n{raw}", path.display()));
+    let bundle: HangEvidenceBundle = serde_json::from_str(&raw).expect("parse the bundle");
+    assert!(
+        bundle
+            .classification
+            .evidence
+            .iter()
+            .any(|line| line.starts_with("deadline extended 1 time(s)")),
+        "the bundle says how many extensions the command was granted: {:?} {log}",
+        bundle.classification.evidence
+    );
+}
+
 /// A command whose process is gone when the deadline passes is not
 /// concluded: there is no stall, and its end is on the way.
 #[test]

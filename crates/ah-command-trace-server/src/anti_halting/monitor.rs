@@ -1766,6 +1766,19 @@ impl AntiHaltingMonitor {
         self.active_process.as_ref().and_then(|p| p.time_until_deadline())
     }
 
+    /// Test-only: count the active command as having been granted all of
+    /// its [`AntiHaltingConfig::max_timeout_extensions`], as a command that
+    /// progressed through them would have been. A command that never
+    /// progresses cannot reach that state on its own, and that is the state
+    /// in which a stalled command must still be concluded.
+    #[cfg(test)]
+    pub(crate) fn use_up_timeout_extensions(&mut self) {
+        let max = self.config.max_timeout_extensions;
+        if let Some(process) = self.active_process.as_mut() {
+            process.extension_count = max;
+        }
+    }
+
     /// Emits a feedback event.
     fn emit_feedback_event(&self, feedback: &AgentFeedback) {
         self.event_emitter.emit(AntiHaltingEvent::feedback_generated(
