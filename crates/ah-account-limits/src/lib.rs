@@ -115,8 +115,8 @@ pub use schedule::{
 };
 
 pub use bodies::{
-    BodyWindow, CLAUDE_RESET_WINDOWS, ChatgptResetCredits, ClaudeLimitResets,
-    RESET_CREDITS_COUNT_MAX, UsageBodyError, UsageEndpoint, UsageReading,
+    BodyWindow, CLAUDE_GRANT_KINDS, CLAUDE_RESET_WINDOWS, ChatgptResetCredits, ClaudeLimitResets,
+    ClaudeResetGrant, RESET_CREDITS_COUNT_MAX, UsageBodyError, UsageEndpoint, UsageReading,
     parse_anthropic_limit_resets, parse_anthropic_oauth_usage, parse_chatgpt_reset_credits,
     parse_chatgpt_wham_plan_type, parse_chatgpt_wham_usage, parse_copilot_internal_user,
     parse_copilot_plan, parse_deepseek_balance, parse_gemini_retrieve_user_quota,
@@ -157,9 +157,9 @@ pub use merge::{
 pub use model::{
     CollectorOutcome, CredentialAuth, CredentialFacts, CredentialFamily, CredentialKindFact,
     CredentialShape, FactorFact, LimitProvider, LimitSource, ModelError, ObservationId,
-    RESET_CREDITS_SCOPE, RESET_CREDITS_UNIT, RefreshUrgencyFact, ResetBasis, SignedInState,
-    VerifyResultFact, WindowKind, WindowObservation, WindowStatus, WindowValues, account_id,
-    is_reset_credits_window, limit_provider_for,
+    RESET_CREDITS_EXPIRY_SCOPE, RESET_CREDITS_SCOPE, RESET_CREDITS_UNIT, RefreshUrgencyFact,
+    ResetBasis, SignedInState, VerifyResultFact, WindowKind, WindowObservation, WindowStatus,
+    WindowValues, account_id, is_reset_credits_window, limit_provider_for,
 };
 pub use pacing::{
     DepletedGroup, DepletionKey, LimitEta, LimitEtaState, LimitEtas, MIN_PACING_ELAPSED_MS, Pacing,

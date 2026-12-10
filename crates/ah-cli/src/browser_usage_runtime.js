@@ -288,10 +288,13 @@ const ahBrowserUsage = (() => {
         '[data-testid="email"]',
         '[data-testid="continue"]',
       ],
-      // claude.ai's Settings > Usage loads the organization's usage JSON.
+      // claude.ai's Settings > Usage loads the organization's usage JSON;
+      // its `cedar_ember=1` variant (the page's own request) adds the
+      // banked resets (specs/Account-Limits-Dashboard.md § Banked resets,
+      // Open Question 14, Option B).
       json: [
         { path: 'api/organizations', take: { org: [0, 'uuid'] } },
-        { path: 'api/organizations/{org}/usage' },
+        { path: 'api/organizations/{org}/usage?cedar_ember=1&skip_spend=1' },
       ],
       dom: true,
     },
@@ -511,6 +514,152 @@ const ahBrowserUsage = (() => {
     return { outcome: 'dom', meters: await browser.evaluate(inPageMeters) };
   }
 
+  // ---------------------------------------------------------------------
+  // Claude's banked resets through the account's web session
+  // (specs/3rd-Party-Agents/Claude-Code-Web.md § Design: banked resets,
+  // CLD-AREQ12, CLD-AREQ17). `ah cloud resets` runs these in the account's
+  // Agent Harbor profile: the requests are claude.ai's own (the usage page's
+  // read, its "Reset for free" button's claim), made from inside the page
+  // with the page's session, so no cookie or token leaves the browser.
+  // Never logs in, never clicks.
+  // ---------------------------------------------------------------------
+
+  const RESET_READS = Object.freeze({
+    plain: 'usage',
+    cedar_ember: 'usage?cedar_ember=1&skip_spend=1',
+    at_wall: 'usage?at_wall=1&skip_spend=1',
+  });
+
+  // In-page: the organization, then its usage body. Self-contained.
+  async function inPageResetsRead(base, usagePath) {
+    const get = async path => {
+      try {
+        return await fetch(new URL(path, base).toString(), {
+          headers: { Accept: 'application/json' },
+          credentials: 'include',
+        });
+      } catch {
+        return null;
+      }
+    };
+    const orgs = await get('api/organizations');
+    if (!orgs) return { outcome: 'transport', code: 'connect' };
+    if (orgs.status === 401 || orgs.status === 403) return { outcome: 'signed_out' };
+    if (orgs.status === 429) return { outcome: 'throttled' };
+    if (!orgs.ok) return { outcome: 'unavailable' };
+    let org;
+    try {
+      org = (await orgs.json())?.[0]?.uuid;
+    } catch {
+      return { outcome: 'unavailable' };
+    }
+    if (typeof org !== 'string' || org === '') return { outcome: 'unknown_variant' };
+    const usage = await get(`api/organizations/${encodeURIComponent(org)}/${usagePath}`);
+    if (!usage) return { outcome: 'transport', code: 'connect' };
+    if (usage.status === 401) return { outcome: 'signed_out' };
+    if (usage.status === 429) return { outcome: 'throttled' };
+    if (!usage.ok) return { outcome: 'unavailable' };
+    try {
+      return { outcome: 'json', org, body: await usage.json() };
+    } catch {
+      return { outcome: 'unavailable' };
+    }
+  }
+
+  // In-page: one claim. The organization is looked up first; a failure
+  // before the POST answers `not_sent`. The POST's answer, whatever its
+  // status, is `answered`; a POST that threw is `unknown` (it may have
+  // reached claude.ai). Self-contained.
+  async function inPageResetsClaim(base, grantId, requestId) {
+    let orgs;
+    try {
+      orgs = await fetch(new URL('api/organizations', base).toString(), {
+        headers: { Accept: 'application/json' },
+        credentials: 'include',
+      });
+    } catch {
+      return { outcome: 'not_sent', reason: 'org_lookup_failed' };
+    }
+    if (orgs.status === 401 || orgs.status === 403) {
+      return { outcome: 'not_sent', reason: 'signed_out' };
+    }
+    if (!orgs.ok) return { outcome: 'not_sent', reason: 'org_lookup_failed' };
+    let org;
+    try {
+      org = (await orgs.json())?.[0]?.uuid;
+    } catch {
+      return { outcome: 'not_sent', reason: 'org_lookup_failed' };
+    }
+    if (typeof org !== 'string' || org === '') {
+      return { outcome: 'not_sent', reason: 'no_organization' };
+    }
+    let response;
+    try {
+      response = await fetch(
+        new URL(`api/organizations/${encodeURIComponent(org)}/reset_rate_limits`, base).toString(),
+        {
+          method: 'POST',
+          headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            program: 'cedar_ember',
+            grant_id: grantId,
+            request_id: requestId,
+          }),
+          credentials: 'include',
+        },
+      );
+    } catch {
+      return { outcome: 'unknown', code: 'connect' };
+    }
+    let body = '';
+    try {
+      body = (await response.text()).slice(0, 65536);
+    } catch {
+      return { outcome: 'unknown', code: 'body_lost' };
+    }
+    return { outcome: 'answered', status: response.status, body };
+  }
+
+  // Load the usage page and refuse a signed-out one before any request.
+  async function claudeResetsPage() {
+    const config = CAPTURE_SERVICES.claude;
+    const base = baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`;
+    await browser.goto(new URL(config.page, base).toString(), {
+      waitUntil: 'domcontentloaded',
+      timeout: 30000,
+    });
+    const landed = await browser.evaluate(
+      inPageLoginState,
+      base,
+      config.loginPaths,
+      config.loginHosts,
+      config.loginSelectors,
+      LOGIN_BUTTON_TEXTS,
+    );
+    return { base, signedOut: Boolean(landed.signedOut), status: landed.status };
+  }
+
+  async function resetsRead(read) {
+    if (service !== 'claude') return { outcome: 'unavailable' };
+    const usagePath = RESET_READS[read] || RESET_READS.cedar_ember;
+    const page = await claudeResetsPage();
+    if (page.signedOut) return { outcome: 'signed_out' };
+    if (page.status === 429) return { outcome: 'throttled' };
+    return browser.evaluate(inPageResetsRead, page.base, usagePath);
+  }
+
+  async function resetsClaim(grantId, requestId) {
+    if (service !== 'claude') return { outcome: 'not_sent', reason: 'not_claude' };
+    // The ids are checked by `ah` before the script is written; checked
+    // again here so that this function never sends another shape.
+    if (!/^[a-z0-9_-]{1,40}$/.test(grantId) || !/^[A-Za-z0-9_-]{1,64}$/.test(requestId)) {
+      return { outcome: 'not_sent', reason: 'malformed_id' };
+    }
+    const page = await claudeResetsPage();
+    if (page.signedOut) return { outcome: 'not_sent', reason: 'signed_out' };
+    return browser.evaluate(inPageResetsClaim, page.base, grantId, requestId);
+  }
+
   return Object.freeze({
     async getUsageInfo() {
       if (service === 'claude') return claudeUsage();
@@ -518,6 +667,8 @@ const ahBrowserUsage = (() => {
       throw usageError(service || 'unknown', 'api', `unsupported usage service: ${service}`);
     },
     capture,
+    resetsRead,
+    resetsClaim,
   });
 })();
 
