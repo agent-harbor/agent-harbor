@@ -61,6 +61,10 @@ import { RingToast } from '../calls/RingToast';
 import { microphoneHelpUrl } from '../../lib/voice/calls/microphone-help';
 import { ActiveCall } from '../calls/ActiveCall';
 import { ShellCallsContext } from '../calls/shell-calls';
+import {
+  browserLargeScreenOptions,
+  createLargeScreenService,
+} from '../../lib/voice/calls/large-screen-mode';
 import type { CallVM } from '../../lib/voice/calls/call';
 import { createLiveCallsServices } from '../calls/live-services';
 import type { AnsweredCallServices } from '../../lib/voice/calls/answered';
@@ -135,6 +139,8 @@ function ShellRings(props: {
 }): JSX.Element {
   const [active, setActive] = createSignal<AnsweredCall | undefined>();
   const [callVM, setCallVM] = createSignal<CallVM | undefined>();
+  // Large-screen mode on this device (Settings → Calls; WCALL-AREQ9).
+  const largeScreen = createLargeScreenService(browserLargeScreenOptions());
   const vm = createRingsVM(props.services, {
     onAnswered: call => {
       if (props.answeredCalls) setActive(call);
@@ -169,6 +175,7 @@ function ShellRings(props: {
             onPanelOpen={props.onPanelOpen}
             onDismiss={() => setActive(undefined)}
             onCallVM={setCallVM}
+            largeScreen={largeScreen.enabled}
           />
         )}
       </Show>
