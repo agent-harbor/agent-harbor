@@ -1407,6 +1407,19 @@ fn plan_model_and_effort(
 // Environment
 // ---------------------------------------------------------------------------
 
+/// The refusal of the variable `name` when a launcher sets it itself
+/// (`ah_config_types::agent_config::launcher_env`: the proxy and credential
+/// variables, the agent's home and configuration directories, every
+/// `AH_`/`_AH_` name, in any ASCII case), as the report line's result and
+/// detail. Every route into the agent process's environment refuses it with
+/// this one line: `agent-config.env` ([`plan_env`]) and a native leaf that is
+/// that environment (`super::native`, Claude Code's `env`).
+pub(super) fn launcher_owned_env_refusal(name: &str) -> Option<(ReportResult, String)> {
+    ah_config_types::agent_config::launcher_env::validate_not_launcher_owned(name)
+        .err()
+        .map(|problem| (ReportResult::Unsupported, problem))
+}
+
 fn plan_env(resolution: &AgentConfigResolution, facets: &Facets<'_>, out: &mut Outputs) {
     if resolution.env.is_empty() {
         return;
@@ -1418,10 +1431,8 @@ fn plan_env(resolution: &AgentConfigResolution, facets: &Facets<'_>, out: &mut O
         // Validation drops a layer that sets a launcher-owned name; refuse it
         // here too, so a resolution built any other way still cannot take the
         // agent off the launcher's proxy or credential route.
-        if let Err(problem) =
-            ah_config_types::agent_config::launcher_env::validate_not_launcher_owned(name)
-        {
-            out.refuse(key, item, &value.layer, ReportResult::Unsupported, problem);
+        if let Some((result, problem)) = launcher_owned_env_refusal(name) {
+            out.refuse(key, item, &value.layer, result, problem);
             continue;
         }
         match session_form(&facet) {

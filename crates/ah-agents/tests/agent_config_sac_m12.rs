@@ -25,8 +25,9 @@ use ah_agents::agent_config::report::{ReportLine, ReportResult};
 use ah_agents::agent_config::{
     AgentConfigInputs, AgentConfigPlan, LaunchFacts, TargetAgent, plan_for_launch,
 };
+use ah_config_types::agent_config::launcher_env::LAUNCHER_OWNED_ENV;
 use ah_config_types::agent_config::{
-    AgentConfigResolution, ConsentQuery, NoConsent, resolve_agent_config,
+    AgentConfigResolution, ConsentQuery, NoConsent, Sourced, resolve_agent_config,
 };
 use ah_config_types::policy_floor::{ConfigScopeTier, ScopeRef, SessionPolicy};
 use ah_config_types::sandbox_profiles::ConfigLayerView;
@@ -403,6 +404,210 @@ fn sac_m12_native_launcher_owned_refused() {
     assert_eq!(
         ah_agents::agent_config::native::strip_launcher_owned_overrides("codex", &args),
         ["-c", "model_verbosity=\"high\""]
+    );
+}
+
+/// The variable every native `env` test sets beside the refused ones: no
+/// launcher sets it, so it must still reach the agent (the control).
+const CONTROL_VARIABLE: &str = "RUST_LOG";
+
+/// `name` with its letters alternately lower- and upper-cased
+/// (`HTTPS_PROXY` becomes `hTtPs_pRoXy`).
+fn mixed_case(name: &str) -> String {
+    name.chars()
+        .enumerate()
+        .map(|(index, c)| {
+            if index % 2 == 0 {
+                c.to_ascii_lowercase()
+            } else {
+                c.to_ascii_uppercase()
+            }
+        })
+        .collect()
+}
+
+/// Plan a Claude Code launch whose `agents.claude.native.env` table sets
+/// every one of `names` and the control, and assert that each name is
+/// refused with the very report line `agent-config.env` gets for it, that
+/// none of them reaches the `--settings` document, and that the control
+/// does.
+///
+/// Claude Code applies its settings document's `env` to its own process
+/// (<https://code.claude.com/docs/en/settings#available-settings>), so the
+/// native `env` table is the agent's environment by a second route, and the
+/// launcher-owned refusal of `Session-Settings.md` § Session environment
+/// ("a name that a launcher sets itself (the proxy and credential
+/// variables) is refused with an error naming the launcher") holds on it as
+/// on `agent-config.env`.
+fn assert_native_env_refused_like_agent_config_env(log: &mut TestLog, names: &[String]) {
+    let launch = Launch::new(AgentHome::Managed);
+    let mut table =
+        format!("[agent-config.agents.claude.native.env]\n{CONTROL_VARIABLE} = \"debug\"\n");
+    for name in names {
+        table.push_str(&format!("\"{name}\" = \"http://127.0.0.1:9/{name}\"\n"));
+    }
+    let native = resolve(&[user(&table)]);
+    let leaves = native.agents["claude"].native["native"].len();
+    assert_eq!(
+        leaves,
+        names.len() + 1,
+        "the resolver hands the emitter every leaf (anti-vacuity)"
+    );
+    let with = launch.plan(&native, AgentSoftware::Claude, CLAUDE);
+    log.record("native env report", &with.report);
+    log.record("native env launch args", &with.delivery.launch_args);
+
+    // `agent-config.env` setting the same names. Validation refuses such a
+    // layer outright, so the resolution is built directly, as `plan_env`'s
+    // own refusal expects ("a resolution built any other way").
+    let mut shared = resolve(&[user(&format!(
+        "[agent-config.env]\n{CONTROL_VARIABLE} = \"debug\"\n"
+    ))]);
+    let layer = shared.env[CONTROL_VARIABLE].layer.clone();
+    for name in names {
+        shared.env.insert(
+            name.clone(),
+            Sourced {
+                value: format!("http://127.0.0.1:9/{name}"),
+                layer: layer.clone(),
+            },
+        );
+    }
+    let env_plan = launch.plan(&shared, AgentSoftware::Claude, CLAUDE);
+    log.record("agent-config.env report", &env_plan.report);
+
+    let mut not_refused = Vec::new();
+    for name in names {
+        let expected = line(&env_plan, &format!("agent-config.env.{name}"));
+        assert_eq!(
+            expected.result,
+            ReportResult::Unsupported,
+            "agent-config.env refuses {name}: {expected:?}"
+        );
+        let native_line = line(
+            &with,
+            &format!("agent-config.agents.claude.native.env.{name}"),
+        );
+        let same_refusal = native_line.result == expected.result
+            && native_line.detail == expected.detail
+            && native_line.kind == expected.kind
+            && native_line.layer == expected.layer;
+        if !same_refusal {
+            not_refused.push((name.clone(), native_line.clone(), expected.clone()));
+        }
+    }
+    log.record(
+        "names not refused as agent-config.env refuses them",
+        &not_refused,
+    );
+    let settings = flag_document(&with, "--settings");
+    log.record("the --settings document", &settings);
+    assert!(
+        not_refused.is_empty(),
+        "{} of {} launcher-owned names were not refused from agents.claude.native.env as \
+         agent-config.env refuses them, among them {:?} (each line in the test log)",
+        not_refused.len(),
+        names.len(),
+        not_refused
+            .iter()
+            .map(|(name, line, _)| (name, line.result))
+            .take(4)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        settings["env"],
+        serde_json::json!({ CONTROL_VARIABLE: "debug" }),
+        "only the control reaches Claude Code's environment: {settings}"
+    );
+    let control = line(
+        &with,
+        &format!("agent-config.agents.claude.native.env.{CONTROL_VARIABLE}"),
+    );
+    assert_eq!(control.result, ReportResult::Delivered, "{control:?}");
+    assert_eq!(control.layer, "native (user layer)");
+}
+
+/// Every variable `launcher_env` names (the proxy, credential, home and
+/// configuration variables, as its table spells them) and `AH_`/`_AH_`
+/// variables are refused from Claude Code's native `env` exactly as
+/// `agent-config.env` refuses them; an unrelated variable is delivered.
+#[test]
+fn sac_m12_native_env_refuses_every_launcher_owned_name() {
+    let mut log = TestLog::new("sac_m12_native_env_refuses_every_launcher_owned_name");
+    let mut names: Vec<String> =
+        LAUNCHER_OWNED_ENV.iter().map(|(name, _)| (*name).to_string()).collect();
+    names.extend(
+        [
+            "AH_SESSION_ID",
+            "AH_COMMAND_TRACE_SOCKET",
+            "_AH_LAUNCH_STATE",
+        ]
+        .map(str::to_string),
+    );
+    assert!(names.iter().any(|name| name == "HTTPS_PROXY"));
+    assert!(names.iter().any(|name| name == "ANTHROPIC_API_KEY"));
+    assert_native_env_refused_like_agent_config_env(&mut log, &names);
+}
+
+/// The refusal ignores ASCII case, as `launcher_owning` does (Windows
+/// environment names are case-insensitive): every launcher-owned name
+/// lower-cased and in mixed case is refused from Claude Code's native `env`
+/// with `agent-config.env`'s line for that spelling.
+#[test]
+fn sac_m12_native_env_refuses_launcher_owned_names_in_any_case() {
+    let mut log = TestLog::new("sac_m12_native_env_refuses_launcher_owned_names_in_any_case");
+    let table: HashSet<&str> = LAUNCHER_OWNED_ENV.iter().map(|(name, _)| *name).collect();
+    let mut names: Vec<String> = LAUNCHER_OWNED_ENV
+        .iter()
+        .flat_map(|(name, _)| [name.to_ascii_lowercase(), mixed_case(name)])
+        .chain(
+            [
+                "ah_session_id",
+                "Ah_Command_Trace_Socket",
+                "_ah_launch_state",
+            ]
+            .map(str::to_string),
+        )
+        .filter(|name| !table.contains(name.as_str()))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    assert!(names.iter().any(|name| name == "hTtPs_pRoXy"), "{names:?}");
+    assert!(
+        names.iter().any(|name| name == "anthropic_api_key"),
+        "{names:?}"
+    );
+    assert_native_env_refused_like_agent_config_env(&mut log, &names);
+}
+
+/// A value under a launcher-owned name (`env.HTTPS_PROXY.url`) is refused as
+/// the name itself is: the variable it would set is still `HTTPS_PROXY`.
+#[test]
+fn sac_m12_native_env_refuses_a_value_nested_under_a_launcher_owned_name() {
+    let mut log =
+        TestLog::new("sac_m12_native_env_refuses_a_value_nested_under_a_launcher_owned_name");
+    let launch = Launch::new(AgentHome::Managed);
+    let resolution = resolve(&[user(&format!(
+        "[agent-config.agents.claude.native.env]\n{CONTROL_VARIABLE} = \"debug\"\n\n\
+         [agent-config.agents.claude.native.env.HTTPS_PROXY]\nurl = \"http://127.0.0.1:9\"\n"
+    ))]);
+    let plan = launch.plan(&resolution, AgentSoftware::Claude, CLAUDE);
+    log.record("report", &plan.report);
+    let refused = line(
+        &plan,
+        "agent-config.agents.claude.native.env.HTTPS_PROXY.url",
+    );
+    assert_eq!(refused.result, ReportResult::Unsupported, "{refused:?}");
+    assert!(
+        refused.detail.starts_with("`HTTPS_PROXY` is set by"),
+        "{refused:?}"
+    );
+    let settings = flag_document(&plan, "--settings");
+    log.record("the --settings document", &settings);
+    assert_eq!(
+        settings["env"],
+        serde_json::json!({ CONTROL_VARIABLE: "debug" }),
+        "{settings}"
     );
 }
 

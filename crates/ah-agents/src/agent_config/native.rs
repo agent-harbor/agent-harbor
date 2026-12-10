@@ -18,6 +18,14 @@
 //! shadowed by the leaf, and the leaf's value is the one delivered
 //! (`README.md` § Per-agent forms and precedence).
 //!
+//! A leaf that sets the agent process's environment (`PROCESS_ENV_TABLES`:
+//! Claude Code's `env`) is that environment by a second route, so a
+//! variable a launcher sets itself (the proxy and credential variables,
+//! `ah_config_types::agent_config::launcher_env`) is refused there with the
+//! line `agent-config.env` gets for it
+//! (`session_settings::launcher_owned_env_refusal`; `Session-Settings.md`
+//! § Session environment), whatever the configuration facet says.
+//!
 //! The Cursor CLI discards its whole `cli-config.json` on one unknown value,
 //! so its leaves are delivered only at a path the facet's `known_paths`
 //! lists. A target with no session-private location (an unmanaged home's
@@ -39,7 +47,30 @@ use serde_json::Value;
 
 use super::agent_specific::toml_value_text;
 use super::report::ReportResult;
-use super::session_settings::{Effect, Facets, Outputs, doc_label};
+use super::session_settings::{Effect, Facets, Outputs, doc_label, launcher_owned_env_refusal};
+
+/// The native tables whose keys are variables of the agent process's
+/// environment, as (agent, target, the table's path). Claude Code applies its
+/// settings document's `env` table to its own process at startup, and so to
+/// every command it runs
+/// (<https://code.claude.com/docs/en/settings#available-settings>), which
+/// makes `agents.claude.native.env.<NAME>` a second way of setting what
+/// `agent-config.env.<NAME>` sets.
+const PROCESS_ENV_TABLES: &[(&str, &str, &[&str])] = &[("claude", "native", &["env"])];
+
+/// The variable of the agent process's environment that a native leaf of
+/// `agent`'s `target` at `path` sets, if any: the key of a
+/// [`PROCESS_ENV_TABLES`] table the leaf is, or is under (a table under
+/// `env.HTTPS_PROXY` still sets `HTTPS_PROXY`).
+fn process_env_variable<'a>(agent: &str, target: &str, path: &'a [String]) -> Option<&'a str> {
+    PROCESS_ENV_TABLES
+        .iter()
+        .filter(|(owner, owner_target, _)| *owner == agent && *owner_target == target)
+        .find_map(|(_, _, table)| {
+            let inside = path.len() > table.len() && table.iter().zip(path).all(|(a, b)| a == b);
+            inside.then(|| path[table.len()].as_str())
+        })
+}
 
 /// Plan every native leaf the resolution holds.
 pub(super) fn plan(resolution: &AgentConfigResolution, facets: &Facets<'_>, out: &mut Outputs) {
@@ -58,6 +89,17 @@ pub(super) fn plan(resolution: &AgentConfigResolution, facets: &Facets<'_>, out:
                         ReportResult::Ignored,
                         format!("for {agent} only"),
                     );
+                    continue;
+                }
+                // A leaf that is the agent process's environment never sets a
+                // variable a launcher sets itself: delivered, it would take
+                // the agent off the launcher's proxy or credential route. It
+                // is refused before the facet is read, as `agent-config.env`
+                // refuses it (`plan_env`), so the two lines are the same.
+                if let Some((result, reason)) = process_env_variable(agent, target, &leaf.path)
+                    .and_then(launcher_owned_env_refusal)
+                {
+                    out.refuse(dotted, name, &leaf.layer, result, reason);
                     continue;
                 }
                 let facet_key = format!("agents.{agent}.{target}");
