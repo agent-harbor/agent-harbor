@@ -1,0 +1,23 @@
+#+TITLE: ICH1's D5 deliverable text still names =ah agent monitor=, though the channel is now =ah agent notifications=
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 84784f626da0 (ICH1, ask-user lane)
+  :area: =milestones/2026-12-04-Interactive-Command-Handover.milestones.org= (D5)
+  :END:
+
+* Observed
+
+  D5 reads "Monitor event (=ah agent monitor=, the notification channel) …". Agents
+  678c622ba6 renamed the channel to =ah agent notifications=; =ah agent monitor=
+  remains only as a visible alias. The code, the CLI text and the specs ICH1
+  touched use the new name. The milestone text doesn't.
+
+* Expected
+
+  D5 names =ah agent notifications=, noting the alias if useful.
+
+* Evidence
+
+  - =grep -n 'D5' milestones/2026-12-04-Interactive-Command-Handover.milestones.org=

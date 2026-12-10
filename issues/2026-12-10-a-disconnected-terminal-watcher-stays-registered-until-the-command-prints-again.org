@@ -1,0 +1,30 @@
+#+TITLE: A disconnected terminal watcher stays registered on the command's screen until the command prints again or ends
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 84784f626da0 (ICH1, ask-user lane)
+  :area: =crates/ah-background-proc/src/pty_screen.rs= (=watchers=); =crates/ah-background-proc/src/control.rs= (=serve_watch=)
+  :END:
+
+* Observed
+
+  When a =GET …/pty= viewer goes away, =serve_watch= notices on its next write (at
+  most =WATCH_KEEP_ALIVE=, 5 s) and gives back its watch slot. But the =Watcher=
+  entry in the command's screen state is removed only by the =retain= in the
+  reader, on the next output chunk, or when the terminal closes. A command waiting
+  silently at a password prompt can keep any number of dead watchers, each holding
+  its channel, until it prints again.
+
+* Expected
+
+  A watcher whose stream ended is dropped from the screen's list when its stream
+  ends, not on the command's next output. For example, the reader side drops
+  entries whose receiver is gone on a timer, or =serve_watch= deregisters on exit.
+
+* Evidence
+
+  - =crates/ah-background-proc/src/pty_screen.rs=: =state.watchers.retain(…)= on output only.
+  - Test idea: open and drop N watches on a silent command, then assert the
+    watcher count returns to 0 within the keep-alive.
+  - Found in review of ICH1 D6; slot accounting itself is correct (D6b).
