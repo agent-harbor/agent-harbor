@@ -102,11 +102,12 @@ function json(status: number, body: unknown): Response {
  */
 function stubPortalServer(
   initial: PortalApiKey[],
-  outcome: CreateOutcome,
+  outcomes: CreateOutcome | readonly CreateOutcome[],
   listAfterCreate: ListAfterCreate = 'answers',
 ): PortalServerStub {
   let keys = structuredClone(initial);
   let created = false;
+  let creates = 0;
   const requests: string[] = [];
   let release = () => {};
   const held = new Promise<void>(resolve => {
@@ -128,6 +129,9 @@ function stubPortalServer(
       return json(200, { keys, total: keys.length });
     }
     if (method === 'POST' && url.pathname === '/portal/api-keys') {
+      // One outcome per create, in order; the last one repeats.
+      const plan = typeof outcomes === 'string' ? [outcomes] : outcomes;
+      const outcome = plan[Math.min(creates++, plan.length - 1)]!;
       if (outcome === 'refused') {
         return json(400, { error: 'invalid_request', message: 'expires_at is in the past' });
       }
@@ -271,15 +275,17 @@ describe('PortalApiKeyManager create (PORT-14)', () => {
     await createKey('Lost answer');
 
     await waitFor(() => expect(server.listReads()).toBe(2));
-    const banner = await screen.findByRole('alert');
+    // The list could not be checked, and the banner says so once the reload failed.
+    await waitFor(() =>
+      expect(screen.getByRole('alert').textContent).toContain('The key list did not reload'),
+    );
+    const banner = screen.getByRole('alert');
     log(`banner: ${banner.textContent ?? ''}`);
     expect(banner.textContent).toContain(MAY_HAVE_BEEN_CREATED);
-    // The list could not be checked, and the banner says so.
-    expect(banner.textContent).toContain('The key list did not reload');
     expect(document.getElementById('create-api-key-form')).toBeNull();
   });
 
-  it('a_create_with_no_answer_frees_the_create_button_during_the_reload', async () => {
+  it('a_create_with_no_answer_warns_and_frees_the_create_button_during_the_reload', async () => {
     const server = stubPortalServer([EXISTING_KEY], 'no-answer', 'held');
     mountManager();
     await screen.findByText('ah_prod_');
@@ -287,6 +293,10 @@ describe('PortalApiKeyManager create (PORT-14)', () => {
     await createKey('Lost answer');
     await waitFor(() => expect(server.listReads()).toBe(2));
     expect(document.getElementById('create-api-key-form')).toBeNull();
+    // The warning does not wait for the reload, which may hang on the same network.
+    const banner = await screen.findByRole('alert');
+    log(`banner while reloading: ${banner.textContent ?? ''}`);
+    expect(banner.textContent).toContain(MAY_HAVE_BEEN_CREATED);
 
     // While the reload is outstanding, a new create can start.
     fireEvent.click(screen.getByRole('button', { name: /create key/i }));
@@ -302,6 +312,30 @@ describe('PortalApiKeyManager create (PORT-14)', () => {
 
     server.release();
     await screen.findByText('Lost answer');
+  });
+
+  it('a_second_create_during_the_reload_keeps_its_own_banner', async () => {
+    const server = stubPortalServer([EXISTING_KEY], ['no-answer', 'refused'], 'held');
+    mountManager();
+    await screen.findByText('ah_prod_');
+
+    await createKey('Lost answer');
+    await waitFor(() => expect(server.listReads()).toBe(2));
+    // A second create the server refuses, while the first one's reload hangs.
+    await createKey('Second');
+    await waitFor(() =>
+      expect(screen.getByRole('alert').textContent).toContain('expires_at is in the past'),
+    );
+
+    server.release();
+    await screen.findByText('Lost answer');
+    // The first create's reload finishing does not overwrite the refusal.
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const banner = screen.getByRole('alert');
+    log(`banner after the reload: ${banner.textContent ?? ''}`);
+    expect(banner.textContent).toContain('expires_at is in the past');
+    expect(banner.textContent).not.toContain(MAY_HAVE_BEEN_CREATED);
+    expect(document.getElementById('create-api-key-form')).not.toBeNull();
   });
 
   it('a_create_that_answers_shows_the_key_created_modal', async () => {

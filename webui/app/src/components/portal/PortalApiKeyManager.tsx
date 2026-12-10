@@ -66,18 +66,23 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
   const [revoking, setRevoking] = createSignal(false);
 
   /**
-   * Fetch API keys from the API.
+   * Fetch API keys from the API. Returns why the read failed, or null. With
+   * `keepBanner` the error banner is left to the caller: it is neither
+   * cleared first nor set on a failure.
    */
-  async function fetchKeys() {
+  async function fetchKeys(options: { keepBanner?: boolean } = {}): Promise<string | null> {
     setLoading(true);
-    setError(null);
+    if (!options.keepBanner) setError(null);
 
     try {
       const response = await api.listApiKeys();
       setKeys(response.keys);
+      return null;
     } catch (err) {
       console.error('Failed to fetch API keys:', err);
-      setError(err instanceof Error ? err.message : 'Failed to load API keys');
+      const reason = err instanceof Error ? err.message : 'Failed to load API keys';
+      if (!options.keepBanner) setError(reason);
+      return reason;
     } finally {
       setLoading(false);
     }
@@ -120,17 +125,16 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
         // modal, reload the table so such a key shows, and warn (PORT-14).
         console.error('Create API key got no answer:', err);
         closeCreateForm();
-        // The create is over; a new one may start while the list reloads.
+        // The create is over: warn at once (the reload may hang on the same
+        // network), and a new create may start while the list reloads.
         setCreating(false);
-        await fetchKeys();
-        // Set after the reload, which clears the banner; a reload that
-        // failed is named, since the list cannot be checked then.
-        const loadError = error();
-        setError(
-          loadError
-            ? `${KEY_MAY_HAVE_BEEN_CREATED} The key list did not reload: ${loadError}`
-            : KEY_MAY_HAVE_BEEN_CREATED,
-        );
+        setError(KEY_MAY_HAVE_BEEN_CREATED);
+        const loadError = await fetchKeys({ keepBanner: true });
+        // A reload that failed is named, since the list cannot be checked;
+        // unless another action has replaced the warning meanwhile.
+        if (loadError && error() === KEY_MAY_HAVE_BEEN_CREATED) {
+          setError(`${KEY_MAY_HAVE_BEEN_CREATED} The key list did not reload: ${loadError}`);
+        }
         return;
       }
 
