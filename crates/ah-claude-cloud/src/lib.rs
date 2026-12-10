@@ -46,6 +46,7 @@ pub mod multi_repo;
 pub mod preflight;
 pub mod provision;
 pub mod repo_url;
+pub mod resets;
 pub mod state;
 pub mod token;
 pub mod usage;

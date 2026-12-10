@@ -23,7 +23,20 @@ const URGENT = {
   endReason: 'user_requested',
   origin: { conversation: 'conv-1' },
   decisions: [{ option: 'stop' }],
-  verdicts: [{ n: 1, state: 'confirmed' }],
+  verdicts: [
+    {
+      n: 1,
+      state: 'confirmed',
+      text: '# Verdict\n\nStop it.\n',
+      confidence: { level: 'low', turns: [2, 4] },
+    },
+  ],
+  transcript: [
+    { role: 'assistant', turn: 0, text: 'This is Harbor.' },
+    { role: 'user', turn: 1, text: 'Stop it.' },
+    { role: 'user' },
+  ],
+  brief: '# Call brief\n',
   rangAt: '2026-12-10T08:00:00+00:00',
   answeredAt: '2026-12-10T08:00:10+00:00',
   endedAt: '2026-12-10T08:04:40+00:00',
@@ -56,7 +69,19 @@ describe('the call history client (WCALL-AREQ7)', () => {
         endReason: 'user_requested',
         origin: { conversation: 'conv-1' },
         decisions: [{ option: 'stop' }],
-        verdicts: [{ n: 1, state: 'confirmed' }],
+        verdicts: [
+          {
+            n: 1,
+            state: 'confirmed',
+            text: '# Verdict\n\nStop it.\n',
+            confidence: { level: 'low', turns: [2, 4] },
+          },
+        ],
+        transcript: [
+          { role: 'assistant', turn: 0, text: 'This is Harbor.' },
+          { role: 'user', turn: 1, text: 'Stop it.' },
+        ],
+        brief: '# Call brief\n',
         rangAt: '2026-12-10T08:00:00+00:00',
         answeredAt: '2026-12-10T08:00:10+00:00',
         endedAt: '2026-12-10T08:04:40+00:00',

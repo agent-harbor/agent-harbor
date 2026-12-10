@@ -1,0 +1,61 @@
+#+TITLE: The eye-tracking gaze prototype (VUC-E1, ticked) predates three approved Eye-Tracking amendments
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: PoC/voice-mode/gaze/quality.py, PoC/voice-mode/gaze/pairing.py, PoC/voice-mode/gaze/sources.py
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - =PoC/voice-mode/gaze/quality.py:45, :100@3f2dea326c=: =STALE_CALIBRATION_FACTOR = 0.5= and a two-state =calibration_factor=.
+  - =pairing.py:80= =record_for_moment=: picks the single best record by =overlap × quality=, per word, without summing per object or per feedback item.
+  - =sources.py:215= =anchor_decision=: a quality threshold only; a viewport-only anchor is applied when =min_anchor_quality <= 0.2=.
+
+  The prototype is from 0221edb55 (2026-11-22); its README "Spec gaps"
+  still proposes the halving the spec replaced.
+
+  Severity: low. A prototype; the VUC-E2..E4 measurements build on it.
+
+* Expected
+
+  =specs/Eye-Tracking.md@3f2dea326c=: accuracy per calibration state
+  (uncalibrated, calibrated, stale) "replacing 'half quality': approved
+  2026-11-30" (:147-149); a source with no usable uncalibrated gaze "is
+  offered only after calibration" (:136-140); "An object's score is the
+  sum, over the records on it, of each record's overlap with the moment
+  times its quality ... An anchor from the viewport alone is offered as a
+  choice, never applied" (:262-266, approved 2026-11-26); a feedback
+  item's moment spans its words (:245).
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only. Audit item EYE-1 in
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=. The record's
+  original cites =quality.py:337, :392= and =sources.py:216= were
+  corrected to the lines that hold the cited symbols at 3f2dea326c.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test, in =PoC/voice-mode/gaze/tests/test_trace_replay.py= fixtures:
+  two 0.4-quality records on object A and one 0.6-quality record on B,
+  all overlapping the moment equally; assert the anchor is A (summed
+  score 0.8 against 0.6). The prototype returns B today. A second case:
+  only a viewport record (quality 0.2) with =min_anchor_quality = 0.2=;
+  assert the decision is =offer_choice=, never =apply= (today: =apply=).
+  A third: a stale calibration yields the spec's per-state accuracy, not
+  half the calibrated figure. Control: a single record on one object
+  anchors to it in both the prototype and the spec.

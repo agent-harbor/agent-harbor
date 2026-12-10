@@ -1,0 +1,53 @@
+#+TITLE: The delegated-agent draft send-intent state machine (=send_state=) is not implemented, so a failed mark-sent invites a double post
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: crates/ah-rest-server/src/handlers/delegated_agent_drafts.rs, crates/ah-local-db/src/pending_drafts.rs, crates/ah-delegated-agent-session/src/outbound.rs
+  :kind: divergence
+  :severity: high
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :class: security
+  :END:
+
+* Observed
+
+  - No =send_state= column in the =delegated_agent_pending_drafts= schema and no =DraftSendState= anywhere under =crates/=.
+  - =record_decision= (=crates/ah-local-db/src/pending_drafts.rs:348@3f2dea326c=) sets only the decision.
+  - =send_via_transport_if_wired= (=crates/ah-rest-server/src/handlers/delegated_agent_drafts.rs:228=): "send succeeded but mark-sent failed" is a 502 whose comment says the operator "can retry"; an output-filter Block becomes a 502 "unexpected reject reason", not =Blocked=.
+  - =send_for_draft= (=crates/ah-delegated-agent-session/src/outbound.rs:2019=) re-runs only the output filters, not the outbound policy, the installation's revocation state or impersonation detection.
+
+  Severity: high. Data integrity: duplicate public posts; and a draft
+  approved before its installation was revoked is still sent.
+
+* Expected
+
+  =specs/Delegated-Agent-Layer.md= § "From decision to send" (:865,
+  :871-881@3f2dea326c): "The same transaction records the send intent,
+  =send_state = Sending=. The outbound policy, the installation's
+  revocation state and the output filters then run again on the final body
+  ... a refusal ends as =Blocked= ... a draft found =Sending= after a
+  crash is never sent again: it becomes =Unknown="; schema :1221. No
+  milestone tracks it (the text was added in 24ddb9c42, 2026-12-04).
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only.
+
+* Related
+
+  - =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, finding DAL-2.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Tests in =crates/ah-rest-server/tests/delegated_agent_drafts_rest.rs=:
+  - A transport double that succeeds while =mark_draft_sent= fails. Expected: the draft ends =send_state = Unknown= and a second approve/send does not reach the transport. Today: no state, a 502, and a retry posts twice.
+  - An output filter that blocks the final body. Expected: the draft ends =Blocked=. Today: a 502 "unexpected reject reason".
+  - An approved draft whose installation is revoked before the send. Expected: refused, =Blocked=, transport not called. Today: sent.
+  Control: a draft that sends and is marked sent ends =Sent= and posts once.

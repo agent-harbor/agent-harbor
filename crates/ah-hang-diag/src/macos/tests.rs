@@ -161,7 +161,8 @@ fn test_macos_l1_separates_spinning_polling_and_quiescent() {
 
     assert_eq!(spin.category, BlockedCategory::BusyLoop, "{log}");
     assert!(spin.confidence >= 0.8, "{log}");
-    assert_eq!(poll.category, BlockedCategory::BusyLoop, "{log}");
+    // A poller uses no CPU: it waits, and is not a busy loop.
+    assert_eq!(poll.category, BlockedCategory::WaitingForEvent, "{log}");
     assert!(
         (0.55..0.7).contains(&poll.confidence),
         "polling alone is a modest reading: {log}"

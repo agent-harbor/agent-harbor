@@ -34,7 +34,10 @@ use std::time::Duration;
 
 use ah_claude_cloud::api::{Event, SortOrder};
 use ah_claude_cloud::client::base_url_from_override;
-use ah_claude_cloud::depletion::{AccountInput, Decision, choose_account};
+use ah_claude_cloud::depletion::{
+    AccountInput, DEFAULT_DRAIN_HORIZON_MS, DEFAULT_MAX_RUNNING_PER_ACCOUNT, Decision,
+    DepletionPolicy, Excluded, choose_account,
+};
 use ah_claude_cloud::launcher::{
     Admission, HostLimits, LaunchError, LaunchedSession, acquire_slot, admit, clone_dir_for,
     launch_in_pty, load_average, lock_clone, prepare_clone, resolve_environment,
@@ -130,6 +133,12 @@ pub struct LaunchArgs {
     /// Refuse instead of waiting for a launch slot or the spacing
     #[arg(long)]
     pub no_wait: bool,
+    /// The cloud work queued, this launch included (default 1): the queue
+    /// depth a banked-reset claim of `--account auto` is decided and logged
+    /// with (CLD-AREQ17)
+    #[arg(long, value_name = "N", default_value_t = 1,
+          value_parser = clap::value_parser!(u32).range(1..))]
+    pub queue_depth: u32,
     /// How often a usage probe's session is read, in milliseconds
     #[arg(long, value_name = "MS", hide = true, default_value_t = 10_000,
           value_parser = clap::value_parser!(u64).range(10..))]
@@ -140,7 +149,7 @@ pub struct LaunchArgs {
 // Settings
 
 /// `[cloud.preflight]`, `[cloud.launch]` and `[cloud.accounts]`, resolved.
-struct Settings {
+pub(super) struct Settings {
     /// The canary repository's clone URL, or why there is none (the refusal
     /// naming `cloud.preflight.canary-repository`): the canary and the usage
     /// probe fail closed on it.
@@ -155,6 +164,10 @@ struct Settings {
     accounts_root: PathBuf,
     floor: f64,
     share: f64,
+    /// `cloud.launch.drain-horizon` (CLD-AREQ10, CLD-AREQ17).
+    policy: DepletionPolicy,
+    /// `cloud.launch.max-running-per-account`.
+    max_running: u32,
     accounts: BTreeMap<String, CloudAccountConfig>,
     host: String,
     /// `cloud.launch.environment`, the default of every account.
@@ -247,7 +260,21 @@ impl Settings {
             launch.preflight_max_age.as_deref(),
             DEFAULT_PREFLIGHT_MAX_AGE,
         )?;
+        let drain_horizon = duration_key(
+            ctx,
+            "cloud.launch.drain-horizon",
+            launch.drain_horizon.as_deref(),
+            Duration::from_millis(DEFAULT_DRAIN_HORIZON_MS as u64),
+        )?;
+        let max_running = launch.max_running_per_account.unwrap_or(DEFAULT_MAX_RUNNING_PER_ACCOUNT);
         let accounts = config.accounts.unwrap_or_default();
+        if max_running == 0 || accounts.values().any(|account| account.max_running == Some(0)) {
+            return Err(usage_error(
+                ctx,
+                "cloud.launch.max-running-per-account and cloud.accounts.<label>.max-running \
+                 must be at least 1",
+            ));
+        }
         for label in accounts.keys() {
             if !is_account_label(label) {
                 return Err(usage_error(
@@ -294,6 +321,10 @@ impl Settings {
                 launch.session_share,
                 DEFAULT_SESSION_SHARE,
             )?,
+            policy: DepletionPolicy {
+                drain_horizon_ms: i64::try_from(drain_horizon.as_millis()).unwrap_or(i64::MAX),
+            },
+            max_running,
             accounts,
             host: super::watch::host_name(),
             environment: launch
@@ -306,7 +337,44 @@ impl Settings {
         })
     }
 
-    fn logins(&self) -> HeldLogins {
+    /// The configured account labels, sorted.
+    pub(super) fn account_labels(&self) -> Vec<String> {
+        self.accounts.keys().cloned().collect()
+    }
+
+    /// This host's name.
+    pub(super) fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// The account's cap on running sessions.
+    pub(super) fn max_running_of(&self, account: &str) -> u32 {
+        self.accounts
+            .get(account)
+            .and_then(|a| a.max_running)
+            .unwrap_or(self.max_running)
+    }
+
+    /// The account's Agent Harbor browser profile (the web route), when
+    /// configured.
+    pub(super) fn browser_profile_of(&self, account: &str) -> Option<&str> {
+        self.accounts
+            .get(account)
+            .and_then(|a| a.browser_profile.as_deref())
+            .map(str::trim)
+            .filter(|profile| !profile.is_empty())
+    }
+
+    /// The account's `ah account-limits` id, when configured.
+    pub(super) fn limits_account_of(&self, account: &str) -> Option<&str> {
+        self.accounts
+            .get(account)
+            .and_then(|a| a.limits_account.as_deref())
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+    }
+
+    pub(super) fn logins(&self) -> HeldLogins {
         HeldLogins {
             dirs: self.config_dir_logins(),
         }
@@ -389,7 +457,7 @@ impl HeldLogins {
     /// `.claude.json`); a login that cannot be is
     /// [`LoginError::Unavailable`]. Without such an account the dir is the
     /// operator's, read as it is.
-    async fn login(&self, account: &str) -> Result<AccountLogin, LoginError> {
+    pub(super) async fn login(&self, account: &str) -> Result<AccountLogin, LoginError> {
         self.materialize(account).await?;
         self.dirs.login(account)
     }
@@ -421,14 +489,14 @@ impl HeldLogins {
     }
 }
 
-fn settings(ctx: &Ctx) -> CmdResult<Settings> {
+pub(super) fn settings(ctx: &Ctx) -> CmdResult<Settings> {
     let config = super::registry::configured_cloud_section(&ctx.access.user_config_path)
         .map(Option::unwrap_or_default)
         .map_err(|e| usage_error(ctx, format!("{e:#}")))?;
     Settings::from_config(ctx, config)
 }
 
-fn now_ms() -> i64 {
+pub(super) fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
@@ -1273,6 +1341,11 @@ async fn account_input(
     // preflight did not check (`ensure_preflight`).
     let fresh = launch_gate(&preflights, &[], now_ms(), s.preflight_max_age_ms).is_ok();
     let reading = account_reading(s, registry, account).await;
+    let grant_expires_at_ms = match s.limits_account_of(account) {
+        Some(id) => banked_expiry(registry, id, now_ms()).await,
+        None => None,
+    };
+    let running_sessions = running_sessions(registry, account).await?;
     let waiting_observed = registry
         .list_local(&CloudSessionFilter {
             account: Some(account.to_owned()),
@@ -1290,7 +1363,54 @@ async fn account_input(
         waiting_limit: waiting_on_limit(reading.as_ref(), waiting_observed, now_ms()),
         reading,
         floor: s.floor_of(account),
+        grant_expires_at_ms,
+        running_sessions,
+        max_running: s.max_running_of(account),
     })
+}
+
+/// When the account's soonest banked reset expires: the account-limits
+/// banked-expiry row (CLD-M10), when it counts a reset and its expiry is
+/// ahead of `now_ms`.
+pub(super) async fn banked_expiry(
+    registry: &Registry,
+    limits_account: &str,
+    now_ms: i64,
+) -> Option<i64> {
+    use ah_account_limits::{RESET_CREDITS_EXPIRY_SCOPE, WindowKind};
+    let rows = ah_local_db::AccountLimitStore::for_database(registry.database())
+        .latest_windows(registry.org_id(), Some(limits_account))
+        .await
+        .ok()?;
+    rows.iter()
+        .map(|r| &r.values)
+        .find(|v| v.window_kind == WindowKind::Credits && v.scope == RESET_CREDITS_EXPIRY_SCOPE)
+        .filter(|v| v.limit_value.is_some_and(|count| count >= 1.0))
+        .and_then(|v| v.reset_at_ms)
+        .filter(|expires| *expires > now_ms)
+}
+
+/// The account's sessions that run now, as this device's registry holds
+/// them: `running`, `waiting-approval` and `waiting-github` (a session that
+/// waits on a limit, is idle or stopped takes no capacity).
+pub(super) async fn running_sessions(registry: &Registry, account: &str) -> CmdResultInner<u32> {
+    let mut count = 0u32;
+    for state in [
+        CloudSessionState::Running,
+        CloudSessionState::WaitingApproval,
+        CloudSessionState::WaitingGithub,
+    ] {
+        let sessions = registry
+            .list_local(&CloudSessionFilter {
+                account: Some(account.to_owned()),
+                batch_id: None,
+                state: Some(state),
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        count = count.saturating_add(u32::try_from(sessions.len()).unwrap_or(u32::MAX));
+    }
+    Ok(count)
 }
 
 type CmdResultInner<T> = Result<T, String>;
@@ -1476,6 +1596,7 @@ pub(super) async fn launch(ctx: &Ctx, args: &LaunchArgs) -> CmdResult<()> {
             ));
         }
         let mut probed = false;
+        let mut claimed = false;
         loop {
             let mut inputs = Vec::new();
             for label in &labels {
@@ -1485,8 +1606,45 @@ pub(super) async fn launch(ctx: &Ctx, args: &LaunchArgs) -> CmdResult<()> {
                         .map_err(|e| registry_failure(ctx, &e))?,
                 );
             }
-            match choose_account(&inputs, now_ms()) {
+            match choose_account(&inputs, now_ms(), &s.policy) {
                 Decision::Chosen(label) => break label,
+                Decision::NoneUsable(reasons) if !claimed => {
+                    // CLD-AREQ17: work is queued and no account is usable;
+                    // an account waiting on its limit may claim a banked
+                    // reset. The claim gate decides (the account can launch,
+                    // its limit lasts more than 4 hours, a grant clears it).
+                    claimed = true;
+                    let mut any_reset = false;
+                    for (label, why) in &reasons {
+                        if *why != Excluded::WaitingLimit {
+                            continue;
+                        }
+                        let report = super::resets::claim_for(
+                            ctx,
+                            &s,
+                            &registry,
+                            super::resets::ClaimOrder {
+                                account: label,
+                                trigger: ah_local_db::ResetClaimTrigger::Launcher,
+                                queued: args.queue_depth,
+                                dry_run: false,
+                                route: ah_claude_cloud::resets::ResetsRoute::DEFAULT,
+                            },
+                        )
+                        .await;
+                        tracing::info!(
+                            account = %label,
+                            outcome = %report.outcome,
+                            "cloud launch: a banked-reset claim was decided"
+                        );
+                        any_reset |= report.reset();
+                    }
+                    if !any_reset {
+                        let why: Vec<String> =
+                            reasons.iter().map(|(a, r)| format!("{a}: {}", r.describe())).collect();
+                        return Err(refuse(ctx, "no_usable_account", why.join("; ")));
+                    }
+                }
                 Decision::NoneUsable(reasons) => {
                     let why: Vec<String> =
                         reasons.iter().map(|(a, r)| format!("{a}: {}", r.describe())).collect();

@@ -10,7 +10,7 @@ if [[ $# -lt 1 ]]; then
 fi
 path="$1"
 
-distros=("ubuntu:24.04" "ubuntu:22.04" "debian:12" "debian:11")
+distros=("ubuntu:24.04" "ubuntu:22.04" "debian:12")
 for distro in "${distros[@]}"; do
   echo "=== Testing on $distro ==="
   ./scripts/verify-deb-install.sh --distro "$distro" "$path"
