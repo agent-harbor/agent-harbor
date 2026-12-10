@@ -1,0 +1,80 @@
+#+TITLE: A sandboxed agent intermittently exits 1 because the delegated scope's inspection cannot reach the user bus, and its session never ends
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor-cli 0.6.26 (=/nix/store/dk0ypgqb12vanw1kjibrxnnp69scw8bw-agent-harbor-cli-0.6.26=), x86_64-linux NixOS, gpu-server-001 (uid 1003, =Linger=yes=); 2 of 4 back-to-back runs failed, inside and outside a =systemd --user= unit
+  :area: =crates/ah-cli/src/sandbox.rs= (=delegated_scope_is_collected=, =delegated_scope_is_active= and their callers in the delegated relaunch loop and =terminate_delegated_scope=)
+  :reported_by: the codetracer-gui session, through main-manager; write-up with logs at gpu-server-001:=/home/zahary/m/codetracer-gui/abc2e1c-logs/ah-sandbox-scope-bus.md=
+  :END:
+
+* Observed
+
+  An =ah= REST server runs a =mockAgentTask= session with =mock-agent=
+  (nim-agents-isonim-viewmodels =tests/test_live_held_question.nim=,
+  scenario =tests/scenarios/e2e/agent_question_confirm.yaml=). The
+  session's agent process exits 1, the server records it as failed, and
+  the session never ends (the test gives up after 90 s). The agent's whole
+  stderr:
+
+  #+begin_example
+  Failed to connect to user scope bus via local transport: No such file or directory
+  Error: failed to inspect delegated scope ah-sandbox-889185-41c0b7e7055d42eb8685444a52d31bc1.scope: Failed to connect to user scope bus via local transport: No such file or directory
+  #+end_example
+
+  The first line is =systemctl='s; the second is =sandbox.rs='s context
+  around =systemctl --user show --property=… <scope>=. =/run/user/1003/bus=
+  existed throughout (=srw-rw-rw-=).
+
+  | run | environment                                          | result |
+  |-----+------------------------------------------------------+--------|
+  | A   | setsid/nohup job, not a unit; =MOCK_AGENT_BIN=, =AH_SCENARIO_DIR= set | failed |
+  | B   | same job right after A; mock-agent by workspace path | passed |
+  | C   | =systemd --user= unit (=XDG_RUNTIME_DIR=, =DBUS_SESSION_BUS_ADDRESS= set); variables set | passed |
+  | D   | same unit right after C; variables unset             | failed |
+
+  Neither variable reaches =systemctl=, and the order of failure and
+  success flips between the pairs, so neither the unit environment nor how
+  the agent was found decides it.
+
+* Expected
+
+  - An inspection of the delegated scope that cannot reach the user
+    manager is not the workload's failure: the outer supervisor retries it
+    within its existing collection deadline, or reports it as an
+    inspection failure distinct from the agent's exit.
+  - Whatever the outer supervisor's outcome, the session ends (the server
+    sees a final status), rather than staying open after its agent exited.
+
+* Reproduce
+
+  From nim-agents-isonim-viewmodels =5b58b165= (siblings at its
+  =repro.lock= pins), with =ah= 0.6.26 on =PATH= and =mock-agent= built
+  from agent-harbor:
+
+  #+begin_src sh
+  MOCK_AGENT_BIN=<…>/mock-agent AH_SCENARIO_DIR=<agent-harbor>/tests/scenarios/e2e \
+    nim c -r --path:src --path:../nim-agents/src --path:../nim-agent-harbor/src \
+      --path:../nim-acp/src --path:../nim-everywhere/src --path:../isonim/src \
+      tests/test_live_held_question.nim
+  #+end_src
+
+  About half of the runs fail within 100-145 s.
+
+* Notes
+
+  - The inspection runs in the outer supervisor, outside the scope: after
+    =systemd-run --scope= exits (=delegated_scope_is_active= /
+    =wait_for_delegated_scope_collection=) and on each poll of
+    =terminate_delegated_scope=. Any one failed =systemctl --user show=
+    aborts the relaunch with =?=.
+  - =systemctl --user= reaches the manager through
+    =$XDG_RUNTIME_DIR/systemd/private= and then the bus; "No such file or
+    directory" means the process did not see the socket it tried. Which
+    environment and mount namespace the outer supervisor has at that point
+    is not yet established.
+  - Logs (throwaway, on the workstation): runs A/B
+    =/tmp/edopt/heldq/{green-kit-vars,green-placement}.log=, runs C/D
+    =/tmp/edopt/heldq2/{green-kit-vars,green-placement}.log=, summaries in
+    each directory's =summary.txt=.
