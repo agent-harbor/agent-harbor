@@ -289,4 +289,79 @@ describe('a battle side that does not complete', () => {
       expect(vm.battle.phase).toBe('voting');
     });
   });
+
+  it('a_streaming_battle_offers_cancel_beside_the_disabled_votes', async () => {
+    let signal: AbortSignal | undefined;
+    let answer: (a: ArenaBattleAnswers) => void = () => {};
+    const { services } = recordingServices((_request, s) => {
+      signal = s;
+      return new Promise(resolve => (answer = resolve));
+    });
+    await withVM(services, { prompt: PROMPT }, async vm => {
+      vm.onBattle();
+      // Leave the root's first synchronous run, whose updates Solid batches,
+      // so the rendered page follows each action at once.
+      await settle();
+      render(() => <ArenaPageView {...vm} />);
+      for (const label of VOTE_LABELS) {
+        const vote = screen.getByRole('button', { name: label }) as HTMLButtonElement;
+        expect(vote.disabled).toBe(true);
+        expect(vote.title).toBe('Waiting for both answers');
+      }
+      screen.getByRole('button', { name: 'Cancel' }).click();
+      expect(signal?.aborted).toBe(true);
+      expect(vm.battle.phase).toBe('ended');
+      expect(vm.battle.endA).toEqual({ kind: 'cancelled' });
+      expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+      expect(screen.getByRole('button', { name: 'New battle' })).toBeTruthy();
+      answer(BOTH_ANSWERS);
+      await settle();
+      expect(vm.battle.phase).toBe('ended');
+    });
+
+    // Control: a battle whose answers both arrived offers the vote, not Cancel.
+    cleanup();
+    await withVM(
+      recordingServices(async () => BOTH_ANSWERS).services,
+      { prompt: PROMPT },
+      async vm => {
+        vm.onBattle();
+        await settle();
+        render(() => <ArenaPageView {...vm} />);
+        expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull();
+        const vote = screen.getByRole('button', { name: 'A is better' }) as HTMLButtonElement;
+        expect(vote.disabled).toBe(false);
+      },
+    );
+  });
+
+  it('retry_replays_the_ended_battle_s_prompt_and_settings', async () => {
+    const { services, starts } = recordingServices(() =>
+      Promise.reject(new Error('The provider returned 503')),
+    );
+    await withVM(
+      services,
+      { prompt: PROMPT, category: 'research', mode: 'low-cost', thinkingLevel: 'xthink' },
+      async vm => {
+        vm.onBattle();
+        await settle();
+        expect(vm.battle.phase).toBe('ended');
+        // The user changes the settings after the battle ended…
+        vm.onCategoryChange('deep-thinking');
+        vm.onModeChange('high-effort');
+        vm.onThinkingLevelChange('instant');
+        // …and Retry still replays the battle as it started, and shows it.
+        vm.onRetry();
+        expect(starts).toEqual([
+          { prompt: PROMPT, category: 'research', mode: 'low-cost', thinkingLevel: 'xthink' },
+          { prompt: PROMPT, category: 'research', mode: 'low-cost', thinkingLevel: 'xthink' },
+        ]);
+        expect(vm.category).toBe('research');
+        expect(vm.mode).toBe('low-cost');
+        expect(vm.thinkingLevel).toBe('xthink');
+        expect(vm.battle.phase).toBe('streaming');
+      },
+    );
+  });
 });

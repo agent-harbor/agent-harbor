@@ -159,3 +159,64 @@ export const LongAnswers: Story = {
       },
     }),
 };
+
+/**
+ * A battle in which one side failed: that side says why in its pane, the
+ * other keeps its answer, and New battle and Retry replace the vote
+ * (ArenaMode.md § When an answer does not complete, ARENA-7).
+ */
+export const OneSideFailed: Story = {
+  render: () =>
+    page({
+      category: 'chat',
+      thinkingLevel: 'think',
+      mode: 'balanced',
+      battle: {
+        phase: 'ended',
+        prompt: TCP_UDP_PROMPT,
+        responseA: '',
+        responseB: TCP_UDP_ANSWER_B,
+        endA: {
+          kind: 'failed',
+          reason: 'The provider returned an error (503 Service Unavailable).',
+        },
+        endB: { kind: 'completed' },
+      },
+    }),
+};
+
+/** A battle whose sides both timed out: no vote, New battle and Retry. */
+export const TimedOut: Story = {
+  render: () =>
+    page({
+      category: 'chat',
+      thinkingLevel: 'think',
+      mode: 'balanced',
+      battle: {
+        phase: 'ended',
+        prompt: TCP_UDP_PROMPT,
+        responseA: '',
+        responseB: '',
+        endA: { kind: 'timed-out' },
+        endB: { kind: 'timed-out' },
+      },
+    }),
+};
+
+/** A battle the user cancelled while it streamed: New battle only, no Retry. */
+export const Cancelled: Story = {
+  render: () =>
+    page({
+      category: 'chat',
+      thinkingLevel: 'think',
+      mode: 'balanced',
+      battle: {
+        phase: 'ended',
+        prompt: TCP_UDP_PROMPT,
+        responseA: '',
+        responseB: '',
+        endA: { kind: 'cancelled' },
+        endB: { kind: 'cancelled' },
+      },
+    }),
+};

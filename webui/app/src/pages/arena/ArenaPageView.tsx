@@ -10,7 +10,8 @@
  * A battle in which a side does not complete ends without a vote
  * (specs/ArenaMode.md § When an answer does not complete, ARENA-7): that
  * side's pane says why in place of its answer, and the row under the panes
- * offers New battle and, unless the battle was cancelled, Retry.
+ * offers New battle and, unless the battle was cancelled, Retry. While the
+ * answers stream, that row offers Cancel beside the disabled votes.
  */
 
 import { For, Show, type JSX } from 'solid-js';
@@ -67,8 +68,10 @@ export interface ArenaPageViewProps {
   onBattle: () => void;
   onVote: (result: ArenaBattleResult) => void;
   onNewBattle: () => void;
-  /** Starts the ended battle's prompt again as a new battle. */
+  /** Starts the ended battle's prompt again as a new battle, with its settings. */
   onRetry: () => void;
+  /** Ends a streaming battle as cancelled: no vote, no Retry. */
+  onCancel: () => void;
 }
 
 /**
@@ -325,12 +328,21 @@ export function ArenaPageView(props: ArenaPageViewProps): JSX.Element {
                     <button
                       onClick={() => props.onVote(option.result)}
                       disabled={props.battle.phase === 'streaming'}
+                      title={
+                        props.battle.phase === 'streaming' ? 'Waiting for both answers' : undefined
+                      }
                       class="btn btn-secondary px-4"
                     >
                       {option.label}
                     </button>
                   )}
                 </For>
+                {/* Ends the wait: the battle ends cancelled, with no vote and no Retry. */}
+                <Show when={props.battle.phase === 'streaming'}>
+                  <button onClick={() => props.onCancel()} class="btn btn-ghost px-4">
+                    Cancel
+                  </button>
+                </Show>
               </div>
             </Show>
 

@@ -13,7 +13,8 @@
  * complete). Only a battle whose sides both completed reaches the vote; any
  * other ends, with each side's end recorded, no vote and nothing revealed,
  * and offers New battle and, unless cancelled, Retry: the same prompt as a
- * new battle (arena-leaderboard.md ARENA-7).
+ * new battle (arena-leaderboard.md ARENA-7), with the settings the battle
+ * started with (category, mode, thinking level), which the page shows again.
  */
 
 import type {
@@ -30,7 +31,12 @@ import {
   type BattleSideEnd,
   type BattleState,
 } from './ArenaPageView';
-import type { ArenaBattleAnswers, ArenaServices, ArenaSideEnd } from './services';
+import type {
+  ArenaBattleAnswers,
+  ArenaBattleRequest,
+  ArenaServices,
+  ArenaSideEnd,
+} from './services';
 
 export interface ArenaPageOptions {
   category?: ArenaCategory;
@@ -47,11 +53,7 @@ export interface ArenaPageOptions {
   timeoutMs?: number;
 }
 
-/** The View's props and the battle's cancel action. */
-export type ArenaPageVM = ArenaPageViewProps & {
-  /** Ends a streaming battle as cancelled: no vote, no Retry. */
-  onCancel: () => void;
-};
+export type ArenaPageVM = ArenaPageViewProps;
 
 const IDLE: BattleState = { phase: 'idle', prompt: '', responseA: '', responseB: '' };
 const COMPLETED: ArenaSideEnd = { kind: 'completed' };
@@ -99,6 +101,8 @@ export function createArenaPageVM(
   // Only the current attempt's answer may change the battle: an abandoned,
   // cancelled or retried attempt's late answer (same prompt or not) is dropped.
   let current: Attempt | undefined;
+  // The last battle's request, as it started: what Retry replays.
+  let lastRequest: ArenaBattleRequest | undefined;
 
   /** Forgets the current attempt; aborts it with `reason` when given. */
   const release = (reason?: unknown) => {
@@ -128,11 +132,12 @@ export function createArenaPageVM(
     }));
   };
 
-  const start = (text: string) => {
+  const start = (request: ArenaBattleRequest) => {
     release(new DOMException('A new battle replaced this one.', 'AbortError'));
     const attempt: Attempt = { controller: new AbortController(), timer: undefined };
     current = attempt;
-    setBattle({ phase: 'streaming', prompt: text, responseA: '', responseB: '' });
+    lastRequest = request;
+    setBattle({ phase: 'streaming', prompt: request.prompt, responseA: '', responseB: '' });
 
     const { signal } = attempt.controller;
     if (options.timeoutMs !== undefined) {
@@ -151,10 +156,7 @@ export function createArenaPageVM(
     );
     let answers: Promise<ArenaBattleAnswers>;
     try {
-      answers = services.startBattle(
-        { prompt: text, category: category(), mode: mode(), thinkingLevel: thinkingLevel() },
-        signal,
-      );
+      answers = services.startBattle(request, signal);
     } catch (error) {
       answers = Promise.reject(error);
     }
@@ -170,7 +172,7 @@ export function createArenaPageVM(
   const onBattle = () => {
     const text = prompt();
     if (text.trim().length === 0 || battle().phase !== 'idle') return;
-    start(text);
+    start({ prompt: text, category: category(), mode: mode(), thinkingLevel: thinkingLevel() });
   };
 
   const onCancel = () => {
@@ -182,8 +184,22 @@ export function createArenaPageVM(
   const onRetry = () => {
     const ended = battle();
     if (!battleOffersRetry(ended)) return;
-    setPrompt(ended.prompt);
-    start(ended.prompt);
+    // The ended battle's own request; a battle the page opened on (a story's
+    // state) has none, and replays its prompt with the settings shown.
+    const request: ArenaBattleRequest =
+      lastRequest?.prompt === ended.prompt
+        ? lastRequest
+        : {
+            prompt: ended.prompt,
+            category: category(),
+            mode: mode(),
+            thinkingLevel: thinkingLevel(),
+          };
+    setPrompt(request.prompt);
+    setCategory(request.category);
+    setMode(request.mode);
+    setThinkingLevel(request.thinkingLevel);
+    start(request);
   };
 
   const onVote = (result: ArenaBattleResult) => {
