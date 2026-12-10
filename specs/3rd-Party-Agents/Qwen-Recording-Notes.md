@@ -61,12 +61,12 @@ asserts.
 ## Known Limitations
 
 Both are tracked in the open issue
-[remote_agent_matrix real-agent cells fail on macOS](../../issues/2026-11-03-remote-agent-matrix-real-agent-cells-fail-on-macos-each-for-a-missing-agent-credential-or-provider-setting.org),
+[`remote_agent_matrix` real-agent cells fail on macOS](../../issues/2026-11-03-remote-agent-matrix-real-agent-cells-fail-on-macos-each-for-a-missing-agent-credential-or-provider-setting.org),
 which records why the real-agent cells are gated and the evidence for each agent.
 
 - **macOS: neither path runs.** The ACP launch is listed as hermetic on Linux only.
   On macOS (2026-11-08) the marker cell, under a sandbox profile that denied every
-  non-loopback connect, saw qwen's `node` connect to non-loopback `*:443` hosts, and
+  non-loopback connect, saw the agent's `node` connect to non-loopback `*:443` hosts, and
   that run has not been repeated since the capture began redirecting every address
   a routed host resolves to. No native-TUI launch is listed on any OS.
 - **Native TUI: not verified with the dev shell's qwen-code 0.23.4** (`qwen-default`
