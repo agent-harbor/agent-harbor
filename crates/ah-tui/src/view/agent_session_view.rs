@@ -1859,6 +1859,7 @@ pub fn render_agent_session(
             vm.relay_notice(),
             template_notice.as_deref(),
             vm.navigation_notice(),
+            vm.launch_prompt_notice(),
         ]
         .into_iter()
         .flatten()

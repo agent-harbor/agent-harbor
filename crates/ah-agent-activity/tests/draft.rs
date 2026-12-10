@@ -165,6 +165,10 @@ fn only_codex_declares_that_its_draft_is_readable_when_empty_only() {
             },
             // Claude Code may draw a dim suggestion in its empty composer.
             "claude-code" => DraftSource::ScreenDimSuggestion,
+            // Cursor CLI draws a placeholder in its empty composer.
+            "cursor-cli" => DraftSource::ScreenPlaceholder {
+                placeholder: "Add a follow-up",
+            },
             _ => DraftSource::Screen,
         };
         assert_eq!(declaration.draft, expected, "{}", declaration.agent);
@@ -295,4 +299,160 @@ fn an_empty_first_row_with_rows_below_between_rules_is_an_unreadable_draft() {
             Draft::Empty
         );
     }
+}
+
+/// Grok draws its composer in a box, `│ ❯ …│`, closed by a `╰…╯` row
+/// (`PromptFrame::Boxed`), and echoes the messages it was sent unboxed and
+/// indented above it (`❯ say hi`). The draft is read inside the box, as
+/// Live-Upgrades.md § Safe checkpoint ("Capture") locates it by the composer's
+/// own edges: an empty box is an empty draft however long the echo above it,
+/// one row of text is that text without the box's right wall, and a box of
+/// several rows is not readable. Before the reader followed the box, every
+/// Grok composer read as not readable, so the TUI-injection gate could never
+/// see it empty (`specs/Agent-Notification-Channel.md` § TUI injection, "The
+/// operator is not composing").
+#[test]
+fn grok_reads_its_draft_inside_the_box() {
+    let grok = declaration_for("grok").unwrap();
+    for fixture in [
+        include_str!("fixtures/idle-prompts/grok-idle.screen"),
+        include_str!("fixtures/idle-prompts/grok-after-turn.screen"),
+    ] {
+        assert_eq!(read_draft(grok, &rows(fixture)), Draft::Empty);
+    }
+    let wall = "─".repeat(60);
+    let top = format!("  ╭{wall}╮");
+    let bottom = format!("  ╰{wall}╯");
+    let boxed = |text: &str| format!("  │ {text:<59}│");
+    let empty = boxed("❯");
+    // The launch's preamble echoed above an empty box (SAC-M8 Grok run of
+    // 2026-12-10): the echo starts with the glyph but is no input row.
+    let screen = [
+        "     ❯ # Agent Harbor Environment System Instructions (Lite)",
+        "     Ready.",
+        "",
+        top.as_str(),
+        empty.as_str(),
+        bottom.as_str(),
+        "  Shift+Tab:mode  │  Ctrl+x:shortcuts",
+    ];
+    assert_eq!(read_draft(grok, &screen), Draft::Empty);
+    let typed = boxed("❯ fix the flaky test");
+    let screen = [top.as_str(), typed.as_str(), bottom.as_str(), "  footer"];
+    assert_eq!(
+        read_draft(grok, &screen),
+        Draft::Text("fix the flaky test".into())
+    );
+    assert_eq!(
+        read_draft(
+            grok,
+            &rows(include_str!("fixtures/drafts/grok-draft4.screen"))
+        ),
+        Draft::Unreadable,
+        "a draft of several rows is not read truncated"
+    );
+    let second = boxed("  line two");
+    let screen = [
+        top.as_str(),
+        empty.as_str(),
+        second.as_str(),
+        bottom.as_str(),
+    ];
+    assert_eq!(
+        read_draft(grok, &screen),
+        Draft::Unreadable,
+        "an empty first row over text is a draft that starts with a newline"
+    );
+    // No box (a dialog on screen, the box not drawn yet): nothing to read.
+    assert_eq!(
+        read_draft(
+            grok,
+            &["  Do you trust the contents of this directory?", "  ❯ Yes"]
+        ),
+        Draft::Unreadable
+    );
+}
+
+/// Cursor CLI 2026.11.10-731fb78's composer, as the SAC-M8 harness captured it
+/// on 2026-12-10 (the run that answered its workspace-trust dialog with `a`;
+/// the screens in `tests/fixtures/` are those captures, the session's paths
+/// replaced and the recorder's own status row left out). The composer is a
+/// block of background colour with no glyph for its edges: after a turn it
+/// shows `  → Add a follow-up` (a dim placeholder) between blank padding rows,
+/// and a typed line replaces the placeholder. Before this declaration Cursor
+/// CLI had none, so the TUI-injection gate could never read its composer and
+/// held a launch prompt behind the dialog's `a` for the whole session
+/// (`specs/Agent-Notification-Channel.md` § TUI injection, "The operator is
+/// not composing").
+#[test]
+fn cursor_reads_its_padded_composer() {
+    let cursor = declaration_for("cursor-cli").unwrap();
+    assert_eq!(
+        read_draft(
+            cursor,
+            &rows(include_str!(
+                "fixtures/idle-prompts/cursor-after-turn.screen"
+            ))
+        ),
+        Draft::Empty,
+        "the placeholder after a turn is an empty composer"
+    );
+    assert_eq!(
+        read_draft(
+            cursor,
+            &rows(include_str!("fixtures/drafts/cursor-draft1.screen"))
+        ),
+        Draft::Text("hello there world".into()),
+        "a typed line is read whole"
+    );
+    assert_eq!(
+        read_draft(
+            cursor,
+            &rows(include_str!(
+                "fixtures/idle-prompts/cursor-slash-menu.screen"
+            ))
+        ),
+        Draft::Unreadable,
+        "the slash-command menu's pointer row is not the input row"
+    );
+    assert_eq!(
+        read_draft(
+            cursor,
+            &rows(include_str!("fixtures/dialogs/cursor-trust.screen"))
+        ),
+        Draft::Unreadable,
+        "the workspace-trust dialog shows no composer"
+    );
+    // A draft of two rows: its second row sits directly under the first,
+    // where the empty composer has its padding row.
+    let screen = [
+        "  Ready.",
+        "",
+        "  → fix the flaky test in the",
+        "    scheduler module",
+        "",
+        "",
+        "  gpt-6-astra",
+        "  /work/ws · main",
+    ];
+    assert_eq!(
+        read_draft(cursor, &screen),
+        Draft::Unreadable,
+        "a draft of several rows is not read truncated"
+    );
+    let screen = [
+        "  Ready.",
+        "",
+        "  → Add a follow-up",
+        "",
+        "",
+        "  gpt-6-astra",
+    ];
+    assert_eq!(read_draft(cursor, &screen), Draft::Empty);
+    let screen = ["  Ready.", "", "  → Add a follow", "", "", "  gpt-6-astra"];
+    assert_eq!(
+        read_draft(cursor, &screen),
+        Draft::Text("Add a follow".into()),
+        "only the whole placeholder is the empty composer"
+    );
 }
