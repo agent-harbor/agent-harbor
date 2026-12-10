@@ -11,6 +11,8 @@ use tracing::{debug, error, info, instrument, warn};
 pub mod detection;
 #[cfg(test)]
 mod test_env;
+#[cfg(all(test, unix))]
+mod test_log_capture;
 pub mod utils;
 
 #[cfg(feature = "emacs")]

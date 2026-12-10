@@ -327,33 +327,11 @@ fn command_failed_indicates_stale_socket(error: &MuxError) -> bool {
     }
 }
 
+/// tmux arguments for a log line: each `-e KEY=VALUE` pane environment
+/// assignment as `-e KEY=<redacted>` (see
+/// [`crate::utils::sanitize_args_for_logging`]).
 fn redact_tmux_args(args: &[&str]) -> Vec<String> {
-    let mut redacted: Vec<String> = Vec::with_capacity(args.len());
-    let mut redact_next_env = false;
-
-    for arg in args {
-        if redact_next_env {
-            redact_next_env = false;
-            let mut parts = arg.splitn(2, '=');
-            let key = parts.next().unwrap_or("");
-            if key.is_empty() {
-                redacted.push("<redacted>".to_string());
-            } else {
-                redacted.push(format!("{key}=<redacted>"));
-            }
-            continue;
-        }
-
-        if *arg == "-e" {
-            redact_next_env = true;
-            redacted.push(arg.to_string());
-            continue;
-        }
-
-        redacted.push(arg.to_string());
-    }
-
-    redacted
+    crate::utils::sanitize_args_for_logging(args)
 }
 
 /// Maximum combined byte length for `-e` arguments passed to `tmux new-session`.
@@ -971,7 +949,11 @@ impl TmuxMultiplexer {
     }
 
     /// Run a tmux command and return its output
-    #[instrument(skip(self), fields(component = "ah_mux", operation = "run_tmux_command", session = %self.session_name))]
+    ///
+    /// `args` is not recorded in the span: it carries the pane environment as
+    /// `-e KEY=VALUE`, and a span's fields are repeated on every event inside
+    /// it, at the span's level (INFO). The events log [`redact_tmux_args`].
+    #[instrument(skip(self, args), fields(component = "ah_mux", operation = "run_tmux_command", session = %self.session_name))]
     fn run_tmux_command(&self, args: &[&str]) -> Result<String, MuxError> {
         let args_redacted = redact_tmux_args(args);
         debug!(args = ?args_redacted, socket = %self.socket, "Executing tmux command");
@@ -2609,6 +2591,52 @@ mod tests {
         assert!(redacted.contains(&"PATH=<redacted>".to_string()));
         assert!(!redacted.iter().any(|arg| arg.contains("sk-test-123")));
         assert!(!redacted.iter().any(|arg| arg.contains("/tmp/bin")));
+    }
+
+    /// A pane's environment values must never reach the log; their names may.
+    ///
+    /// tmux takes the pane environment as `-e KEY=VALUE` arguments.
+    /// `run_tmux_command` logs them through `redact_tmux_args`, but its
+    /// `#[instrument]` did not skip `args`, so the span recorded the raw list
+    /// (at INFO), which the log repeats on every event inside the span: at the
+    /// default level, every failed tmux command wrote the values out. A
+    /// stand-in `tmux` first on `PATH` answers, so no tmux server is needed;
+    /// its argument record shows the value still reaches tmux.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn pane_env_values_never_reach_the_log() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let bin = tempfile::TempDir::new().expect("create the stand-in directory");
+        let received =
+            crate::test_log_capture::put_stand_in_first_on_path(bin.path(), "tmux", "%7");
+        let mux = TmuxMultiplexer::with_socket_and_existing_session(
+            "ah-env-log-test".to_string(),
+            "ah".to_string(),
+        );
+
+        let env = [("SECRET_TOKEN", "xyz123")];
+        let opts = CommandOptions {
+            cwd: None,
+            env: Some(&env),
+        };
+        let (split, logs) = crate::test_log_capture::capture_logs("tmux-pane-env-values", || {
+            mux.split_pane(None, None, SplitDirection::Vertical, None, &opts, None)
+        });
+
+        assert_eq!(
+            split.as_deref().ok(),
+            Some("%7"),
+            "split_pane should succeed against the stand-in: {split:?}; {}",
+            logs.location()
+        );
+        let argv = std::fs::read_to_string(&received).unwrap_or_default();
+        assert!(
+            argv.lines().any(|arg| arg == "SECRET_TOKEN=xyz123"),
+            "tmux must still receive the pane environment; stand-in argv: {}",
+            received.display()
+        );
+        logs.assert_env_value_never_logged("SECRET_TOKEN", "xyz123");
     }
 
     #[test]

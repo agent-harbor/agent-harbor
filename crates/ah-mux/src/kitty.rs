@@ -36,7 +36,7 @@
 //!
 //! See: <https://sw.kovidgoyal.net/kitty/remote-control/>
 
-use crate::utils::{TimedCommandError, command_output_with_timeout};
+use crate::utils::{TimedCommandError, command_output_with_timeout, sanitize_args_for_logging};
 use ah_mux_core::TestMultiplexer;
 use ah_mux_core::*;
 use std::ffi::OsStr;
@@ -158,7 +158,13 @@ impl KittyMultiplexer {
     /// Uses socket connection if socket_path is set, otherwise uses stdio (for commands within kitty).
     ///
     /// See: https://sw.kovidgoyal.net/kitty/remote-control/
-    #[instrument(skip(self), fields(component = "ah_mux", operation = "run_kitty_command", socket_path = ?self.socket_path, args = ?args))]
+    ///
+    /// The span records the `kitty @` subcommand, not `args`: they carry a new
+    /// pane's environment as `--env KEY=VALUE` and the text a pane is sent,
+    /// and a span's fields are repeated on every event inside it, at the
+    /// span's level (INFO). The DEBUG event below logs the arguments through
+    /// [`sanitize_args_for_logging`], which redacts the environment values.
+    #[instrument(skip(self, args), fields(component = "ah_mux", operation = "run_kitty_command", socket_path = ?self.socket_path, subcommand = args.first().copied().unwrap_or_default()))]
     fn run_kitty_command(&self, args: &[&str]) -> Result<String, MuxError> {
         self.run_kitty_program_command(OsStr::new("kitty"), args, kitty_command_timeout())
     }
@@ -169,11 +175,11 @@ impl KittyMultiplexer {
         args: &[&str],
         timeout: Duration,
     ) -> Result<String, MuxError> {
-        debug!("Executing kitty @ command");
         // Bound remote-control calls so unavailable GUI/session sockets cannot
         // hang the caller until the outer test or application timeout fires.
         let cmd_args = self.build_kitty_args(args);
         let str_args: Vec<&str> = cmd_args.iter().map(|s| s.as_str()).collect();
+        debug!(args = ?sanitize_args_for_logging(&str_args), "Executing kitty @ command");
 
         // Execute the kitty @ command
         let mut command = Command::new(kitty_program);
@@ -752,7 +758,7 @@ impl Multiplexer for KittyMultiplexer {
         Ok(window_id)
     }
 
-    #[instrument(skip(self, opts), fields(component = "ah_mux", operation = "split_pane", direction = ?dir, percent = ?percent, has_initial_cmd = %initial_cmd.is_some()))]
+    #[instrument(skip(self, opts, initial_cmd), fields(component = "ah_mux", operation = "split_pane", direction = ?dir, percent = ?percent, has_initial_cmd = %initial_cmd.is_some()))]
     fn split_pane(
         &self,
         window: Option<&WindowId>,
@@ -824,8 +830,9 @@ impl Multiplexer for KittyMultiplexer {
         // Convert to slice of &str for the command
         let args_str: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
 
-        // Run the command and capture the pane ID
-        debug!(args = ?args_str, "Running kitty launch command for pane split");
+        // Run the command and capture the pane ID. The `--env` values are a
+        // pane's credentials: log the arguments with them redacted.
+        debug!(args = ?sanitize_args_for_logging(&args_str), "Running kitty launch command for pane split");
         let output = self.run_kitty_command(&args_str)?;
         let pane_id = self.parse_pane_id_from_output(&output)?;
 
@@ -3673,5 +3680,57 @@ mod tests {
             ),
         )
         .expect("finalize kitty cleanup regression log");
+    }
+
+    /// A pane's environment values must never reach the log; their names may.
+    ///
+    /// `split_pane` hands the pane environment to kitty as `--env KEY=VALUE`
+    /// arguments. `run_kitty_command` recorded its whole argument list in its
+    /// span (`args = ?args`, at INFO), which the log repeats on every event
+    /// inside the span, and `split_pane` logged the list again at DEBUG. A
+    /// stand-in `kitty` first on `PATH` answers the remote-control call, so no
+    /// kitty instance is needed or touched; its argument record shows the value
+    /// still reaches kitty.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn pane_env_values_never_reach_the_log() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let bin = tempfile::TempDir::new().expect("create the stand-in directory");
+        let received =
+            crate::test_log_capture::put_stand_in_first_on_path(bin.path(), "kitty", "7");
+        let mux = KittyMultiplexer::with_socket_path(
+            bin.path().join("kitty.sock").to_string_lossy().into_owned(),
+        );
+
+        let env = [("SECRET_TOKEN", "xyz123")];
+        let opts = CommandOptions {
+            cwd: None,
+            env: Some(&env),
+        };
+        let (split, logs) = crate::test_log_capture::capture_logs("kitty-pane-env-values", || {
+            mux.split_pane(
+                None,
+                None,
+                SplitDirection::Vertical,
+                None,
+                &opts,
+                Some("echo hi"),
+            )
+        });
+
+        assert_eq!(
+            split.as_deref().ok(),
+            Some("7"),
+            "split_pane should succeed against the stand-in: {split:?}; {}",
+            logs.location()
+        );
+        let argv = std::fs::read_to_string(&received).unwrap_or_default();
+        assert!(
+            argv.lines().any(|arg| arg == "SECRET_TOKEN=xyz123"),
+            "kitty must still receive the pane environment; stand-in argv: {}",
+            received.display()
+        );
+        logs.assert_env_value_never_logged("SECRET_TOKEN", "xyz123");
     }
 }

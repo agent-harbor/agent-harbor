@@ -151,26 +151,13 @@ pub struct WindowOptions<'a> {
 /// `env` values are elided for a stronger reason: this struct carries
 /// environment injected into an agent window, so printing values risks writing
 /// credentials into logs. Names are kept because they are useful and are not
-/// secrets; values never are.
+/// secrets; values never are (see [`RedactedEnv`]).
 impl std::fmt::Debug for WindowOptions<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         struct Elided(usize);
         impl std::fmt::Debug for Elided {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 write!(f, "<{} bytes elided>", self.0)
-            }
-        }
-        struct Names<'n>(&'n [(&'n str, &'n str)]);
-        impl std::fmt::Debug for Names<'_> {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(f, "<{} vars: ", self.0.len())?;
-                for (index, (key, _)) in self.0.iter().enumerate() {
-                    if index > 0 {
-                        write!(f, ", ")?;
-                    }
-                    write!(f, "{key}")?;
-                }
-                write!(f, " (values elided)>")
             }
         }
 
@@ -183,15 +170,69 @@ impl std::fmt::Debug for WindowOptions<'_> {
                 &self.init_command.map(|command| Elided(command.len())),
             )
             .field("focus", &self.focus)
-            .field("env", &self.env.map(Names))
+            .field("env", &self.env.map(RedactedEnv))
             .finish()
     }
 }
 
-#[derive(Clone, Debug, Default)]
+/// A pane environment rendered for a log, a span field or a `Debug` string:
+/// the variables' names only, `<2 vars: AH_SOCKET_DIR, ANTHROPIC_API_KEY
+/// (values elided)>`.
+///
+/// The environment handed to a pane carries credentials (API keys, proxy URLs
+/// with a password, `AH_*` tokens). The file log may be read by sandboxed
+/// workloads, must not carry secrets, and its writer redacts only the key
+/// shapes it recognises (specs/Logging-Guidelines.md, "Sensitive Data
+/// Handling"), so a value must never be rendered. Every value is elided, not
+/// only secret-looking ones: there is no reliable test for a secret. Names are
+/// kept because they are diagnostic and are not secrets.
+///
+/// Both [`Debug`](std::fmt::Debug) and [`Display`](std::fmt::Display) render
+/// the same text, so it can be recorded with either `?` or `%` in a tracing
+/// field: `debug!(env = ?opts.env.map(RedactedEnv), "...")`.
+#[derive(Clone, Copy)]
+pub struct RedactedEnv<'a>(pub &'a [(&'a str, &'a str)]);
+
+impl std::fmt::Display for RedactedEnv<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0.is_empty() {
+            return write!(f, "<0 vars>");
+        }
+        write!(f, "<{} vars: ", self.0.len())?;
+        for (index, (key, _)) in self.0.iter().enumerate() {
+            if index > 0 {
+                write!(f, ", ")?;
+            }
+            write!(f, "{key}")?;
+        }
+        write!(f, " (values elided)>")
+    }
+}
+
+impl std::fmt::Debug for RedactedEnv<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+#[derive(Clone, Default)]
 pub struct CommandOptions<'a> {
     pub cwd: Option<&'a std::path::Path>,
     pub env: Option<&'a [(&'a str, &'a str)]>,
+}
+
+/// `Debug` is written by hand, not derived, because these options carry the
+/// environment of a new pane and are recorded in tracing spans
+/// (`#[instrument]` records every argument it does not skip, with `Debug`)
+/// and log lines. The derived `Debug` printed every variable's value into the
+/// log; this one keeps the names and elides the values (see [`RedactedEnv`]).
+impl std::fmt::Debug for CommandOptions<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommandOptions")
+            .field("cwd", &self.cwd)
+            .field("env", &self.env.map(RedactedEnv))
+            .finish()
+    }
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -898,5 +939,68 @@ mod window_options_debug_tests {
         let rendered = format!("{:?}", WindowOptions::default());
         assert!(rendered.contains("init_command: None"), "{rendered}");
         assert!(rendered.contains("env: None"), "{rendered}");
+    }
+}
+
+#[cfg(test)]
+mod command_options_debug_tests {
+    use super::{CommandOptions, RedactedEnv};
+
+    /// Environment *values* must never be rendered: these options carry the
+    /// environment of a new pane and are recorded in tracing spans
+    /// (`#[instrument]` records each argument it does not skip, with `Debug`),
+    /// so the derived `Debug` wrote every value into the log. Names are kept.
+    #[test]
+    fn debug_keeps_env_names_and_elides_values() {
+        let env = [
+            ("AH_SOCKET_DIR", "/tmp/ahr-1234"),
+            ("HTTPS_PROXY", "http://user:proxy-password@proxy:3128"),
+        ];
+        let cwd = std::path::Path::new("/work/tree");
+        let opts = CommandOptions {
+            cwd: Some(cwd),
+            env: Some(&env),
+        };
+
+        for rendered in [format!("{opts:?}"), format!("{opts:#?}")] {
+            assert!(
+                !rendered.contains("proxy-password"),
+                "an env value leaked into Debug: {rendered}"
+            );
+            assert!(
+                !rendered.contains("/tmp/ahr-1234"),
+                "every env value must be elided, not just secret-looking ones: {rendered}"
+            );
+            assert!(
+                rendered.contains("AH_SOCKET_DIR") && rendered.contains("HTTPS_PROXY"),
+                "env names are diagnostic and should be kept: {rendered}"
+            );
+            assert!(
+                rendered.contains("2 vars"),
+                "the count should be reported: {rendered}"
+            );
+            assert!(
+                rendered.contains("/work/tree"),
+                "cwd must be kept: {rendered}"
+            );
+        }
+    }
+
+    /// `None` stays readable.
+    #[test]
+    fn debug_renders_absent_fields_as_none() {
+        let rendered = format!("{:?}", CommandOptions::default());
+        assert_eq!(rendered, "CommandOptions { cwd: None, env: None }");
+    }
+
+    /// `RedactedEnv` renders the same names-only text through `Display` and
+    /// `Debug`, so a tracing field may record it with `%` or `?`.
+    #[test]
+    fn redacted_env_renders_names_only_through_display_and_debug() {
+        let env = [("ANTHROPIC_API_KEY", "sk-ant-secret"), ("TERM", "xterm")];
+        let expected = "<2 vars: ANTHROPIC_API_KEY, TERM (values elided)>";
+        assert_eq!(RedactedEnv(&env).to_string(), expected);
+        assert_eq!(format!("{:?}", RedactedEnv(&env)), expected);
+        assert_eq!(RedactedEnv(&[]).to_string(), "<0 vars>");
     }
 }

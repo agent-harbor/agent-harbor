@@ -3,6 +3,7 @@
 
 //! Shared utilities for terminal multiplexer implementations
 
+use ah_mux_core::RedactedEnv;
 use std::io::{Read, Write};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -108,7 +109,13 @@ fn receive_pipe_output(
 /// let cmd = build_env_wrapped_command("echo hello", Some(&[("MY_VAR", "value")]));
 /// // Returns: "env PATH=/usr/bin:... MY_VAR=value bash -c 'echo hello'"
 /// ```
-#[instrument(skip(env))]
+///
+/// Neither the span nor any event of this function records `cmd` or an
+/// environment value: a caller may build the pane environment into `cmd`
+/// itself (WezTerm's `export KEY='VALUE'` statements), and the values are a
+/// pane's credentials. Log the result through
+/// [`env_wrapped_command_for_logging`] instead.
+#[instrument(skip_all, fields(env_vars = ?env.map(RedactedEnv)))]
 pub fn build_env_wrapped_command(cmd: &str, env: Option<&[(&str, &str)]>) -> String {
     let path = std::env::var("PATH").unwrap_or_default();
     // Escape spaces with backslash so bash sees a single PATH element.
@@ -116,31 +123,89 @@ pub fn build_env_wrapped_command(cmd: &str, env: Option<&[(&str, &str)]>) -> Str
     let escaped_path = path.replace(' ', "\\ ");
     debug!("Wrapping command with PATH environment");
 
-    // Build the env command with PATH and any additional environment variables
-    let mut env_vars = vec![format!("PATH={}", escaped_path)];
-
-    if let Some(env_slice) = env {
-        if !env_slice.is_empty() {
-            debug!("Adding environment variables: {:?}", env_slice);
-            for (k, v) in env_slice {
-                env_vars.push(format!("{}={}", k, v));
-            }
-        }
+    if let Some(env_slice) = env.filter(|env_slice| !env_slice.is_empty()) {
+        debug!(env_vars = %RedactedEnv(env_slice), "Adding environment variables");
     }
-
-    let env_string = env_vars.join(" ");
     debug!(
         "Wrapping command with environment: PATH + {} additional vars",
         env.map(|e| e.len()).unwrap_or(0)
     );
 
-    format!("env {} bash -c '{}'", env_string, cmd)
+    render_env_wrapped_command(cmd, &escaped_path, env, false)
 }
 
-/// Sanitize command arguments for logging by replacing PATH values with placeholders
+/// The command [`build_env_wrapped_command`] builds for `cmd` and `env`, as a
+/// log line may show it: `$PATH` for the PATH value and
+/// `KEY=<redacted>` for each variable, so the log keeps the command's shape
+/// and the variables' names but never a value.
+pub fn env_wrapped_command_for_logging(cmd: &str, env: Option<&[(&str, &str)]>) -> String {
+    render_env_wrapped_command(cmd, "$PATH", env, true)
+}
+
+/// `env PATH=<path> KEY=VALUE ... bash -c '<cmd>'`, with every `VALUE`
+/// replaced by [`REDACTED`] when `redact_values` is set.
+fn render_env_wrapped_command(
+    cmd: &str,
+    path: &str,
+    env: Option<&[(&str, &str)]>,
+    redact_values: bool,
+) -> String {
+    // Build the env command with PATH and any additional environment variables
+    let mut env_vars = vec![format!("PATH={path}")];
+    for (key, value) in env.unwrap_or_default() {
+        let value = if redact_values { REDACTED } else { value };
+        env_vars.push(format!("{key}={value}"));
+    }
+    format!("env {} bash -c '{}'", env_vars.join(" "), cmd)
+}
+
+/// What a value withheld from a log line is shown as.
+pub(crate) const REDACTED: &str = "<redacted>";
+
+/// Flags after which the multiplexer CLIs this crate drives take one
+/// environment assignment, `KEY=VALUE`, for the new pane: tmux's `-e`
+/// (`new-session`, `new-window`, `split-window`, `respawn-pane`) and kitty's
+/// `--env` (`launch`).
 ///
-/// This function replaces actual PATH values with $PATH placeholder for cleaner logging
-/// while preserving the structure of the command for debugging purposes.
+/// See: <https://man7.org/linux/man-pages/man1/tmux.1.html> ("-e environment")
+/// and <https://sw.kovidgoyal.net/kitty/launch/#cmdoption-launch-env>.
+const ENV_ASSIGNMENT_FLAGS: &[&str] = &["-e", "--env"];
+
+/// `KEY=VALUE` as `KEY=<redacted>`; anything else as `<redacted>`.
+fn redact_env_assignment(assignment: &str) -> String {
+    match assignment.split_once('=') {
+        Some((key, _)) if !key.is_empty() => format!("{key}={REDACTED}"),
+        _ => REDACTED.to_string(),
+    }
+}
+
+/// Replace an `env PATH=... bash ...` argument's PATH value with `$PATH`.
+fn replace_path_value(arg: &str) -> String {
+    if arg.starts_with("env PATH=") || arg.starts_with("env ") && arg.contains("PATH=") {
+        // Replace the actual PATH value with $PATH placeholder
+        let after_equals = arg.find('=').map(|i| &arg[i + 1..]).unwrap_or("");
+        if let Some(bash_pos) = after_equals.find(" bash ") {
+            format!("env PATH=$PATH {}", &after_equals[bash_pos..])
+        } else {
+            "env PATH=$PATH bash -c '...'".to_string()
+        }
+    } else {
+        arg.to_string()
+    }
+}
+
+/// Sanitize command arguments for logging.
+///
+/// * The value of every environment assignment a multiplexer CLI is given
+///   (`-e KEY=VALUE`, `--env KEY=VALUE`, `--env=KEY=VALUE`, see
+///   [`ENV_ASSIGNMENT_FLAGS`]) becomes `KEY=<redacted>`: it is a pane's
+///   environment, which carries credentials, and the log must not (see
+///   `ah_mux_core::RedactedEnv`). The names stay: they are diagnostic. Only
+///   an argument that is an assignment is redacted, so a flag of another
+///   program with the same spelling (`screen -e ^Aa`) still logs as it is.
+/// * The actual PATH value of an `env PATH=... bash -c '...'` argument
+///   becomes a `$PATH` placeholder, for cleaner logging; the structure of the
+///   command is preserved for debugging.
 ///
 /// # Arguments
 ///
@@ -149,29 +214,36 @@ pub fn build_env_wrapped_command(cmd: &str, env: Option<&[(&str, &str)]>) -> Str
 /// # Returns
 ///
 /// A vector of sanitized argument strings suitable for logging
-pub fn sanitize_args_for_logging(args: &[&str]) -> Vec<String> {
-    args.iter()
-        .map(|&arg| {
-            if arg.starts_with("env PATH=") || arg.starts_with("env ") && arg.contains("PATH=") {
-                // Replace the actual PATH value with $PATH placeholder
-                let after_equals = arg.find('=').map(|i| &arg[i + 1..]).unwrap_or("");
-                if let Some(bash_pos) = after_equals.find(" bash ") {
-                    format!("env PATH=$PATH {}", &after_equals[bash_pos..])
-                } else {
-                    "env PATH=$PATH bash -c '...'".to_string()
-                }
-            } else {
-                arg.to_string()
+pub fn sanitize_args_for_logging<S: AsRef<str>>(args: &[S]) -> Vec<String> {
+    let mut sanitized = Vec::with_capacity(args.len());
+    let mut assignment_follows = false;
+    for arg in args {
+        let arg = arg.as_ref();
+        if assignment_follows && arg.contains('=') {
+            sanitized.push(redact_env_assignment(arg));
+            assignment_follows = false;
+            continue;
+        }
+        assignment_follows = ENV_ASSIGNMENT_FLAGS.contains(&arg);
+        match arg.split_once('=') {
+            // `--env=KEY=VALUE`: a long flag with its assignment attached.
+            Some((flag, assignment))
+                if flag.starts_with("--") && ENV_ASSIGNMENT_FLAGS.contains(&flag) =>
+            {
+                sanitized.push(format!("{flag}={}", redact_env_assignment(assignment)));
             }
-        })
-        .collect()
+            _ => sanitized.push(replace_path_value(arg)),
+        }
+    }
+    sanitized
 }
 
-/// Sanitize a Command struct for logging by replacing PATH values with placeholders
+/// Sanitize a Command struct for logging (see [`sanitize_args_for_logging`]).
 ///
 /// This is a convenience wrapper around `sanitize_args_for_logging` that works with
 /// `std::process::Command` structs, extracting the program and arguments and formatting
-/// them for logging.
+/// them for logging. The environment the command sets for its child is not
+/// rendered.
 ///
 /// # Arguments
 ///
@@ -194,25 +266,9 @@ pub fn sanitize_args_for_logging(args: &[&str]) -> Vec<String> {
 /// ```
 pub fn sanitize_command_for_logging(cmd: &std::process::Command) -> String {
     let program = cmd.get_program().to_string_lossy();
-    let args: Vec<String> = cmd
-        .get_args()
-        .map(|arg| {
-            let arg_str = arg.to_string_lossy();
-            if arg_str.starts_with("env PATH=") {
-                // Replace the actual PATH value with $PATH placeholder
-                let after_equals = arg_str.find('=').map(|i| &arg_str[i + 1..]).unwrap_or("");
-                if let Some(bash_pos) = after_equals.find(" bash ") {
-                    format!("env PATH=$PATH {}", &after_equals[bash_pos..])
-                } else {
-                    "env PATH=$PATH bash -c '...'".to_string()
-                }
-            } else {
-                arg_str.to_string()
-            }
-        })
-        .collect();
+    let args: Vec<String> = cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
 
-    format!("{:?} {:?}", program, args)
+    format!("{:?} {:?}", program, sanitize_args_for_logging(&args))
 }
 
 /// Run an availability or version probe of an installed tool (`tmux -V`,
@@ -654,6 +710,107 @@ mod tests {
         assert_eq!(sanitized[2], "regular argument");
         // Fourth arg should be sanitized
         assert!(sanitized[3].contains("PATH=$PATH"));
+    }
+
+    /// A multiplexer CLI's environment assignments (`-e KEY=VALUE` for tmux,
+    /// `--env KEY=VALUE` and `--env=KEY=VALUE` for kitty) are a pane's
+    /// credentials: the log keeps each name and never the value.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn sanitize_args_redacts_env_assignment_values() {
+        let args = [
+            "launch",
+            "--env",
+            "SECRET_TOKEN=xyz123",
+            "--env=OTHER_KEY=abc456",
+            "-e",
+            "TMUX_KEY=def789",
+            "-e",
+            "=no-key-value",
+            "--title",
+            "t",
+        ];
+
+        let sanitized = sanitize_args_for_logging(&args);
+
+        assert_eq!(
+            sanitized,
+            [
+                "launch",
+                "--env",
+                "SECRET_TOKEN=<redacted>",
+                "--env=OTHER_KEY=<redacted>",
+                "-e",
+                "TMUX_KEY=<redacted>",
+                "-e",
+                "<redacted>",
+                "--title",
+                "t",
+            ]
+        );
+    }
+
+    /// Only an assignment after the flag is redacted: another program's flag
+    /// of the same spelling keeps its argument (`screen -e ^Aa`).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn sanitize_args_keeps_arguments_that_are_not_assignments() {
+        let args = ["-e", "^Aa", "-S", "ah", "--env", "--title", "t"];
+        assert_eq!(sanitize_args_for_logging(&args), args);
+    }
+
+    /// A `Command` is rendered through the same redaction, and never with the
+    /// environment it sets for its child. `TimedCommandError` messages, which
+    /// callers log, are built from this rendering.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn sanitize_command_redacts_env_assignments_and_omits_the_child_env() {
+        let mut command = Command::new("kitty");
+        command
+            .args(["@", "launch", "--env", "SECRET_TOKEN=xyz123"])
+            .env("CHILD_SECRET", "child-value");
+
+        assert_eq!(
+            sanitize_command_for_logging(&command),
+            r#""kitty" ["@", "launch", "--env", "SECRET_TOKEN=<redacted>"]"#
+        );
+    }
+
+    /// The log rendering of an env-wrapped command keeps its shape and the
+    /// variables' names, never a value.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn env_wrapped_command_for_logging_redacts_values() {
+        let env = [("SECRET_TOKEN", "xyz123"), ("AH_DIR", "/tmp/ah")];
+        assert_eq!(
+            env_wrapped_command_for_logging("echo hi", Some(&env)),
+            "env PATH=$PATH SECRET_TOKEN=<redacted> AH_DIR=<redacted> bash -c 'echo hi'"
+        );
+        assert_eq!(
+            env_wrapped_command_for_logging("echo hi", None),
+            "env PATH=$PATH bash -c 'echo hi'"
+        );
+    }
+
+    /// Building an env-wrapped command logs the variables' names only: its
+    /// span recorded `cmd` (into which WezTerm builds `export KEY='VALUE'`
+    /// statements) and an event logged the environment slice with `{:?}`.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn build_env_wrapped_command_never_logs_env_values() {
+        let env = [("SECRET_TOKEN", "xyz123")];
+        let (wrapped, logs) =
+            crate::test_log_capture::capture_logs("build-env-wrapped-command-env-values", || {
+                build_env_wrapped_command("export SECRET_TOKEN='xyz123' && echo hi", Some(&env))
+            });
+
+        assert!(
+            wrapped.contains("SECRET_TOKEN=xyz123 bash -c"),
+            "the command itself must still carry the value: {}",
+            logs.location()
+        );
+        logs.assert_env_value_never_logged("SECRET_TOKEN", "xyz123");
     }
 
     /// Verifies external command helpers terminate hung child processes before

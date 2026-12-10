@@ -25,7 +25,9 @@
 use ah_process_output::ReliableOutput;
 use std::process::Command;
 
-use crate::utils::{build_env_wrapped_command, sanitize_command_for_logging};
+use crate::utils::{
+    build_env_wrapped_command, env_wrapped_command_for_logging, sanitize_command_for_logging,
+};
 use ah_mux_core::*;
 use serde_json::Value;
 use tracing::{debug, error, info, instrument, trace, warn};
@@ -151,6 +153,46 @@ fn is_transient_mux_connection_failure(stderr: &str) -> bool {
     stderr.contains("failed to connect")
         || stderr.contains("after spawning server failed to connect")
         || stderr.contains("Connection refused")
+}
+
+/// The shell command a new split pane runs: an `export KEY='VALUE'` statement
+/// for each pane variable, then `initial_cmd` followed by a login shell that
+/// keeps the pane open (or just the login shell), joined with `&&`.
+///
+/// With `redact_values` each value is rendered as `<redacted>` instead: that
+/// rendering is the one a log may show, since the values are the pane's
+/// credentials (see [`ah_mux_core::RedactedEnv`]).
+fn split_pane_shell_command(
+    env: Option<&[(&str, &str)]>,
+    initial_cmd: Option<&str>,
+    redact_values: bool,
+) -> String {
+    let mut shell_cmd_parts = Vec::new();
+
+    // Add environment variables using export statements
+    // Note: WezTerm uses export statements in the shell command itself,
+    // unlike Tilix which passes env vars directly to the env command.
+    // Both approaches work, but this maintains WezTerm's existing behavior.
+    for (key, value) in env.unwrap_or_default() {
+        if redact_values {
+            shell_cmd_parts.push(format!("export {key}={}", crate::utils::REDACTED));
+        } else {
+            shell_cmd_parts.push(format!("export {key}='{value}'"));
+        }
+    }
+
+    // Add initial command or default shell
+    // Always start a shell after the command to keep the pane alive
+    // This ensures the pane doesn't immediately close when the command finishes
+    if let Some(initial_cmd_val) = initial_cmd {
+        shell_cmd_parts.push(initial_cmd_val.to_string());
+        // After the command runs, start a shell to keep the pane open
+        shell_cmd_parts.push("exec bash -l".to_string());
+    } else {
+        shell_cmd_parts.push("bash -l".to_string());
+    }
+
+    shell_cmd_parts.join(" && ")
 }
 
 /// WezTerm multiplexer implementation
@@ -648,7 +690,11 @@ impl Multiplexer for WezTermMultiplexer {
         self.open_tab(opts)
     }
 
-    #[instrument(skip(self))]
+    // A span's fields are repeated on every event inside it, at the span's
+    // level (INFO): `opts` is recorded through its `Debug`, which names the
+    // pane environment's variables but never renders a value, and the
+    // command a pane runs is left out (only whether there is one).
+    #[instrument(skip(self, initial_cmd), fields(has_initial_cmd = initial_cmd.is_some()))]
     fn split_pane(
         &self,
         _window: Option<&WindowId>,
@@ -695,36 +741,24 @@ impl Multiplexer for WezTermMultiplexer {
         }
 
         // Build shell command with environment variables and initial command
-        let mut shell_cmd_parts = Vec::new();
-
-        // Add environment variables using export statements
-        // Note: WezTerm uses export statements in the shell command itself,
-        // unlike Tilix which passes env vars directly to the env command.
-        // Both approaches work, but this maintains WezTerm's existing behavior.
-        if let Some(env_vars) = opts.env {
-            for (key, value) in env_vars {
-                shell_cmd_parts.push(format!("export {}='{}'", key, value));
-            }
-        }
-
-        // Add initial command or default shell
-        // Always start a shell after the command to keep the pane alive
-        // This ensures the pane doesn't immediately close when the command finishes
-        if let Some(initial_cmd_val) = initial_cmd {
-            shell_cmd_parts.push(initial_cmd_val.to_string());
-            // After the command runs, start a shell to keep the pane open
-            shell_cmd_parts.push("exec bash -l".to_string());
-        } else {
-            shell_cmd_parts.push("bash -l".to_string());
-        }
-
-        let raw_shell_command = shell_cmd_parts.join(" && ");
+        let raw_shell_command = split_pane_shell_command(opts.env, initial_cmd, false);
         // Use the common build_env_wrapped_command function from utils
         // This ensures consistent PATH handling across all multiplexers
         let shell_command = build_env_wrapped_command(&raw_shell_command, None);
+
+        // Logged before the shell command is appended: its `export` statements
+        // carry the pane environment's values, so the log gets the same
+        // command with each value redacted.
+        debug!(
+            shell_command = %env_wrapped_command_for_logging(
+                &split_pane_shell_command(opts.env, initial_cmd, true),
+                None,
+            ),
+            "Executing: {} -- bash -lc <shell_command>",
+            sanitize_command_for_logging(&cmd)
+        );
         cmd.arg("--").arg("bash").arg("-lc").arg(shell_command);
 
-        debug!("Executing: {}", sanitize_command_for_logging(&cmd));
         let output = cmd.reliable_output().map_err(|e| {
             error!("Failed to split WezTerm pane: {}", e);
             MuxError::Other(format!("Failed to split wezterm pane: {}", e))
@@ -748,7 +782,8 @@ impl Multiplexer for WezTermMultiplexer {
         Ok(pane_id)
     }
 
-    #[instrument(skip(self))]
+    // The command is left out of the span (only its length), as in `split_pane`.
+    #[instrument(skip(self, cmd), fields(cmd_bytes = cmd.len()))]
     fn run_command(
         &self,
         pane: &PaneId,
@@ -769,7 +804,12 @@ impl Multiplexer for WezTermMultiplexer {
             .arg(pane)
             .arg(cmd);
 
-        debug!("Sending command text: {:?}", command);
+        // Not `{:?}`: a `Command`'s `Debug` also prints the environment it
+        // sets for the child.
+        debug!(
+            "Sending command text: {}",
+            sanitize_command_for_logging(&command)
+        );
         let output = command.reliable_output().map_err(|e| {
             error!("Failed to send command to WezTerm pane '{}': {}", pane, e);
             MuxError::Other(format!("Failed to send command to wezterm: {}", e))
@@ -815,7 +855,8 @@ impl Multiplexer for WezTermMultiplexer {
         Ok(())
     }
 
-    #[instrument(skip(self))]
+    // The text is left out of the span (only its length), as in `run_command`.
+    #[instrument(skip(self, text), fields(text_bytes = text.len()))]
     fn send_text(&self, pane: &PaneId, text: &str) -> Result<(), MuxError> {
         info!("Sending text to WezTerm pane: {}", pane);
         debug!("Sending text to WezTerm pane '{}': {}", pane, text);
@@ -3282,5 +3323,65 @@ mod tests {
             // Cleanup remaining panes
             cleanup_test_panes(&mux, &panes_after);
         }
+    }
+
+    /// A pane's environment values must never reach the log; their names may.
+    ///
+    /// `split_pane` and `run_command` were `#[instrument(skip(self))]`, so the
+    /// derived `Debug` of their `CommandOptions` put every value into the span
+    /// (at INFO, repeated on each event inside it), and `split_pane` logged
+    /// the shell command it builds, whose `export KEY='VALUE'` statements
+    /// carry the values again. A stand-in `wezterm` first on `PATH` answers
+    /// the CLI calls, so no mux server is needed or started; its argument
+    /// record shows the value still reaches the pane.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn pane_env_values_never_reach_the_log() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let bin = tempfile::TempDir::new().expect("create the stand-in directory");
+        let received =
+            crate::test_log_capture::put_stand_in_first_on_path(bin.path(), "wezterm", "42");
+        let mux = WezTermMultiplexer {
+            version: "stand-in".to_string(),
+        };
+
+        let env = [("SECRET_TOKEN", "xyz123")];
+        let opts = CommandOptions {
+            cwd: None,
+            env: Some(&env),
+        };
+        let ((split, run), logs) =
+            crate::test_log_capture::capture_logs("wezterm-pane-env-values", || {
+                let split = mux.split_pane(
+                    None,
+                    None,
+                    SplitDirection::Vertical,
+                    None,
+                    &opts,
+                    Some("echo hi"),
+                );
+                let run = mux.run_command(&"42".to_string(), "echo hi", &opts);
+                (split, run)
+            });
+
+        assert_eq!(
+            split.as_deref().ok(),
+            Some("42"),
+            "split_pane should succeed against the stand-in: {split:?}; {}",
+            logs.location()
+        );
+        assert!(
+            run.is_ok(),
+            "run_command should succeed against the stand-in: {run:?}; {}",
+            logs.location()
+        );
+        let argv = std::fs::read_to_string(&received).unwrap_or_default();
+        assert!(
+            argv.contains("export SECRET_TOKEN='xyz123'"),
+            "the pane must still receive its environment; stand-in argv: {}",
+            received.display()
+        );
+        logs.assert_env_value_never_logged("SECRET_TOKEN", "xyz123");
     }
 }
