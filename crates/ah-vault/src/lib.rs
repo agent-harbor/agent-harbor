@@ -58,9 +58,9 @@ pub use device::{
     DeviceKeypair, DeviceRecord, DeviceRoster, DroppedDevice, ENROLLMENT_GRANT_FORMAT,
     EnrollmentGrant, EnrollmentRequest, EnrollmentUpload, EntryStatus, Fingerprint,
     GeneratedDevice, InvitedDeviceKeys, PassphraseBackend, PendingDeviceEnrollment, Revocation,
-    RosterAudit, RosterEntryAudit, RosterRepair, RosterSignatureStatus, ThisDevice, UnlockBackend,
-    generate_device, identity_signed_all, new_enrollment_request, sign_device_invite,
-    verify_device_invite,
+    RosterAck, RosterAdoption, RosterAudit, RosterEntryAudit, RosterObservation, RosterRepair,
+    RosterSignatureStatus, RotationStatus, ThisDevice, UnlockBackend, generate_device,
+    identity_signed_all, new_enrollment_request, sign_device_invite, verify_device_invite,
 };
 pub use environment::{
     EnvironmentPassphraseSource, VAULT_PASSPHRASE_ENV, VAULT_PASSPHRASE_FILE_ENV,

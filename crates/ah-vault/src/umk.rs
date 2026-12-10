@@ -318,6 +318,21 @@ impl WrappedVault {
         ruk: &SymmetricKey,
         old_umk: &SymmetricKey,
     ) -> Result<(Self, UnlockedVault, SymmetricKey)> {
+        let new_umk = SymmetricKey::generate();
+        let (wrapped, unlocked) = self.rewrap_to_umk(ruk, old_umk, &new_umk)?;
+        Ok((wrapped, unlocked, new_umk))
+    }
+
+    /// Re-wrap this vault under `new_umk`, a UMK another device rotated to
+    /// and handed this one through the signed roster (or a fresh one, from
+    /// [`Self::rotate_umk`]). As there, the passphrase path (`ruk`) and the
+    /// identity keypairs are preserved, recovered under `old_umk`.
+    pub fn rewrap_to_umk(
+        &self,
+        ruk: &SymmetricKey,
+        old_umk: &SymmetricKey,
+        new_umk: &SymmetricKey,
+    ) -> Result<(Self, UnlockedVault)> {
         // Recover the identity private keys under the OLD UMK so we can re-wrap
         // them under the NEW UMK (the keypairs themselves are unchanged).
         let x25519_secret = unwrap_dek(old_umk, &self.wrapped_x25519_secret)?;
@@ -335,10 +350,9 @@ impl WrappedVault {
             ));
         }
 
-        let new_umk = SymmetricKey::generate();
-        let wrapped_umk = wrap_dek(ruk, &new_umk)?;
-        let wrapped_x25519_secret = wrap_dek(&new_umk, &x25519_secret)?;
-        let wrapped_ed25519_seed = wrap_dek(&new_umk, &ed25519_seed)?;
+        let wrapped_umk = wrap_dek(ruk, new_umk)?;
+        let wrapped_x25519_secret = wrap_dek(new_umk, &x25519_secret)?;
+        let wrapped_ed25519_seed = wrap_dek(new_umk, &ed25519_seed)?;
 
         let wrapped = WrappedVault {
             version: WRAPPED_VAULT_VERSION,
@@ -355,7 +369,7 @@ impl WrappedVault {
             x25519,
             ed25519,
         };
-        Ok((wrapped, unlocked, new_umk))
+        Ok((wrapped, unlocked))
     }
 }
 

@@ -621,6 +621,38 @@ impl DeviceRoster {
         dropped
     }
 
+    /// Which devices of this roster hold its UMK epoch, given the
+    /// acknowledgements collected from them ([`RosterAck`]): the device that
+    /// signed the roster does, and so does every device whose
+    /// acknowledgement of this epoch (or a later one) is its own signature.
+    /// An acknowledgement that does not verify, or names a device that is not
+    /// in the roster, counts for nothing.
+    pub fn rotation_status(
+        &self,
+        identity_ed25519_public: &[u8; 32],
+        acks: &[RosterAck],
+    ) -> RotationStatus {
+        let (acknowledged, pending) = self
+            .devices
+            .iter()
+            .map(|device| device.id.clone())
+            .partition::<Vec<_>, _>(|id| {
+                *id == self.signed_by
+                    || acks.iter().any(|ack| {
+                        ack.device_id == *id
+                            && ack.umk_epoch >= self.umk_epoch
+                            && self.get(id).is_some_and(|entry| {
+                                ack.verifies_for(entry, identity_ed25519_public)
+                            })
+                    })
+            });
+        RotationStatus {
+            umk_epoch: self.umk_epoch,
+            acknowledged,
+            pending,
+        }
+    }
+
     /// What a check of this roster finds, entry by entry, without changing
     /// anything: whether each entry's signature verifies against the vault
     /// identity (`own` is this host's device, whose unsigned entry is the
@@ -796,6 +828,136 @@ pub struct Revocation {
     /// Entries dropped beside the revoked device because their inviter
     /// signature did not verify: they did not receive the new UMK.
     pub dropped_unverified: Vec<DroppedDevice>,
+}
+
+/// What [`Vault::observe_device_roster`](crate::vault::Vault::observe_device_roster)
+/// found in a roster synced from another device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "status")]
+pub enum RosterObservation {
+    /// The roster this host holds.
+    Current,
+    /// A later roster than this host holds, recorded until it is adopted.
+    Newer {
+        /// Its roster version.
+        roster_version: u64,
+        /// Its UMK epoch.
+        umk_epoch: u64,
+        /// It carries a later UMK epoch than this host holds: sealing is
+        /// refused until it is adopted.
+        umk_rotated: bool,
+        /// It lists this device; `false` means this device was revoked.
+        lists_this_device: bool,
+    },
+}
+
+/// What [`Vault::adopt_device_roster`](crate::vault::Vault::adopt_device_roster) did.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RosterAdoption {
+    /// The roster version this host now holds.
+    pub roster_version: u64,
+    /// The UMK epoch this host now holds.
+    pub umk_epoch: u64,
+    /// This host moved to another UMK (unwrapped from its own entry).
+    pub umk_rotated: bool,
+    /// Local objects re-wrapped from the old UMK to the new one.
+    pub rewrapped_objects: usize,
+}
+
+/// Domain label of a device's acknowledgement of a roster
+/// ([`RosterAck`]), signed with the device's own Ed25519 key.
+const ROSTER_ACK_LABEL: &[u8] = b"AH/vault/device-roster-ack/v1";
+
+/// A device's signed statement that it holds the vault's roster at
+/// `roster_version` and the UMK of `umk_epoch`
+/// ([`Vault::acknowledge_device_roster`](crate::vault::Vault::acknowledge_device_roster)).
+/// The device that rotated the UMK collects these through the relay and
+/// reports the rotation pending on every remaining device without one
+/// ([`DeviceRoster::rotation_status`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RosterAck {
+    /// The acknowledging device's id.
+    pub device_id: String,
+    /// The roster version it holds.
+    pub roster_version: u64,
+    /// The UMK epoch it holds.
+    pub umk_epoch: u64,
+    /// Its Ed25519 signature over the vault identity, the fields above and
+    /// its own public keys.
+    #[serde(with = "crate::hex::vec")]
+    pub signature: Vec<u8>,
+}
+
+impl RosterAck {
+    fn context(
+        identity_ed25519_public: &[u8; 32],
+        device: &DeviceRecord,
+        roster_version: u64,
+        umk_epoch: u64,
+    ) -> Vec<u8> {
+        let mut message = Vec::new();
+        message.extend_from_slice(identity_ed25519_public);
+        push_field(&mut message, device.id.as_bytes());
+        message.extend_from_slice(&device.x25519_public);
+        message.extend_from_slice(&device.ed25519_public);
+        message.extend_from_slice(&roster_version.to_be_bytes());
+        message.extend_from_slice(&umk_epoch.to_be_bytes());
+        message
+    }
+
+    /// Sign an acknowledgement as `device` (whose roster entry is `entry`)
+    /// of `roster`.
+    pub(crate) fn sign(
+        device: &ProvenanceSigner,
+        entry: &DeviceRecord,
+        roster: &DeviceRoster,
+        identity_ed25519_public: &[u8; 32],
+    ) -> Self {
+        let context = Self::context(
+            identity_ed25519_public,
+            entry,
+            roster.roster_version,
+            roster.umk_epoch,
+        );
+        Self {
+            device_id: entry.id.clone(),
+            roster_version: roster.roster_version,
+            umk_epoch: roster.umk_epoch,
+            signature: device.sign_context(ROSTER_ACK_LABEL, &context).to_vec(),
+        }
+    }
+
+    /// Whether this acknowledgement is `entry`'s own signature.
+    fn verifies_for(&self, entry: &DeviceRecord, identity_ed25519_public: &[u8; 32]) -> bool {
+        let Ok(signature) = <[u8; 64]>::try_from(self.signature.as_slice()) else {
+            return false;
+        };
+        let Ok(verifier) = ProvenanceVerifier::from_bytes(entry.ed25519_public) else {
+            return false;
+        };
+        let context = Self::context(
+            identity_ed25519_public,
+            entry,
+            self.roster_version,
+            self.umk_epoch,
+        );
+        verifier.verify_context(ROSTER_ACK_LABEL, &context, &signature).is_ok()
+    }
+}
+
+/// Which devices of a roster hold its UMK epoch
+/// ([`DeviceRoster::rotation_status`]): until `pending` is empty the
+/// rotation is "pending on N devices", which go on sealing under the old UMK
+/// until they adopt the roster.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RotationStatus {
+    /// The roster's UMK epoch.
+    pub umk_epoch: u64,
+    /// Devices that hold it: the device that signed the roster, and every
+    /// device with a verified acknowledgement of this epoch or a later one.
+    pub acknowledged: Vec<String>,
+    /// Devices of the roster without one.
+    pub pending: Vec<String>,
 }
 
 /// An invited device's public keys and the vault identity's signature over

@@ -44,6 +44,10 @@ pub const SYNC_STATE_FILE: &str = "sync-state.toml";
 pub const OBJECTS_DIR: &str = "objects";
 /// File name of the device roster (per-device public keys + wrapped UMK).
 pub const DEVICES_FILE: &str = "devices.json";
+/// File name of the newest verified device roster this host has seen from
+/// another device (synced through the relay) and not adopted yet: one at a
+/// later UMK epoch stops sealing under the UMK this host holds.
+pub const SEEN_ROSTER_FILE: &str = "seen-roster.json";
 /// File name recording this host's own device id (so it knows which roster
 /// entry is "self" and which wrapped-UMK to unwrap with the device keypair).
 pub const THIS_DEVICE_FILE: &str = "this-device.json";
@@ -115,6 +119,12 @@ impl VaultPaths {
     /// devices, each with its public keys and the UMK wrapped to it.
     pub fn devices_file(&self) -> PathBuf {
         self.vault_dir().join(DEVICES_FILE)
+    }
+
+    /// The newest verified roster seen and not adopted yet
+    /// (`vault/seen-roster.json`, [`SEEN_ROSTER_FILE`]).
+    pub fn seen_roster_file(&self) -> PathBuf {
+        self.vault_dir().join(SEEN_ROSTER_FILE)
     }
 
     /// Path recording this host's own device id + wrapped device keypair
