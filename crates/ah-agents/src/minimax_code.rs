@@ -67,7 +67,7 @@
 
 use crate::binary_resolver;
 use crate::llm_credentials::MINIMAX_CODE_API_KEY_ROLE;
-use crate::session::import_directory;
+use crate::session::{import_directory, is_credential_path};
 use crate::traits::{
     AgentError, AgentEvent, AgentExecutor, AgentLaunchConfig, AgentResult, AgentVersion,
 };
@@ -864,6 +864,9 @@ impl AgentExecutor for MinimaxCodeAgent {
         let home = home_dir.to_path_buf();
         let archive = home.join(SESSION_ARCHIVE);
         let archive_out = archive.clone();
+        // An export leaves out every file `credential_paths()` names
+        // (how-to-add-support-for-new-agents.md § 5.2).
+        let credentials = self.credential_paths();
         tokio::task::spawn_blocking(move || -> AgentResult<()> {
             let root = home.join(MINIMAX_ROOT);
             if !root.is_dir() {
@@ -893,10 +896,11 @@ impl AgentExecutor for MinimaxCodeAgent {
                 for entry in entries {
                     let path = entry.path();
                     let relative = path.strip_prefix(&root).map_err(|e| fail(&e))?;
-                    if Self::is_export_excluded(relative) {
+                    let name = Path::new(MINIMAX_ROOT).join(relative);
+                    if Self::is_export_excluded(relative) || is_credential_path(&name, &credentials)
+                    {
                         continue;
                     }
-                    let name = Path::new(MINIMAX_ROOT).join(relative);
                     let file_type = entry.file_type().map_err(|e| fail(&e))?;
                     if file_type.is_dir() {
                         builder.append_dir(&name, &path).map_err(|e| fail(&e))?;

@@ -31,7 +31,7 @@ use tracing::{debug, info, warn};
 ///
 /// The comparison is lexical: callers pass an `archived_dir` derived from
 /// `home_dir` (`config_dir(home)`, `state_dir(home)` or `home` itself).
-fn credential_paths_relative_to(
+pub(crate) fn credential_paths_relative_to(
     home_dir: &Path,
     archived_dir: &Path,
     credential_paths: &[PathBuf],
@@ -59,22 +59,41 @@ fn normalize(path: &Path) -> PathBuf {
 
 /// Whether `relative` (an archive path) is a credential path or lies under
 /// one; a credential path may name a directory.
-fn is_credential_path(relative: &Path, credential_paths: &[PathBuf]) -> bool {
+///
+/// Components compare with ASCII case folded, on every platform: on a
+/// case-insensitive filesystem (the macOS and Windows defaults)
+/// `.Credentials.json` is the file `.credentials.json`, and refusing a Linux
+/// entry that differs from a credential path only in case costs nothing.
+pub(crate) fn is_credential_path(relative: &Path, credential_paths: &[PathBuf]) -> bool {
     let relative = normalize(relative);
-    credential_paths.iter().any(|credential| relative.starts_with(credential))
+    let relative: Vec<_> = relative.components().collect();
+    credential_paths.iter().any(|credential| {
+        let credential = normalize(credential);
+        let credential: Vec<_> = credential.components().collect();
+        credential.len() <= relative.len()
+            && credential.iter().zip(&relative).all(|(c, r)| {
+                c.as_os_str()
+                    .as_encoded_bytes()
+                    .eq_ignore_ascii_case(r.as_os_str().as_encoded_bytes())
+            })
+    })
 }
 
-/// Appends `source_dir` to `tar` under `.`, leaving out every path in
-/// `excluded` (relative to `source_dir`) and, for a directory, all it holds.
+/// Appends `source_dir` to `tar` under `archive_root`, leaving out every
+/// path in `excluded` (relative to `source_dir`) and, for a directory, all
+/// it holds.
 ///
-/// It walks the tree the way `tar::Builder::append_dir_all` does with the
-/// builder's default `follow_symlinks(true)`: a symlink is archived as what
-/// it points to, and a symlink to a directory is descended into. That
-/// helper has no filter, so the walk is spelled out here.
-fn append_dir_excluding<W: Write>(
+/// It walks the tree the way `tar::Builder::append_dir_all` does; that
+/// helper has no filter, so the walk is spelled out here. `follow_symlinks`
+/// must match the builder's setting: with `true` (the builder's default) a
+/// symlink is archived as what it points to and a symlink to a directory is
+/// descended into; with `false` a symlink is archived as a link.
+pub(crate) fn append_dir_excluding<W: Write>(
     tar: &mut Builder<W>,
     source_dir: &Path,
+    archive_root: &Path,
     excluded: &[PathBuf],
+    follow_symlinks: bool,
 ) -> std::io::Result<()> {
     let mut stack = vec![source_dir.to_path_buf()];
     while let Some(path) = stack.pop() {
@@ -86,8 +105,13 @@ fn append_dir_excluding<W: Write>(
             );
             continue;
         }
-        let name = Path::new(".").join(relative);
-        if path.is_dir() {
+        let name = archive_root.join(relative);
+        let is_dir = if path == source_dir || follow_symlinks {
+            path.is_dir()
+        } else {
+            std::fs::symlink_metadata(&path)?.is_dir()
+        };
+        if is_dir {
             for entry in std::fs::read_dir(&path)? {
                 stack.push(entry?.path());
             }
@@ -141,9 +165,9 @@ pub async fn export_directory(
         let mut tar = Builder::new(encoder);
 
         // Add all files from source directory except the credential files
-        append_dir_excluding(&mut tar, &source_dir, &excluded).map_err(|e| {
-            AgentError::SessionExportFailed(format!("Failed to add files to archive: {}", e))
-        })?;
+        append_dir_excluding(&mut tar, &source_dir, Path::new("."), &excluded, true).map_err(
+            |e| AgentError::SessionExportFailed(format!("Failed to add files to archive: {}", e)),
+        )?;
 
         tar.finish().map_err(|e| {
             AgentError::SessionExportFailed(format!("Failed to finalize archive: {}", e))
@@ -162,8 +186,8 @@ pub async fn export_directory(
 /// The destination directory will be created if it doesn't exist.
 /// `credential_paths` is the adapter's `credential_paths()` list, relative
 /// to `home_dir`: an archive that holds an entry at one of those paths is
-/// refused before that entry is written, so it cannot replace the session's
-/// credential.
+/// refused, so it cannot replace the session's credential. Every entry is
+/// checked before any is extracted, so a refused archive writes nothing.
 pub async fn import_directory(
     archive_path: &Path,
     dest_dir: &Path,
@@ -192,23 +216,29 @@ pub async fn import_directory(
     let dest_dir = dest_dir.to_path_buf();
 
     tokio::task::spawn_blocking(move || {
-        let file = File::open(&archive_path).map_err(|e| {
-            AgentError::SessionImportFailed(format!("Failed to open archive: {}", e))
-        })?;
+        let open = || -> AgentResult<Archive<GzDecoder<File>>> {
+            let file = File::open(&archive_path).map_err(|e| {
+                AgentError::SessionImportFailed(format!("Failed to open archive: {}", e))
+            })?;
+            Ok(Archive::new(GzDecoder::new(file)))
+        };
 
-        let decoder = GzDecoder::new(file);
-        let mut archive = Archive::new(decoder);
+        // First pass: check every entry before extracting any, so a
+        // refused archive writes nothing to `dest_dir`.
+        let mut archive = open()?;
+        for entry in archive.entries().map_err(|e| {
+            AgentError::SessionImportFailed(format!("Failed to read archive entries: {}", e))
+        })? {
+            let entry = entry.map_err(|e| {
+                AgentError::SessionImportFailed(format!("Failed to read entry: {}", e))
+            })?;
+            check_import_entry(&entry, &refused)?;
+        }
 
-        // Per-entry containment + symlink/hardlink rejection (tar/zip-slip).
-        //
-        // `Archive::unpack` will happily create symlinks pointing
-        // outside `dest_dir`; a follow-up regular-file entry inside the
-        // archive can then write through that symlink and clobber host
-        // files (e.g. `~/.ssh/authorized_keys`). Session archives have
-        // no legitimate need for symlinks or hardlinks, so we reject
-        // those entry types outright and also enforce that every
-        // regular-file path resolves under `dest_dir` with no parent
-        // traversal or absolute prefix.
+        // Second pass: extract. Each entry is checked again, so an archive
+        // file that changed after the first pass is still refused at its
+        // first bad entry.
+        let mut archive = open()?;
         archive.set_overwrite(true);
         archive.set_preserve_permissions(false);
         let entries = archive.entries().map_err(|e| {
@@ -218,63 +248,13 @@ pub async fn import_directory(
             let mut entry = entry.map_err(|e| {
                 AgentError::SessionImportFailed(format!("Failed to read entry: {}", e))
             })?;
-
-            // Reject symlinks/hardlinks before any FS side effect: even
-            // if the link target *looks* safe, link-then-write is the
-            // canonical tar-slip vector.
-            let entry_type = entry.header().entry_type();
-            if matches!(
-                entry_type,
-                EntryType::Symlink | EntryType::Link | EntryType::Fifo | EntryType::Block
-                    | EntryType::Char
-            ) {
-                let raw_path = entry.path().ok();
-                warn!(
-                    "Refusing to extract non-regular tar entry (type={:?}, path={:?})",
-                    entry_type, raw_path
-                );
-                return Err(AgentError::SessionImportFailed(format!(
-                    "archive contains a non-regular entry of type {:?} which is not allowed in session archives",
-                    entry_type
-                )));
-            }
-
-            let raw_path = entry.path().map_err(|e| {
-                AgentError::SessionImportFailed(format!("Failed to read entry path: {}", e))
-            })?;
-            // Forbid absolute paths, drive prefixes, and any `..`
-            // component. `tar`'s own `unpack_in` does some of this but
-            // we are explicit so future crate-level changes can't
-            // silently weaken the contract.
-            for comp in raw_path.components() {
-                match comp {
-                    Component::Normal(_) | Component::CurDir => {}
-                    Component::ParentDir
-                    | Component::RootDir
-                    | Component::Prefix(_) => {
-                        return Err(AgentError::SessionImportFailed(format!(
-                            "archive entry escapes destination: {:?}",
-                            raw_path
-                        )));
-                    }
-                }
-            }
-
-            // Credentials reach a session only through credential copying
-            // (how-to-add-support-for-new-agents.md § 5.2): refuse the
-            // archive before this entry can replace the session's own.
-            if is_credential_path(&raw_path, &refused) {
-                warn!("Refusing session archive entry at credential path {:?}", raw_path);
-                return Err(AgentError::SessionImportFailed(format!(
-                    "archive entry {:?} is at a credential path; session archives must not carry credentials",
-                    raw_path
-                )));
-            }
+            check_import_entry(&entry, &refused)?;
 
             // `unpack_in` performs its own containment check and refuses
             // to follow attacker-planted symlinks already present at the
-            // destination — together with the component check above
-            // this is the belt-and-braces zip-slip defense.
+            // destination — together with the component check in
+            // `check_import_entry` this is the belt-and-braces zip-slip
+            // defense.
             entry.unpack_in(&dest_dir).map_err(|e| {
                 AgentError::SessionImportFailed(format!("Failed to extract entry: {}", e))
             })?;
@@ -285,6 +265,77 @@ pub async fn import_directory(
     })
     .await
     .map_err(|e| AgentError::SessionImportFailed(format!("Task join error: {}", e)))?
+}
+
+/// Refuses an archive entry that a session import must not write.
+///
+/// Per-entry containment + symlink/hardlink rejection (tar/zip-slip).
+///
+/// `Archive::unpack` will happily create symlinks pointing
+/// outside `dest_dir`; a follow-up regular-file entry inside the
+/// archive can then write through that symlink and clobber host
+/// files (e.g. `~/.ssh/authorized_keys`). Session archives have
+/// no legitimate need for symlinks or hardlinks, so we reject
+/// those entry types outright and also enforce that every
+/// regular-file path resolves under `dest_dir` with no parent
+/// traversal or absolute prefix. An entry at one of the `refused`
+/// credential paths (relative to `dest_dir`) is refused too.
+fn check_import_entry<R: std::io::Read>(
+    entry: &tar::Entry<'_, R>,
+    refused: &[PathBuf],
+) -> AgentResult<()> {
+    // Reject symlinks/hardlinks before any FS side effect: even
+    // if the link target *looks* safe, link-then-write is the
+    // canonical tar-slip vector.
+    let entry_type = entry.header().entry_type();
+    if matches!(
+        entry_type,
+        EntryType::Symlink | EntryType::Link | EntryType::Fifo | EntryType::Block | EntryType::Char
+    ) {
+        let raw_path = entry.path().ok();
+        warn!(
+            "Refusing to extract non-regular tar entry (type={:?}, path={:?})",
+            entry_type, raw_path
+        );
+        return Err(AgentError::SessionImportFailed(format!(
+            "archive contains a non-regular entry of type {:?} which is not allowed in session archives",
+            entry_type
+        )));
+    }
+
+    let raw_path = entry.path().map_err(|e| {
+        AgentError::SessionImportFailed(format!("Failed to read entry path: {}", e))
+    })?;
+    // Forbid absolute paths, drive prefixes, and any `..`
+    // component. `tar`'s own `unpack_in` does some of this but
+    // we are explicit so future crate-level changes can't
+    // silently weaken the contract.
+    for comp in raw_path.components() {
+        match comp {
+            Component::Normal(_) | Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(AgentError::SessionImportFailed(format!(
+                    "archive entry escapes destination: {:?}",
+                    raw_path
+                )));
+            }
+        }
+    }
+
+    // Credentials reach a session only through credential copying
+    // (how-to-add-support-for-new-agents.md § 5.2): refuse the
+    // archive before this entry can replace the session's own.
+    if is_credential_path(&raw_path, refused) {
+        warn!(
+            "Refusing session archive entry at credential path {:?}",
+            raw_path
+        );
+        return Err(AgentError::SessionImportFailed(format!(
+            "archive entry {:?} is at a credential path; session archives must not carry credentials",
+            raw_path
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

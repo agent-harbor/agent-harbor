@@ -47,7 +47,7 @@
 //! resume or the MSP host use [`MuseAgent::prepare_launch_mode`].
 
 use crate::binary_resolver;
-use crate::session::import_directory;
+use crate::session::{import_directory, is_credential_path};
 use crate::traits::{
     AgentError, AgentEvent, AgentExecutor, AgentLaunchConfig, AgentResult, AgentVersion,
 };
@@ -997,6 +997,9 @@ impl AgentExecutor for MuseAgent {
         let home = home_dir.to_path_buf();
         let archive = home.join(SESSION_ARCHIVE);
         let archive_out = archive.clone();
+        // An export leaves out every file `credential_paths()` names
+        // (how-to-add-support-for-new-agents.md § 5.2).
+        let credentials = self.credential_paths();
         tokio::task::spawn_blocking(move || -> AgentResult<()> {
             let mut entries = Vec::new();
             for root in [Self::config_root(&home), Self::data_root(&home)] {
@@ -1013,6 +1016,7 @@ impl AgentExecutor for MuseAgent {
                     "No Muse state under {home:?} ({CONFIG_ROOT}, {DATA_ROOT})"
                 )));
             }
+            entries.retain(|(relative, _)| !is_credential_path(relative, &credentials));
             let file = std::fs::File::create(&archive_out).map_err(|e| {
                 AgentError::SessionExportFailed(format!("Failed to create {archive_out:?}: {e}"))
             })?;

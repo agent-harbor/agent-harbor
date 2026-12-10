@@ -63,7 +63,7 @@
 //! tell when the TUI is ready to have it typed.
 
 use crate::binary_resolver;
-use crate::session::import_directory;
+use crate::session::{append_dir_excluding, credential_paths_relative_to, import_directory};
 use crate::traits::{
     AgentError, AgentEvent, AgentExecutor, AgentLaunchConfig, AgentResult, AgentVersion,
 };
@@ -783,6 +783,13 @@ impl AgentExecutor for ZcodeAgent {
         let home = home_dir.to_path_buf();
         let archive = home.join(SESSION_ARCHIVE);
         let archive_out = archive.clone();
+        // An export leaves out every file `credential_paths()` names
+        // (how-to-add-support-for-new-agents.md § 5.2).
+        let excluded = credential_paths_relative_to(
+            home_dir,
+            &home_dir.join(ZCODE_ROOT),
+            &self.credential_paths(),
+        );
         tokio::task::spawn_blocking(move || -> AgentResult<()> {
             let root = home.join(ZCODE_ROOT);
             if !root.is_dir() {
@@ -798,9 +805,10 @@ impl AgentExecutor for ZcodeAgent {
                 flate2::Compression::default(),
             ));
             builder.follow_symlinks(false);
-            builder.append_dir_all(ZCODE_ROOT, &root).map_err(|e| {
-                AgentError::SessionExportFailed(format!("Failed to archive {root:?}: {e}"))
-            })?;
+            append_dir_excluding(&mut builder, &root, Path::new(ZCODE_ROOT), &excluded, false)
+                .map_err(|e| {
+                    AgentError::SessionExportFailed(format!("Failed to archive {root:?}: {e}"))
+                })?;
             builder.into_inner().and_then(|encoder| encoder.finish()).map_err(|e| {
                 AgentError::SessionExportFailed(format!("Failed to finish archive: {e}"))
             })?;
