@@ -1242,6 +1242,23 @@ impl AgentExecutor {
         Ok(agent_args)
     }
 
+    /// A launch command rendered for display: the names of the environment
+    /// variables it is spawned with ([`Self::agent_command_env`]), each as
+    /// `KEY=…` and once, then the shell-escaped argv.
+    ///
+    /// The values are never rendered: they can be credentials, and the line
+    /// is shown in the TUI and sent over the daemon's control plane. The
+    /// result is therefore not meant to be run as is.
+    pub fn launch_command_line(argv: &[String], env: &[(String, String)]) -> String {
+        let mut seen = std::collections::HashSet::new();
+        env.iter()
+            .filter(|(key, _)| seen.insert(key.as_str()))
+            .map(|(key, _)| format!("{}=…", Self::shell_escape(key)))
+            .chain(argv.iter().map(|arg| Self::shell_escape(arg)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
     /// Escape a string for safe use in shell commands
     pub fn shell_escape(s: &str) -> String {
         if s.is_empty() {

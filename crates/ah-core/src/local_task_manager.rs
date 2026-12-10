@@ -3726,11 +3726,13 @@ impl TaskManager for GenericLocalTaskManager {
                     }
                 };
 
-                let command = agent_cmd_args
-                    .iter()
-                    .map(|arg| crate::agent_executor::AgentExecutor::shell_escape(arg))
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                // The task's variables are spawned in the environment, not
+                // on argv; show their names (never their values) so the
+                // displayed command still says what the agent receives.
+                let command = crate::agent_executor::AgentExecutor::launch_command_line(
+                    &agent_cmd_args,
+                    &crate::agent_executor::AgentExecutor::agent_command_env(params),
+                );
 
                 commands.push(TaskLaunchCommand {
                     session_id,
@@ -9115,6 +9117,71 @@ esac
                 .iter()
                 .any(|a| a.contains("sk-task-secret-not-argv") || a.contains("two words")),
             "task environment values must not be on the launch argv; argv={argv:?}"
+        );
+    }
+
+    /// `launch_commands` shows the task's environment variables by name
+    /// (`KEY=…`), never by value: they are spawned in the environment, not on
+    /// argv, and a value can be a credential.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn launch_commands_list_task_env_names_never_values() {
+        use crate::task_manager::StartingPoint;
+        use ah_domain_types::AgentSoftwareBuild;
+
+        let (_ah_home, manager) =
+            isolated_local_task_manager("launch_commands_list_task_env_names_never_values").await;
+
+        let cwd = std::env::current_dir().expect("current_dir");
+        let task_env = vec![
+            ("AH_SHOWN_NAME".to_string(), "value with spaces".to_string()),
+            (
+                "OPENAI_API_KEY".to_string(),
+                "sk-display-secret".to_string(),
+            ),
+            ("AH_SHOWN_NAME".to_string(), "second-value".to_string()),
+        ];
+        let params = crate::task_manager::TaskLaunchParams::builder()
+            .starting_point(StartingPoint::RepositoryBranch {
+                repository: cwd.to_string_lossy().to_string(),
+                branch: "main".to_string(),
+            })
+            .working_copy_mode(crate::WorkingCopyMode::InPlace)
+            .description("launch_commands task env".to_string())
+            .agents(vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Codex,
+                    version: "latest".to_string(),
+                },
+                model: "gpt-test".to_string(),
+                count: 1,
+                settings: std::collections::HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+                tier: None,
+            }])
+            .agent_type(AgentSoftware::Codex)
+            .task_id("launch-commands-task-env".to_string())
+            .environment_variables(task_env.clone())
+            .build()
+            .expect("build params");
+
+        let commands = manager.launch_commands(&params);
+        assert_eq!(commands.len(), 1, "one session, one command: {commands:?}");
+        let command = &commands[0].command;
+        assert!(
+            command.starts_with("AH_SHOWN_NAME=… OPENAI_API_KEY=… "),
+            "each task variable name is shown once, before the argv: {command}"
+        );
+        for (_, value) in &task_env {
+            assert!(
+                !command.contains(value.as_str()),
+                "a task variable's value must not be shown: {command}"
+            );
+        }
+        assert!(
+            !command.contains("--agent-flags"),
+            "the command must not carry --agent-flags: {command}"
         );
     }
 
