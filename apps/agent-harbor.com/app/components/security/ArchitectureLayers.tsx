@@ -48,8 +48,8 @@ export const linuxLayers: Layer[] = [
   {
     id: 'network',
     name: 'Network',
-    what: 'No egress until you allow it.',
-    how: 'Loopback only by default. Allowed egress goes through a user-mode uplink that cannot reach the host’s own loopback services; an allowlist is enforced by a filtering DNS resolver and firewall rules inside the sandbox, and the egress broker opens approved hosts one at a time.',
+    what: 'No general egress until you allow it.',
+    how: 'By default the sandbox reaches only the agent’s own model endpoint and Agent Harbor’s authenticated session service; nothing else on the host’s loopback is opened. Allowed egress goes through a user-mode uplink; an allowlist is enforced by a filtering DNS resolver and firewall rules inside the sandbox, and the egress broker opens approved hosts one at a time.',
   },
 ];
 
@@ -64,7 +64,7 @@ export const platforms: Platform[] = [
   {
     id: 'linux',
     name: 'Linux',
-    how: 'The native engine above: namespaces, mount sealing, seccomp and cgroups v2, with no external sandbox binary and no setuid helper.',
+    how: 'The native engine above: namespaces, mount sealing and cgroups v2, with a seccomp filter on delegated sessions, and no external sandbox binary.',
   },
   {
     id: 'macos',
@@ -74,7 +74,7 @@ export const platforms: Platform[] = [
   {
     id: 'windows',
     name: 'Windows',
-    how: 'AppContainer isolation, Job Objects for process, memory and CPU limits, and AgentHarborFS branches through WinFsp.',
+    how: 'Detours hooks that confine the session’s file access by default, AppContainer isolation as an opt-in hardened mode, Job Objects for process, memory and CPU limits, and AgentHarborFS branches through WinFsp.',
   },
 ];
 

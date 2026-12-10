@@ -17,7 +17,7 @@ import { installDocsUrl, sandboxingDocsUrl } from '../../lib/constants';
 export const metadata: Metadata = {
   title: 'Secure Autonomy for AI Agents — Agent Harbor',
   description:
-    'A solution brief: how Agent Harbor lets coding agents work unattended inside an operating-system sandbox, with copy-on-write workspaces, resource limits, hidden credentials and network access you approve.',
+    'A solution brief: how Agent Harbor lets coding agents work unattended inside a sandbox, with copy-on-write workspaces, resource limits, hidden credentials and network access you approve.',
 };
 
 function Section({ id, title, children }: { id: string; title: string; children: ReactNode }) {
@@ -39,7 +39,8 @@ const threats: { threat: string; answer: string }[] = [
   },
   {
     threat: 'It sends your code or secrets somewhere',
-    answer: 'No egress by default; with an allowlist, only the hosts you named resolve and route.',
+    answer:
+      'No general egress by default, only the model endpoint; on Linux, an allowlist lets only the hosts you named resolve and route.',
   },
   {
     threat: 'A hallucinated command deletes or rewrites files',
@@ -63,7 +64,7 @@ const threats: { threat: string; answer: string }[] = [
 const availability: { item: string; availability: Availability }[] = [
   { item: 'Native sandbox on Linux, macOS and Windows', availability: 'shipped' },
   {
-    item: 'Copy-on-write workspaces: AgentHarborFS, ZFS, Btrfs, Git fallback',
+    item: 'Copy-on-write workspaces: AgentHarborFS, ZFS, Btrfs',
     availability: 'shipped',
   },
   {
@@ -71,9 +72,12 @@ const availability: { item: string; availability: Availability }[] = [
     availability: 'shipped',
   },
   { item: 'Hidden credential directories', availability: 'shipped' },
-  { item: 'Network off by default; host-name allowlist', availability: 'shipped' },
-  { item: 'Runtime approval of network domains (egress broker)', availability: 'shipped' },
-  { item: 'Rootless containers inside the sandbox', availability: 'shipped' },
+  { item: 'No general egress by default; host-name allowlist, on Linux', availability: 'shipped' },
+  {
+    item: 'Runtime approval of network domains (egress broker), on Linux',
+    availability: 'shipped',
+  },
+  { item: 'Rootless containers inside the sandbox, on Linux', availability: 'shipped' },
   { item: 'Approval of individual file accesses while the agent waits', availability: 'planned' },
 ];
 
@@ -93,8 +97,8 @@ export default function SecureAutonomyPage() {
           </h1>
           <p className="mt-6 text-xl text-on-surface-variant leading-relaxed">
             Coding agents now write code, run shell commands, install packages and start services on
-            their own. Agent Harbor lets them do that unattended, inside a boundary drawn by the
-            operating system instead of by the agent’s good behaviour.
+            their own. Agent Harbor lets them do that unattended, inside a boundary drawn around the
+            agent instead of by its good behaviour.
           </p>
 
           <Section id="problem" title="The dilemma">
@@ -107,8 +111,8 @@ export default function SecureAutonomyPage() {
             <p>
               Wrap the agent in a general-purpose sandbox instead, and development breaks in other
               ways. A namespace wrapper has no resource limits and no snapshots; a container needs
-              its own toolchain image and gives no way to roll a workspace back; both make network
-              access all or nothing, so it usually ends up wide open.
+              its own toolchain image and snapshots whole containers, not workspaces. Neither
+              approves network access host by host, so it usually ends up wide open.
             </p>
           </Section>
 
@@ -133,9 +137,9 @@ export default function SecureAutonomyPage() {
               </li>
               <li>
                 <strong className="text-on-surface">Access you grant.</strong> Credentials are
-                hidden and the network is off. Allow egress, list the hosts an agent may reach, or
-                let it request a domain with {code('--allow-dynamic-domains')} and approve each
-                request as it comes.
+                hidden, and the agent reaches its own model endpoint and nothing else. Allow egress,
+                or, on Linux, list the hosts an agent may reach or let it request a domain with{' '}
+                {code('--allow-dynamic-domains')} and approve each request as it comes.
               </li>
             </ul>
             <p>
@@ -216,14 +220,14 @@ export default function SecureAutonomyPage() {
               run unattended without a standing exception to the security policy.
             </p>
             <p>
-              <strong className="text-on-surface">Platform teams</strong> get one sandbox and one
-              set of flags across Linux, macOS and Windows, with limits and network policy that can
-              be set once in a profile.
+              <strong className="text-on-surface">Platform teams</strong> get one set of sandbox
+              flags and profiles across Linux, macOS and Windows, with limits set once in a profile,
+              and on Linux network allowlists too.
             </p>
             <p>
-              <strong className="text-on-surface">Security teams</strong> get a boundary enforced by
-              the kernel, credentials that never enter it, and a written statement of what it does
-              not stop.
+              <strong className="text-on-surface">Security teams</strong> get a boundary that does
+              not depend on the agent’s cooperation (on Linux, the kernel enforces it), credentials
+              that never enter it, and a written statement of what it does not stop.
             </p>
           </Section>
 

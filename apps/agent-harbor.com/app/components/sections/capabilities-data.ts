@@ -18,7 +18,7 @@ export const capabilities: Capability[] = [
     label: 'A sandbox built for coding agents',
     title: 'Isolated Execution',
     description:
-      'Run every agent in a kernel-enforced sandbox, and give it a copy-on-write branch of your repository instead of your checkout. A branch shares every unchanged file with your checkout, so it starts without a copy and keeps your warm build caches.',
+      'Run every agent in a sandbox, and give it a copy-on-write branch of your repository instead of your checkout. A branch shares every unchanged file with your checkout, so it starts without a copy and keeps your warm build caches.',
     checks: [
       'Copy-on-Write Workspaces',
       'Hidden Credentials',

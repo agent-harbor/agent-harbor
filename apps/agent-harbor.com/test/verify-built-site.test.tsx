@@ -97,3 +97,8 @@ test('an export directory that does not exist is an error, not a pass', () => {
     /next build/,
   );
 });
+
+test('an export with no pages is an error, not a pass', () => {
+  const out = exportTree({ 'logo.png': 'png' });
+  assert.throws(() => verifyBuiltSite(out), /no exported pages/);
+});

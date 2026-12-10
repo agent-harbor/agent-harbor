@@ -62,7 +62,19 @@ function Cell({ cell, ours }: { cell: ComparisonCell; ours: boolean }) {
         <SupportMark support={cell.support} />
         <div className="flex flex-col items-start gap-1.5">
           <span>{withCode(cell.text)}</span>
-          {cell.availability ? <AvailabilityBadge availability={cell.availability} /> : null}
+          {cell.availability || cell.platforms ? (
+            <span className="flex flex-wrap gap-1.5">
+              {cell.availability ? <AvailabilityBadge availability={cell.availability} /> : null}
+              {cell.platforms === 'linux' ? (
+                <span
+                  data-platforms="linux"
+                  className="inline-block shrink-0 border border-outline px-1.5 py-0.5 font-label text-[10px] font-bold uppercase tracking-widest text-on-surface-variant"
+                >
+                  Linux only
+                </span>
+              ) : null}
+            </span>
+          ) : null}
         </div>
       </div>
     </td>

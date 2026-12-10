@@ -40,7 +40,7 @@ export const pillars: Pillar[] = [
         text: (
           <>
             Branches come from AgentHarborFS on Linux, macOS and Windows, or from ZFS and Btrfs
-            snapshots on Linux, with a Git-based fallback everywhere else.
+            snapshots on Linux.
           </>
         ),
       },
@@ -51,6 +51,10 @@ export const pillars: Pillar[] = [
       {
         availability: 'shipped',
         text: 'The branch appears at the repository’s own path, so absolute paths and incremental builds keep working.',
+      },
+      {
+        availability: 'shipped',
+        text: 'Where no copy-on-write provider is available, a Git worktree gives the session a checkout of its own instead.',
       },
       {
         availability: 'shipped',
@@ -78,8 +82,8 @@ export const pillars: Pillar[] = [
         availability: 'shipped',
         text: (
           <>
-            With {code('--allow-dynamic-domains')}, an agent asks for a network domain when it needs
-            one; the request waits for your approval, and only that host opens.
+            On Linux, with {code('--allow-dynamic-domains')}, an agent asks for a network domain
+            when it needs one; the request waits for your approval, and only that host opens.
           </>
         ),
       },
@@ -116,7 +120,7 @@ export const pillars: Pillar[] = [
       },
       {
         availability: 'shipped',
-        text: 'Defaults scale with the machine: 80% of its memory and 256 processes per CPU, with a fair share of CPU between sessions.',
+        text: 'Defaults scale with the machine: 80% of its memory and 256 processes per CPU (at least 1024), with a fair share of CPU between sessions.',
       },
       {
         availability: 'shipped',

@@ -41,6 +41,8 @@ export interface ComparisonCell {
   text: string;
   /** Set on Agent Harbor cells only. */
   availability?: Availability;
+  /** Set on an Agent Harbor cell that holds on Linux only. */
+  platforms?: 'linux';
 }
 
 export interface ComparisonRow {
@@ -90,7 +92,10 @@ export const comparisonRows: ComparisonRow[] = [
     capability: 'A throwaway copy-on-write workspace per session',
     cells: {
       host: { support: 'no', text: 'Works directly in your checkout.' },
-      bubblewrap: { support: 'no', text: 'Bind mounts only: writes reach the host.' },
+      bubblewrap: {
+        support: 'partial',
+        text: '`--tmpfs` and `--overlay` can catch writes, but leave no branch to keep or resume.',
+      },
       docker: {
         support: 'partial',
         text: 'Image layers are copy-on-write; a bind-mounted workspace is not.',
@@ -107,7 +112,10 @@ export const comparisonRows: ComparisonRow[] = [
     highlight: 'snapshots',
     capability: 'Snapshot the workspace and branch from a snapshot',
     cells: {
-      host: { support: 'partial', text: '`git stash` and `git reset` cover tracked files only.' },
+      host: {
+        support: 'partial',
+        text: 'Git restores committed work; there is no snapshot of the workspace.',
+      },
       bubblewrap: { support: 'no', text: 'No snapshot support.' },
       docker: {
         support: 'partial',
@@ -146,7 +154,7 @@ export const comparisonRows: ComparisonRow[] = [
       bubblewrap: { support: 'no', text: 'Policy is fixed at launch.' },
       docker: { support: 'no', text: 'Mounts are fixed at container start.' },
       'agent-harbor': {
-        support: 'partial',
+        support: 'no',
         availability: 'planned',
         text: 'Planned: the sandbox pauses the call, you approve, and the call completes with no restart.',
       },
@@ -163,6 +171,7 @@ export const comparisonRows: ComparisonRow[] = [
       'agent-harbor': {
         support: 'yes',
         availability: 'shipped',
+        platforms: 'linux',
         text: 'The egress broker: the agent asks, you approve, and only that host opens.',
       },
     },
@@ -201,7 +210,7 @@ export const comparisonRows: ComparisonRow[] = [
       'agent-harbor': {
         support: 'yes',
         availability: 'shipped',
-        text: '`pids.max` on every sandbox: 256 per CPU unless you set `--pids-max`.',
+        text: '`pids.max` on every sandbox: 256 per CPU, at least 1024, unless you set `--pids-max`.',
       },
     },
   },
@@ -240,7 +249,7 @@ export const comparisonRows: ComparisonRow[] = [
   {
     id: 'network-default',
     highlight: 'isolation',
-    capability: 'No network unless you allow it',
+    capability: 'No general network access unless you allow it',
     cells: {
       host: { support: 'no', text: 'Full network, LAN and cloud metadata included.' },
       bubblewrap: {
@@ -251,7 +260,7 @@ export const comparisonRows: ComparisonRow[] = [
       'agent-harbor': {
         support: 'yes',
         availability: 'shipped',
-        text: 'Loopback only by default; egress is an explicit opt-in.',
+        text: 'Only the agent’s own model endpoint by default; other egress is an explicit opt-in.',
       },
     },
   },
@@ -266,6 +275,7 @@ export const comparisonRows: ComparisonRow[] = [
       'agent-harbor': {
         support: 'yes',
         availability: 'shipped',
+        platforms: 'linux',
         text: 'A filtering DNS resolver inside the sandbox admits only the hosts you list.',
       },
     },
@@ -281,7 +291,8 @@ export const comparisonRows: ComparisonRow[] = [
       'agent-harbor': {
         support: 'yes',
         availability: 'shipped',
-        text: 'PID, network, mount, IPC and UTS namespaces on every Linux sandbox.',
+        platforms: 'linux',
+        text: 'PID, network, mount, IPC and UTS namespaces on every sandbox.',
       },
     },
   },
@@ -299,25 +310,8 @@ export const comparisonRows: ComparisonRow[] = [
       'agent-harbor': {
         support: 'yes',
         availability: 'shipped',
+        platforms: 'linux',
         text: 'Rootless Podman through `/dev/fuse`; the host’s Docker socket is never exposed.',
-      },
-    },
-  },
-  {
-    id: 'no-privileged-daemon',
-    highlight: 'isolation',
-    capability: 'No root daemon or setuid helper',
-    cells: {
-      host: { support: 'yes', text: 'Nothing runs between you and the agent.' },
-      bubblewrap: {
-        support: 'partial',
-        text: 'Installed setuid where user namespaces are restricted.',
-      },
-      docker: { support: 'no', text: 'A root daemon, unless you set up rootless mode.' },
-      'agent-harbor': {
-        support: 'yes',
-        availability: 'shipped',
-        text: 'Unprivileged user namespaces; no external sandbox binary.',
       },
     },
   },
@@ -328,11 +322,14 @@ export const comparisonRows: ComparisonRow[] = [
     cells: {
       host: { support: 'yes', text: 'Whatever you run on.' },
       bubblewrap: { support: 'no', text: 'Linux only.' },
-      docker: { support: 'partial', text: 'A Linux VM on macOS and Windows.' },
+      docker: {
+        support: 'partial',
+        text: 'A Linux VM on macOS; Linux or Windows containers on Windows.',
+      },
       'agent-harbor': {
         support: 'yes',
         availability: 'shipped',
-        text: 'Namespaces on Linux, Seatbelt on macOS, AppContainer and Job Objects on Windows.',
+        text: 'Namespaces on Linux, Seatbelt on macOS, Detours hooks and Job Objects on Windows. Network allowlists are Linux only.',
       },
     },
   },

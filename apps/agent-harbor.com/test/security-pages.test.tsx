@@ -126,7 +126,9 @@ test('interactive file-access approval is presented as planned, not shipped', ()
   assert.ok(row, 'the matrix has a file-access approval row');
   assert.equal(row.highlight, 'gating');
   assert.equal(row.cells['agent-harbor'].availability, 'planned');
-  assert.notEqual(row.cells['agent-harbor'].support, 'yes');
+  // Not shipped means not supported today: a No mark plus the Planned label,
+  // never a Partly that a screen reader would announce as partial support.
+  assert.equal(row.cells['agent-harbor'].support, 'no');
 
   const domains = comparisonRows.find(r => r.id === 'domain-approval');
   assert.ok(domains, 'the matrix has a runtime domain approval row');
@@ -254,6 +256,8 @@ test('the forbidden-phrase lists catch what they are meant to catch', () => {
     'run `ah agent start --sandbox-type local`',
     'our Bubblewrap-based sandbox',
     'Secure-Dynamic Mode',
+    'register the access point',
+    'an enrolled agent',
   ]) {
     assert.ok(findForbiddenPhrases(sample).length > 0, sample);
   }
@@ -264,6 +268,9 @@ test('the forbidden-phrase lists catch what they are meant to catch', () => {
     'snapshots in < 10 ms',
     'microsecond copy-on-write workspaces',
     'the host is completely protected',
+    'no publicly known escapes',
+    'boot-up 10x faster',
+    '>100x less disk usage',
   ]) {
     assert.ok(findForbiddenPhrases(sample).length > 0, sample);
   }
@@ -294,10 +301,17 @@ test('public pages never point at internal specs, plans or repositories', () => 
   for (const [name, markup] of [
     ['landing', landing()],
     ['brief', brief()],
+    ['home', renderToStaticMarkup(<HomePage />)],
+    ['support', renderToStaticMarkup(<SupportPage />)],
+    ['llms.txt', readFileSync(new URL('llms.txt', publicDir), 'utf8')],
+    ['llms-full.txt', readFileSync(new URL('llms-full.txt', publicDir), 'utf8')],
   ] as const) {
     const log = logged(`internal-${name}`, markup);
     assert.doesNotMatch(markup, /specs\//, log);
-    assert.doesNotMatch(markup, /milestones/i, log);
+    // "milestones" alone is product vocabulary (`ah plan` writes milestone
+    // files, and the home page lists them among a session's artifacts); a
+    // path into a milestones directory is a pointer at the internal plans.
+    assert.doesNotMatch(markup, /\bmilestones\//i, log);
     assert.doesNotMatch(markup, /\.milestones\.org|\.status\.md/, log);
     assert.doesNotMatch(
       markup,
@@ -399,4 +413,73 @@ test('the navbar marks the page it is on as current', () => {
   assert.doesNotMatch(security, /<a href="\/"[^>]*aria-current/);
   assert.match(landing(), /<a href="\/security"[^>]*aria-current="page"/);
   assert.match(brief(), /<a href="\/security"[^>]*aria-current="page"/);
+});
+
+/**
+ * The macOS and Windows launch paths refuse an egress allowlist and brokered
+ * egress, and rootless Podman inside the sandbox is a Linux feature: a cell
+ * that describes one of them must say it is Linux only, in the data and on
+ * the rendered matrix.
+ */
+test('Linux-only capabilities are labelled Linux only', () => {
+  const linuxOnly = [
+    'domain-approval',
+    'egress-allowlist',
+    'nested-containers',
+    'process-isolation',
+  ];
+  for (const id of linuxOnly) {
+    const row = comparisonRows.find(r => r.id === id);
+    assert.ok(row, id);
+    assert.equal(row.cells['agent-harbor'].platforms, 'linux', id);
+  }
+  const matrix = renderToStaticMarkup(<ComparisonMatrix />);
+  for (const id of linuxOnly) {
+    const rowMarkup =
+      matrix.match(new RegExp(`<tr[^>]*data-row="${id}"[\\s\\S]*?</tr>`))?.[0] ?? '';
+    assert.match(rowMarkup, /data-platforms="linux"[^>]*>Linux only</, id);
+  }
+  // The pillar and the brief qualify the egress broker the same way.
+  const pillars = renderToStaticMarkup(<SecurityPillars />);
+  assert.match(pillars, /On Linux, with <code[^>]*>--allow-dynamic-domains<\/code>/);
+  assert.match(brief(), /Runtime approval of network domains \(egress broker\), on Linux/);
+});
+
+/**
+ * Claims the review of this page found unbacked on this base, pinned so they
+ * do not come back: copy-on-write branches need the privileged snapshots
+ * daemon on Linux and macOS, so the page cannot promise "no root daemon"; the
+ * Git fallback is a worktree, not a copy-on-write branch; Windows isolates
+ * with user-mode hooks by default (AppContainer is opt-in), so not every
+ * sandbox is kernel-enforced; and an agent always reaches its own model
+ * endpoint, so the network is never simply "off".
+ */
+test('the pages make none of the claims found unbacked in review', () => {
+  assert.equal(
+    comparisonRows.find(r => r.id === 'no-privileged-daemon'),
+    undefined,
+  );
+  const pages = [landing(), brief(), renderToStaticMarkup(<HomePage />)].join('\n');
+  const log = logged('review-claims', pages);
+  for (const pattern of [
+    /nothing to install as root/i,
+    /no setuid helper/i,
+    /kernel-enforced sandbox/i,
+    /enforced by the kernel/i,
+    /Network off\b/,
+    /Loopback only by default/i,
+    /no egress by default/i,
+    /Git fallback(?:[^<]{0,40})copies nothing/i,
+    /Copy-on-write workspaces: [^<]*Git/i,
+    /all or nothing, so/i,
+  ]) {
+    assert.doesNotMatch(pages, pattern, `${pattern}; see ${log}`);
+  }
+  // The model endpoint is named wherever the default network is described.
+  assert.match(landing(), /model endpoint/);
+  assert.match(brief(), /model endpoint/);
+  // Windows: the default mode, and AppContainer as the opt-in.
+  const arch = renderToStaticMarkup(<ArchitectureLayers />);
+  assert.match(arch, /Detours/);
+  assert.match(arch, /AppContainer[^<]*opt-in|opt-in[^<]*AppContainer/);
 });

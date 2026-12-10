@@ -72,8 +72,14 @@ export function verifyBuiltSite(outDir: string): Problem[] {
   if (!existsSync(outDir) || !statSync(outDir).isDirectory()) {
     throw new Error(`no static export at ${outDir}: run \`next build\` (yarn build) first`);
   }
+  const files = htmlFiles(outDir);
+  // An export with no pages has nothing to check; passing it would hide a
+  // build that wrote its pages somewhere else.
+  if (files.length === 0) {
+    throw new Error(`no exported pages under ${outDir}: run \`next build\` (yarn build) first`);
+  }
   const problems: Problem[] = [];
-  for (const file of htmlFiles(outDir)) {
+  for (const file of files) {
     const page = relative(outDir, file).split(sep).join('/');
     const html = readFileSync(file, 'utf8');
     // Links are read from the markup without scripts, so the React Server

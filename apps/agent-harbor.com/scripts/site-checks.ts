@@ -54,6 +54,10 @@ export const unbackedClaims: ForbiddenPhrase[] = [
     pattern: /(?:<|&lt;|under|less than)\s*10\s*(?:ms|milliseconds)\b/i,
     reason: 'no benchmark records this timing',
   },
+  {
+    pattern: /(?:&gt;|>)?\s*\b\d+\s*x\s+(?:faster|less|smaller|cheaper)\b/i,
+    reason: 'no benchmark records this ratio',
+  },
   { pattern: /\bno publicly known (?:sandbox )?escapes?\b/i, reason: 'a goal, not a result' },
 ];
 
