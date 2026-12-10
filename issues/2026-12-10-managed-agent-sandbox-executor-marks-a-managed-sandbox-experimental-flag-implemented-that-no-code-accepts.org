@@ -1,0 +1,49 @@
+#+TITLE: Managed-Agent-Sandbox-Executor.md marks a =managed-sandbox= experimental flag implemented that no code accepts, and its Implementation section points at unrelated code
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
+  :area: =specs/Managed-Agent-Sandbox-Executor.md= (§"Implementation Status", §"Implementation"); =crates/ah-domain-types/src/experimental_features.rs=
+  :severity: low
+  :spec_refs: specs/Managed-Agent-Sandbox-Executor.md:17@18049258 specs/Managed-Agent-Sandbox-Executor.md:884@18049258
+  :code_refs: crates/ah-domain-types/src/experimental_features.rs:18@18049258
+  :END:
+
+* Observed
+
+  =ExperimentalFeature= has four variants (=Gemini=, =Copilot=,
+  =CursorCli=, =Goose=), and its =FromStr= accepts only those names.
+  =--experimental-features managed-sandbox= is therefore rejected as
+  unknown. =rg -i 'managed.?sandbox' crates= finds no code for this
+  executor class at all: no =ah-managed-sandbox= crate, no
+  =sandbox-attach= handler, no =inject-into-parent= command.
+
+  The spec's closing §"Implementation" lists
+  =crates/ah-executor-features= ("Feature gating and experimental
+  enrollment support for managed sandbox executors") and
+  =crates/ah-cli/src/sandbox.rs= ("Experimental managed sandbox flags
+  and injection hooks"). Neither file contains anything about managed
+  sandboxes. Their only "managed" hits concern Git snapshots and
+  externally managed PTYs.
+
+* Expected
+
+  [[file:../specs/Managed-Agent-Sandbox-Executor.md][Managed-Agent-Sandbox-Executor.md]] §"Implementation Status":
+  "Experimental CLI flag: =✓= (=--experimental-features managed-sandbox=)".
+  The rest of the spec is correctly marked =☐= (Discovery PoC pending)
+  and is not part of this issue.
+
+* Evidence
+
+  =ExperimentalFeature= in =crates/ah-domain-types/src/experimental_features.rs=
+  at 18049258, and =rg -n -i managed crates/ah-executor-features crates/ah-cli/src/sandbox.rs=.
+
+  Test idea: =ah agent start --experimental-features managed-sandbox …=
+  fails to parse the feature list.
+
+* Suggested direction
+
+  Mark the flag =☐= and point §"Implementation" at the planned
+  §8 paths, or add the feature variant if the gate is wanted ahead of
+  the executor.
