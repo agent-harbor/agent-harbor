@@ -20,7 +20,6 @@ use std::{
     time::Duration,
 };
 use tokio::fs;
-use tokio::io::AsyncWriteExt as _;
 use tokio::process::{Child, Command};
 use tracing::{debug, error, info, warn};
 
@@ -213,43 +212,15 @@ fn codex_no_daemon_probe_cache()
     CACHE.get_or_init(Default::default)
 }
 
-async fn write_prompt_stdin_file(home_dir: &Path, prompt: &str) -> AgentResult<PathBuf> {
-    let prompt_dir = home_dir.join(".codex").join("agent-harbor-prompts");
-    tokio::fs::create_dir_all(&prompt_dir).await.map_err(|e| {
-        AgentError::ConfigCreationFailed(format!(
-            "Failed to create Codex prompt directory {:?}: {}",
-            prompt_dir, e
-        ))
-    })?;
-
-    let prompt_file = prompt_dir.join(format!("{}.prompt", uuid::Uuid::new_v4()));
-    let mut options = tokio::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        options.mode(0o600);
-    }
-
-    let mut file = options.open(&prompt_file).await.map_err(|e| {
-        AgentError::ConfigCreationFailed(format!(
-            "Failed to create Codex prompt file {:?}: {}",
-            prompt_file, e
-        ))
-    })?;
-    file.write_all(prompt.as_bytes()).await.map_err(|e| {
-        AgentError::ConfigCreationFailed(format!(
-            "Failed to write Codex prompt file {:?}: {}",
-            prompt_file, e
-        ))
-    })?;
-    file.flush().await.map_err(|e| {
-        AgentError::ConfigCreationFailed(format!(
-            "Failed to flush Codex prompt file {:?}: {}",
-            prompt_file, e
-        ))
-    })?;
-
-    Ok(prompt_file)
+/// Write `prompt` to a new prompt file below `<home>/.codex/agent-harbor-prompts`
+/// ([`crate::prompt_stdin::write_prompt_file`]); `managed_home` is
+/// [`AgentLaunchConfig::uses_isolated_home`].
+async fn write_prompt_stdin_file(
+    home_dir: &Path,
+    prompt: &str,
+    managed_home: bool,
+) -> AgentResult<PathBuf> {
+    crate::prompt_stdin::write_prompt_file(home_dir, CODEX_DIR, "Codex", prompt, managed_home).await
 }
 
 fn wrap_command_with_prompt_stdin(original: Command, prompt_file: &Path) -> Command {
@@ -2738,7 +2709,14 @@ impl AgentExecutor for CodexAgent {
         if let Some(prompt) = &config.prompt {
             if !prompt.is_empty() {
                 if needs_exec {
-                    prompt_file = Some(write_prompt_stdin_file(&config.home_dir, prompt).await?);
+                    prompt_file = Some(
+                        write_prompt_stdin_file(
+                            &config.home_dir,
+                            prompt,
+                            config.uses_isolated_home(),
+                        )
+                        .await?,
+                    );
                     cmd.arg("-");
                 } else {
                     if prompt.starts_with('-') {
@@ -5313,7 +5291,7 @@ Options:
         let temp_home = TempDir::new().unwrap();
         let temp_work = TempDir::new().unwrap();
         let prompt = "sensitive codex review context\n";
-        let prompt_file = write_prompt_stdin_file(temp_home.path(), prompt).await.unwrap();
+        let prompt_file = write_prompt_stdin_file(temp_home.path(), prompt, true).await.unwrap();
         let captured_prompt = temp_work.path().join("captured-prompt.txt");
 
         let mut original = Command::new("sh");
@@ -5354,7 +5332,7 @@ Options:
 
         let temp_home = TempDir::new().unwrap();
         let prompt = "sensitive codex review context\n";
-        let prompt_file = write_prompt_stdin_file(temp_home.path(), prompt).await.unwrap();
+        let prompt_file = write_prompt_stdin_file(temp_home.path(), prompt, true).await.unwrap();
 
         let wrapped = wrap_command_with_prompt_stdin(Command::new("codex"), &prompt_file);
 
@@ -7108,6 +7086,60 @@ exit 17
             command_env_path(&cmd, variable),
             Some(PathBuf::from(HEADER_VALUE)),
             "the variable the override names carries the header value"
+        );
+    }
+
+    /// A `codex exec` launch feeds its prompt to Codex from a file it creates under
+    /// `~/.codex/agent-harbor-prompts`. That directory was made with
+    /// `create_dir_all`, which follows a symbolic link: in an Agent
+    /// Harbor-managed home, which the agent's sessions share and the agent
+    /// writes, a link an earlier session left at `agent-harbor-prompts` had
+    /// the launcher, running outside the agent's sandbox with the operator's
+    /// rights, create the prompt file (the task's text) in whatever directory
+    /// the link names. The launch is refused, and nothing is created behind
+    /// the link.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn codex_never_writes_a_prompt_file_through_a_link_planted_in_a_managed_home() {
+        let root = tempfile::TempDir::new().unwrap();
+        let work = tempfile::TempDir::new().unwrap();
+        let home = root.path().join("home");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, home.join(".codex/agent-harbor-prompts")).unwrap();
+
+        let config = AgentLaunchConfig::new(&home)
+            .working_dir(work.path())
+            .api_server("http://127.0.0.1:52795/v1")
+            .api_key("test-key")
+            .copy_credentials(false)
+            .unrestricted(false)
+            .interactive(false)
+            .prompt("Run the review.");
+        assert!(
+            config.uses_isolated_home(),
+            "the temp home must stand for a managed home"
+        );
+        let result = CodexAgent {
+            binary_path: "true".to_string(),
+        }
+        .prepare_launch(config)
+        .await;
+
+        let behind: Vec<_> = std::fs::read_dir(&outside)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(
+            behind.is_empty(),
+            "the launch created {behind:?} behind the link planted at ~/.codex/agent-harbor-prompts"
+        );
+        let error = result.expect_err("a launch through a planted link must be refused");
+        assert!(
+            error.to_string().contains("symbolic link"),
+            "the refusal must name the link: {error}"
         );
     }
 }

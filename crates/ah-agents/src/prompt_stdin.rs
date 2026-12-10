@@ -28,9 +28,12 @@
 //! The proxy launches its child with `Stdio::inherit()` for stdin, so the
 //! redirect reaches the agent through the wrapper.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
 use tracing::warn;
+
+use crate::traits::{AgentError, AgentResult};
 
 /// Environment variable recording the file an agent's prompt is fed from on
 /// stdin. Set by [`apply_prompt_stdin_redirect`]; consumed by
@@ -182,6 +185,84 @@ pub fn wrap_command_with_prompt_stdin_shell(
         .arg(program)
         .args(args);
     wrapped
+}
+
+/// The directory, below the agent's own directory in the launch home
+/// (`.claude`, `.gemini`, `.codex`), that holds the prompt files a launch
+/// feeds the agent on its standard input.
+pub(crate) const PROMPT_FILE_DIR: &str = "agent-harbor-prompts";
+
+/// Write `prompt` to a new owner-only file
+/// `<home>/<agent_dir>/agent-harbor-prompts/<uuid>.prompt`, created
+/// exclusively, for the launch to feed the agent on its standard input, and
+/// return its path. `agent` names the agent in errors.
+///
+/// `managed_home` is [`crate::traits::AgentLaunchConfig::uses_isolated_home`].
+/// An Agent Harbor-managed home is shared by the agent's sessions and written
+/// by the agent, while the launcher runs outside the agent's sandbox with the
+/// operator's rights, so there the file is created through
+/// [`crate::managed_home_files::write_if_absent`]: a symbolic link on the way,
+/// such as one an earlier session left at `<agent_dir>/agent-harbor-prompts`,
+/// refuses the launch instead of carrying the prompt into the directory it
+/// names. In the caller's own home the directory is created as before.
+pub(crate) async fn write_prompt_file(
+    home: &Path,
+    agent_dir: &str,
+    agent: &str,
+    prompt: &str,
+    managed_home: bool,
+) -> AgentResult<PathBuf> {
+    let relative = Path::new(agent_dir)
+        .join(PROMPT_FILE_DIR)
+        .join(format!("{}.prompt", uuid::Uuid::new_v4()));
+    let prompt_file = home.join(&relative);
+
+    if managed_home {
+        let created =
+            crate::managed_home_files::write_if_absent(home, &relative, prompt.as_bytes())
+                .map_err(|e| {
+                    AgentError::ConfigCreationFailed(format!(
+                        "Failed to create {agent} prompt file: {e}"
+                    ))
+                })?;
+        if !created {
+            return Err(AgentError::ConfigCreationFailed(format!(
+                "Failed to create {agent} prompt file {prompt_file:?}: it already exists"
+            )));
+        }
+        return Ok(prompt_file);
+    }
+
+    let prompt_dir = home.join(agent_dir).join(PROMPT_FILE_DIR);
+    tokio::fs::create_dir_all(&prompt_dir).await.map_err(|e| {
+        AgentError::ConfigCreationFailed(format!(
+            "Failed to create {agent} prompt directory {prompt_dir:?}: {e}"
+        ))
+    })?;
+
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        options.mode(0o600);
+    }
+    let mut file = options.open(&prompt_file).await.map_err(|e| {
+        AgentError::ConfigCreationFailed(format!(
+            "Failed to create {agent} prompt file {prompt_file:?}: {e}"
+        ))
+    })?;
+    file.write_all(prompt.as_bytes()).await.map_err(|e| {
+        AgentError::ConfigCreationFailed(format!(
+            "Failed to write {agent} prompt file {prompt_file:?}: {e}"
+        ))
+    })?;
+    file.flush().await.map_err(|e| {
+        AgentError::ConfigCreationFailed(format!(
+            "Failed to flush {agent} prompt file {prompt_file:?}: {e}"
+        ))
+    })?;
+
+    Ok(prompt_file)
 }
 
 #[cfg(test)]

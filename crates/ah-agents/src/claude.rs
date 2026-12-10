@@ -16,7 +16,6 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tokio::fs;
-use tokio::io::AsyncWriteExt as _;
 use tokio::process::{Child, Command};
 use tracing::{debug, info, warn};
 
@@ -254,6 +253,8 @@ fn launch_env_value(config: &AgentLaunchConfig, key: &str) -> Option<String> {
 // `write_claude_json`, which refuses a planted link instead of following it.
 #[cfg(all(target_os = "macos", test))]
 async fn write_owner_only_file(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -540,43 +541,16 @@ pub async fn refresh_oauth_token_if_expired(credential_path: &Path) -> Result<bo
     .await
 }
 
-async fn write_prompt_stdin_file(home_dir: &Path, prompt: &str) -> AgentResult<PathBuf> {
-    let prompt_dir = home_dir.join(".claude").join("agent-harbor-prompts");
-    tokio::fs::create_dir_all(&prompt_dir).await.map_err(|e| {
-        AgentError::ConfigCreationFailed(format!(
-            "Failed to create Claude prompt directory {:?}: {}",
-            prompt_dir, e
-        ))
-    })?;
-
-    let prompt_file = prompt_dir.join(format!("{}.prompt", uuid::Uuid::new_v4()));
-    let mut options = tokio::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        options.mode(0o600);
-    }
-
-    let mut file = options.open(&prompt_file).await.map_err(|e| {
-        AgentError::ConfigCreationFailed(format!(
-            "Failed to create Claude prompt file {:?}: {}",
-            prompt_file, e
-        ))
-    })?;
-    file.write_all(prompt.as_bytes()).await.map_err(|e| {
-        AgentError::ConfigCreationFailed(format!(
-            "Failed to write Claude prompt file {:?}: {}",
-            prompt_file, e
-        ))
-    })?;
-    file.flush().await.map_err(|e| {
-        AgentError::ConfigCreationFailed(format!(
-            "Failed to flush Claude prompt file {:?}: {}",
-            prompt_file, e
-        ))
-    })?;
-
-    Ok(prompt_file)
+/// Write `prompt` to a new prompt file below `<home>/.claude/agent-harbor-prompts`
+/// ([`crate::prompt_stdin::write_prompt_file`]); `managed_home` is
+/// [`AgentLaunchConfig::uses_isolated_home`].
+async fn write_prompt_stdin_file(
+    home_dir: &Path,
+    prompt: &str,
+    managed_home: bool,
+) -> AgentResult<PathBuf> {
+    crate::prompt_stdin::write_prompt_file(home_dir, CLAUDE_DIR, "Claude", prompt, managed_home)
+        .await
 }
 
 fn wrap_command_with_prompt_stdin(original: Command, prompt_file: &Path) -> Command {
@@ -1812,7 +1786,12 @@ impl AgentExecutor for ClaudeAgent {
         if uses_print_mode {
             if let Some(prompt) = &config.prompt {
                 if !prompt.is_empty() {
-                    let prompt_file = write_prompt_stdin_file(&config.home_dir, prompt).await?;
+                    let prompt_file = write_prompt_stdin_file(
+                        &config.home_dir,
+                        prompt,
+                        config.uses_isolated_home(),
+                    )
+                    .await?;
                     cmd = wrap_command_with_prompt_stdin(cmd, &prompt_file);
                     stdin_prompt_wrap_applied = true;
                 }
@@ -3634,7 +3613,7 @@ mod tests {
         let temp_home = TempDir::new().unwrap();
         let temp_work = TempDir::new().unwrap();
         let prompt = "sensitive review context\n";
-        let prompt_file = write_prompt_stdin_file(temp_home.path(), prompt).await.unwrap();
+        let prompt_file = write_prompt_stdin_file(temp_home.path(), prompt, true).await.unwrap();
         let captured_prompt = temp_work.path().join("captured-prompt.txt");
 
         let mut original = Command::new("sh");
@@ -3678,7 +3657,7 @@ mod tests {
 
         let temp_home = TempDir::new().unwrap();
         let prompt = "sensitive review context\n";
-        let prompt_file = write_prompt_stdin_file(temp_home.path(), prompt).await.unwrap();
+        let prompt_file = write_prompt_stdin_file(temp_home.path(), prompt, true).await.unwrap();
 
         let wrapped = wrap_command_with_prompt_stdin(Command::new("claude"), &prompt_file);
 
@@ -7359,5 +7338,62 @@ mod tests {
                 "~/mcp-config.json -> outside/{names}: the refusal must name the link: {error}"
             );
         }
+    }
+
+    /// A print-mode launch feeds its prompt to Claude Code from a file it creates under
+    /// `~/.claude/agent-harbor-prompts`. That directory was made with
+    /// `create_dir_all`, which follows a symbolic link: in an Agent
+    /// Harbor-managed home, which the agent's sessions share and the agent
+    /// writes, a link an earlier session left at `agent-harbor-prompts` had
+    /// the launcher, running outside the agent's sandbox with the operator's
+    /// rights, create the prompt file (the task's text) in whatever directory
+    /// the link names. The launch is refused, and nothing is created behind
+    /// the link.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn claude_never_writes_a_prompt_file_through_a_link_planted_in_a_managed_home() {
+        let root = tempfile::TempDir::new().unwrap();
+        let work = tempfile::TempDir::new().unwrap();
+        let home = root.path().join("home");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        // Credentials, so that the launch passes the auth preflight.
+        std::fs::write(
+            home.join(".claude/.credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-test","refreshToken":"refresh","expiresAt":1792443506258,"scopes":["user:inference"],"subscriptionType":null}}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside, home.join(".claude/agent-harbor-prompts")).unwrap();
+
+        let config = AgentLaunchConfig::new(&home)
+            .working_dir(work.path())
+            .copy_credentials(false)
+            .interactive(false)
+            .prompt("Run the review.");
+        assert!(
+            config.uses_isolated_home(),
+            "the temp home must stand for a managed home"
+        );
+        let result = ClaudeAgent {
+            binary_path: "true".to_string(),
+        }
+        .prepare_launch(config)
+        .await;
+
+        let behind: Vec<_> = std::fs::read_dir(&outside)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(
+            behind.is_empty(),
+            "the launch created {behind:?} behind the link planted at ~/.claude/agent-harbor-prompts"
+        );
+        let error = result.expect_err("a launch through a planted link must be refused");
+        assert!(
+            error.to_string().contains("symbolic link"),
+            "the refusal must name the link: {error}"
+        );
     }
 }
