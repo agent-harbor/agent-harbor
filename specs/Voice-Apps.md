@@ -189,7 +189,8 @@ needs the context), and ends at the utterance's VAD end, at most 8 s after the h
   row (app, endpoint, time, verdict, verifier id) with no audio and no text.
 - **A `real` verdict:** the excerpt becomes the session's first input, under the voice artifact
   retention of [Voice Activation → Configuration](Voice-Activation.md#configuration), or under
-  [Child audiences](#child-audiences) when the app declares one.
+  [Child audiences](#child-audiences) when the app declares one, and under h of it while a child
+  profile is active on the endpoint (_Proposed (#139a)_).
 - **An unreachable hub:** the endpoint drops the hit and keeps no queue.
 
 A capable endpoint may run the STT and the verifier itself; nothing then leaves it until a `real`
@@ -363,6 +364,9 @@ the person at the device whose microphone heard the wake:
   The spoken "OK" of the read-back never stands in for presence.
 - **A presence signal never identifies who is speaking:** it allows only the desk's own read-back
   path. The speaker gate and the authority levels apply as everywhere else.
+- **A child profile active on the desktop's endpoint:** the wake keeps the privacy rules of
+  [Child audiences](#child-audiences) h: correction on the device with no hosted pass, no
+  correction log, no collection, and no audio written. _Proposed (#139a)._
 
 _D4 approved 2026-11-29 by ZK (voice-apps q3; the text as written)._
 
@@ -649,7 +653,9 @@ backends the app names.
 
 A voice app that declares `audience.kind = "child"` (with `audience.age`) is held to the rules below
 **by the product, not by its prompt**. An app that declares a child audience and asks for anything
-they forbid fails validation when it is installed.
+they forbid fails validation when it is installed. Rules a to g hold for the sessions of such an
+app. Rule h carries b's correction rule and c's rules for audio and logs to every app and surface
+that hears an endpoint while a child profile is active on it. _Proposed (#139a)._
 
 a. **No fleet authority at all.** The session's profile is forced to `workspace = none`; no
 capabilities, credential references, MCP servers or tools; no sub-sessions;
@@ -683,13 +689,13 @@ record counts the corrections per strategy, with no text. _Proposed (#139a)._
 
 What a child-audience session keeps, and for how long (_Proposed (#139a)_):
 
-| What                                                                                                                                               | Where it exists                                                                      | How long                                                                                             |
-| -------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------- |
-| audio                                                                                                                                              | the endpoint's [rolling buffer](#the-rolling-buffer) and the excerpt, in memory only | overwritten within 30 s, or dropped when the session ends; never written, whatever `save_audio` says |
-| transcripts, corrected text, `Correction` records                                                                                                  | the memory of the session's processes on its home executors                          | deleted when the session ends                                                                        |
-| text transcripts a parent opted in to keep                                                                                                         | the hub, under the parent's account; never audio, never `Correction` records         | at most 7 days after the session, then deleted                                                       |
-| the correction log, Real-Use Data Collection, process logs, [Agent Memory](Agent-Memory.md), the platform                                          | nothing from the session                                                             | not applicable                                                                                       |
-| the session record: the app, the endpoint, the start and end, the trigger verdicts, the counts of safety-gate hits and of corrections per strategy | the hub's session store, with no text and no audio                                   | as long as the hub keeps session records                                                             |
+| What                                                                                                                                               | Where it exists                                                                      | How long                                                                                                                |
+| -------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------- |
+| audio                                                                                                                                              | the endpoint's [rolling buffer](#the-rolling-buffer) and the excerpt, in memory only | overwritten within 30 s, or dropped when the session ends; never written, whatever `save_audio` says                    |
+| transcripts, corrected text, `Correction` records                                                                                                  | the memory of the session's processes on its home executors                          | deleted when the session ends                                                                                           |
+| text transcripts a parent opted in to keep                                                                                                         | the hub, under the parent's account; never audio, never `Correction` records         | at most 7 days after the session, then deleted                                                                          |
+| the correction log, Real-Use Data Collection, process logs, [Agent Memory](Agent-Memory.md), the platform                                          | nothing from the session                                                             | not applicable                                                                                                          |
+| the session record: the app, the endpoint, the start and end, the trigger verdicts, the counts of safety-gate hits and of corrections per strategy | the hub's session store, with no text and no audio                                   | as long as the hub keeps session records: no bound yet, an [open decision](#open-decisions-for-the-owner) for the owner |
 
 d. **Content safety.** A product-owned child-safety prompt fragment, for the app's language and
 age, opens the brain's and the talker's prompts; the Extension cannot replace or reorder it.
@@ -720,6 +726,27 @@ g. **The home's other listeners pause.** While a child-audience session runs, ev
 always-on listener in the home stops acting on triggers, except that a parent's verified voice
 may invoke the apps listed for child sessions
 ([Nested triggers](#nested-triggers-and-task-switching), D19).
+
+h. **A child's privacy holds for every app while a child profile is active.** A child profile is
+**active** on an endpoint while a child-audience session runs in the home (every endpoint of every
+room, as g counts it), and in any further case the owner adopts
+([Open decisions for the owner](#open-decisions-for-the-owner), 1). While one is active,
+everything that takes that endpoint's audio keeps these rules, whatever app it serves and whatever
+that app's audience: the desktop's always-on Manager wake, a Manager, an app with an adult audience
+or none, an app listed for child sessions (D19), and a dictation or call started on that device.
+
+- **Audio:** an excerpt cut from the endpoint's [rolling buffer](#the-rolling-buffer), or from the
+  hub's VAD-forward ring for it, is never written, whatever `save_audio` says, and is dropped with
+  its `not` verdict or when its session ends.
+- **Correction:** where the utterance was transcribed, with strategies 1 to 3 only; the hosted
+  contextual pass (strategy 4) never runs, whatever `[voice.correction] contextual_pass` says.
+- **Records of speech:** the correction log is not written, Real-Use Data Collection keeps none of
+  its utterances, and no process writes its audio, a transcript or a correction's text to a log,
+  at any log level, whatever `[voice.correction] log` and `[voice.collection] enabled` say.
+
+The input a session receives (a request the user confirmed, a turn of a game) is kept under that
+session's own rules; whether those may keep a child's words is part of
+[open decision](#open-decisions-for-the-owner) 3. _Proposed (#139a)._
 
 ## Packaging as Extensions
 
@@ -831,11 +858,11 @@ and [#139b](../issues/2026-12-10-the-android-terminal-listens-with-its-screen-of
 P1 has no record: no code implements a child audience, a correction log or a hosted correction
 pass yet, so #139a is a rule for code still to be written.
 
-| Threat                                                                                                                                                                                                                                                                                                                                                                                                  | Where it arises                                                                                                                                                                                                                            | The rule                                                                                                                                                                                                                                                                                                                                                                                               | Checked by                                                                                           |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------- |
-| **T1 (#138): a voice that is not the user's commits input to the fleet.** A call on a speaker, a video, a television or a visitor says the Manager's name, a request and "go ahead right away", or speaks while `auto_submit` is on, and the request reaches a waiting session or the Manager with no OK.                                                                                               | the desktop's always-on Manager wake while the operator is present ([The desktop's always-on Manager wake](#the-desktops-always-on-manager-wake)); presence says that someone is at the device, never who spoke                            | ambient input never goes ahead at once, and only the user's own confirmation of its latest read-back commits it: by default a confirm on the device, never injected input; a verified spoken OK only by the user's opt-in, within 30 s; an unconfirmed read-back expires ([Voice Read-Back → Ambient input waits for the enrolled user](Voice-Read-Back.md#ambient-input-waits-for-the-enrolled-user)) | the ambient gates of [Voice Read-Back → Acceptance Gates](Voice-Read-Back.md#acceptance-gates)       |
-| **P1 (#139a): a child's speech leaves the home, or stays on disk.** A child-audience session's transcript goes to the contextual pass's hosted model (the user's agent's `fast` tier), and its corrections, with their original and corrected text, go to the on-disk correction log for `retention_days` (30 by default). A child's speech is a child's personal data, with COPPA and GDPR-K exposure. | [Voice Transcription → Stage 2](Voice-Transcription.md#stage-2-domain-error-correction), which every voice session uses; [Child audiences](#child-audiences) b named the STT, the talker, the brain and the TTS, but not the correction    | correction stays on the device with strategies 1 to 3; no correction log, no collection and no process log carries the session's speech; the retention is stated ([Child audiences](#child-audiences), b and c)                                                                                                                                                                                        | P1a to P1c below                                                                                     |
-| **P2 (#139b): a terminal listens and nobody in the room can tell.** The Android terminal turns its screen off seconds after it starts listening and keeps capturing. Lock Task hides the status bar's notification icons, and without `POST_NOTIFICATIONS` the microphone service's notification is listed in the Task Manager only. A guest or a child in the room cannot know that the phone listens. | [Phone PWA → The Terminal App](Phone-PWA.md#the-terminal-app-android): Home turns the screen off after starting the microphone service (the operator's request of 2026-11-29), and the Device Owner keeps only the power menu in Lock Task | the indicator shows whenever an endpoint captures ([Voice Endpoints](#voice-endpoints)): the terminal captures only with its screen on and its listening mark showing, keeps its notification and Android's microphone indicator visible, and a terminal that stops capturing is raised as **stopped** ([Health](#health))                                                                             | P2a to P2d of [Phone PWA → The listening indicator](Phone-PWA.md#the-listening-indicator); P2e below |
+| Threat                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | Where it arises                                                                                                                                                                                                                                                                                                        | The rule                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | Checked by                                                                                           |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| **T1 (#138): a voice that is not the user's commits input to the fleet.** A call on a speaker, a video, a television or a visitor says the Manager's name, a request and "go ahead right away", or speaks while `auto_submit` is on, and the request reaches a waiting session or the Manager with no OK.                                                                                                                                                                                                                                                                    | the desktop's always-on Manager wake while the operator is present ([The desktop's always-on Manager wake](#the-desktops-always-on-manager-wake)); presence says that someone is at the device, never who spoke                                                                                                        | ambient input never goes ahead at once, and only the user's own confirmation of its latest read-back commits it: by default a confirm on the device, never injected input; a verified spoken OK only by the user's opt-in, within 30 s; an unconfirmed read-back expires ([Voice Read-Back → Ambient input waits for the enrolled user](Voice-Read-Back.md#ambient-input-waits-for-the-enrolled-user))                                                                                                            | the ambient gates of [Voice Read-Back → Acceptance Gates](Voice-Read-Back.md#acceptance-gates)       |
+| **P1 (#139a): a child's speech leaves the home, or stays on disk.** A child-audience session's transcript goes to the contextual pass's hosted model (the user's agent's `fast` tier), and its corrections, with their original and corrected text, go to the on-disk correction log for `retention_days` (30 by default). A child heard by any other app or surface (the desktop's always-on Manager wake, an adult-audience app, an app listed for child sessions) takes the same adult path. A child's speech is a child's personal data, with COPPA and GDPR-K exposure. | [Voice Transcription → Stage 2](Voice-Transcription.md#stage-2-domain-error-correction), which every voice session uses; [Child audiences](#child-audiences) b named the STT, the talker, the brain and the TTS, but not the correction; and every app and surface that hears a child outside a child-audience session | correction stays on the device with strategies 1 to 3; no correction log, no collection and no process log carries the session's speech; the retention is stated ([Child audiences](#child-audiences), b and c); while a child profile is active on an endpoint, every app and surface that takes its audio keeps those rules for audio, correction and logs (h). How a profile becomes active, the verifier's transcript, consent and the record's retention are [open decisions](#open-decisions-for-the-owner) | P1a to P1d below                                                                                     |
+| **P2 (#139b): a terminal listens and nobody in the room can tell.** The Android terminal turns its screen off seconds after it starts listening and keeps capturing. Lock Task hides the status bar's notification icons, and without `POST_NOTIFICATIONS` the microphone service's notification is listed in the Task Manager only. A guest or a child in the room cannot know that the phone listens.                                                                                                                                                                      | [Phone PWA → The Terminal App](Phone-PWA.md#the-terminal-app-android): Home turns the screen off after starting the microphone service (the operator's request of 2026-11-29), and the Device Owner keeps only the power menu in Lock Task                                                                             | the indicator shows whenever an endpoint captures ([Voice Endpoints](#voice-endpoints)): the terminal captures only with its screen on and its listening mark showing, keeps its notification and Android's microphone indicator visible, and a terminal that stops capturing is raised as **stopped** ([Health](#health))                                                                                                                                                                                        | P2a to P2d of [Phone PWA → The listening indicator](Phone-PWA.md#the-listening-indicator); P2e below |
 
 **What remains.** T1: a recording or a close imitation of the user's voice can pass speaker
 verification ([Voice Activation → Voice enrollment](Voice-Activation.md#voice-enrollment) does not
@@ -845,7 +872,9 @@ counts only within 30 s of the latest read-back; an unconfirmed ambient read-bac
 120 s. A device confirm is only as good as the device's own input: where the platform cannot tell
 a person's input from an agent's injected input, the confirm moves to a trusted device. P1: with a parent's
 opt-in, text transcripts stay on the hub for up to 7 days; that is the parent's choice, shown in
-the app's settings. P2: the listening screen keeps the display lit, at its lowest brightness, day
+the app's settings. A child heard outside a child-audience session takes the adult path until the
+owner decides what else makes a child profile active (open decision 1). P2: the listening screen
+keeps the display lit, at its lowest brightness, day
 and night, which costs power and some panel wear on a phone that never leaves its charger. It
 reverses the operator's request that the terminal listen with its screen off, so it waits for the
 operator. A mark is shown, not explained: a guest who does not know it still has to be told what
@@ -873,11 +902,52 @@ terminal, and P2e below, which checks the hub.
 - **P1c, the parent's opt-in.** With the opt-in on, the session's text transcripts are on the hub
   with no audio and no `Correction` records, and on a fixture clock they are gone 7 days after
   the session.
+- **P1d, every app keeps a child's privacy while a child profile is active.** During a fixture
+  child-audience session, a parent's verified voice invokes an app listed for child sessions on
+  another endpoint of the home, with `[voice.correction] contextual_pass = true` and `log = true`,
+  `[voice.collection] enabled = true`, `save_audio = true` and logging at debug level. Its
+  utterances carry a sentinel word. It makes no `voice.contextual_pass` call, and after its session
+  ends neither the sentinel nor its audio is in any file under the hub's and the executors' data,
+  state and log directories. The same holds for the desktop's always-on Manager wake and for an
+  adult-audience app on an endpoint where the fixture sets a child profile active. The control:
+  the same calls with no child profile active make the call and write the corrections, sentinel
+  included, and the audio.
 - **P2e, a terminal that does not capture is raised.** A fixture endpoint whose heartbeats arrive
   on time and say that it does not capture because its screen is off is **stopped** in the
   endpoint registry and raised to the operator as one level-triggered item
   (`endpoint:<device>:stopped`), retracted when its heartbeats say it captures again. The control:
   the same heartbeats with frames and a varying level leave it **listening**, with nothing raised.
+
+### Open decisions for the owner
+
+Questions the Proposed text leaves to the owner, because they are product or legal calls. Each
+says what the text does until it is decided.
+
+1. **What makes a child profile active.** Rule h names one case: a child-audience session running
+   in the home. Whether anything else makes a child profile active on an endpoint is open, and so
+   is the signal: a parent's setting on a trusted device (for an endpoint, a room, or the hours a
+   child is at home), the speaker check matching a profile a parent enrolled as a child's (which
+   would use telling household members apart for more than gating voice apps, the one use
+   [Voice Activation → Voice enrollment](Voice-Activation.md#voice-enrollment) allows), or age
+   estimated from a voice nobody enrolled. Until it is decided, a child heard outside a
+   child-audience session takes the adult path.
+2. **The trigger verifier's transcript.** An `agent` verifier reads the excerpt's transcript
+   before any session exists, under the app's execution profile, and the speaker gate runs after
+   it ([The Trigger Pipeline](#the-trigger-pipeline)). So a child's words can reach an adult app's
+   verifier model before anything knows a child spoke. A `not` verdict keeps no text, and a
+   child-audience app's profile is home-only (b), but an adult app's verifier may be hosted.
+   Whether a verifier runs on home backends only while a child profile is active, or always, is
+   open.
+3. **Consent to the processing itself.** The parent's opt-in of c covers keeping text transcripts
+   for up to 7 days. It does not cover collecting and processing a child's speech at all, which is
+   the consent question of COPPA (verifiable parental consent) and GDPR-K (GDPR Article 8): who
+   gives it, when (at the child's enrollment, or per app), how it is recorded, and what an adult
+   app or a Manager may keep of a child's words it receives as input, which h leaves to the
+   session's own rules.
+4. **How long a child's session record is kept.** The record holds no text and no audio, but it is
+   a child's usage: which app, where, when, for how long, and how often the safety gate fired.
+   Today it is kept "as long as the hub keeps session records", with no bound. A bound, and
+   whether a parent may delete the records sooner, is open.
 
 ## Cross-References
 

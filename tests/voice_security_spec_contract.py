@@ -441,6 +441,129 @@ RULES: tuple[Rule, ...] = (
         "with capture enabled, =onHomeResumed= returns no action that turns the screen off",
         "the #139b record's confirmation asserts the expected behaviour",
     ),
+    # --- #139a, landing review: every app keeps a child's privacy while a child
+    # profile is active; what the text cannot decide is listed for the owner ---
+    Rule(
+        "P1.scope-stated",
+        APPS,
+        "Rules a to g hold for the sessions of such an app. Rule h carries b's correction rule and "
+        "c's rules for audio and logs to every app and surface that hears an endpoint while a "
+        "child profile is active on it.",
+        "the child rules state their scope, and h widens the privacy rules to every app",
+    ),
+    Rule(
+        "P1.h-active",
+        APPS,
+        "A child profile is **active** on an endpoint while a child-audience session runs in the "
+        "home",
+        "a child-audience session running in the home makes a child profile active",
+    ),
+    Rule(
+        "P1.h-every-app",
+        APPS,
+        "everything that takes that endpoint's audio keeps these rules, whatever app it serves and "
+        "whatever that app's audience: the desktop's always-on Manager wake, a Manager, an app "
+        "with an adult audience or none, an app listed for child sessions (D19), and a dictation "
+        "or call started on that device.",
+        "while a child profile is active, every app and surface on that endpoint keeps the rules",
+    ),
+    Rule(
+        "P1.h-audio",
+        APPS,
+        "or from the hub's VAD-forward ring for it, is never written, whatever `save_audio` says, "
+        "and is dropped with its `not` verdict or when its session ends.",
+        "no audio is written while a child profile is active",
+    ),
+    Rule(
+        "P1.h-no-hosted-pass",
+        APPS,
+        "**Correction:** where the utterance was transcribed, with strategies 1 to 3 only; the "
+        "hosted contextual pass (strategy 4) never runs, whatever `[voice.correction] "
+        "contextual_pass` says.",
+        "no hosted contextual pass while a child profile is active",
+    ),
+    Rule(
+        "P1.h-no-records",
+        APPS,
+        "**Records of speech:** the correction log is not written, Real-Use Data Collection keeps "
+        "none of its utterances, and no process writes its audio, a transcript or a correction's "
+        "text to a log",
+        "no correction log, collection or process log while a child profile is active",
+    ),
+    Rule(
+        "P1.buffer-follows-h",
+        APPS,
+        "when the app declares one, and under h of it while a child profile is active on the "
+        "endpoint",
+        "a real verdict's excerpt follows h while a child profile is active",
+    ),
+    Rule(
+        "P1.desk-wake-follows-h",
+        APPS,
+        "**A child profile active on the desktop's endpoint:** the wake keeps the privacy rules of "
+        "[Child audiences](#child-audiences) h",
+        "the desktop's always-on Manager wake keeps the child's privacy",
+    ),
+    Rule(
+        "P1.row-every-app",
+        APPS,
+        "while a child profile is active on an endpoint, every app and surface that takes its "
+        "audio keeps those rules for audio, correction and logs (h).",
+        "the P1 row's rule covers every app while a child profile is active",
+    ),
+    Rule(
+        "P1.criterion-every-app",
+        APPS,
+        "**P1d, every app keeps a child's privacy while a child profile is active.**",
+        "an acceptance criterion: an app listed for child sessions, the desk wake and an adult "
+        "app keep the child's privacy, with a control",
+    ),
+    Rule(
+        "P1.record-retention-open",
+        APPS,
+        r"\| as long as the hub keeps session records: no bound yet, an \[open decision\]"
+        r"\(#open-decisions-for-the-owner\) for the owner \|",
+        "the child-session record's unbounded retention is marked an open decision",
+        regex=True,
+    ),
+    Rule(
+        "OD.section",
+        APPS,
+        "### Open decisions for the owner",
+        "the open decisions are listed in the spec",
+    ),
+    Rule(
+        "OD.child-profile",
+        APPS,
+        "1. **What makes a child profile active.**",
+        "open: what makes a child profile active (age signals)",
+    ),
+    Rule(
+        "OD.child-profile-interim",
+        APPS,
+        "Until it is decided, a child heard outside a child-audience session takes the adult path.",
+        "the open decision says what happens until it is made",
+    ),
+    Rule(
+        "OD.verifier-transcript",
+        APPS,
+        "2. **The trigger verifier's transcript.**",
+        "open: the verifier's transcript before any session exists",
+    ),
+    Rule(
+        "OD.consent",
+        APPS,
+        "3. **Consent to the processing itself.** The parent's opt-in of c covers keeping text "
+        "transcripts for up to 7 days. It does not cover collecting and processing a child's "
+        "speech at all",
+        "open: consent to collecting and processing a child's speech (COPPA, GDPR-K)",
+    ),
+    Rule(
+        "OD.record-retention",
+        APPS,
+        "4. **How long a child's session record is kept.**",
+        "open: the bound on a child's session records",
+    ),
     # --- #139a: a child-audience session's speech stays on the device ---
     Rule(
         "P1.correction-on-device",
@@ -902,6 +1025,66 @@ MUTATIONS: tuple[Mutation, ...] = (
         ISSUE_139B,
         "returns no action that turns the screen off",
         "may return an action that turns the screen off",
+    ),
+    Mutation(
+        "p1h-only-child-apps",
+        APPS,
+        "whatever app it serves and whatever that app's audience: the desktop's always-on Manager "
+        "wake, a Manager, an app with an adult audience or none, an app listed for child sessions "
+        "(D19), and a dictation or call started on that device.",
+        "when the app declares a child audience.",
+    ),
+    Mutation(
+        "p1h-hosted-pass-runs",
+        APPS,
+        "the hosted contextual pass (strategy 4) never runs, whatever `[voice.correction] "
+        "contextual_pass` says.",
+        "the hosted contextual pass (strategy 4) runs when `[voice.correction] contextual_pass` "
+        "says so.",
+    ),
+    Mutation(
+        "p1h-audio-written",
+        APPS,
+        "is never written, whatever `save_audio` says, and is dropped with its `not` verdict",
+        "is written when `save_audio` says so, and is dropped with its `not` verdict",
+    ),
+    Mutation(
+        "p1h-correction-log-written",
+        APPS,
+        "**Records of speech:** the correction log is not written,",
+        "**Records of speech:** the correction log is written,",
+    ),
+    Mutation(
+        "p1h-desk-wake-exempt",
+        APPS,
+        "**A child profile active on the desktop's endpoint:** the wake keeps the privacy rules of "
+        "[Child audiences](#child-audiences) h",
+        "**A child profile active on the desktop's endpoint:** the wake keeps its own rules",
+    ),
+    Mutation(
+        "p1h-criterion-dropped",
+        APPS,
+        "**P1d, every app keeps a child's privacy while a child profile is active.**",
+        "**P1d.**",
+    ),
+    Mutation(
+        "od-age-signal-decided",
+        APPS,
+        "Until it is decided, a child heard outside a child-audience session takes the adult path.",
+        "A child is recognised by the age the speaker check estimates.",
+    ),
+    Mutation(
+        "od-record-retention-silent",
+        APPS,
+        "as long as the hub keeps session records: no bound yet, an "
+        "[open decision](#open-decisions-for-the-owner) for the owner",
+        "as long as the hub keeps session records",
+    ),
+    Mutation(
+        "od-consent-dropped",
+        APPS,
+        "It does not cover collecting and processing a child's speech at all",
+        "It covers collecting and processing a child's speech",
     ),
     Mutation(
         "p1-correction-anywhere",
