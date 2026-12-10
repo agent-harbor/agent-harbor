@@ -1,0 +1,90 @@
+#+TITLE: =ah acp= requires a =server= or =client= subcommand that its CLI spec does not document, so every documented =ah acp= invocation fails to parse
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/acp.rs= (=AcpArgs=, =AcpSubcommands=, =AcpServerArgs=)
+  :spec: =specs/CLI/completion.md= § "ah acp"
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-a, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =AcpArgs= has a required subcommand and no options of its own
+  (crates/ah-cli/src/acp.rs:144-147@0abed1535a, =AcpArgs=):
+
+  #+begin_src rust
+  pub struct AcpArgs {
+      #[command(subcommand)]
+      pub command: AcpSubcommands,
+  }
+  #+end_src
+
+  =AcpSubcommands= is =Server(AcpServerArgs)= and =Client(Box<AcpClientArgs>)=
+  (acp.rs:88-96@0abed1535a). The options the spec gives =ah acp=
+  (=--endpoint=, =--ws=, =--uds=, =--remote-server=, =--session=,
+  =--daemonize=, =--idle-timeout=) are fields of =AcpServerArgs=
+  (acp.rs:149-185@0abed1535a), so they are accepted only after =ah acp server=.
+  =main.rs= dispatches only the two subcommands
+  (crates/ah-cli/src/main.rs:927-936@0abed1535a).
+
+  So =ah acp=, =ah acp --endpoint wss://…= and
+  =ah acp --remote-server staging --daemonize=disabled= — the spec's own
+  examples — are clap usage errors; the working forms are
+  =ah acp server …=. =ah acp client --acp-agent-cmd …= (an external ACP agent
+  bridge) is not in this spec at all.
+
+* Expected
+
+  specs/CLI/completion.md:168-191@0abed1535a, § "ah acp":
+
+  #+begin_example
+  ah acp [OPTIONS]
+  ...
+  OPTIONS
+    --endpoint <URL|PATH>      Access point WS URL or UDS path ...
+    --daemonize <auto|never|disabled>
+  #+end_example
+
+  and the examples at completion.md:199-211@0abed1535a (=ah acp=,
+  =ah acp --endpoint wss://ah.example.com/acp/v1/connect=,
+  =ah acp --remote-server https://ah.example.com --daemonize=disabled=).
+  specs/ACP.md:12 also says "=ah acp= is a thin stdio ↔ UDS/WebSocket tunnel".
+
+  Other specs already use the implemented form: specs/Auto-Daemonization.md:46
+  ("**=ah acp server=** ([ACP.md](ACP.md)): auto-detaches via =setsid()=…"),
+  specs/ACP.md:69 and :94 (=ah acp client=). So the CLI page contradicts both
+  the code and the domain specs.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading, not measured. =grep -n 'pub command: AcpSubcommands'
+  crates/ah-cli/src/acp.rs= (line 146, not =Option<…>=); =grep -rn 'ah acp server\|ah acp client' specs=
+  finds them in ACP.md, Auto-Daemonization.md, Enabled-Practices.md,
+  Daemon-Hot-Upgrades.md but never in specs/CLI/. =ah acp= is not in the
+  flag-parity =COMMANDS= table of crates/ah-cli/tests/cli_doc_flag_parity.rs,
+  and the heading test there only checks that =ah acp --help= is accepted,
+  which it is, so no test catches the drift.
+
+* Related
+
+  - specs/CLI/chat.md:123 pipes into =ah acp --stdin=, a flag neither form has
+    (issue 2026-12-10-chat-md-counts-three-harness-modes-but-lists-four-and-pipes-into-a-nonexistent-ah-acp-stdin.org).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah acp --endpoint /tmp/x.sock --daemonize=disabled= exits with a clap
+  error (unexpected argument / missing subcommand). A test: parse
+  =["ah","acp","--daemonize","disabled"]= with =Cli::try_parse_from= and
+  assert success — it fails today. Either make =AcpArgs.command= optional and
+  flatten =AcpServerArgs= into =AcpArgs= (bare =ah acp= = server), or rewrite
+  completion.md § "ah acp" to =ah acp server [OPTIONS]= and add
+  =ah acp client=, and add both to the flag-parity table.

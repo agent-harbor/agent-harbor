@@ -1,0 +1,88 @@
+#+TITLE: Persistence.md says a declined interpose forward falls back to a mounted volume, and that interpose sessions are refused persistent stores; the core specs and the code say otherwise
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =specs/AgentHarborFS/AgentHarborFS-Persistence.md=; =crates/agentharborfs-core/src/error.rs=; =crates/agentharborfs-proto/src/lib.rs=; =crates/agentharborfs-core/src/vfs.rs= (=open_persistent=, =fd_open=); =crates/ah-fs-snapshots-daemon/src/interpose_manager.rs=
+  :spec: =specs/AgentHarborFS/AgentHarborFS-Persistence.md= (§ The interpose transport item 1, § Order of work, § Which hosts serve persistent stores) vs =AgentHarborFS.md= (§ Key Capabilities "Eager Upperization") and =AgentHarborFS-Core.md= (§ Interpose / FD forwarding control-plane)
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - Fallback versus fail-closed:
+    - =specs/AgentHarborFS/AgentHarborFS-Persistence.md:211-215@3ea0520f05=:
+      "When forwarding is declined for one open (the bounded-copy case of
+      [T8]), the shim falls back to the mounted AgentHarborFS volume for that
+      file only (same sections)."
+    - =specs/AgentHarborFS/AgentHarborFS.md:67@3ea0520f05=: "the server
+      declines FD-forwarding *for that one open* and the shim fails that
+      open; there is no mounted volume in interpose mode".
+    - =specs/AgentHarborFS/AgentHarborFS-Core.md:48-50=: "interpose never uses a
+      mounted volume, not even for one file: a declined forward fails closed
+      (T8)". =:64=: "the open fails closed with =FORWARDING_UNAVAILABLE=
+      surfaced as =EFBIG=/=ERROR_NOT_SUPPORTED=; interpose mounts no volume".
+    - =AgentHarborFS-Core-Testing.md:19= (T8): "the open fails with an error
+      naming the limit; nothing is read from the host".
+    - The code's own contracts still describe the fallback.
+      =FsError::ForwardingUnavailable=: "the shim is expected to fall back to
+      the mounted AgentHarborFS volume (KBP) for that file"
+      (=crates/agentharborfs-core/src/error.rs:65-71@3ea0520f05=).
+      =FORWARDING_UNAVAILABLE_ERRNO=: "this file is reachable, but through
+      the mounted volume" and "recoverable per-file fallback"
+      (=crates/agentharborfs-proto/src/lib.rs:23-60=). Core.md:80-90 lists
+      the Windows fallback as a known gap until WA3d. The Unix shim falls
+      back to nothing: an unmapped decline is =EIO= (see the companion
+      ladder issue).
+  - "Interpose sessions are refused":
+    - =Persistence.md:376-377= (Which hosts serve persistent stores):
+      "Interpose sessions are refused until their content moves into the
+      store's blobs". =:283-284=: "=open_persistent= stops refusing interpose
+      cores once step 1 lands". =:199-203= still describes "Today" as a
+      path-mirrored upper bind-mounted over the workspace.
+    - The code already has step 1:
+      - =FsCore::open_persistent= refuses nothing and keeps interposed
+        content in blobs (=crates/agentharborfs-core/src/vfs.rs:910-925=);
+      - =fd_open= serves workspace opens of a persistent interpose core
+        from the store (=fd_open_from_store=, =vfs.rs:9586-9594=, tested
+        by =src/tests/interpose_store.rs=);
+      - the snapshots daemon starts every interpose session with
+        =--backstore-mode Persistent=, plus =--branch-view= on Linux
+        (=crates/ah-fs-snapshots-daemon/src/interpose_manager.rs:1270-1299@3ea0520f05=).
+
+  Severity: doc contradiction and stale status. Readers get opposite answers to
+  "what does a declined forward do" and "can an interpose session use a
+  persistent store".
+
+* Expected
+
+  One answer in every spec. Either a declined forward fails closed
+  (AgentHarborFS.md, Core.md, T8, the 2026-11 direction), or it falls back
+  to a mounted volume (Persistence.md, the code comments). The
+  Which-hosts list and the Order of work should say what has landed.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  - The spec side is probably wrong. Persistence.md item 1 predates the
+    fail-closed rule and was not updated with it. Update the two code doc
+    comments too, since they are the contract the shim reads.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Doc check: =rg -n "falls back to the mounted" specs/AgentHarborFS/= and
+  =rg -n "fail(s)? closed" specs/AgentHarborFS/= should not both match the
+  declined-forward rule. =rg -n "Interpose sessions are refused" specs/=
+  should not match while =interpose_manager.rs= passes
+  =--backstore-mode Persistent=.

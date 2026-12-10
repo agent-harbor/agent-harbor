@@ -1,0 +1,71 @@
+#+TITLE: Privileged-Daemon.md gives a /tmp socket path, mode 0666 and no group gate that the daemon and FS-Snapshots-Overview replaced
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: specs/Sandboxing/Privileged-Daemon.md § Startup and lifecycle, § IPC: Unix domain socket; crates/ah-domain-types/src/workspace.rs (=LINUX_SYSTEM_SOCKET_DIR=, =MACOS_SYSTEM_SOCKET_DIR=); crates/ah-fs-snapshots-daemon/src/server.rs (socket permissions)
+  :spec: specs/Sandboxing/Privileged-Daemon.md § Socket location, § Socket permissions, § How the daemon starts
+  :kind: contradiction
+  :severity: medium
+  :source: audit-ah-sandboxing, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Privileged-Daemon.md says:
+  - the production socket is =/tmp/agent-harbor/ah-fs-snapshots-daemon=;
+  - the socket is "currently set to =0o666= (world-readable/writable)",
+    with a group gate as "future hardening";
+  - the daemon is started by =scripts/start-ah-fs-snapshots-daemon.sh=
+    with =sudo -b=, and on Linux it has no system service (only macOS
+    =install= / =uninstall= / =status=).
+
+  The code and the other spec say:
+  - the system socket directory is =/run/agentharborfsd= on Linux and
+    =/var/run/agent-harbor= on macOS (=LINUX_SYSTEM_SOCKET_DIR=,
+    =MACOS_SYSTEM_SOCKET_DIR=);
+  - the daemon sets the socket to =0o660= after binding, and its comment
+    explains that a world-writable socket was a local root escalation
+    (=LaunchAgentHarborFsSandbox{ uid: 0, .. }=);
+  - FS-Snapshots-Overview.md § Platform-Specific Socket and Mount Paths
+    gives =/run/agentharborfsd/ah-fs-snapshots-daemon=, =root:agent-harbor=
+    mode =0660= in a =root=-owned =0750= directory, listened on by the
+    =ah-fs-snapshots-daemon.socket= unit;
+  - =packaging/systemd/= ships the service and socket units (and
+    =packaging/openrc/= an OpenRC script).
+
+  A reader of the security-relevant spec is told the socket is open to
+  every local user and that this is acceptable for development.
+
+* Expected
+
+  One description of the socket, matching the daemon: Privileged-Daemon.md
+  should defer to (or restate) FS-Snapshots-Overview.md's path, owner,
+  group and mode, describe the installed services, and keep the
+  development script as the development path only.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - specs/Sandboxing/Privileged-Daemon.md:22-41 (§ How the daemon starts, § Modes), :55-70 (§ Socket location, § Socket permissions, § Client authentication).
+  - specs/FS-Snapshots/FS-Snapshots-Overview.md:595-610.
+  - crates/ah-domain-types/src/workspace.rs:296 (=LINUX_SYSTEM_SOCKET_DIR=), :300 (=MACOS_SYSTEM_SOCKET_DIR=).
+  - crates/ah-fs-snapshots-daemon/src/server.rs:981-1005 (=0o660= and its rationale).
+  - packaging/systemd/ah-fs-snapshots-daemon.service, packaging/openrc/ah-fs-snapshots-daemon.
+
+* Related
+
+  - issues/2026-12-10-privileged-daemon-md-documents-a-hex-line-wire-protocol-and-request-set-the-daemon-no-longer-speaks.org (same spec, protocol section).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  On a host with the packaged daemon, =stat -c '%a %U:%G' /run/agentharborfsd/ah-fs-snapshots-daemon=
+  prints =660 root:agent-harbor= and =/tmp/agent-harbor/ah-fs-snapshots-daemon=
+  does not exist. Negative control: the development script still creates
+  its worktree-specific socket.

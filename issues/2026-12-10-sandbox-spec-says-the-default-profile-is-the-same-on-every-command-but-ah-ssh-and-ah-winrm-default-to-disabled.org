@@ -1,0 +1,59 @@
+#+TITLE: Sandbox-Spec says the default profile is the same on every command, but ah ssh and ah winrm default to disabled
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: specs/Sandboxing/Sandbox-Spec.md § Reduction at the edge (step 1); crates/ah-config-types/src/sandbox_profiles.rs (=DEFAULT_PROFILE=, =REMOTE_SESSION_DEFAULT_PROFILE=)
+  :spec: specs/Sandboxing/Sandbox-Spec.md § Reduction at the edge; specs/Sandbox-Profiles.md § Selection per command
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-sandboxing, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Sandbox-Spec.md step 1 (Select): the name comes from the request, then
+  =AH_SANDBOX_PROFILE=, then =sandbox.profile=, "then the built-in =local=
+  profile. The default is the same on every command, so running
+  unsandboxed always takes an explicit =--no-sandbox= or =disabled=."
+
+  Sandbox-Profiles.md § Selection per command and § Planned Changes say
+  the remote-session commands =ah ssh= / =ah winrm= default to
+  =disabled= ("a remote session is in place with no sandbox by
+  default"), and the code agrees: =REMOTE_SESSION_DEFAULT_PROFILE =
+  "disabled"= beside =DEFAULT_PROFILE = "local"=, with the resolver
+  falling back to =request.default_profile=. So =ah ssh= runs
+  unsandboxed with no =--no-sandbox= and no =disabled= anywhere.
+
+* Expected
+
+  The owning spec states the exception: step 1 names the per-command
+  default (=local= except =ah ssh= / =ah winrm=, =disabled=) and drops the
+  "same on every command" sentence, or the remote-session default
+  changes. The code and Sandbox-Profiles.md agree with each other, so
+  the Sandbox-Spec sentence is the one out of step.
+
+* Evidence
+
+  Found by reading specs and code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - specs/Sandboxing/Sandbox-Spec.md:131-135.
+  - specs/Sandbox-Profiles.md:198-206, :419-422.
+  - crates/ah-config-types/src/sandbox_profiles.rs:935-942 (=DEFAULT_PROFILE=, =REMOTE_SESSION_DEFAULT_PROFILE=), :1972 (=request.default_profile= fallback).
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  With no sandbox setting anywhere, =ah ssh <host> --print-sandbox-spec=
+  (or the selection parity test for the remote-session commands) shows
+  =backend.kind = disabled=, while =ah agent start --print-sandbox-spec=
+  shows =local=. That is the documented Sandbox-Profiles behaviour; the
+  check is that Sandbox-Spec.md says the same.

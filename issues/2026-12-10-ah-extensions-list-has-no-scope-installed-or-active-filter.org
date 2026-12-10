@@ -1,0 +1,78 @@
+#+TITLE: ah extensions list accepts only --category; the documented --scope, --installed and --active filters do not exist
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/extensions/commands.rs= (=ExtensionsCommands::List=, =list_extras=)
+  :spec: =specs/CLI/extensions.md= "ah extensions list"
+  :kind: gap
+  :severity: medium
+  :source: audit-ah-cli-a, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The =List= variant declares one flag:
+
+  #+begin_example
+  List {
+      /// Only Extensions whose manifest declares this category (`practice`).
+      #[arg(long)]
+      category: Option<String>,
+  },
+  #+end_example
+
+  (crates/ah-cli/src/extensions/commands.rs:157-161@0abed1535a, =ExtensionsCommands::List=).
+  =list_extras= (commands.rs:502@0abed1535a) takes only =category= and =json=; it always lists every
+  installed Extension plus every built-in, whatever the scope or the current workspace's enablement.
+  So =ah extensions list --installed=, =--active= and =--scope repo= are rejected by clap as unknown
+  arguments.
+
+  The documented =--json= is not a =list= flag either: =--json= is declared on =ExtensionsArgs=
+  without =global = true= (commands.rs:143-147@0abed1535a), and that local =json= id keeps the
+  root's global =--json= (crates/ah-cli/src/lib.rs:406) from being propagated to =list= and =info=.
+  =ah extensions --json list= and =ah --json extensions list= (what
+  =crates/ah-cli/tests/browser_bundled_site_packs.rs:371= uses) work; =ah extensions list --json=, as
+  the list block documents, should be refused. This part is inferred from clap's
+  global-propagation rule and not run; the same shape was found for =ah browser-profiles list --json=
+  in this audit.
+
+* Expected
+
+  specs/CLI/extensions.md:35-40@0abed1535a ("ah extensions list", OPTIONS):
+
+  #+begin_example
+  --scope <SCOPE>              Filter by scope (tenant, team, workspace, repo)
+  --installed                  Show only locally cached/installed Extensions
+  --active                     Show Extensions enabled for the current workspace
+  --category <CATEGORY>        Show only Extensions whose manifest declares the category
+  --json                       Output the list in structured JSON format
+  #+end_example
+
+  Either the three filters are implemented, or the spec block drops them (or marks them planned).
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Code reading: =grep -n 'installed\|active\|scope' crates/ah-cli/src/extensions/commands.rs= finds no
+  =#[arg]= for =installed= or =active= anywhere in =ExtensionsCommands=, and the only =scope= args are on
+  =Add=, =Remove= and =Install=. =ah extensions list= is not one of the commands pinned by
+  =crates/ah-cli/tests/cli_doc_flag_parity.rs= (=COMMANDS= lists only =ah extensions connector-gateway=
+  from this group), so the drift is not caught. No issue, milestone (=2026-09-25-Extensions=,
+  =2026-10-06-Enabled-Practices=) or known-gap records it. Inferred from code reading, not run.
+
+* Related
+
+  - =specs/CLI/extensions.md= "ah extensions info" (separate issue on info's fields).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah extensions list --installed= (and =--active=, =--scope repo=, and probably =--json=) exits 2
+  with "unexpected argument".
+  Test: add =DocumentedCommand { heading: "ah extensions list", argv: &["extensions", "list"] }= to
+  =COMMANDS= in =crates/ah-cli/tests/cli_doc_flag_parity.rs=; it fails today naming the three flags.

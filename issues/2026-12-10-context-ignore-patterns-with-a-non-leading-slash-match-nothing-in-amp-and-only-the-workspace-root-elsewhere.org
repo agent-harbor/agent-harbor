@@ -1,0 +1,88 @@
+#+TITLE: context.ignore patterns with a non-leading slash match nothing in Amp and only at the workspace root elsewhere
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: crates/ah-agents/src/agent_config/session_settings.rs (=deny_glob=)
+  :spec: specs/Shared-Agent-Configuration/Session-Settings.md § Context exclusion
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =deny_glob= turns each =context.ignore= pattern into the glob of a deny rule. It treats a
+  pattern as anchored only when it starts with =/=, and it appends =**= to a trailing =/=
+  before it asks whether the pattern is a single segment. So =secrets/= becomes
+  =secrets/**=, which contains a =/= and is kept relative, and so is an inner-slash pattern
+  such as =config/keys.json=:
+  - Amp (=DenyStyle::AmpReject=): Amp matches a rule against the absolute path its Read tool is
+    given; the function's own comment records the 2026-12-05 measurement that "a
+    workspace-relative =secrets/**= does not match =<workspace>/secrets/x=". Every pattern with
+    a slash that is not leading is delivered as a relative glob that matches no path, so its
+    rule refuses nothing.
+  - OpenCode (=DenyStyle::GlobDeny=, matched against the workspace-relative path):
+    =secrets/= becomes =secrets/**=, which covers =./secrets/= and not =pkg/secrets/=.
+  - Claude Code and Grok Build (=DenyStyle::ReadRule=): =Read(secrets/**)=; under the gitignore
+    matching these rules use, a pattern with an inner slash is anchored, so the rule covers the
+    root =secrets/= only.
+
+  Each is reported =delivered=. =deny_globs_translate_gitignore_patterns= tests =/secrets/=,
+  =*.pem=, =/build/out= and =!keep.pem=, and no unanchored pattern that holds a slash.
+
+* Expected
+
+  Session-Settings.md § Context exclusion: =agent-config.context.ignore= is an "array of
+  gitignore-syntax patterns", "Files the agent must not read or index". For Amp: "Amp matches
+  the absolute path its Read tool is given, so an anchored pattern becomes
+  =<workspace>/<pattern>=". The translation: "a leading =/= anchors it at the workspace root
+  (=./…= in a =Read(...)= rule, the bare path in a glob), a trailing =/= covers the directory's
+  contents (=…/**=), an unanchored single-segment pattern is =**/<pattern>= in OpenCode's and
+  Amp's globs".
+
+  In gitignore syntax a trailing =/= does not anchor a pattern (=secrets/= matches a =secrets=
+  directory at any depth), and a slash anywhere else does (=config/keys.json= is relative to the
+  root). So =secrets/= is an unanchored single-segment pattern, =**/secrets/**= in OpenCode and
+  Amp, and an inner-slash pattern is anchored: =<workspace>/config/keys.json= in Amp. Where a
+  form cannot express a pattern exactly, the line is =partial= or =unsupported= with the
+  reason, not =delivered=.
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  Inferred from reading at agents 3ea0520f; nothing was run.
+  - =specs/Shared-Agent-Configuration/Session-Settings.md=: lines 172-204.
+  - =crates/ah-agents/src/agent_config/session_settings.rs=: lines 1134-1173 (=deny_glob=; the
+    trailing =**= appended at 1152-1154 before the single-segment test at 1169), 1553-1600
+    (=deny_effect=), 1842-1870 (the unit test).
+  - =crates/ah-scenario-format/src/agent_question/config_facet/session_settings.rs=: lines
+    146-156 (=DenyStyle=), and the =context.ignore= records of Claude Code (535), OpenCode (1138),
+    Amp (1271) and Grok Build (1367).
+
+* Suggested direction
+
+  Decide anchoring before rewriting: a pattern is anchored when it has a =/= before its last
+  character; strip a trailing =/= into "and its contents" after that test. Then an unanchored
+  pattern becomes =**/<pattern>= in every glob form (and in Claude Code's and Grok's =Read()=
+  rules, which also need =**/= once =/**= is appended), and an anchored one becomes
+  =<workspace>/<pattern>= for Amp.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. Unit tests beside =deny_globs_translate_gitignore_patterns= in
+  =crates/ah-agents/src/agent_config/session_settings.rs=: =deny_glob("secrets/", GlobDeny)= is
+  =**/secrets/**= (today =secrets/**=); =deny_glob("secrets/", AmpReject, "/ws")= is
+  =**/secrets/**= and =deny_glob("config/keys.json", AmpReject, "/ws")= is
+  =/ws/config/keys.json= (today both relative); =deny_glob("secrets/", ReadRule)= is
+  =Read(**/secrets/**)=. The effect, with =amp permissions test= as in the 2026-12-05
+  measurement: the delivered rule for =config/keys.json= rejects a Read of
+  =<workspace>/config/keys.json=. Negative controls: =/secrets/= already gives =/ws/secrets/**=
+  for Amp, and =*.pem= gives =**/*.pem=.

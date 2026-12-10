@@ -1,0 +1,70 @@
+#+TITLE: The ah desktop synopsis gives the wrong arguments for focus, action, scroll, drag and screenshot and lists remote-view-start/stop, --format and --display, which do not exist
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/use_cmd/desktop/mod.rs= (=DesktopCommands=), =actions.rs= (=FocusArgs=, =DoActionArgs=), =pointer.rs= (=ScrollArgs=, =DragArgs=), =capture.rs= (=ScreenshotArgs=), =tree.rs= (=TreeArgs=), =session.rs= (=SessionCommands::RemoteView=)
+  :spec: =specs/CLI/desktop.md= "ah desktop" (SUBCOMMANDS, OPTIONS) and "JSON results"
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-a, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  | Spec synopsis (desktop.md@0abed1535a) | Binary (code@0abed1535a) |
+  |---------------------------------------+--------------------------|
+  | :33 =focus <WINDOW_ID>= "Bring a specific application window to the foreground" | =Focus(actions::FocusArgs)= (mod.rs:107): "Set keyboard focus to an element"; positional =path= is an element path (actions.rs:52-54). Window-raising is =focus-window= |
+  | :34 =action <NAME>= | =DoActionArgs= (actions.rs:18-23): two positionals, =<PATH> <ACTION>= |
+  | :38 =scroll <DX> <DY>= | =ScrollArgs= (pointer.rs:70-85): no positionals; =--x=, =--y= (default 0), required =--direction=, =--amount= (default 120) |
+  | :39 =drag <X1> <Y1> <X2> <Y2>= | =DragArgs= (pointer.rs:110-117): no positionals; =--from=, =--to= |
+  | :40 =screenshot [PATH]= | =ScreenshotArgs= (capture.rs:56-57): no positional; =--output/-o= |
+  | :46 =remote-view-start / stop= | no such subcommand; it is =ah desktop session remote-view start/stop/status= (session.rs:76, =session_remote_view.rs:4-9= says the top-level =remote-view-start/-stop/-status= were removed) |
+  | :57 =--format <FORMAT>= (text, json, xml) | no =--format= on any desktop command (=TreeArgs=, tree.rs:18-41, has =--json= and =--max-depth=) |
+  | :58 =--display <ID>= | no =--display= on any desktop command |
+
+  The spec's own "JSON results" table agrees with the code, not with its synopsis:
+  desktop.md:90-91 gives =action= the =data= fields =path=, =action= and =focus= the field =path=;
+  :88-89 give =scroll= =x, y, direction, amount= and =drag= =from= and =to=.
+
+  The binary also has subcommands the synopsis omits: =session= (whose =new= options the spec does
+  list at :68-72), =text=, =wait=, =run-script=, =launch=, =list-apps= (both used by the JSON section
+  at :84 and :101), =capture-pass=, =sr-*=, =profile-create=, =profile-login=, =stop-all=, =resume=,
+  =webdriver-run= (mod.rs:84-176).
+
+* Expected
+
+  specs/CLI/desktop.md:25-66@0abed1535a ("ah desktop", SUBCOMMANDS and OPTIONS) should describe the
+  commands the binary has: =focus <PATH>= (element focus), =action <PATH> <ACTION>=,
+  =scroll --direction ... [--x --y --amount]=, =drag --from X,Y --to X,Y=,
+  =screenshot [--output PATH]=, =session remote-view start|stop|status=, and no =--format= /
+  =--display= (or the code gains them). As written, the synopsis contradicts the spec's own JSON
+  results table (desktop.md:82-91).
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Code reading of the args structs cited above; =grep -rn 'long = "format"\|pub display' crates/ah-cli/src/use_cmd/desktop/=
+  finds only =session_supervisor.rs:28= (a struct field, not a flag). =ah desktop= is not pinned in
+  =COMMANDS= of =crates/ah-cli/tests/cli_doc_flag_parity.rs=, and that test's heading scan only
+  checks that =ah desktop= exists. No issue or milestone records it. Inferred from code reading,
+  not run.
+
+* Related
+
+  - =specs/Computer-Use/GuiAssert-Substrate.md= (per-subcommand mapping).
+  - =milestones/Interactive-Login-Requests.milestones.org= (M6 removed the top-level remote-view
+    subcommands).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - =ah desktop scroll 0 -120= and =ah desktop drag 10 10 200 200= exit 2 (unexpected positional
+    arguments).
+  - =ah desktop tree --format xml= and =ah desktop screenshot --display 1= exit 2.
+  - =ah desktop remote-view-start= exits 2 ("unrecognized subcommand").
+  - =ah desktop focus 12345= treats =12345= as an element path, not a window id.
