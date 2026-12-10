@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: resolved in part -- the launchers' writes into a managed home go through crates/ah-agents/src/managed_home_files.rs, which refuses a symbolic link on the way or at the file, and a host-home launch writes no session configuration into the operator's home (Qwen Code, the turn hooks, the credential copy, Claude Code, Gemini CLI, Goose, ACP, opencode, Grok, Muse, Copilot, Amp, Codex); the writes under "Open" remain
+  :status: resolved in part -- the launchers' writes into a managed home go through crates/ah-agents/src/managed_home_files.rs, which refuses a symbolic link on the way or at the file, and a host-home launch writes no session configuration into the operator's home (Qwen Code, the turn hooks, the credential copy, Claude Code, Gemini CLI, Goose, ACP, opencode, Grok, Muse, Copilot, Amp, Codex), and a Codex launch against a custom API server no longer deletes the operator's exported ChatGPT login; the writes under "Open" remain
   :recorded: 2026-12-10
   :resolved: 2026-12-10
   :observed_in: agent-harbor =agents= @ 427c47d67d (code reading and =ah-agents= unit tests; no agent binary was launched)
@@ -93,6 +93,16 @@
     literal HTTP header values are set as variables on the command and named
     in =env_http_headers=, so they stay off the command line. Details per
     launcher are under "Sweep".
+  - *Codex's exported login.* An isolated launch against a custom API
+    server (=--llm-api=), with credential copy on, no key of its own and an
+    exported =CODEX_HOME= holding a ChatGPT login, ran Codex on that
+    =CODEX_HOME= directly and then removed its =auth.json= so that Codex
+    would pick API-key auth: it deleted the operator's real login
+    (=crates/ah-agents/src/codex.rs=, =prepare_launch=, the custom-API
+    branch, @427c47d67d). Such a launch now runs on the managed home's
+    =.codex= (the login is copied there and the copy removed), and the
+    removal only ever unlinks =auth.json= in the managed home's own =.codex=,
+    without following a link at =.codex=.
   - *Behaviour changes.* New directories are =0700= and new files =0600=
     (before: the umask). A link planted in a managed home fails the launch
     (before: the write went through it). A host-home launch no longer
@@ -127,6 +137,9 @@
   | green 3                 | 8a452f1f83 (+ Grok, Muse)               | 82 passed, 1 ignored (a live test)                            |
   | green 4                 | 1c0f77423c (+ Copilot, Amp, Codex)      | 241 passed, 2 failed (environment, see below)                 |
   | green, merged           | 1490acc29d (fix + =agents= f358c1fb7f)  | 2374 passed, 6 ignored, 25 failed (environment, see below)    |
+  | red, Codex login        | bdf9d08af7 (=agents= f358c1fb7f + test) | fails: the operator's exported =auth.json= was removed        |
+  | green, Codex login      | c7df2450b8 (6afba9d311 + this fix)      | =codex::= and =acp::=: 132 passed                             |
+  | mutation E              | the exported login's home used directly | fails: Codex ran on it (the removal guard kept the login)     |
 
   The two failures of green 4 are older Copilot tests
   (=placeholder_after_agent_launch_config_preserves_both_copilot_credential_roles=,
@@ -159,8 +172,9 @@
   - the =<agent>_refuses_...= and =<agent>_host_home_launch_...= tests in
     =claude.rs=, =gemini.rs=, =goose/mod.rs=, =acp.rs=, =opencode.rs=,
     =grok.rs=, =muse.rs=, =copilot.rs=, =amp.rs= and =codex.rs=, with
-    =goose_launch_in_the_callers_own_home_copies_nothing_into_it= and
-    =copilot_never_writes_through_a_config_json_link_in_a_managed_home=.
+    =goose_launch_in_the_callers_own_home_copies_nothing_into_it=,
+    =copilot_never_writes_through_a_config_json_link_in_a_managed_home= and
+    =codex_custom_api_launch_never_removes_the_operators_exported_login=.
 
 * Sweep: every launcher in =crates/ah-agents=
 
@@ -180,7 +194,7 @@
   | Muse              | link             | fixed: =settings.json= seeding, the snapshot plugin bundle                                                                                                                                                                          |
   | Copilot CLI       | link, host       | fixed: =config.json= (Copilot's own migration link is left alone and the rewrite skipped), skills; open: =mcp-config.json=                                                                                                         |
   | Amp               | link, host       | fixed: the data and config directories, skills                                                                                                                                                                                      |
-  | Codex CLI         | link, host       | fixed: the login and config copy, MCP =config.toml= (host home: =-c= overrides), skills; open: the =auth.json= removal, the resumed rollout, the prompt directory                                                                  |
+  | Codex CLI         | link, host       | fixed: the login and config copy, MCP =config.toml= (host home: =-c= overrides), skills, the =auth.json= removal from an exported login's =CODEX_HOME=; open: the resumed rollout, the prompt directory                       |
   | Antigravity CLI   | link (partly)    | the credential copy and turn hooks go through the fixed shared writers; open: the home directory, the settings seed (it checks the directories before writing, not the files), the keyring markers                                  |
   | Antigravity GUI   | host             | open: =resolve_project= writes =~/.gemini/config/projects/<uuid>.json= (all policies =ALLOW=) and =projects.json= into the home of the running desktop app, which is the operator's own by construction; needs a design decision |
   | Cursor, Cursor GUI | --              | excluded (covered by =ahsec-agent-sandbox-cursor-minimax-delivery=); their turn hooks and credential copy go through the fixed shared writers                                                                                       |
@@ -189,10 +203,6 @@
 
 * Open
 
-  - *Codex =auth.json= removal (high).* On an isolated launch with an
-    =--llm-api= server, credential copy on and an exported =CODEX_HOME=
-    holding a ChatGPT login, =prepare_launch= uses that =CODEX_HOME=
-    directly and then removes its =auth.json=: the operator's real login.
   - *=mcp-config.json= (Claude Code, Copilot).* Written with
     =std::fs::write= in the launch home: it follows a leaf link in a managed
     home, and a host-home launch leaves =~/mcp-config.json= behind.

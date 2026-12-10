@@ -599,6 +599,20 @@ pub async fn prepare_session_codex_home(
     session_home: &Path,
     copy_credentials: bool,
 ) -> AgentResult<PathBuf> {
+    prepare_session_codex_home_with(session_home, copy_credentials, true).await
+}
+
+/// [`prepare_session_codex_home`], where `use_exported_login_home` says
+/// whether an exported `CODEX_HOME` holding a ChatGPT login may be handed
+/// back to be used directly. A launch against a custom API server passes
+/// `false`: it runs on API-key auth and removes `auth.json` from the
+/// CODEX_HOME it runs on, so that home must be the managed home's own copy,
+/// never the operator's exported login.
+async fn prepare_session_codex_home_with(
+    session_home: &Path,
+    copy_credentials: bool,
+    use_exported_login_home: bool,
+) -> AgentResult<PathBuf> {
     let codex_home = session_home.join(CODEX_DIR);
 
     // Create the .codex directory if it doesn't exist. A symbolic link (or a
@@ -617,7 +631,9 @@ pub async fn prepare_session_codex_home(
     if copy_credentials {
         if let Some(source_codex_home) = explicit_codex_home() {
             if source_codex_home != codex_home {
-                if explicit_codex_home_should_be_used_directly(&source_codex_home).await {
+                if use_exported_login_home
+                    && explicit_codex_home_should_be_used_directly(&source_codex_home).await
+                {
                     return Ok(source_codex_home);
                 }
 
@@ -2341,8 +2357,16 @@ impl AgentExecutor for CodexAgent {
         // `prepare_session_codex_home` hands back to be used directly. The
         // MCP servers then travel as `-c` overrides, and skills are skipped.
         let (codex_home, session_files) = if using_custom_home {
-            let codex_home =
-                prepare_session_codex_home(&config.home_dir, should_copy_credentials).await?;
+            // A launch against a custom API server never runs on the
+            // operator's exported ChatGPT-login CODEX_HOME: it removes
+            // `auth.json` from the home it runs on (below), which must be the
+            // managed home's own copy.
+            let codex_home = prepare_session_codex_home_with(
+                &config.home_dir,
+                should_copy_credentials,
+                api_server.is_none(),
+            )
+            .await?;
             let session_files = (codex_home == config.home_dir.join(CODEX_DIR))
                 .then(|| SessionCodexFiles::managed_home(&config.home_dir));
             (codex_home, session_files)
@@ -2495,15 +2519,26 @@ impl AgentExecutor for CodexAgent {
             // already selected and exported at the top of this function; in
             // custom-home mode strip any copied OAuth auth.json from the
             // session CODEX_HOME so Codex selects ApiKey mode.
+            //
+            // Only ever the managed home's own `.codex`: with a custom API
+            // server the launch never runs on the operator's exported
+            // CODEX_HOME (`prepare_session_codex_home_with`), and the file is
+            // unlinked without following a link at `.codex`.
             if using_custom_home {
-                let auth_path = codex_home.join("auth.json");
-                if auth_path.exists() {
-                    if let Err(e) = std::fs::remove_file(&auth_path) {
-                        debug!(
+                if codex_home == config.home_dir.join(CODEX_DIR) {
+                    match remove_managed_codex_file(&config.home_dir, "auth.json") {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => debug!(
                             "Failed to remove session auth.json before launching with custom API server: {}",
                             e
-                        );
+                        ),
                     }
+                } else {
+                    warn!(
+                        codex_home = %codex_home.display(),
+                        "Not removing auth.json from a CODEX_HOME that is not the managed home's own"
+                    );
                 }
             }
             // Codex selects ApiKey auth from the PRESENCE of a key, so a custom
@@ -3862,6 +3897,73 @@ mod tests {
             .prepare_launch(config)
             .await
             .expect("explicit OAuth CODEX_HOME should satisfy unattended real-provider auth");
+    }
+
+    /// An isolated launch against a custom API server (`--llm-api`), with
+    /// credential copy on and no key of its own, while the operator exports a
+    /// `CODEX_HOME` that holds a ChatGPT login. `prepare_session_codex_home`
+    /// hands such a home back to be used directly, and the custom-API branch
+    /// then removed `auth.json` from the CODEX_HOME it ran on, so that Codex
+    /// would pick API-key auth: it deleted the operator's real ChatGPT login.
+    /// A launch with a custom API server runs on the managed home's `.codex`
+    /// instead (the login is copied there, and the copy removed), and the
+    /// operator's exported `CODEX_HOME` is left byte for byte.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn codex_custom_api_launch_never_removes_the_operators_exported_login() {
+        use tempfile::TempDir;
+
+        const OPERATOR_LOGIN: &str = r#"{"auth_mode":"chatgpt","tokens":{"access_token":"oauth-access-token","id_token":"oauth-id-token"}}"#;
+
+        let real_home = TempDir::new().unwrap();
+        let operator_codex_home = TempDir::new().unwrap();
+        let managed_home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let _home = EnvVarGuard::set_home(real_home.path().as_os_str());
+        let _codex_home = EnvVarGuard::set("CODEX_HOME", operator_codex_home.path().as_os_str());
+        let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
+        let _openai_key_file = EnvVarGuard::remove("OPENAI_API_KEY_FILE");
+        let _openai_base = EnvVarGuard::remove("OPENAI_BASE_URL");
+        let _openai_api_base = EnvVarGuard::remove("OPENAI_API_BASE");
+        let _codex_api_base = EnvVarGuard::remove("CODEX_API_BASE");
+        let operator_login = operator_codex_home.path().join("auth.json");
+        std::fs::write(&operator_login, OPERATOR_LOGIN).unwrap();
+
+        let agent = CodexAgent {
+            binary_path: "true".to_string(),
+        };
+        let mut config = AgentLaunchConfig::new(managed_home.path())
+            .working_dir(work.path())
+            .copy_credentials(true)
+            .interactive(false)
+            .prompt("hello");
+        config.api_server = Some("http://127.0.0.1:9/v1".to_string());
+        assert!(
+            config.uses_isolated_home(),
+            "the temp home must stand for a managed home"
+        );
+        assert!(
+            config.api_key.is_none(),
+            "the launch must have no key of its own"
+        );
+        let cmd = agent.prepare_launch(config).await.expect("prepare the custom-API launch");
+
+        assert_eq!(
+            std::fs::read_to_string(&operator_login).ok().as_deref(),
+            Some(OPERATOR_LOGIN),
+            "a custom-API launch removed or rewrote the operator's exported ChatGPT login"
+        );
+        assert_eq!(
+            command_env_path(&cmd, "CODEX_HOME"),
+            Some(managed_home.path().join(".codex")),
+            "a custom-API launch must run on the managed home's CODEX_HOME"
+        );
+        assert!(
+            !managed_home.path().join(".codex/auth.json").exists(),
+            "the copied ChatGPT login must not stay in the session's CODEX_HOME, \
+             or Codex ignores the custom API server"
+        );
     }
 
     #[tokio::test]
