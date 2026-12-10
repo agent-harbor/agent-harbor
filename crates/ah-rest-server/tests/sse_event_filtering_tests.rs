@@ -624,6 +624,7 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         SessionEvent::SpendWarning(_) => "SpendWarning",
         SessionEvent::BudgetCircuitBreakerTripped(_) => "BudgetCircuitBreakerTripped",
         SessionEvent::BudgetOverrideApproved(_) => "BudgetOverrideApproved",
+        SessionEvent::BudgetConstraintExpired(_) => "BudgetConstraintExpired",
         SessionEvent::LlmTrafficCapReached(_) => "LlmTrafficCapReached",
         SessionEvent::ProxySilence(_) => "ProxySilence",
         SessionEvent::InvestigationVerdict(_) => "InvestigationVerdict",

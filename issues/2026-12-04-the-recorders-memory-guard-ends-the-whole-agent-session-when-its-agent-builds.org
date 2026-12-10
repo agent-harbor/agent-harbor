@@ -220,6 +220,20 @@
    =specs/Agent-Notification-Channel.md= § Delivery policy, class 1:
    =session.memory_pressure=.
 
+* Further occurrence, 2026-12-09: light-gate's client on bare-001 (growth, not yet ended)
+
+  Reported by agent-upgrades (capture by hub-perf: bare-001
+  =~/.local/state/daemon-growth/bare-001-lightgate-client-20261209T1838Z/=,
+  with status, smaps_rollup, fd kinds and command line). light-gate's
+  =ah claude= (0.6.22, pid 2056387, launched in place through ah-lite, so
+  the recorder runs in this process) was at 4.78 GB RSS (high-water mark
+  5.14 GB), all anonymous, after 3 h 21 min, while its agent ran heavy
+  cargo and nix builds (clippy over the workspace, musl measurements of
+  the sandbox crates): 23 threads, 49 sockets. The command-trace queue is
+  bounded since 2e8567ec45, so something else in the recorder grows by
+  gigabytes during builds; candidates to check with PMB-AREQ6 are the
+  terminal model's scrollback and the per-command trace state.
+
 * Further occurrence, 2026-12-08: voice-mgr's notification-routing session
 
   Reported by agent-upgrades: the recorder's memory guard ended voice-mgr's

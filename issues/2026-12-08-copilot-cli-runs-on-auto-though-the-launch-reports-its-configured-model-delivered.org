@@ -77,3 +77,17 @@
     that names =--model gpt-5-mini= keeps it. So the first reading above
     stands: what remains is how Copilot CLI 1.0.105's interactive session
     treats the argument, to be measured with the row's test credential.
+  - Measured against the SAC-M8 stand-in provider (2026-12-09, arch,
+    Copilot CLI 1.0.105, dummy placeholder token, private home; logs under
+    =.result/sac-m8-standin/=): with =--model claude-haiku-4.5= on the
+    interactive launch's argv and a model catalog (=GET /models=) that did
+    not list that model, both requests of the command's turn named
+    =claude-sonnet-4= (=matrix-4.log=, the row failed its model line). With
+    the catalog listing =claude-haiku-4.5= as a Copilot catalog entry
+    (=llm-api-proxy test-server --catalog-model=), both named
+    =claude-haiku-4.5= and the model line passed (=matrix-5.log=,
+    =final-matrix.log=); Copilot CLI did not call =POST /auto= either time.
+    So Copilot CLI 1.0.105 honours =--model= when its catalog offers the
+    model and silently runs another when it does not. What the operator's
+    login's catalog offered on 2026-12-08, and why that run went to Auto,
+    is not measured (no real Copilot run); the issue stays open for that.

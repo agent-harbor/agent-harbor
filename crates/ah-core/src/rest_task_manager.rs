@@ -628,6 +628,12 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
             tool_execution_id: None,
             ts: datetime_ts,
         },
+        ah_rest_api_contract::SessionEvent::BudgetConstraintExpired(event) => SessionEvent::Log {
+            level: LogLevel::Info,
+            message: crate::local_task_manager::budget_constraint_expired_message(&event),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
         ah_rest_api_contract::SessionEvent::DispatcherRestarted(event) => SessionEvent::Log {
             level: LogLevel::Info,
             message: format!(
