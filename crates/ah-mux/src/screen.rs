@@ -28,7 +28,9 @@ use regex::Regex;
 use tracing::{debug, error, info, instrument, warn};
 
 use crate::MuxError;
-use crate::utils::{TimedCommandError, command_output_with_timeout, shell_quote};
+use crate::utils::{
+    TimedCommandError, command_line_in_dir, command_output_with_timeout, shell_quote,
+};
 
 static INIT: Once = Once::new();
 
@@ -111,7 +113,7 @@ fn screen_checked_output(command: Command, operation: &str) -> Result<Output, Mu
 /// plain `bash` when there is neither.
 ///
 /// The script is one word quoted with [`shell_quote`] (and the cwd inside it
-/// another, see [`screen_window_script`]), so the window's shell hands
+/// another, see [`command_line_in_dir`]), so the window's shell hands
 /// `bash -lc` the script byte for byte and the caller's quoting inside it is
 /// untouched. This is the shell-level text only: it reaches the window
 /// through `screen -X stuff`, whose argument screen decodes again
@@ -124,8 +126,8 @@ fn build_screen_stuff_shell_command(
     initial_cmd: Option<&str>,
 ) -> String {
     let script = match (cwd, initial_cmd) {
-        (_, Some(cmd)) => screen_window_script(cwd, cmd),
-        (Some(_), None) => screen_window_script(cwd, "bash"),
+        (_, Some(cmd)) => command_line_in_dir(cwd, cmd),
+        (Some(_), None) => command_line_in_dir(cwd, "bash"),
         (None, None) => return "bash\n".to_string(),
     };
 
@@ -147,16 +149,6 @@ fn escape_screen_command_arg(arg: &str) -> String {
         escaped.push(c);
     }
     escaped
-}
-
-/// The `sh -c` script a new window runs: `command` (a full shell command
-/// line, as on every backend), started in `cwd` (quoted with the crate's one
-/// quoting function, [`shell_quote`]).
-fn screen_window_script(cwd: Option<&std::path::Path>, command: &str) -> String {
-    match cwd {
-        Some(cwd) => format!("cd -- {} && {command}", shell_quote(&cwd.to_string_lossy())),
-        None => command.to_string(),
-    }
 }
 
 /// The `screen -Q windows` format this adapter lists windows with: one
@@ -439,7 +431,7 @@ impl Multiplexer for ScreenMultiplexer {
             .arg(escape_screen_command_arg(task_name));
         if let Some(init_command) = opts.init_command {
             new_window_command.arg("sh").arg("-c").arg(escape_screen_command_arg(
-                &screen_window_script(opts.cwd, init_command),
+                &command_line_in_dir(opts.cwd, init_command),
             ));
         }
         if let Err(error) = screen_output(new_window_command, "screen -t task") {
@@ -1513,10 +1505,10 @@ mod tests {
         );
         assert_eq!(escape_screen_command_arg("ah-attach-1"), "ah-attach-1");
         assert_eq!(
-            screen_window_script(Some(std::path::Path::new("/tmp/it's here")), "ah x"),
+            command_line_in_dir(Some(std::path::Path::new("/tmp/it's here")), "ah x"),
             r"cd -- '/tmp/it'\''s here' && ah x"
         );
-        assert_eq!(screen_window_script(None, "ah x"), "ah x");
+        assert_eq!(command_line_in_dir(None, "ah x"), "ah x");
     }
 
     /// The formatted window listing keeps titles with spaces whole and skips

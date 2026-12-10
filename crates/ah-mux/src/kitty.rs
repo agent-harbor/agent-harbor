@@ -37,7 +37,7 @@
 //! See: <https://sw.kovidgoyal.net/kitty/remote-control/>
 
 use crate::utils::{
-    TimedCommandError, build_env_wrapped_argv, command_output_with_timeout, shell_quote,
+    TimedCommandError, build_env_wrapped_argv, command_line_in_dir, command_output_with_timeout,
 };
 use ah_mux_core::TestMultiplexer;
 use ah_mux_core::*;
@@ -888,11 +888,7 @@ impl Multiplexer for KittyMultiplexer {
 
         // The line typed into the pane's shell: the caller's command line as
         // is, after a `cd` to the working directory quoted as one word.
-        let full_cmd = if let Some(cwd) = opts.cwd {
-            format!("cd -- {} && {}", shell_quote(&cwd.to_string_lossy()), cmd)
-        } else {
-            cmd.to_string()
-        };
+        let full_cmd = command_line_in_dir(opts.cwd, cmd);
 
         let text = format!("{}\r", full_cmd); // \r is carriage return (Enter key)
 

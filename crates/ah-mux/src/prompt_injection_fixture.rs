@@ -287,9 +287,15 @@ impl InjectionFixture {
     /// Run `check` with the label and text of every prompt, then fail with
     /// the failures of all of them at once, so a red run shows what each
     /// prompt did rather than stopping at the first.
-    pub(crate) fn for_each_prompt(&self, mut check: impl FnMut(&str, &str)) {
+    pub(crate) fn for_each_prompt(&self, check: impl FnMut(&str, &str)) {
+        self.for_each_prompt_with(&[], check);
+    }
+
+    /// [`InjectionFixture::for_each_prompt`] over the hostile prompts and
+    /// then `extra`, prompts aimed at the escaping of one backend.
+    pub(crate) fn for_each_prompt_with(&self, extra: &[String], mut check: impl FnMut(&str, &str)) {
         let mut failures = Vec::new();
-        for (index, prompt) in self.prompts.iter().enumerate() {
+        for (index, prompt) in self.prompts.iter().chain(extra).enumerate() {
             let label = format!("prompt {index}");
             self.reset_records();
             let outcome =
@@ -308,7 +314,7 @@ impl InjectionFixture {
             "[{}] {} of {} prompts failed:\n{}",
             self.backend,
             failures.len(),
-            self.prompts.len(),
+            self.prompts.len() + extra.len(),
             failures.join("\n")
         );
     }

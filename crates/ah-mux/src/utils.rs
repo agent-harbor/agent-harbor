@@ -4,6 +4,7 @@
 //! Shared utilities for terminal multiplexer implementations
 
 use std::io::{Read, Write};
+use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -131,6 +132,27 @@ pub fn shell_quote(word: &str) -> String {
 /// splits back into exactly `argv`.
 pub fn shell_join<S: AsRef<str>>(argv: &[S]) -> String {
     argv.iter().map(|word| shell_quote(word.as_ref())).collect::<Vec<_>>().join(" ")
+}
+
+/// The shell command that changes to `dir`: `cd -- 'DIR'`, the directory
+/// quoted with [`shell_quote`] (it is data) and `--` ending the options, so
+/// a name that starts with `-` is still a directory. A name that is not
+/// valid UTF-8 is converted lossily (U+FFFD for each invalid sequence), as
+/// every path this crate hands a terminal is.
+pub fn cd_command(dir: &Path) -> String {
+    format!("cd -- {}", shell_quote(&dir.to_string_lossy()))
+}
+
+/// The shell command line that runs the caller's command line `cmd` from
+/// `dir`: [`cd_command`] and, only once it succeeded, `cmd` as it is
+/// (`cd -- 'DIR' && CMD`); `cmd` alone without a directory. The backends
+/// that type a command into a pane's shell, or hand one to `sh -c`, start it
+/// in the pane's working directory with this.
+pub fn command_line_in_dir(dir: Option<&Path>, cmd: &str) -> String {
+    match dir {
+        Some(dir) => format!("{} && {cmd}", cd_command(dir)),
+        None => cmd.to_string(),
+    }
 }
 
 /// The inverse of [`shell_join`] for its own output, used to redact a joined
@@ -729,6 +751,42 @@ mod tests {
         ] {
             assert_eq!(split_shell_joined(not_joined), None, "{not_joined:?}");
         }
+    }
+
+    /// `command_line_in_dir` runs the command in exactly the directory,
+    /// whatever its name holds (blanks, quotes, `$(…)`, a leading `-`, line
+    /// breaks), and runs nothing of the name; when `cd` fails, the command
+    /// does not run at all.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn command_line_in_dir_runs_the_command_in_any_directory_name() {
+        let root = tempfile::tempdir().expect("create a temporary directory");
+        let run = |line: &str| {
+            Command::new("sh")
+                .arg("-c")
+                .arg(line)
+                .current_dir(root.path())
+                .reliable_output()
+                .expect("run sh")
+        };
+        for name in AWKWARD_WORDS.iter().filter(|name| !name.is_empty() && !name.contains('/')) {
+            let dir = root.path().join(name);
+            std::fs::create_dir(&dir).expect("create the directory");
+            let output = run(&command_line_in_dir(Some(&dir), "pwd"));
+            assert!(output.status.success(), "{name:?}: {output:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                format!("{}\n", dir.display()),
+                "{name:?}: {}",
+                command_line_in_dir(Some(&dir), "pwd")
+            );
+        }
+        let missing = root.path().join("missing dir; echo name ran");
+        let output = run(&command_line_in_dir(Some(&missing), "echo command ran"));
+        assert!(!output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert_eq!(command_line_in_dir(None, "echo x"), "echo x");
     }
 
     /// The argv puts `env`, then this process's PATH, then each variable

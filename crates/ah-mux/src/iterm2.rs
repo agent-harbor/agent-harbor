@@ -5,8 +5,17 @@
 //!
 //! Implements the Multiplexer trait for iTerm2 using its AppleScript interface.
 //! Based on the iTerm2 integration guide in specs/Terminal-Multiplexers/iTerm2.md
+//!
+//! Data (a command line, a directory, a title) reaches iTerm2 inside the
+//! AppleScript source that `osascript -e` compiles, always as a string literal
+//! made by [`applescript_string_literal`]. A pane runs a command by
+//! `write text`, which types the text and a newline into the session's
+//! shell; a working directory is data there too, so it is quoted for that
+//! shell ([`cd_command`], [`command_line_in_dir`]).
 
-use crate::utils::{TimedCommandError, command_output_with_timeout};
+use crate::utils::{
+    TimedCommandError, cd_command, command_line_in_dir, command_output_with_timeout,
+};
 use ah_mux_core::*;
 use std::ffi::OsStr;
 use std::process::Command;
@@ -66,6 +75,42 @@ fn timed_command_to_mux_error(command_name: &str, error: TimedCommandError) -> M
             MuxError::CommandFailed(format!("Failed to run {}: {}", command_name, other))
         }
     }
+}
+
+/// `text` as an AppleScript string literal, quotes included: the one way
+/// this backend puts data into an AppleScript source.
+///
+/// Inside a literal AppleScript gives the backslash and the double quote
+/// their special meaning, and writes them as `\\` and `\"`; it also reads
+/// `\n`, `\r` and `\t` as a linefeed, a return and a tab (AppleScript
+/// Language Guide, class reference, `text`, "Special String Characters":
+/// <https://developer.apple.com/library/archive/documentation/AppleScript/Conceptual/AppleScriptLangGuide/reference/ASLR_classes.html>).
+/// Every other character stands for itself. With both special characters
+/// escaped no text can end the literal early, so none is read as
+/// AppleScript; line breaks and tabs are escaped as well, so the literal
+/// stays on one line of the script.
+///
+/// Escaping only the quote is what this replaces: a `\"` in the text, as in
+/// a task prompt quoting C, became `\\"`, an escaped backslash and then the
+/// quote that ends the literal, so the rest of the prompt was read as
+/// AppleScript code, which can call `do shell script`; and a backslash
+/// before any other character, as in the caller's `'\''`, left an escape
+/// the Language Guide does not define.
+fn applescript_string_literal(text: &str) -> String {
+    let mut literal = String::with_capacity(text.len() + 2);
+    literal.push('"');
+    for c in text.chars() {
+        match c {
+            '\\' => literal.push_str("\\\\"),
+            '"' => literal.push_str("\\\""),
+            '\n' => literal.push_str("\\n"),
+            '\r' => literal.push_str("\\r"),
+            '\t' => literal.push_str("\\t"),
+            other => literal.push(other),
+        }
+    }
+    literal.push('"');
+    literal
 }
 
 /// iTerm2 multiplexer implementation using AppleScript
@@ -206,7 +251,7 @@ impl ITerm2Multiplexer {
                                 set sessionName to name of current session of w
                             end try
                         end try
-                        if sessionName contains "{}" then
+                        if sessionName contains {} then
                             set end of matchedWindows to "window-" & ((index of w) as text)
                         end if
                     end try
@@ -218,7 +263,7 @@ impl ITerm2Multiplexer {
                 return output
             end tell
         "#,
-            title_substr.replace("\"", "\\\"")
+            applescript_string_literal(title_substr)
         );
 
         let result = self.run_applescript(&script)?;
@@ -312,11 +357,11 @@ impl Multiplexer for ITerm2Multiplexer {
                 r#"
                 tell application "iTerm2"
                     tell current session of current tab of current window
-                        write text "cd {}"
+                        write text {}
                     end tell
                 end tell
             "#,
-                cwd.display()
+                applescript_string_literal(&cd_command(cwd))
             );
 
             self.run_applescript(&cd_script)?;
@@ -358,20 +403,17 @@ impl Multiplexer for ITerm2Multiplexer {
 
         if let Some(cmd) = initial_cmd {
             debug!("Running initial command in new pane: {}", cmd);
-            // Build the command with working directory if specified
-            let full_cmd = if let Some(cwd) = &opts.cwd {
-                format!("cd {} && {}", cwd.display(), cmd)
-            } else {
-                cmd.to_string()
-            };
+            // The caller's command line as it is, from the working directory
+            // (quoted for the session's shell), typed into the new session.
+            let full_cmd = command_line_in_dir(opts.cwd, cmd);
 
             script.push_str(&format!(
                 r#"
                 tell second session of current tab of current window
-                    write text "{}"
+                    write text {}
                 end tell
             "#,
-                full_cmd.replace("\"", "\\\"")
+                applescript_string_literal(&full_cmd)
             ));
         }
 
@@ -401,23 +443,20 @@ impl Multiplexer for ITerm2Multiplexer {
             "second session"
         };
 
-        // Build the command with working directory if specified
-        let full_cmd = if let Some(cwd) = &opts.cwd {
-            format!("cd {} && {}", cwd.display(), cmd)
-        } else {
-            cmd.to_string()
-        };
+        // The caller's command line as it is, from the working directory
+        // (quoted for the session's shell).
+        let full_cmd = command_line_in_dir(opts.cwd, cmd);
 
         let script = format!(
             r#"
             tell application "iTerm2"
                 tell {} of current tab of current window
-                    write text "{}"
+                    write text {}
                 end tell
             end tell
         "#,
             session_target,
-            full_cmd.replace("\"", "\\\"")
+            applescript_string_literal(&full_cmd)
         );
 
         self.run_applescript(&script)?;
@@ -441,12 +480,12 @@ impl Multiplexer for ITerm2Multiplexer {
             r#"
             tell application "iTerm2"
                 tell {} of current tab of current window
-                    write text "{}"
+                    write text {}
                 end tell
             end tell
         "#,
             session_target,
-            text.replace("\"", "\\\"")
+            applescript_string_literal(text)
         );
 
         self.run_applescript(&script)?;
@@ -607,6 +646,11 @@ impl Multiplexer for ITerm2Multiplexer {
         Ok(())
     }
 }
+
+// The prompt-injection tests start stand-ins written as /bin/sh scripts.
+#[cfg(all(test, unix))]
+#[path = "prompt_injection_tests/iterm2.rs"]
+mod prompt_injection_tests;
 
 #[cfg(test)]
 mod tests {
