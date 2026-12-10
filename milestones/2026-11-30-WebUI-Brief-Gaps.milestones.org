@@ -184,6 +184,13 @@
     - [ ] The card names the organization, the inviter, the role and the invited email from =GET /api/v1/auth/invite/:token= ([[file:../specs/Design-System/WebUI/auth.md][auth.md]] AUTH-40), in both invite pages (=InviteAcceptView.tsx= here and the platform's =src/auth/InviteAcceptPage.tsx=). The platform's =InvitationDetailsResponse= (=crates/ah-platform-api/src/invitation_handlers.rs=) returns organization, role and email today; it gains the inviter's display name.
     - [ ] Both invite pages show AUTH-43's state for a token the server answers with 404 (a revoked invitation's) and AUTH-47's for an invitation whose =status= is =accepted=, each without an accept action ([[file:../specs/Design-System/WebUI/auth.md][auth.md]] AUTH-43, AUTH-47).
 
+*** Spec Changes
+    - spec: specs/Design-System/WebUI/auth.md
+      sections: § 9 Review groups and captures, =states-auth= (the capture table and the story-defect list)
+      summary: The table names the invite stories the page now has (details-loading, refused-acceptance, revoked-invitation, already-accepted, another-account) with the AUTH requirement each shows; expired-invitation needs no play; the defect "details are never fetched" is removed.
+      commits: afcf2d2fa
+      approval: cloud-mgr, 2026-12-10 ("update it on this branch … No separate approval is needed")
+
 *** Verification
     - test_name: an_invitation_for_another_email_offers_to_switch_account
       file: webui/app/src/pages/auth/__tests__/invite-accept-page.test.tsx
@@ -224,9 +231,10 @@
     - [X] Write the test above first; it fails on today's VM, which has no account-mismatch state.
     - [ ] Platform half (platform repository, not done in this change): =src/auth/InviteAcceptPage.tsx= names the organization, inviter, role and email and shows the 404 and accepted states; =InvitationDetailsResponse= (=crates/ah-platform-api/src/invitation_handlers.rs=) gains the inviter's display name (=inviterName=). The open page already draws =inviterName= when present.
     - [ ] The WebUI Playwright/e2e suites and the Storybook screenshot captures of the new stories (they need the served stack), and =src/stories/__tests__/auth-stories.test.tsx=, which needs =ah= for its recordings: run on a fleet host.
-    - [ ] auth.md § =states-auth= capture table: add the new invite stories (=--another-account=, =--revoked-invitation=, =--already-accepted=, =--details-loading=, =--refused-acceptance=); =--expired-invitation= no longer needs a play, and =--valid-invitation='s details are now read. A spec change, left to the capture-tooling owner with the operator's approval.
+    - [X] auth.md § =states-auth= capture table lists the new invite stories (see Spec Changes).
     - [ ] A very long invited address in the "Sign in as <email>" button (40 px high, one line) is not truncated; the message above the button names it in full.
-    - [ ] Question for the owner: which endpoint ends a hosted browser session? The page calls =POST /api/v1/auth/logout=, which ah-rest-server's hosted-platform routes serve; ah-platform-api has no browser sign-out route (=ah logout= notes that =/api/v1/auth/signout= is not implemented). Where it is absent, "Sign in as" reports that it could not sign out instead of showing sign-in over a live session. auth.md AUTH-46 says "signs out" without naming the route.
+    - [ ] Platform: a browser sign-out route on =ah-platform-api=; the page calls =POST /api/v1/auth/logout= and, until the route exists, says it could not sign out (the manager's answer, 2026-12-10: keep that). Filed as [[file:../issues/2026-12-10-the-hosted-platform-has-no-browser-sign-out-route.org][the hosted platform has no browser sign-out route]].
+    - [ ] Platform, security (high): =accept_invitation= reads no session, so anyone holding the link enrolls the invited account; it must compare the session's verified email with the invitation's and refuse with a typed error. Filed as [[file:../issues/2026-12-10-accepting-an-invitation-reads-no-session-so-anyone-with-the-link-enrolls-the-invited-account.org][accepting an invitation reads no session]].
 
 ** WBG-M9: The leaderboard sorts, filters by task type, and tells a failed read from an empty one
    :PROPERTIES:
