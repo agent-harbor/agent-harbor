@@ -1,0 +1,39 @@
+#+TITLE: =--agent-ui-style= rejects the case-insensitive and spaced "agent harbor" aliases that Output-Modes.md promises
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: low
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run)
+  :area: =crates/ah-domain-types/src/task.rs:547= (=AgentUiStyle= clap value), =crates/ah-cli/src/common_agent_flags.rs:488-489=, =crates/ah-cli/src/agent/start.rs:3925=
+  :spec: =specs/Output-Modes.md:37=
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  Output-Modes.md line 37: "CLI accepts aliases ="agent-harbor"= and
+  ="agent harbor"= (case-insensitive) for the same value."
+
+  =--agent-ui-style= (=common_agent_flags.rs:488-489=, =agent/start.rs:3925=) is
+  parsed by the derived clap =ValueEnum=. The variant is declared as
+  =clap(name = "ah", alias = "agent-harbor")= (=task.rs:547=), and neither
+  argument sets =ignore_case=. So clap accepts only =native=, =ah= and
+  =agent-harbor=, matched case-sensitively. =--agent-ui-style "agent harbor"=,
+  =AH= and =Agent-Harbor= are refused with "invalid value".
+
+  The hand-written =FromStr= (=task.rs:560-572=) lower-cases the value and
+  maps a space to =-=, which would accept all three. The CLI does not use it.
+
+* Expected
+
+  The CLI accepts the aliases as the spec says: =ignore_case = true= and an
+  ="agent harbor"= alias, or a =value_parser= that goes through =FromStr=. The
+  other option is to drop the claim from the spec.
+
+* Reproduction / test idea
+
+  A clap parse test: =ah agent start --agent-ui-style "Agent Harbor" …= and
+  =--agent-ui-style AH= should both give =AgentUiStyle::Ah=. Today both are
+  parse errors.

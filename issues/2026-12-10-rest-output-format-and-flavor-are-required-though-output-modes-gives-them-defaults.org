@@ -1,0 +1,36 @@
+#+TITLE: REST =output.format= and =output.flavor= are required, though Output-Modes.md gives them defaults
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: low
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run)
+  :area: =crates/ah-rest-api-contract/src/types.rs:2116-2125= (=OutputConfig=)
+  :spec: =specs/Output-Modes.md:25,36= (defaults), =specs/REST-Service/API.md:1146-1147=
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  Output-Modes.md marks =text= as the default format (line 25) and =native= as
+  the default flavor (line 36). API.md lines 1146-1147 repeat it:
+  "=format= … (default: ="text"=)", "=flavor= … (default: ="native"=)".
+
+  In =OutputConfig= only =nonInteractive= has =#[serde(default)]=
+  (=types.rs:2123=). =format= (2118) and =flavor= (2120) have no default, so a
+  body with =output: {}= or =output: {"nonInteractive": true}= fails to
+  deserialize with "missing field =format=" and the task is refused. The
+  struct derives =Default= and its doc comment says "All fields have sensible
+  defaults", but serde does not use either.
+
+* Expected
+
+  =format= and =flavor= are optional in the request and take =text= and =native=
+  when absent, as both specs say. Alternatively, if they are meant to be
+  required, the two specs drop the defaults.
+
+* Reproduction / test idea
+
+  =serde_json::from_str::<OutputConfig>("{}")= should equal
+  =OutputConfig::default()=. Today it is an error.
