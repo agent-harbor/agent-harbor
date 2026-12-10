@@ -70,6 +70,7 @@ pub mod session_account;
 pub mod session_event;
 pub mod session_execution_profile;
 pub mod session_handle;
+pub mod session_id;
 pub mod session_origin;
 pub mod session_priority;
 pub mod session_spec;

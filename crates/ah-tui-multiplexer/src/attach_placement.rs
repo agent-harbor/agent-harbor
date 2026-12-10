@@ -190,10 +190,18 @@ pub fn find_marked_placement(
 
 /// Focus the placement already attached to the request's session, or open
 /// one with the dashboard's placement algorithm and mark it.
+///
+/// The session id must be shaped like one
+/// ([`ah_domain_types::session_id::validate_session_id`]): it names the
+/// window (`ah-attach-<id>`) and marks the pane, and `ah session attach
+/// --running` passes ids exactly as a server lists them, so an id holding a
+/// multiplexer's syntax — a tmux `#(cmd)` (#354) — is refused with
+/// [`AwMuxError::InvalidSessionId`] before the multiplexer is asked anything.
 pub fn open_or_focus_attach<M: Multiplexer>(
     mux: &AwMultiplexer<M>,
     request: &AttachPlacementRequest<'_>,
 ) -> Result<AttachPlacement, AwMuxError> {
+    ah_domain_types::session_id::validate_session_id(request.session_id)?;
     let inner = mux.inner();
     let title = request.window_title();
     if let Some(existing) = find_attach_placement(inner, request.session_id, Some(&title))? {
@@ -590,5 +598,125 @@ mod tests {
             AttachPlacement::Focused { .. }
         ));
         assert_eq!(mux.inner().windows.borrow().len(), 2);
+    }
+}
+
+/// The placement on a real tmux server (#354): the session id names the
+/// window (`ah-attach-<id>`), and tmux expands formats in a window name, where
+/// `#(cmd)` runs a shell command ([`crate::test_tmux`]).
+#[cfg(all(test, unix))]
+mod real_tmux_tests {
+    use super::*;
+    use crate::test_tmux::PrivateTmux;
+
+    fn request<'a>(
+        session_id: &'a str,
+        title: Option<&'a str>,
+        cwd: &'a Path,
+    ) -> AttachPlacementRequest<'a> {
+        AttachPlacementRequest {
+            session_id,
+            command: "sleep 60",
+            cwd,
+            split_mode: SplitMode::None,
+            title,
+            focus: false,
+        }
+    }
+
+    /// `ah session attach --running` places every id a server lists, so an id
+    /// is a server's word. One holding a tmux format is refused before tmux
+    /// is asked anything: no command runs and no window opens.
+    #[test]
+    fn attach_refuses_a_session_id_holding_a_tmux_format() {
+        let Some(tmux) = PrivateTmux::start() else {
+            return;
+        };
+        let mux = AwMultiplexer::new(tmux.multiplexer());
+        let before = tmux.window_names();
+        let session_id = r#"s1#(touch "$AH_TEST_MARKER")"#;
+        let result = open_or_focus_attach(&mux, &request(session_id, None, tmux.scratch()));
+        let ran = tmux.job_ran();
+        let after = tmux.window_names();
+        assert!(
+            !ran,
+            "the session id's `#(...)` ran a shell command (socket {})",
+            tmux.socket()
+        );
+        assert!(
+            result.is_err(),
+            "the session id must be refused: {result:?}"
+        );
+        assert_eq!(after, before, "no window may open for a refused id");
+    }
+
+    /// A caller's `--title` is the user's own and may hold a `#`: it reaches
+    /// tmux literally, so nothing runs and the window carries it exactly; the
+    /// pane is marked with the session id and found again by it.
+    #[test]
+    fn attach_title_holding_a_tmux_format_runs_nothing() {
+        let Some(tmux) = PrivateTmux::start() else {
+            return;
+        };
+        let mux = AwMultiplexer::new(tmux.multiplexer());
+        let title = r#"mine #(touch "$AH_TEST_MARKER") #{session_name} ##"#;
+        let placed = open_or_focus_attach(&mux, &request("s-title-1", Some(title), tmux.scratch()))
+            .expect("place the attachment");
+        let ran = tmux.job_ran();
+        let names = tmux.window_names();
+        assert!(
+            !ran,
+            "the title's `#(...)` ran a shell command (socket {})",
+            tmux.socket()
+        );
+        assert!(
+            names.iter().any(|name| name == title),
+            "the window must be titled exactly {title:?}; tmux has {names:?}"
+        );
+        assert!(
+            matches!(placed, AttachPlacement::Opened { tagged: true, .. }),
+            "{placed:?}"
+        );
+        let again = open_or_focus_attach(&mux, &request("s-title-1", Some(title), tmux.scratch()))
+            .expect("place it again");
+        assert!(
+            matches!(again, AttachPlacement::Focused { .. }),
+            "{again:?}"
+        );
+    }
+
+    /// The control: ordinary session ids — a UUID, a review child's
+    /// `<run>.<reviewer>`, a multi-agent `<uuid>-<n>` — each open one window
+    /// named after the session, and placing one again focuses it.
+    #[test]
+    fn attach_places_ordinary_session_ids_once() {
+        let Some(tmux) = PrivateTmux::start() else {
+            return;
+        };
+        let mux = AwMultiplexer::new(tmux.multiplexer());
+        for id in [
+            "0b6f5f8e-3d0e-4a8e-9c55-1f2b3c4d5e6f",
+            "0b6f5f8e-3d0e-4a8e-9c55-1f2b3c4d5e6f.security-injection",
+            "0b6f5f8e-3d0e-4a8e-9c55-1f2b3c4d5e6f-2",
+        ] {
+            let placed = open_or_focus_attach(&mux, &request(id, None, tmux.scratch()))
+                .unwrap_or_else(|err| panic!("place {id}: {err}"));
+            assert!(
+                matches!(placed, AttachPlacement::Opened { tagged: true, .. }),
+                "{placed:?}"
+            );
+            let names = tmux.window_names();
+            assert!(
+                names.contains(&attach_window_title(id)),
+                "a window named after {id} must exist; tmux has {names:?}"
+            );
+            let again = open_or_focus_attach(&mux, &request(id, None, tmux.scratch()))
+                .unwrap_or_else(|err| panic!("place {id} again: {err}"));
+            assert!(
+                matches!(again, AttachPlacement::Focused { .. }),
+                "{again:?}"
+            );
+        }
+        assert!(!tmux.job_ran());
     }
 }

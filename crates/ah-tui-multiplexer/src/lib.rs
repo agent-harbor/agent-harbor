@@ -11,6 +11,8 @@ pub mod session_launcher;
 #[cfg(test)]
 mod split_model;
 pub mod task_manager_init;
+#[cfg(all(test, unix))]
+mod test_tmux;
 pub mod view_placement;
 pub mod workspace_tool_placement;
 
@@ -99,6 +101,10 @@ pub enum AwMuxError {
     Layout(String),
     #[error("configuration error: {0}")]
     Config(String),
+    /// A session id that would name a multiplexer window or pane is not
+    /// shaped like one ([`ah_domain_types::session_id`]); nothing was placed.
+    #[error(transparent)]
+    InvalidSessionId(#[from] ah_domain_types::session_id::InvalidSessionId),
 }
 
 /// AH-specific multiplexer adapter

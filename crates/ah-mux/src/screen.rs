@@ -105,24 +105,6 @@ fn screen_checked_output(command: Command, operation: &str) -> Result<Output, Mu
     }
 }
 
-fn escape_screen_shell_command(command: &str) -> String {
-    command.replace('\\', "\\\\").replace('$', "\\$").replace('\'', "'\\''")
-}
-
-fn build_screen_stuff_shell_command(
-    cwd: Option<&std::path::Path>,
-    initial_cmd: Option<&str>,
-) -> String {
-    let cmd_str = match (cwd, initial_cmd) {
-        (Some(cwd), Some(cmd)) => format!("cd '{}' && {}", cwd.display(), cmd),
-        (Some(cwd), None) => format!("cd '{}' && bash", cwd.display()),
-        (None, Some(cmd)) => cmd.to_string(),
-        (None, None) => return "bash\n".to_string(),
-    };
-
-    format!("bash -lc '{}'\n", escape_screen_shell_command(&cmd_str))
-}
-
 /// Escape one argument of a `screen -X` command. Screen substitutes `$VAR`
 /// and `${VAR}`, `^X` control characters and backslash escapes in command
 /// arguments (GNU screen manual, "Command Syntax":
@@ -155,6 +137,33 @@ fn screen_window_script(cwd: Option<&std::path::Path>, command: &str) -> String 
         ),
         None => command.to_string(),
     }
+}
+
+/// The arguments that follow `screen -X screen` [-t <title>] to start a
+/// window running `command` (a full shell command line, as on every backend)
+/// in `cwd`: `sh -c <script>` ([`screen_window_script`]), the script escaped
+/// for screen's own `$VAR`, `^X` and backslash substitution
+/// ([`escape_screen_command_arg`]) so that `sh` receives it byte for byte.
+/// With a `cwd` and no command the window runs the user's shell there; with
+/// neither the list is empty and screen starts its default shell.
+///
+/// A command is never typed into a window (`screen -X stuff`) instead: typed
+/// text is read by whatever runs in the window, as keystrokes, so a `^U` or a
+/// `^M` in it — a file name holding them is enough — would erase the line and
+/// press Enter on a command of its own (#355). Started this way, the window
+/// closes when the command exits, as one [`Multiplexer::open_window`] opens
+/// with an `init_command` does.
+fn screen_window_argv(cwd: Option<&std::path::Path>, command: Option<&str>) -> Vec<String> {
+    let script = match (cwd, command) {
+        (_, Some(command)) => screen_window_script(cwd, command),
+        (Some(_), None) => screen_window_script(cwd, r#"exec "${SHELL:-sh}""#),
+        (None, None) => return Vec::new(),
+    };
+    vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        escape_screen_command_arg(&script),
+    ]
 }
 
 /// The `screen -Q windows` format this adapter lists windows with: one
@@ -436,9 +445,7 @@ impl Multiplexer for ScreenMultiplexer {
             .arg("-t")
             .arg(escape_screen_command_arg(task_name));
         if let Some(init_command) = opts.init_command {
-            new_window_command.arg("sh").arg("-c").arg(escape_screen_command_arg(
-                &screen_window_script(opts.cwd, init_command),
-            ));
+            new_window_command.args(screen_window_argv(opts.cwd, Some(init_command)));
         }
         if let Err(error) = screen_output(new_window_command, "screen -t task") {
             debug!(error = %error, session_name = %session_name, task_name = %task_name, "Screen window creation did not complete");
@@ -514,15 +521,28 @@ impl Multiplexer for ScreenMultiplexer {
         focus_command.arg("-S").arg(&session_name).arg("-X").arg("focus").arg(focus_dir);
         screen_checked_output(focus_command, "focus split region")?;
 
-        // screen -S <session_name> -X screen
+        if let Some(cwd) = opts.cwd {
+            debug!(cwd = %cwd.display(), "Setting working directory for pane");
+        }
+
+        // screen -S <session_name> -X screen [sh -c <script>]
+        //
+        // The new region's window runs the initial command itself, as its
+        // argv ([`screen_window_argv`]); it is never typed into a shell
+        // there, where screen would read a `^U`/`^M` in it as keys (#355).
         //
         // The windows listed before and after tell which window the new
         // region shows: its number is the pane id this returns, so the pane
         // can be addressed (`-p`), focused and marked later.
         let windows_before = self.window_numbers();
         let mut new_region_window_command = screen_command();
-        new_region_window_command.arg("-S").arg(&session_name).arg("-X").arg("screen");
-        screen_checked_output(new_region_window_command, "create split shell")?;
+        new_region_window_command
+            .arg("-S")
+            .arg(&session_name)
+            .arg("-X")
+            .arg("screen")
+            .args(screen_window_argv(opts.cwd, initial_cmd));
+        screen_checked_output(new_region_window_command, "create split window")?;
         let new_windows: Vec<String> =
             self.window_numbers().difference(&windows_before).cloned().collect();
         let new_window = match new_windows.as_slice() {
@@ -530,21 +550,6 @@ impl Multiplexer for ScreenMultiplexer {
             _ => None,
         };
         // -- Finish split --
-
-        let mut stuff_command = screen_command();
-        stuff_command.arg("-S").arg(&session_name);
-        if let Some(number) = new_window.as_deref() {
-            stuff_command.arg("-p").arg(number);
-        }
-        stuff_command.arg("-X").arg("stuff");
-
-        if let Some(cwd) = opts.cwd {
-            debug!(cwd = %cwd.display(), "Setting working directory for pane");
-        }
-
-        let stuff_text = build_screen_stuff_shell_command(opts.cwd, initial_cmd);
-        stuff_command.arg(stuff_text);
-        screen_checked_output(stuff_command, "stuff split command")?;
 
         // A screen region shows a window; the new window's number identifies
         // the "pane". When it could not be told apart (the listing failed, or
@@ -567,8 +572,11 @@ impl Multiplexer for ScreenMultiplexer {
         let session_name = std::env::var("STY").unwrap_or_default();
         debug!(session_name = %session_name, pane_id = %pane, command = %cmd, "Running command in pane");
 
-        // Send the command as text input to the focused window (region)
-        let stuff_command = format!("{}\n", cmd);
+        // Send the command as text input to the focused window (region),
+        // then Enter. The command is typed as written: screen would read a
+        // `^M` in it as Enter and a `^U` as erase-line, and substitute `$VAR`
+        // and backslash escapes, so those are escaped first (#355).
+        let stuff_command = format!("{}\n", escape_screen_command_arg(cmd));
 
         let mut command = screen_command();
         command.arg("-S").arg(&session_name).arg("-X").arg("stuff").arg(stuff_command);
@@ -595,9 +603,16 @@ impl Multiplexer for ScreenMultiplexer {
         // Screen doesn't have addressable region IDs in the CLI, so we target the current session
         let session_name = std::env::var("STY").unwrap_or_default();
 
-        // Use screen's stuff command to send text
+        // Use screen's stuff command to send text, escaped so that it is
+        // typed literally: `^X` would be a control key, `$VAR` a variable
+        // and `\` an escape to screen (#355).
         let mut command = screen_command();
-        command.arg("-S").arg(&session_name).arg("-X").arg("stuff").arg(text);
+        command
+            .arg("-S")
+            .arg(&session_name)
+            .arg("-X")
+            .arg("stuff")
+            .arg(escape_screen_command_arg(text));
 
         let output = screen_output(command, "stuff text")?;
 
@@ -852,7 +867,8 @@ impl Multiplexer for ScreenMultiplexer {
 
             if let Some(cmd_str) = command {
                 debug!(command = %cmd_str, "Sending command to current session");
-                let stuff_text = format!("{}\n", cmd_str);
+                // Typed literally, never as screen's `^X` keys (#355).
+                let stuff_text = format!("{}\n", escape_screen_command_arg(cmd_str));
                 let mut command = screen_command();
                 command.args(["-X", "stuff", &stuff_text]);
                 let send_output = screen_output(command, "stuff current session");
@@ -907,7 +923,8 @@ impl Multiplexer for ScreenMultiplexer {
 
             // If an initial command was provided, send it via `stuff`.
             if let Some(cmd_str) = command {
-                let stuff_text = format!("{}\n", cmd_str);
+                // Typed literally, never as screen's `^X` keys (#355).
+                let stuff_text = format!("{}\n", escape_screen_command_arg(cmd_str));
                 let mut command = screen_command();
                 command.args(["-S", session_name, "-X", "stuff", &stuff_text]);
                 let send_output = screen_output(command, "stuff initial session command");
@@ -1711,21 +1728,318 @@ mod tests {
         assert_eq!(windows[2], "test789");
     }
 
-    /// Verifies that split_pane builds the exact shell payload sent via
-    /// `screen -X stuff` for commands containing shell-sensitive characters.
+    /// Verifies the exact argv `split_pane` and `open_window` start a
+    /// window's initial command with (`sh -c <script>`) for commands holding
+    /// shell-sensitive characters: screen undoes its own escapes, leaving
+    /// `sh` the literal dollar signs, backslashes and single quotes, and a
+    /// `^` is escaped so that screen never reads `^X` as a control key
+    /// (#355). With a directory and no command the window runs the user's
+    /// shell there; with neither, screen's default window.
     #[test]
     #[serial_test::parallel(env)]
-    fn test_screen_stuff_shell_command_escapes_initial_cmd() {
-        let log_path = unique_test_log_path("stuff-shell-command-escaping");
-        let input = "echo 'test $HOME \\path'";
-        let payload = build_screen_stuff_shell_command(None, Some(input));
-        std::fs::write(&log_path, format!("input={input:?}\npayload={payload:?}\n"))
-            .expect("write test log");
+    fn test_screen_window_argv_escapes_initial_cmd() {
+        let log_path = unique_test_log_path("window-argv-escaping");
+        let input = "echo 'test $HOME \\path' ^U^M";
+        let argv = screen_window_argv(None, Some(input));
+        let in_dir = screen_window_argv(
+            Some(std::path::Path::new("/tmp/it's here")),
+            Some("make ^M"),
+        );
+        let shell_in_dir = screen_window_argv(Some(std::path::Path::new("/tmp/w")), None);
+        let default_window = screen_window_argv(None, None);
+        std::fs::write(
+            &log_path,
+            format!(
+                "input={input:?}\nargv={argv:?}\nin_dir={in_dir:?}\n\
+                 shell_in_dir={shell_in_dir:?}\ndefault_window={default_window:?}\n"
+            ),
+        )
+        .expect("write test log");
 
         assert_eq!(
-            payload,
-            concat!(r#"bash -lc 'echo '\''test \$HOME \\path'\'''"#, "\n"),
-            "screen stuff payload must preserve literal dollar signs, backslashes, and single quotes; {}",
+            argv,
+            ["sh", "-c", r#"echo 'test \$HOME \\path' \^U\^M"#],
+            "the window's argv must keep dollar signs, backslashes, single quotes and carets literal; {}",
+            log_status(&log_path)
+        );
+        assert_eq!(
+            in_dir,
+            ["sh", "-c", r#"cd -- '/tmp/it'\\''s here' && make \^M"#],
+            "the directory must be single-quoted for sh and escaped for screen; {}",
+            log_status(&log_path)
+        );
+        assert_eq!(
+            shell_in_dir,
+            ["sh", "-c", r#"cd -- '/tmp/w' && exec "\${SHELL:-sh}""#],
+            "a directory without a command starts the user's shell there; {}",
+            log_status(&log_path)
+        );
+        assert!(
+            default_window.is_empty(),
+            "neither a directory nor a command leaves screen's default window; {}",
+            log_status(&log_path)
+        );
+    }
+
+    // ── #355: screen reads `^X` in a command argument as a control key ───
+
+    /// A GNU screen session of the test's own, under a fresh `SCREENDIR`
+    /// (mode 0700, as screen requires) that holds nothing else, so neither
+    /// the user's sessions nor another test's are ever addressed. It points
+    /// `SCREENDIR`, `SCREEN_TEST_DIR` (which [`resolve_screen_dir`] prefers)
+    /// and `STY` at itself for the rest of the test — a `#[serial(env)]` test
+    /// holding a [`crate::test_env::EnvSnapshot`], which puts them back — and
+    /// quits the session when dropped.
+    #[cfg(unix)]
+    struct PrivateScreenSession {
+        sty: String,
+        _dir: tempfile::TempDir,
+    }
+
+    #[cfg(unix)]
+    impl PrivateScreenSession {
+        /// `None` when GNU screen is not installed or does not start.
+        fn start(name: &str) -> Option<Self> {
+            use std::os::unix::fs::PermissionsExt;
+            // Short: the socket is `<dir>/<pid>.<name>`, and a Unix socket
+            // address holds about 104 bytes.
+            let dir = tempfile::Builder::new().prefix("scr").tempdir_in("/tmp").ok()?;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).ok()?;
+            env::set_var("SCREENDIR", dir.path());
+            env::set_var("SCREEN_TEST_DIR", dir.path());
+            let mut command = screen_command();
+            command.args(["-d", "-m", "-S", name]);
+            if !screen_output(command, "start the test session").ok()?.status.success() {
+                return None;
+            }
+            let suffix = format!(".{name}");
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let sty = std::fs::read_dir(dir.path())
+                    .ok()?
+                    .flatten()
+                    .filter_map(|entry| entry.file_name().into_string().ok())
+                    .find(|file| file.ends_with(&suffix));
+                if let Some(sty) = sty {
+                    env::set_var("STY", &sty);
+                    return Some(Self { sty, _dir: dir });
+                }
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for PrivateScreenSession {
+        fn drop(&mut self) {
+            stop_session(&self.sty);
+        }
+    }
+
+    /// A script that records the directory it runs in and then each of its
+    /// arguments, one per line, in `<dir>/argv` (written whole, by rename):
+    /// what a command opened in a window was really given. Returns the
+    /// script and the record's path.
+    #[cfg(unix)]
+    fn argv_recorder(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let record = dir.join("argv");
+        let partial = sh_single_quote(&format!("{}.partial", record.display()));
+        let script = dir.join("record-argv.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "{{ pwd; for arg in \"$@\"; do printf '%s\\n' \"$arg\"; done; }} > {partial} \
+                 && mv {partial} {}\n",
+                sh_single_quote(&record.to_string_lossy())
+            ),
+        )
+        .expect("write the argv recorder");
+        (script, record)
+    }
+
+    /// The content of `path` once it exists, or `None` after `timeout`.
+    #[cfg(unix)]
+    fn wait_for_file(path: &std::path::Path, timeout: Duration) -> Option<String> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if let Ok(content) = std::fs::read_to_string(path) {
+                return Some(content);
+            }
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Open `file_name` with the argv recorder in a split of a private
+    /// session, as the workspace and `ah session attach --split` open a
+    /// command: returns the split's result, the record, and whether the
+    /// marker a `touch <marker>` keystroke injection creates appeared.
+    #[cfg(unix)]
+    fn split_and_record(
+        work: &std::path::Path,
+        file_name: &str,
+        marker: &std::path::Path,
+    ) -> (Result<PaneId, MuxError>, Option<String>, bool) {
+        let (script, record) = argv_recorder(work);
+        let command = format!(
+            "sh {} {}",
+            sh_single_quote(&script.to_string_lossy()),
+            sh_single_quote(file_name)
+        );
+        let split = ScreenMultiplexer.split_pane(
+            None,
+            None,
+            SplitDirection::Horizontal,
+            None,
+            &CommandOptions {
+                cwd: Some(work),
+                env: None,
+            },
+            Some(&command),
+        );
+        let recorded = wait_for_file(&record, Duration::from_secs(20));
+        // An injected line runs as soon as its Enter is typed; give it time.
+        thread::sleep(Duration::from_secs(1));
+        (split, recorded, marker.exists())
+    }
+
+    /// #355: a split's command reaches its window as argv (`screen -X screen
+    /// sh -c …`, escaped for screen), never typed into a shell with `stuff`.
+    /// A file name holding `^U` (kill the line) and `^M` (Enter) — one a
+    /// repository or an agent can create, opened from the workspace — types
+    /// no keystroke, so the `touch` after `^U` never runs, and the command
+    /// gets the name as its argument exactly.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_screen_split_pane_escape_control_sequences_type_no_keystrokes() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let log_path = unique_test_log_path("split-pane-escape-control-sequences");
+        let name = format!("split-ctl-{}", std::process::id());
+        let Some(_session) = PrivateScreenSession::start(&name) else {
+            skip_void!("GNU screen is not available");
+        };
+        let work = tempfile::tempdir().expect("create a scratch directory");
+        let marker = work.path().join("injected");
+        let file_name = format!("x^Utouch${{IFS}}{}^M.rs", marker.display());
+        let (split, recorded, injected) = split_and_record(work.path(), &file_name, &marker);
+        std::fs::write(
+            &log_path,
+            format!("split={split:?}\nrecorded={recorded:?}\ninjected={injected}\n"),
+        )
+        .expect("write the test log");
+        split.expect("split the region");
+        assert!(
+            !injected,
+            "the file name's ^U/^M were typed as keystrokes and ran its `touch`; {}",
+            log_status(&log_path)
+        );
+        assert_eq!(
+            recorded,
+            Some(format!("{}\n{file_name}\n", work.path().display())),
+            "the command must run in the directory asked for, with the file name as its \
+             argument; {}",
+            log_status(&log_path)
+        );
+    }
+
+    /// The control for the test above: an ordinary file name reaches the
+    /// split's command exactly, in the directory asked for.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_screen_split_pane_escape_keeps_plain_file_names() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let log_path = unique_test_log_path("split-pane-escape-plain-file-name");
+        let name = format!("split-plain-{}", std::process::id());
+        let Some(_session) = PrivateScreenSession::start(&name) else {
+            skip_void!("GNU screen is not available");
+        };
+        let work = tempfile::tempdir().expect("create a scratch directory");
+        let marker = work.path().join("injected");
+        let file_name = "notes-1_final (v2).rs";
+        let (split, recorded, injected) = split_and_record(work.path(), file_name, &marker);
+        std::fs::write(
+            &log_path,
+            format!("split={split:?}\nrecorded={recorded:?}\ninjected={injected}\n"),
+        )
+        .expect("write the test log");
+        split.expect("split the region");
+        assert!(!injected, "{}", log_status(&log_path));
+        assert_eq!(
+            recorded,
+            Some(format!("{}\n{file_name}\n", work.path().display())),
+            "{}",
+            log_status(&log_path)
+        );
+    }
+
+    /// #355: text that has to be typed — `run_command` and `send_text`, which
+    /// address a window's running shell — is escaped for screen, so a `^U` or
+    /// `^M` in it reaches the shell as the two characters, not as a key.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_screen_typed_text_escape_control_sequences_type_them_literally() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let log_path = unique_test_log_path("typed-text-escape-control-sequences");
+        let name = format!("typed-ctl-{}", std::process::id());
+        let Some(_session) = PrivateScreenSession::start(&name) else {
+            skip_void!("GNU screen is not available");
+        };
+        let work = tempfile::tempdir().expect("create a scratch directory");
+        let typed = |label: &str| {
+            let marker = work.path().join(format!("injected-{label}"));
+            let out = work.path().join(format!("out-{label}"));
+            let text = format!("{label}^Utouch {}^M", marker.display());
+            let line = format!(
+                "printf %s {} > {}",
+                sh_single_quote(&text),
+                sh_single_quote(&out.to_string_lossy())
+            );
+            (marker, out, text, line)
+        };
+        let (run_marker, run_out, run_text, run_line) = typed("run");
+        let (send_marker, send_out, send_text, send_line) = typed("send");
+        let pane = "0".to_string();
+        let ran = ScreenMultiplexer.run_command(
+            &pane,
+            &run_line,
+            &CommandOptions {
+                cwd: None,
+                env: None,
+            },
+        );
+        let run_record = wait_for_file(&run_out, Duration::from_secs(20));
+        let sent = ScreenMultiplexer.send_text(&pane, &format!("{send_line}\n"));
+        let send_record = wait_for_file(&send_out, Duration::from_secs(20));
+        thread::sleep(Duration::from_secs(1));
+        let injected = (run_marker.exists(), send_marker.exists());
+        std::fs::write(
+            &log_path,
+            format!(
+                "ran={ran:?} sent={sent:?}\nrun_record={run_record:?}\n\
+                 send_record={send_record:?}\ninjected={injected:?}\n"
+            ),
+        )
+        .expect("write the test log");
+        ran.expect("run the command");
+        sent.expect("send the text");
+        assert_eq!(
+            injected,
+            (false, false),
+            "^U/^M were typed as keys and ran the `touch` after them; {}",
+            log_status(&log_path)
+        );
+        assert_eq!(
+            (run_record, send_record),
+            (Some(run_text), Some(send_text)),
+            "the shell must get the text exactly; {}",
             log_status(&log_path)
         );
     }

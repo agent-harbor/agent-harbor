@@ -568,22 +568,43 @@ fn tmux_command_status_success(socket: &str, args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
+/// Escape `value` for a tmux argument that tmux expands as a format.
+///
+/// tmux expands formats (<https://man.openbsd.org/tmux.1#FORMATS>) in a
+/// window name (`new-window -n`, `rename-window`), a pane title
+/// (`select-pane -T`), a session name (`new-session -s`) and a start
+/// directory (`-c`), among others. There `#(cmd)` runs `cmd` with `sh -c` as
+/// the user (#354), and `#{…}`, `#S`-style aliases and `#[…]` insert values
+/// or styles, so a name taken from anywhere else — a session id a server
+/// listed, a task title, a workspace path — must never reach tmux as a
+/// format. `#` is the only character that starts a format sequence and `##`
+/// stands for a literal `#`, so doubling every `#` makes tmux keep `value`
+/// exactly: the window, pane, session or directory gets precisely the name
+/// asked for. Targets (`-t`) are not expanded and take a name as it is.
+pub fn escape_tmux_format(value: &str) -> String {
+    value.replace('#', "##")
+}
+
+/// The `-c` argument for `path`: tmux's form of the path (an MSYS2 path on
+/// Windows), escaped with [`escape_tmux_format`] because tmux expands formats
+/// in a start directory too.
 fn tmux_working_dir_arg(path: &std::path::Path) -> String {
     #[cfg(windows)]
-    {
+    let raw = {
         let raw = path.to_string_lossy().replace('\\', "/");
         let bytes = raw.as_bytes();
         if bytes.len() >= 3 && bytes[1] == b':' && bytes[2] == b'/' {
             let drive = raw[..1].to_ascii_lowercase();
-            return format!("/{drive}/{}", &raw[3..]);
+            format!("/{drive}/{}", &raw[3..])
+        } else {
+            raw
         }
-        raw
-    }
+    };
 
     #[cfg(not(windows))]
-    {
-        path.to_string_lossy().to_string()
-    }
+    let raw = path.to_string_lossy();
+
+    escape_tmux_format(&raw)
 }
 
 fn process_stdio_is_interactive_terminal() -> bool {
@@ -599,7 +620,7 @@ fn build_new_session_args(
         "new-session".to_string(),
         "-d".to_string(),
         "-s".to_string(),
-        session_name.to_string(),
+        escape_tmux_format(session_name),
     ];
 
     // Detached sessions have no client to size them, so state the geometry
@@ -1152,13 +1173,14 @@ impl TmuxMultiplexer {
                     let (size_columns, size_rows) = detached_session_size();
                     let size_columns = size_columns.to_string();
                     let size_rows = size_rows.to_string();
+                    let session_name_arg = escape_tmux_format(&self.session_name);
 
                     #[cfg(windows)]
                     let create_args: Vec<&str> = vec![
                         "new-session",
                         "-d",
                         "-s",
-                        &self.session_name,
+                        &session_name_arg,
                         "-x",
                         &size_columns,
                         "-y",
@@ -1173,7 +1195,7 @@ impl TmuxMultiplexer {
                         "new-session",
                         "-d",
                         "-s",
-                        &self.session_name,
+                        &session_name_arg,
                         "-x",
                         &size_columns,
                         "-y",
@@ -1281,9 +1303,11 @@ impl Multiplexer for TmuxMultiplexer {
             args.push("-d".to_string());
         }
 
-        // Add title if specified
+        // Add title if specified. tmux expands formats in a window name, so
+        // the title is escaped: it is often not ours (`ah-attach-<a server's
+        // session id>`, a task title), and a `#(...)` in it would run (#354).
         if let Some(title) = opts.title {
-            args.extend_from_slice(&["-n".to_string(), title.to_string()]);
+            args.extend_from_slice(&["-n".to_string(), escape_tmux_format(title)]);
         }
 
         // Add working directory if specified
@@ -1886,6 +1910,7 @@ impl TestMultiplexer for TmuxMultiplexer {
         let (size_columns, size_rows) = detached_session_size();
         let size_columns = size_columns.to_string();
         let size_rows = size_rows.to_string();
+        let name_arg = escape_tmux_format(name);
 
         #[cfg(not(windows))]
         let create_output = tmux_command_output_with_timeout_on_socket(
@@ -1894,7 +1919,7 @@ impl TestMultiplexer for TmuxMultiplexer {
                 "new-session",
                 "-d",
                 "-s",
-                name,
+                &name_arg,
                 "-x",
                 &size_columns,
                 "-y",
@@ -1911,7 +1936,7 @@ impl TestMultiplexer for TmuxMultiplexer {
                 "new-session",
                 "-d",
                 "-s",
-                name,
+                &name_arg,
                 "-x",
                 &size_columns,
                 "-y",
@@ -2634,6 +2659,32 @@ mod tests {
                 .any(|window| window == ["-e".to_string(), "HOME=/tmp/home".to_string()]),
             "expected HOME env injection in args: {args:?}"
         );
+    }
+
+    /// #354: tmux expands formats in `new-session -s` and `-c`, so a `#` in a
+    /// session name or directory is doubled (`##` is tmux's literal `#`) and
+    /// tmux keeps the name and directory exactly; ordinary ones are unchanged.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn build_new_session_args_escape_formats_in_name_and_directory() {
+        let mut log = TestLog::new("build_new_session_args_escape_formats_in_name_and_directory");
+        let args = build_new_session_args(
+            "s#(touch m)#{pane_id}",
+            Some(Path::new("/tmp/d#(touch m)")),
+            None,
+        );
+        let plain = build_new_session_args("ah-test_1", Some(Path::new("/tmp/w o-rk")), None);
+        let _ = writeln!(log.file, "args={args:?} plain={plain:?}");
+        let after = |args: &[String], flag: &str| {
+            args.windows(2)
+                .find(|pair| pair[0] == flag)
+                .map(|pair| pair[1].clone())
+                .unwrap_or_default()
+        };
+        assert_eq!(after(&args, "-s"), "s##(touch m)##{pane_id}", "{args:?}");
+        assert_eq!(after(&args, "-c"), "/tmp/d##(touch m)", "{args:?}");
+        assert_eq!(after(&plain, "-s"), "ah-test_1", "{plain:?}");
+        assert_eq!(after(&plain, "-c"), "/tmp/w o-rk", "{plain:?}");
     }
 
     /// When env vars exceed the inline limit, `build_new_session_args`
@@ -5066,6 +5117,266 @@ esac
             Some(val) => std::env::set_var("TMUX", val),
             None => std::env::remove_var("TMUX"),
         }
+    }
+
+    // ── #354: tmux expands formats in names, titles and directories ──────
+
+    /// A real tmux server of the test's own ([`TmuxServerGuard`]) with one
+    /// session, set up so that a tmux format job — `#(cmd)` in an argument
+    /// tmux expands as a format, which runs `sh -c cmd`
+    /// (<https://man.openbsd.org/tmux.1#FORMATS>) — leaves a marker file.
+    ///
+    /// Two details make "no job ran" a meaningful result:
+    ///
+    /// - A format job runs with the server's global environment, so the
+    ///   payloads name the marker as `"$AH_TEST_MARKER"` and hold no `/`,
+    ///   which a directory name cannot hold.
+    /// - tmux kills a client's format jobs when the client goes away (seen
+    ///   with tmux 3.4 and 3.8), and the `tmux` client this adapter runs
+    ///   exits as soon as its command is done, usually before the job ran —
+    ///   a race, not a defence. The `after-*` hooks keep the client half a second
+    ///   longer, so a job that was started always creates the marker before
+    ///   the command returns.
+    struct FormatJobProbe {
+        tmux: TmuxMultiplexer,
+        session_name: String,
+        marker: std::path::PathBuf,
+        scratch: tempfile::TempDir,
+        // Dropped last: the server outlives every use of it above.
+        _server: TmuxServerGuard,
+    }
+
+    impl FormatJobProbe {
+        /// `None` when tmux is not installed.
+        fn start(prefix: &str) -> Option<Self> {
+            let server = TmuxServerGuard::new();
+            let session_name = unique_session_name(prefix);
+            let tmux = TmuxMultiplexer::with_session_name(session_name.clone());
+            if !tmux.is_available() {
+                return None;
+            }
+            tmux.ensure_session().expect("start the test's tmux session");
+            let scratch = tempfile::tempdir().expect("create a scratch directory");
+            let marker = scratch.path().join("format-job-ran");
+            let marker_arg = marker.to_str().expect("a UTF-8 temporary path").to_string();
+            tmux.run_tmux_command(&["set-environment", "-g", "AH_TEST_MARKER", &marker_arg])
+                .expect("name the marker in the server's environment");
+            // (tmux 3.4 has no `after-respawn-pane`; respawn-pane expands its
+            // `-c` before it forks, so that job runs without a held client.)
+            for hook in [
+                "after-new-window",
+                "after-split-window",
+                "after-rename-window",
+            ] {
+                tmux.run_tmux_command(&["set-hook", "-g", hook, "run-shell 'sleep 0.5'"])
+                    .expect("keep clients until their format jobs ran");
+            }
+            Some(Self {
+                tmux,
+                session_name,
+                marker,
+                scratch,
+                _server: server,
+            })
+        }
+
+        /// Whether a format job created the marker. A job that was started
+        /// ran while its client was held; the wait covers a loaded host.
+        fn job_ran(&self) -> bool {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while std::time::Instant::now() < deadline {
+                if self.marker.exists() {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            self.marker.exists()
+        }
+
+        /// The names of the session's windows, as tmux stores them.
+        fn window_names(&self) -> Vec<String> {
+            self.tmux
+                .run_tmux_command(&[
+                    "list-windows",
+                    "-t",
+                    &self.session_name,
+                    "-F",
+                    "#{window_name}",
+                ])
+                .expect("list the windows")
+                .lines()
+                .map(undo_printed_dollar_escape)
+                .collect()
+        }
+
+        /// The working directory of the process in `target` (a window or
+        /// pane), as tmux reports it.
+        fn current_path(&self, target: &str) -> String {
+            let printed = self
+                .tmux
+                .run_tmux_command(&[
+                    "display-message",
+                    "-p",
+                    "-t",
+                    target,
+                    "#{pane_current_path}",
+                ])
+                .expect("read the pane's directory");
+            undo_printed_dollar_escape(printed.trim_end_matches('\n'))
+        }
+    }
+
+    /// tmux 3.4 prints a `$` before a name (`$AH_TEST_MARKER`) in a
+    /// command's output as `\$`. The value it stores is exact — a
+    /// `#{==:#{window_name},…}` comparison matches the raw name, which also
+    /// targets the window — and tmux 3.8 prints it raw. The probes' payloads
+    /// hold no other backslash, so the escape is undone on what tmux prints.
+    fn undo_printed_dollar_escape(printed: &str) -> String {
+        printed.replace("\\$", "$")
+    }
+
+    /// #354: a window title holding tmux formats — `#(...)` runs a shell
+    /// command, `#{...}` reads a variable, `##` is a `#` — reaches tmux
+    /// literally: no command runs and the window is named exactly as asked
+    /// (the title of an attachment window is `ah-attach-<server's id>`).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_tmux_escape_window_title_runs_no_format_job() {
+        skip_tmux_runtime_tests_on_windows!();
+        let mut log = TestLog::new("test_tmux_escape_window_title_runs_no_format_job");
+        let Some(probe) = FormatJobProbe::start("test-escape-title") else {
+            let _ = writeln!(log.file, "tmux is not installed; nothing to check");
+            return;
+        };
+        let title = r##"ah-attach-s1#(touch "$AH_TEST_MARKER")#{session_name}##"##;
+        let window = probe
+            .tmux
+            .open_window(&WindowOptions {
+                title: Some(title),
+                init_command: Some("sleep 60"),
+                ..WindowOptions::default()
+            })
+            .expect("open the window");
+        let ran = probe.job_ran();
+        let names = probe.window_names();
+        let _ = writeln!(log.file, "window={window} names={names:?} job_ran={ran}");
+        assert!(
+            !ran,
+            "a `#(...)` in a window title ran a shell command; log: {}",
+            log.path.display()
+        );
+        assert!(
+            names.iter().any(|name| name == title),
+            "the window must be named exactly {title:?}, tmux has {names:?}; log: {}",
+            log.path.display()
+        );
+    }
+
+    /// #354: tmux expands formats in a start directory (`-c`) as well, so a
+    /// directory named with a `#(...)` — one a repository can create — runs
+    /// nothing either, for a new window, a split and a respawned pane, and
+    /// each starts in that directory.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_tmux_escape_start_directory_runs_no_format_job() {
+        skip_tmux_runtime_tests_on_windows!();
+        let mut log = TestLog::new("test_tmux_escape_start_directory_runs_no_format_job");
+        let Some(probe) = FormatJobProbe::start("test-escape-cwd") else {
+            let _ = writeln!(log.file, "tmux is not installed; nothing to check");
+            return;
+        };
+        let cwd = probe.scratch.path().join(r##"d#(touch "$AH_TEST_MARKER")##"##);
+        std::fs::create_dir(&cwd).expect("create the directory");
+        let expected = cwd.to_str().expect("a UTF-8 temporary path");
+        let window = probe
+            .tmux
+            .open_window(&WindowOptions {
+                title: Some("escape-cwd"),
+                cwd: Some(&cwd),
+                init_command: Some("sleep 60"),
+                ..WindowOptions::default()
+            })
+            .expect("open the window");
+        let opts = CommandOptions {
+            cwd: Some(&cwd),
+            env: None,
+        };
+        let pane = probe
+            .tmux
+            .split_pane(
+                Some(&window),
+                None,
+                SplitDirection::Horizontal,
+                None,
+                &opts,
+                Some("sleep 60"),
+            )
+            .expect("split the window");
+        probe.tmux.respawn_pane(&pane, "sleep 61", &opts).expect("respawn the pane");
+        let ran = probe.job_ran();
+        let window_path = probe.current_path(&window);
+        let pane_path = probe.current_path(&pane);
+        let _ = writeln!(
+            log.file,
+            "window={window} pane={pane} window_path={window_path:?} pane_path={pane_path:?} \
+             job_ran={ran}"
+        );
+        assert!(
+            !ran,
+            "a `#(...)` in a start directory ran a shell command; log: {}",
+            log.path.display()
+        );
+        assert_eq!(
+            (window_path.as_str(), pane_path.as_str()),
+            (expected, expected),
+            "the window and the respawned split must start in the directory asked for; log: {}",
+            log.path.display()
+        );
+    }
+
+    /// The control for the two tests above: an ordinary title and directory
+    /// reach tmux unchanged, and the window is found again by its title.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_tmux_escape_keeps_plain_titles_and_directories() {
+        skip_tmux_runtime_tests_on_windows!();
+        let mut log = TestLog::new("test_tmux_escape_keeps_plain_titles_and_directories");
+        let Some(probe) = FormatJobProbe::start("test-escape-plain") else {
+            let _ = writeln!(log.file, "tmux is not installed; nothing to check");
+            return;
+        };
+        let title = "ah-attach-0b6f5f8e-3d0e_S-1 [ab12] (x)";
+        let cwd = probe.scratch.path().join("plain dir-1_(x)");
+        std::fs::create_dir(&cwd).expect("create the directory");
+        let window = probe
+            .tmux
+            .open_window(&WindowOptions {
+                title: Some(title),
+                cwd: Some(&cwd),
+                init_command: Some("sleep 60"),
+                ..WindowOptions::default()
+            })
+            .expect("open the window");
+        let names = probe.window_names();
+        let found = probe.tmux.list_windows(Some(title)).expect("list the windows");
+        let path = probe.current_path(&window);
+        let _ = writeln!(
+            log.file,
+            "window={window} names={names:?} found={found:?} path={path:?}"
+        );
+        assert!(
+            names.iter().any(|name| name == title),
+            "the window must be named exactly {title:?}, tmux has {names:?}; log: {}",
+            log.path.display()
+        );
+        assert_eq!(found, vec![window.clone()], "log: {}", log.path.display());
+        assert_eq!(
+            path,
+            cwd.to_str().expect("a UTF-8 temporary path"),
+            "log: {}",
+            log.path.display()
+        );
+        assert!(!probe.job_ran(), "log: {}", log.path.display());
     }
 }
 

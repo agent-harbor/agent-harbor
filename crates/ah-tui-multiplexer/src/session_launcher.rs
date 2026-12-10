@@ -33,8 +33,22 @@ struct SharedTasksWindowState {
     window_id: WindowId,
 }
 
+/// The `select-pane` arguments that title a task's pane. tmux expands
+/// formats in a pane title, where `#(cmd)` runs a shell command (#354), and
+/// the title comes from the task's prompt, so it is escaped
+/// ([`ah_mux::tmux::escape_tmux_format`]) and tmux shows it as written.
+fn tmux_pane_title_args(pane_id: &str, title: &str) -> [String; 5] {
+    [
+        "select-pane".to_string(),
+        "-t".to_string(),
+        pane_id.to_string(),
+        "-T".to_string(),
+        ah_mux::tmux::escape_tmux_format(title),
+    ]
+}
+
 fn best_effort_set_tmux_pane_title(pane_id: &str, title: &str) {
-    let _ = tmux_command().args(["select-pane", "-t", pane_id, "-T", title]).status();
+    let _ = tmux_command().args(tmux_pane_title_args(pane_id, title)).status();
 }
 
 fn best_effort_set_tmux_pane_user_option(pane_id: &str, option: &str, value: &str) {
@@ -86,9 +100,21 @@ pub(crate) fn sanitize_tmux_window_name(name: &str) -> String {
         .collect()
 }
 
+/// The `rename-window` arguments that name a task's window: the name
+/// shortened and cleaned ([`sanitize_tmux_window_name`]), then escaped for
+/// tmux's format expansion, where `#(cmd)` runs a shell command (#354). The
+/// escape comes last, so the cut to 40 characters never splits a `##`.
+fn tmux_rename_window_args(window_id: &str, name: &str) -> [String; 4] {
+    [
+        "rename-window".to_string(),
+        "-t".to_string(),
+        window_id.to_string(),
+        ah_mux::tmux::escape_tmux_format(&sanitize_tmux_window_name(name)),
+    ]
+}
+
 fn best_effort_rename_tmux_window(window_id: &str, name: &str) {
-    let safe_name = sanitize_tmux_window_name(name);
-    let _ = tmux_command().args(["rename-window", "-t", window_id, &safe_name]).status();
+    let _ = tmux_command().args(tmux_rename_window_args(window_id, name)).status();
 }
 
 fn best_effort_set_tmux_window_background(window_id: &str) {
@@ -721,5 +747,109 @@ mod tests {
     #[test]
     fn sanitize_tmux_window_name_empty_input() {
         assert_eq!(sanitize_tmux_window_name(""), "");
+    }
+}
+
+/// The task-title sinks on a real tmux server (#354): a task's window name
+/// and pane title come from its prompt, and tmux expands formats in both,
+/// where `#(cmd)` runs a shell command ([`crate::test_tmux`]). Each test runs
+/// the sink's own arguments against the server.
+#[cfg(all(test, unix))]
+mod real_tmux_title_tests {
+    use super::*;
+    use crate::test_tmux::{MARKER_NAME, PrivateTmux, SESSION};
+
+    fn as_strs(args: &[String]) -> Vec<&str> {
+        args.iter().map(String::as_str).collect()
+    }
+
+    /// `select-pane` with a `run-shell` chained after it: no hook fires
+    /// after `select-pane` on tmux 3.4, so this holds the client instead
+    /// ([`crate::test_tmux`]).
+    fn pane_title_args_holding_the_client(pane: &str, title: &str) -> Vec<String> {
+        let mut args = tmux_pane_title_args(pane, title).to_vec();
+        args.extend([";", "run-shell", "sleep 0.5"].map(String::from));
+        args
+    }
+
+    /// `format` expanded for `target`, as tmux stores it.
+    fn shown(tmux: &PrivateTmux, target: &str, format: &str) -> String {
+        tmux.expect_ok(&["display-message", "-p", "-t", target, format])
+            .trim_end_matches('\n')
+            .to_string()
+    }
+
+    #[test]
+    fn task_window_name_holding_a_tmux_format_runs_nothing() {
+        let Some(tmux) = PrivateTmux::start() else {
+            return;
+        };
+        let window = format!("{SESSION}:0");
+        // The marker is named relative to the client's directory: tmux 3.4's
+        // `rename-window` stores a `$` before a name as `\$`, so the name
+        // could not be compared as written; the cleaned-up name keeps no `.`
+        // and at most 40 characters, so the payload is short and has none.
+        let name = format!("t #(touch {MARKER_NAME}) ##");
+        let name = name.as_str();
+        tmux.expect_ok(&as_strs(&tmux_rename_window_args(&window, name)));
+        let ran = tmux.job_ran();
+        let shown_name = shown(&tmux, &window, "#{window_name}");
+        assert!(
+            !ran,
+            "the window name's `#(...)` ran a shell command (socket {})",
+            tmux.socket()
+        );
+        assert_eq!(
+            shown_name,
+            name,
+            "the window must show the name as written (socket {})",
+            tmux.socket()
+        );
+    }
+
+    #[test]
+    fn task_pane_title_holding_a_tmux_format_runs_nothing() {
+        let Some(tmux) = PrivateTmux::start() else {
+            return;
+        };
+        let pane = format!("{SESSION}:0.0");
+        let title = r#"fix #(touch "$AH_TEST_MARKER") #{session_name} ##"#;
+        tmux.expect_ok(&as_strs(&pane_title_args_holding_the_client(&pane, title)));
+        let ran = tmux.job_ran();
+        let shown_title = shown(&tmux, &pane, "#{pane_title}");
+        assert!(
+            !ran,
+            "the pane title's `#(...)` ran a shell command (socket {})",
+            tmux.socket()
+        );
+        assert_eq!(
+            shown_title,
+            title,
+            "the pane must show the title as written (socket {})",
+            tmux.socket()
+        );
+    }
+
+    /// The control: ordinary titles reach tmux unchanged, apart from the
+    /// window name's own clean-up ([`sanitize_tmux_window_name`]).
+    #[test]
+    fn task_titles_without_formats_are_shown_as_written() {
+        let Some(tmux) = PrivateTmux::start() else {
+            return;
+        };
+        let window = format!("{SESSION}:0");
+        let pane = format!("{SESSION}:0.0");
+        let title = "Fix auth bug [a3f2] - 50% done (v2)";
+        tmux.expect_ok(&as_strs(&tmux_rename_window_args(
+            &window,
+            "fix.auth:bug [a3f2] (v2)",
+        )));
+        tmux.expect_ok(&as_strs(&pane_title_args_holding_the_client(&pane, title)));
+        assert_eq!(
+            shown(&tmux, &window, "#{window_name}"),
+            "fix_auth_bug [a3f2] (v2)"
+        );
+        assert_eq!(shown(&tmux, &pane, "#{pane_title}"), title);
+        assert!(!tmux.job_ran(), "socket {}", tmux.socket());
     }
 }
