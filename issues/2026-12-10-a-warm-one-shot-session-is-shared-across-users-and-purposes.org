@@ -1,0 +1,40 @@
+#+TITLE: A warm one-shot session is keyed by agent, model and schema, not by user and purpose, so callers share one
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: low
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run)
+  :area: =crates/ah-llm-oneshot/src/warm.rs:53-60= (=WarmKey=), =crates/ah-llm-oneshot/src/lib.rs:269-273=
+  :spec: =specs/One-Shot-LLM-Calls.md:259= (§ Latency, Warm sessions)
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  Spec line 259: "A warm session is per user, agent and purpose."
+
+  =WarmKey= (=warm.rs:56-60=) is =agent=, =model= and =schema=, and
+  =OneShot::ask_warm= builds it from those alone (=lib.rs:269-273=). The
+  request's =principal= and =purpose= are not in it. Two purposes that use the
+  same agent, model and answer schema share one warm process and its turn
+  count. So do two principals served by one =OneShot=, as on a local daemon.
+  A turn then sees the other caller's earlier turns, for a harness with no
+  =fresh-thread= command, up to =max_turns=. That breaks "Calls must stay
+  independent" (line 264). The account is also chosen once for whichever
+  principal started the session.
+
+  Warm sessions are not used by any caller yet (no crate depends on
+  =ah-llm-oneshot=, and spec line 276 keeps every call cold until a recorded
+  launch takes piped input). The defect is latent.
+
+* Expected
+
+  =WarmKey= includes the principal (user and tenant) and the purpose. The
+  schema and model may stay in it as well.
+
+* Reproduction / test idea
+
+  A unit test on the key: two requests that differ only in =purpose= (or
+  =principal=) must map to different =WarmKey= values.
