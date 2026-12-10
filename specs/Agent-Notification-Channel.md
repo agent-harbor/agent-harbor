@@ -147,9 +147,12 @@ summary, with no header, footer, note id or prose around it:
 <harness-warning>thinking.stall: no workspace change for 10m</harness-warning>
 ```
 
-A replacement or a withdrawal is one such element too. Text from a model, a
-tool, a file or an event still cannot become a message Agent Harbor treats as
-its own, and an event quoting an outside source stays marked untrusted.
+A replacement or a withdrawal is one such element too. The idle backstop's
+element (ANC-AREQ7) alone carries one attribute, the event's id, so the agent
+can pair it with the same event on its `ah agent notifications` stream. Text
+from a model, a tool, a file or an event still cannot become a message Agent
+Harbor treats as its own, and an event quoting an outside source stays marked
+untrusted.
 
 Rationale: ANC-AREQ4's prompt explains the messages once, so each carries only
 its event.
@@ -230,7 +233,7 @@ _Approved 2026-12-09 by ZK (relayed by agent-upgrades)._
   `notifications.idle-backstop` (default 10 seconds), TUI injection types
   the event once. It types through the same gate as the fallback: only into
   an empty composer, never over the operator's typing. The typed text
-  carries the event's id. A monitor that already wrote the event shows it
+  carries the event's id (ANC-AREQ5's `id` attribute). A monitor that already wrote the event shows it
   again on the agent's next read, with the same id, so the agent can tell it
   is one message. A session with no recorder has no TUI injection and so no
   backstop; the channel diagnostic (M18) lists it as a session whose channel
@@ -3030,6 +3033,16 @@ elements (§ "TUI injection"), rendered by the same function
   own summary, which names a queue event id the elements never show. A
   replacement is an ordinary element: its condition still holds, and its
   summary restates it (§ "The sink").
+- An element has no attributes, except the one TUI injection types as the
+  idle backstop (ANC-AREQ7): it carries `id="<event id>"`, the same id as the
+  `"id"` of that event's line on the `ah agent notifications` stream, so the
+  agent can tell the two are one message. The id is digits only, so it cannot
+  end the tag. The note and next-turn injection carry no id.
+
+  ```text
+  <harness-info id="42">session.messaged (untrusted): …</harness-info>
+  ```
+
 - The source and the follow-up command are not shown. Events beyond the batch
   arrive with a later response, in the same form, so the note does not count
   them.
