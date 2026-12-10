@@ -185,28 +185,52 @@ says that someone is at the device, never who spoke. So, for ambient input:
 - **Only the enrolled user's confirmation commits it** to the user's fleet: a waiting session's
   input, a task or a draft, or the Manager
   ([Voice Dictation Intents → What OK Commits](Voice-Dictation-Intents.md#what-ok-commits)). The
-  confirmation is one of:
-  - **a confirm on the device that heard the wake:** a key, a click or a tap on the read-back, the
-    keyboard path every read-back has; or
-  - **a spoken OK that passes the user's speaker verification:** the answer's own audio passes the
-    verification a Manager wake passes
+  confirmation is:
+  - **by default, a confirm on the device that heard the wake,** given after the read-back is
+    presented: a key, a click or a tap on the read-back, the keyboard path every read-back has.
+    Only a person's own input counts. An input event that the platform marks as injected or
+    synthesized, or that a process of the session or of the fleet produced (an agent driving the
+    desktop, a remote-control or automation tool), is not a confirm, and the read-back stays
+    pending. Where the platform cannot tell a person's input from injected input, the read-back is
+    confirmed on a trusted device instead, as a proposal card
+    ([Voice Apps → Authority levels and escalation](Voice-Apps.md#authority-levels-and-escalation));
+  - **with the user's opt-in only, a spoken OK that passes the user's speaker verification**
+    (`ambient_confirm = "device_or_voice"`, which the user sets on a trusted device): the answer's
+    own audio passes the verification a Manager wake passes
     ([Voice Activation → Wake detection stages](Voice-Activation.md#wake-detection-stages), stage
     4), against the user's own enrolled profile and its calibrated threshold
-    ([Voice Activation → Voice enrollment](Voice-Activation.md#voice-enrollment)). An OK that
-    fails it, or any spoken OK while the user has no enrolled profile, does not commit: the
+    ([Voice Activation → Voice enrollment](Voice-Activation.md#voice-enrollment)). Where the user
+    turns it on, the setting says that a recording of the user's voice passes that verification,
+    so the user's own "OK" in a video or a call can commit what the same audio asked for. An OK
+    that fails it, or any spoken OK while the user has no enrolled profile, does not commit: the
     read-back stays pending, says that the OK was not recognised as the user's, and the device
-    confirm still works.
-- **Other answers need no verification.** A correction from any voice changes the text and leaves
-  the read-back pending, and its `understood` sentence names the change. A cancel from any voice
-  cancels, because refusing is always safe.
-- **The record says how it was confirmed:** `input_mode`, `confirmed_by` and `speaker_score` in
-  [The ReadBack Record](#the-readback-record).
+    confirm still works. Without the opt-in, no spoken answer commits ambient input, and the
+    read-back says that a confirm on the device is needed.
+- **A spoken OK answers only the latest presentation, and only for a short time.** It counts only
+  when it starts after the read-back's latest presentation (shown, and spoken where it is spoken)
+  and within `ambient_ok_window_secs` (30 s) of it. An OK that started earlier answers nothing, and
+  one that comes later says that it came too late and leaves the read-back pending.
+- **A correction restarts the read-back.** A correction from any voice changes the text, and the
+  changed text is presented again, its `understood` sentence naming the change. Only a
+  confirmation given after that presentation commits it, so an OK that answered the old text never
+  commits the new one.
+- **An answer a model reads as OK is a spoken OK.** When an unmatched answer goes to the model
+  ([Answering a Read-Back](#answering-a-read-back)) and the model reads it as OK, it commits
+  ambient input only as a spoken OK does: with the opt-in, in the user's verified voice, within the
+  window of the latest presentation. Otherwise the read-back stays pending.
+- **A pending ambient read-back expires.** If nothing confirms it within `ambient_pending_secs`
+  (120 s) of its latest presentation, it is cancelled: nothing is committed, the record says that
+  it expired, and the device says so once. A request heard from a recording therefore cannot wait
+  for the user's next "yes" in another conversation.
+- **A cancel from any voice cancels,** because refusing is always safe.
+- **The record says how it was confirmed:** `input_mode`, `confirmed_by`, `speaker_score` and
+  `expired_at` in [The ReadBack Record](#the-readback-record).
 
 Speaker verification is a signal, not authentication: it turns away the other voices in the room,
 not a recording or a close imitation of the user, which
 [Voice Activation → Voice enrollment](Voice-Activation.md#voice-enrollment) does not expect it to
-reject. The device confirm is the one only a person at the device can give, so it is always
-offered, and `ambient_confirm = "device"` makes it the only one. Inside a voice app's own session,
+reject. So the device confirm, the one only a person at the device can give, is the default, and a
+spoken OK is the user's own opt-in, made knowing that risk. Inside a voice app's own session,
 which reaches the fleet only through a proposal the user taps, the read-back is answered under the
 app's authority and its speaker gate
 ([Voice Apps → Authority levels and escalation](Voice-Apps.md#authority-levels-and-escalation));
@@ -254,8 +278,9 @@ edit the read-back at any time; voice is never the only way.
 _Approved 2026-11-26 by ZK (S-1, G5, G6, G7)._
 
 On ambient input, an OK commits only as
-[Ambient input waits for the enrolled user](#ambient-input-waits-for-the-enrolled-user) says: a
-confirm on the device, or a spoken OK that passes the user's speaker verification.
+[Ambient input waits for the enrolled user](#ambient-input-waits-for-the-enrolled-user) says: by
+default only a confirm on the device; a spoken OK, an answer the model reads as OK included, only
+with the user's opt-in, in the user's verified voice and within 30 s of the latest presentation.
 _Proposed (#138)._
 
 ## Committing
@@ -291,6 +316,7 @@ interface ReadBack {
   input_mode: 'explicit' | 'ambient'; // Voice-Apps.md, Ambient and explicit input
   confirmed_by?: 'device' | 'voice' | 'went_ahead'; // set on commit; went_ahead: auto_submit or a go-ahead-now phrase
   speaker_score?: number; // a spoken OK on ambient input: its speaker-verification score
+  expired_at?: string; // an ambient read-back cancelled unconfirmed by ambient_pending_secs; nothing was committed
 }
 ```
 
@@ -301,9 +327,9 @@ The whole `CorrectionResult` is recorded with the commit (§ Committing).
 
 _Approved 2026-11-26 by ZK (S-1, G3, G4)._
 
-`input_mode`, `confirmed_by` and `speaker_score` are Proposed (#138): a committed read-back whose
-`input_mode` is `ambient` never has `confirmed_by = 'went_ahead'`, and one confirmed by `voice`
-carries the score that passed
+`input_mode`, `confirmed_by`, `speaker_score` and `expired_at` are Proposed (#138): a committed
+read-back whose `input_mode` is `ambient` never has `confirmed_by = 'went_ahead'`, one confirmed by
+`voice` carries the score that passed, and an expired one committed nothing
 ([Ambient input waits for the enrolled user](#ambient-input-waits-for-the-enrolled-user)).
 
 ## Measurements
@@ -355,7 +381,9 @@ end_command_pause_ms = 200     # VUC-R6 (an Apple M1 Pro laptop, synthetic speec
 end_command_hold_ms = 1200     # VUC-R6 (an Apple M1 Pro laptop, synthetic speech, 2026-11-24); R5 re-checks
 auto_submit = false            # dictation: false waits for OK on the read-back, true goes ahead at once; never for ambient input (Proposed, #138)
 override_phrases = true        # whether "go ahead right away" / "ask for confirmation before sending" may override auto_submit; never for ambient input (Proposed, #138)
-ambient_confirm = "device_or_voice"  # what commits ambient input: "device_or_voice" | "device" (Proposed, #138)
+ambient_confirm = "device"     # what commits ambient input: "device", the default, or "device_or_voice", the user's opt-in, which a recording of the user's voice passes (Proposed, #138)
+ambient_ok_window_secs = 30    # a spoken OK on ambient input counts only this long after the latest presentation (Proposed, #138)
+ambient_pending_secs = 120     # an unconfirmed ambient read-back is cancelled this long after its latest presentation (Proposed, #138)
 ```
 
 ## Acceptance Gates
@@ -372,13 +400,32 @@ The gates for ambient input, Proposed (#138) with
   entry, and one closed with an end command, leaves its read-back pending: nothing reaches the
   session, the task, the draft or the Manager before a confirmation. The control: the same
   fixtures given as explicit input go ahead, as `auto_submit` and the phrases say.
-- **Only the enrolled user confirms ambient input.** On a pending ambient read-back, a device
-  confirm commits, and so does a spoken OK in the user's enrolled voice. A spoken OK in another
-  voice (another enrolled member of the household, an unenrolled voice, speech from a television),
-  one whose score is below the user's calibrated threshold, and any spoken OK while the user has
-  no enrolled profile each leave it pending and say why. With `ambient_confirm = "device"`, the
-  OK in the user's own voice leaves it pending too. A correction from any voice changes the text
-  and keeps it pending; a cancel from any voice cancels.
+- **The device confirm is the default.** With `ambient_confirm` unset, a device confirm commits a
+  pending ambient read-back, and a spoken OK in the user's own verified voice leaves it pending and
+  says that a confirm on the device is needed. The control: with
+  `ambient_confirm = "device_or_voice"`, the same OK commits.
+- **Only the enrolled user confirms ambient input.** With `ambient_confirm = "device_or_voice"`, a
+  spoken OK in another voice (another enrolled member of the household, an unenrolled voice,
+  speech from a television), one whose score is below the user's calibrated threshold, and any
+  spoken OK while the user has no enrolled profile each leave the read-back pending and say why.
+  A cancel from any voice cancels.
+- **A stale OK does not commit.** With the opt-in, on a fixture clock, an OK in the user's verified
+  voice 31 s after the latest presentation leaves the read-back pending and says that it came too
+  late. The control: the same OK 10 s after the presentation commits.
+- **An OK answers only the latest read-back.** A correction arrives, and an OK in the user's
+  verified voice starts before the corrected read-back is presented: nothing is committed. The
+  corrected text is presented, and only an OK that starts after that presentation commits it, with
+  the corrected text. The same holds for a device confirm given before the new presentation.
+- **A model-read OK passes the same gate.** An unmatched answer that the model reads as OK commits
+  nothing when it is spoken in another voice, or under the default `ambient_confirm = "device"`;
+  with the opt-in, in the user's verified voice and within the window, it commits.
+- **Synthetic input is not a device confirm.** A confirm that a process injects (a synthesized key
+  press or click from a process of the session, through the platform's input-injection interface)
+  leaves the read-back pending. The control: the same confirm from the keyboard or the pointer
+  commits.
+- **A pending ambient read-back expires.** On a fixture clock, an ambient read-back that nothing
+  confirms is cancelled 120 s after its latest presentation. A device confirm after that commits
+  nothing, and the record carries `expired_at`.
 - **The record shows how ambient input was confirmed.** Every committed read-back carries
   `input_mode` and `confirmed_by`, and a spoken OK on ambient input carries `speaker_score`; no
   committed read-back with `input_mode = 'ambient'` has `confirmed_by = 'went_ahead'`.

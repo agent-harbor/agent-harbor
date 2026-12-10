@@ -130,14 +130,15 @@ RULES: tuple[Rule, ...] = (
     Rule(
         "T1.device-confirm",
         READ_BACK,
-        "**a confirm on the device that heard the wake:** a key, a click or a tap on the read-back",
-        "a confirm on the device commits ambient input",
+        "**by default, a confirm on the device that heard the wake,** given after the read-back is "
+        "presented: a key, a click or a tap on the read-back",
+        "by default, a confirm on the device commits ambient input",
     ),
     Rule(
         "T1.verified-spoken-ok",
         READ_BACK,
-        "**a spoken OK that passes the user's speaker verification:**",
-        "a spoken OK commits ambient input only when it passes speaker verification",
+        "**with the user's opt-in only, a spoken OK that passes the user's speaker verification**",
+        "a spoken OK commits ambient input only with the opt-in and when it passes verification",
     ),
     Rule(
         "T1.unverified-ok-stays-pending",
@@ -203,9 +204,9 @@ RULES: tuple[Rule, ...] = (
     Rule(
         "T1.desk-wake",
         APPS,
-        "The request goes ahead only on the user's own confirmation of that read-back: a confirm "
-        "on the device, or a spoken OK that passes the user's speaker verification. "
-        "`auto_submit` and the go-ahead-now phrases never skip it",
+        "The request goes ahead only on the user's own confirmation of that read-back: by default "
+        "a confirm on the device, or, where the user opted in, a spoken OK that passes the user's "
+        "speaker verification. `auto_submit` and the go-ahead-now phrases never skip it",
         "the desktop's always-on Manager wake waits for the user's confirmation",
     ),
     Rule(
@@ -217,7 +218,8 @@ RULES: tuple[Rule, ...] = (
     Rule(
         "T1.activation-read-back",
         ACTIVATION,
-        "It is sent only on the user's own confirmation of that read-back",
+        "It is sent only on the user's own confirmation of its latest read-back: by default a "
+        "confirm on the device",
         "an always-on utterance is sent only on the user's confirmation",
     ),
     Rule(
@@ -226,6 +228,149 @@ RULES: tuple[Rule, ...] = (
         "the always-on leader keyword is ambient, so its utterance never launches, sends or saves "
         "anything on its own",
         "the desktop's always-on entry never commits on its own",
+    ),
+    # --- #138, after the landing review: ambient confirmation fails closed ---
+    Rule(
+        "T1.config-default-device",
+        READ_BACK,
+        'ambient_confirm = "device" # what commits ambient input: "device", the default, or '
+        '"device_or_voice", the user\'s opt-in, which a recording of the user\'s voice passes '
+        "(Proposed, #138)",
+        "the device confirm is the default; a spoken OK is an opt-in that names the replay risk",
+    ),
+    Rule(
+        "T1.voice-is-opt-in",
+        READ_BACK,
+        "Without the opt-in, no spoken answer commits ambient input",
+        "no spoken answer commits ambient input without the user's opt-in",
+    ),
+    Rule(
+        "T1.no-injected-confirm",
+        READ_BACK,
+        "An input event that the platform marks as injected or synthesized, or that a process of "
+        "the session or of the fleet produced (an agent driving the desktop, a remote-control or "
+        "automation tool), is not a confirm",
+        "input injected by a process, an agent's included, is not a device confirm",
+    ),
+    Rule(
+        "T1.injected-fallback",
+        READ_BACK,
+        "Where the platform cannot tell a person's input from injected input, the read-back is "
+        "confirmed on a trusted device instead",
+        "where injected input cannot be told apart, the confirm moves to a trusted device",
+    ),
+    Rule(
+        "T1.ok-window",
+        READ_BACK,
+        "It counts only when it starts after the read-back's latest presentation (shown, and "
+        "spoken where it is spoken) and within `ambient_ok_window_secs` (30 s) of it.",
+        "a spoken OK counts only after the latest presentation and within 30 s",
+    ),
+    Rule(
+        "T1.correction-restarts",
+        READ_BACK,
+        "**A correction restarts the read-back.** A correction from any voice changes the text, "
+        "and the changed text is presented again",
+        "a correction restarts the read-back",
+    ),
+    Rule(
+        "T1.old-ok-never-commits-new-text",
+        READ_BACK,
+        "Only a confirmation given after that presentation commits it, so an OK that answered the "
+        "old text never commits the new one.",
+        "an OK bound to the old text never commits the corrected text",
+    ),
+    Rule(
+        "T1.model-ok-gated",
+        READ_BACK,
+        "**An answer a model reads as OK is a spoken OK.**",
+        "a model-interpreted OK is a spoken OK",
+    ),
+    Rule(
+        "T1.model-ok-same-gate",
+        READ_BACK,
+        "it commits ambient input only as a spoken OK does: with the opt-in, in the user's "
+        "verified voice, within the window of the latest presentation",
+        "a model-interpreted OK passes the same speaker gate, opt-in and window",
+    ),
+    Rule(
+        "T1.pending-expires",
+        READ_BACK,
+        "If nothing confirms it within `ambient_pending_secs` (120 s) of its latest presentation, "
+        "it is cancelled: nothing is committed",
+        "a pending ambient read-back expires after 120 s and commits nothing",
+    ),
+    Rule(
+        "T1.config-ok-window",
+        READ_BACK,
+        "ambient_ok_window_secs = 30 # a spoken OK on ambient input counts only this long after "
+        "the latest presentation (Proposed, #138)",
+        "the configuration holds the 30 s window",
+    ),
+    Rule(
+        "T1.config-pending",
+        READ_BACK,
+        "ambient_pending_secs = 120 # an unconfirmed ambient read-back is cancelled this long "
+        "after its latest presentation (Proposed, #138)",
+        "the configuration holds the 120 s expiry",
+    ),
+    Rule(
+        "T1.answering-default-device",
+        READ_BACK,
+        "by default only a confirm on the device; a spoken OK, an answer the model reads as OK "
+        "included, only with the user's opt-in, in the user's verified voice and within 30 s of "
+        "the latest presentation",
+        "the answering section carries the default and the model-read OK",
+    ),
+    Rule(
+        "T1.record-expired",
+        READ_BACK,
+        "expired_at?: string; // an ambient read-back cancelled unconfirmed by "
+        "ambient_pending_secs; nothing was committed",
+        "the record shows an expired ambient read-back",
+    ),
+    Rule(
+        "T1.gate-default-device",
+        READ_BACK,
+        "**The device confirm is the default.** With `ambient_confirm` unset, a device confirm "
+        "commits a pending ambient read-back, and a spoken OK in the user's own verified voice "
+        "leaves it pending",
+        "an acceptance gate: the device confirm is the default, with the opt-in as the control",
+    ),
+    Rule(
+        "T1.gate-stale-ok",
+        READ_BACK,
+        "**A stale OK does not commit.** With the opt-in, on a fixture clock, an OK in the user's "
+        "verified voice 31 s after the latest presentation leaves the read-back pending",
+        "an acceptance gate: a stale OK",
+    ),
+    Rule(
+        "T1.gate-correction-race",
+        READ_BACK,
+        "**An OK answers only the latest read-back.** A correction arrives, and an OK in the "
+        "user's verified voice starts before the corrected read-back is presented: nothing is "
+        "committed.",
+        "an acceptance gate: the correction-then-OK race",
+    ),
+    Rule(
+        "T1.gate-model-read-ok",
+        READ_BACK,
+        "**A model-read OK passes the same gate.** An unmatched answer that the model reads as OK "
+        "commits nothing when it is spoken in another voice",
+        "an acceptance gate: a model-parsed OK in another voice",
+    ),
+    Rule(
+        "T1.gate-synthetic-input",
+        READ_BACK,
+        "**Synthetic input is not a device confirm.** A confirm that a process injects",
+        "an acceptance gate: a synthetic-input confirm",
+    ),
+    Rule(
+        "T1.gate-pending-expires",
+        READ_BACK,
+        "On a fixture clock, an ambient read-back that nothing confirms is cancelled 120 s after "
+        "its latest presentation.",
+        "an acceptance gate: a pending ambient read-back expires",
     ),
     # --- #139a: a child-audience session's speech stays on the device ---
     Rule(
@@ -551,8 +696,8 @@ MUTATIONS: tuple[Mutation, ...] = (
     Mutation(
         "t1-any-voice-confirms",
         READ_BACK,
-        "**a spoken OK that passes the user's speaker verification:**",
-        "**a spoken OK from any voice:**",
+        "**with the user's opt-in only, a spoken OK that passes the user's speaker verification**",
+        "**a spoken OK from any voice**",
     ),
     Mutation(
         "t1-unverified-ok-commits",
@@ -601,6 +746,69 @@ MUTATIONS: tuple[Mutation, ...] = (
         ACTIVATION,
         "so its utterance never launches, sends or saves anything on its own",
         "so its utterance launches as hold-to-talk's does",
+    ),
+    Mutation(
+        "t1-default-device-or-voice",
+        READ_BACK,
+        'ambient_confirm = "device" # what commits ambient input: "device", the default,',
+        'ambient_confirm = "device_or_voice" # what commits ambient input: "device_or_voice", '
+        "the default,",
+    ),
+    Mutation(
+        "t1-voice-without-opt-in",
+        READ_BACK,
+        "Without the opt-in, no spoken answer commits ambient input",
+        "Without the opt-in, a verified spoken answer still commits ambient input",
+    ),
+    Mutation(
+        "t1-injected-input-confirms",
+        READ_BACK,
+        "automation tool), is not a confirm",
+        "automation tool), is a confirm as well",
+    ),
+    Mutation(
+        "t1-stale-ok-commits",
+        READ_BACK,
+        "and within `ambient_ok_window_secs` (30 s) of it.",
+        "at any time after it.",
+    ),
+    Mutation(
+        "t1-old-ok-commits-new-text",
+        READ_BACK,
+        "Only a confirmation given after that presentation commits it",
+        "A confirmation given before that presentation commits it too",
+    ),
+    Mutation(
+        "t1-model-ok-ungated",
+        READ_BACK,
+        "it commits ambient input only as a spoken OK does: with the opt-in, in the user's "
+        "verified voice, within the window of the latest presentation",
+        "it commits ambient input",
+    ),
+    Mutation(
+        "t1-pending-never-expires",
+        READ_BACK,
+        "If nothing confirms it within `ambient_pending_secs` (120 s) of its latest presentation, "
+        "it is cancelled: nothing is committed",
+        "It stays pending until it is answered",
+    ),
+    Mutation(
+        "t1-stale-ok-gate-dropped",
+        READ_BACK,
+        "**A stale OK does not commit.**",
+        "**A stale OK.**",
+    ),
+    Mutation(
+        "t1-correction-race-gate-dropped",
+        READ_BACK,
+        "**An OK answers only the latest read-back.**",
+        "",
+    ),
+    Mutation(
+        "t1-synthetic-input-gate-dropped",
+        READ_BACK,
+        "**Synthetic input is not a device confirm.**",
+        "",
     ),
     Mutation(
         "p1-correction-anywhere",
