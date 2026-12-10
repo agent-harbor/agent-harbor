@@ -20,15 +20,13 @@
 use rust_embed::Embed;
 use std::path::{Path, PathBuf};
 
-/// Embedded ah-lib assets compiled into the binary.
-///
-/// The path is relative to this crate's root (`crates/ah-lib-loader/`).
-/// `allow_missing` ensures compilation succeeds when the ah-lib directory
-/// has not been populated (e.g. in a minimal dev build).
-#[derive(Embed)]
-#[folder = "../../ah-lib/"]
-#[allow_missing = true]
-struct EmbeddedAhLib;
+#[cfg(test)]
+mod shipped;
+
+// `struct EmbeddedAhLib`: the `rust-embed` declaration of the embedded ah-lib
+// assets, restricted to the shipped set. `build.rs` generates it from
+// `src/shipped.rs`, the same list it derives cargo's change tracking from.
+include!(concat!(env!("OUT_DIR"), "/embedded_ah_lib.rs"));
 
 const AH_LIB_DIR_ENV: &str = "AH_LIB_DIR";
 const AH_RUNTIME_ROOT_ENV: &str = "AH_RUNTIME_ROOT";
@@ -1149,6 +1147,205 @@ mod tests {
         );
         assert!(
             AhLib::embedded_layer("world-data/missing.toml").is_none(),
+            "{hint}"
+        );
+    }
+
+    /// The embedded fallback holds only the shipped asset set: never the
+    /// git-ignored `ah-lib/node_modules/` (Vitest's cache, installed
+    /// development dependencies) or `ah-lib/dist/` (the `tsc` output that
+    /// `just build-loop-driver` rewrites on every run); embedding them baked
+    /// local test output into the binary. See `specs/Packaging.md`
+    /// § Distribution and `src/shipped.rs`.
+    ///
+    /// This is red only when those directories exist when the crate is
+    /// compiled, which is exactly when the defect bites.
+    #[test]
+    fn embedded_ah_lib_excludes_local_build_and_test_output() {
+        let leaked: Vec<String> = EmbeddedAhLib::iter()
+            .filter(|path| path.starts_with("node_modules/") || path.starts_with("dist/"))
+            .map(|path| path.into_owned())
+            .collect();
+        let log = write_test_log(
+            "embedded_ah_lib_excludes_local_build_and_test_output",
+            &format!("embedded paths under node_modules/ or dist/:\n{leaked:#?}\n"),
+        );
+        let hint = log_failure_hint(&log);
+        assert!(
+            leaked.is_empty(),
+            "{} embedded paths under node_modules/ or dist/, first {:?}; {hint}",
+            leaked.len(),
+            leaked.first()
+        );
+    }
+
+    /// The checkout's `ah-lib/`, as the build script and the embed see it.
+    fn source_ah_lib() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(shipped::AH_LIB_FROM_MANIFEST)
+    }
+
+    /// Every top-level entry of `ah-lib/` is either shipped (embedded and
+    /// tracked) or one of the known unshipped outputs, and every shipped entry
+    /// exists. A new top-level directory therefore cannot be silently left out
+    /// of the embed and of cargo's change tracking: this test names it until
+    /// `src/shipped.rs` classifies it.
+    #[test]
+    fn every_ah_lib_top_level_entry_is_classified() {
+        let ah_lib = source_ah_lib();
+        let mut on_disk: Vec<String> = std::fs::read_dir(&ah_lib)
+            .unwrap_or_else(|err| panic!("read {}: {err}", ah_lib.display()))
+            .map(|entry| {
+                let entry = entry.expect("read ah-lib entry");
+                entry.file_name().to_string_lossy().into_owned()
+            })
+            .collect();
+        on_disk.sort();
+        let unclassified: Vec<&String> = on_disk
+            .iter()
+            .filter(|name| {
+                !shipped::SHIPPED_ENTRIES.contains(&name.as_str())
+                    && !shipped::UNSHIPPED_ENTRIES.contains(&name.as_str())
+            })
+            .collect();
+        let missing: Vec<&&str> = shipped::SHIPPED_ENTRIES
+            .iter()
+            .filter(|name| !on_disk.iter().any(|entry| entry == *name))
+            .collect();
+        let both: Vec<&&str> = shipped::SHIPPED_ENTRIES
+            .iter()
+            .filter(|name| shipped::UNSHIPPED_ENTRIES.contains(name))
+            .collect();
+        let log = write_test_log(
+            "every_ah_lib_top_level_entry_is_classified",
+            &format!(
+                "ah-lib: {}\non disk: {on_disk:#?}\nunclassified: {unclassified:#?}\n\
+                 listed but missing: {missing:#?}\nshipped and unshipped: {both:#?}\n",
+                ah_lib.display()
+            ),
+        );
+        let hint = log_failure_hint(&log);
+        assert!(
+            unclassified.is_empty(),
+            "top-level ah-lib entries in neither SHIPPED_ENTRIES nor UNSHIPPED_ENTRIES of \
+             crates/ah-lib-loader/src/shipped.rs: {unclassified:?}; {hint}"
+        );
+        assert!(
+            missing.is_empty(),
+            "SHIPPED_ENTRIES names entries that ah-lib does not have: {missing:?}; {hint}"
+        );
+        assert!(
+            both.is_empty(),
+            "entries both shipped and unshipped: {both:?}; {hint}"
+        );
+    }
+
+    /// Collect every file beneath `dir` as a `/`-separated path relative to
+    /// `root`, following symlinks as `rust-embed` does.
+    fn files_beneath(root: &Path, dir: &Path, out: &mut Vec<String>) {
+        if dir.is_file() {
+            let relative = dir.strip_prefix(root).expect("path under ah-lib");
+            let parts: Vec<String> = relative
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            out.push(parts.join("/"));
+            return;
+        }
+        let entries =
+            std::fs::read_dir(dir).unwrap_or_else(|err| panic!("read {}: {err}", dir.display()));
+        for entry in entries {
+            files_beneath(root, &entry.expect("read ah-lib entry").path(), out);
+        }
+    }
+
+    /// The embedded set is exactly the files under the shipped entries as
+    /// they are on disk now. It goes red when the crate was not rebuilt after
+    /// a file was added, renamed or removed under a shipped directory (cargo
+    /// served a stale embed: the fault 4a7975cd0b fixed), and when the embed
+    /// picks up or drops anything the shipped list does not say.
+    #[test]
+    fn embedded_ah_lib_matches_the_shipped_tree() {
+        let ah_lib = source_ah_lib();
+        let mut on_disk = Vec::new();
+        for path in shipped::tracked_paths(&ah_lib) {
+            files_beneath(&ah_lib, &path, &mut on_disk);
+        }
+        on_disk.sort();
+        let mut embedded: Vec<String> = EmbeddedAhLib::iter().map(|p| p.into_owned()).collect();
+        embedded.sort();
+        let not_embedded: Vec<&String> =
+            on_disk.iter().filter(|path| !embedded.contains(path)).collect();
+        let not_on_disk: Vec<&String> =
+            embedded.iter().filter(|path| !on_disk.contains(path)).collect();
+        let log = write_test_log(
+            "embedded_ah_lib_matches_the_shipped_tree",
+            &format!(
+                "{} files on disk, {} embedded\nnot embedded: {not_embedded:#?}\n\
+                 embedded but not on disk: {not_on_disk:#?}\n",
+                on_disk.len(),
+                embedded.len()
+            ),
+        );
+        let hint = log_failure_hint(&log);
+        assert!(!embedded.is_empty(), "nothing embedded; {hint}");
+        assert!(
+            not_embedded.is_empty() && not_on_disk.is_empty(),
+            "the embedded ah-lib differs from the shipped tree ({} not embedded, first {:?}; \
+             {} embedded but not on disk, first {:?}): a stale ah-lib-loader build or a \
+             shipped-list mismatch; {hint}",
+            not_embedded.len(),
+            not_embedded.first(),
+            not_on_disk.len(),
+            not_on_disk.first()
+        );
+    }
+
+    /// The build script watches each shipped entry that exists, never the
+    /// whole `ah-lib/` and never an unshipped output, and the embed's globs
+    /// come from the same list.
+    #[test]
+    fn build_script_tracks_each_shipped_entry_and_no_output() {
+        let dir = tempfile::tempdir().expect("create temp ah-lib");
+        let ah_lib = dir.path();
+        for name in ["review-agents", "node_modules/.vite", "dist/workflows"] {
+            std::fs::create_dir_all(ah_lib.join(name)).expect("create directory");
+        }
+        std::fs::write(ah_lib.join("README.md"), "readme").expect("write README.md");
+        std::fs::write(ah_lib.join("review-agents/A.md"), "a").expect("write A.md");
+
+        let tracked = shipped::tracked_paths(ah_lib);
+        let (includes, excludes) = shipped::embed_globs();
+        let declaration = shipped::embed_declaration();
+        let log = write_test_log(
+            "build_script_tracks_each_shipped_entry_and_no_output",
+            &format!(
+                "tracked: {tracked:#?}\nincludes: {includes:#?}\nexcludes: {excludes:#?}\n\
+                 declaration:\n{declaration}\n"
+            ),
+        );
+        let hint = log_failure_hint(&log);
+
+        // Only the shipped entries present; an absent one would make cargo
+        // rebuild on every build.
+        assert_eq!(
+            tracked,
+            vec![ah_lib.join("README.md"), ah_lib.join("review-agents")],
+            "{hint}"
+        );
+        for entry in shipped::SHIPPED_ENTRIES {
+            assert!(includes.contains(&(*entry).to_owned()), "{entry}; {hint}");
+            assert!(includes.contains(&format!("{entry}/**")), "{entry}; {hint}");
+        }
+        assert_eq!(includes.len(), 2 * shipped::SHIPPED_ENTRIES.len(), "{hint}");
+        assert_eq!(excludes, vec!["dist/**", "node_modules/**"], "{hint}");
+        for glob in includes.iter().chain(&excludes) {
+            assert!(
+                declaration.contains(&format!("{glob:?}]")),
+                "{glob} missing from the declaration; {hint}"
+            );
+        }
+        assert!(
+            declaration.contains("#[folder = \"../../ah-lib/\"]"),
             "{hint}"
         );
     }

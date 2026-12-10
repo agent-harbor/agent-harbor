@@ -14,7 +14,10 @@ build = "build.rs"
 [dependencies]
 # Debug `ah` binaries are also portable build artifacts, so their fallback
 # assets must not depend on the compile-time source tree remaining available.
-rust-embed = { workspace = true, features = ["debug-embed"] }
+# `include-exclude` restricts the embed to the shipped asset set
+# (`src/shipped.rs`), so local build and test output under `ah-lib/` is
+# neither embedded nor an input of this crate.
+rust-embed = { workspace = true, features = ["debug-embed", "include-exclude"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 
