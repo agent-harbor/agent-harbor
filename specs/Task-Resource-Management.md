@@ -706,6 +706,26 @@ SELECT on `resource_intents` for this, converged by `ah-migrate` and checked at
 hosted boot
 ([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#security-definer-resolvers)).
 
+### The ledger on a single-owner PostgreSQL hub
+
+A hub whose state is in PostgreSQL (the daemon's single-owner PostgreSQL mode,
+[Auto-Daemonization.md](Auto-Daemonization.md)) is not a hosted server. Its
+ledger names the datasets, branches and workspaces on the host's own disks, so
+it stays in the host's `daemon.sqlite`, the database the daemon's reconciler
+and reaper read (§4):
+
+- Every writer on the host records there: the snapshot service, the resume
+  machinery and the REST server's `POST /branches`, `DELETE /branches/{id}`
+  and session snapshot intents. The daemon gives its REST server that file as
+  the host's ledger. The REST server's own database, the hub's, never holds a
+  `resource_intents` or `resource_branches` row.
+- A single-owner PostgreSQL REST server given no host ledger refuses those
+  writes before anything is allocated. It never falls back to the hub's
+  database (hub-ha, 2026-12-10).
+- A REST server whose own database is SQLite (a SQLite host, a standalone
+  server, tests) keeps its ledger in that database. A hosted server keeps it
+  in PostgreSQL as described above.
+
 ## 8. Actor liveness, fencing, and split-brain-safe restart
 
 The reaper (§4) handles resources whose owner is _gone_. This section handles
