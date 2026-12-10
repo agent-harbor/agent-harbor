@@ -1,0 +1,47 @@
+#+TITLE: The tmux pane environment puts task variable values on the tmux client's argv
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agents 77812d49b, by reading; found while moving a task's environment variables off the launch argv (fix(ah-core): pass task environment to launchers in the child env)
+  :area: =crates/ah-mux/src/tmux.rs= (=push_tmux_inline_env_args=, =write_env_launcher_script=), reached from =crates/ah-tui-multiplexer/src/session_launcher.rs= through =PreparedSession.env=
+  :END:
+
+* Observed
+
+  A local task's environment variables now reach the agent through the
+  prepared session's =env= rather than its argv, because a direct launcher
+  refuses =--agent-flags= and argv shows every value in a process listing.
+  The multiplexer hands that =env= to the tmux backend as
+  =CommandOptions.env=, and the tmux backend, for an environment that fits
+  =TMUX_ENV_INLINE_LIMIT=, passes each pair on the tmux client's command line:
+
+  #+begin_example
+  tmux split-window … -e KEY=VALUE -e OPENAI_API_KEY=sk-… -t …
+  #+end_example
+
+  =redact_tmux_args_for_log= hides the values in Agent Harbor's own log, but
+  the tmux client process carries them on its argv while it runs, where
+  =ps= and =/proc/<pid>/cmdline= show them to other users of the host. Every
+  inline call site does this: new-session, new-window, split-window and
+  respawn-pane.
+
+  An environment over the limit is written instead to
+  =$TMPDIR/ah-env-<pid>-<nanos>.sh= as =export KEY='VALUE'= lines. The file
+  is created with =File::create=, so with the default umask it is readable by
+  other users until the pane's shell deletes it on exit, and its name is
+  predictable.
+
+* Expected
+
+  A credential among a pane's environment variables is not visible to other
+  users of the host at any point of the launch: not on a process's argv and
+  not in a file other users can read. For example, set the variables with
+  =tmux set-environment= or through a launcher script created =0600= with an
+  unpredictable name (=tempfile=), and pass only non-secret values inline.
+
+* Notes
+
+  Out of the scope of the executor fix that found it, which changed only
+  how =ah-core= builds the launch argv and the prepared environment. The
+  other multiplexer backends were not checked.
