@@ -816,23 +816,43 @@ impl ChatHistoryMasterKeyLoader {
         }
     }
 
-    /// Delete the key file once the OS store holds `confirmed`. Leaving it
-    /// would keep the key readable by every process running as the user.
+    /// Delete the key file once the OS store holds `confirmed`, and only when
+    /// the file holds that same key: leaving it would keep the key readable by
+    /// every process running as the user.
+    ///
+    /// A file holding another key, or one that cannot be read as a key, is
+    /// kept and the load warns. It may be the only key of a restored state
+    /// directory, so deleting it could make that history unreadable for good;
+    /// only the operator removes it (specs/Encrypted-Chat-History-Database.md
+    /// § 2.2 "Key storage").
     fn retire_key_file(&self, confirmed: &SymmetricKey) {
         let Some(path) = self.key_file.as_deref() else {
             return;
         };
-        if !path.exists() {
-            return;
-        }
-        let differs =
-            matches!(read_key_file(path), Ok(Some(ref k)) if k.as_bytes() != confirmed.as_bytes());
-        if differs {
-            tracing::warn!(
-                path = %path.display(),
-                "the chat history key file held a different key than the OS store; the OS store's \
-                 key is authoritative"
-            );
+        match read_key_file(path) {
+            Ok(None) => return,
+            Ok(Some(held)) if held.as_bytes() == confirmed.as_bytes() => {}
+            Ok(Some(_)) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    "two chat history keys exist: the key file {} holds a different key than the \
+                     OS store; the OS store's key is used and the file is kept (it may be the only \
+                     key of a restored state directory); remove it by hand once no history needs it",
+                    path.display()
+                );
+                return;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "the chat history key file {} could not be read as a key, so it is not known \
+                     to hold the OS store's key; it is kept (two keys may exist); remove it by \
+                     hand once no history needs it",
+                    path.display()
+                );
+                return;
+            }
         }
         match std::fs::remove_file(path) {
             Ok(()) => tracing::info!(
@@ -1049,8 +1069,10 @@ mod tests {
     }
 
     /// SDS1 verification. The store holds key A, the legacy mirror holds key
-    /// B: loading returns A and, on macOS, deletes the mirror. With an empty
-    /// store and no mirror, a new key is created in the store only.
+    /// B: loading returns A and, on macOS, keeps the mirror with B untouched
+    /// (§ 2.2: only a mirror holding the store's key is deleted; one holding
+    /// another key is left for the operator). With an empty store and no
+    /// mirror, a new key is created in the store only.
     #[test]
     fn test_master_key_prefers_os_store_and_never_writes_mirror_on_macos() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1074,16 +1096,25 @@ mod tests {
             &key_a,
             "the OS store's key wins over the mirror"
         );
-        assert!(
-            !mirror.exists(),
-            "the mirror is deleted once the Keychain holds the key"
+        assert_eq!(
+            std::fs::read(&mirror).ok().as_deref(),
+            Some(key_b.as_slice()),
+            "a mirror holding another key than the Keychain is kept as it was"
         );
         assert_eq!(stored(&store).as_deref(), Some(key_a.as_slice()));
 
-        // Loading again neither changes the key nor writes a mirror.
+        // Loading again neither changes the key nor writes the store's key
+        // into the mirror.
         let again = mac.load_or_provision().expect("reload");
         assert_eq!(again.as_bytes(), &key_a);
-        assert!(!mirror.exists(), "macOS never writes a mirror");
+        assert_eq!(
+            std::fs::read(&mirror).ok().as_deref(),
+            Some(key_b.as_slice()),
+            "macOS never writes a mirror"
+        );
+
+        // The operator removes the kept mirror.
+        std::fs::remove_file(&mirror).expect("remove the kept mirror");
 
         // Empty store, no mirror: a new key, in the store only.
         let empty = mock_store();
@@ -1136,6 +1167,57 @@ mod tests {
             assert!(
                 !mirror.exists(),
                 "{platform:?}: the mirror is deleted after the import"
+            );
+        }
+    }
+
+    /// Spec § 2.2 "Key storage": when the store already holds a key, the
+    /// store's key is used and the key file is deleted only when it holds
+    /// that same key. A file holding another key may be the only key of a
+    /// restored state directory, so it is kept for the operator. Control: a
+    /// file holding the store's key is deleted.
+    #[test]
+    fn a_key_file_holding_another_key_than_the_store_is_kept() {
+        let file_key = [0x4Bu8; KEY_LEN]; // K1
+        let store_key = [0x7Du8; KEY_LEN]; // K2
+        for platform in [
+            KeyStorePlatform::MacOs,
+            KeyStorePlatform::Windows,
+            KeyStorePlatform::Linux,
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let key_file = dir.path().join(CHAT_HISTORY_KEY_FILE_NAME);
+
+            // File K1, store K2: K2 is used, the file keeps K1.
+            std::fs::write(&key_file, file_key).expect("write key file");
+            let store = mock_store();
+            put(&store, &store_key);
+            let l = loader(
+                platform,
+                ChatHistoryKeyStorage::OsStore,
+                KeyStoreSource::Explicit(Arc::clone(&store)),
+                &key_file,
+            );
+            let loaded = l.load_or_provision().expect("load");
+            assert_eq!(
+                loaded.as_bytes(),
+                &store_key,
+                "{platform:?}: the OS store's key is used"
+            );
+            assert_eq!(
+                std::fs::read(&key_file).ok().as_deref(),
+                Some(file_key.as_slice()),
+                "{platform:?}: a key file holding another key is kept as it was"
+            );
+            assert_eq!(stored(&store).as_deref(), Some(store_key.as_slice()));
+
+            // Control: a file holding the store's key K2 is deleted.
+            std::fs::write(&key_file, store_key).expect("rewrite key file");
+            let loaded = l.load_or_provision().expect("reload");
+            assert_eq!(loaded.as_bytes(), &store_key);
+            assert!(
+                !key_file.exists(),
+                "{platform:?}: a key file holding the store's key is deleted"
             );
         }
     }
