@@ -1,0 +1,31 @@
+#+TITLE: The session card's badges wrap onto more rows instead of folding into "+N", and several have no title
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/shared/src/components/task-feed/session/SessionCardView.tsx= (=SessionCardView=)
+  :spec: =specs/Design-System/WebUI/dashboard.md= DASH-23
+  :severity: low -- density rule not implemented
+  :END:
+
+* Observed
+
+  Both the status line and the meta line are =flex-wrap= (webui/shared/src/components/task-feed/session/SessionCardView.tsx:443, 523@0abed1535a); there is no overflow count. The account-waiting span (webui/shared/src/components/task-feed/session/SessionCardView.tsx:583-586@0abed1535a) and =✓ merged= have no =title=.
+
+* Expected
+
+  specs/Design-System/WebUI/dashboard.md:180-182@0abed1535a (DASH-23): "each ≤ 1 line, ≥ 11 px, with a `title`; at most one row of badges — overflow becomes "+N"."
+
+* Evidence
+
+  Reads named above. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  Story with every badge present at 320 px: meta row height ≤ one line and a "+N" chip.
+
+* Related
+
+  —

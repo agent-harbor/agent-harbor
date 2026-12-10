@@ -1,0 +1,34 @@
+#+TITLE: Card rows indent 24 px and activity rows are 20 px tall where DASH-47/DASH-51 say 20 px and 16 px
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/shared/src/components/task-feed/session/SessionCardView.tsx= (=CardActivityRow=, =CardStatusGlyph=), =webui/shared/src/components/task-feed/session/TaskCard.tsx=
+  :spec: =specs/Design-System/WebUI/dashboard.md= DASH-45, DASH-47, DASH-51
+  :severity: low -- numeric values in the spec no longer match the shared card rows (the code is self-consistent)
+  :END:
+
+* Observed
+
+  Every card row is =pl-6= (24 px) — e.g. webui/shared/src/components/task-feed/session/SessionCardView.tsx:443, 523, 621, 648@0abed1535a and webui/shared/src/components/task-feed/session/TaskCard.tsx:366, 385, 401, 451@0abed1535a —
+  matching the title's start after the 16 px glyph slot plus =gap-2=. =CardActivityRow= is
+  =min-h-5 ... leading-5= (20 px; webui/shared/src/components/task-feed/session/SessionCardView.tsx:245@0abed1535a), and its doc comment says "a blank row and a populated
+  one ... are both exactly 20 px".
+
+* Expected
+
+  specs/Design-System/WebUI/dashboard.md:304-306@0abed1535a (DASH-47): "share one indent (the title text's start, 20 px), as today's `pl-5`"; DASH-51 (specs/Design-System/WebUI/dashboard.md:331-332@0abed1535a): "activity rows fixed 16 px"; DASH-45 budget "3 activity rows × 16".
+
+* Evidence
+
+  Reads named above. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  Decide: amend DASH-45/47/51 to 24 px / 20 px, or change the shared row; then a vitest on =CardActivityRow= computed height.
+
+* Related
+
+  —

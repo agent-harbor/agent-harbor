@@ -1,0 +1,64 @@
+#+TITLE: The feed's avatars draw a 1.5 px full-strength ring on a tinted fill, where FST-6/7/10 fix a 1 px ring at 40 % and a 14 % person tint
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/shared/src/components/activity-feed/activity-feed.css= (=.af-mark [data-testid=activity-model-mark]=, =[data-testid=activity-person-mark]=)
+  :spec: =specs/Design-System/WebUI/activity-feed-gui.md= FST-6, FST-7, FST-10, § 1.2 The model mark
+  :severity: medium -- every avatar the feed draws departs from the numbered mark values (ring width and strength, fill, glyph size and colour); spec or code must change
+  :END:
+
+* Observed
+
+  =ModelMark= / =PersonMark= (webui/shared/src/components/activity-feed/marks.tsx:83-96, 204-206, 241)
+  implement FST-6/7/10 (18 px, 1 px ring at 40 %, glyph in =--text-secondary=,
+  person fill 14 %). The feed overrides all of it with =!important=
+  (activity-feed.css:429-461@0abed1535a, comment "Avatars (FST-31, R4 iteration 2)"):
+
+  #+begin_src css
+  .af-mark [data-testid='activity-model-mark'],
+  .af-mark [data-testid='activity-person-mark'] {
+    width: 20px !important; height: 20px !important;
+    border-width: 1.5px !important;
+    border-color: var(--af-author, var(--author-agent)) !important;
+    background: color-mix(in oklch, var(--af-author, var(--author-agent)) 18%, var(--surface-page)) !important;
+  }
+  .af-mark [data-testid='activity-model-mark'] { color: color-mix(in oklch, var(--af-author, ...) 65%, var(--text-primary)) !important; }
+  .af-mark [data-testid='activity-model-mark'] svg { width: 13px; height: 13px; }
+  .af-mark [data-testid='activity-model-mark'][data-tier='large'] {
+    box-shadow: 0 0 0 1.5px var(--surface-page), 0 0 0 3px var(--af-author, ...) !important; }
+  #+end_src
+
+  So in the feed: a 1.5 px ring at 100 % author colour (large tier: a 1.5 px
+  outer ring at 3 px), an 18 % filled disc behind the glyph, a 13 px glyph
+  in an author/primary mix, and an 18 % person tint.
+
+* Expected
+
+  activity-feed-gui.md@0abed1535a:
+  - FST-6 (lines 93-97): "an 18 px circle (16 px glyph box, 1 px ring in
+    the author colour at 40 %), the provider glyph inside in =--text-secondary=".
+  - FST-7 (lines 106-107): "the same 18 px box and 1 px ring width in every case, both variants".
+  - FST-10 (lines 123-125): "initials on a 14 % tint of their colour".
+  FST-B-42 (§ 3.11) already admits 20 px "in chat and the sticky message",
+  but no requirement states the 1.5 px full-strength ring, the filled model
+  disc, the 13 px glyph or the 18 % tint. Either restate FST-6/7/10 for the
+  feed (with the ≥ 3:1 ring reason of FST-31) or bring the CSS back to them.
+
+* Evidence
+
+  Read of activity-feed.css:422-472 and marks.tsx:82-121, 241. Inferred
+  from code reading.
+
+* Reproduction / test idea
+
+  In a feed story, =getComputedStyle= of a =.af-mark [data-testid=activity-model-mark]=:
+  =borderTopWidth= is =1.5px= (spec 1px), border colour equals =--author-agent= at
+  full alpha (spec 40 %), background not transparent. A spec-conformance
+  test in feed-authors or a Storybook play function can pin whichever values are decided.
+
+* Related
+
+  FST-31 (Appendix A.3.5, "the small-tier ring visible at ≥ 3:1"); FST-B-42; FEED-10..16.

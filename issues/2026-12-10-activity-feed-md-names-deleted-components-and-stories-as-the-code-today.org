@@ -1,0 +1,44 @@
+#+TITLE: activity-feed.md's "Code today", row-kind table and §9 story list name the ActivityTimeline, ActivityRows, HeroCard and per-type cards deleted on 2026-11-24
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =specs/Design-System/WebUI/activity-feed.md= (header "Code today", § 2.3 table, § 9)
+  :spec: =specs/Design-System/WebUI/activity-feed.md= header, § 2.3 Row kinds, § 9 Review groups and captures
+  :severity: low -- stale spec pointers send readers and reviewers to code and stories that no longer exist
+  :END:
+
+* Observed
+
+  Commit 854d849a9d (2026-11-24, "refactor(webui): delete the activity
+  timeline's card view and the surfaces only it used") removed them; today
+  =find webui -name 'ActivityTimeline*' -o -name 'ActivityRows*' -o -name 'HeroCard*' -o -name 'ThoughtCard*' -o -name 'RanCard*' -o -name 'UserCard*'=
+  (outside node_modules) finds nothing. The feed lives in
+  =webui/shared/src/components/activity-feed/= (=ActivityFeedView.tsx=,
+  =marks.tsx=, =RowMenu.tsx=, =StickyMessage.tsx=) and
+  =webui/shared/src/lib/activity-feed/feed-items.ts=, =gui-styles.ts=.
+
+* Expected
+
+  =activity-feed.md:40-56@0abed1535a= still says "**Code today:**
+  =webui/shared/src/components/task-details/ActivityTimeline.tsx= …,
+  =ActivityRows.tsx= …, =ActivityCard.tsx= … =cards/*.tsx= (Thought, Ran, Read,
+  Edited, Deleted, User, …) … =HeroCard.tsx=". The § 2.3 table
+  (=:202-226=) names =ActivityHiddenMarker=, =ActivityCompactRow=, =RanCard=,
+  =UserCard= etc., and § 9 (=:690-708=) lists =task-details-cards-*card--*=,
+  =task-details-herocard--*= and =task-details-activitytimeline--*= stories.
+  Update them to the activity-feed components and their stories.
+
+* Evidence
+
+  =git log --diff-filter=D -1 -- webui/shared/src/components/task-details/ActivityTimeline.tsx= → 854d849a9d.
+
+* Reproduction / test idea
+
+  A spec-lint check that every backticked =*.tsx= path in Design-System specs exists.
+
+* Related
+
+  Sibling draft: the-feed-spec-still-names-fd-identifiers-and-a-deleted-activitysubagentrow-that-the-af-rename-replaced (activity-feed-gui.md).
