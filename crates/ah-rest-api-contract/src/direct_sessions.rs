@@ -28,6 +28,25 @@ pub const DIRECT_SESSION_ORIGIN_HEADER: &str = "x-ah-device-id";
 /// Path of the reverse stream, under `/api/v1`.
 pub const DAEMON_CHANNEL_PATH: &str = "/daemon-channel";
 
+/// The route under `/api/v1` a session's origin posts a relayed prompt's later
+/// status change to ([`PromptStatusPush`]).
+pub const DAEMON_CHANNEL_PROMPT_STATUS_PATH: &str = "/daemon-channel/prompt-status";
+
+/// A relayed prompt's later status change, as its origin reports it to the
+/// server that relayed it: the prompt the origin answered (or is still
+/// delivering) got further into the agent since (`specs/REST-Service/API.md`
+/// § Send Prompt to Existing Session, "A direct session"). The server
+/// republishes it on the session's event stream as a `prompt_delivery`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PromptStatusPush {
+    pub session_id: String,
+    pub operation_id: String,
+    /// `delivered` or `processed`.
+    pub prompt_status: String,
+}
+
 /// The SSE event name of every reverse-stream request.
 pub const DAEMON_CHANNEL_REQUEST_EVENT: &str = "request";
 

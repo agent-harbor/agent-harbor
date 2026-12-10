@@ -211,14 +211,39 @@
 
    The operator also asked whether the cap is reasonable. It stays at the
    smaller of 25 % of available memory and 8 GiB: the growth was the
-   unbounded command-trace queue, bounded in =2e8567ec45= (0.6.22 on), not
-   a cap too low for a recorder's normal work.
+   recorder's own unbounded queue of the events it holds while the daemon
+   is away (=DaemonSessionClient.pending=, bounded in =2e8567ec45=, 0.6.22
+   on; this paragraph first called it the command-trace queue, which is
+   bounded separately), not a cap too low for a recorder's normal work.
 
    Recorded in the specs: =specs/Process-Memory-Bounds.md= PMB-AREQ6
    (approved), PMB-AREQ2 and PMB-AREQ3 amended for the recorder, and
    § Escalation of the recorder (PMB-AREQ6);
    =specs/Agent-Notification-Channel.md= § Delivery policy, class 1:
    =session.memory_pressure=.
+
+* Further occurrence, 2026-12-09: light-gate's client on bare-001 (growth, not yet ended)
+
+  Reported by agent-upgrades (capture by hub-perf: bare-001
+  =~/.local/state/daemon-growth/bare-001-lightgate-client-20261209T1838Z/=,
+  with status, smaps_rollup, fd kinds and command line). light-gate's
+  =ah claude= (0.6.22, pid 2056387, launched in place through ah-lite, so
+  the recorder runs in this process) was at 4.78 GB RSS (high-water mark
+  5.14 GB), all anonymous, after 3 h 21 min, while its agent ran heavy
+  cargo and nix builds (clippy over the workspace, musl measurements of
+  the sandbox crates): 23 threads, 49 sockets. The producer queue is
+  bounded since 2e8567ec45, so something else in the recorder grows by
+  gigabytes during builds; candidates to check with PMB-AREQ6 are the
+  terminal model's scrollback and the per-command trace state.
+
+  Checked on 2026-12-10: the terminal model's scrollback is bounded (10,000
+  lines); the Claude task ledger was not. It kept every tool call's whole
+  input for the recorder's life, the content of every file a =Write= or
+  =Edit= wrote among them, and a building agent writes and edits many
+  (=issues/2026-12-10-the-claude-task-ledger-keeps-every-tool-calls-whole-input-for-the-recorders-life.org=,
+  fixed). Whether it accounts for the 4.78 GB was not measured. The guard's
+  shed step frees nothing in the recorder: no structure registers a
+  shedder, so it only calls =malloc_trim=.
 
 * Further occurrence, 2026-12-08: voice-mgr's notification-routing session
 

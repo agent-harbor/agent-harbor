@@ -78,8 +78,8 @@ import repro_dsl_stdlib/foreign_env
 # exactly what makes a missing import hard to spot: the environment still
 # works, it just silently stops being the one the recipe describes.
 #
-# Catalog packages (``prek``, ``shfmt``) are not imported: they live in
-# ``reprobuild-packages`` and a ``uses:`` entry resolves them from there.
+# Catalog packages (``prek``, ``shfmt``, ``oq``) are not imported: they live
+# in ``reprobuild-packages`` and a ``uses:`` entry resolves them from there.
 #
 # Imported individually rather than through
 # ``repro_dsl_stdlib/catalog_registry`` so this provider compiles the six-odd
@@ -233,6 +233,13 @@ package agentHarbor:
     "shfmt >=3.12"
     "addlicense >=1.2"
     "jq >=1.7"
+
+    ## ``oq``, the Org-mode query CLI. ``js-libs/milestones-file`` and the
+    ## ah-lib loops built on it run it to read and validate milestone files,
+    ## and look for it after the ``oqPath`` option and ``AH_OQ_BIN``, on
+    ## PATH. A ``reprobuild-packages`` interface realizes it from upstream's
+    ## release archives, Windows (x64, arm64) included.
+    "oq >=0.1"
 
     ## The native toolchain beside MSVC. ``clang`` brings the whole LLVM
     ## bin dir, which several build scripts reach into for ``llvm-ar`` and

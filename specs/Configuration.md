@@ -1983,9 +1983,11 @@ min-spacing = "20s"
 max-in-flight = 1
 max-load = 16.0
 launch-timeout = "3m"
+provision-wait = "60s"
 clones-dir = "~/.local/state/agent-harbor/cloud-clones"
 headroom-floor = 0.05
 session-share = 0.003
+environment = "ah-cloud"
 
 [cloud.accounts.zk-example-com]   # one account the launcher may use (CLD-M3)
 claude-config-dir = "~/.local/state/agent-harbor/cloud-accounts/zk-example-com"
@@ -2050,6 +2052,9 @@ repository may be allowed to run.
   the one-minute load average above which a launch is refused.
 - `cloud.launch.launch-timeout`: a duration (default `3m`): the bound of one
   `claude --cloud` run.
+- `cloud.launch.provision-wait`: a duration (default `60s`): how long a
+  launch follows its new session until the sandbox is provisioned or refused
+  (`capacity_refused` at the organization's container limit).
 - `cloud.launch.clones-dir`: a directory (default
   `<state dir>/cloud-clones`; a leading `~/` is the home
   directory) holding one shared clone per repository.
@@ -2057,12 +2062,18 @@ repository may be allowed to run.
   from 0 to 1 (defaults `0.05` and `0.003`): the headroom a usage window
   keeps, and the share of the weekly window one session is expected to use
   before the launcher calibrates it per account.
+- `cloud.launch.environment`: the cloud environment a launched session runs
+  in: an environment id (`env_…`) or the name of exactly one of the
+  account's environments (`ah-cloud`), resolved per account through its
+  environment list. Unset: Claude Code's own choice, the account's first
+  `anthropic_cloud` environment (its `Default`).
 - `cloud.accounts.<label>`: one account the launcher may use, by label
   (lower-case letters, digits, `.`, `_`, `-`): `claude-config-dir` (its own
   Claude config dir; default `<state dir>/cloud-accounts/<label>`,
   never `~/.claude`), `limits-account` (its `ah account-limits` id,
   `claude:<name>`, a second source of usage readings), and `headroom-floor`
-  and `session-share` overriding the `[cloud.launch]` values for it. See
+  `session-share` and `environment` overriding the `[cloud.launch]` values
+  for it. See
   [Claude-Code-Web.md § Design: preflight, launcher and depletion policy](3rd-Party-Agents/Claude-Code-Web.md#design-preflight-launcher-and-depletion-policy-cld-m3).
 
 ### `[bundles.<name>]` Sections
@@ -2576,21 +2587,31 @@ leader_suffix = ""      # optional word required after the name; default empty
 
 ### `[router]` Section
 
-Decided (operator, 2026-11-18 for the router; 2026-11-19 for the keys, the 2 s
-timeout and the Manager fallback).
+Decided (operator, 2026-11-18 for the router; 2026-11-19 for the 2 s timeout;
+2026-12-08 for the call path, these keys and the draft kept on a failure;
+2026-12-09 for the configured provider as the proxy's upstream).
 The conversation-kind router that sends a new
 conversation to the Manager or to web chat
 ([External-Conversation-Routing.md → The conversation-kind router](External-Conversation-Routing.md#the-conversation-kind-router)):
 
 ```toml
 [router]
-model = ""          # empty: the cheapest model of the default agent's provider
-timeout = "2s"      # past this, the message goes to a Manager conversation
+llm-provider = ""   # empty: the agent's own provider
+agent = ""          # empty: the user's default agent
+model = ""          # empty: that agent's fast tier
+timeout = "2s"      # past this, the message is kept as a draft and the user is notified
 ```
 
-- `router.model`: **ENV** `AH_ROUTER_MODEL`. A model name as `--model` spells it.
+- `router.llm-provider`: **ENV** `AH_ROUTER_LLM_PROVIDER`. The name of an `[[llm-provider]]` entry
+  (URL, `api-style` and key reference). Set: the LLM API proxy uses it as the upstream for the
+  router's one-shot launch ([One-Shot-LLM-Calls.md](One-Shot-LLM-Calls.md)); the agent still runs.
+  Empty: the agent uses its own provider.
+- `router.agent`: **ENV** `AH_ROUTER_AGENT`. The agent whose harness makes the call, as `--agent`
+  names it.
+- `router.model`: **ENV** `AH_ROUTER_MODEL`. A model tier (`fast`) or a model name as `--model`
+  spells it.
 - `router.timeout`: **ENV** `AH_ROUTER_TIMEOUT`. A duration above zero.
-- **Precedence**: the standard chain; the server reads both. A malformed value is
+- **Precedence**: the standard chain; the client or daemon that makes the call reads them. A malformed value is
   logged naming its layer and the default applies.
 
 ### `[areq-ledger]` Section
@@ -2790,13 +2811,15 @@ on the agent notification channel
 from sessions this agent spawned"), and the bounds on the LLM API proxy's
 re-arm of an ended monitor watch
 ([Agent-Notification-Channel.md](Agent-Notification-Channel.md) § "Keeping the
-monitor armed: proxy re-arm after expiry").
+monitor armed: proxy re-arm after expiry"), and the idle backstop's wait
+(ANC-AREQ7).
 
 ```toml
 [notifications]
 slow-threshold = "1h"                       # every command
 monitor-rearm-min-interval = "5m"           # never two re-arms of one session within this
 monitor-rearm-max = 200                     # re-arms per session
+idle-backstop = "10s"                       # type a channel event at an idle prompt after this
 
 [notifications.slow-threshold-per-command]
 review = "2h"                               # a slow-by-design command raises its own
@@ -2807,6 +2830,16 @@ review = "2h"                               # a slow-by-design command raises it
 - `notifications.slow-threshold-per-command`: a table keyed by command name. More
   specific than the global key, so it wins against it — this is how a command that
   is slow by design raises its threshold **without disabling the signal**.
+- `notifications.idle-backstop`: a duration in the same syntax, default 10
+  seconds. How long a session must sit idle at its prompt, with no turn
+  started, after a `session.messaged` event is appended before TUI injection
+  types that event ([Agent-Notification-Channel.md](Agent-Notification-Channel.md)
+  ANC-AREQ7, "Every channel has an idle backstop"). `ah agent start`
+  resolves it through the file layers only (it has no flag or environment
+  variable) and hands it to the session's recorder, which applies it in its
+  TUI-injection decision. A malformed value is reported against the layer
+  that set it. `0` means no grace: the event is typed as soon as the session
+  is idle at its prompt.
 
 Flag / ENV mapping:
 
@@ -3792,48 +3825,96 @@ Third-party agents differ in their CLI flags and protocol support for system ins
 | `full`                     | Completely replaces the agent's system prompt with Agent Harbor's autonomous engineer instructions.                                                                                          | `--system-prompt <file\|text>` or `--instruction <file\|text>` | Requires `Capability::ReplaceSystemPrompt`. Falls back to `assembly` if absent. |
 | `assembly` (or `fallback`) | Bypasses dedicated system prompt flags entirely; prepends the instructions to the initial user turn in the agent conversation.                                                               | Standard prompt stdin / argument.                              | None (universal fallback).                                                      |
 
-##### The session preamble of an `assembly` launch
+##### The launch prompt of an `assembly` launch
 
-> ☐ Pending approval (SAC-M8, 2026-12-08; operator decision relayed by
-> sac-mgr): the text below is not approved yet.
+> ☐ Pending approval (SAC-M8, 2026-12-09; operator decision of 2026-12-09,
+> relayed by sac-mgr): the text below is not approved yet.
 
-What an `assembly` launch would put in front of the initial user turn is the
-**session preamble**: the system text and the task fragments of the session's
-prompt snapshot, the notification section of its delivery tier, and the
-other launch-time fragments that ride the first turn (the sub-session
-reporting fragment of a sub-session launch whose agent has no channel for it,
-the request broker's preambles when the broker is armed). When the agent reads a native
-user-level instruction file at a session-private location in this launch
-([Shared-Agent-Configuration/Instructions-and-Rules.md § Delivery](Shared-Agent-Configuration/Instructions-and-Rules.md#delivery),
-step 1), the preamble travels at the head of that file instead, before the
-instructions the user configured there, and the initial user turn is exactly
-the prompt the launch was given. A prompt that is a command line
-(`/review src/lib.rs`) then reaches the agent as that line, so the agent
-expands the command with its arguments; behind a preamble, an agent that
-recognises a command only at the start of the turn would not.
+What an `assembly` launch puts in front of the initial user turn is the
+**session preamble**: the system text and the task fragments of the
+session's prompt snapshot, the notification section of its delivery tier,
+and the other launch-time text that rides the first turn (the sub-session
+reporting fragment of a sub-session launch whose agent has no channel for
+it, the request broker's preambles when the broker is armed, and
+instructions that Shared Agent Configuration delivers in the first turn,
+[Instructions-and-Rules.md § Delivery](Shared-Agent-Configuration/Instructions-and-Rules.md#delivery)
+step 3). The preamble stays there.
 
-The preamble stays in front of the initial user turn when no such file is
-usable: the agent has no user-level instruction file (Cursor CLI, Muse,
-MiniMax Code), its configuration facet does not support the file for this
-version, the launch runs on the user's own home (`--home-isolation host`) or
-on a remote executor, or another session already holds the file in a shared
-managed home (`location-occupied`). The snapshot still records the `assembly`
-delivery; the file is where that text travels. When writing the file fails
-as the session starts (a read-only managed home, a full disk, any other I/O
-error) and the file held only the preamble, the launch does not fail: the
-preamble stays in front of the initial user turn and a warning is logged;
-when the file also carries instructions the user configured, their delivery
-fails the launch as it would without the preamble. An agent with a system-prompt
-channel (`lite`, `full`) is unchanged. A continuation is unchanged too: its
-first turn is in the restored transcript. A session started with no initial
-prompt is unchanged: it has no first turn, and its preamble rides its first
-follow-up, as before, so the preamble is delivered once.
+The **launch prompt** (the prompt the user gave the launch, such as
+`/review src/lib.rs`) of an interactive launch is delivered as a separate
+user message instead of following the preamble in the same turn: the
+initial user turn carries the preamble alone, and once the agent has
+answered it and waits at its prompt, the launch prompt is typed into the
+running session exactly as the user would type it. A launch prompt that is a
+command line then starts its own turn, so an agent that recognises a command
+only at the start of a turn expands it with its arguments.
 
-The file is removed when the session ends, with the rest of the session's
-Shared Agent Configuration delivery. A managed home is shared by the agent's
-concurrent Agent Harbor sessions, so while one session's file is in place, a
-second session of the same agent reads it as well as receiving its own
-preamble in its first turn.
+The recorder that owns the agent's terminal types it. `ah agent start`
+hands it to the recorder before the agent starts (the recorder's
+`LaunchPrompt` request; a recording takes one). The request carries a token
+the recorder gives only the launch it records, in that launch's environment
+(`AH_RECORDER_LAUNCH_PROMPT_TOKEN`), which `ah agent start` removes before
+the agent starts: the agent, and a launch the agent makes of its own, which
+inherit the recorder's IPC socket, cannot have the recorder type into the
+agent. `ah agent start` takes the token out of its environment as soon as it
+reads it, so nothing it starts before the agent (the agent's `--version`
+probe) inherits it either. The recorder compares the token in constant time,
+and a request without it is refused without using up the recording's one
+launch prompt. The recorder holds it
+first in the queue of messages it types at the agent's prompt boundary, then
+types, submits and confirms it by the rules for a message delivered over the
+terminal
+([Session-Lifecycle.md § Unified Delivery](Session-Lifecycle.md#unified-delivery)):
+only when the agent's turn has ended, its composer holds nothing unsent, the
+person at the terminal has stopped typing, bracketed paste is on and no
+question is on its screen; as one paste-safe bracketed paste followed by the
+carriage return. The launch prompt is not an operation of the server's: the
+recorder logs its outcome.
+
+The hold bound is two minutes from the agent's start, not from the
+hand-over, so the time `ah agent start` spends before the agent runs (a
+consent question on the terminal, delivery, sandbox setup) does not use it
+up. `ah agent start` tells the recorder when it starts the agent (the
+recorder's `LaunchPromptAgentStarted` request, with the same token); a
+recorder that is not told starts the hold at the first turn boundary the
+agent reports, which only a running agent reports. A prompt the gate kept
+closed for the whole hold is not typed: the recorder logs a warning and shows
+a notice on the session's status row, `launch prompt not typed (<why>); type
+it again: <prompt>`, the prompt on one line and cut at 60 characters. The
+notice stays until the person at the terminal submits something to the
+agent; the user types the prompt again. A message delivered to the session
+meanwhile waits behind it.
+
+> ☐ Pending approval (SAC-M8, 2026-12-09; operator decision of 2026-12-09,
+> relayed by sac-mgr): the hold's start at the agent's start and the
+> notice, in the paragraph above.
+
+The launch prompt is typed only when all of these hold; otherwise it follows
+the preamble in the initial user turn, as before:
+
+- the launch is interactive. A headless (one-shot) launch has no running
+  session to type into: its one turn is the preamble followed by the prompt.
+  A command that an agent expands only in its interactive session is
+  reported `unsupported` in a headless launch
+  ([Shared-Agent-Configuration/Commands.md](Shared-Agent-Configuration/Commands.md#template-language));
+- the launch composes an initial user turn from a prompt the user gave: a
+  fresh or seeded launch. A continuation's first turn is in its restored
+  session. A session started with no prompt has no first turn: its preamble
+  rides its first follow-up, as before;
+- the agent has no system-prompt channel for the session's system text (the
+  snapshot records `assembly`), and the preamble is not empty. With a channel
+  (`lite`, `full`) the initial user turn already is the prompt alone;
+- a recorder owns the agent's terminal and takes the prompt: not a
+  `--no-record` launch, and not the passthrough recorder;
+- the recorder can observe the agent's turn boundary in this launch: the
+  agent's TUI-injection contract
+  ([Agent-Notification-Channel.md § TUI injection](Agent-Notification-Channel.md#tui-injection-inject-next-turn-inject-mid-turn))
+  is verified for the version the agent reports, and an agent whose
+  turn-boundary hooks Agent Harbor installs runs in an Agent Harbor-managed
+  home. The launch installs those hooks for the launch prompt even when the
+  session's notifications are not delivered by TUI injection. An agent with
+  no verified contract (Amp, Muse, MiniMax Code, ZCode), or one reporting a
+  version outside its verified range, keeps the prompt behind the preamble.
 
 #### Why Delivery Mode Matters
 
@@ -4738,7 +4819,9 @@ views' gutter measured from the third-party agent's own screen,
 `template-activity` (strings of widget names in braces; unset: each view's
 default template) and `tui.status-bar.drop-order` (an array of widget names),
 [SVSB-AREQ8](Session-Viewer-Status-Bar.md#svsb-areq8). A template naming an
-unknown widget, naming `{spacer}` twice or with text outside braces, and a
+unknown widget, naming `{spacer}` more than twice or with text that has no widget
+before it (text between entries belongs to the entry before it,
+[SVSB-AREQ20](Session-Viewer-Status-Bar.md#svsb-areq20)), and a
 `drop-order` entry naming no widget, are faults of their layer, reported with
 the key, the file and the widget ([A layer that does not load](#a-layer-that-does-not-load)).
 The viewer reads them from the user file only.
@@ -4858,7 +4941,7 @@ enroll = true
 
 `ah servers add <name> <url> --api-key-file <path>` records the reference. `ah servers add <name> <url> --api-key <key>` always stores the key in `<config dir>/keys/<name>.apikey` (mode `0600`, directory `0700`; the directory of the link, not of its target, when the user config is a dotfiles-managed symlink) and references it via `api_key_file`; it never writes the key inline into `config.toml`, and an inline key already there is migrated into that file ([Remote-Mode.md](Remote-Mode.md) RMODE-AREQ1, operator decision of 2026-11-17). The migration runs when a command loads the user's server catalog (`ah servers add|remove|list`, and every command that resolves `--server <name>`): the key file is written first, then the configuration is rewritten atomically through the writer above, with one notice on stderr; a configuration Agent Harbor may not write (a link into the Nix store, a read-only file) is left untouched and a warning says what to change in its source, and a `keys/<name>.apikey` that already holds a different key is never overwritten (RMODE-AREQ1 lists the full semantics). `ah servers list` never prints key material.
 
-The resident daemon keeps one persistent connection to every enabled entry (`specs/Remote-Mode.md` §3.1). It follows the catalog without a restart: `ah servers add|remove` signal its `servers` config reload, and it also re-reads the file every few seconds, so a hand edit (for example `enabled = false`) takes effect too. `ah servers status [--json]` prints the running daemon's connection to each enabled server — state (`connecting`, `online`, `offline`), protocol, consecutive failures and the last error — over its control socket; it never starts a daemon and never prints key material. With no daemon running it prints `no daemon running: no upstream server connections` and exits 0 (not running is an answer, not an error); it exits non-zero only when a running daemon cannot be asked. `--json` prints one document shape in both cases, `{"daemon": "running", "servers": [<row>, ...]}` or `{"daemon": "not_running", "servers": []}`, where each row is the control socket's `GetServerConnections` row (`name`, `url`, `state`, `protocol`, `stream`, `online_since`, `last_seen`, `probe_rtt_ms`, `consecutive_failures`, `next_retry_ms`, `connects`, `last_failure`, `last_error`; unknown optional fields are omitted).
+The resident daemon keeps one persistent connection to every enabled entry (`specs/Remote-Mode.md` §3.1). It follows the catalog without a restart: `ah servers add|remove` signal its `servers` config reload, and it also re-reads the file every few seconds, so a hand edit (for example `enabled = false`) takes effect too. `ah servers status [--json]` prints the running daemon's connection to each enabled server — state (`connecting`, `online`, `offline`), protocol, consecutive failures and the last error — over its control socket; it never starts a daemon and never prints key material. With no daemon running it prints `no daemon running: no upstream server connections` and exits 0 (not running is an answer, not an error); it exits non-zero only when a running daemon cannot be asked. `--json` prints one document shape in both cases, `{"daemon": "running", "servers": [<row>, ...]}` or `{"daemon": "not_running", "servers": []}`, where each row is the control socket's `GetServerConnections` row (`name`, `url`, `state`, `protocol`, `stream`, `online_since`, `last_seen`, `probe_rtt_ms`, `consecutive_failures`, `next_retry_ms`, `connects`, `last_failure`, `last_error`, `open_streams`; unknown optional fields are omitted). `open_streams` maps a kind of long-lived stream to how many of them the daemon holds open on that server's connection (`specs/Remote-Mode.md` §3.1, "Open streams"), and is omitted when none is open.
 
 Flags and mapping:
 

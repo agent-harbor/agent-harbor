@@ -67,6 +67,10 @@ pub struct OneShotRow {
     /// has one ([`crate::warm`]).
     #[serde(default)]
     pub warm_args: Vec<String>,
+    /// The message that starts a fresh thread in a warm session, sent before
+    /// every question after the first.
+    #[serde(default)]
+    pub fresh_thread: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -191,29 +195,24 @@ output = "claude-json"
         assert!(OneShotTable::parse(version).unwrap_err().contains("not X.Y.Z"));
     }
 
-    /// The shipped table parses, and has a row for each agent measured
-    /// through `ah` (specs/One-Shot-LLM-Calls.md § The per-agent table).
+    /// The shipped table parses. Claude Code serves one-shot calls; Codex,
+    /// Gemini CLI and agy have no row, because each carries the user's own
+    /// instruction files into a call (agent-harbor issue 2026-12-09 "a
+    /// one-shot call through Codex, Gemini CLI or agy carries the user's own
+    /// instruction files").
     #[test]
     #[serial_test::parallel(env)]
     fn the_shipped_table_parses() {
         let table = OneShotTable::load(&ah_lib_loader::AhLib::embedded())
             .expect("the shipped one-shot table parses");
-        for (agent, version) in [
-            ("claude", "2.1.322"),
-            ("codex", "0.167.1"),
-            ("gemini", "0.68.0"),
-            ("agy", "1.5.18"),
-        ] {
-            assert!(
-                table.row(agent, version).is_some(),
-                "{agent} {version} has a row"
-            );
-        }
-        let gemini = table.row("gemini", "0.68.0").expect("gemini");
-        assert_eq!(gemini.approval_mode.as_deref(), Some("plan"));
-        assert_eq!(
-            gemini.env.get("GEMINI_CLI_TRUST_WORKSPACE").map(String::as_str),
-            Some("true")
+        let claude = table.row("claude", "2.1.322").expect("claude has a row");
+        assert_eq!(claude.fresh_thread.as_deref(), Some("/clear"));
+        assert!(
+            claude.extra_args.iter().any(|arg| arg == "--safe-mode"),
+            "Claude Code runs with none of the user's customizations"
         );
+        for agent in ["codex", "gemini", "agy"] {
+            assert!(!table.knows(agent), "{agent} serves no one-shot call yet");
+        }
     }
 }

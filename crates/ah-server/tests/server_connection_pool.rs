@@ -474,6 +474,11 @@ async fn test_server_connection_pool_maintains_single_persistent_connection() {
     assert_eq!(status.state, ConnectionState::Online);
     assert_eq!(status.connects, 1, "no reconnect happened");
     assert!(status.probe_rtt_ms.is_some(), "{status:?}");
+    assert_eq!(
+        status.open_streams.get("pool"),
+        Some(&1),
+        "the pool's own stream is counted on the connection: {status:?}"
+    );
 
     // The stream feeds the desktop tray's per-server roll-up.
     let merged = tray.merge(

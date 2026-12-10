@@ -380,7 +380,7 @@ const ANY: VersionScope = VersionScope::Any;
 const GOOSE_V: VersionScope = VersionScope::From("1.61.1");
 
 /// The agents the launcher hands a model and an environment to, with the
-/// scope of their records and their `--agent` spelling (a per-agent key is
+/// scope of their records and their configuration name (a per-agent key is
 /// spelled with it, as `ConfigKey::for_agent` does).
 macro_rules! launcher_records {
     ($(($agent:expr, $scope:expr, $cli:literal)),* $(,)?) => {
@@ -410,7 +410,7 @@ const LAUNCHER_RECORDS: [ConfigFacetEntry; 24] = launcher_records!(
     (Grok, GROK_V, "grok"),
     (Muse, MUSE_V, "muse"),
     (MinimaxCode, MINIMAX_V, "minimax-code"),
-    (AntiGravity, AGY_V, "agy"),
+    (AntiGravity, AGY_V, "antigravity-cli"),
     (Qwen, ANY, "qwen"),
     (Goose, GOOSE_V, "goose"),
 );
@@ -1575,7 +1575,7 @@ pub const SESSION_SETTINGS_FACETS: &[ConfigFacetEntry] = &[
     rec(
         AntiGravity,
         AGY_V,
-        "agents.agy.effort",
+        "agents.antigravity-cli.effort",
         SUPPORTED,
         Some(SessionForm::Effort {
             target: Target::Flag("--effort"),

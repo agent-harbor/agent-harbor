@@ -372,8 +372,9 @@ pub struct WaitFold {
     legacy: Option<(ah_agent_activity::SessionState, u64)>,
     /// A budget pause (`BudgetCircuitBreakerTripped`), kept apart from
     /// [`Self::waiting`] because its release rule is its own: only a budget
-    /// approval (`BudgetOverrideApproved`), a resume, or a final status that
-    /// ends the wait releases it. The in-flight turn's tool calls and the
+    /// approval (`BudgetOverrideApproved`), a release when no cap blocks
+    /// (`BudgetConstraintExpired`), a resume, or a final status that ends the
+    /// wait releases it. The in-flight turn's tool calls and the
     /// recorder's published states that follow a trip release nothing, since
     /// the session stays paused until someone approves
     /// (`specs/Spend-Circuit-Breakers.md` § "Graceful Pause"). While it holds
@@ -553,6 +554,7 @@ impl WaitFold {
             | SessionEvent::ApprovalRequired(_)
             | SessionEvent::BudgetCircuitBreakerTripped(_)
             | SessionEvent::BudgetOverrideApproved(_)
+            | SessionEvent::BudgetConstraintExpired(_)
             | SessionEvent::SessionResumed(_)
             | SessionEvent::UserInput(_)
             | SessionEvent::ToolUse(_) => true,
@@ -805,6 +807,11 @@ impl WaitFold {
                 });
                 self.approved_ceilings.push(ceiling);
             }
+            // No cap blocks the session any more: its hold is cleared
+            // without an approval (`specs/Spend-Circuit-Breakers.md`
+            // § "Release when no cap blocks"), and the budget pause alone is
+            // released, as by an approval.
+            SessionEvent::BudgetConstraintExpired(_) => self.budget = None,
             // The releases (module docs).
             SessionEvent::SessionResumed(_) => {
                 self.waiting = None;
