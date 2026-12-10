@@ -624,3 +624,258 @@ async fn tool_with_wakeup_sends_signal_on_create() {
         "wake-up signal expected after create"
     );
 }
+
+// =====================================================================
+// Schedule validation parity with the REST surface
+// (issues/2026-11-08-the-manager-scheduled-task-tools-accept-schedules-
+// the-rest-surface-refuses.org)
+// =====================================================================
+
+/// `jitter_secs` one second above the host cap
+/// (`ah_scheduled_tasks_parser::DEFAULT_JITTER_CAP_SECS`, 3600).
+const OVER_CAP_JITTER_SECS: u32 = 3601;
+
+/// A cron schedule whose timezone is not an IANA zone: it never
+/// evaluates, so an enabled task carrying it would never fire.
+fn unknown_timezone_schedule() -> ScheduleSpec {
+    ScheduleSpec {
+        trigger: ScheduleTrigger::Cron {
+            expression: "0 * * * *".to_string(),
+        },
+        timezone: "Mars/Olympus_Mons".to_string(),
+        jitter_secs: 0,
+        natural_language_hint: None,
+    }
+}
+
+/// An hourly cron schedule whose jitter exceeds the host cap.
+fn over_cap_jitter_schedule() -> ScheduleSpec {
+    ScheduleSpec {
+        trigger: ScheduleTrigger::Cron {
+            expression: "0 * * * *".to_string(),
+        },
+        timezone: "UTC".to_string(),
+        jitter_secs: OVER_CAP_JITTER_SECS,
+        natural_language_hint: None,
+    }
+}
+
+/// The tenant's rows, soft-deleted ones included, read straight from
+/// the store so a refused call that wrote anything is caught.
+async fn stored_tasks(db: &Database) -> Vec<ah_domain_types::scheduled_task::ScheduledTask> {
+    ScheduledTasksStore::new(db.pool())
+        .list_tasks(TENANT, true)
+        .await
+        .expect("list stored tasks")
+}
+
+/// Spec § Jitter: implementations cap `jitter_secs` at the host limit
+/// (default 3600). REST refuses 3601 with `scheduled_task_schedule_invalid`;
+/// the tool performs the same operation in-process, so it refuses it too
+/// and stores nothing.
+#[tokio::test]
+#[file_serial(scheduled_tasks_tools)]
+async fn tool_create_refuses_jitter_above_cap_and_stores_nothing() {
+    let (db, _dir) = fresh_db().await;
+    let tools = ScheduledTaskTools::new(db.pool(), TENANT.into());
+
+    let mut input = simple_task_input("over-cap-jitter", "0 * * * *");
+    input.schedule = over_cap_jitter_schedule();
+    let err = tools.create(input).await.unwrap_err();
+    assert!(matches!(err, ToolError::Schedule(_)), "got {err:?}");
+    assert!(
+        stored_tasks(&db).await.is_empty(),
+        "a refused create must store nothing"
+    );
+}
+
+/// The cap itself is allowed: only jitter *above* it is refused.
+#[tokio::test]
+#[file_serial(scheduled_tasks_tools)]
+async fn tool_create_accepts_jitter_at_cap() {
+    let (db, _dir) = fresh_db().await;
+    let tools = ScheduledTaskTools::new(db.pool(), TENANT.into());
+
+    let mut input = simple_task_input("at-cap-jitter", "0 * * * *");
+    input.schedule.jitter_secs = OVER_CAP_JITTER_SECS - 1;
+    let task = tools.create(input).await.expect("jitter at the cap is allowed");
+    assert!(
+        task.next_fire_at.is_some(),
+        "an enabled valid task gets a next fire"
+    );
+    assert_eq!(stored_tasks(&db).await.len(), 1);
+}
+
+/// Spec § Scheduled tasks (CRUD): a schedule that does not evaluate is
+/// refused. Before the fix the tool stored it with `next_fire_at = None`:
+/// an enabled task that never fires.
+#[tokio::test]
+#[file_serial(scheduled_tasks_tools)]
+async fn tool_create_refuses_unknown_timezone_and_stores_nothing() {
+    let (db, _dir) = fresh_db().await;
+    let tools = ScheduledTaskTools::new(db.pool(), TENANT.into());
+
+    let mut input = simple_task_input("unknown-tz", "0 * * * *");
+    input.schedule = unknown_timezone_schedule();
+    let err = tools.create(input).await.unwrap_err();
+    assert!(matches!(err, ToolError::Schedule(_)), "got {err:?}");
+    assert!(
+        stored_tasks(&db).await.is_empty(),
+        "a refused create must store nothing"
+    );
+}
+
+/// A malformed cron expression does not evaluate either.
+#[tokio::test]
+#[file_serial(scheduled_tasks_tools)]
+async fn tool_create_refuses_malformed_cron_and_stores_nothing() {
+    let (db, _dir) = fresh_db().await;
+    let tools = ScheduledTaskTools::new(db.pool(), TENANT.into());
+
+    let err = tools
+        .create(simple_task_input("bad-cron", "not a cron expression"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ToolError::Schedule(_)), "got {err:?}");
+    assert!(
+        stored_tasks(&db).await.is_empty(),
+        "a refused create must store nothing"
+    );
+}
+
+/// An `update` that sets a schedule REST would refuse is refused the same
+/// way, and the stored row is left exactly as it was.
+#[tokio::test]
+#[file_serial(scheduled_tasks_tools)]
+async fn tool_update_refuses_invalid_schedule_and_leaves_row_unchanged() {
+    let (db, _dir) = fresh_db().await;
+    let tools = ScheduledTaskTools::new(db.pool(), TENANT.into());
+
+    let task = tools.create(simple_task_input("stable", "0 * * * *")).await.expect("create");
+    let before = stored_tasks(&db).await;
+    assert_eq!(before.len(), 1);
+
+    for (label, schedule) in [
+        ("over-cap jitter", over_cap_jitter_schedule()),
+        ("unknown timezone", unknown_timezone_schedule()),
+    ] {
+        let payload = UpdateInput {
+            // Other fields in the same call must not be written either.
+            name: Some(format!("renamed-{label}")),
+            schedule: Some(schedule),
+            ..Default::default()
+        };
+        let err = tools.update(&task.id, payload).await.unwrap_err();
+        assert!(
+            matches!(err, ToolError::Schedule(_)),
+            "{label}: got {err:?}"
+        );
+        assert_eq!(
+            stored_tasks(&db).await,
+            before,
+            "{label}: the stored row changed"
+        );
+    }
+}
+
+/// A status change on a stored task whose schedule does not evaluate
+/// recomputes `next_fire_at` and is refused too, as REST's PATCH is:
+/// resuming it would otherwise leave an enabled task that never fires.
+#[tokio::test]
+#[file_serial(scheduled_tasks_tools)]
+async fn tool_update_status_refuses_stored_unevaluable_schedule() {
+    let (db, _dir) = fresh_db().await;
+    let tools = ScheduledTaskTools::new(db.pool(), TENANT.into());
+
+    // Neither surface evaluates a paused task's schedule, and a build
+    // before this fix stored unevaluable schedules outright: put such a
+    // paused row in the store directly, bypassing the tool's validation.
+    let created = tools
+        .create({
+            let mut input = simple_task_input("legacy-bad-tz", "0 * * * *");
+            input.status = ScheduledTaskStatus::Paused;
+            input
+        })
+        .await
+        .expect("create paused");
+    let store = ScheduledTasksStore::new(db.pool());
+    let mut legacy = created.clone();
+    legacy.schedule = unknown_timezone_schedule();
+    store.update_task(&legacy).await.expect("store legacy row");
+    let before = stored_tasks(&db).await;
+
+    let err = tools
+        .update(
+            &created.id,
+            UpdateInput {
+                status: Some(ScheduledTaskStatus::Enabled),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ToolError::Schedule(_)), "got {err:?}");
+    assert_eq!(stored_tasks(&db).await, before, "the stored row changed");
+}
+
+/// A retired practice-owned task never fires: an `update` that recomputes
+/// `next_fire_at` leaves it `None`, as REST's `computed_next_fire_at` does.
+#[tokio::test]
+#[file_serial(scheduled_tasks_tools)]
+async fn tool_update_of_retired_task_keeps_next_fire_at_none() {
+    use ah_domain_types::practice_owner::{InstantiationScope, PracticeOwnerKey};
+    use ah_domain_types::scheduled_task::{OnRetire, ScheduledTaskOwner};
+
+    let (db, _dir) = fresh_db().await;
+    let tools = ScheduledTaskTools::new(db.pool(), TENANT.into());
+
+    // Build a valid row with the tool, then store a practice-owned, retired
+    // copy of it under its own id and name, as reconciliation would leave it.
+    let template = tools.create(simple_task_input("template", "0 * * * *")).await.expect("create");
+    let store = ScheduledTasksStore::new(db.pool());
+    let mut owned = template.clone();
+    owned.id = uuid::Uuid::now_v7().to_string();
+    owned.name = "owned-retired".to_string();
+    owned.owner = Some(ScheduledTaskOwner {
+        key: PracticeOwnerKey {
+            extension: "example-practice".to_string(),
+            part_kind: "schedule".to_string(),
+            part_id: "hourly".to_string(),
+            scope: InstantiationScope::Workspace {
+                workspace_id: "ws_01JTESTWORKSPACE0000000000".to_string(),
+            },
+        },
+        extension_title: None,
+        on_retire: OnRetire::Finish,
+        controls: Default::default(),
+        error: None,
+    });
+    owned.next_fire_at = None;
+    owned.retired_at = Some(Utc::now());
+    store.create_task(&owned).await.expect("store retired owned row");
+
+    let updated = tools
+        .update(
+            &owned.id,
+            UpdateInput {
+                schedule: Some(ScheduleSpec {
+                    trigger: ScheduleTrigger::Interval {
+                        every_secs: 1800,
+                        anchor_at: None,
+                    },
+                    timezone: "UTC".to_string(),
+                    jitter_secs: 0,
+                    natural_language_hint: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("update retired task");
+    assert_eq!(
+        updated.next_fire_at, None,
+        "a retired task must not be re-armed"
+    );
+    let stored = store.get_task(TENANT, &owned.id).await.unwrap().expect("row");
+    assert_eq!(stored.next_fire_at, None);
+}
