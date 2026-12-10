@@ -1,4 +1,5 @@
 #+TITLE: Public Content Overhaul & Continuous Messaging Milestones
+# cspell:ignore sandboxs
 
 * Document
   :PROPERTIES:
@@ -113,7 +114,7 @@
     - test_name: user_docs_build_and_link_check
       file: Justfile
       description: Runs Next.js docs site build and validates all MDX pages, code examples, and internal cross-references.
-      status: passing 2026-12-10 8e5ab23bef (just user_docs_build_and_link_check: docs-site-build, verify_docs_internal_links, verify_docs_sandbox_reference with its 20 negative-control tests, verify_docs_site_lychee, verify_docs_search_indexing; 59 s; also passing at ea79032a6a). Failing at the base c36e12b57c: the sandbox reference check found 9 findings and the search check missed 7 queries
+      status: passing 2026-12-10 0a14abf433 (just user_docs_build_and_link_check: docs-site-build, verify_docs_internal_links, verify_docs_sandbox_reference on 13 pages with its 38 tests, verify_docs_site_lychee, verify_docs_search_indexing; 96 s; also passing at 8e5ab23bef and ea79032a6a). The 16 forbidden-claim tests fail with the claim check disabled. Failing at the base c36e12b57c: the sandbox reference check found 9 findings and the search check missed 7 queries
 
 *** Implementation Details
     - The pages live in =apps/docs.agent-harbor.com=, the source of the published docs
@@ -136,6 +137,19 @@
     - One review pass (2026-12-10) found over-claims, fixed in ea79032a6a: resource limits
       are Linux-only; =--mount-rw=, =--overlay= and =--blacklist= act in =static= mode only;
       the Linux credential-directory list is exact and best-effort.
+    - The landing review of M2+M3 (2026-12-10) found public security claims the code does
+      not back; fixed in 3d24cceff8 against origin/agents 3f2dea326c: no seccomp on any
+      launch path; the UTS namespace; Windows is Detours hooks plus a session Job Object
+      with no limits, a guard against mistakes; credential hiding is Linux, macOS
+      =ah sandbox= only, not Windows; the modes are Linux-only; Windows no-network is
+      loopback-only with every host port and DNS; off Linux exactly five settings are
+      refused; rootless Podman under =ah sandbox= only; both paths keep the host =/dev=;
+      dynamic mode leaves the cgroup writable from inside; agent launches use a 256 MiB
+      =/tmp=; 80% of memory is per sandbox; no CPU weight; dynamic mode shares the host
+      =/dev/shm=; only the user configuration is read-only. The features and project
+      overview pages are scoped the same way.
+    - 4440e61492 adds =FORBIDDEN_CLAIMS= to the sandbox reference check: sixteen patterns
+      for the old wording, each with a negative control taken from the old pages.
 
 *** Outstanding Tasks
     - Not run in this container: the pre-commit and pre-push hooks (no =repro= or =prek=),
@@ -149,7 +163,14 @@
       - =issues/2026-12-10-the-cli-spec-still-marks-allow-nested-sandbox-proposed-though-it-has-shipped.org=
       - =issues/2026-12-10-on-macos-allow-dynamic-domains-arms-a-broker-whose-every-grant-fails.org=
       - =issues/2026-12-10-macos-and-windows-sandboxes-silently-drop-the-memory-process-and-cpu-limits.org=
-    - The pages say outright that =ah sandbox= keeps the host's =/dev= and that
+    - Recorded in the landing review (31692bee9e); 0a14abf433 marks the Windows spec's
+      dual-mode and Job Object rows =🚧= and corrects =Sandbox-Profiles.md= (both
+      =approval: pending=):
+      - =issues/2026-12-10-the-windows-sandbox-session-job-object-sets-no-process-memory-or-cpu-limit.org=
+      - =issues/2026-12-10-the-windows-sandboxs-appcontainer-mode-cannot-be-selected-because-sandbox-mode-is-an-alias-of-mode.org=
+      - =issues/2026-12-10-in-dynamic-mode-a-linux-sandboxed-workload-can-raise-its-own-cgroup-limits-or-leave-its-cgroup.org=
+        (read from the code; not run, as this container has no cgroup v2 delegation)
+    - The pages say outright that =ah sandbox= and agent launches keep the host's =/dev= and that
       =--allow-kvm= hides and exposes nothing
       (=issues/2026-12-01-ah-sandbox-keeps-the-hosts-dev-so-kvm-tun-vsock-gpu-and-the-callers-terminals-are-reachable.org=);
       they change when that issue is fixed. They document =dynamic= mode as the user's file
@@ -175,6 +196,8 @@
     - Justfile (user_docs_build_and_link_check)
     - specs/CLI/sandbox.md
     - specs/Sandboxing/Local-Sandboxing-on-Linux.md
+    - specs/Sandboxing/Local-Sandboxing-on-Windows.md
+    - specs/Sandbox-Profiles.md
 
 ** M4: Content Synchronization & Drift Prevention Framework
    :PROPERTIES:
