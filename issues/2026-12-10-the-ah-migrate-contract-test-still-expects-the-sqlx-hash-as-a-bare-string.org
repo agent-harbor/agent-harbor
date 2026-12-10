@@ -1,0 +1,42 @@
+#+TITLE: The ah-migrate reproducibility contract test still expects the SQLx fixed-output hash as a bare string
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor pin/0.6.25 (ca360aa594), agents c36e12b57c and pin/0.6.26 (a8db5052db), gpu-server-001, =nix develop -c python3 tests/ah_migrate_reproducibility_contract.py=; fails on every run
+  :area: =tests/ah_migrate_reproducibility_contract.py= (the SQLx source identity check), =nix/packages.nix= (the git dependencies' output hashes)
+  :END:
+
+* Observed
+
+  #+begin_example
+  ContractError: Nix SQLx fixed-output hash: expected 1 occurrence(s) of
+  '"sqlx-core-0.8.0" = "sha256-DmsUTGfKKF4rSQEJwfGQriKRT+0Lh8vlS6w/hGBJlcM=";', got 0
+  #+end_example
+
+  The test looks for the SQLx git dependency's hash as a bare string
+  entry. 155730a597 ("fix(build): check each git dependency's hash
+  against the lock revision", 2026-11-09) made every entry of that table
+  in =nix/packages.nix= a set naming its revision and its hash:
+
+  #+begin_example
+  "sqlx-core-0.8.0" = {
+    rev = "9227e4d9665a4975121b578a5ed4cb981a1e2c04";
+    hash = "sha256-DmsUTGfKKF4rSQEJwfGQriKRT+0Lh8vlS6w/hGBJlcM=";
+  };
+  #+end_example
+
+  The hash is the same; only its spelling moved, and the test was not
+  updated, so it fails on every run since.
+
+* Expected
+
+  The contract test pins the SQLx dependency's identity as
+  =nix/packages.nix= spells it now: the reviewed hash and the revision
+  the product and platform =Cargo.lock= files name for =SQLX_SOURCE=.
+
+* Notes
+
+  Found while cutting 0.6.26: the test's platform identity (the part the
+  cut moves) passes, and this check fails the same way on the 0.6.25 cut
+  and on agents without it.

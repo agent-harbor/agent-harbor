@@ -1034,12 +1034,17 @@ carried across the restart ([OD-4](#od-4-a-half-typed-prompt-at-the-checkpoint))
   may be the agent's wrapping of a long line and not a newline the person
   typed, so joining the rows could restore a changed draft) is read from
   that store or counts as not readable; the declaration says which, per
-  version. A draft of any height never blocks the checkpoint: the idle
-  prompt is recognized by the composer's own edges (the rules around Claude
+  version. A draft of any height never blocks the checkpoint of an agent
+  whose composer has edges: the idle prompt is recognized by the composer's own edges (the rules around Claude
   Code's and agy's, grok's box, opencode's `╹▀` edge), so the rows of a
-  multi-line draft are not mistaken for a dialog. codex draws its composer
-  with no edge and keeps its draft only in memory (measured on 0.165.0: no
-  file, database row or app-server method holds it; `specs/evidence/live-upgrades-lu-m5/codex-draft-store.md`),
+  multi-line draft are not mistaken for a dialog. Cursor CLI draws its
+  composer as a block of background colour with no edge glyph, so its input
+  row is told from a menu's pointer row only by the block's blank padding
+  rows directly above and below it: a Cursor CLI draft of more than one row
+  is not readable and leaves the screen unread, which blocks the checkpoint
+  (the safe side; ☐ pending approval, SAC-M8, 2026-12-10). codex draws its
+  composer with no edge and keeps its draft only in memory (measured on
+  0.165.0: no file, database row or app-server method holds it; `specs/evidence/live-upgrades-lu-m5/codex-draft-store.md`),
   so the screen cannot show where the draft ends: the declaration's `draft`
   is `EmptyOnly`, an empty composer (or its placeholder) is an empty draft,
   and every other codex draft is not readable and is reported, never restored
@@ -1413,6 +1418,7 @@ authoritative:
 | Grok        | `Stop` / `StopFailure` / `StopCancelled` hooks                                  | `grok --resume <id>`               | assumption: none beyond the process tree                                                                                                                                                                                                                                        | ✓ `session_forker.rs`                                                                 |
 | OpenCode    | root `session.status` idle (AH plugin)                                          | `opencode --session <id>`          | assumption: none beyond the process tree                                                                                                                                                                                                                                        | ✓ `session_forker.rs`                                                                 |
 | AntiGravity | `Stop` hook                                                                     | `agy --conversation=<id>`          | assumption: none beyond the process tree                                                                                                                                                                                                                                        | ☐ restored by prompt replay today; LU-M6 adds the argv                                |
+| Cursor CLI  | `stop` hook in `~/.cursor/hooks.json`; only the composer's screen is measured   | `cursor-agent --resume <chatId>`   | unknown                                                                                                                                                                                                                                                                         | ☐ no fork or archived resume (`session_forker.rs` refuses Cursor); no `quit` measured |
 | Amp         | none (no hooks; `agent.end` not seen in the TUI)                                | `amp threads continue <thread-id>` | unknown                                                                                                                                                                                                                                                                         | ☐ no integration; Amp sessions use `new-sessions` until it has a turn-finished signal |
 
 Two current behaviors this relies on and must change (LU-M5):
