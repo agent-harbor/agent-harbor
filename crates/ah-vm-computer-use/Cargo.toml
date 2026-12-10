@@ -28,13 +28,13 @@ path = "src/main.rs"
 # `GenericArray` so we never hand-roll the S-boxes.
 cipher = { workspace = true }
 des = { workspace = true }
-# Structured error type for the codec + client.
-thiserror = { workspace = true }
 # ZRLE framebuffer decoding (RFC 6143 §7.7.6) inflates one zlib stream per
 # connection. `flate2`'s `Decompress` keeps that stream's state between
 # rectangles; its default backend is the pure-Rust `miniz_oxide`, so no C zlib
 # is linked.
 flate2 = { workspace = true }
+# Structured error type for the codec + client.
+thiserror = { workspace = true }
 
 # Parse the `vnc://user:pass@host:port` URL that Tart prints. The `url` crate
 # handles userinfo + percent-decoding so the client never re-implements it.
