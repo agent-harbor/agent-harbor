@@ -2013,6 +2013,11 @@ impl GenericLocalTaskManager {
         }
 
         for (key, value) in std::env::vars() {
+            // An agent environment channel this process inherited is some other
+            // launch's: each launch carries its own (`prepare_session`).
+            if key == crate::agent_env_channel::AGENT_ENV_VAR {
+                continue;
+            }
             if key.starts_with("AH_") || key.starts_with("CLAUDE_") || key.starts_with("CODEX_") {
                 push_env(&key, value);
             }
@@ -3460,14 +3465,23 @@ impl TaskManager for GenericLocalTaskManager {
         // refusal (see `pane_home_with`) leaves no channels or workspace to
         // roll back, and it is read while this process is still in its own
         // cwd (see `build_pane_env_vars` on `AH_DAEMON_DB_PATH`).
-        let env = Self::build_pane_env_vars()?;
+        let session_id = params.task_id().to_string();
+        let mut env = Self::build_pane_env_vars()?;
+        // The task's own environment variables travel in the window's
+        // environment too, in the agent environment channel the agent command
+        // names, bound to this session (`AgentExecutor::agent_command_env`),
+        // never on its command line. `ah-mux` hands the window its
+        // environment privately.
+        env.extend(crate::agent_executor::AgentExecutor::agent_command_env(
+            &params,
+            &session_id,
+        )?);
 
         let model = params
             .models()
             .first()
             .ok_or_else(|| "TaskLaunchParams.models is empty".to_string())?;
 
-        let session_id = params.task_id().to_string();
         if params.record() {
             self.ensure_session_channels(&session_id).await.map_err(|e| {
                 format!(
@@ -9034,6 +9048,127 @@ esac
         // do not produce a workspace_path.
         assert_eq!(prepared.working_dir, cwd);
         assert!(prepared.workspace_path.is_none());
+    }
+
+    /// `prepare_session` hands the window the launch's own agent environment
+    /// channel, matching the names on its command, and never a channel this
+    /// process inherited; a task without variables gets no channel.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn agent_flags_prepare_session_carries_this_launchs_channel_only() {
+        use crate::agent_env_channel::{
+            AGENT_ENV_NAMES_FLAG, AGENT_ENV_SESSION_FLAG, AGENT_ENV_VAR, AgentEnvChannelError,
+            read_agent_env,
+        };
+        use crate::task_manager::StartingPoint;
+        use ah_domain_types::AgentSoftwareBuild;
+
+        let _restore = crate::test_env::EnvRestore::capture(&[AGENT_ENV_VAR]);
+        // A channel this process inherited (from the pane that started it),
+        // naming the very variables the task below gives.
+        let stale = r#"{"v":1,"session":"agent-flags-stale-launch","vars":[["TASK_TOKEN","stale-value"],["TASK_OTHER","stale-value"]]}"#;
+        std::env::set_var(AGENT_ENV_VAR, stale);
+        let (_ah_home, manager) = isolated_local_task_manager(
+            "agent_flags_prepare_session_carries_this_launchs_channel_only",
+        )
+        .await;
+        let cwd = std::env::current_dir().expect("current_dir");
+        let task_vars = vec![
+            ("TASK_TOKEN".to_string(), "sk-task-value".to_string()),
+            ("TASK_OTHER".to_string(), "two words".to_string()),
+        ];
+
+        for (index, vars) in [task_vars.clone(), Vec::new()].into_iter().enumerate() {
+            let params = crate::task_manager::TaskLaunchParams::builder()
+                .starting_point(StartingPoint::RepositoryBranch {
+                    repository: cwd.to_string_lossy().to_string(),
+                    branch: "main".to_string(),
+                })
+                .working_copy_mode(crate::WorkingCopyMode::InPlace)
+                .description("agent environment channel".to_string())
+                .agents(vec![AgentChoice {
+                    agent: AgentSoftwareBuild {
+                        software: AgentSoftware::Codex,
+                        version: "latest".to_string(),
+                    },
+                    model: "gpt-test".to_string(),
+                    count: 1,
+                    settings: std::collections::HashMap::new(),
+                    display_name: None,
+                    acp_stdio_launch_command: None,
+                    tier: None,
+                }])
+                .agent_type(AgentSoftware::Codex)
+                .split_mode(ah_domain_types::SplitMode::None)
+                .focus(false)
+                .record(false)
+                .task_id(format!("agent-flags-channel-{index}"))
+                .environment_variables(vars.clone())
+                .build()
+                .expect("build params");
+            let prepared = manager.prepare_session(params).await.expect("prepare_session");
+
+            let channels: Vec<&str> = prepared
+                .env
+                .iter()
+                .filter(|(name, _)| name == AGENT_ENV_VAR)
+                .map(|(_, value)| value.as_str())
+                .collect();
+            let argv: Vec<String> = prepared
+                .agent_argv
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            let names: Vec<&str> = argv
+                .windows(2)
+                .filter(|pair| pair[0] == AGENT_ENV_NAMES_FLAG)
+                .map(|pair| pair[1].as_str())
+                .collect();
+            let sessions: Vec<&str> = argv
+                .windows(2)
+                .filter(|pair| pair[0] == AGENT_ENV_SESSION_FLAG)
+                .map(|pair| pair[1].as_str())
+                .collect();
+            assert!(
+                !channels.iter().any(|channel| channel.contains("stale-value")),
+                "an inherited channel must not reach the window; channels={channels:?}"
+            );
+            if vars.is_empty() {
+                assert!(
+                    channels.is_empty(),
+                    "no variables, no channel: {channels:?}"
+                );
+                assert!(names.is_empty(), "no variables, no names: {argv:?}");
+                assert!(sessions.is_empty(), "no variables, no session: {argv:?}");
+            } else {
+                assert_eq!(channels.len(), 1, "one channel: {channels:?}");
+                assert_eq!(names, ["TASK_TOKEN,TASK_OTHER"], "argv={argv:?}");
+                // The channel is bound to the session the window starts.
+                assert_eq!(sessions, ["agent-flags-channel-0"], "argv={argv:?}");
+                assert_eq!(
+                    read_agent_env(
+                        names[0],
+                        Some(sessions[0]),
+                        Some(std::ffi::OsStr::new(channels[0]))
+                    ),
+                    Ok(vars.clone())
+                );
+                // The inherited channel names the same variables, and is
+                // still never taken for this launch's.
+                assert!(matches!(
+                    read_agent_env(
+                        names[0],
+                        Some(sessions[0]),
+                        Some(std::ffi::OsStr::new(stale))
+                    ),
+                    Err(AgentEnvChannelError::SessionMismatch { .. })
+                ));
+                assert!(
+                    !argv.iter().any(|arg| arg.contains("sk-task-value")),
+                    "a value on the window's command: {argv:?}"
+                );
+            }
+        }
     }
 
     /// M13c N3a: `prepare_session` rejects multi-session params in Pass A.

@@ -1038,7 +1038,11 @@ pub use ah_domain_types::session_event::{
 /// TUI creates inherits the user's terminal env, so this list is
 /// typically used for AH-specific overrides like `AH_*` variables and
 /// the `--task-manager-socket` plumbing).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Its `Debug` form names the `env` entries and withholds their values: the
+/// environment carries the task's own variables, credentials included, in
+/// the agent environment channel (`crate::agent_env_channel`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreparedSession {
     /// The session id allocated for this preparation.
     pub session_id: String,
@@ -1049,13 +1053,33 @@ pub struct PreparedSession {
     pub recorder_socket_path: PathBuf,
     /// Argv for the agent process — `[0]` is the binary, rest are args.
     pub agent_argv: Vec<OsString>,
-    /// Additional env vars to set on the spawned process (key/value).
+    /// Additional env vars to set on the spawned process (key/value). It
+    /// holds the agent environment channel (`AH_AGENT_ENV`) when the task
+    /// has variables: hand it to the spawned process's environment only,
+    /// never to a command line or a log.
     pub env: Vec<(String, String)>,
     /// Working directory to launch the agent in (the prepared workspace).
     pub working_dir: PathBuf,
     /// Path to the workspace itself when an isolated workspace was
     /// prepared (None for in-place execution).
     pub workspace_path: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for PreparedSession {
+    /// Shows every field, and of `env` only the names.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedSession")
+            .field("session_id", &self.session_id)
+            .field("recorder_socket_path", &self.recorder_socket_path)
+            .field("agent_argv", &self.agent_argv)
+            .field(
+                "env",
+                &self.env.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
+            )
+            .field("working_dir", &self.working_dir)
+            .field("workspace_path", &self.workspace_path)
+            .finish()
+    }
 }
 
 /// Abstract trait for task launching functionality
@@ -1315,5 +1339,43 @@ mod persisted_draft_tests {
         );
         assert!(agent_choices_from_persisted_draft("{}").is_err());
         assert!(agent_choices_from_persisted_draft("not-json").is_err());
+    }
+}
+
+#[cfg(test)]
+mod prepared_session_tests {
+    use super::*;
+
+    /// The `Debug` form of a prepared session names its environment and
+    /// shows none of its values, which can be the task's credentials.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn agent_flags_prepared_session_debug_withholds_env_values() {
+        let secret = "sk-prepared-session-debug-secret";
+        let prepared = PreparedSession {
+            session_id: "sess-debug".to_string(),
+            recorder_socket_path: PathBuf::from("/tmp/task-manager.sock"),
+            agent_argv: vec![OsString::from("ah"), OsString::from("codex")],
+            env: vec![
+                (
+                    "AH_AGENT_ENV".to_string(),
+                    format!(r#"{{"v":1,"vars":[["K","{secret}"]]}}"#),
+                ),
+                ("OPENAI_API_KEY".to_string(), secret.to_string()),
+            ],
+            working_dir: PathBuf::from("/work"),
+            workspace_path: None,
+        };
+        let shown = format!("{prepared:?} {prepared:#?}");
+        for expected in [
+            "sess-debug",
+            "AH_AGENT_ENV",
+            "OPENAI_API_KEY",
+            "codex",
+            "/work",
+        ] {
+            assert!(shown.contains(expected), "{expected} is shown: {shown}");
+        }
+        assert!(!shown.contains(secret), "an env value is shown: {shown}");
     }
 }

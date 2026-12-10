@@ -93,6 +93,12 @@ which = "8.0"
 ah-config-types = { workspace = true }
 ah-local-db = { workspace = true }
 ah-repo = { path = "../ah-repo" }
+# `tests/agent_flags_env_channel.rs` opens a pane through ah-mux's tmux backend
+# (against a stand-in tmux) to follow a task's variables from the task to the
+# agent's launcher; ah-mux does not depend on ah-core.
+ah-mux = { workspace = true }
+ah-mux-core = { workspace = true }
+ah-test-process-tree = { workspace = true }
 ci-skip-tracker = { path = "../ci-skip-tracker" }
 dunce = "1.0"
 mockall = "0.12"

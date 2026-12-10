@@ -1148,22 +1148,24 @@ impl AgentExecutor {
             insert_outer_recorder_args(&mut agent_args, vec!["--unattended-launch".to_string()]);
         }
 
-        // Environment variables (passed via --agent-flags as KEY=VALUE)
+        // The task's environment variables are the agent's. Their values are
+        // never put on a command line, where any local user can read them
+        // (`/proc/<pid>/cmdline`): they travel in the launch's environment, in
+        // the agent environment channel ([`Self::agent_command_env`],
+        // `crate::agent_env_channel`), bound to this session, and the launch
+        // command only names them and the session (`--agent-env-names`,
+        // `--agent-env-session`), for the launcher to read them back
+        // (`read_agent_env_from_channel`). Only the recorder metadata and the
+        // native homes, which are not secrets, are also given to the outer
+        // recorder on its command line.
         if let Some(env_vars) = params.environment_variables() {
-            if !env_vars.is_empty() {
-                if params.record() {
-                    insert_outer_recorder_metadata_args(&mut agent_args, env_vars);
-                    insert_outer_recorder_native_home_args(&mut agent_args, env_vars);
-                }
-
-                // Add environment variables as agent flags
-                for (key, value) in env_vars {
-                    // Use --agent-flags to pass environment variables
-                    // This is a bit of a hack, but it's how the CLI currently handles env vars
-                    agent_args.push("--agent-flags".to_string());
-                    agent_args.push(format!("{}={}", key, value));
-                }
+            let agent_env = crate::agent_env_channel::AgentEnv::new(session_id, env_vars)
+                .map_err(|error| format!("task environment variables: {error}"))?;
+            if params.record() && !env_vars.is_empty() {
+                insert_outer_recorder_metadata_args(&mut agent_args, env_vars);
+                insert_outer_recorder_native_home_args(&mut agent_args, env_vars);
             }
+            agent_args.extend(agent_env.launch_args());
         }
 
         // Sandbox settings.
@@ -1223,6 +1225,30 @@ impl AgentExecutor {
         // - fleet: --fleet (fleet selection for distributed execution)
 
         Ok(agent_args)
+    }
+
+    /// The environment the command [`Self::get_agent_command_with_options`]
+    /// builds for `params` and `session_id` (the [`AgentCommandContext`]'s)
+    /// must be started with: the agent environment channel that carries the
+    /// task's environment variables, bound to that session,
+    /// `(AH_AGENT_ENV, <wire format>)` (`crate::agent_env_channel`), or
+    /// nothing when the task has none.
+    ///
+    /// The command names those variables and the session and carries none of
+    /// their values; a launcher started without this entry refuses to start
+    /// the agent rather than start it without them. The entry holds the
+    /// values: it belongs in the child's environment, never on a command line
+    /// or in a log.
+    pub fn agent_command_env(
+        params: &crate::task_manager::TaskLaunchParams,
+        session_id: &str,
+    ) -> Result<Vec<(String, String)>, String> {
+        let agent_env = crate::agent_env_channel::AgentEnv::new(
+            session_id,
+            params.environment_variables().unwrap_or_default(),
+        )
+        .map_err(|error| format!("task environment variables: {error}"))?;
+        Ok(agent_env.channel_entry().into_iter().collect())
     }
 
     /// Escape a string for safe use in shell commands
@@ -3154,15 +3180,399 @@ else:
             !outer.iter().any(|arg| arg.contains("must-not-enter-argv")),
             "credential values must not be copied into outer recorder argv; args={args:?}"
         );
+        // The task's variables reach the inner agent command by name only: their
+        // values travel in the launch's environment (`AH_AGENT_ENV`,
+        // `crate::agent_env_channel`), never on a command line, where any local
+        // user can read them (`/proc/<pid>/cmdline`). Only the recorder metadata
+        // and the native homes above are argv by design, and only on the outer
+        // recorder.
         assert!(
-            inner.windows(2).any(|w| w[0] == "--agent-flags"
-                && w[1] == format!("AH_RECORD_REMOTE_STARTING_POINT={remote_starting_point}")),
-            "existing inner agent env forwarding should remain intact; args={args:?}"
+            !args
+                .iter()
+                .any(|arg| arg == "--agent-flags" || arg.starts_with("--agent-flags=")),
+            "task variables must not be forwarded as --agent-flags KEY=VALUE; args={args:?}"
+        );
+        for value in ["agent-value", "must-not-enter-argv"] {
+            assert!(
+                !args.iter().any(|arg| arg.contains(value)),
+                "the value of a task variable is on the launch's command line; args={args:?}"
+            );
+        }
+        assert!(
+            !inner.iter().any(|arg| arg.contains(remote_starting_point)),
+            "recorder metadata values must stay on the outer recorder only; args={args:?}"
         );
         assert!(
-            inner.windows(2).any(|w| w == ["--agent-flags", "AGENT_ONLY_ENV=agent-value"]),
-            "non-recorder env vars must still be forwarded as inner agent flags; args={args:?}"
+            inner.windows(2).any(|w| w
+                == [
+                    "--agent-env-names",
+                    "AH_RECORD_REMOTE_STARTING_POINT,AH_RECORD_TASK_PROMPT,\
+                     AH_RECORD_WORKSPACE_PROVIDER,AGENT_ONLY_ENV,CODEX_HOME,GEMINI_DIR,\
+                     OPENAI_API_KEY"
+                ]),
+            "the inner agent command must name every task variable, in order, \
+             with --agent-env-names; args={args:?}"
         );
+        assert!(
+            inner.windows(2).any(|w| w == ["--agent-env-session", "sess-remote-metadata"]),
+            "the inner agent command must name the session its variables belong to \
+             with --agent-env-session; args={args:?}"
+        );
+        assert!(
+            !outer
+                .iter()
+                .any(|arg| arg == "--agent-env-names" || arg == "--agent-env-session"),
+            "the names are for the inner agent command, not the recorder; args={args:?}"
+        );
+    }
+
+    /// The commands [`AgentExecutor::get_agent_command_with_options`] can start
+    /// an agent with, and how a task selects each.
+    #[derive(Clone, Copy, Debug)]
+    enum AgentFlagsRoute {
+        /// `ah codex …`: an agent with a direct launcher.
+        DirectLauncher,
+        /// `ah agent start --agent cloud-codex …`: an agent without one.
+        AgentStart,
+        /// `ah acp client …`: an ACP agent under the Agent Harbor UI style.
+        AcpClient,
+    }
+
+    impl AgentFlagsRoute {
+        const ALL: [AgentFlagsRoute; 3] = [
+            AgentFlagsRoute::DirectLauncher,
+            AgentFlagsRoute::AgentStart,
+            AgentFlagsRoute::AcpClient,
+        ];
+
+        /// The launch command's own words, after the `ah` binary.
+        fn command_words(self) -> &'static [&'static str] {
+            match self {
+                AgentFlagsRoute::DirectLauncher => &["codex"],
+                AgentFlagsRoute::AgentStart => &["agent", "start"],
+                AgentFlagsRoute::AcpClient => &["acp", "client"],
+            }
+        }
+
+        fn params(
+            self,
+            temp: &Path,
+            record: bool,
+            vars: Vec<(String, String)>,
+        ) -> (
+            crate::task_manager::TaskLaunchParams,
+            ah_domain_types::AgentChoice,
+        ) {
+            let software = match self {
+                AgentFlagsRoute::AgentStart => ah_domain_types::AgentSoftware::CloudCodex,
+                AgentFlagsRoute::DirectLauncher | AgentFlagsRoute::AcpClient => {
+                    ah_domain_types::AgentSoftware::Codex
+                }
+            };
+            let model = ah_domain_types::AgentChoice {
+                agent: ah_domain_types::AgentSoftwareBuild {
+                    software,
+                    version: "latest".to_string(),
+                },
+                model: "gpt-5".to_string(),
+                count: 1,
+                settings: Default::default(),
+                display_name: None,
+                acp_stdio_launch_command: matches!(self, AgentFlagsRoute::AcpClient).then(|| {
+                    ah_domain_types::AcpLaunchCommand {
+                        binary: PathBuf::from("stub-acp-agent"),
+                        args: vec!["acp".to_string()],
+                    }
+                }),
+                tier: None,
+            };
+            let output_config = ah_domain_types::AgentOutputConfig {
+                agent_ui_style: match self {
+                    AgentFlagsRoute::AcpClient => ah_domain_types::AgentUiStyle::Ah,
+                    _ => ah_domain_types::AgentUiStyle::default(),
+                },
+                ..Default::default()
+            };
+            let params = crate::task_manager::TaskLaunchParams::builder()
+                .starting_point(crate::task_manager::StartingPoint::RepositoryBranch {
+                    repository: temp.to_string_lossy().to_string(),
+                    branch: "main".to_string(),
+                })
+                .working_copy_mode(WorkingCopyMode::InPlace)
+                .description("agent flags route".to_string())
+                .agents(vec![model.clone()])
+                .task_id(format!("task-agent-flags-{self:?}-{record}"))
+                .record(record)
+                .record_output(false)
+                .headless(true)
+                .output_config(output_config)
+                .environment_variables(vars)
+                .build()
+                .expect("task launch params");
+            (params, model)
+        }
+    }
+
+    /// On every route, recorded or not, a task variable's value is on no
+    /// argument of the launch command, and the launch command names the
+    /// variables (`--agent-env-names`), and only names them. The values reach
+    /// the agent through the launch's environment
+    /// (`agent_flags_launch_env_round_trips_through_the_reader_on_every_route`).
+    #[test]
+    #[serial_test::serial(env)]
+    fn agent_flags_values_never_enter_argv_on_any_route() {
+        let _env_guard = ENV_LOCK.blocking_lock();
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let ah_path = create_fake_ah(&temp);
+        let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
+        let executor = AgentExecutor::new(AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        });
+        let sentinel = format!("MUST-NOT-APPEAR-{:x}", std::process::id());
+        let vars = vec![
+            ("TASK_API_TOKEN".to_string(), sentinel.clone()),
+            (
+                "TASK_SPACED_VALUE".to_string(),
+                format!("two words = {sentinel} 'q' $(true)"),
+            ),
+        ];
+
+        for route in AgentFlagsRoute::ALL {
+            for record in [false, true] {
+                let (params, model) = route.params(temp.path(), record, vars.clone());
+                let args = executor
+                    .get_agent_command_with_options(
+                        &params,
+                        &model,
+                        AgentCommandContext {
+                            session_id: "sess-agent-flags-route",
+                            cwd: Some(temp.path()),
+                            snapshot_id: None,
+                            task_manager_socket_path: record.then_some("/tmp/task-manager.sock"),
+                            session_socket_path: None,
+                        },
+                    )
+                    .expect("command args");
+                let context = format!("route={route:?} record={record} args={args:?}");
+
+                assert!(
+                    !args.iter().any(|arg| arg.contains(&sentinel)),
+                    "a task variable's value is on the launch's command line; {context}"
+                );
+                assert!(
+                    !args
+                        .iter()
+                        .any(|arg| arg == "--agent-flags" || arg.starts_with("--agent-flags=")),
+                    "no --agent-flags on the launch command; {context}"
+                );
+                // The launch command is the inner one when recording (after `--`).
+                let inner = match args.iter().position(|arg| arg == "--") {
+                    Some(separator) if record => &args[separator + 1..],
+                    _ => &args[..],
+                };
+                assert_eq!(
+                    inner.get(1..1 + route.command_words().len()),
+                    Some(
+                        route
+                            .command_words()
+                            .iter()
+                            .map(|word| word.to_string())
+                            .collect::<Vec<_>>()
+                            .as_slice()
+                    ),
+                    "the route's launch command; {context}"
+                );
+                let named: Vec<&[String]> =
+                    inner.windows(2).filter(|pair| pair[0] == "--agent-env-names").collect();
+                assert_eq!(
+                    named,
+                    [[
+                        "--agent-env-names".to_string(),
+                        "TASK_API_TOKEN,TASK_SPACED_VALUE".to_string()
+                    ]
+                    .as_slice()],
+                    "the launch command names the task variables once, in order; {context}"
+                );
+                let bound: Vec<&[String]> =
+                    inner.windows(2).filter(|pair| pair[0] == "--agent-env-session").collect();
+                assert_eq!(
+                    bound,
+                    [[
+                        "--agent-env-session".to_string(),
+                        "sess-agent-flags-route".to_string()
+                    ]
+                    .as_slice()],
+                    "the launch command names the session its variables belong to; {context}"
+                );
+            }
+        }
+    }
+
+    /// On every route, recorded or not, the launch command's names and the
+    /// launch environment's channel read back, through the reader the
+    /// launcher calls, as exactly the task's variables; a task without
+    /// variables adds neither.
+    #[test]
+    #[serial_test::serial(env)]
+    fn agent_flags_launch_env_round_trips_through_the_reader_on_every_route() {
+        use crate::agent_env_channel::{
+            AGENT_ENV_NAMES_FLAG, AGENT_ENV_SESSION_FLAG, AGENT_ENV_VAR, read_agent_env,
+        };
+
+        let _env_guard = ENV_LOCK.blocking_lock();
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let ah_path = create_fake_ah(&temp);
+        let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
+        let executor = AgentExecutor::new(AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        });
+        let vars = vec![
+            ("OPENAI_API_KEY".to_string(), "sk-round-trip".to_string()),
+            (
+                "SPACED".to_string(),
+                " two words = 'q' $(true) \"x\"\n".to_string(),
+            ),
+            ("EMPTY".to_string(), String::new()),
+        ];
+
+        for route in AgentFlagsRoute::ALL {
+            for record in [false, true] {
+                for task_vars in [vars.clone(), Vec::new()] {
+                    let (params, model) = route.params(temp.path(), record, task_vars.clone());
+                    let args = executor
+                        .get_agent_command_with_options(
+                            &params,
+                            &model,
+                            AgentCommandContext {
+                                session_id: "sess-agent-flags-round-trip",
+                                cwd: Some(temp.path()),
+                                snapshot_id: None,
+                                task_manager_socket_path: record
+                                    .then_some("/tmp/task-manager.sock"),
+                                session_socket_path: None,
+                            },
+                        )
+                        .expect("command args");
+                    let env =
+                        AgentExecutor::agent_command_env(&params, "sess-agent-flags-round-trip")
+                            .expect("launch env");
+                    let context = format!(
+                        "route={route:?} record={record} vars={} args={args:?}",
+                        task_vars.len()
+                    );
+
+                    let names: Vec<&String> = args
+                        .windows(2)
+                        .filter(|pair| pair[0] == AGENT_ENV_NAMES_FLAG)
+                        .map(|pair| &pair[1])
+                        .collect();
+                    assert_eq!(
+                        names.len(),
+                        usize::from(!task_vars.is_empty()),
+                        "names only when the task has variables; {context}"
+                    );
+                    assert_eq!(
+                        env.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
+                        if task_vars.is_empty() {
+                            vec![]
+                        } else {
+                            vec![AGENT_ENV_VAR]
+                        },
+                        "the launch environment is the channel, when there are variables; \
+                         {context}"
+                    );
+                    let sessions: Vec<&String> = args
+                        .windows(2)
+                        .filter(|pair| pair[0] == AGENT_ENV_SESSION_FLAG)
+                        .map(|pair| &pair[1])
+                        .collect();
+                    assert_eq!(
+                        sessions,
+                        if task_vars.is_empty() {
+                            vec![]
+                        } else {
+                            vec!["sess-agent-flags-round-trip"]
+                        },
+                        "the session, when the task has variables; {context}"
+                    );
+                    let names_arg = names.first().map(|names| names.as_str()).unwrap_or("");
+                    let session_arg = sessions.first().map(|session| session.as_str());
+                    let channel = env.first().map(|(_, value)| std::ffi::OsString::from(value));
+                    assert_eq!(
+                        read_agent_env(names_arg, session_arg, channel.as_deref()),
+                        Ok(task_vars.clone()),
+                        "the launcher reads back exactly the task's variables; {context}"
+                    );
+                    if !task_vars.is_empty() {
+                        assert!(
+                            matches!(
+                                read_agent_env(
+                                    names_arg,
+                                    Some("sess-another-launch"),
+                                    channel.as_deref()
+                                ),
+                                Err(crate::agent_env_channel::AgentEnvChannelError::SessionMismatch { .. })
+                            ),
+                            "another launch never reads this launch's channel; {context}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A variable the channel cannot carry fails the launch before anything
+    /// starts, from both halves of the launch, and the error names the
+    /// variable without showing its value.
+    #[test]
+    #[serial_test::serial(env)]
+    fn agent_flags_unusable_variables_fail_the_launch_without_showing_values() {
+        let _env_guard = ENV_LOCK.blocking_lock();
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let ah_path = create_fake_ah(&temp);
+        let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
+        let executor = AgentExecutor::new(AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        });
+        let secret = "sk-shown-nowhere";
+        for (name, value) in [
+            ("NOT-A-NAME", secret.to_string()),
+            ("NUL_IN_VALUE", format!("{secret}\0tail")),
+            ("AH_AGENT_ENV", secret.to_string()),
+        ] {
+            let (params, model) = AgentFlagsRoute::AgentStart.params(
+                temp.path(),
+                false,
+                vec![(name.to_string(), value)],
+            );
+            let errors = [
+                executor
+                    .get_agent_command_with_options(
+                        &params,
+                        &model,
+                        AgentCommandContext {
+                            session_id: "sess-agent-flags-refused",
+                            cwd: Some(temp.path()),
+                            snapshot_id: None,
+                            task_manager_socket_path: None,
+                            session_socket_path: None,
+                        },
+                    )
+                    .expect_err("the command is refused"),
+                AgentExecutor::agent_command_env(&params, "sess-agent-flags-refused")
+                    .expect_err("the env is refused"),
+            ];
+            for error in errors {
+                assert!(error.contains(name), "the error names {name}: {error}");
+                assert!(!error.contains(secret), "the error shows a value: {error}");
+            }
+        }
     }
 
     #[test]

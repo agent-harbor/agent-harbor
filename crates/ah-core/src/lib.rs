@@ -10,6 +10,7 @@
 pub mod acp_probing;
 pub mod agent_binary;
 pub mod agent_catalog;
+pub mod agent_env_channel;
 pub mod agent_executor;
 pub mod agent_paths;
 pub mod agent_selection;
