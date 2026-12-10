@@ -1196,6 +1196,31 @@ fn mark_inherited_fds_cloexec() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Cover `target` so the workload cannot reach what is there: a directory
+/// with an empty tmpfs mounted with `tmpfs_options`, anything else (a file,
+/// a socket, a device node) with a bind of `/dev/null`, since a tmpfs can
+/// only be mounted over a directory. This is how container runtimes mask
+/// paths: <https://github.com/opencontainers/runtime-spec/blob/main/config-linux.md#masked-paths>.
+fn mask_path(target: &std::path::Path, tmpfs_options: &str) -> nix::Result<()> {
+    if target.is_dir() {
+        mount(
+            Some("tmpfs"),
+            target,
+            Some("tmpfs"),
+            MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
+            Some(tmpfs_options),
+        )
+    } else {
+        mount(
+            Some("/dev/null"),
+            target,
+            None::<&str>,
+            MsFlags::MS_BIND,
+            None::<&str>,
+        )
+    }
+}
+
 /// Install a classic-BPF seccomp filter on the calling thread
 /// (`prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER)`). Requires `NO_NEW_PRIVS`
 /// (or `CAP_SYS_ADMIN`). The filter is inherited across `fork` and `execve`.
@@ -3243,7 +3268,9 @@ impl ProcessManager {
     ///
     /// For each path that exists, we mount an empty tmpfs over it. This makes the
     /// directory appear empty from inside the sandbox while preserving the original
-    /// contents on the host.
+    /// contents on the host. A path that is not a directory is covered by
+    /// `/dev/null` instead ([`mask_path`]), and a path that cannot be covered
+    /// fails the launch (specs/Sandboxing/Local-Sandboxing-on-Linux.md § 5.2).
     ///
     /// `home` is the caller's `HOME`, taken from the workload's starting
     /// environment (see [`ChildEnv`]).
@@ -3277,24 +3304,17 @@ impl ProcessManager {
                 continue;
             }
 
-            // Mount an empty tmpfs over the sensitive directory
-            // This makes it appear empty from inside the sandbox
-            match mount(
-                Some("tmpfs"),
-                full_path.as_str(),
-                Some("tmpfs"),
-                MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
-                Some("size=1k,mode=0700"),
-            ) {
-                Ok(()) => {
-                    debug!("Protected sensitive path: {}", full_path);
-                    protected_count += 1;
-                }
-                Err(e) => {
-                    // Not a fatal error - some paths might fail if they're not directories
-                    debug!("Could not protect {}: {} (non-fatal)", full_path, e);
-                }
-            }
+            // Cover it, so it appears empty from inside the sandbox. Failing
+            // to is fatal: it used to be logged at debug level, and the
+            // workload ran with the secrets readable.
+            mask_path(path, "size=1k,mode=0700").map_err(|e| {
+                Error::Execution(format!(
+                    "Failed to hide sensitive path {}: {}",
+                    full_path, e
+                ))
+            })?;
+            debug!("Protected sensitive path: {}", full_path);
+            protected_count += 1;
         }
 
         if protected_count > 0 {
@@ -3508,36 +3528,10 @@ impl ProcessManager {
                     continue;
                 }
 
-                // Use different mount strategies depending on the path type:
-                // - Directories: mount an empty tmpfs (same pattern as hide_sensitive_paths)
-                // - Files/sockets/devices: bind-mount /dev/null over them
-                //
-                // tmpfs can only be mounted over directories. For individual files like
-                // socket files (/var/run/docker.sock) or character devices (/dev/mem),
-                // we bind-mount /dev/null which replaces the file content with the null
-                // device, making it inaccessible. This is the standard technique used
-                // by Docker and Podman for masking paths.
-                // See: https://github.com/opencontainers/runtime-spec/blob/main/config-linux.md#masked-paths
-                let mount_result = if target.is_dir() {
-                    mount(
-                        Some("tmpfs"),
-                        target.as_path(),
-                        Some("tmpfs"),
-                        MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
-                        Some("size=0,mode=0000"),
-                    )
-                } else {
-                    // Bind-mount /dev/null over the file/socket/device
-                    mount(
-                        Some("/dev/null"),
-                        target.as_path(),
-                        None::<&str>,
-                        MsFlags::MS_BIND,
-                        None::<&str>,
-                    )
-                };
-
-                mount_result.map_err(|e| {
+                // A directory gets an empty tmpfs, and a socket file
+                // (/var/run/docker.sock) or a device node (/dev/mem) gets
+                // `/dev/null` (see [`mask_path`]).
+                mask_path(&target, "size=0,mode=0000").map_err(|e| {
                     Error::Execution(format!(
                         "Failed to hide prohibited device {}: {}",
                         target.display(),

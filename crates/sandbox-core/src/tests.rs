@@ -786,6 +786,56 @@ fn test_sandbox_secrets_protection() {
     }
 }
 
+/// A sensitive path that is not a directory is hidden too, the way a hidden
+/// path or a prohibited device is: by `/dev/null`, since a tmpfs can only
+/// cover a directory. The sandbox used to try a tmpfs only, log the failure
+/// at debug level and run the workload with the file readable
+/// (specs/Sandboxing/Local-Sandboxing-on-Linux.md § 5.2: hidden "failing the
+/// launch if it cannot be hidden, as `~/.ssh` is"). Control: a file beside
+/// it, which nothing hides, stays readable, so the workload ran and reads
+/// the fixture home.
+#[test]
+#[serial_test::file_serial]
+fn test_sandbox_hides_a_sensitive_path_that_is_not_a_directory() {
+    let user_env = ScratchUserEnv::new();
+    let mut log = TestLog::new("test_sandbox_hides_a_sensitive_path_that_is_not_a_directory");
+    std::fs::write(user_env.home().join(".aws"), b"FIXTURE-AWS-CREDENTIALS")
+        .expect("fixture ~/.aws file");
+    std::fs::write(user_env.home().join("beside-aws"), b"VISIBLE").expect("control file");
+    // Exit 2: the control failed (the workload does not see the fixture
+    // home); exit 1: the sensitive file is readable.
+    let check_script = r#"
+        [ "$(cat "$HOME/beside-aws")" = VISIBLE ] || exit 2
+        if grep -q FIXTURE "$HOME/.aws" 2>/dev/null; then exit 1; fi
+    "#;
+    let config = ProcessConfig {
+        command: vec!["sh".to_string(), "-c".to_string(), check_script.to_string()],
+        ..ProcessConfig::default()
+    };
+    let namespace_config = NamespaceConfig {
+        user_ns: true,
+        mount_ns: true,
+        pid_ns: true,
+        uts_ns: true,
+        ipc_ns: true,
+        net_ns: true,
+        time_ns: false,
+        uid_map: None,
+        gid_map: None,
+    };
+
+    let result = ProcessManager::with_config(config)
+        .with_namespace_config(namespace_config)
+        .exec_as_pid1();
+    log.record(format_args!("result: {result:?}"));
+
+    assert!(
+        result.is_ok(),
+        "~/.aws, a file, is readable inside the sandbox (exit 1) or the control failed \
+         (exit 2): {result:?}"
+    );
+}
+
 /// SDS1: Agent Harbor's own state is hidden inside the sandbox
 /// (`Sensitive-Data-Sources.md` § "Session availability"). With `AH_HOME`
 /// pointing at a fixture state root, the daemon database and the history key
