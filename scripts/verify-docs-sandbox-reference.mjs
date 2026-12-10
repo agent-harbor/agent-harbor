@@ -68,6 +68,10 @@ export const DEFAULT_PAGES = [
   'guides/sandboxed-agents/codex/page.mdx',
   'guides/sandboxed-agents/goose/page.mdx',
   'guides/troubleshooting/sandboxing/page.mdx',
+  // The launcher pages document the same selection and override flags.
+  'cli/commands/agent-start/page.mdx',
+  'cli/commands/claude/page.mdx',
+  'cli/commands/codex/page.mdx',
 ];
 
 /**
@@ -78,6 +82,24 @@ export const DEFAULT_PAGES = [
 export const THIRD_PARTY_AGENT_FLAGS = new Map([
   // Codex CLI: run without approval prompts inside Codex's own sandbox.
   ['--full-auto', 'codex'],
+  // Claude Code: its permission mode (`bypassPermissions` turns prompts off).
+  ['--permission-mode', 'claude'],
+]);
+
+/**
+ * Programs other than `ah` that the pages show command lines of: the agents,
+ * and the container, VM and systemd tools the troubleshooting recipes use. An
+ * inline span that starts with one of these (`claude --version`) is that
+ * program's command line, so its flags are not checked against `ah`.
+ */
+export const THIRD_PARTY_PROGRAMS = new Set([
+  'claude',
+  'codex',
+  'goose',
+  'podman',
+  'docker',
+  'qemu-system-x86_64',
+  'systemd-run',
 ]);
 
 /** Deprecated selection spellings the pages must not teach. */
@@ -524,6 +546,7 @@ export function checkPage(mdx, ref, label = 'page') {
   const text = prose(mdx);
   const lineOf = needle => mdx.slice(0, Math.max(0, mdx.indexOf(needle))).split('\n').length;
   for (const m of text.matchAll(/`([^`\n]+)`/g)) {
+    if (THIRD_PARTY_PROGRAMS.has(m[1].trim().split(/\s+/)[0])) continue;
     for (const flag of m[1].matchAll(/(?:^|\s)--([a-z0-9][a-z0-9-]*)/g)) {
       const name = flag[1];
       if (ref.anyFlag.has(name) || THIRD_PARTY_AGENT_FLAGS.has(`--${name}`)) continue;

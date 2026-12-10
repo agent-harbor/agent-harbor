@@ -135,6 +135,15 @@ test('refuses an inline flag no ah command defines', async () => {
   assert.match(findings[0], /--sandbox-isolation is not a flag of any ah command/);
 });
 
+test('skips an inline command line of a third-party agent, not an ah one', async () => {
+  const { findings, log } = await run(
+    'skips-third-party-inline',
+    'Check `claude --version` and `goose --version`; `ah claude --version-bogus` is wrong.',
+  );
+  assert.equal(findings.length, 1, `see ${log}`);
+  assert.match(findings[0], /--version-bogus is not a flag of any ah command/);
+});
+
 test('refuses unknown [sandbox], [sandbox.limits] and profile keys', async () => {
   const mdx = fence(
     'toml',
