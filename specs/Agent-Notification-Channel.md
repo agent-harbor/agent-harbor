@@ -3298,7 +3298,7 @@ without a proxy (`NotificationCapability::delivery_tier(false)`):
 | Gemini CLI  | 0.40.1..<0.64.0 (row: ..=0.68.0)               | `inject-next-turn` | `BeforeAgent` / `AfterAgent` in `~/.gemini/settings.json`. From 0.64.0 the verified `AfterTool` hook outranks it (`native-hook`)                                |
 | Qwen Code   | 0.14.5..=0.23.4                                | `inject-next-turn` | `UserPromptSubmit` / `Stop`, `StopFailure` in `~/.qwen/settings.json`                                                                                           |
 | Goose       | 1.50.1                                         | `inject-next-turn` | `UserPromptSubmit` / `Stop` in `~/.agents/plugins/agent-harbor-turns/hooks/hooks.json`                                                                          |
-| Grok        | 1.0.40..=1.0.52                                | `inject-next-turn` | `UserPromptSubmit` / `Stop`, `StopFailure`, `StopCancelled` in `~/.grok/hooks/agent-harbor-turns.json`                                                          |
+| Grok        | 1.0.40..=1.0.77                                | `inject-next-turn` | `UserPromptSubmit` / `Stop`, `StopFailure`, `StopCancelled` in `~/.grok/hooks/agent-harbor-turns.json`                                                          |
 | Copilot CLI | 1.0.40..=1.0.105                               | `inject-next-turn` | `userPromptSubmitted` / `agentStop` in `$COPILOT_HOME/hooks/agent-harbor-turns.json`                                                                            |
 | Cursor CLI  | 2026.01.17..=2026.11.10-731fb78                | `inject-next-turn` | `beforeSubmitPrompt` / `stop` in `~/.cursor/hooks.json`                                                                                                         |
 | AntiGravity | 1.1.26..=1.3.5                                 | `inject-next-turn` | `PreInvocation` / `Stop` in the `agent-harbor-turns` set of `~/.gemini/config/hooks.json` (it has no prompt event; the first model call marks the turn's start) |
@@ -3336,7 +3336,11 @@ socket the same `Activity` message Claude Code's hooks send. The installed
 commands name no session: the socket comes from the hook's environment
 (`AH_RECORDER_IPC_SOCKET`). Gemini CLI runs hooks in an environment that keeps
 only `GEMINI_CLI_` names, so its launcher also exports
-`GEMINI_CLI_AH_RECORDER_IPC_SOCKET`. Because several agents treat a hook's
+`GEMINI_CLI_AH_RECORDER_IPC_SOCKET`. Gemini CLI and Grok Build (1.0.77; its
+1.0.52 loaded global hooks in any folder) load the hooks only in a folder the
+user trusts: in a folder they have not been told to trust, they ask first,
+and the recorder sees no turn end until the question is answered (☐ pending
+approval, SAC-M8, 2026-12-09). Because several agents treat a hook's
 output or exit status as a decision (exit 2 continues a Goose or Copilot turn,
 Qwen adds `UserPromptSubmit` output to the model's context), the command always
 exits 0 and prints nothing. The exception is AntiGravity, whose handlers must
@@ -3429,6 +3433,20 @@ these hold:
   (Claude Code's suggested prompt) is not typed text and reads as empty, so
   it holds nothing back. A screen the declaration cannot read, or an agent
   with no declaration, leaves the decision to the model.
+  Input typed before the agent reports its first turn boundary (a start or
+  an end) may never have reached the composer: an agent's startup dialog
+  takes it, as Grok Build's and Cursor CLI's folder-trust dialogs take a
+  single `y` or `a` that no submit follows (☐ pending approval, SAC-M8,
+  2026-12-10). Once that boundary has been reported, such input holds the
+  gate only while the screen does not read the composer as empty: the
+  composer's input line, read as above (Grok Build's inside its box, Cursor
+  CLI's between the blank padding rows of its block, where its placeholder
+  `Add a follow-up` is an empty composer; ☐ pending approval, SAC-M8,
+  2026-12-10), decides. A screen that shows text, cannot be read (a dialog
+  or a menu still shown), or belongs to an agent with no declaration keeps
+  it counted, so the gate stays closed until the operator's next submit.
+  Any input after the first boundary makes the model's count authoritative
+  again, the earlier input included.
 - **The operator has been quiet.** No keystroke for 1.5 s, and the boundary is
   0.5 s old, so the agent has redrawn its prompt. A steering agent is typed into
   at most once every 2 s.
