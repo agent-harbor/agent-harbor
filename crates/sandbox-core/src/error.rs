@@ -23,6 +23,12 @@ pub enum Error {
     #[error("Configuration error: {0}")]
     Config(String),
 
+    /// The seccomp filter the caller requested is not in force, and the
+    /// caller did not allow the sandbox to run without it (see
+    /// [`crate::SeccompStatus`]).
+    #[error("Seccomp filter not in force: {0}")]
+    Seccomp(String),
+
     #[cfg(feature = "cgroups")]
     #[error("Cgroup error: {0}")]
     Cgroup(#[from] sandbox_cgroups::error::Error),

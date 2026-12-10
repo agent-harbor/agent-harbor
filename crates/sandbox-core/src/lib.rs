@@ -16,6 +16,9 @@ pub mod session;
 #[cfg(test)]
 mod tests;
 
+#[cfg(all(test, feature = "seccomp"))]
+mod seccomp_install_tests;
+
 // The scratch user environment of every test that launches a full sandbox,
 // shared with the integration tests under `tests/`.
 #[cfg(test)]
@@ -53,9 +56,77 @@ pub use sandbox_devices::{DeviceConfig, DeviceManager};
 
 pub use sandbox_fs::{FilesystemConfig, FilesystemManager, policy};
 
+#[cfg(feature = "seccomp")]
+use tracing::warn;
 use tracing::{debug, info};
 
 pub type Result<T> = std::result::Result<T, error::Error>;
+
+/// What became of the seccomp filter a caller requested with
+/// [`Sandbox::with_seccomp`]: the state a launcher reports and audits, so
+/// that no log line or status ever claims a filter the workload does not
+/// have.
+///
+/// A requested filter that cannot be put in force refuses the launch
+/// ([`SeccompStatus::Refused`]) unless the caller explicitly allowed the
+/// sandbox to run without it with [`Sandbox::allowing_unfiltered_seccomp`]
+/// ([`SeccompStatus::Unfiltered`]). The sandbox reports every settled state
+/// on the caller's audit channel (`SeccompConfig::audit_tx`) as an `audit`
+/// message whose event is [`SeccompStatus::AUDIT_EVENT`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SeccompStatus {
+    /// No seccomp filter was requested.
+    NotRequested,
+    /// A filter was requested, and nothing has put it in force yet.
+    Requested,
+    /// The filter is installed. [`Sandbox::start`] installs it on the thread
+    /// that calls it, so only a workload launched from that thread has it.
+    Filtered,
+    /// The filter is not in force, and the caller allowed the sandbox to run
+    /// without it: the workload runs UNFILTERED.
+    Unfiltered {
+        /// Why the filter is not in force.
+        reason: String,
+    },
+    /// The filter is not in force, so the launch was refused.
+    Refused {
+        /// Why the filter is not in force.
+        reason: String,
+    },
+}
+
+impl SeccompStatus {
+    /// The `event` of the audit entry that reports a settled state.
+    pub const AUDIT_EVENT: &'static str = "seccomp_filter";
+
+    /// The state's name, as the audit entry's `state` and the logs spell it.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotRequested => "not-requested",
+            Self::Requested => "requested",
+            Self::Filtered => "filtered",
+            Self::Unfiltered { .. } => "unfiltered",
+            Self::Refused { .. } => "refused",
+        }
+    }
+
+    /// Why a requested filter is not in force; `None` in the other states.
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Unfiltered { reason } | Self::Refused { reason } => Some(reason),
+            Self::NotRequested | Self::Requested | Self::Filtered => None,
+        }
+    }
+}
+
+impl std::fmt::Display for SeccompStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.reason() {
+            Some(reason) => write!(f, "{}: {reason}", self.as_str()),
+            None => f.write_str(self.as_str()),
+        }
+    }
+}
 
 /// Core sandbox configuration and execution engine
 pub struct Sandbox {
@@ -72,6 +143,21 @@ pub struct Sandbox {
     seccomp_config: Option<sandbox_seccomp::SeccompConfig>,
     #[cfg(feature = "seccomp")]
     seccomp_manager: Option<sandbox_seccomp::SeccompManager>,
+    /// See [`Sandbox::allowing_unfiltered_seccomp`].
+    #[cfg(feature = "seccomp")]
+    allow_unfiltered_seccomp: bool,
+    /// See [`Sandbox::seccomp_status`].
+    #[cfg(feature = "seccomp")]
+    seccomp_status: SeccompStatus,
+    /// The thread [`Sandbox::start`] installed the seccomp filter on: a
+    /// filter is per thread, and `fork` copies only the calling thread's.
+    #[cfg(feature = "seccomp")]
+    seccomp_installed_on: Option<nix::unistd::Pid>,
+    /// This crate's unit tests only: the outcome the seccomp installation of
+    /// [`Sandbox::start`] reports instead of loading a real filter (see
+    /// [`Sandbox::install_requested_seccomp`]).
+    #[cfg(all(test, feature = "seccomp"))]
+    forced_seccomp_install: Option<std::result::Result<(), String>>,
     #[cfg(feature = "net")]
     network_config: Option<sandbox_net::NetworkConfig>,
     #[cfg(feature = "net")]
@@ -115,7 +201,7 @@ impl Sandbox {
     /// Network namespace is enabled by default for network isolation (loopback only).
     /// Use `--allow-network` flag to enable internet access via slirp4netns.
     pub fn new() -> Self {
-        let namespace_config = namespaces::NamespaceConfig {
+        Self::with_namespace_config(namespaces::NamespaceConfig {
             user_ns: true, // Enables unprivileged namespace creation where supported
             mount_ns: true,
             pid_ns: true,
@@ -125,45 +211,7 @@ impl Sandbox {
             time_ns: false, // Optional, newer kernel feature
             uid_map: None,
             gid_map: None,
-        };
-        let namespace_manager = namespaces::NamespaceManager::new(namespace_config.clone());
-
-        let process_config = process::ProcessConfig::default();
-        let process_manager = process::ProcessManager::new();
-
-        Self {
-            namespace_config,
-            namespace_manager,
-            process_config,
-            process_manager,
-            process_environment_policy: process::ProcessEnvironmentPolicy::Inherit,
-            #[cfg(feature = "cgroups")]
-            cgroup_config: None,
-            #[cfg(feature = "cgroups")]
-            cgroup_manager: None,
-            #[cfg(feature = "seccomp")]
-            seccomp_config: None,
-            #[cfg(feature = "seccomp")]
-            seccomp_manager: None,
-            #[cfg(feature = "net")]
-            network_config: None,
-            #[cfg(feature = "net")]
-            network_manager: None,
-            #[cfg(feature = "devices")]
-            device_config: None,
-            #[cfg(feature = "devices")]
-            device_manager: None,
-            filesystem_config: None,
-            filesystem_manager: None,
-            mount_namespace_scope: process::MountNamespaceScope::default(),
-            launcher_lifecycle: false,
-            die_with_launcher: false,
-            host_loopback_ports: Vec::new(),
-            egress_port_restrictions: Vec::new(),
-            egress_allowlist_networks: Vec::new(),
-            agent_harbor_daemon_dir: None,
-            nested_sandboxes: false,
-        }
+        })
     }
 
     /// Create a sandbox instance with custom namespace configuration
@@ -185,6 +233,14 @@ impl Sandbox {
             seccomp_config: None,
             #[cfg(feature = "seccomp")]
             seccomp_manager: None,
+            #[cfg(feature = "seccomp")]
+            allow_unfiltered_seccomp: false,
+            #[cfg(feature = "seccomp")]
+            seccomp_status: SeccompStatus::NotRequested,
+            #[cfg(feature = "seccomp")]
+            seccomp_installed_on: None,
+            #[cfg(all(test, feature = "seccomp"))]
+            forced_seccomp_install: None,
             #[cfg(feature = "net")]
             network_config: None,
             #[cfg(feature = "net")]
@@ -277,20 +333,45 @@ impl Sandbox {
     }
 
     /// Enable seccomp filtering for this sandbox
+    ///
+    /// The filter is mandatory once requested: [`Self::start`] fails when it
+    /// cannot install it, and a workload launch ([`Self::exec_process`] and
+    /// the other `exec_process*` methods) is refused unless the filter is in
+    /// force on the launching thread. Only
+    /// [`Self::allowing_unfiltered_seccomp`] lets the sandbox run without it.
+    /// [`Self::seccomp_status`] reports which happened.
     #[cfg(feature = "seccomp")]
     pub fn with_seccomp(mut self, config: sandbox_seccomp::SeccompConfig) -> Self {
         self.seccomp_config = Some(config.clone());
         self.seccomp_manager = Some(sandbox_seccomp::SeccompManager::new(config));
+        self.seccomp_status = SeccompStatus::Requested;
+        self.seccomp_installed_on = None;
         self
     }
 
     /// Enable seccomp filtering with default configuration
     #[cfg(feature = "seccomp")]
-    pub fn with_default_seccomp(mut self) -> Self {
-        let config = sandbox_seccomp::SeccompConfig::default();
-        self.seccomp_config = Some(config.clone());
-        self.seccomp_manager = Some(sandbox_seccomp::SeccompManager::new(config));
+    pub fn with_default_seccomp(self) -> Self {
+        self.with_seccomp(sandbox_seccomp::SeccompConfig::default())
+    }
+
+    /// Let the sandbox run its workload WITHOUT the seccomp filter
+    /// [`Self::with_seccomp`] requested when that filter cannot be put in
+    /// force, instead of refusing (`sbx-helper --allow-unfiltered`). The
+    /// sandbox then warns, reports [`SeccompStatus::Unfiltered`] and audits
+    /// it. This must be the caller's explicit decision: without it, a
+    /// requested filter that is not in force is fatal.
+    #[cfg(feature = "seccomp")]
+    pub fn allowing_unfiltered_seccomp(mut self) -> Self {
+        self.allow_unfiltered_seccomp = true;
         self
+    }
+
+    /// What became of the seccomp filter this sandbox's caller requested
+    /// (see [`SeccompStatus`]).
+    #[cfg(feature = "seccomp")]
+    pub fn seccomp_status(&self) -> &SeccompStatus {
+        &self.seccomp_status
     }
 
     /// Enable network isolation for this sandbox
@@ -431,27 +512,29 @@ impl Sandbox {
     }
 
     /// Start the sandbox with the given configuration
+    ///
+    /// A step that sets up a protection the configuration requests is fatal:
+    /// when entering the namespaces, setting the cgroup limits up, setting
+    /// the filesystem isolation up or installing the seccomp filter fails,
+    /// this returns that error, and the sandbox must not be used. (The
+    /// seccomp filter's failure is not fatal when the caller chose
+    /// [`Self::allowing_unfiltered_seccomp`]; and
+    /// [`FilesystemManager::setup_mounts`] reports only some of its own
+    /// failures: it still tolerates a read-only remount, a bind or an
+    /// overlay that fails.) The network and device steps only widen what the
+    /// workload can reach (loopback, internet access, device nodes), so
+    /// their failure is logged and leaves the sandbox narrower, not weaker.
     pub async fn start(&mut self) -> Result<()> {
         info!(
             "Starting sandbox with namespaces: {:?}",
             self.namespace_config
         );
 
-        // Enter namespaces - this will fail in test environments without root
-        match self.namespace_manager.enter_namespaces() {
-            Ok(()) => {
-                self.namespace_manager.verify_namespaces()?;
-                debug!("Sandbox namespaces initialized successfully");
-            }
-            Err(e) => {
-                // In test environments, namespace operations may fail due to permissions
-                // This is expected behavior - we still consider the sandbox "started"
-                debug!(
-                    "Namespace operations failed (expected in test environment): {}",
-                    e
-                );
-            }
-        }
+        // Enter the namespaces. Failing to is fatal: reporting the sandbox
+        // as started would run its workload in the host's namespaces.
+        self.namespace_manager.enter_namespaces()?;
+        self.namespace_manager.verify_namespaces()?;
+        debug!("Sandbox namespaces initialized successfully");
 
         // Set up cgroups if enabled
         #[cfg(feature = "cgroups")]
@@ -460,37 +543,19 @@ impl Sandbox {
             debug!("Sandbox cgroups initialized successfully");
         }
 
-        // Set up filesystem isolation if enabled
+        // Set up the requested filesystem isolation. Failing to is fatal for
+        // the same reason: the workload would see the host's filesystem.
         if let Some(ref mut filesystem_manager) = self.filesystem_manager {
-            match filesystem_manager.setup_mounts().await {
-                Ok(()) => {
-                    debug!("Sandbox filesystem isolation initialized successfully");
-                }
-                Err(e) => {
-                    // In test environments, filesystem operations may fail due to permissions
-                    debug!(
-                        "Filesystem setup failed (expected in test environment): {}",
-                        e
-                    );
-                }
-            }
+            filesystem_manager.setup_mounts().await?;
+            debug!("Sandbox filesystem isolation initialized successfully");
         }
 
-        // Install seccomp filters if enabled
+        // Install the requested seccomp filter: in force on return, or fatal
+        // unless the caller allowed an unfiltered sandbox. "Enabled" is
+        // logged only once the installation succeeded.
         #[cfg(feature = "seccomp")]
-        if let Some(ref mut seccomp_manager) = self.seccomp_manager {
-            match seccomp_manager.install_filters().await {
-                Ok(()) => {
-                    debug!("Sandbox seccomp filters installed successfully");
-                }
-                Err(e) => {
-                    // In test environments or systems without seccomp support, this may fail
-                    debug!(
-                        "Seccomp filter installation failed (expected in some environments): {}",
-                        e
-                    );
-                }
-            }
+        if let Some(installed) = self.install_requested_seccomp().await {
+            self.settle_seccomp(installed)?;
         }
 
         // Set up network isolation if enabled
@@ -551,11 +616,12 @@ impl Sandbox {
         // (multi-threaded). Instead, we pass the namespace config to the process manager
         // which will create namespaces in the forked (single-threaded) child process.
 
-        // Set up cgroups if enabled (parent process can set up cgroup before
+        // Refuse a workload without its requested seccomp filter, then set
+        // cgroups up if enabled (parent process can set up cgroup before
         // fork). Attach before forking: the namespace/PID-1 descendants
         // inherit membership, so every workload process is constrained even
         // when callers use `exec_process()` directly (as ah-cli does).
-        let nested = self.set_up_cgroup_for_exec()?;
+        let nested = self.prepare_exec()?;
 
         let mut manager = self.build_process_manager(nested);
         if let Some((marker, observer)) = observation {
@@ -586,8 +652,133 @@ impl Sandbox {
             self.process_config
         );
 
-        let nested = self.set_up_cgroup_for_exec()?;
+        let nested = self.prepare_exec()?;
         self.build_process_manager(nested).exec_as_pid1_status_observed(started)
+    }
+
+    /// What every workload launch does before the process manager forks:
+    /// refuse a launch without its requested seccomp filter, first, so that
+    /// a refused launch leaves no cgroup and no process behind; then set the
+    /// cgroup up (see [`Self::set_up_cgroup_for_exec`]).
+    fn prepare_exec(&mut self) -> Result<Option<process::NestedCgroupPlacement>> {
+        #[cfg(feature = "seccomp")]
+        self.require_seccomp_for_exec()?;
+        self.set_up_cgroup_for_exec()
+    }
+
+    /// Refuse to launch a workload without the seccomp filter its caller
+    /// requested ([`Self::with_seccomp`]).
+    ///
+    /// A launch installs no filter of its own: [`Self::start`] installs it
+    /// on the thread that calls it, and `fork` copies only the calling
+    /// thread's filter. So a launch from that thread after a successful
+    /// `start` proceeds. Every other one (no `start`, a failed one, another
+    /// thread) is refused, unless the caller allowed an unfiltered sandbox
+    /// ([`Self::allowing_unfiltered_seccomp`]): then it proceeds with a
+    /// warning and [`SeccompStatus::Unfiltered`].
+    #[cfg(feature = "seccomp")]
+    fn require_seccomp_for_exec(&mut self) -> Result<()> {
+        let reason = match &self.seccomp_status {
+            SeccompStatus::NotRequested | SeccompStatus::Unfiltered { .. } => return Ok(()),
+            SeccompStatus::Filtered => {
+                let launching = nix::unistd::gettid();
+                match self.seccomp_installed_on {
+                    Some(installed_on) if installed_on == launching => return Ok(()),
+                    installed_on => format!(
+                        "it is installed on thread {}, and the workload would be launched from \
+                         thread {launching}, which does not have it",
+                        installed_on.map_or_else(|| "?".to_string(), |tid| tid.to_string())
+                    ),
+                }
+            }
+            SeccompStatus::Requested => "nothing installed it: a workload launch installs no \
+                                         seccomp filter of its own (only Sandbox::start does, on \
+                                         the thread that calls it)"
+                .to_string(),
+            SeccompStatus::Refused { reason } => reason.clone(),
+        };
+        self.settle_seccomp(Err(reason))
+    }
+
+    /// Try to put the requested seccomp filter in force on the calling
+    /// thread. `None` when no filter was requested.
+    #[cfg(feature = "seccomp")]
+    async fn install_requested_seccomp(&mut self) -> Option<std::result::Result<(), String>> {
+        self.seccomp_manager.as_ref()?;
+        // The seam of this crate's unit tests: they force either outcome
+        // without loading a filter into the test process, where a notify
+        // filter nobody answers would block the thread's next `openat`.
+        #[cfg(test)]
+        if let Some(forced) = &self.forced_seccomp_install {
+            return Some(forced.clone());
+        }
+        let manager = self.seccomp_manager.as_mut()?;
+        Some(manager.install_filters().await.map_err(|e| e.to_string()))
+    }
+
+    /// Record whether the requested seccomp filter is in force, log and audit
+    /// that state, and refuse when it is not in force and the caller did not
+    /// allow an unfiltered sandbox. `installed` is the outcome of putting the
+    /// filter in force on the calling thread: `Err` says why it is not.
+    #[cfg(feature = "seccomp")]
+    fn settle_seccomp(&mut self, installed: std::result::Result<(), String>) -> Result<()> {
+        let outcome = match installed {
+            Ok(()) => {
+                self.seccomp_installed_on = Some(nix::unistd::gettid());
+                self.seccomp_status = SeccompStatus::Filtered;
+                // Only now that the filter is in force.
+                info!("Seccomp dynamic filesystem access control enabled");
+                Ok(())
+            }
+            Err(reason) if self.allow_unfiltered_seccomp => {
+                warn!(
+                    seccomp = "unfiltered",
+                    %reason,
+                    "SECCOMP FILTER NOT IN FORCE: the sandbox runs its workload UNFILTERED, \
+                     without the seccomp dynamic filesystem access control that was requested, \
+                     because running unfiltered was explicitly allowed"
+                );
+                self.seccomp_status = SeccompStatus::Unfiltered { reason };
+                Ok(())
+            }
+            Err(reason) => {
+                let error = error::Error::Seccomp(format!(
+                    "{reason}; refusing to run the workload without the seccomp filter that was \
+                     requested (running unfiltered must be allowed explicitly)"
+                ));
+                self.seccomp_status = SeccompStatus::Refused { reason };
+                Err(error)
+            }
+        };
+        self.audit_seccomp_status();
+        outcome
+    }
+
+    /// Report the settled seccomp state on the caller's audit channel
+    /// (`SeccompConfig::audit_tx`), when it gave one, as an `audit` message
+    /// with the event [`SeccompStatus::AUDIT_EVENT`] and the details `state`
+    /// and `reason`.
+    #[cfg(feature = "seccomp")]
+    fn audit_seccomp_status(&self) {
+        let Some(audit_tx) = self.seccomp_config.as_ref().and_then(|c| c.audit_tx.as_ref()) else {
+            return;
+        };
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        let entry = sandbox_proto::AuditEntry {
+            timestamp,
+            event: SeccompStatus::AUDIT_EVENT.to_string(),
+            details: serde_json::json!({
+                "state": self.seccomp_status.as_str(),
+                "reason": self.seccomp_status.reason(),
+            }),
+        };
+        if audit_tx.send(sandbox_proto::Message::Audit(entry)).is_err() {
+            // The caller dropped the receiving end; the log above still
+            // carries the state.
+            debug!("Seccomp audit channel closed; the seccomp state was not audited");
+        }
     }
 
     /// Set the cgroup limits up and attach this process, which the workload

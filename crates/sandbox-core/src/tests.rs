@@ -32,13 +32,13 @@ use crate::scratch_user_env::ScratchUserEnv;
 
 /// A test's own log under `target/test-logs/sandbox-core/`, as `AGENTS.md`
 /// "Test writing guidelines" requires. Its path is printed only on failure.
-struct TestLog {
+pub(crate) struct TestLog {
     file: std::fs::File,
     path: std::path::PathBuf,
 }
 
 impl TestLog {
-    fn new(name: &str) -> Self {
+    pub(crate) fn new(name: &str) -> Self {
         let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/test-logs/sandbox-core");
         std::fs::create_dir_all(&directory).expect("create the test-log directory");
@@ -54,7 +54,7 @@ impl TestLog {
         log
     }
 
-    fn record(&mut self, message: impl std::fmt::Display) {
+    pub(crate) fn record(&mut self, message: impl std::fmt::Display) {
         use std::io::Write as _;
         writeln!(self.file, "{message}").expect("write the test log");
     }
@@ -4587,4 +4587,89 @@ fn test_readonly_bind_mounts_fail_closed() {
             "{label}"
         );
     }
+}
+
+/// No namespaces: [`crate::Sandbox::start`] then enters none, and the test
+/// process keeps its own.
+pub(crate) fn no_namespaces() -> NamespaceConfig {
+    NamespaceConfig {
+        user_ns: false,
+        mount_ns: false,
+        pid_ns: false,
+        uts_ns: false,
+        ipc_ns: false,
+        net_ns: false,
+        time_ns: false,
+        uid_map: None,
+        gid_map: None,
+    }
+}
+
+/// A filesystem policy that mounts, hides and seals nothing. (The library
+/// default hides `/home`, which holds the test fixtures.)
+pub(crate) fn no_mounts() -> sandbox_fs::FilesystemConfig {
+    sandbox_fs::FilesystemConfig {
+        readonly_paths: Vec::new(),
+        bind_mounts: Vec::new(),
+        working_dir: None,
+        overlay_paths: Vec::new(),
+        blacklist_paths: Vec::new(),
+        session_state_dir: None,
+        static_mode: false,
+        ipc_endpoint_dirs: Vec::new(),
+        readonly_bind_mounts: Vec::new(),
+        hidden_paths: Vec::new(),
+    }
+}
+
+/// A failure to enter the requested namespaces makes
+/// [`crate::Sandbox::start`] fail, instead of reporting a started sandbox in
+/// the host's namespaces (it used to log the failure at debug level and go
+/// on). A new user namespace cannot be entered by a multithreaded process
+/// (`unshare(2)`, `EINVAL`), which every test process is, so this fails
+/// without changing the test process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn start_fails_when_the_namespaces_cannot_be_entered() {
+    let mut log = TestLog::new("start_fails_when_the_namespaces_cannot_be_entered");
+    let mut sandbox = crate::Sandbox::with_namespace_config(NamespaceConfig {
+        user_ns: true,
+        ..no_namespaces()
+    });
+
+    let started = sandbox.start().await;
+    log.record(format_args!("start: {started:?}"));
+
+    assert!(
+        matches!(started, Err(crate::error::Error::Namespace(_))),
+        "start must fail when it cannot enter the namespaces: {started:?}"
+    );
+}
+
+/// A failure to set up the requested filesystem isolation makes
+/// [`crate::Sandbox::start`] fail too (it used to log the failure at debug
+/// level and go on), instead of reporting a started sandbox whose workload
+/// would see the host's filesystem. A session state directory below a
+/// regular file cannot be created, so the setup fails before it mounts
+/// anything in the test process (and this policy would mount nothing anyway).
+#[tokio::test]
+async fn start_fails_when_the_filesystem_isolation_cannot_be_set_up() {
+    let mut log = TestLog::new("start_fails_when_the_filesystem_isolation_cannot_be_set_up");
+    let file = tempfile::NamedTempFile::new_in(crate::scratch_user_env::fixture_base())
+        .expect("a regular file");
+    let below_a_file = file.path().join("session");
+    let mut sandbox = crate::Sandbox::with_namespace_config(no_namespaces()).with_filesystem(
+        sandbox_fs::FilesystemConfig {
+            session_state_dir: Some(below_a_file.to_string_lossy().into_owned()),
+            ..no_mounts()
+        },
+    );
+
+    let started = sandbox.start().await;
+    log.record(format_args!("start: {started:?}"));
+
+    assert!(
+        matches!(started, Err(crate::error::Error::Filesystem(_))),
+        "start must fail when it cannot set the filesystem isolation up: {started:?}"
+    );
+    assert!(!below_a_file.exists());
 }

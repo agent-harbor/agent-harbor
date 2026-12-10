@@ -13,9 +13,15 @@ use sandbox_fs::FilesystemConfig;
 #[cfg(target_os = "linux")]
 use ah_logging::{Level, LogFormat, init};
 #[cfg(target_os = "linux")]
-use tracing::info;
+use tracing::{info, warn};
 
 use tracing::error;
+
+/// How long sbx-helper waits, once the sandbox has ended, for its audit log
+/// to drain: the entries still queued take microseconds, so only a sender
+/// that outlives the sandbox (a seccomp supervisor task) can reach this.
+#[cfg(target_os = "linux")]
+const AUDIT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Command line arguments for sbx-helper
 #[derive(Parser, Debug)]
@@ -61,12 +67,17 @@ struct Args {
     #[arg(long)]
     static_mode: bool,
 
-    /// Path to make writable via overlay filesystem (can be specified multiple times)
-    #[arg(long)]
+    /// Path to make writable via overlay filesystem in static mode (can be
+    /// specified multiple times). Requires --static-mode: only the static
+    /// posture applies overlays, so without it the workload would write the
+    /// host path itself.
+    #[arg(long, requires = "static_mode")]
     overlay: Vec<String>,
 
-    /// Path to blacklist in static mode (can be specified multiple times)
-    #[arg(long)]
+    /// Path to blacklist in static mode (can be specified multiple times).
+    /// Requires --static-mode: only the static posture hides a blacklisted
+    /// path, so without it the path would stay visible.
+    #[arg(long, requires = "static_mode")]
     blacklist: Vec<String>,
 
     /// Bind SRC read-only over DEST inside the sandbox, like
@@ -85,8 +96,20 @@ struct Args {
     ro_bind: Vec<String>,
 
     /// Enable seccomp dynamic filesystem access control
+    ///
+    /// The filter is mandatory once requested: when it cannot be put in
+    /// force, the sandbox is not started and sbx-helper exits non-zero,
+    /// unless --allow-unfiltered is given.
     #[arg(long)]
     seccomp: bool,
+
+    /// Run the workload WITHOUT the seccomp filter --seccomp requests when
+    /// that filter cannot be put in force, instead of refusing to start.
+    ///
+    /// The workload then runs unfiltered: sbx-helper logs a warning and
+    /// audits the state ("unfiltered", with the reason).
+    #[arg(long, requires = "seccomp")]
+    allow_unfiltered: bool,
 
     /// Enable debug mode for seccomp (allows ptrace operations)
     #[arg(long)]
@@ -264,7 +287,11 @@ async fn main() -> anyhow::Result<()> {
         info!("Network access enabled via slirp4netns");
     }
 
-    // Enable seccomp if requested
+    // Request seccomp if asked to. The sandbox puts the filter in force or
+    // refuses the launch (unless --allow-unfiltered), and it is the sandbox
+    // that logs "enabled", once the filter is installed: requesting the
+    // filter here does not mean the workload will have it.
+    let mut audit_drain = None;
     if args.seccomp {
         use sandbox_proto::supervisor::SupervisorChannel;
         use sandbox_seccomp::SeccompConfig;
@@ -274,8 +301,11 @@ async fn main() -> anyhow::Result<()> {
         // The supervisor client enables bidirectional request-response communication
         let (supervisor_client, _supervisor_server) = SupervisorChannel::new();
 
-        // Create an audit channel for logging filesystem access attempts
-        let (audit_tx, _audit_rx) = mpsc::unbounded_channel();
+        // The sandbox's audit channel: the filter's settled state
+        // (`sandbox_core::SeccompStatus`), and the filesystem access attempts
+        // of a running filter. Every entry goes to this helper's log.
+        let (audit_tx, audit_rx) = mpsc::unbounded_channel();
+        audit_drain = Some(tokio::spawn(log_audit_entries(audit_rx)));
 
         // TODO: Implement proper supervisor integration that uses _supervisor_server
         // to receive requests and send responses. For now, requests will timeout
@@ -289,7 +319,13 @@ async fn main() -> anyhow::Result<()> {
         };
 
         sandbox = sandbox.with_seccomp(seccomp_config);
-        info!("Seccomp dynamic filesystem access control enabled");
+        if args.allow_unfiltered {
+            sandbox = sandbox.allowing_unfiltered_seccomp();
+        }
+        info!(
+            allow_unfiltered = args.allow_unfiltered,
+            "Seccomp dynamic filesystem access control requested"
+        );
     }
 
     // Enable device management if requested
@@ -321,8 +357,29 @@ async fn main() -> anyhow::Result<()> {
 
     // Execute the process as PID 1 in the child and wait for completion;
     // cgroup cleanup runs on every path, including setup failures.
-    let execution = sandbox.exec_process().await;
+    let execution = sandbox.exec_process().await.map_err(|e| match e {
+        sandbox_core::error::Error::Seccomp(_) => anyhow::Error::new(e).context(
+            "refusing to start the sandbox: --seccomp requested a seccomp filter that is not in \
+             force (pass --allow-unfiltered to run the workload without it)",
+        ),
+        other => anyhow::Error::new(other),
+    });
     let cgroup_cleanup = sandbox.stop();
+    // The sandbox holds the sending ends of the audit channel: dropping it
+    // lets the drain log every remaining entry and finish. The wait is
+    // bounded, so a sender that outlives the sandbox cannot keep this helper
+    // from exiting.
+    drop(sandbox);
+    if let Some(drain) = audit_drain {
+        match tokio::time::timeout(AUDIT_DRAIN_TIMEOUT, drain).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => error!("Audit log task failed: {e}"),
+            Err(_) => warn!(
+                "The audit log was still open {AUDIT_DRAIN_TIMEOUT:?} after the sandbox ended; \
+                 not waiting for it"
+            ),
+        }
+    }
     match (execution, cgroup_cleanup) {
         (Ok(()), Ok(())) => {
             info!("Sandbox execution completed successfully");
@@ -337,6 +394,27 @@ async fn main() -> anyhow::Result<()> {
             execution?;
             cgroup_cleanup?;
             Ok(())
+        }
+    }
+}
+
+/// Log every audit entry of the sandbox (see `sandbox_proto::Message::Audit`)
+/// until the sandbox drops its end of the channel. The seccomp filter's
+/// settled state is one: event `seccomp_filter`, with the details `state`
+/// (`filtered`, `unfiltered` or `refused`) and `reason`.
+#[cfg(target_os = "linux")]
+async fn log_audit_entries(
+    mut audit_rx: tokio::sync::mpsc::UnboundedReceiver<sandbox_proto::Message>,
+) {
+    while let Some(message) = audit_rx.recv().await {
+        match message {
+            sandbox_proto::Message::Audit(entry) => info!(
+                event = %entry.event,
+                details = %entry.details,
+                timestamp = entry.timestamp,
+                "Sandbox audit"
+            ),
+            other => info!(message = ?other, "Sandbox audit"),
         }
     }
 }

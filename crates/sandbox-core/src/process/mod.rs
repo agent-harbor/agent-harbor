@@ -1798,6 +1798,38 @@ impl ProcessManager {
             ));
         }
 
+        // The policy's other protections are applied in the sandbox's own
+        // mount tree as well: the static seal (with the blacklist and the
+        // overlays only it applies), the hidden paths and the sealed IPC
+        // endpoint directories, each documented to abort the launch when it
+        // cannot be applied. Without a mount namespace there is no such tree:
+        // the setup skipped them (no PID namespace either) or would apply them
+        // to the host's own mount tree (a PID namespace's `/proc` setup), and
+        // the workload ran without them. Refuse instead, naming each one.
+        //
+        // The read-only system paths of the library's default policy are not
+        // refused here: a caller that turns the mount namespace off
+        // (`sbx-helper --no-mount-ns`) gets them without asking for them.
+        if let Some(fs) = self.filesystem_config.as_ref() {
+            if !self.namespace_config.as_ref().is_some_and(|c| c.mount_ns) {
+                let unapplied: Vec<&str> = [
+                    ("static_mode (the static seal)", fs.static_mode),
+                    ("hidden_paths", !fs.hidden_paths.is_empty()),
+                    ("ipc_endpoint_dirs", !fs.ipc_endpoint_dirs.is_empty()),
+                ]
+                .into_iter()
+                .filter_map(|(field, asked)| asked.then_some(field))
+                .collect();
+                if !unapplied.is_empty() {
+                    return Err(Error::Config(format!(
+                        "the filesystem policy's {} can only be applied in a mount namespace of \
+                         the sandbox's own; without one the workload would run without them",
+                        unapplied.join(", ")
+                    )));
+                }
+            }
+        }
+
         // A pinned bind replaces how one configured bind of a directory onto
         // itself is made; anything else is a caller error, refused rather
         // than ignored (which would mount the path unverified).
@@ -4874,6 +4906,90 @@ mod tests {
                     ..NamespaceConfig::default()
                 })
                 .with_filesystem_config(fs)
+                .prepare_launch()
+                .is_ok()
+        );
+    }
+
+    /// The static seal, the hidden paths and the sealed IPC endpoint
+    /// directories are applied in the sandbox's own mount tree too. Without a
+    /// mount namespace the setup used to skip them (no PID namespace) and run
+    /// the workload without them; the launch is now refused before forking,
+    /// naming what cannot be applied. A PID namespace without a mount
+    /// namespace is refused as well: its `/proc` setup would apply the policy
+    /// to the host's mount tree.
+    #[test]
+    fn filesystem_protections_need_a_mount_namespace() {
+        let endpoints = tempfile::tempdir().expect("an endpoint directory");
+        let unprotected = sandbox_fs::FilesystemConfig::default();
+        let protections = [
+            (
+                sandbox_fs::FilesystemConfig {
+                    static_mode: true,
+                    ..unprotected.clone()
+                },
+                "static_mode",
+            ),
+            (
+                sandbox_fs::FilesystemConfig {
+                    hidden_paths: vec!["/srv/secret-data-source".to_string()],
+                    ..unprotected.clone()
+                },
+                "hidden_paths",
+            ),
+            (
+                sandbox_fs::FilesystemConfig {
+                    ipc_endpoint_dirs: vec![endpoints.path().to_string_lossy().into_owned()],
+                    ..unprotected.clone()
+                },
+                "ipc_endpoint_dirs",
+            ),
+        ];
+        let without_a_mount_namespace = [
+            None,
+            Some(NamespaceConfig {
+                mount_ns: false,
+                pid_ns: false,
+                ..NamespaceConfig::default()
+            }),
+            Some(NamespaceConfig {
+                mount_ns: false,
+                ..NamespaceConfig::default()
+            }),
+        ];
+        for (fs, field) in &protections {
+            for namespaces in &without_a_mount_namespace {
+                let mut manager = ProcessManager::new().with_filesystem_config(fs.clone());
+                if let Some(namespaces) = namespaces {
+                    manager = manager.with_namespace_config(namespaces.clone());
+                }
+                let prepared = manager.prepare_launch();
+                assert!(
+                    matches!(&prepared, Err(Error::Config(m)) if m.contains(field) && m.contains("mount namespace")),
+                    "{field} without a mount namespace ({namespaces:?}) was not refused: {:?}",
+                    prepared.err()
+                );
+            }
+            // With a mount namespace the same policy passes validation.
+            let with_a_mount_namespace = ProcessManager::new()
+                .with_namespace_config(NamespaceConfig {
+                    user_ns: true,
+                    mount_ns: true,
+                    ..NamespaceConfig::default()
+                })
+                .with_filesystem_config(fs.clone())
+                .prepare_launch();
+            assert!(
+                with_a_mount_namespace.is_ok(),
+                "{field} with a mount namespace: {:?}",
+                with_a_mount_namespace.err()
+            );
+        }
+        // A policy that asks for none of them launches without a mount
+        // namespace as before.
+        assert!(
+            ProcessManager::new()
+                .with_filesystem_config(unprotected)
                 .prepare_launch()
                 .is_ok()
         );
