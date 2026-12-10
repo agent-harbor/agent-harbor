@@ -165,6 +165,14 @@ impl Mock {
         format!("{}/cai/oauth/authorize", self.base)
     }
 
+    /// The mock's second origin: the same server under the host name
+    /// `localhost`, which the browser treats as another origin than
+    /// `127.0.0.1` (the stand-in for the claude.com -> claude.ai hop).
+    fn second_origin(&self) -> String {
+        let port = url::Url::parse(&self.base).unwrap().port().unwrap();
+        format!("http://localhost:{port}")
+    }
+
     fn token_url(&self) -> String {
         format!("{}/v1/oauth/token", self.base)
     }
@@ -241,6 +249,26 @@ impl Env {
     /// `ah credentials mint --full-login` on decoy HOME/AH_HOME/profiles; stdin
     /// is null, so a flow that still needed an operator would fail.
     fn mint(&self, mock: &Mock, extra: &[&str]) -> Command {
+        self.mint_with_browser(mock, &chromium(), ACCOUNT, extra)
+    }
+
+    /// [`Self::mint`] into `account` with the browser executable `browser`.
+    /// The driver clicks Authorize (`AH_CLAUDE_CONSENT_BY=click`): the
+    /// simulated provider has no attestation.
+    fn mint_with_browser(
+        &self,
+        mock: &Mock,
+        browser: &Path,
+        account: &str,
+        extra: &[&str],
+    ) -> Command {
+        let mut cmd = self.mint_command(mock, browser, account, extra);
+        cmd.env("AH_CLAUDE_CONSENT_BY", "click").args(headless());
+        cmd
+    }
+
+    /// The mint command without an approver choice or `--headless`.
+    fn mint_command(&self, mock: &Mock, browser: &Path, account: &str, extra: &[&str]) -> Command {
         let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("ah"));
         cmd.env("HOME", self.decoy.path())
             .env("XDG_CONFIG_HOME", self.decoy.path().join(".config"))
@@ -263,10 +291,9 @@ impl Env {
                 "claude",
                 "--full-login",
             ])
-            .args(["--account", ACCOUNT, "--browser-profile", PROFILE])
+            .args(["--account", account, "--browser-profile", PROFILE])
             .arg("--browser-bin")
-            .arg(chromium())
-            .args(headless())
+            .arg(browser)
             .args(extra);
         cmd
     }
@@ -289,6 +316,32 @@ impl Env {
             .args(json.then_some("--json"))
             .args(["materialize", ACCOUNT, "--claude-config-dir"])
             .arg(dir);
+        cmd
+    }
+
+    /// `ah cloud --json <args>` on the same decoy environment, with the
+    /// cloud-session API at the mock (`AH_CLAUDE_CLOUD_BASE_URL`) and no
+    /// ambient Claude login.
+    fn cloud(&self, mock: &Mock, args: &[&str]) -> Command {
+        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("ah"));
+        cmd.env("HOME", self.decoy.path())
+            .env("XDG_CONFIG_HOME", self.decoy.path().join(".config"))
+            .env("XDG_DATA_HOME", self.decoy.path().join(".local/share"))
+            .env("XDG_STATE_HOME", self.decoy.path().join(".local/state"))
+            .env("AH_HOME", self.ah_home.path())
+            .env("AH_LOG_FILE", self.decoy.path().join("ah.log"))
+            .env("AH_CLAUDE_CLOUD_BASE_URL", &mock.base)
+            .env("AH_CLAUDE_OAUTH_AUTHORIZE_URL", mock.authorize_url())
+            .env("AH_CLAUDE_OAUTH_TOKEN_URL", mock.token_url())
+            .env("AH_CLAUDE_OAUTH_PROFILE_URL", mock.profile_url())
+            .env("AH_TEST_PROXY_OUTBOUND_LOOPBACK_ONLY", "1")
+            .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("AH_INSTANCE_NAME")
+            .env_remove("AH_USER_CONFIG_LOCATION")
+            .stdin(Stdio::null())
+            .args(["cloud", "--json"])
+            .args(args);
         cmd
     }
 
@@ -660,6 +713,499 @@ async fn full_login_mint_fails_closed_without_storing_anything() {
     }
 }
 
+/// CLD-M6: claude.ai's Authorize requires an hCaptcha attestation that
+/// automation does not get (seen live on 2026-12-10), so by default the mint
+/// hands the recognised consent page to a person and waits for their click,
+/// never clicking itself. The test plays the person: once the page is shown
+/// and the driver has had time to click (it must not), it approves the shown
+/// page through the simulated provider and follows the redirect to the
+/// callback, as the browser would. `--headless` is refused with a person
+/// before any browser starts; this test's window is made invisible through
+/// the browser's own flags instead (`AH_MINT_BROWSER_ARGS`), since no person
+/// looks at it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::parallel(env)]
+async fn full_login_consent_is_handed_to_a_person() {
+    let mock = Mock::start(ClaudeOauthScript {
+        signed_in: Some(alice()),
+        ..ClaudeOauthScript::default()
+    })
+    .await;
+    let env = Env::new();
+
+    let mut refused = env.mint_command(&mock, &chromium(), ACCOUNT, &["--headless"]);
+    refused.env("AH_CLAUDE_CONSENT_BY", "person");
+    let output = run(refused).await;
+    let text = all_output(&output);
+    assert!(!output.status.success(), "{text}");
+    assert!(
+        text.contains("cannot be combined with --consent-by person"),
+        "{text}"
+    );
+    assert_eq!(mock.state.claude_oauth_report().consent_pages, 0);
+
+    let mut cmd = env.mint_command(
+        &mock,
+        &chromium(),
+        ACCOUNT,
+        &["--consent-wait-minutes", "2"],
+    );
+    cmd.env("AH_CLAUDE_CONSENT_BY", "person");
+    if std::env::var_os("AH_TEST_HEADED").is_none() {
+        cmd.env(
+            "AH_MINT_BROWSER_ARGS",
+            format!("{BROWSER_ARGS} --headless=new"),
+        );
+    }
+    let mint = tokio::spawn(run(cmd));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while mock.state.claude_oauth_report().consent_pages == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the consent page was never shown"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    // The driver had every chance to click; it must leave the click to the
+    // person.
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    assert_eq!(
+        mock.state.claude_oauth_report().codes_issued,
+        0,
+        "the driver clicked"
+    );
+    let callback = mock
+        .state
+        .approve_claude_oauth_shown_consent()
+        .expect("the shown consent page is approved");
+    let answer = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+        .get(&callback)
+        .send()
+        .await
+        .expect("the callback answers");
+    assert!(answer.status().is_success(), "{}", answer.status());
+
+    let output = mint.await.unwrap();
+    let text = all_output(&output);
+    assert!(output.status.success(), "mint failed: {text}");
+    assert!(
+        text.contains("ACTION NEEDED") && text.contains("click Authorize"),
+        "the person is told what to do: {text}"
+    );
+    assert!(
+        text.contains(PROFILE),
+        "the window is named by its profile: {text}"
+    );
+    let report = mock.state.claude_oauth_report();
+    assert_eq!(report.codes_issued, 1, "{report:?}");
+    assert_eq!(report.code_exchanges, 1, "{report:?}");
+    assert!(env.key_file().exists(), "the login is held");
+    assert!(!text.contains("sk-ant-"), "a token leaked: {text}");
+}
+
+/// CLD-M6: live, an imported claude.ai session always lands on
+/// `/login?reauth=1` after the authorize hop. With a person approving
+/// (`--consent-by person`), the mint hands that sign-in page to the person
+/// in the same window too, and waits for the window to reach consent instead
+/// of stopping at `reauth-required`; then it hands over the consent. The test
+/// plays the person twice: it "signs in" (the simulated provider stops asking
+/// for a reauth, and its login page returns to `returnTo` as claude.ai does),
+/// then approves the shown consent. The driver clicks neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::parallel(env)]
+async fn full_login_sign_in_is_handed_to_a_person() {
+    let mock = Mock::start(ClaudeOauthScript::default()).await;
+    let script = |reauth| ClaudeOauthScript {
+        signed_in: Some(alice()),
+        redirect_to_origin: Some(mock.second_origin()),
+        reauth,
+        ..ClaudeOauthScript::default()
+    };
+    mock.state.set_claude_oauth_script(script(true));
+    let env = Env::new();
+    let mut cmd = env.mint_command(
+        &mock,
+        &chromium(),
+        ACCOUNT,
+        &["--consent-wait-minutes", "2"],
+    );
+    cmd.env("AH_CLAUDE_CONSENT_BY", "person")
+        .env("AH_CLAUDE_AI_ORIGIN", mock.second_origin());
+    if std::env::var_os("AH_TEST_HEADED").is_none() {
+        cmd.env(
+            "AH_MINT_BROWSER_ARGS",
+            format!("{BROWSER_ARGS} --headless=new"),
+        );
+    }
+    let mint = tokio::spawn(run(cmd));
+
+    let wait_for = |what: &'static str, done: Box<dyn Fn() -> bool + Send>| async move {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "never: {what}");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    let state = mock.state.clone();
+    wait_for(
+        "the reauth page",
+        Box::new(move || state.claude_oauth_report().reauth_pages >= 1),
+    )
+    .await;
+    // The mint waits on the sign-in page rather than ending.
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    assert!(!mint.is_finished(), "the mint stopped at the sign-in page");
+    assert_eq!(mock.state.claude_oauth_report().consent_pages, 0);
+
+    // The person signs in; the window returns to the consent page.
+    mock.state.set_claude_oauth_script(script(false));
+    let state = mock.state.clone();
+    wait_for(
+        "the consent page after the sign-in",
+        Box::new(move || state.claude_oauth_report().consent_pages >= 1),
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert_eq!(
+        mock.state.claude_oauth_report().codes_issued,
+        0,
+        "the driver clicked"
+    );
+    let callback = mock
+        .state
+        .approve_claude_oauth_shown_consent()
+        .expect("the shown consent page is approved");
+    let answer = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+        .get(&callback)
+        .send()
+        .await
+        .expect("the callback answers");
+    assert!(answer.status().is_success(), "{}", answer.status());
+
+    let output = mint.await.unwrap();
+    let text = all_output(&output);
+    assert!(output.status.success(), "mint failed: {text}");
+    assert!(text.contains("sign in as the account you mean"), "{text}");
+    assert!(text.contains("click Authorize"), "{text}");
+    assert!(
+        !text.contains("reauth=1") && !text.contains("returnTo"),
+        "{text}"
+    );
+    assert_eq!(mock.state.claude_oauth_report().code_exchanges, 1);
+    assert!(env.key_file().exists(), "the login is held");
+}
+
+/// CLD-M6: `claude.com/cai/oauth/authorize` answers `307` to
+/// `claude.ai/oauth/authorize` (measured 2026-12-10), so the consent page is
+/// served from the second origin Claude Code 2.1.322 names
+/// (`CLAUDE_AI_ORIGIN`). The real browser follows the mock's real cross-origin
+/// `307` (127.0.0.1 -> localhost), and the mint recognises and approves the
+/// consent page there.
+///
+/// Negative control: the same hop without the second origin configured is
+/// the live failure of 0.6.22 ("the page moved to ... [not-signed-in]") and
+/// stores nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::parallel(env)]
+async fn consent_follows_the_claude_com_redirect_to_claude_ai() {
+    let mock = Mock::start(ClaudeOauthScript {
+        signed_in: Some(alice()),
+        ..ClaudeOauthScript::default()
+    })
+    .await;
+    let mut script = ClaudeOauthScript {
+        signed_in: Some(alice()),
+        ..ClaudeOauthScript::default()
+    };
+    script.redirect_to_origin = Some(mock.second_origin());
+    mock.state.set_claude_oauth_script(script);
+    let env = Env::new();
+
+    // Without the second origin, the hop is refused as before the fix.
+    let mut refused = env.mint(&mock, &[]);
+    refused.env_remove("AH_CLAUDE_AI_ORIGIN");
+    let output = run(refused).await;
+    let text = all_output(&output);
+    assert!(!output.status.success(), "{text}");
+    assert!(
+        text.contains("[not-signed-in]") && text.contains(&mock.second_origin()),
+        "{text}"
+    );
+    assert!(!env.key_file().exists(), "nothing may be stored");
+    let report = mock.state.claude_oauth_report();
+    assert_eq!(report.origin_redirects, 1, "{report:?}");
+    assert_eq!(report.codes_issued, 0, "{report:?}");
+
+    let mut cmd = env.mint(&mock, &[]);
+    cmd.env("AH_CLAUDE_AI_ORIGIN", mock.second_origin());
+    let output = run(cmd).await;
+    let text = all_output(&output);
+    assert!(output.status.success(), "mint failed: {text}");
+    let report = mock.state.claude_oauth_report();
+    assert_eq!(report.origin_redirects, 2, "{report:?}");
+    assert_eq!(report.consent_pages, 2, "{report:?}");
+    assert_eq!(report.codes_issued, 1, "{report:?}");
+    assert_eq!(report.code_exchanges, 1, "{report:?}");
+    assert_eq!(report.invalid_authorize_requests, 0, "{report:?}");
+    let minted = env.stored();
+    assert_eq!(
+        report.refresh_tokens_issued_sha256,
+        vec![sha256_hex(&oauth_str(&minted, "refreshToken"))]
+    );
+    assert!(!text.contains("sk-ant-"), "a token leaked: {text}");
+}
+
+/// CLD-M6: after the hop, claude.ai may send the browser to its sign-in page
+/// (`/login?reauth=1&from=logout&returnTo=/oauth/authorize...`, seen live on
+/// 2026-12-10), even when the mock's browser is signed in. That page offers
+/// "Continue with email" among other routes, but it is never the consent
+/// page: the mint stops with `reauth-required` (the re-login forces the
+/// email sign-in), issues no code and stores nothing, and the detail carries
+/// no part of the page's query (it holds the PKCE state).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::parallel(env)]
+async fn claude_ai_login_page_after_redirect_is_not_signed_in() {
+    let mock = Mock::start(ClaudeOauthScript::default()).await;
+    mock.state.set_claude_oauth_script(ClaudeOauthScript {
+        signed_in: Some(alice()),
+        redirect_to_origin: Some(mock.second_origin()),
+        reauth: true,
+        ..ClaudeOauthScript::default()
+    });
+    let env = Env::new();
+    let mut cmd = env.mint(&mock, &[]);
+    cmd.env("AH_CLAUDE_AI_ORIGIN", mock.second_origin());
+    let output = run(cmd).await;
+    let text = all_output(&output);
+    assert!(!output.status.success(), "the mint must fail: {text}");
+    assert!(text.contains("[reauth-required]"), "{text}");
+    assert!(text.contains("ah credentials relogin"), "{text}");
+    assert!(
+        !text.contains("reauth=1") && !text.contains("returnTo") && !text.contains("state="),
+        "the page's query leaked: {text}"
+    );
+    let report = mock.state.claude_oauth_report();
+    assert_eq!(report.origin_redirects, 1, "{report:?}");
+    assert_eq!(report.reauth_pages, 1, "{report:?}");
+    assert_eq!(report.consent_pages, 0, "{report:?}");
+    assert_eq!(report.codes_issued, 0, "{report:?}");
+    assert!(!env.key_file().exists(), "nothing may be stored");
+}
+
+/// CLD-M6 (decision D1): every hub Claude account holds a setup token, and a
+/// full login is never minted over one. The mint refuses such a target
+/// before any browser starts, and names the remedy: the parallel label
+/// `<label>-cloud` linked by `cloud.accounts.<label>-cloud.limits-account`.
+/// The "browser" is a script that records each start, so a start would show.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::parallel(env)]
+async fn setup_token_target_refused_before_the_browser() {
+    let mock = Mock::start(ClaudeOauthScript {
+        signed_in: Some(alice()),
+        ..ClaudeOauthScript::default()
+    })
+    .await;
+    let env = Env::new();
+    let config = env.config();
+    let mut registry = ah_credentials::storage::load_registry(&config).await.unwrap();
+    let mut hub = ah_credentials::Account::new(ACCOUNT.to_string(), AgentSoftware::Claude);
+    hub.credential_kind = Some(ah_credentials::CredentialKind::LongLivedIssuedToken);
+    registry.accounts.push(hub);
+    ah_credentials::storage::save_registry(&config, &registry).await.unwrap();
+
+    let marker = env.decoy.path().join("browser-started");
+    let browser = env.decoy.path().join("recording-browser.sh");
+    std::fs::write(
+        &browser,
+        format!(
+            "#!/bin/sh\necho started >> '{}'\nexit 1\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let output = run(env.mint_with_browser(&mock, &browser, ACCOUNT, &[])).await;
+    let text = all_output(&output);
+    assert!(!output.status.success(), "the mint must fail: {text}");
+    assert!(text.contains("[setup-token-account]"), "{text}");
+    assert!(
+        text.contains(&format!("--account {ACCOUNT}-cloud"))
+            && text.contains(&format!(
+                "cloud.accounts.{ACCOUNT}-cloud.limits-account = \"claude:{ACCOUNT}\""
+            )),
+        "the remedy is named: {text}"
+    );
+    assert!(!marker.exists(), "no browser process may start");
+    let report = mock.state.claude_oauth_report();
+    assert_eq!(report.consent_pages + report.sign_in_pages, 0, "{report:?}");
+    // The setup-token account is untouched.
+    let registry = ah_credentials::storage::load_registry(&config).await.unwrap();
+    let hub = registry
+        .find_account_by_name_and_agent(ACCOUNT, &AgentSoftware::Claude)
+        .unwrap();
+    assert_eq!(
+        hub.credential_kind,
+        Some(ah_credentials::CredentialKind::LongLivedIssuedToken)
+    );
+    assert!(hub.holder.is_none());
+
+    // Positive control: the same recording browser, minting into the
+    // parallel label, is started (so the assertion above can see a start).
+    let cloud_label = format!("{ACCOUNT}-cloud");
+    let output = run(env.mint_with_browser(&mock, &browser, &cloud_label, &[])).await;
+    assert!(!output.status.success());
+    assert!(
+        marker.exists(),
+        "the recording browser records a start: {}",
+        all_output(&output)
+    );
+}
+
+/// CLD-M6 (CLD-M3's open deliverable): `ah cloud preflight` materializes the
+/// account's held full login into the account's own config dir before its
+/// checks, under the held-login lock, refreshing an access token that expires
+/// within the launch margin, and seeds the account's identity in
+/// `.claude.json` from the profile endpoint. The `login` check then passes
+/// with the materialized login (the mock's session list answers it), and the
+/// preflight goes on to the `github` check, which the mock does not serve.
+///
+/// A watch pass (`ah cloud watch --once --account <label>`) materializes it
+/// the same way before it reads the session list.
+///
+/// Negative control: before the mint, the same preflight finds no login in
+/// the dir and fails `login`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::parallel(env)]
+async fn account_logins_materialize_the_held_login() {
+    // Access tokens live 10 minutes: inside the 30-minute launch margin, so
+    // the preflight's materialization must refresh first.
+    let mock = Mock::start(ClaudeOauthScript {
+        signed_in: Some(alice()),
+        access_ttl_secs: 600,
+        ..ClaudeOauthScript::default()
+    })
+    .await;
+    let env = Env::new();
+    let dir = env.decoy.path().join("cloud-accounts").join(ACCOUNT);
+    std::fs::write(
+        env.ah_home.path().join("config.toml"),
+        format!(
+            "[cloud.accounts.{ACCOUNT}]\nclaude-config-dir = \"{}\"\n",
+            dir.display()
+        ),
+    )
+    .unwrap();
+    let preflight = [
+        "preflight",
+        "--account",
+        ACCOUNT,
+        "--repos",
+        "https://github.com/example-org/demo-repo",
+    ];
+
+    let output = run(env.cloud(&mock, &preflight)).await;
+    let text = all_output(&output);
+    let answer: Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("a JSON answer: {text}"));
+    assert_eq!(answer["accounts"][0]["failed_check"], "login", "{text}");
+
+    let output = run(env.mint(&mock, &[])).await;
+    assert!(
+        output.status.success(),
+        "mint failed: {}",
+        all_output(&output)
+    );
+    let minted = env.stored();
+    let before = mock.state.claude_oauth_report();
+
+    let output = run(env.cloud(&mock, &preflight)).await;
+    let text = all_output(&output);
+    assert_eq!(output.status.code(), Some(12), "{text}");
+    let answer: Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("a JSON answer: {text}"));
+    let account = &answer["accounts"][0];
+    assert_eq!(account["checks"][0]["name"], "login", "{text}");
+    assert_eq!(account["checks"][0]["status"], "passed", "{text}");
+    assert_eq!(account["failed_check"], "github", "{text}");
+
+    // Materialized under the held lock: refreshed once, the held copy
+    // rotated, the dir holding the new access token and the placeholder.
+    let report = mock.state.claude_oauth_report();
+    assert_eq!(report.refreshes, before.refreshes + 1, "{report:?}");
+    assert_eq!(
+        report.sessions.get(&200).copied().unwrap_or(0),
+        1,
+        "{report:?}"
+    );
+    let held = env.stored();
+    assert_ne!(
+        oauth_str(&held, "refreshToken"),
+        oauth_str(&minted, "refreshToken")
+    );
+    let written: Value =
+        serde_json::from_slice(&std::fs::read(dir.join(".credentials.json")).unwrap()).unwrap();
+    assert_eq!(
+        oauth_str(&written, "refreshToken"),
+        REFRESH_TOKEN_PLACEHOLDER
+    );
+    assert_eq!(
+        oauth_str(&written, "accessToken"),
+        oauth_str(&held, "accessToken")
+    );
+    let state: Value =
+        serde_json::from_slice(&std::fs::read(dir.join(".claude.json")).unwrap()).unwrap();
+    assert_eq!(
+        state["oauthAccount"]["organizationUuid"],
+        alice().organization_uuid
+    );
+    assert_eq!(state["oauthAccount"]["accountUuid"], alice().account_uuid);
+    assert_eq!(state["hasCompletedOnboarding"], true);
+    for token in [
+        oauth_str(&held, "refreshToken"),
+        oauth_str(&held, "accessToken"),
+    ] {
+        assert!(!text.contains(&token), "a token leaked: {text}");
+    }
+
+    // A watch pass over the held login (`--account`, no config dir)
+    // materializes it again first: the access token is inside the margin
+    // again, so it is refreshed once more, and the pass lists sessions with
+    // the new token.
+    let output = run(env.cloud(&mock, &["watch", "--once", "--account", ACCOUNT])).await;
+    let text = all_output(&output);
+    assert!(output.status.success(), "watch failed: {text}");
+    let report = mock.state.claude_oauth_report();
+    assert_eq!(report.refreshes, before.refreshes + 2, "{report:?}");
+    assert_eq!(
+        report.sessions.get(&200).copied().unwrap_or(0),
+        2,
+        "{report:?}"
+    );
+    let again = env.stored();
+    let written: Value =
+        serde_json::from_slice(&std::fs::read(dir.join(".credentials.json")).unwrap()).unwrap();
+    assert_eq!(
+        oauth_str(&written, "accessToken"),
+        oauth_str(&again, "accessToken")
+    );
+    assert_ne!(
+        oauth_str(&again, "accessToken"),
+        oauth_str(&held, "accessToken")
+    );
+}
+
 /// The sign-in mails the mock "sends", taken as the account's login channel
 /// would deliver them (see the module header: the real channels are covered
 /// by `claude_email_login_m23.rs`).
@@ -833,6 +1379,8 @@ async fn expired_session_relogs_through_email_channel() {
     let cdp = CdpMintSettings {
         browser_bin: Some(chromium().display().to_string()),
         headless: std::env::var_os("AH_TEST_HEADED").is_none(),
+        // The simulated provider has no attestation: the driver clicks.
+        consent_by: ah_cli::credentials::cdp_consent::ConsentBy::Click,
         ..CdpMintSettings::default()
     };
     let mut driver = ProfileReloginDriver::with_sign_in(PROFILE.into(), cdp, Box::new(sign_in));

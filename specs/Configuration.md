@@ -1983,9 +1983,11 @@ min-spacing = "20s"
 max-in-flight = 1
 max-load = 16.0
 launch-timeout = "3m"
+provision-wait = "60s"
 clones-dir = "~/.local/state/agent-harbor/cloud-clones"
 headroom-floor = 0.05
 session-share = 0.003
+environment = "ah-cloud"
 
 [cloud.accounts.zk-example-com]   # one account the launcher may use (CLD-M3)
 claude-config-dir = "~/.local/state/agent-harbor/cloud-accounts/zk-example-com"
@@ -2050,6 +2052,9 @@ repository may be allowed to run.
   the one-minute load average above which a launch is refused.
 - `cloud.launch.launch-timeout`: a duration (default `3m`): the bound of one
   `claude --cloud` run.
+- `cloud.launch.provision-wait`: a duration (default `60s`): how long a
+  launch follows its new session until the sandbox is provisioned or refused
+  (`capacity_refused` at the organization's container limit).
 - `cloud.launch.clones-dir`: a directory (default
   `<state dir>/cloud-clones`; a leading `~/` is the home
   directory) holding one shared clone per repository.
@@ -2057,12 +2062,18 @@ repository may be allowed to run.
   from 0 to 1 (defaults `0.05` and `0.003`): the headroom a usage window
   keeps, and the share of the weekly window one session is expected to use
   before the launcher calibrates it per account.
+- `cloud.launch.environment`: the cloud environment a launched session runs
+  in: an environment id (`env_…`) or the name of exactly one of the
+  account's environments (`ah-cloud`), resolved per account through its
+  environment list. Unset: Claude Code's own choice, the account's first
+  `anthropic_cloud` environment (its `Default`).
 - `cloud.accounts.<label>`: one account the launcher may use, by label
   (lower-case letters, digits, `.`, `_`, `-`): `claude-config-dir` (its own
   Claude config dir; default `<state dir>/cloud-accounts/<label>`,
   never `~/.claude`), `limits-account` (its `ah account-limits` id,
   `claude:<name>`, a second source of usage readings), and `headroom-floor`
-  and `session-share` overriding the `[cloud.launch]` values for it. See
+  `session-share` and `environment` overriding the `[cloud.launch]` values
+  for it. See
   [Claude-Code-Web.md § Design: preflight, launcher and depletion policy](3rd-Party-Agents/Claude-Code-Web.md#design-preflight-launcher-and-depletion-policy-cld-m3).
 
 ### `[bundles.<name>]` Sections
