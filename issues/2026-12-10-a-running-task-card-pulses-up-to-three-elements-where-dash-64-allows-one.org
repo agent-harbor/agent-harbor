@@ -1,0 +1,31 @@
+#+TITLE: A running task card pulses up to three elements where DASH-64 allows one
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/shared/src/components/task-feed/session/TaskCard.tsx= (=CardStatusGlyph= use, =ResearchPanel=, =MilestoneTimeline=)
+  :spec: =specs/Design-System/WebUI/dashboard.md= DASH-64
+  :severity: low -- motion budget exceeded on hero/expanded cards
+  :END:
+
+* Observed
+
+  The status glyph pulses while running (webui/shared/src/components/task-feed/session/TaskCard.tsx:355@0abed1535a), every active research thread's dot has =animate-pulse= (webui/shared/src/components/task-feed/session/TaskCard.tsx:179@0abed1535a), and the in-progress milestone's dot too (webui/shared/src/components/task-feed/session/TaskCard.tsx:275@0abed1535a); several can be on one card.
+
+* Expected
+
+  specs/Design-System/WebUI/dashboard.md:386-389@0abed1535a (DASH-64): "at most one pulsing element per card".
+
+* Evidence
+
+  Reads named above. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  Storybook =task-feed-taskcard--hero-research=: count =.animate-pulse= inside the card ≤ 1.
+
+* Related
+
+  PLB-AREQ9.

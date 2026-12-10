@@ -1,0 +1,34 @@
+#+TITLE: The sign-in throttle countdown digits are not tabular, so the line jitters each second
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/shared/src/components/sign-in/PasswordSignInView.tsx= (message region), =webui/app/src/lib/password-sign-in.ts= (=throttledMessage=)
+  :spec: =specs/Design-System/WebUI/auth.md= AUTH-13, § 2.2 Password sign-in
+  :severity: low -- cosmetic, but stated in a numbered requirement
+  :END:
+
+* Observed
+
+  The countdown text "Too many attempts. Try again in N s." (webui/app/src/lib/password-sign-in.ts:128-131@0abed1535a)
+  is rendered through =InlineCodeText= inside =SignInMessage= (PasswordSignInView.tsx:150-158), whose classes are
+  =text-sm leading-5 text-text-primary= (SignInParts.tsx:110). Nothing applies =tabular-nums= and app.css sets no
+  global =font-variant-numeric=; Manrope's default digits are proportional.
+
+* Expected
+
+  specs/Design-System/WebUI/auth.md:96-99@0abed1535a (AUTH-13): "the countdown digits are tabular so the line does not jitter".
+
+* Evidence
+
+  =grep -rn "tabular" webui/shared/src/components/sign-in webui/app/src/pages/sign-in webui/app/src/lib/countdown.ts= and =grep -n "font-variant-numeric\|font-feature" webui/app/src/app.css= find nothing. Inferred from code reading.
+
+* Reproduction / test idea
+
+  Story =pages-sign-in--password-throttled=: assert the message (or a span around N) has computed =font-variant-numeric: tabular-nums=.
+
+* Related
+
+  baseline-review.md states-auth item 12 (duration format).

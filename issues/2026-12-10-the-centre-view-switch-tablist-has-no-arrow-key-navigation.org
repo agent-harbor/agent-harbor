@@ -1,0 +1,41 @@
+#+TITLE: The centre view switch is a tablist without ←/→ navigation, and its tooltips differ from CARD-6's
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/pages/task-details/SessionViewSwitch.tsx= (=SessionViewSwitch=), =webui/app/src/pages/task-details/LlmTrafficTab.tsx= (=LlmTrafficTab=)
+  :spec: =specs/Design-System/WebUI/instruction-card.md= CARD-6, § 2.2 The view switch
+  :severity: medium -- the ARIA tablist role promises arrow keys that do nothing; each segment is a separate Tab stop
+  :END:
+
+* Observed
+
+  =SessionViewSwitch= renders =role="tablist"= with three =role="tab"= buttons and no
+  =onKeyDown= (webui/app/src/pages/task-details/SessionViewSwitch.tsx:56-111@0abed1535a); every tab is a plain button in the Tab order (no roving
+  =tabindex=). The tooltips read "GUI: the conversation and the agent's activity, rendered"
+  (webui/app/src/pages/task-details/SessionViewSwitch.tsx:82), "TUI: the agent's own terminal interface" (webui/app/src/pages/task-details/SessionViewSwitch.tsx:94) and, for LLM,
+  "The session's LLM requests and responses" (LlmTrafficTab.tsx:57@0abed1535a). The disabled LLM
+  segment is a =role="link"= span inside the tablist (LlmTrafficTab.tsx:68-70@0abed1535a).
+
+* Expected
+
+  specs/Design-System/WebUI/instruction-card.md:139-142@0abed1535a (CARD-6): "It is a real tablist: ←/→ move, the selected one has
+  `aria-selected`, each has a tooltip naming the view ("GUI: the conversation and the
+  agent's activity", "TUI: the agent's own terminal", "LLM: the session's LLM traffic")."
+
+* Evidence
+
+  =grep -n "Arrow\|onKeyDown" webui/app/src/pages/task-details/SessionViewSwitch.tsx= finds nothing; LlmTrafficTab's keydown handles only
+  Enter/Space/Escape on the disabled span. Inferred from code reading.
+
+* Reproduction / test idea
+
+  Vitest: focus =center-view-tab-activity=, press ArrowRight, expect focus (and the view)
+  on =center-view-tab-terminal=; ArrowRight again to LLM; assert only the selected tab has
+  =tabindex=0=.
+
+* Related
+
+  WAI-ARIA tabs pattern; the embedded session view uses the same component (TDP-AREQ26).

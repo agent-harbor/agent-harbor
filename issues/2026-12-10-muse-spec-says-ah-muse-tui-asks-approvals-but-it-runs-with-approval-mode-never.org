@@ -1,0 +1,68 @@
+#+TITLE: Muse.md says `ah muse` runs the TUI with `--approval-mode on-request`; CLI/direct-launchers.md and the code run it with `--approval-mode never`
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (spec-vs-implementation audit ah-3p-b, code reading)
+  :area: =crates/ah-agents/src/muse.rs= (=MuseAgent::apply_session_flags=, =MuseAgent::ah_owns_containment=); =crates/ah-cli/src/agent/start.rs= (=config.unrestricted(true)=)
+  :spec: =specs/3rd-Party-Agents/Muse.md= § Task start-up commands (Examples, item 1); § Known issues and quirks -- vs =specs/CLI/direct-launchers.md= § Permission posture
+  :severity: low -- the code follows direct-launchers.md; Muse.md tells a reader Muse's approval gate is active in `ah muse`
+  :classification: CONTRADICTS
+  :END:
+
+* Observed
+  =MuseAgent::apply_session_flags= (crates/ah-agents/src/muse.rs:556-566@0abed1535a)
+  adds =--approval-mode never= to the TUI whenever
+  =ah_owns_containment(config)= is true, and =--disable-sandbox= via
+  =disables_own_sandbox=:
+  : if headless || Self::ah_owns_containment(config) {
+  :     cmd.arg("--approval-mode").arg("never");
+  =ah_owns_containment= is just =config.unrestricted= (muse.rs:484-486), and
+  =ah agent start= sets it unconditionally
+  (crates/ah-cli/src/agent/start.rs:15085-15088@0abed1535a):
+  : // TODO: Remove this once sandbox is properly integrated
+  : //if self.sandboxed() {
+  : config = config.unrestricted(true);
+  The adapter's own test pins this argv for the TUI
+  (=test_muse_prepare_launch_modes=, muse.rs:1510-1523: =--trust-workspace=,
+  =--approval-judge off=, =--disable-sandbox=, =--approval-mode never=, …).
+  Only a launch built with =unrestricted(false)= (no CLI path does that)
+  keeps Muse's on-request approvals.
+
+* Expected
+  specs/3rd-Party-Agents/Muse.md:114-115@0abed1535a:
+  : # 1. Interactive TUI with an initial prompt (what `ah muse` wraps in a PTY)
+  : muse --approval-mode on-request --approval-judge off "Summarise README.md"
+  and Muse.md:655-658: "Agent Harbor's `exec` launches pass
+  `--approval-mode never`, and approvals belong to the MSP host (M6)" —
+  scoping =never= to =exec=. Muse.md:107 notes "Approval **and** sandbox are
+  on by default" upstream; nothing in the spec says `ah muse` turns the TUI's
+  approval gate off. Either the spec example and Known-issues text must say
+  that the TUI also runs =--approval-mode never= under Agent Harbor's
+  (always-on) unrestricted posture, or the TUI must keep =on-request=.
+
+  The other side: specs/CLI/direct-launchers.md:401 (§ Permission posture)
+  lists the flags Agent Harbor passes to every local agent CLI:
+  : | `ah muse`         | `--approval-mode never --disable-sandbox`  |
+  The code follows direct-launchers.md, so the stale side is Muse.md's
+  example 1 and its Known-issues text, which scopes =never= to =exec= only.
+  (Coordinator note: reclassified from DIFFERS to CONTRADICTS after
+  reading direct-launchers.md.)
+
+* Evidence
+  Inferred from code reading, not executed.
+  - =rg -n 'ah_owns_containment|approval-mode' crates/ah-agents/src/muse.rs=
+  - =rg -n 'config.unrestricted\(true\)' -B3 crates/ah-cli/src/agent/start.rs=
+  - =rg -n 'on-request' specs/3rd-Party-Agents/Muse.md=
+
+* Reproduction / test idea
+  Existing =test_muse_prepare_launch_modes= (crates/ah-agents/src/muse.rs)
+  already shows the TUI argv with =--approval-mode never=. A spec-conformance
+  check in =crates/ah-cli/src/agent/start_tests.rs= that builds the
+  =AgentLaunchConfig= for =ah muse "prompt"= and asserts the TUI argv
+  matches Muse.md's example 1 would fail today.
+
+* Related
+  - issues/2026-12-04-muse-launches-always-pass-trust-workspace-and-what-it-admits-from-the-repository-is-unmeasured-security.org (sibling: unconditional =--trust-workspace=)
+  - milestones/Muse-Build-Integration.milestones.org M6 (approvals via MSP)

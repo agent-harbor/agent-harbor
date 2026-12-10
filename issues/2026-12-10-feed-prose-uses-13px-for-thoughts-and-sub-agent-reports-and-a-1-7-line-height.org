@@ -1,0 +1,38 @@
+#+TITLE: Feed text sizes break FEED-66: thoughts and sub-agent reports at 13 px, a 1.7 prose line height under Relaxed, and a 10 px check in question checkboxes
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/shared/src/components/activity-feed/activity-feed.css= (=.af-prose--sub=, =.af-prose--thought=, =.af-feed[data-spacing='relaxed']=), =webui/shared/src/components/task-details/cards/AgentQuestionCard.tsx=
+  :spec: =specs/Design-System/WebUI/activity-feed.md= FEED-66, § 4 Typography
+  :severity: low -- small type deviations from a numbered rule
+  :END:
+
+* Observed
+
+  =activity-feed.css:488-498@0abed1535a=: =.af-prose--sub= and
+  =.af-prose--thought .ah-markdown= are =font-size: 13px !important=.
+  =activity-feed.css:133-134@0abed1535a=: =.af-feed[data-spacing='relaxed'] { --af-line-height: 1.7; }=.
+  =AgentQuestionCard.tsx:598@0abed1535a=: =<span class="text-question-fg text-[10px]">✓</span>=.
+
+* Expected
+
+  =activity-feed.md:554-564@0abed1535a= (FEED-66): "message prose: 14 px (15 px
+  allowed), line height 1.5–1.6; … No text in the feed is below 11 px."
+  FEED-63 counts "reports" with messages and thoughts as prose.
+
+* Evidence
+
+  Inferred from the CSS/class values above.
+
+* Reproduction / test idea
+
+  vitest over computed styles: every =.af-prose .ah-markdown= is 14–15 px with
+  line-height 1.5–1.6 in every spacing; no element in =[data-activity-feed]=
+  has a computed font-size < 11 px.
+
+* Related
+
+  FST-B-52 (spacing knob) in activity-feed-gui.md.

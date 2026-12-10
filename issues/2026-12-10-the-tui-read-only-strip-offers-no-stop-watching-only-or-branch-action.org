@@ -1,0 +1,34 @@
+#+TITLE: The TUI read-only strip gives the reason in words but no action (Stop watching only, Branch)
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/components/task-details/TerminalPanel.tsx= (strip rendering)
+  :spec: =specs/Design-System/WebUI/center-views.md= VIEW-8, § 2.1 TUI view
+  :severity: low -- the action exists elsewhere (the bottom row's switch) for watch only; none for Branch
+  :END:
+
+* Observed
+
+  The strip renders an icon and =current().text= only (webui/app/src/components/task-details/TerminalPanel.tsx:1307-1333@0abed1535a); no button.
+
+* Expected
+
+  specs/Design-System/WebUI/center-views.md:132-138@0abed1535a (VIEW-8): "...each show **one** quiet strip at the top of the pane (≤ 28
+  px) with the reason in words ... and, where it applies, the action (Stop watching only,
+  Branch)."
+
+* Evidence
+
+  Code reading.
+
+* Reproduction / test idea
+
+  Story =pages-taskdetails--tui-watch-only=: the strip holds a "Stop watching only" button
+  that turns the mode off; =--tui-ended-recording= holds Branch.
+
+* Related
+
+  —

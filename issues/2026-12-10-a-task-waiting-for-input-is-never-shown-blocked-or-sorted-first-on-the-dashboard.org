@@ -1,0 +1,33 @@
+#+TITLE: A task waiting for input is never shown blocked or sorted first on the dashboard
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/components/task-feed/task/TaskFeedTasksSection.tsx= (=taskCardProps=, =sortedTasks=)
+  :spec: =specs/Design-System/WebUI/dashboard.md= DASH-17, § 2.3 Task card; § 1 workflow 2
+  :severity: medium -- the dashboard's main "act on the one that needs me" cue cannot appear for tasks
+  :END:
+
+* Observed
+
+  =taskCardProps= hard-codes =inputState: 'normal'= (webui/app/src/components/task-feed/task/TaskFeedTasksSection.tsx:165@0abed1535a), so =TaskCard='s "Needs input"
+  banner (webui/shared/src/components/task-feed/session/TaskCard.tsx:432-434@0abed1535a) and feedback chip never render for a task; =sortedTasks= sorts by
+  =created_at= only (webui/app/src/components/task-feed/task/TaskFeedTasksSection.tsx:152-154@0abed1535a).
+
+* Expected
+
+  specs/Design-System/WebUI/dashboard.md:153-156@0abed1535a (DASH-17): "_blocked_ — amber border (≥ 3:1 against the page), amber "Needs input" chip with the question preview, sorted first".
+
+* Evidence
+
+  Read of webui/app/src/components/task-feed/task/TaskFeedTasksSection.tsx:150-173@0abed1535a. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  vitest: a task whose active session awaits input renders =card-needs-input= and is the first =li= of the tasks list.
+
+* Related
+
+  dashboard.md § 9 Missing stories =pages-dashboard--blocked-first=. Note: DASH-17's "amber border" conflicts with =sessionCardSurface= (neutral border by design, Design-System.md Borders) — the banner is the carrier.

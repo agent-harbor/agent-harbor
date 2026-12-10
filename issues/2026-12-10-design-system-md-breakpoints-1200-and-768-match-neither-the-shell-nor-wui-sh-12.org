@@ -1,0 +1,53 @@
+#+TITLE: Design-System.md's breakpoints (1200 px / 768 px) match neither WUI-SH-12's shell breakpoints (808 px / 584 px) nor any breakpoint in the WebUI code
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =specs/Design-System/Design-System.md= (§ Responsive Breakpoints)
+  :spec: =specs/Design-System/Design-System.md= (no id), § Responsive Breakpoints; =specs/Design-System/WebUI-Design-Brief.md= WUI-SH-5, WUI-SH-12
+  :severity: low -- stale spec section; it misleads visual reviewers who are told to read this file
+  :END:
+
+* Observed
+
+  The canonical design system lists three breakpoints that nothing implements and that
+  contradict the WebUI design brief:
+
+  specs/Design-System/Design-System.md:450-454@0abed1535a (§ Responsive Breakpoints):
+  "- **Wide** (>=1200px): Multi-column grid layouts
+   - **Medium** (768-1199px): Single column
+   - **Mobile** (<768px): Full width, stacked layout"
+
+  The shell's breakpoints live in webui/shared/src/lib/shell-layout.ts@0abed1535a
+  (=SIDEBARS_SIDE_BY_SIDE_MIN_PX= = 2*220+2*4+360 = 808, =SIDEBAR_OVERLAY_BELOW_PX= = 584,
+  =sidebarPresentation()=). Components use Tailwind's default screens (no =--breakpoint-*=
+  override in webui/app/src/app.css): counted in app/src + shared/src, =sm:= 96, =md:= 71,
+  =lg:= (1024) 42, =xl:= (1280) 16, =2xl:= 7, plus container queries (the workspace sidebar's
+  card grid: webui/app/src/components/sidebar/WorkspaceSidebar.tsx:21). No 1200 px breakpoint exists.
+
+* Expected
+
+  specs/Design-System/WebUI-Design-Brief.md:189-207@0abed1535a (WUI-SH-12, "Narrow windows:
+  one sidebar at a time, then full screen"): "≥ 808 px (2 × 220 + 2 × 4 + 360): both sidebars
+  sit beside the centre ... < 808 px: the page opens with both sidebars hidden ... < 584 px ...".
+
+  Proposed: replace § Responsive Breakpoints with a pointer to WUI-SH-12 / shell-layout.ts
+  for the shell, the phone shell (WUI-PHONE-AREQ1), and "page grids use container queries or
+  Tailwind's default screens (sm 640, md 768, lg 1024, xl 1280)".
+
+* Evidence
+
+  =grep -n breakpoint webui/app/src/app.css= (no hits);
+  =grep -rhoE '\b(sm|md|lg|xl|2xl|min-\[[0-9]+px\]):' webui/app/src webui/shared/src | sort | uniq -c=;
+  =grep -rnE '\b(1200|1199)\b' webui/app/src webui/shared/src= (only timeouts and stand-in data).
+  Inferred from code reading.
+
+* Reproduction / test idea
+
+  Spec review only: compare § Responsive Breakpoints with shell-layout.ts constants.
+
+* Related
+
+  WebUI-PRD.md WUI-PHONE-AREQ1; left-sidebar.md, right-sidebar.md.
