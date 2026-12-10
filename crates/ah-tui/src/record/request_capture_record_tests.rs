@@ -266,6 +266,12 @@ fn a_human_keystroke_moves_the_attended_clock_and_agent_harbor_input_does_not() 
 /// at: the arm for `tm_inject_rx` hard-coded `AgentHarbor` for a channel
 /// that also carries a WebUI terminal's keystrokes, and the arm for
 /// `tm_answer_rx` stamped nothing at all.
+///
+/// The same input decides an open overload-resume episode (HD-AREQ6): the
+/// loop's driver reads the attended clock each round
+/// (`overload_resume_driver::OverloadResumeDriver::observe_attention`), so
+/// a human's frame ends the episode and Agent Harbor's own (its replay, the
+/// resume prompt it types) does not.
 #[tokio::test]
 #[serial_test::parallel(env)]
 async fn the_recorder_input_channels_attend_for_a_human_and_not_for_agent_harbor() {
@@ -273,8 +279,52 @@ async fn the_recorder_input_channels_attend_for_a_human_and_not_for_agent_harbor
     let mut injection = crate::notification_inject::TuiInjectionHost::default();
     let read = || attended.load(Ordering::Acquire);
 
+    // An overload-resume episode, open since a moment ago.
+    let monitor = ah_recorder::overload_resume::OverloadResumeMonitor::default();
+    monitor.observe(&SessionEvent::ProxyOverloadHold(
+        ah_rest_api_contract::types::SessionProxyOverloadHoldEvent {
+            sequence_id: b"seq".to_vec(),
+            phase: ah_rest_api_contract::types::OVERLOAD_HOLD_PHASE_HANDED_OFF.as_bytes().to_vec(),
+            outcome: Vec::new(),
+            transport: b"rewriting-http".to_vec(),
+            attempts: 1,
+            waited_ms: 10,
+            retry_after_secs: 1,
+            handoffs: 1,
+            held_ms: 10,
+            timestamp: 1,
+        },
+    ));
+    assert!(
+        monitor
+            .observe(&SessionEvent::session_awaiting_input_kind(
+                "codex-task-complete",
+                ah_rest_api_contract::types::AwaitingInputKind::TurnEnded,
+                2,
+            ))
+            .is_some(),
+        "the episode opened"
+    );
+    let mut resume = super::overload_resume_driver::OverloadResumeDriver::new(
+        monitor.clone(),
+        super::overload_probe::OverloadProbeLink::default(),
+        Duration::from_millis(500),
+    );
+    // What the loop does at the top of each round, after the arm that
+    // wrote the frame.
+    let mut next_round =
+        |attended: u64| resume.observe_attention(attended, super::overload_resume_driver::now_ms());
+    let episode_open = || monitor.with_tracker(|tracker| tracker.open_episode().is_some());
+
     // --- tm_inject_rx ---
     let (inject_tx, mut inject_rx) = mpsc::unbounded_channel::<InjectedInput>();
+    // What the overload-resume driver types: the prompt, pasted.
+    inject_tx
+        .send((
+            InjectedInputOrigin::OverloadResume,
+            build_paste_payload("Please resume.", true),
+        ))
+        .expect("send");
     // What `setup_session_socket` and `recorder_control_link` send for a
     // `TaskManagerMessage::InjectInput` frame: they cannot tell a person
     // at the WebUI terminal from Agent Harbor steering, so `Remote`.
@@ -291,6 +341,7 @@ async fn the_recorder_input_channels_attend_for_a_human_and_not_for_agent_harbor
         // a source inside `observe_injected_input` fails here.
         let written = observe_injected_input(&mut injection, &attended, origin, &bytes);
         assert_eq!(written, Some(&bytes[..]), "the bytes still reach the PTY");
+        let closed = next_round(read());
         match origin {
             InjectedInputOrigin::Remote => {
                 let now = read();
@@ -299,12 +350,32 @@ async fn the_recorder_input_channels_attend_for_a_human_and_not_for_agent_harbor
                     "a frame off the session socket is a human attending"
                 );
                 attended_after_remote = Some(now);
+                let closed = match closed {
+                    Some(SessionEvent::OverloadResume(closed)) => closed,
+                    other => panic!("a human's frame ends the episode, got {other:?}"),
+                };
+                assert_eq!(
+                    (closed.state.as_slice(), closed.reason.as_slice()),
+                    (&b"closed"[..], &b"human_input"[..])
+                );
             }
-            InjectedInputOrigin::OwnReplay => assert_eq!(
-                read(),
-                attended_after_remote.expect("the remote frame came first"),
-                "Agent Harbor's own replay must not make the session look attended"
-            ),
+            InjectedInputOrigin::OwnReplay => {
+                assert_eq!(
+                    read(),
+                    attended_after_remote.expect("the remote frame came first"),
+                    "Agent Harbor's own replay must not make the session look attended"
+                );
+                assert_eq!(closed, None, "nothing more to close");
+            }
+            InjectedInputOrigin::OverloadResume => {
+                assert_eq!(
+                    read(),
+                    0,
+                    "the resume prompt Agent Harbor types does not make the session attended"
+                );
+                assert_eq!(closed, None, "nor does it end the episode");
+                assert!(episode_open(), "the episode is still open");
+            }
         }
     }
     let after_inject = read();
@@ -822,6 +893,97 @@ fn a_silence_links_to_an_open_anti_halting_incident() {
         }
         other => panic!("expected ProxySilence, got {other:?}"),
     }
+}
+
+/// H7 D6: a silence the overload explains links to it instead of raising
+/// a second alarm (`specs/Halt-Discovery.md` → "The silence detector"): a
+/// request in flight while the proxy holds the turn links to the held
+/// sequence, and once the turn ended and an overload-resume episode is
+/// open, every class but `awaiting_tool` links to the episode. The AHR
+/// event names the link; nothing is published.
+#[test]
+#[serial_test::parallel(env)]
+fn a_silence_the_overload_explains_links_to_it() {
+    use ah_core::expected_events_client::{silence_classes, silence_states};
+    use ah_rest_api_contract::types::{
+        AwaitingInputKind, OVERLOAD_HOLD_PHASE_HANDED_OFF, SessionProxyOverloadHoldEvent,
+    };
+    let rule = ah_recorder::overload_resume::OverloadResumeMonitor::default();
+    let decide = |class: u8| {
+        let mut policy = RecorderSilencePolicy::new(
+            Arc::new(AtomicU64::new(0)),
+            Some("the session is non-interactive"),
+            Default::default(),
+        )
+        .with_overload_resume(rule.clone());
+        let recorded = policy
+            .decide(&silence_notification(
+                silence_states::OPENED,
+                class,
+                10,
+                true,
+            ))
+            .unwrap_or_else(|| panic!("class {class} is a halt"));
+        let link = match recorded.event {
+            SessionEvent::ProxySilence(event) => {
+                String::from_utf8(event.linked_intervention_id).expect("utf-8")
+            }
+            other => panic!("expected ProxySilence, got {other:?}"),
+        };
+        (recorded.channel == SilenceChannelAction::Silent, link)
+    };
+    assert_eq!(
+        decide(silence_classes::AWAITING_UPSTREAM),
+        (false, String::new()),
+        "nothing held: raised"
+    );
+
+    rule.observe(&SessionEvent::ProxyOverloadHold(
+        SessionProxyOverloadHoldEvent {
+            sequence_id: b"seq".to_vec(),
+            phase: OVERLOAD_HOLD_PHASE_HANDED_OFF.as_bytes().to_vec(),
+            outcome: Vec::new(),
+            transport: b"mitm-http".to_vec(),
+            attempts: 1,
+            waited_ms: 50,
+            retry_after_secs: 1,
+            handoffs: 1,
+            held_ms: 50,
+            timestamp: 1,
+        },
+    ));
+    assert_eq!(
+        decide(silence_classes::AWAITING_UPSTREAM),
+        (true, "overload-sequence:seq".to_string()),
+        "a request the proxy holds is the held sequence's"
+    );
+    assert_eq!(
+        decide(silence_classes::ERROR_RETURNED),
+        (false, String::new()),
+        "nothing resumes that session yet: raised"
+    );
+
+    rule.observe(&SessionEvent::session_awaiting_input_kind(
+        "codex-task-complete",
+        AwaitingInputKind::TurnEnded,
+        2,
+    ));
+    for class in [
+        silence_classes::AWAITING_UPSTREAM,
+        silence_classes::ERROR_RETURNED,
+        silence_classes::TURN_ENDED,
+    ] {
+        assert_eq!(
+            decide(class),
+            (true, "overload-resume:seq#1".to_string()),
+            "class {class}: the open episode is resuming the session"
+        );
+    }
+    assert_eq!(
+        decide(silence_classes::AWAITING_TOOL),
+        (false, String::new()),
+        "a resumed turn stuck in a tool is a halt of its own"
+    );
 }
 
 /// A class this build does not know (a newer proxy) records nothing
