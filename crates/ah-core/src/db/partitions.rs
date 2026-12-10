@@ -19,8 +19,14 @@
 //!
 //! # Security
 //!
-//! - Tenant IDs are validated and sanitized before use in SQL
-//! - Partition creation uses parameterized queries where possible
+//! - The tenant ID is validated as a UUID before any SQL runs:
+//!   [`TenantId`]'s `Deserialize` does not validate, so a value read from
+//!   outside cannot be trusted to be one.
+//! - The partition DDL is built by PostgreSQL's `format()`: identifiers with
+//!   `%I`, the partition bound with `%L` of the UUID. The value never reaches
+//!   the DDL as a bind parameter, which neither a `DO` block nor a partition
+//!   bound accepts (`specs/Durable-Execution-State-and-HA.md`, production
+//!   database requirements).
 //! - Cross-partition access is prevented at the database level
 //!
 //! # Usage
@@ -55,6 +61,25 @@
 
 use ah_local_db::TenantId;
 use sqlx::PgPool;
+
+/// The parent tables a tenant gets a partition of, in provisioning order.
+const PARTITIONED_TABLES: [&str; 5] = [
+    "tasks",
+    "sessions",
+    "events",
+    "fs_snapshots",
+    "audit_events",
+];
+
+/// Validate `org_id` as a UUID and return it in canonical form (lowercase,
+/// hyphenated), so the partition names and bounds derived from it are the
+/// same whichever form of the UUID the caller holds.
+fn canonical_tenant_id(org_id: &TenantId) -> crate::Result<TenantId> {
+    let uuid = uuid::Uuid::parse_str(org_id.as_str())
+        .map_err(|e| crate::Error::generic(format!("tenant id is not a UUID: {e}")))?;
+    TenantId::new(uuid.hyphenated().to_string())
+        .map_err(|e| crate::Error::generic(format!("tenant id is not a UUID: {e}")))
+}
 
 /// Sanitize a tenant ID for use in SQL partition names.
 ///
@@ -104,22 +129,28 @@ pub fn partition_name_for_tenant(org_id: &TenantId, table_name: &str) -> String 
 /// - `fs_snapshots`
 /// - `audit_events`
 ///
-/// Note: In the current implementation, tables are not yet partitioned by default.
-/// This function prepares the infrastructure for future partitioning by ensuring
-/// partition-ready naming and structure.
+/// No migration partitions these tables today; the call is for a deployment
+/// that has made them `PARTITION BY LIST` on the tenant column. All five
+/// partitions are created in one transaction: the call either provisions
+/// every one of them or none.
 ///
 /// # Errors
 ///
-/// Returns an error if:
-/// - The database connection fails
-/// - SQL execution fails
-/// - The tenant ID is invalid
+/// Returns an error, and creates nothing, if:
+/// - The tenant ID is not a UUID (checked before any SQL runs)
+/// - A parent table is missing from `public`, or is not partitioned by
+///   `LIST` on one column (the error names the parent)
+/// - A relation with a partition's name exists that is not that tenant's
+///   partition of the parent (the error names it)
+/// - The database connection fails or SQL execution fails
 ///
 /// # Security
 ///
-/// - The tenant ID is sanitized before use in SQL
-/// - Partition creation is idempotent (IF NOT EXISTS)
-/// - Partitions are automatically scoped to the tenant via PostgreSQL constraints
+/// - The tenant ID is validated as a UUID and canonicalised before use
+/// - The DDL is built by PostgreSQL's `format()`: `%I` for the table names,
+///   `%L` for the UUID bound; no value is bound into the DDL
+/// - Partition creation is idempotent (IF NOT EXISTS), and each partition is
+///   checked in `pg_inherits` afterwards
 ///
 /// # Example
 ///
@@ -135,72 +166,95 @@ pub fn partition_name_for_tenant(org_id: &TenantId, table_name: &str) -> String 
 /// # }
 /// ```
 pub async fn create_tenant_partition(pool: &PgPool, org_id: &TenantId) -> crate::Result<()> {
-    let tenant_id_str = org_id.as_str();
+    // Refuse a non-UUID before touching the database.
+    let tenant = canonical_tenant_id(org_id)?;
+    // `tenant` is 32 hex digits and 4 hyphens, so this is the exact text
+    // `pg_get_expr` gives for the bound `format('%L', …)` produces.
+    let expected_bound = format!("FOR VALUES IN ('{}')", tenant.as_str());
 
-    // List of tables that support tenant partitioning
-    // Note: Currently, tables are not partitioned by default. This is prepared
-    // for future use when we enable native PostgreSQL partitioning.
-    let tables = vec![
-        "tasks",
-        "sessions",
-        "events",
-        "fs_snapshots",
-        "audit_events",
-    ];
+    let mut tx = pool.begin().await.map_err(|e| {
+        crate::Error::generic(format!("Failed to begin the partition transaction: {e}"))
+    })?;
 
-    for table in tables {
-        let partition_name = partition_name_for_tenant(org_id, table);
+    for table in PARTITIONED_TABLES {
+        let partition_name = partition_name_for_tenant(&tenant, table);
+        let failed = |e: sqlx::Error| {
+            crate::Error::generic(format!(
+                "Failed to create partition public.{partition_name} of public.{table}: {e}"
+            ))
+        };
 
-        // Create partition using PostgreSQL's native partitioning
-        // We use EXECUTE format() to safely construct the partition DDL
-        // The org_id is bound as a parameter to prevent SQL injection
-        let sql = format!(
-            r#"
-            DO $$
-            DECLARE
-                table_exists boolean;
-                is_partitioned boolean;
-            BEGIN
-                -- Check if the base table exists
-                SELECT EXISTS (
-                    SELECT 1 FROM information_schema.tables
-                    WHERE table_schema = 'public' AND table_name = '{table}'
-                ) INTO table_exists;
+        // The parent must exist in `public` and be list-partitioned on one
+        // column; anything else is a deployment the call cannot serve.
+        let partitioned: Option<bool> = sqlx::query_scalar(
+            "SELECT COALESCE(p.partstrat = 'l' AND p.partnatts = 1, false)
+               FROM pg_class c
+               JOIN pg_namespace n ON n.oid = c.relnamespace
+               LEFT JOIN pg_partitioned_table p ON p.partrelid = c.oid
+              WHERE n.nspname = 'public' AND c.relname = $1",
+        )
+        .bind(table)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(failed)?;
+        match partitioned {
+            None => {
+                return Err(crate::Error::generic(format!(
+                    "Cannot create tenant partitions: parent table public.{table} does not exist"
+                )));
+            }
+            Some(false) => {
+                return Err(crate::Error::generic(format!(
+                    "Cannot create tenant partitions: parent table public.{table} \
+                     is not partitioned by LIST on one column"
+                )));
+            }
+            Some(true) => {}
+        }
 
-                -- Check if the base table is partitioned
-                IF table_exists THEN
-                    SELECT EXISTS (
-                        SELECT 1 FROM pg_partitioned_table pt
-                        JOIN pg_class c ON pt.partrelid = c.oid
-                        WHERE c.relname = '{table}'
-                    ) INTO is_partitioned;
+        // PostgreSQL builds the DDL: `%I` quotes the identifiers and `%L`
+        // the tenant UUID, which arrives as a typed `uuid` value. A `DO`
+        // block takes no parameters and a partition bound cannot be one,
+        // so the value must be a literal in the statement text.
+        let ddl: String = sqlx::query_scalar(
+            "SELECT format(
+                 'CREATE TABLE IF NOT EXISTS public.%I PARTITION OF public.%I FOR VALUES IN (%L)',
+                 $1::text, $2::text, $3::uuid)",
+        )
+        .bind(&partition_name)
+        .bind(table)
+        .bind(tenant.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(failed)?;
+        sqlx::query(&ddl).execute(&mut *tx).await.map_err(failed)?;
 
-                    -- Only create partition if the base table is partitioned
-                    IF is_partitioned THEN
-                        -- Check if partition already exists
-                        IF NOT EXISTS (
-                            SELECT 1 FROM pg_class
-                            WHERE relname = '{partition_name}'
-                        ) THEN
-                            -- Create partition for this tenant
-                            EXECUTE format(
-                                'CREATE TABLE IF NOT EXISTS %I PARTITION OF {table} FOR VALUES IN ($1)',
-                                '{partition_name}'
-                            ) USING $1;
-                        END IF;
-                    END IF;
-                END IF;
-            END $$;
-            "#,
-            table = table,
-            partition_name = partition_name
-        );
-
-        sqlx::query(&sql).bind(tenant_id_str).execute(pool).await.map_err(|e| {
-            crate::Error::generic(format!("Failed to create partition for {}: {}", table, e))
-        })?;
+        // `IF NOT EXISTS` skips any relation of that name, so confirm it is
+        // this tenant's partition of this parent.
+        let bound: Option<String> = sqlx::query_scalar(
+            "SELECT pg_get_expr(c.relpartbound, c.oid)
+               FROM pg_inherits i
+               JOIN pg_class c ON c.oid = i.inhrelid
+               JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE i.inhparent = format('public.%I', $1::text)::regclass
+                AND n.nspname = 'public' AND c.relname = $2",
+        )
+        .bind(table)
+        .bind(&partition_name)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(failed)?;
+        if bound.as_deref() != Some(expected_bound.as_str()) {
+            return Err(crate::Error::generic(format!(
+                "Cannot create tenant partitions: public.{partition_name} exists \
+                 but is not the tenant's partition of public.{table}"
+            )));
+        }
     }
 
+    tx.commit().await.map_err(|e| {
+        crate::Error::generic(format!("Failed to commit the partition transaction: {e}"))
+    })?;
     Ok(())
 }
 
