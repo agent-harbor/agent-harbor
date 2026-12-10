@@ -111,6 +111,11 @@ pub fn session_event_kind_tag(event: &ah_rest_api_contract::SessionEvent) -> u8 
         SessionEvent::LlmTraffic(_) => EVENT_TAG_AGENT_MESSAGE,
         SessionEvent::LlmTrafficCapReached(_) => EVENT_TAG_SESSION_INFO,
         SessionEvent::ProxySilence(_) => EVENT_TAG_SESSION_INFO,
+        // HD-AREQ6: a held overload sequence and the recorder's
+        // overload-resume episodes.
+        SessionEvent::ProxyOverloadHold(_) | SessionEvent::OverloadResume(_) => {
+            EVENT_TAG_SESSION_INFO
+        }
         SessionEvent::InvestigationVerdict(_) => EVENT_TAG_SESSION_INFO,
         SessionEvent::SessionActivityObservation(_) => EVENT_TAG_SESSION_INFO,
         SessionEvent::SessionAwaitingInputKind(_) => EVENT_TAG_SESSION_INFO,

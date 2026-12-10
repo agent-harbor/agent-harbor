@@ -128,6 +128,7 @@ impl InMemoryChannel {
             subject: mail.subject.clone(),
             body: mail.body.clone(),
             received_at: Utc::now(),
+            recipients: Vec::new(),
         });
     }
 }

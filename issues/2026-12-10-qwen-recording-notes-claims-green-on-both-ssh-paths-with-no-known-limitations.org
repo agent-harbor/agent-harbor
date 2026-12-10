@@ -1,0 +1,47 @@
+#+TITLE: Qwen-Recording-Notes claims GREEN on both SSH paths and no known limitations, while the native-TUI cell never runs and a skip is recorded
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a29 (read, not run)
+  :area: =specs/3rd-Party-Agents/Qwen-Recording-Notes.md= (§ Remote Sessions (SSH), § Known Limitations); =crates/ah-cli/tests/remote_agent_matrix.rs=; =specs/SSH-Remote-Sessions.md=
+  :END:
+
+* Observed
+
+  =Qwen-Recording-Notes.md= (=last_updated: 2026-07-09=): "*Status: GREEN on
+  both the native-TUI path and the ACP path.*" and Known Limitations:
+  "*None.* … It is the only agent green on both".
+
+  At 0abed1535a29:
+
+  - =only_launches_shown_hermetic_run_real_agents= in
+    =remote_agent_matrix.rs= runs real Qwen only for the ACP launch on
+    Linux; the native-TUI cell
+    (=remote_agent_matrix_qwen_native_tui_lands_on_real_remote_fs=) is not
+    hermetic on any OS and both Qwen cells are skipped on macOS. The
+    native-TUI "green" rests on a doc comment about qwen 0.14.5; the dev
+    shell has 0.23.4.
+  - =specs/SSH-Remote-Sessions.md= records that =e2e_qwen_question_round_trip=
+    "took its tracked skip on a question-registry refusal".
+  - =issues/2026-11-03-remote-agent-matrix-real-agent-cells-fail-on-macos-each-for-a-missing-agent-credential-or-provider-setting.org=
+    is open and has a Qwen row.
+
+* Expected
+
+  The status section reflects what is measured now: ACP green on Linux,
+  native TUI not re-measured since 0.14.5, the macOS gap and the
+  question-round-trip skip as known limitations (linking the open issue).
+
+* Evidence
+
+  - =grep -n 'GREEN\|None\.' specs/3rd-Party-Agents/Qwen-Recording-Notes.md=
+  - =grep -n -A18 'fn only_launches_shown_hermetic_run_real_agents' crates/ah-cli/tests/remote_agent_matrix.rs=
+
+  Severity: medium (a status claim others rely on is wrong).
+
+* Related
+
+  - The 2026-11-03 remote-agent-matrix issue above tracks the test gating;
+    this issue is only about the spec's status claim.
+  - Audit ledger =Measurements/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).

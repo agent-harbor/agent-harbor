@@ -582,7 +582,10 @@ pub(crate) fn event_tokens(event: &SessionEvent) -> u64 {
         | SessionEvent::CommandHandedToPerson(_)
         | SessionEvent::CommandReturned(_)
         // A supervision record (§10.1) is the supervisor's, not activity.
-        | SessionEvent::SessionSupervision(_) => 0,
+        | SessionEvent::SessionSupervision(_)
+        // HD-AREQ6: a held overload sequence and its resume episodes.
+        | SessionEvent::ProxyOverloadHold(_)
+        | SessionEvent::OverloadResume(_) => 0,
     }
 }
 

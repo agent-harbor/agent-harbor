@@ -1,0 +1,82 @@
+#+TITLE: The glossary names code symbols and paths that do not exist
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 180492580f (spec-vs-implementation audit, code reading; not run)
+  :area: specs/Glossary.md (the =Code:= fields of Finished, Heartbeat and Hard Credential); crates/ah-cli/src/run_sessions.rs (=RunSessions=), crates/ah-authenticator/src/webauthn_soft.rs (=SoftTokenCredential=)
+  :spec: specs/Glossary.md § Execution & Events → Finished; § Memory & Knowledge → Heartbeat; § Credential Vault & Crypto → Hard Credential
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-4b, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Three =Code:= pointers in the Glossary lead nowhere, or to the wrong thing.
+  The Glossary's stated purpose is to map canonical terms to code, so a reader
+  who follows one of them finds nothing, or finds an unrelated type.
+
+  1. *Finished.* "written by =ReviewRunSessions::reviewer_work_ended=". No
+     =ReviewRunSessions= type exists. =reviewer_work_ended= is a method of
+     =RunSessions= (=crates/ah-cli/src/run_sessions.rs=), which routes
+     through the daemon and falls back to =reviewer_work_ended_direct=. That
+     method writes =ChildSessionStatus::Finished=.
+  2. *Hard Credential.* "=SoftTokenCredential=
+     (=crates/ah-authenticator/src/soft_token.rs=)". That file does not
+     exist. =SoftTokenCredential= is in
+     =crates/ah-authenticator/src/webauthn_soft.rs=, the path
+     Passkey-Credential-Importer.md already cites.
+  3. *Heartbeat.* "Code: =HeartbeatPolicy= trait." No Manager heartbeat policy
+     trait or interface exists in Rust or TypeScript. The Manager heartbeat runs
+     through =ManagerHeartbeatRunner= (=packages/loop-driver/src/manager-heartbeat.ts=).
+     The only =HeartbeatPolicy= in the tree is an unrelated struct: the
+     executor enrollment pool's heartbeat interval
+     (=crates/ah-cli/src/server/enrollment_pool.rs=). So a search for the
+     glossary's name lands on the wrong subsystem. Manager-Agent.md
+     § Abstract =HeartbeatPolicy= Trait specifies the interface as design.
+
+* Expected
+
+  Each =Code:= field names a symbol that exists, at the path given. Where the
+  thing is only designed, the field says it is planned, as other entries do:
+  =RunSessions::reviewer_work_ended=;
+  =crates/ah-authenticator/src/webauthn_soft.rs=; and for the heartbeat,
+  either =ManagerHeartbeatRunner= or "Planned (=HeartbeatPolicy=,
+  Manager-Agent.md)".
+
+* Evidence
+
+  At agents 180492580f:
+  - specs/Glossary.md line 55 (=ReviewRunSessions=), line 336
+    (=HeartbeatPolicy=), line 771 (=soft_token.rs=).
+  - crates/ah-cli/src/run_sessions.rs line 184 (=pub struct RunSessions=),
+    lines 1240-1253 (=reviewer_work_ended=, =reviewer_work_ended_direct=).
+    =rg -n ReviewRunSessions crates= finds nothing. Only milestone files and
+    the Glossary use the name.
+  - crates/ah-authenticator/src/webauthn_soft.rs line 203
+    (=pub struct SoftTokenCredential=). =ls crates/ah-authenticator/src=
+    has no =soft_token.rs=. specs/Passkey-Credential-Importer.md line 143
+    cites =webauthn_soft.rs=.
+  - =rg -n HeartbeatPolicy crates packages js-libs ah-lib= (non-Markdown)
+    finds only crates/ah-cli/src/server/enrollment_pool.rs line 494 and its
+    tests in crates/ah-cli/tests/fleet_reconcile.rs.
+    packages/loop-driver/src/manager-heartbeat.ts line 206
+    (=ManagerHeartbeatRunner=). specs/Manager-Agent.md line 3343.
+
+* Related
+
+  - 2026-12-10-the-glossary-says-the-manager-heartbeat-fires-every-30-minutes-while-the-manager-spec-wakes-on-events-with-a-4-hour-fallback
+    (draft, same audit): the same Heartbeat entry's default.
+  - 2026-12-10-the-glossary-names-ah-spec-index-summary-as-the-workspace-index-generator-but-the-shipped-command-is-ah-spec-bootstrap-index
+    (draft, same audit): a wrong command name in another =Code:= field.
+
+* Confirmation
+
+  A documentation check: for every backticked path in a Glossary =Code:=
+  field, =test -e <path>=. For every backticked =Type::method= or type name,
+  =rg -n 'struct <Type>|enum <Type>|trait <Type>|class <Type>|interface <Type>'=
+  finds a definition in the subsystem the entry describes. On this tip the
+  three items above fail that check. A negative control such as
+  =SessionStatus::is_terminal= or =TerminalOutcome::from_status= passes.

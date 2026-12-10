@@ -1007,7 +1007,13 @@ allow:
   on that filesystem rather than on the host's, so a removal no exec-level
   rule recognised is captured rather than lost. At the session's end the
   supervising agent reviews what changed **outside** the workspace and decides
-  case by case what to keep, discard or escalate. Package-manager caches are
+  case by case what to keep, discard or escalate. "Keep" never merges a change
+  into the host: a kept change is exported. The part of the review that covers
+  Git repositories outside the workspace (lost commits, stashes and
+  uncommitted changes; push, export or acknowledge; automatic export at the
+  session's end) is specified in
+  [Sandboxing/Agent-Harbor-Sandboxing-Strategies.md](Sandboxing/Agent-Harbor-Sandboxing-Strategies.md)
+  § 3.2, approved by the operator, Zahary Karadjov, on 2026-12-10. Package-manager caches are
   the deliberate exception and stay write-through, for the reasons
   [Sandboxing/Local-Sandboxing-on-Linux.md](Sandboxing/Local-Sandboxing-on-Linux.md)
   § 8 and
