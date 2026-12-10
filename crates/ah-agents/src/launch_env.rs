@@ -1035,7 +1035,7 @@ pub fn narrowed_include_only(launcher: &[String], configured: &[String]) -> Vec<
         |pattern: &str| pattern.split(['*', '?']).next().unwrap_or_default().to_string();
     // A launcher prefix pattern (`AH_*`) as its prefix (`AH_`).
     let prefix_of = |pattern: &str| -> Option<String> {
-        pattern.strip_suffix('*').filter(|prefix| !is_glob(*prefix)).map(str::to_string)
+        pattern.strip_suffix('*').filter(|prefix| !is_glob(prefix)).map(str::to_string)
     };
     let launcher_prefixes: Vec<String> =
         launcher.iter().filter_map(|pattern| prefix_of(pattern.as_str())).collect();
