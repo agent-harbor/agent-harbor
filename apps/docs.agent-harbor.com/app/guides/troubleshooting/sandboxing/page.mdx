@@ -71,6 +71,10 @@ request broker to ask.
 **Fix.** Start a new session with `--allow-dynamic-domains`, or add the host to an
 allowlist profile. A running session cannot arm the broker.
 
+On macOS `--allow-dynamic-domains` is accepted, and the request reaches the broker, but an
+approved host is not opened today. Use `--allow-network yes` there for work that needs
+other hosts.
+
 ### The name resolves but the connection fails
 
 **Cause.** The firewall admits the addresses the filtering resolver returned for an
@@ -135,16 +139,20 @@ process on the host, outside the sandbox. `--allow-containers` does not change t
    or `kvm_amd` module. When the host is itself a virtual machine, its hypervisor must
    offer nested virtualisation.
 
-2. Request KVM for the sandbox:
+2. Check that the sandbox can open the device:
 
    ```bash
    ah sandbox --allow-kvm yes -- test -w /dev/kvm
    ```
 
-   The command exits `0` when the sandbox can open the device. The same flag works on an
-   agent launch (`ah claude --allow-kvm yes`) and as `allow-kvm = true` in a profile.
+   The command exits `0` when the sandbox can open `/dev/kvm`. Today `ah sandbox` keeps
+   the host's `/dev`, so the device is reachable whenever your user can open it on the
+   host, and `--allow-kvm` changes nothing yet. Pass it anyway, on `ah sandbox`, an agent
+   launch (`ah claude --allow-kvm yes`) or as `allow-kvm = true` in a profile, so the
+   launch states what it needs.
 
-`--allow-kvm` applies to Linux hosts, where `/dev/kvm` lives.
+`/dev/kvm` is a Linux device. `--allow-kvm no` does not hide it from a sandbox; see
+[Devices](/cli/commands/sandbox#devices).
 
 ## The sandbox fails to start: cgroup delegation
 

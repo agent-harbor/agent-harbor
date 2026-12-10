@@ -53,15 +53,15 @@ or the configuration selects another. `ah agent start` takes every profile selec
 override flag of [`ah sandbox`](/cli/commands/sandbox#profile-selection-flags); the common
 ones:
 
-| Option                      | Description                                               | Default |
-| --------------------------- | --------------------------------------------------------- | ------- |
-| `--sandbox-profile <NAME>`  | Run under the named profile                               | `local` |
-| `--no-sandbox`              | Run the agent on the host, without a sandbox              | —       |
-| `--print-sandbox-spec`      | Print the resolved sandbox spec and exit                  | —       |
-| `--allow-network <BOOL>`    | Allow unrestricted outbound network                       | `no`    |
-| `--allow-dynamic-domains`   | Let the agent request network hosts, each approved by you | —       |
-| `--allow-containers <BOOL>` | Allow rootless containers                                 | `yes`   |
-| `--allow-kvm <BOOL>`        | Request `/dev/kvm`                                        | `no`    |
+| Option                      | Description                                                                   | Default |
+| --------------------------- | ----------------------------------------------------------------------------- | ------- |
+| `--sandbox-profile <NAME>`  | Run under the named profile                                                   | `local` |
+| `--no-sandbox`              | Run the agent on the host, without a sandbox                                  | —       |
+| `--print-sandbox-spec`      | Print the resolved sandbox spec and exit                                      | —       |
+| `--allow-network <BOOL>`    | Allow unrestricted outbound network                                           | `no`    |
+| `--allow-dynamic-domains`   | Let the agent request network hosts, each approved by you                     | —       |
+| `--allow-containers <BOOL>` | Allow rootless containers                                                     | `yes`   |
+| `--allow-kvm <BOOL>`        | Declare that the agent needs `/dev/kvm`; it hides and exposes no device today | `no`    |
 
 ## Filesystem Options
 

@@ -97,7 +97,9 @@ When a broker is enabled, Agent Harbor tells the agent how to ask in its prompt.
 request goes to the session's approval queue, which the TUI, the WebUI and the REST API all
 show. While it waits, the agent's command blocks; it does not fail and retry. An approval
 opens exactly what was asked for; a denial returns an error the agent can read. A sudo
-approval can be kept beyond the session when you choose a wider scope for it.
+approval can be kept beyond the session when you choose a wider scope for it. Domain
+approvals work on Linux only: on macOS `--allow-dynamic-domains` is accepted today, but
+an approved host is not opened.
 
 The design keeps the agent from approving itself:
 
@@ -169,14 +171,15 @@ killed as a whole, so no process it started survives it.
 
 ## What the sandbox does not cover
 
-| Situation                                                          | What to do                                                            |
-| ------------------------------------------------------------------ | --------------------------------------------------------------------- |
-| `dynamic` mode leaves your files writable where you can write them | Use `--mode static` or `default-tight` for untrusted work.            |
-| `--allow-network yes` opens all outbound traffic                   | Prefer an allowlist profile or `--allow-dynamic-domains`.             |
-| Secrets inside the workspace or passed in the environment          | Keep them out, or use [Secret Shielding](/features/secret-shielding). |
-| A request you approve                                              | Read the host or command and the agent's reason before you approve.   |
-| `--no-sandbox`, the `disabled` profile, an agent's own bypass flag | Use them only on a machine that is itself disposable.                 |
-| Kernel vulnerabilities                                             | Keep the kernel patched.                                              |
+| Situation                                                          | What to do                                                                                                                                                                                 |
+| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `dynamic` mode leaves your files writable where you can write them | Use `--mode static` or `default-tight` for untrusted work.                                                                                                                                 |
+| `--allow-network yes` opens all outbound traffic                   | Prefer an allowlist profile or `--allow-dynamic-domains`.                                                                                                                                  |
+| Secrets inside the workspace or passed in the environment          | Keep them out, or use [Secret Shielding](/features/secret-shielding).                                                                                                                      |
+| A request you approve                                              | Read the host or command and the agent's reason before you approve.                                                                                                                        |
+| `--no-sandbox`, the `disabled` profile, an agent's own bypass flag | Use them only on a machine that is itself disposable.                                                                                                                                      |
+| Host devices: `ah sandbox` keeps the host's `/dev`                 | `/dev/kvm`, `/dev/net/tun`, vsock, GPU nodes and your `/dev/pts` terminals stay reachable whatever `--allow-kvm` says. Do not run a workload you distrust under a user that can open them. |
+| Kernel vulnerabilities                                             | Keep the kernel patched.                                                                                                                                                                   |
 
 ## macOS and Windows
 

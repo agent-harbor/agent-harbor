@@ -134,7 +134,9 @@ An allowlist entry can be a host name, a `*.suffix` pattern or a CIDR range. Hos
 resolved inside the sandbox by a filtering DNS resolver, which admits only the listed
 names and follows their address changes. With `--allow-dynamic-domains`, an agent that
 needs a new host runs `ah agent request-domain --host <name> --reason <why>`; the request
-waits until you approve or deny it, and an approval opens exactly that host.
+waits until you approve or deny it, and an approval opens exactly that host. Domain
+approvals work on Linux only: on macOS the flag is accepted today but an approved host is
+not opened.
 [Sandbox troubleshooting](/guides/troubleshooting/sandboxing#a-host-does-not-resolve-inside-the-sandbox)
 shows the approval flow.
 
@@ -149,8 +151,10 @@ these limits on Linux:
   root inside the container; an image whose entrypoint switches to another user fails.
 - The cgroup filesystem is read-only, so a nested runtime runs without cgroup management
   (`podman run --cgroups=disabled`).
-- QEMU runs with user-mode networking. Request `/dev/kvm` for hardware acceleration with
-  `--allow-kvm yes`.
+- QEMU runs with user-mode networking. Today `ah sandbox` keeps the host's `/dev`, so
+  `/dev/kvm` is reachable whenever your user can open it on the host, and so are
+  `/dev/net/tun`, vsock and GPU devices. `--allow-kvm` neither hides nor exposes a device
+  yet: `--allow-kvm no` does not keep a workload from `/dev/kvm`.
 
 [Sandbox troubleshooting](/guides/troubleshooting/sandboxing) covers containerised builds
 and KVM.
