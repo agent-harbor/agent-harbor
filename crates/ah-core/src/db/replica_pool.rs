@@ -380,8 +380,13 @@ impl ReplicaAwarePool {
     /// Anything that does not parse is replaced whole with `***`, since its
     /// secret cannot be located.
     fn sanitize_url(url: &str) -> String {
+        // `Url::parse`, which sqlx connects through, strips leading C0
+        // controls and spaces, so a URI behind them still connects.
+        let trimmed = url.trim_start_matches(|c: char| c.is_whitespace() || c.is_control());
         let is_uri = ["postgres://", "postgresql://"].iter().any(|prefix| {
-            url.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+            trimmed
+                .get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
         });
         let sanitized = if is_uri {
             Self::sanitize_uri(url)
@@ -395,9 +400,25 @@ impl ReplicaAwarePool {
         Self::SECRET_KEYS.iter().any(|secret| key.eq_ignore_ascii_case(secret))
     }
 
-    /// Masks a connection URI; `None` when it does not parse.
+    /// Masks a connection URI; `None` when it does not parse, or when an
+    /// `@` is left outside the authority.
     fn sanitize_uri(input: &str) -> Option<String> {
         let mut parsed = url::Url::parse(input).ok()?;
+        // An unencoded `#`, `?` or `/` in a password ends the authority
+        // early (`postgres://u:1234#abcd@h/db` parses as host `u`, port
+        // `1234`), leaving the userinfo's `@` in the path, query or fragment.
+        // The password's pieces can then be anywhere: mask everything.
+        let stray_at = [Some(parsed.path()), parsed.query(), parsed.fragment()]
+            .iter()
+            .any(|part| part.is_some_and(|part| part.contains('@')));
+        if stray_at {
+            return None;
+        }
+        // A fragment is never part of a connection string; it may hold
+        // anything, a secret included.
+        if parsed.fragment().is_some() {
+            parsed.set_fragment(Some(Self::MASK));
+        }
         if parsed.password().is_some() {
             parsed.set_password(Some(Self::MASK)).ok()?;
         }
@@ -421,16 +442,20 @@ impl ReplicaAwarePool {
     /// values byte for byte; `None` when it does not parse.
     ///
     /// Grammar, as libpq's `conninfo_parse` reads it: pairs separated by
-    /// whitespace, `keyword = value` with optional whitespace around `=`; a
-    /// value is either unquoted (ends at whitespace) or single-quoted; in both
-    /// a backslash escapes the next character.
+    /// whitespace (C `isspace`, so vertical tab too), `keyword = value` with
+    /// optional whitespace around `=`; a value is either unquoted (ends at
+    /// whitespace) or single-quoted; in both a backslash escapes the next
+    /// character. Keywords must match `^[A-Za-z_]+$`, as every libpq keyword
+    /// does, so that a URI in another form (`mysql://u:pw@h/db?x=y`) is not
+    /// taken for a keyword and returned unchanged.
     fn sanitize_keyword_dsn(input: &str) -> Option<String> {
         let bytes = input.as_bytes();
         let mut out = String::with_capacity(input.len());
         let mut copied = 0; // `input[..copied]` is already in `out`
         let mut i = 0;
+        let is_space = |b: u8| b.is_ascii_whitespace() || b == 0x0B;
         let skip_ws = |mut i: usize| {
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            while i < bytes.len() && is_space(bytes[i]) {
                 i += 1;
             }
             i
@@ -441,13 +466,16 @@ impl ReplicaAwarePool {
                 break;
             }
             let key_start = i;
-            while i < bytes.len() && bytes[i] != b'=' && !bytes[i].is_ascii_whitespace() {
+            while i < bytes.len() && bytes[i] != b'=' && !is_space(bytes[i]) {
                 i += 1;
             }
             let key = &input[key_start..i];
+            if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_') {
+                return None; // not a keyword (or `=` without keyword)
+            }
             i = skip_ws(i);
-            if i == bytes.len() || bytes[i] != b'=' || key.is_empty() {
-                return None; // keyword without `=` (or `=` without keyword)
+            if i == bytes.len() || bytes[i] != b'=' {
+                return None; // keyword without `=`
             }
             i = skip_ws(i + 1);
             let value_start = i;
@@ -465,7 +493,7 @@ impl ReplicaAwarePool {
                     }
                 }
             } else {
-                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                while i < bytes.len() && !is_space(bytes[i]) {
                     i += if bytes[i] == b'\\' { 2 } else { 1 };
                 }
             }
