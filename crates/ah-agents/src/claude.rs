@@ -5541,7 +5541,7 @@ mod tests {
     /// server at all.
     #[tokio::test]
     #[serial_test::parallel(env)]
-    async fn test_an_interactive_launch_puts_its_mcp_config_before_the_prompt() {
+    async fn test_prepare_launch_interactive_puts_its_mcp_config_before_the_prompt() {
         use crate::mcp_config::{McpServerConfig, McpTransportType};
 
         let agent = ClaudeAgent {
