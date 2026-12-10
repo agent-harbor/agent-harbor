@@ -33,6 +33,7 @@ export default defineConfig(
     '**/.vinxi',
     '**/.output',
     '**/.next',
+    '**/storybook-static',
     '.tmp/**',
     '.yarn/**',
     '.pnp.cjs',

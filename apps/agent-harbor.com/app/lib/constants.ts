@@ -20,6 +20,9 @@ export const loginUrl = `${appUrl}/auth/login`;
 
 export const docsUrl = 'https://docs.agent-harbor.com';
 
+/** The user guide to the sandbox, linked from the Sandboxing & Security page. */
+export const sandboxingDocsUrl = `${docsUrl}/features/sandboxing`;
+
 /**
  * `install.agent-harbor.com` serves the bundled install script as text/plain,
  * so it can be piped straight into a shell. Keep the flags in sync with the

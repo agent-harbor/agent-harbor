@@ -236,6 +236,9 @@ webui/shared/dist/
 _pagefind
 out/
 
+# Storybook static build output (`yarn build:storybook`)
+storybook-static/
+
 # AgentHarborFS runtime state (created during sandbox execution)
 **/.agentharborfs-runtime/
 

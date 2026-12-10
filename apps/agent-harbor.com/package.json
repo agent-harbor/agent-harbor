@@ -9,7 +9,8 @@
     "test": "node --import tsx --test \"test/**/*.test.tsx\"",
     "lint": "eslint",
     "storybook": "storybook dev -p 6007",
-    "build:storybook": "storybook build"
+    "build:storybook": "storybook build",
+    "verify:site": "node --import tsx scripts/verify-built-site.ts out"
   },
   "dependencies": {
     "@chenglou/pretext": "^0.0.4",

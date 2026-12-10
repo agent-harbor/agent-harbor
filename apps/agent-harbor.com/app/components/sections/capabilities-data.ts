@@ -15,19 +15,19 @@ export interface Capability {
 
 export const capabilities: Capability[] = [
   {
-    label: 'The most advanced agent sandbox',
+    label: 'A sandbox built for coding agents',
     title: 'Isolated Execution',
     description:
-      'Spawn agents in copy-on-write sandboxes that mirror your production environment without risking data integrity. Spawn new worktrees with 10x faster boot-up time and >100x less disk usage compared to git.',
+      'Run every agent in a kernel-enforced sandbox, and give it a copy-on-write branch of your repository instead of your checkout. A branch shares every unchanged file with your checkout, so it starts without a copy and keeps your warm build caches.',
     checks: [
-      'Ephemeral Containerization',
-      'State Persistence Layers',
-      'Resource Quota Policing',
+      'Copy-on-Write Workspaces',
+      'Hidden Credentials',
+      'cgroups v2 Resource Limits',
       'Filesystem- and network-level control',
     ],
     image: '/showcase/webui-branch-here.png',
     imageAlt: 'Copy-on-write filesystem branching and in-timeline fork point in Agent Harbor WebUI',
-    badge: '<10ms CoW Fork · Kernel Sandboxed',
+    badge: 'Copy-on-Write Branches · Kernel Sandboxed',
   },
   {
     label: 'Anti-halting harness',

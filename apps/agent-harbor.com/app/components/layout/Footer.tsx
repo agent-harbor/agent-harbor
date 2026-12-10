@@ -39,6 +39,12 @@ export default function Footer() {
             </svg>
           </a>
           <a
+            href="/security"
+            className="text-on-surface-variant hover:text-primary-fixed transition-colors font-label text-sm"
+          >
+            Security
+          </a>
+          <a
             href="https://docs.agent-harbor.com/"
             target="_blank"
             rel="noopener noreferrer"

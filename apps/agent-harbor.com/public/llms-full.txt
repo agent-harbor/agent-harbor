@@ -93,7 +93,7 @@ ah agy "Audit the API routes for missing rate limits"
 
 When you run `ah <agent>`, Agent Harbor starts in **Minimal-Impact Mode** with six automatic defaults:
 1. **Native TUI (`--agent-ui-style native`)**: You interact with the third-party agent's exact native terminal interface. Press `Ctrl+B` (or the configured overlay key) at any time to toggle the Agent Harbor session viewer overlay.
-2. **Default Local Sandbox (`--sandbox-type local`)**: The agent runs inside Agent Harbor's custom cross-platform sandbox (tailored for agentic development across Linux, macOS, and Windows) with Outbound Secret Shielding active when configured.
+2. **Default Local Sandbox (the built-in `local` profile, `--sandbox-profile local`)**: The agent runs inside Agent Harbor's custom cross-platform sandbox (tailored for agentic development across Linux, macOS, and Windows) with Outbound Secret Shielding active when configured.
 3. **In-Place Working Copy (`--working-copy in-place`)**: The agent operates directly in your current working directory without moving your files or creating an isolated clone unless you request `--branch <name>`, `--working-copy isolated`, or `--from-snapshot <id>`.
 4. **Enabled Anti-Halting Supervision**: Agent Harbor's live Anti-Halting Monitor watches the agent's PTY and command trace to detect stalled turns, infinite tool loops, and hung background commands.
 5. **Enabled Remote Control & Session Persistence (When Logged In)**: If a remote server is configured (`startup.remote_server`, `network.service_base_url`, `AH_REMOTE_SERVER`, `AH_REST_BASE_URL`, or `[servers.<name>]`) and you are logged in (`ah login`), the auto-spawned local daemon automatically streams your `.ahr` session recording to the remote server and exposes the live session for remote viewing, prompting, and takeover from your phone or browser.
@@ -239,7 +239,7 @@ ah claude \
   - `--from-snapshot <SNAPSHOT_ID>`: Materialize workspace from a snapshot before starting.
 - **Sandboxing & Security**:
   - `--no-sandbox`: Disable Agent Harbor's sandbox (also auto-enabled when a native bypass flag like `--dangerously-skip-permissions` or `--yolo` is passed).
-  - `--sandbox-type <local|devcontainer|vm>`: Sandbox isolation tier (default: `local`).
+  - `--sandbox-profile <NAME>` (or `--sandbox=<NAME>`): Sandbox profile to run under (default: the built-in `local` profile; the built-ins `devcontainer` and `vm` select those kinds).
   - `--allow-network <true|false>`: Permit unrestricted outbound network inside the sandbox.
   - `--allow-dynamic-domains`: Arm the dynamic egress broker (`ah agent request-domain`).
   - `--allowed-sudo-commands <CMD,...>` / `--allow-dynamic-sudo`: Scoped privilege elevation inside the sandbox.

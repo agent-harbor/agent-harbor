@@ -7,7 +7,7 @@
 
 import { useState, useEffect } from 'react';
 import Image from 'next/image';
-import { scrollToElement } from '../../lib/utils';
+import { scrollToElementOrNavigate } from '../../lib/utils';
 import { docsUrl, loginUrl } from '../../lib/constants';
 
 export default function Navbar() {
@@ -44,16 +44,22 @@ export default function Navbar() {
             for existing users and must never be the thing that gets hidden. */}
         <div className="flex gap-4 md:gap-8 items-center">
           <a
-            href="#"
+            href="/"
             className="hidden md:inline-block text-primary font-bold border-b-2 border-primary pb-1 font-label text-sm"
           >
             Home
           </a>
           <a
-            href="#capabilities"
+            href="/#capabilities"
             className="hidden md:inline-block text-on-surface-variant font-medium hover:text-primary transition-colors duration-300 font-label text-sm"
           >
             Features
+          </a>
+          <a
+            href="/security"
+            className="hidden md:inline-block text-on-surface-variant font-medium hover:text-primary transition-colors duration-300 font-label text-sm"
+          >
+            Security
           </a>
           <a
             href={docsUrl}
@@ -62,7 +68,7 @@ export default function Navbar() {
             Docs
           </a>
           <button
-            onClick={() => scrollToElement('install')}
+            onClick={() => scrollToElementOrNavigate('install')}
             className="hidden md:inline-block bg-primary text-on-primary px-6 py-2 font-bold font-label text-sm transition-transform active:scale-95 shadow-[0px_0px_15px_-2px_#8ff5ff] cursor-pointer"
           >
             Install
