@@ -79,7 +79,7 @@
 *** Verification
     - test_name: a_create_with_no_answer_reloads_the_list_and_warns
       description: An API stub that creates the key and then fails the request with a network error; the list is fetched again, the new key's row is shown, and the banner carries the may-have-been-created text. Control: a create that answers shows the key-created modal.
-      status: passing 2026-12-10 at 56d799a73 (=webui/app/src/components/portal/__tests__/PortalApiKeyManager.test.tsx=; the real component and portal client over a =fetch= stub that stores the key, then rejects with =TypeError=); failing on agents 0bd84ae1f, the list read once ("expected 1 to be 2"). Controls in the same file: =a_create_that_answers_shows_the_key_created_modal= and =a_create_the_server_refuses_keeps_the_modal_and_shows_its_reason=, passing on both commits. Passing again 2026-12-10 at b93105e06 with the review's cases beside it: =a_create_whose_answer_is_lost_cut_off_reloads_the_list_and_warns=, =a_create_whose_answer_is_lost_gateway_timeout_reloads_the_list_and_warns=, =a_create_with_no_answer_whose_reload_fails_still_warns= and =a_create_with_no_answer_frees_the_create_button_during_the_reload=, all four failing on 142d99814 (8 tests, 4 failed) and passing at b93105e06 (43 tests in =src/components/portal/__tests__/=)
+      status: passing 2026-12-10 at 56d799a73 (=webui/app/src/components/portal/__tests__/PortalApiKeyManager.test.tsx=; the real component and portal client over a =fetch= stub that stores the key, then rejects with =TypeError=); failing on agents 0bd84ae1f, the list read once ("expected 1 to be 2"). Controls in the same file: =a_create_that_answers_shows_the_key_created_modal= and =a_create_the_server_refuses_keeps_the_modal_and_shows_its_reason=, passing on both commits. Passing again 2026-12-10 at b93105e06 with the review's cases beside it: =a_create_whose_answer_is_lost_cut_off_reloads_the_list_and_warns=, =a_create_whose_answer_is_lost_gateway_timeout_reloads_the_list_and_warns=, =a_create_with_no_answer_whose_reload_fails_still_warns= and =a_create_with_no_answer_frees_the_create_button_during_the_reload=, all four failing on 142d99814 (8 tests, 4 failed) and passing at b93105e06 (43 tests in =src/components/portal/__tests__/=). Passing again 2026-12-10 at 6c258f672 (9 tests in the file, 44 in the directory, three repeat runs green) after the second review: =a_create_with_no_answer_warns_and_frees_the_create_button_during_the_reload= (the previous test renamed, now also asserting the warning while the reload hangs) and =a_second_create_during_the_reload_keeps_its_own_banner= fail on a68e41aed and pass at 6c258f672
     - test_name: an_expired_key_is_dimmed_like_a_revoked_one_and_has_no_revoke
       description: An active key, an active key whose =expires_at= is past and a revoked key; the expired row shows Expired, carries the revoked row's dimming, unlike the active row, and neither offers Revoke; the active row does.
       status: passing 2026-12-10 at 56d799a73; failing on agents 0bd84ae1f, the expired row undimmed (class '' against the revoked row's 'bg-surface-hover/50') and keeping Revoke
@@ -87,19 +87,21 @@
 *** Implementation Details
     - Committed test-first: 3d6152a81 adds the tests as =it.fails=; 56d799a73 fixes the code and drops =it.fails=.
     - No answer is what the portal client can tell apart: =createPortalApiClient='s =request= throws =PortalNoAnswerError= when =fetch= itself rejects (connection failed or lost, abort, time-out), when a proxy answers 504 Gateway Timeout, and when a success status arrives with a body that is lost or unreadable (b93105e06, after the review): in each the request may have taken effect. Any other answer the server gave still throws =PortalApiError=. The client sets no time-out of its own, so a time-out is whatever the browser, a proxy or the network ends the request with.
-    - =handleCreateKey= on =PortalNoAnswerError= closes the create modal, clears its fields and frees the Create button, awaits the list reload, then sets the error banner to PORT-14's text; a reload that also fails adds "The key list did not reload: <reason>". Any other failure keeps the modal open with the server's message, as before.
+    - =handleCreateKey= on =PortalNoAnswerError= closes the create modal, clears its fields, frees the Create button and sets the error banner to PORT-14's text at once, then reloads the list (=fetchKeys({ keepBanner: true })=, which returns why a read failed instead of setting the banner). A reload that also fails adds "The key list did not reload: <reason>", but only while the warning still stands, so a later action's banner is never overwritten (6c258f672). Any other failure keeps the modal open with the server's message, as before.
+    - Not in the spec: the reload-failure sentence goes beyond PORT-14's banner text (see the question below). A complete 2xx body that is not JSON (an HTML fallback page) also counts as no answer.
     - =keyStatus= (active, expired, revoked) drives the row's dimming, the status chip and the Revoke action, so an expired key is dimmed exactly as a revoked one and has no Revoke; the row carries the status as =data-key-status= for e2e selectors.
     - Not changed here: the revoked rows' dimming is still the =bg-surface-hover/50= row background that PORT-12 asks to replace with =--text-secondary= text; the expired row follows whatever the revoked row uses.
 
 *** Key Source Files
     - webui/app/src/components/portal/PortalApiKeyManager.tsx - =handleCreateKey= (the no-answer branch), =keyStatus= and the status cell, row and Revoke action it drives.
-    - webui/app/src/services/portal/api.ts - =PortalNoAnswerError=, thrown by =request= when =fetch= rejects.
+    - webui/app/src/services/portal/api.ts - =PortalNoAnswerError=, thrown by =request= when =fetch= rejects, on a 504, and when a success status's body is lost or unreadable.
     - webui/app/src/components/portal/__tests__/PortalApiKeyManager.test.tsx - the Verification tests and their controls.
 
 *** Outstanding Tasks
     - [x] Write the test above first; it fails on today's code, which shows the error message and does not reload the list.
     - [ ] The WebUI Playwright e2e suites and the Storybook screenshot captures of the API-keys page were not run in the cloud session (they need the served stack); they run on the landing host. The stand-in's =key-002= (=stand-ins/portal.ts=) expires 2026-06-01, so the API-keys stories now draw it as Expired, dimmed and without Revoke.
     - [ ] Question for the owner: PORT-14 names a network error or a time-out; should a proxy's 502 Bad Gateway, after which the server may also have created the key, count as no answer too? Today it is an answer (=PortalApiError=, or the body's parse error), so the modal stays open.
+    - [ ] Question for the owner: when the reload after a lost create answer fails too, the banner adds "The key list did not reload: <reason>" after PORT-14's text, since the list it asks the user to check is not there. Should PORT-14 name that case and its wording, or should the banner keep PORT-14's text alone?
 
 ** WBG-M4: An answered question's row names the person who answered
    :PROPERTIES:
@@ -149,18 +151,18 @@
 
 *** Deliverables
     - [x] =humanAuthor= (=webui/shared/src/lib/activity-feed/feed-items.ts=) makes a =user_input= =self= only by the viewer's account id, or, with no account id, while the session has no other human participant; otherwise the row is an =operator= named by its =userName=, or "Unknown" with the initials =?= ([[file:../specs/Design-System/WebUI/activity-feed-gui.md][activity-feed-gui.md]] FST-1). A display name equal to the viewer's, or one of =SELF_NAMES=, no longer makes a row =self=.
-    - [x] The feed knows the session's human participants (the session's owner and the account ids of its =user_input= events).
+    - [ ] The feed knows the session's human participants (the session's owner and the account ids of its =user_input= events). Done in =feed-items.ts= (the inputs' and resumes' account ids, and =FeedOptions.ownerId=), but left open: no page supplies the owner, or the viewer (=self=), to =ActivityFeed= yet.
 
 *** Verification
     - test_name: is not the viewer in a session another operator has joined
       file: webui/app/src/components/activity-feed/__tests__/feed-authors.test.ts
       description: A session with inputs from the viewer's account id and from another account id, plus one =user_input= with no =user_id= and no =user_name=; the third row is an =operator= labelled Unknown, not You. Control: the same unattributed input in a session with no other participant is =self=.
-      status: passing 2026-12-10 at d6a8f53ee (9 tests in the file); failing on 17238526f as plain =it= with roles =[self, operator, self]=, expected =[self, operator, operator]=, as on 2026-12-01. The new cases beside it (Unknown with the initials =?=, a session owned by another account, the viewer's display name with and without an account id) failed the same way on 17238526f and pass at d6a8f53ee; the controls pass on both
+      status: passing 2026-12-10 at d6a8f53ee (9 tests in the file); failing on 17238526f as plain =it= with roles =[self, operator, self]=, expected =[self, operator, operator]=, as on 2026-12-01. The new cases beside it (Unknown with the initials =?=, a session owned by another account, the viewer's display name with and without an account id) failed the same way on 17238526f and pass at d6a8f53ee; the controls pass on both. Passing again 2026-12-10 at 6c258f672 (10 tests) with =is not the viewer after another operator resumed the session=, which fails on a68e41aed ([self] for [operator])
 
 *** Implementation Details
     - Committed test-first: 6408c1b08 adds the new cases as =it.fails=; d6a8f53ee fixes =humanAuthor= and drops =it.fails=.
     - =humanAuthor=: an input with an account id is =self= only when the id is the viewer's, otherwise an operator named by its =user_name= (else its id). With no account id it is =self= only while no participant other than the viewer is known; otherwise an operator named by its =user_name=, or "Unknown" with the initials =?=. =SELF_NAMES= is gone, and the viewer's display name only labels the person mark.
-    - The participants (=Context.participants=, built by =humanParticipants=) are =FeedOptions.ownerId= plus the account ids of the session's =user_input= events, sub-agent prompts left out. =ActivityFeed= passes its new =ownerId= prop through; no page passes an owner or a viewer (=self=) to it yet, so until one does a live feed knows the participants only from its inputs.
+    - The participants (=Context.participants=, built by =humanParticipants=) are =FeedOptions.ownerId=, the account ids of the session's =user_input= events (sub-agent prompts left out) and the =participant_id= of its =session_resumed= events (6c258f672, after the second review: FST-1 counts every other human participant). =ActivityFeed= passes its new =ownerId= prop through; it needs =self= too, or the owner counts as another participant. No page passes an owner or a viewer (=self=) to it yet, so until one does a live feed knows the participants only from its events.
     - =selfAuthor= builds the viewer's author for inputs and for a resume's =participant_id=.
     - The synthetic authors-and-models fixture gives the same human rows before and after the change.
 
@@ -171,6 +173,8 @@
 
 *** Outstanding Tasks
     - [x] Make the test above pass and change its =it.fails= to =it=.
+    - [ ] Pass the viewer (=self=) and the owner (=ownerId=) to =ActivityFeed= on the task page and in =SharedSessionView= (which today knows only the owner's display name), so a shared session's viewer does not see the owner's unattributed inputs as theirs.
+    - [ ] Question for the owner: the recorders write placeholder names with no account id (=native-session= in =crates/ah-tui/src/record.rs=, the session watchers' ingest and =session_import.rs=; =user= in the REST server's ACP bridge and executor). FST-1 names such a row by its =userName= in a session with other participants, so it reads as an operator called "native-session". Should placeholder names count as no name ("Unknown", =?=)?
     - [ ] Not run in the cloud session: =gui-styles.test.ts= and =pipe-bytes.test.tsx= in the same directory (they load =ah-recording:= fixtures, which need =ah= on =PATH=), the WebUI e2e suites and the Storybook captures; they run on the landing host.
 
 ** WBG-M7: Rows after a pending fork keep readable text
