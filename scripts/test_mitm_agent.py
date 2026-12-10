@@ -863,10 +863,6 @@ def run_ah(
         env["GEMINI_CLI_TRUST_WORKSPACE"] = "true"
     elif spec.name == "grok":
         env.setdefault("AH_GROK_MAX_TURNS", "1")
-    elif spec.name == "minimax-code":
-        # mcode's region defaults to China when MAVIS_REGION is unset; the
-        # default route is the global API (spec § Measured behaviour).
-        env.setdefault("MAVIS_REGION", "en")
     return subprocess.run(
         command, timeout=child_timeout(), env=env, stdin=subprocess.DEVNULL
     ).returncode
