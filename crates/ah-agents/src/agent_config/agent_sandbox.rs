@@ -22,6 +22,19 @@
 //! loosens (a writable path, an allowed domain, `enabled = false`) and has no
 //! form leaves the agent stricter than asked: `unsupported`, never a
 //! weakening.
+//!
+//! The sandbox is this session's own. An agent that reads it only from its
+//! home (Copilot's `settings.json`, Cursor's `sandbox.json`, Grok's
+//! `config.toml` and `sandbox.toml`, Qwen's `settings.json`) would hand one
+//! session's looser value to every concurrent session of the agent when that
+//! home is the managed home they share, and a teardown would put it back
+//! under them; there each such field is refused `no-session-private-location`
+//! (`session_settings::keep_out_of_shared_home`), a weakening when its value
+//! narrows, so `strict = true` still fails the launch. A field whose own line
+//! writes nothing goes with the line that carries it (Copilot's
+//! `allowed-domains` with the `network` line's `allowedHosts`, Grok's
+//! `filesystem` and paths with its one profile); a field that holds on its
+//! own (Copilot's sandbox writes the workspace) stays.
 
 use std::path::PathBuf;
 
@@ -38,13 +51,21 @@ use serde_json::{Value, json};
 use super::delivery::NativeSites;
 use super::promoted_forms::{PlanContext, promoted_form, toml_inline};
 use super::report::ReportResult;
-use super::session_settings::{Effect, Facets, Outputs, doc_label, dotted};
+use super::session_settings::{
+    Effect, Facets, Outputs, doc_label, dotted, keep_out_of_shared_home,
+};
 
 /// One field's plan: its effects, how the report names them, and its loss.
 struct FieldPlan {
     effects: Vec<Effect>,
     native: String,
     loss: Option<String>,
+    /// The field whose line writes the setting this field holds through,
+    /// when its own line writes nothing (Copilot's `allowed-domains` ride
+    /// the `network` line's `allowedHosts`; Grok's one profile carries
+    /// `filesystem` and the paths): the field is delivered only with that
+    /// line.
+    carried_by: Option<&'static str>,
 }
 
 /// Why a field is not delivered, and whether that weakens the sandbox.
@@ -104,14 +125,23 @@ fn ok(effects: Vec<Effect>, native: impl Into<String>) -> Planned {
         effects,
         native: native.into(),
         loss: None,
+        carried_by: None,
     })
 }
 
 fn holds(native: impl Into<String>) -> Planned {
-    ok(
-        Vec::new(),
-        format!("holds with no setting: {}", native.into()),
-    )
+    carried(None, native)
+}
+
+/// A field that holds with no setting of its own, through the setting of
+/// the `by` field's line when there is one ([`FieldPlan::carried_by`]).
+fn carried(by: Option<&'static str>, native: impl Into<String>) -> Planned {
+    Ok(FieldPlan {
+        effects: Vec::new(),
+        native: format!("holds with no setting: {}", native.into()),
+        loss: None,
+        carried_by: by,
+    })
 }
 
 fn lost(reason: impl Into<String>, weakening: bool) -> Planned {
@@ -145,6 +175,7 @@ pub(super) fn plan(
         )),
     });
     let strict = sandbox.strict();
+    let mut fields = Vec::new();
     for (field, layer) in set_fields(sandbox) {
         let key = format!("agent-config.agent-sandbox.{field}");
         let name = format!("agent-sandbox.{field}");
@@ -170,6 +201,24 @@ pub(super) fn plan(
                 plan_field(shape, field, sandbox, context)
             }
         };
+        fields.push(FieldLine {
+            field,
+            key,
+            name,
+            layer,
+            weakens,
+            planned,
+        });
+    }
+    keep_out_of_shared_home_fields(&mut fields, context);
+    for FieldLine {
+        key,
+        name,
+        layer,
+        planned,
+        ..
+    } in fields
+    {
         match planned {
             // A partial feature names what some values lose; the shape
             // reports the loss of the value at hand (an allow-list delivered
@@ -202,6 +251,53 @@ pub(super) fn plan(
             ),
             Vec::new(),
         );
+    }
+}
+
+/// One field's line before it is reported.
+struct FieldLine {
+    field: &'static str,
+    key: String,
+    name: String,
+    layer: LayerRef,
+    /// Whether the field's value narrows the agent, so losing it weakens the
+    /// sandbox.
+    weakens: bool,
+    planned: Planned,
+}
+
+/// Refuse the fields that would write into a managed home the agent's
+/// concurrent sessions share (`keep_out_of_shared_home`), and with each the
+/// fields its line carries ([`FieldPlan::carried_by`]); a field that holds
+/// on its own stays. Each refusal is a weakening when the field's value
+/// narrows the agent (the module's rule for a field that is not delivered).
+fn keep_out_of_shared_home_fields(fields: &mut [FieldLine], context: &PlanContext) {
+    let mut refused: Vec<(&'static str, String)> = Vec::new();
+    for line in fields.iter_mut() {
+        let Ok(plan) = &mut line.planned else {
+            continue;
+        };
+        if let Err(not_placed) = keep_out_of_shared_home(&mut plan.effects, &context.home) {
+            let reason = not_placed.reason();
+            line.planned = lost(reason.clone(), line.weakens);
+            refused.push((line.field, reason));
+        }
+    }
+    for line in fields.iter_mut() {
+        let Ok(FieldPlan {
+            carried_by: Some(carrier),
+            ..
+        }) = &line.planned
+        else {
+            continue;
+        };
+        let carrier = *carrier;
+        if let Some((_, reason)) = refused.iter().find(|(field, _)| *field == carrier) {
+            line.planned = lost(
+                format!("{reason} (the `{carrier}` line carries this field)"),
+                line.weakens,
+            );
+        }
     }
 }
 
@@ -507,6 +603,7 @@ fn codex(field: &str, sandbox: &ResolvedAgentSandbox) -> Planned {
                 effects: vec![Effect::Args(vec!["-c".to_string(), argument.clone()])],
                 native: format!("`-c {argument}`"),
                 loss,
+                carried_by: None,
             })
         }
         "allowed-domains" => lost(
@@ -561,6 +658,7 @@ fn gemini(field: &str, sandbox: &ResolvedAgentSandbox) -> Planned {
                 effects: vec![set(doc, "tools.sandboxNetworkAccess", Value::Bool(access))],
                 native: in_doc(doc, &format!("`tools.sandboxNetworkAccess` = {access}")),
                 loss,
+                carried_by: None,
             })
         }
         _ => lost("Gemini CLI has no form for it", narrows(sandbox, field)),
@@ -640,7 +738,10 @@ fn copilot(field: &str, sandbox: &ResolvedAgentSandbox, context: &PlanContext) -
             }
             ok(effects, in_doc(doc, &native))
         }
-        "allowed-domains" => holds("carried by the `network` line's `allowedHosts`"),
+        "allowed-domains" => carried(
+            Some("network"),
+            "carried by the `network` line's `allowedHosts`",
+        ),
         "denied-domains" => {
             let hosts = values(&sandbox.denied_domains);
             ok(
@@ -815,10 +916,21 @@ fn grok(field: &str, sandbox: &ResolvedAgentSandbox) -> Planned {
     } else {
         "network"
     };
+    // The line that writes `[sandbox] profile` (none: Grok's default).
+    let profile_line = if sandbox.enabled.is_some() {
+        Some("enabled")
+    } else if sandbox.filesystem.is_some() {
+        Some("filesystem")
+    } else {
+        None
+    };
     match field {
         "enabled" | "filesystem" => {
             if field == "filesystem" && sandbox.enabled.is_some() {
-                return holds("carried by the `enabled` line's `[sandbox] profile`");
+                return carried(
+                    Some("enabled"),
+                    "carried by the `enabled` line's `[sandbox] profile`",
+                );
             }
             let profile = if grok_needs_profile(sandbox) {
                 GROK_PROFILE
@@ -842,11 +954,11 @@ fn grok(field: &str, sandbox: &ResolvedAgentSandbox) -> Planned {
                         true,
                     )
                 } else {
-                    holds("the sandbox is off")
+                    carried(profile_line, "the sandbox is off")
                 };
             }
             if !grok_needs_profile(sandbox) {
-                return holds("Grok's built-in profile");
+                return carried(profile_line, "Grok's built-in profile");
             }
             let mut effects = Vec::new();
             if field == profile_owner {
@@ -896,6 +1008,7 @@ fn grok(field: &str, sandbox: &ResolvedAgentSandbox) -> Planned {
                      $GROK_HOME/sandbox.toml"
                 ),
                 loss,
+                carried_by: (field != profile_owner).then_some(profile_owner),
             })
         }
         "auto-allow-shell" => {
@@ -962,6 +1075,7 @@ fn muse(field: &str, sandbox: &ResolvedAgentSandbox) -> Planned {
                 ])],
                 native: format!("`--sandbox-network {mode}`"),
                 loss,
+                carried_by: None,
             })
         }
         _ => lost("Muse has no form for it", narrows(sandbox, field)),
@@ -1007,6 +1121,7 @@ fn minimax(field: &str, sandbox: &ResolvedAgentSandbox) -> Planned {
                     effects,
                     native: in_doc(doc, "`sandbox.network.policy.mode` = \"deny\""),
                     loss: Some("network allow-list → deny".to_string()),
+                    carried_by: None,
                 });
             }
             effects
@@ -1067,6 +1182,7 @@ fn qwen(field: &str, sandbox: &ResolvedAgentSandbox) -> Planned {
                 )],
                 native: in_doc(doc, &format!("`tools.executionSandbox.network` = {mode:?}")),
                 loss,
+                carried_by: None,
             })
         }
         _ => lost("Qwen Code has no form for it", narrows(sandbox, field)),

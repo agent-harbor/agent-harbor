@@ -594,7 +594,10 @@ pub fn plan(
             });
             continue;
         };
-        match delivery.place(&sites, &native.relative, native.contents.into_bytes()) {
+        // A rule is this session's own: never into a managed home the
+        // agent's concurrent sessions share (`place_session_value`); an
+        // `always` rule then joins the instructions' fallback.
+        match delivery.place_session_value(&sites, &native.relative, native.contents.into_bytes()) {
             Ok(placement) if form == RuleFile::AmpInclude => {
                 let mention = format!(
                     "@{}/{}",

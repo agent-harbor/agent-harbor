@@ -208,7 +208,9 @@ fn resolve_user(toml_text: &str) -> AgentConfigResolution {
 }
 
 /// Plan `resolution` for `target` into fresh temporary directories (a
-/// managed home), writing nothing.
+/// managed home of the session's own, rule 2's location for a rule file too;
+/// a shared one takes none: `agent_config_shared_managed_home.rs`), writing
+/// nothing.
 fn plan_for(resolution: &AgentConfigResolution, target: &TargetAgent) -> AgentConfigPlan {
     let root = tempfile::tempdir().expect("tempdir");
     let home = root.path().join("home");
@@ -217,7 +219,7 @@ fn plan_for(resolution: &AgentConfigResolution, target: &TargetAgent) -> AgentCo
     fs::create_dir_all(&workspace).unwrap();
     let context = DeliveryContext {
         session_dir: root.path().join("session"),
-        home: AgentHome::Managed(home),
+        home: AgentHome::SessionPrivate(home),
         workspace,
         first_turn: true,
     };

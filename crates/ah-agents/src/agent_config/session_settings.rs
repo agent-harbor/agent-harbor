@@ -50,7 +50,7 @@ use ah_scenario_format::agent_question::config_facet::{ConfigFacet, ConfigSuppor
 use serde_json::{Map, Value};
 
 use super::delivery::{
-    AgentHome, DeliveryPlanner, LaunchSite, NO_SESSION_PRIVATE_LOCATION, NativeSites,
+    AgentHome, DeliveryPlanner, LaunchSite, NO_SESSION_PRIVATE_LOCATION, NativeSites, NotPlaced,
 };
 use super::keyed_files::{KeyedFile, KeyedFormat, LAUNCHER_SETTINGS_FLAG};
 use super::report::{LaunchReport, ReportLine, ReportResult};
@@ -678,6 +678,70 @@ impl Outputs {
             }
         }
     }
+
+    /// [`keep_out_of_shared_home`] for every delivering line planned from
+    /// index `first` on: a line that needs a managed home the agent's
+    /// concurrent sessions share becomes `unsupported` with the refusal's
+    /// reason. A line's `required` stays, so a required item still fails the
+    /// launch.
+    pub(super) fn keep_out_of_shared_home(&mut self, first: usize, home: &AgentHome) {
+        for planned in self.planned.iter_mut().skip(first) {
+            if !planned.line.result.reached_agent() {
+                continue;
+            }
+            if let Err(not_placed) = keep_out_of_shared_home(&mut planned.effects, home) {
+                planned.line.result = ReportResult::Unsupported;
+                planned.line.detail = not_placed.reason();
+            }
+        }
+    }
+}
+
+/// Keep a value of this session's own — a language server, a field of the
+/// agent's sandbox — out of a managed home the agent's concurrent sessions
+/// share ([`AgentHome::Managed`]): every other session of the agent would
+/// read it there (`specs/Shared-Agent-Configuration/README.md` § Delivery,
+/// rule 2). In such a home a file that has another location loses the
+/// home's, and an effect with no other location — a settings document the
+/// agent reads from that home, a file only the home holds — is the refusal
+/// returned. In any other home nothing changes.
+pub(super) fn keep_out_of_shared_home(
+    effects: &mut [Effect],
+    home: &AgentHome,
+) -> Result<(), NotPlaced> {
+    let AgentHome::Managed(shared) = home else {
+        return Ok(());
+    };
+    for effect in effects.iter_mut() {
+        if let Effect::File {
+            sites, relative, ..
+        } = effect
+        {
+            let Some(dir) = sites.home else {
+                continue;
+            };
+            if sites.launch.is_none() && sites.workspace.is_none() {
+                return Err(NotPlaced::SharedHome {
+                    path: shared.join(dir).join(relative),
+                    elsewhere: None,
+                });
+            }
+            sites.home = None;
+        } else if let Some(doc) = effect.doc() {
+            if let DocLocation::ManagedHomeFile {
+                home: managed,
+                file,
+                ..
+            } = doc_location(doc, home)
+            {
+                return Err(NotPlaced::SharedHome {
+                    path: managed.join(file),
+                    elsewhere: None,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -793,28 +857,24 @@ pub const SESSION_FILE_VARIABLES: &[&str] = &[
 ];
 
 fn doc_location(doc: SettingsDoc, home: &AgentHome) -> DocLocation {
-    let agent_home: &Path = match home {
-        AgentHome::Managed(path) | AgentHome::Host(path) => path,
-    };
+    let agent_home: &Path = home.path();
     // A file the agent's home holds, which only a managed home lets
     // delivery merge into; the user's own is never written.
     let managed = |file: &'static str,
                    format: KeyedFormat,
                    launcher_rewrites: bool,
-                   agent: &str| {
-        match home {
-            AgentHome::Managed(path) => DocLocation::ManagedHomeFile {
-                home: path.clone(),
-                file,
-                format,
-                launcher_rewrites,
-            },
-            AgentHome::Host(_) => DocLocation::Unavailable(format!(
-                "{NO_SESSION_PRIVATE_LOCATION}: {agent} reads it only from ~/{file}, which \
+                   agent: &str| match home.managed() {
+        Some(path) => DocLocation::ManagedHomeFile {
+            home: path.to_path_buf(),
+            file,
+            format,
+            launcher_rewrites,
+        },
+        None => DocLocation::Unavailable(format!(
+            "{NO_SESSION_PRIVATE_LOCATION}: {agent} reads it only from ~/{file}, which \
                  delivery merges into only in an Agent Harbor-managed home (`--home-isolation \
                  isolated`); this launch uses the user's own home, whose file is never written"
-            )),
-        }
+        )),
     };
     let session_file = |env: &'static str, file: &'static str| {
         if std::env::var_os(env).is_some_and(|value| !value.is_empty()) {

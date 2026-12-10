@@ -11,6 +11,13 @@
 //! consented (README § Security). Each server gets its own report line; the
 //! agents that read every server from one file get that file once, holding
 //! every server of the launch, and each server's line depends on it.
+//!
+//! Language servers are this session's own: a form the agent reads only from
+//! a managed home its concurrent sessions share (Grok's `lsp.json` and
+//! `config.toml`, Copilot's `lsp-config.json`, Qwen's `.lsp.json` and
+//! `settings.json`) would start them, or switch them, in every other session
+//! of the agent, so there it is refused `no-session-private-location`
+//! (`session_settings::keep_out_of_shared_home`).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -32,9 +39,16 @@ use super::session_settings::{Effect, Facets, Outputs, doc_label, facet_loss};
 pub(super) fn plan(
     resolution: &AgentConfigResolution,
     facets: &Facets<'_>,
-    _context: &PlanContext,
+    context: &PlanContext,
     out: &mut Outputs,
 ) {
+    let first = out.planned.len();
+    plan_lines(resolution, facets, out);
+    out.keep_out_of_shared_home(first, &context.home);
+}
+
+/// `lsp.enabled` and every server's line, in the agent's native form.
+fn plan_lines(resolution: &AgentConfigResolution, facets: &Facets<'_>, out: &mut Outputs) {
     if let Some(value) = &resolution.lsp.enabled {
         plan_bool(facets, LSP_ENABLED, "lsp.enabled", value, out);
     }

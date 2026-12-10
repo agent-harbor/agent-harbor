@@ -1495,11 +1495,9 @@ fn json_mentions_permission(text: &str) -> bool {
 /// launch sets it (Gemini CLI 0.68.0 `utils/paths.ts` `homedir()`), else the
 /// launch's home.
 fn gemini_home(context: &DeliveryContext, launch: &super::LaunchFacts) -> PathBuf {
-    launch_var(launch, "GEMINI_CLI_HOME").map(PathBuf::from).unwrap_or_else(|| {
-        match &context.home {
-            AgentHome::Managed(home) | AgentHome::Host(home) => home.clone(),
-        }
-    })
+    launch_var(launch, "GEMINI_CLI_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| context.home.path().to_path_buf())
 }
 
 /// What the agent's own configuration, outside this launch, can do to the
@@ -2017,7 +2015,7 @@ impl OpenCodeLocations {
     /// own home the inherited ones.
     pub fn of(context: &DeliveryContext, var: &dyn Fn(&str) -> Option<String>) -> Self {
         let (home, config, data) = match &context.home {
-            AgentHome::Managed(home) => (
+            AgentHome::Managed(home) | AgentHome::SessionPrivate(home) => (
                 home.clone(),
                 home.join(".config"),
                 home.join(".local").join("share"),

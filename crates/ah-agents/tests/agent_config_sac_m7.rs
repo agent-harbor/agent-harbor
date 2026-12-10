@@ -198,9 +198,7 @@ impl Launch {
     }
 
     fn home(&self) -> &Path {
-        match &self.context.home {
-            AgentHome::Managed(home) | AgentHome::Host(home) => home,
-        }
+        self.context.home.path()
     }
 
     /// `text` with this launch's root spelled `<root>`.

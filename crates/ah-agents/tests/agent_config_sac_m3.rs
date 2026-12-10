@@ -101,8 +101,12 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(status.success(), "git {args:?} in {}", dir.display());
 }
 
-/// A temporary launch: a managed (or host) home and a git workspace whose
-/// `files` are committed.
+/// A temporary launch: a managed home of the session's own (or a host home)
+/// and a git workspace whose `files` are committed. The managed home is
+/// session-private, rule 2's location for instructions and rules
+/// (`specs/Shared-Agent-Configuration/README.md` § Delivery); a managed home
+/// the agent's concurrent sessions share takes none of them
+/// (`agent_config_shared_managed_home.rs`).
 struct Launch {
     _root: tempfile::TempDir,
     home: PathBuf,
@@ -129,7 +133,7 @@ impl Launch {
         let context = DeliveryContext {
             session_dir: root.path().join("session"),
             home: if managed {
-                AgentHome::Managed(home.clone())
+                AgentHome::SessionPrivate(home.clone())
             } else {
                 AgentHome::Host(home.clone())
             },

@@ -41,7 +41,7 @@ use ah_scenario_format::agent_question::config_facet_records::{
     INSTRUCTIONS, INSTRUCTIONS_AGENTS_MD,
 };
 
-use super::delivery::{AgentHome, DeliveryPlanner, NativeSites, Placement};
+use super::delivery::{DeliveryPlanner, NativeSites, Placement};
 use super::report::{LaunchReport, ReportLine, ReportResult};
 use super::rules::{self, RulesOutcome};
 use super::{
@@ -407,9 +407,7 @@ fn plan_gemini_context_file_name(
     own_name: &str,
 ) -> Result<GeminiSetting, String> {
     let context = delivery.context();
-    let home = match &context.home {
-        AgentHome::Managed(home) | AgentHome::Host(home) => home.clone(),
-    };
+    let home = context.home.path().to_path_buf();
     let system_settings = std::env::var_os(GEMINI_SETTINGS_ENV)
         .map(PathBuf::from)
         .unwrap_or_else(gemini_platform_system_settings);
@@ -619,8 +617,13 @@ fn place_instructions(
     let mut carried = None;
     if why.is_none() {
         match (facet.native_form, instruction_site(target.agent)) {
+            // The instructions are this session's own: a managed home the
+            // agent's concurrent sessions share would hand them to every one
+            // of those sessions, so they fall back to the system prompt or
+            // the first turn instead (`place_session_value`).
             (Some(NativeForm::Native { via: Via::File, .. }), Some((sites, name))) => {
-                match delivery.place(&sites, Path::new(name), file_text.into_bytes()) {
+                match delivery.place_session_value(&sites, Path::new(name), file_text.into_bytes())
+                {
                     Ok(placement) => carried = Some(Carried::File(placement)),
                     Err(not_placed) => why = Some(not_placed.reason()),
                 }

@@ -26,6 +26,17 @@
 //! written: the item is `unsupported` with reason
 //! [`NO_SESSION_PRIVATE_LOCATION`].
 //!
+//! The agent's managed home (`$AH_HOME/agents/<agent>`, [`AgentHome::Managed`])
+//! is one home for all of that agent's sessions, so whatever one session
+//! writes there is read by every concurrent session of the agent. A value of
+//! the session's own — its instructions and rules, its language servers, its
+//! agent sandbox — therefore never goes there:
+//! [`DeliveryPlanner::place_session_value`] skips that home, and the item is
+//! `unsupported` with reason [`NO_SESSION_PRIVATE_LOCATION`] when the agent
+//! offers no other location ([`NotPlaced::SharedHome`]). Only a home this
+//! session runs in alone ([`AgentHome::SessionPrivate`]) is rule 2's location
+//! for those values.
+//!
 //! [`DeliveryPlanner`] decides (reads only: it never creates a directory, so
 //! `ah agent-config preview` writes nothing); [`deliver`] writes what was
 //! planned; [`DeliveredAgentConfig::teardown`] removes exactly that.
@@ -36,7 +47,8 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 /// The reason an item is unsupported when the only native location is the
-/// user's own home in a host-home launch.
+/// user's own home in a host-home launch, or (for a value of the session's
+/// own) a managed home the agent's concurrent sessions share.
 pub const NO_SESSION_PRIVATE_LOCATION: &str = "no-session-private-location";
 
 /// The reason an item is unsupported when its file already exists in every
@@ -72,11 +84,38 @@ impl DeliveryRule {
 /// Whose home the agent runs with.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AgentHome {
-    /// An Agent Harbor-managed home (`--home-isolation isolated`, the
-    /// default): the agent's user-level locations in it are rule 2's.
+    /// The agent's Agent Harbor-managed home (`--home-isolation isolated`,
+    /// the default; `$AH_HOME/agents/<agent>`), which every concurrent
+    /// session of the agent runs in (`specs/Shared-Agent-Configuration/README.md`
+    /// § Delivery, rule 2). Its user-level locations are rule 2's, except for
+    /// a value of this session's own (instructions and rules, language
+    /// servers, the agent sandbox), which another session would read
+    /// ([`DeliveryPlanner::place_session_value`]).
     Managed(PathBuf),
+    /// An Agent Harbor-managed home this session runs in alone (a home of its
+    /// own, or its own overlay of the agent's managed home): rule 2's
+    /// location for everything, the session's own values included.
+    SessionPrivate(PathBuf),
     /// The caller's own home (`--home-isolation host`): never written.
     Host(PathBuf),
+}
+
+impl AgentHome {
+    /// The home directory.
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Managed(path) | Self::SessionPrivate(path) | Self::Host(path) => path,
+        }
+    }
+
+    /// The Agent Harbor-managed home delivery may write into, whether the
+    /// agent's sessions share it or not; `None` for the user's own home.
+    pub fn managed(&self) -> Option<&Path> {
+        match self {
+            Self::Managed(path) | Self::SessionPrivate(path) => Some(path),
+            Self::Host(_) => None,
+        }
+    }
 }
 
 /// What a launch tells the planner about where it runs.
@@ -146,6 +185,14 @@ pub struct Placement {
 pub enum NotPlaced {
     /// The agent's only location is the user's own home.
     NoSessionPrivateLocation,
+    /// The agent reads a value of this session's own from `path` in its
+    /// managed home, which the agent's concurrent sessions share
+    /// ([`AgentHome::Managed`]); `elsewhere` is why the agent's other
+    /// location did not take it, when it offers one.
+    SharedHome {
+        path: PathBuf,
+        elsewhere: Option<String>,
+    },
     /// Every location already holds a file of that name (or another item of
     /// this launch claimed it).
     Occupied(PathBuf),
@@ -164,6 +211,19 @@ impl NotPlaced {
                 "{NO_SESSION_PRIVATE_LOCATION}: the agent's only location is the user's own home, \
                  which this host-home launch shares with sessions Agent Harbor did not start"
             ),
+            Self::SharedHome { path, elsewhere } => {
+                let mut reason = format!(
+                    "{NO_SESSION_PRIVATE_LOCATION}: the agent reads it from {} in its Agent \
+                     Harbor-managed home, which the agent's concurrent sessions share, so this \
+                     session's own value is not written there",
+                    path.display()
+                );
+                if let Some(elsewhere) = elsewhere {
+                    reason.push_str("; its other location is not usable: ");
+                    reason.push_str(elsewhere);
+                }
+                reason
+            }
             Self::Occupied(path) => format!(
                 "{LOCATION_OCCUPIED}: {} already exists and is not Agent Harbor's to replace",
                 path.display()
@@ -246,7 +306,9 @@ impl<'a> DeliveryPlanner<'a> {
     /// key, removed again at teardown; [`super::keyed_files`]). Refused when
     /// `home` is not this launch's managed home, when the path leaves the
     /// home (lexically, `..` included), when `file` names another home, or
-    /// when it passes through a symbolic link.
+    /// when it passes through a symbolic link. A value of the session's own
+    /// is never merged into a home the agent's sessions share: its emitter
+    /// refuses it first (`session_settings::keep_out_of_shared_home`).
     pub fn merge_into_managed_file(
         &mut self,
         home: &Path,
@@ -254,7 +316,7 @@ impl<'a> DeliveryPlanner<'a> {
     ) -> Result<(), NotPlaced> {
         // Only the launch's own managed home is ever merged into; the user's
         // home (a host-home launch) never is.
-        if !matches!(&self.context.home, AgentHome::Managed(managed) if managed == home) {
+        if self.context.home.managed() != Some(home) {
             return Err(NotPlaced::NoSessionPrivateLocation);
         }
         if file.home != home {
@@ -314,7 +376,7 @@ impl<'a> DeliveryPlanner<'a> {
             }
         }
 
-        if let (Some(home_dir), AgentHome::Managed(home)) = (sites.home, &self.context.home) {
+        if let (Some(home_dir), Some(home)) = (sites.home, self.context.home.managed()) {
             let path = home.join(home_dir).join(relative);
             match check_new_file(home, &path) {
                 Ok(()) if !self.claimed(&path) => {
@@ -369,6 +431,43 @@ impl<'a> DeliveryPlanner<'a> {
         Err(NotPlaced::NoLocation(
             "the agent offers no location for it that this launch can use".to_string(),
         ))
+    }
+
+    /// [`Self::place`] for a value of this session's own — its instructions
+    /// and rules, a language server, its agent sandbox — which no other
+    /// session may read: in a managed home the agent's concurrent sessions
+    /// share ([`AgentHome::Managed`]) rule 2 is skipped, and when no other
+    /// rule places it the item is refused [`NotPlaced::SharedHome`]. A
+    /// location the other rules find occupied or unsafe is reported as such:
+    /// clearing it lets the next launch deliver there.
+    pub fn place_session_value(
+        &mut self,
+        sites: &NativeSites,
+        relative: &Path,
+        contents: Vec<u8>,
+    ) -> Result<Placement, NotPlaced> {
+        let (Some(home_dir), AgentHome::Managed(shared)) = (sites.home, &self.context.home) else {
+            return self.place(sites, relative, contents);
+        };
+        let path = shared.join(home_dir).join(relative);
+        if sites.launch.is_none() && sites.workspace.is_none() {
+            return Err(NotPlaced::SharedHome {
+                path,
+                elsewhere: None,
+            });
+        }
+        let elsewhere = NativeSites {
+            home: None,
+            ..*sites
+        };
+        match self.place(&elsewhere, relative, contents) {
+            Ok(placement) => Ok(placement),
+            Err(refusal @ (NotPlaced::Occupied(_) | NotPlaced::Unsafe(_))) => Err(refusal),
+            Err(other) => Err(NotPlaced::SharedHome {
+                path,
+                elsewhere: Some(other.reason()),
+            }),
+        }
     }
 
     /// Pass `args` to the agent's launch (rule 1 for a value the launch
@@ -1013,6 +1112,109 @@ mod tests {
         assert!(planner.prepend_first_turn("FIRST".to_string()));
         let plan = planner.finish();
         assert!(plan.affects_launch() && !plan.is_empty(), "{plan:?}");
+    }
+
+    /// A value of the session's own never goes into the managed home the
+    /// agent's concurrent sessions share: with no other location it is
+    /// refused `no-session-private-location`, naming the shared file, and
+    /// nothing is planned; a home of the session's own takes it under rule 2.
+    #[test]
+    fn a_session_value_skips_a_shared_managed_home_and_takes_a_session_private_one() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(root.path().join("ws")).unwrap();
+        let sites = NativeSites {
+            home: Some(".agent"),
+            ..NativeSites::default()
+        };
+
+        let ctx = context(root.path(), AgentHome::Managed(home.clone()));
+        let mut planner = DeliveryPlanner::new(&ctx);
+        let error = planner
+            .place_session_value(&sites, Path::new("lsp.json"), b"x".to_vec())
+            .unwrap_err();
+        assert_eq!(
+            error,
+            NotPlaced::SharedHome {
+                path: home.join(".agent/lsp.json"),
+                elsewhere: None,
+            }
+        );
+        assert!(
+            error.reason().starts_with(NO_SESSION_PRIVATE_LOCATION),
+            "{}",
+            error.reason()
+        );
+        // What every session may read still goes there.
+        let shared = planner.place(&sites, Path::new("shared.md"), b"y".to_vec()).unwrap();
+        assert_eq!(shared.rule, DeliveryRule::ManagedHome);
+        let plan = planner.finish();
+        assert_eq!(plan.files.len(), 1, "{plan:?}");
+        assert_eq!(plan.files[0].path, home.join(".agent/shared.md"));
+
+        let ctx = context(root.path(), AgentHome::SessionPrivate(home.clone()));
+        let mut planner = DeliveryPlanner::new(&ctx);
+        let placed = planner
+            .place_session_value(&sites, Path::new("lsp.json"), b"x".to_vec())
+            .unwrap();
+        assert_eq!(placed.rule, DeliveryRule::ManagedHome);
+        assert_eq!(placed.path, home.join(".agent/lsp.json"));
+
+        let ctx = context(root.path(), AgentHome::Host(home.clone()));
+        let mut planner = DeliveryPlanner::new(&ctx);
+        assert_eq!(
+            planner.place_session_value(&sites, Path::new("lsp.json"), b"x".to_vec()),
+            Err(NotPlaced::NoSessionPrivateLocation)
+        );
+        assert!(planner.finish().files.is_empty());
+    }
+
+    /// In a shared managed home a session value moves on to the workspace
+    /// (rule 3); a workspace location that is taken is reported as taken, and
+    /// a workspace that offers none reports the shared home.
+    #[test]
+    fn a_session_value_in_a_shared_home_moves_on_to_the_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let ws = root.path().join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(ws.join(".agent/commands")).unwrap();
+        let ctx = context(root.path(), AgentHome::Managed(home.clone()));
+
+        // Not a git repository: no rule-3 location, so the shared home is
+        // the reason, and the workspace's is named with it.
+        let mut planner = DeliveryPlanner::new(&ctx);
+        let error = planner
+            .place_session_value(&SITES, Path::new("a.md"), b"x".to_vec())
+            .unwrap_err();
+        let NotPlaced::SharedHome { path, elsewhere } = &error else {
+            panic!("expected the shared home's refusal: {error:?}");
+        };
+        assert_eq!(path, &home.join(".agent/commands/a.md"));
+        let elsewhere = elsewhere.as_deref().unwrap_or_default();
+        assert!(elsewhere.contains("is not a git repository"), "{error:?}");
+        let reason = error.reason();
+        assert!(
+            reason.starts_with(NO_SESSION_PRIVATE_LOCATION) && reason.contains(elsewhere),
+            "{reason}"
+        );
+
+        git_init(&ws);
+        std::fs::write(ws.join(".agent/commands/taken.md"), "user's").unwrap();
+        let mut planner = DeliveryPlanner::new(&ctx);
+        let placed = planner.place_session_value(&SITES, Path::new("a.md"), b"x".to_vec()).unwrap();
+        assert_eq!(placed.rule, DeliveryRule::Workspace);
+        assert_eq!(placed.path, ws.join(".agent/commands/a.md"));
+        assert_eq!(
+            planner.place_session_value(&SITES, Path::new("taken.md"), b"x".to_vec()),
+            Err(NotPlaced::Occupied(ws.join(".agent/commands/taken.md")))
+        );
+        let plan = planner.finish();
+        assert!(
+            plan.files.iter().all(|file| !file.path.starts_with(&home)),
+            "{plan:?}"
+        );
     }
 
     #[test]

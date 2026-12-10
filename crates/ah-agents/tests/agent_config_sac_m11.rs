@@ -157,7 +157,11 @@ impl Launch {
         assert!(status.success(), "git init");
         let context = DeliveryContext {
             session_dir: root.join("session"),
-            home: AgentHome::Managed(root.join("home")),
+            // A managed home of the session's own: rule 2's location for
+            // the language servers and the agent sandbox, which a managed
+            // home the agent's concurrent sessions share never takes
+            // (`agent_config_shared_managed_home.rs`).
+            home: AgentHome::SessionPrivate(root.join("home")),
             workspace,
             first_turn: true,
         };
