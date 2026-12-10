@@ -29,10 +29,11 @@
 # System directories root's tools come from, in lookup order. NixOS first:
 # its setuid wrappers (sudo, mount, umount, fusermount3) live in
 # /run/wrappers/bin and its system profile in /run/current-system/sw/bin; the
-# rest is the usual FHS root PATH. Nothing here is per-user, per-checkout or
-# per-shell. ah_root_path drops the entries that do not exist on this host or
-# that someone other than root could write.
-AH_ROOT_PATH_CANDIDATES="/run/wrappers/bin:/run/current-system/sw/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# rest is the usual FHS root PATH, plus OpenZFS's macOS directory. Nothing
+# here is per-user, per-checkout or per-shell. ah_root_path drops the entries
+# that do not exist on this host or that someone other than root could write
+# (a Homebrew /usr/local/bin owned by the user, for one).
+AH_ROOT_PATH_CANDIDATES="/run/wrappers/bin:/run/current-system/sw/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/zfs/bin"
 
 # Root-owned directory that holds the installed copies the sudoers drop-ins
 # name. Each drop-in gets one subdirectory per worktree.

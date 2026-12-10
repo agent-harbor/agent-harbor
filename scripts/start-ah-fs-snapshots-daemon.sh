@@ -119,6 +119,8 @@ TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 source "$SCRIPT_DIR/lib/suid-wrappers-path.sh"
 # Record the launched daemon's PID so the stop scripts signal only it.
 source "$SCRIPT_DIR/lib/recorded-daemon-process.sh"
+# The fixed root PATH the daemon runs with (ah_root_path).
+source "$SCRIPT_DIR/lib/root-owned-install.sh"
 
 # ── FUSE availability detection ──────────────────────────────────────────────
 # macOS mounts the AgentHarborFS dev filesystem via *interpose* (a userspace dylib
@@ -329,11 +331,30 @@ echo "FUSE runtime: $FUSE_RUNTIME_DIR"
 echo "Log dir: $LOG_DIR"
 echo "Stop it with: just stop-ah-fs-snapshots-daemon"
 
-# On NixOS, the fusermount3 binary in /nix/store lacks the suid bit required for
-# non-root users to mount FUSE filesystems. The suid wrapper lives at
-# /run/wrappers/bin/fusermount3. Prepend it to PATH so that the fuser crate's
-# detect_fusermount_bin() finds the suid wrapper first.
-DAEMON_PATH="/run/wrappers/bin:$PATH"
+# The daemon runs as root and spawns zfs, btrfs, chown, mount, umount and
+# fusermount3 by bare name (crates/ah-fs-snapshots-daemon/src/operations.rs,
+# the fuser crate's detect_fusermount_bin()), so its PATH decides which
+# binaries run as root. It is never the caller's PATH: a dev shell puts the
+# checkout's tracked dev-bin/ and node_modules/.bin first, and a `zfs` planted
+# there would run as root. ah_root_path is a fixed list of system directories
+# (NixOS's setuid wrappers in /run/wrappers/bin first, so the suid fusermount3
+# is found before the plain store copy) that exist here and that only root
+# can write.
+DAEMON_PATH="$(ah_root_path)"
+if [ -z "$DAEMON_PATH" ]; then
+  echo "ERROR: none of $AH_ROOT_PATH_CANDIDATES is a root-owned directory; cannot give the daemon a PATH."
+  exit 1
+fi
+echo "Daemon PATH: $DAEMON_PATH"
+# The absolute paths the daemon's tools resolve to on that PATH. A tool that is
+# only in a dev shell is not on it: install it system-wide instead.
+for tool in zfs btrfs chown mount umount fusermount3; do
+  if tool_path="$(PATH="$DAEMON_PATH" command -v "$tool")"; then
+    echo "  $tool: $tool_path"
+  else
+    echo "  $tool: not on the daemon's PATH"
+  fi
+done
 
 # Determine allowed ZFS dataset(s) based on native vs file-backed mode.
 ALLOWED_ZFS_ARGS=()

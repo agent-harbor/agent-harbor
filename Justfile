@@ -3582,6 +3582,13 @@ test-zfs-test-delegation:
 test-zfs-privilege-fallback:
     @scripts/tests/test-zfs-privilege-fallback.sh
 
+# Verify that start-ah-fs-snapshots-daemon.sh gives the root test daemon the
+# fixed root PATH (root-owned system directories only), never the caller's
+# dev-shell PATH with the checkout's dev-bin, using stand-ins for sudo,
+# systemd-run and the daemon (Linux only; nothing is launched).
+test-root-daemon-path:
+    scripts/tests/test-root-daemon-path.sh
+
 # Verify that the test-suite wrapper hands Windows tests a PATH cmd.exe can
 # still search: duplicates and missing entries dropped, order and lookups
 # kept (scripts/lib/windows-search-path.sh). The identity elsewhere.
