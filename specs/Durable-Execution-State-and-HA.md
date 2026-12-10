@@ -2077,6 +2077,10 @@ Rationale: a replica that can be killed and replaced must hold nothing the
 other replica cannot read.
 Observation: the server runs the e2e suite with its state directory
 read-only, and MRP9's restart-from-database test passes on PostgreSQL.
+A viewer's queue write on such a hub is never redirected to the per-host
+file: the daemon answers a version-skew refusal as `failed` and names the
+refusal it replaced in the reply's `replaces` field
+([Agent-Notification-Channel.md § "The daemon is the single writer"](Agent-Notification-Channel.md#the-daemon-is-the-single-writer)).
 
 ### FHA-AREQ4: A hub upgrade is a rolling restart `[status:approved]` (operator, 2026-12-01)
 

@@ -2068,10 +2068,17 @@ therefore never answers "write it yourself" to a `QueueWrite`:
 - Every version-skew refusal above (`wrong_database`, `unsupported_version`,
   `unsupported`, `not_admitted`) is answered `refused` with kind `failed`, the
   typed refusal of RA-M1b S4a on which no viewer falls back. Its message names
-  the refusal it replaces, and says the queue is in PostgreSQL. The daemon logs
-  each such write at `warn`: it is dropped, and a `not_admitted` one (a newer
-  viewer's event kind) is delivered only once the hub runs that viewer's
-  version. No other refusal changes.
+  the refusal it replaces, and says the queue is in PostgreSQL. The reply also
+  names that refusal in a typed field, `replaces` (for example
+  `{"outcome": "refused", "kind": "failed", "replaces": "unsupported", ...}`).
+  The viewer still sees `failed` and never falls back. A reader that counts
+  version skew apart from failures uses `replaces`: an `unsupported` or
+  `unsupported_version` there is a hub daemon older than the viewer (hub-ha,
+  2026-12-10). Every other reply omits the field, and a reply without it
+  decodes as before, so it is additive on the wire. The daemon logs each such
+  write at `warn`: it is dropped, and a `not_admitted` one (a newer viewer's
+  event kind) is delivered only once the hub runs that viewer's version. No
+  other refusal changes.
 - Such a hub never answers `unavailable`, the refusal that sends a viewer to
   the file when the daemon could not open its store. Its queue is open before
   the daemon serves its first write; a hub daemon whose queue is not open (one
