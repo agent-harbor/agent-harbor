@@ -665,17 +665,57 @@ mod tests {
             ),
             ("host=h password='secret", "***", &["secret"]),
             ("host=h secret", "***", &["secret"]),
+            // Leading whitespace and control characters, which `Url::parse`
+            // (and so sqlx) strips before parsing.
+            (
+                " postgres://u:pw@h/db?sslmode=require",
+                "postgres://u:***@h/db?sslmode=require",
+                &["pw"],
+            ),
+            (
+                "\t\u{1}postgres://u:pw@h/db",
+                "postgres://u:***@h/db",
+                &["pw"],
+            ),
+            // Not a postgres URI and not a keyword DSN either.
+            ("mysql://u:pw@h/db?x=y", "***", &["pw"]),
+            ("postgres:u:pw@h/db?sslmode=require", "***", &["pw"]),
+            // An unencoded `#`, `?` or `/` in the password ends the authority
+            // early, so its numeric head parses as a port.
+            ("postgres://u:1234#abcd@h/db", "***", &["1234", "abcd"]),
+            ("postgres://u:5432?abcd@h/db", "***", &["5432", "abcd"]),
+            ("postgres://u:99/abcd@h/db", "***", &["99", "abcd"]),
+            // libpq separates keywords on C `isspace`, vertical tab included.
+            (
+                "host=h\x0Bpassword=secret",
+                "host=h\x0Bpassword=***",
+                &["secret"],
+            ),
+            // A fragment is masked whole.
+            (
+                "postgres://u:pw@h/db?sslmode=require#&password=secret",
+                "postgres://u:***@h/db?sslmode=require#***",
+                &["pw", "secret"],
+            ),
         ];
 
+        // Collect every failing row before failing, so one run shows them all.
+        let mut failures = Vec::new();
         for (input, expected, secrets) in cases {
             let sanitized = ReplicaAwarePool::sanitize_url(input);
-            assert_eq!(&sanitized, expected, "sanitize_url({input:?})");
+            if &sanitized != expected {
+                failures.push(format!(
+                    "sanitize_url({input:?}) = {sanitized:?}, expected {expected:?}"
+                ));
+            }
             for secret in *secrets {
-                assert!(
-                    !sanitized.contains(secret),
-                    "sanitize_url({input:?}) = {sanitized:?} leaks {secret:?}"
-                );
+                if sanitized.contains(secret) {
+                    failures.push(format!(
+                        "sanitize_url({input:?}) = {sanitized:?} leaks {secret:?}"
+                    ));
+                }
             }
         }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }
