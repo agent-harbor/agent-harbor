@@ -1540,10 +1540,11 @@ const STUCK_FIXTURES: &[(
     ),
 ];
 
-/// The confidence a category carries when the level that would have
-/// confirmed it could not run: L0's own reading, unraised. See the gate in
+/// The highest confidence a busy-loop reading keeps when L2 could not
+/// sample the stacks: it stays `Unknown` (`specs/Agent-Anti-Halting.md`
+/// § "What a busy loop is"). See the gate in
 /// `test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process`.
-const L0_ONLY_CONFIDENCE: f32 = 0.5;
+const UNDECIDED_CONFIDENCE: f32 = 0.4;
 
 /// `FixtureStdin` is not `const`-constructible from a table in another
 /// crate's terms; this mirrors it.
@@ -1643,14 +1644,18 @@ fn test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process() {
             .can_sample(std::process::id());
         #[cfg(not(target_os = "linux"))]
         let stacks_readable = true;
-        let min_confidence = if stacks_readable || !needs_stacks {
-            min_confidence
-        } else {
+        // A busy loop is concluded only on stacks that stay in one place, so
+        // where they cannot be read the spin stays undecided, below
+        // `UNDECIDED_CONFIDENCE`.
+        let undecided = !stacks_readable && needs_stacks;
+        let category = if undecided {
             log.line(format!(
                 "{name}: /proc/<pid>/stack is unreadable here (no CAP_SYS_ADMIN), so L2 is \
-                 degraded and this fixture's category carries only L0's confidence"
+                 degraded and the spin stays undecided"
             ));
-            L0_ONLY_CONFIDENCE
+            ah_hang_diag::BlockedCategory::Unknown
+        } else {
+            category
         };
         assert_eq!(conclusion.category, category, "{name}: {log}");
 
@@ -1692,11 +1697,19 @@ fn test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process() {
         log.line(format!("bundle {}:\n{raw}", path.display()));
         let bundle: HangEvidenceBundle = serde_json::from_str(&raw).expect("parse the bundle");
         assert_eq!(bundle.classification.category, category, "{name}: {log}");
-        assert!(
-            bundle.classification.confidence >= min_confidence,
-            "{name}: confidence {} is below the documented {min_confidence}: {log}",
-            bundle.classification.confidence
-        );
+        if undecided {
+            assert!(
+                bundle.classification.confidence <= UNDECIDED_CONFIDENCE,
+                "{name}: an undecided spin is at most {UNDECIDED_CONFIDENCE}: {} {log}",
+                bundle.classification.confidence
+            );
+        } else {
+            assert!(
+                bundle.classification.confidence >= min_confidence,
+                "{name}: confidence {} is below the documented {min_confidence}: {log}",
+                bundle.classification.confidence
+            );
+        }
         assert_eq!(bundle.pid, fixture.pid(), "{name}: {log}");
         assert_eq!(
             bundle.platform.as_deref(),
