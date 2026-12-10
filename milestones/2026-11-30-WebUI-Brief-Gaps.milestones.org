@@ -145,20 +145,30 @@
    :END:
 
 *** Deliverables
-    - [ ] =humanAuthor= (=webui/shared/src/lib/activity-feed/feed-items.ts=) makes a =user_input= =self= only by the viewer's account id, or, with no account id, while the session has no other human participant; otherwise the row is an =operator= named by its =userName=, or "Unknown" with the initials =?= ([[file:../specs/Design-System/WebUI/activity-feed-gui.md][activity-feed-gui.md]] FST-1). A display name equal to the viewer's, or one of =SELF_NAMES=, no longer makes a row =self=.
+    - [X] =humanAuthor= (=webui/shared/src/lib/activity-feed/feed-items.ts=) makes a =user_input= =self= only by the viewer's account id, or, with no account id, while the session has no other human participant; otherwise the row is an =operator= named by its =userName=, or "Unknown" with the initials =?= ([[file:../specs/Design-System/WebUI/activity-feed-gui.md][activity-feed-gui.md]] FST-1). A display name equal to the viewer's, or one of =SELF_NAMES=, no longer makes a row =self=.
     - [ ] The feed knows the session's human participants (the session's owner and the account ids of its =user_input= events).
 
 *** Verification
     - test_name: is not the viewer in a session another operator has joined
       file: webui/app/src/components/activity-feed/__tests__/feed-authors.test.ts
       description: A session with inputs from the viewer's account id and from another account id, plus one =user_input= with no =user_id= and no =user_name=; the third row is an =operator= labelled Unknown, not You. Control: the same unattributed input in a session with no other participant is =self=.
-      status: failing (expected): committed as =it.fails=; on 2026-12-01 the body failed with roles =[self, operator, self]=, expected =[self, operator, operator]=. The fix flips it to =it=.
+      status: passing 2026-12-10 on 3ff67eb2b (now a plain =it=, with its no-other-participant control); failing on b86c79270 with "expected [ 'self', 'operator', 'self' ] to deeply equal [ 'self', 'operator', 'operator' ]".
+
+*** Implementation Details
+    - =humanAuthor= decides by account id. A =user_input= whose =user_id= is the viewer's is =self=; any other =user_id= is an =operator= named by its =user_name= (or the id). With no =user_id= the row is =self= only while no other human took part; otherwise it is an =operator= under its =user_name=, or "Unknown" with the initials =?= when it has none. =SELF_NAMES= is gone, and the viewer's display name no longer makes a row =self=; it only gives the viewer's mark its initials.
+    - =toFeedItems= works out once whether another human took part (=otherHumansTookPart=): the session's owner when it is not the viewer (the new =FeedOptions.owner=), or any =user_input= whose =user_id= is not the viewer's.
+    - An answered question's =answeredBy= uses the same =self= author (=selfAuthor=).
+    - The synthetic =authors-and-models= story fixture is drawn as before: its =native-session= inputs are a sub-agent prompt and a task notification, not human rows, and its human rows carry account ids.
 
 *** Key Source Files
-    - webui/shared/src/lib/activity-feed/feed-items.ts - =humanAuthor=, =SELF_NAMES=.
+    - webui/shared/src/lib/activity-feed/feed-items.ts - =humanAuthor=, =selfAuthor=, =otherHumansTookPart=, =FeedOptions.owner=.
+    - webui/app/src/components/activity-feed/__tests__/feed-authors.test.ts - the milestone's test and its control.
 
 *** Outstanding Tasks
-    - [ ] Make the test above pass and change its =it.fails= to =it=.
+    - [X] Make the test above pass and change its =it.fails= to =it=.
+    - [ ] The second deliverable is met inside the feed only: =toFeedItems= reads the input account ids and takes the owner as =FeedOptions.owner=, but no page passes the owner, and none passes the viewer (=self=) either. Question for the owner: which field of the session answer names its owner, and should the task page pass it, together with the signed-in account as =self=? Until then a page's feed treats every =user_input= with an account id as an =operator= row, as it did before.
+    - [ ] Question for the owner: FST-1 counts the session's human participants by account id. Two inputs with no account id but different =user_name= values, in a session with no account ids, are both the viewer's under this rule. Should a differing =user_name= also count as another participant?
+    - [ ] Not run here (needs =ah= on PATH): =gui-styles.test.ts= and the other vitest files that load =ah-recording:= fixtures.
 
 ** WBG-M7: Rows after a pending fork keep readable text
    :PROPERTIES:
@@ -270,11 +280,11 @@
 
 *** Implementation Details
     - =WorkspaceIndexPageView= reads the list answer's =truncated= for the open tab: the count reads =N of the first 5,000 indexed issues= (or AREQs), and a one-line note (=workspace-index-truncated=, =role="note"=) under the toolbar's rule says the index holds the first 5,000 issue (or spec) files and the workspace's other files are not indexed, so no filter can find them. =INDEX_LIMIT= (5,000) is the daemon index's limit from Agentic-Issue-Tracking.md § The Daemon's In-Memory Index; the list answer carries only the flag.
-    - The limit counts files, and one spec file holds many AREQs: a truncated AREQ list reads =N AREQs in the first 5,000 spec files=. Below 1024 px the truncated count shows only =N of 5,000= (or =N in 5,000 spec files=); the rest is read by a screen reader and said by the note, so the sort control keeps its room.
+    - The limit counts files, and one spec file holds many AREQs: a truncated AREQ list reads =N AREQs in the first 5,000 spec files= (=1 AREQ= for one, 783347a83). Below 1024 px the truncated count shows only =N of 5,000= (or =N in 5,000 spec files=); the rest is read by a screen reader and said by the note, so the sort control keeps its room.
 
 *** Key Source Files
     - webui/app/src/pages/workspace-index/WorkspaceIndexPageView.tsx - the count (=shown() of total()=, the truncated forms), the note under the toolbar, =INDEX_LIMIT=.
-    - webui/app/src/pages/workspace-index/__tests__/workspace-index-page.test.tsx - the milestone's test, its control and the AREQ-tab case.
+    - webui/app/src/pages/workspace-index/__tests__/workspace-index-page.test.tsx - the milestone's test, its control, the AREQ-tab case and the one-AREQ case (=a truncated AREQ list of one names one AREQ=, red before 783347a83 with "expected '1 AREQs in the first 5,000 spec files' to be '1 AREQ in the first 5,000 spec files'").
 
 *** Outstanding Tasks
     - [X] Write the test above first; it fails on today's page.
@@ -359,6 +369,8 @@
     - =WorkspaceSwitcher= takes =shownWorkspace=, the workspace the crumb names, apart from =currentWorkspace=, the selection: the trigger's name, initials, tooltip and counters (TOP-60) are the shown workspace's, while the popup keeps the selection as its current row and a pick still goes through =onSwitch=.
     - =PageWorkspaceSwitcher= and =PageTitleCrumbs= take =pageWorkspaceId= (a workspace the switcher does not list is named by its id); =BrowsePageFrame= takes =workspaceId=; =WorkspaceIndexPageView= passes its own.
     - Nothing on the page changes the selection, so a counter link, a pasted URL, Back or a new tab leaves it as it was; a page whose index cannot be read (404 included) shows its unavailable state under its own crumb.
+    - The trigger's counters are keyed on a memo of the shown workspace's id (12204660c): a new selection or a list update no longer sends the shown workspace's counters back to a skeleton or asks for them again (WSIX-AREQ8, TOP-62). Regression test =wsix_areq8_a_new_selection_keeps_the_shown_workspaces_counts= in =WorkspaceSwitcher-counters.test.tsx=, red before the fix with "expected 'loading' to be 'ready'".
+    - The workspace index stories keep =ws-agent-harbor= selected (783347a83), so =NotHosted= (the client-projects page) shows the crumb naming a workspace other than the selection.
 
 *** Key Source Files
     - webui/app/src/components/browse-page/BrowsePageFrame.tsx - the crumbs from =shell.workspaceSwitcher=.
@@ -369,6 +381,8 @@
 *** Outstanding Tasks
     - [X] Write the test above first; it fails on today's page, whose crumb names the selected workspace.
     - [ ] Not run here (fleet host or a dev shell with =ah=): =shell-top-bar-stories.test.tsx= and the app shell's vitest files, which load recorded fixtures through =ah=; the workspace-index Storybook captures and Playwright suites.
+    - [ ] Question for the owner: on another workspace's page, choosing the selected workspace's row in the popup closes it and does nothing. Should it open that workspace's index page instead?
+    - [ ] Question for the owner: the trigger reads "Workspace: B" while the popup marks A as the current row. Should the trigger's accessible description also name the selection (for example "selected: A")?
 
 ** WBG-M15: The status bar holds no page chip but the inbox strip
    :PROPERTIES:
