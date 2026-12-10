@@ -1,0 +1,80 @@
+#+TITLE: In multi-root mode the VS Code "Open in new window" row action adds a workspace folder instead
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, code reading; not run)
+  :area: ide-plugins/vscode/src/webview-host.ts (=AgentHarborSidebarProvider.focusOrOpenTaskBranch=), ide-plugins/vscode/src/workspace-folders.ts (=WorkspaceFoldersVM.focusTaskBranch=)
+  :spec: specs/Editor-Support/VS-Code-Extension-PRD.md § Active Tasks accordion (row actions), § Model D — Multi-root worktree workspace
+  :kind: differs
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p1
+  :END:
+
+* Expected
+
+  =specs/Editor-Support/VS-Code-Extension-PRD.md:107@e6e2e741a2=, under
+  "### Active Tasks accordion [status:proposed]", row actions:
+
+  #+begin_quote
+  /Open in new window/ (=vscode.openFolder(branchUri, { forceNewWindow: true })=
+  — always available regardless of =workspaceMode=)
+  #+end_quote
+
+  and line 432@e6e2e741a2, "#### Model D — Multi-root worktree workspace
+  (opt-in)": "It composes cleanly with … Model A (right-click a task ->
+  "Open in new window" still available)."
+
+  The plan claims it: M8 =:status: completed=
+  (=milestones/Editor-Support/Editor-Support.milestones.org:547-550@e6e2e741a2=),
+  "[X] Row action: =Open in new window= always available regardless of
+  workspace mode." (line 573). The proposed marker on the section is stale
+  for this row action.
+
+* Observed
+
+  The row button sends =forceNewWindow: true=
+  (=ide-plugins/vscode/src/webview/index.tsx:1544-1547@e6e2e741a2=,
+  =focusOrOpenTaskBranch(group, true)=, which posts =focusOrOpenTaskBranch=
+  with =forceNewWindow=, lines 1055-1068). The extension host routes on the
+  mode first:
+
+  #+begin_src typescript
+  if (mode === 'multi-root-worktrees') {
+    return this.workspaceFolders.focusTaskBranch(payload);
+  }
+  #+end_src
+
+  (=ide-plugins/vscode/src/webview-host.ts:509-511@e6e2e741a2=, in
+  =AgentHarborSidebarProvider.focusOrOpenTaskBranch=), before =forceNewWindow=
+  is read (it is only read for the protocol mode at line 512).
+  =WorkspaceFoldersVM.focusTaskBranch=
+  (=ide-plugins/vscode/src/workspace-folders.ts:187-223@e6e2e741a2=) never
+  reads =forceNewWindow=: it focuses an existing folder or calls
+  =vscode.workspace.updateWorkspaceFolders= to add one, and returns
+  =added-workspace-folder=. So with =agentHarbor.workspaceMode= =
+  =multi-root-worktrees=, "Open in new window" never opens a window; it adds
+  the task's branch to the current window, which is exactly what the
+  default row click does.
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor; platform: Linux with Xvfb.
+  - Test home: =ide-plugins/vscode/test/wdio/specs/workspace/multi-root.e2e.ts=
+    (or a Vitest of =focusOrOpenTaskBranch= with the =vscode= module and the
+    window broker stubbed).
+  - Provocation: =agentHarbor.workspaceMode= = =multi-root-worktrees=, two
+    scenario tasks; click =active-task-open-window= on the second task.
+  - Expected (spec): the window broker's =focusOrOpenTaskBranch= runs with
+    =forceNewWindow: true= and the result is =opened-new-window=
+    (=window-broker.ts:147-151=); the current window's folders are unchanged.
+  - Observed today (expected failure): the result is
+    =added-workspace-folder= and the current window gains the task's folder;
+    the e2e evidence record =webview-focus-or-open-task-branch= shows
+    =mode: multi-root-worktrees= with =forceNewWindow: true=.
+
+* Notes
+
+  - Not recorded before (=rg -il 'forceNewWindow|open in new window' issues/=
+    at e6e2e741a2 and on =origin/audit/*=: no match).

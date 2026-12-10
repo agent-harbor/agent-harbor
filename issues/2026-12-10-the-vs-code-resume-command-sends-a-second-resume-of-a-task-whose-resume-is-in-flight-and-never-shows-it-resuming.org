@@ -1,0 +1,111 @@
+#+TITLE: The VS Code resume command sends a second resume of a task whose resume is in flight, and never shows it resuming
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, code reading; not run)
+  :area: ide-plugins/vscode/src/chat-sessions.ts (=AgentHarborChatSessions.resumeCommand=), ide-plugins/vscode/src/session-state.ts (=resumeTaskGroup=), ide-plugins/vscode/src/webview/index.tsx (=resumeTask=, =resumingTaskId=)
+  :spec: specs/Editor-Support/Editor-Support.md § Shared feature set, item 3, "Resume" [status:implemented]
+  :kind: differs
+  :severity: low
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p1
+  :END:
+
+* Expected
+
+  =specs/Editor-Support/Editor-Support.md:43@e6e2e741a2=, under
+  "## Shared feature set (the contract every editor must meet)", item 3, the
+  *Resume* bullet, marked =[status:implemented]=:
+
+  #+begin_quote
+  The daemon answers the resume only once the session is forked and launched,
+  so each client sends it without blocking the editor (Emacs =url-retrieve=,
+  Neovim =vim.system= with an exit callback, Vim =job_start=; VS Code's
+  request is already asynchronous), shows the task as =resuming <id>…= while
+  it is in flight, refuses a second resume of that task meanwhile, and waits
+  up to 90 s.
+  #+end_quote
+
+  The same bullet says "The four clients share one rule set", and names the
+  VS Code surfaces: the =agentHarbor.chatSessions.resume= command "in the
+  chat-session item's context menu (=chat/chatSessions=) and the command
+  palette", and the sidebar webview's Resume button "that runs the same
+  command".
+
+* Observed
+
+  The Emacs, Neovim and Vim 9 clients keep a per-task in-flight table, label
+  the task =(resuming <id>…)= and refuse a second resume with "Agent Harbor
+  is already resuming session %s of task %s":
+  - =ide-plugins/emacs/agent-harbor-sidebar.el:1726@e6e2e741a2= (=agent-harbor-sidebar-resume-session=, table =agent-harbor-sidebar--resuming=, label at line 308);
+  - =ide-plugins/nvim/lua/agent-harbor/panel.lua:1970@e6e2e741a2= (=state.resuming=, label at line 648);
+  - =ide-plugins/nvim/autoload/agent_harbor.vim:1387@e6e2e741a2= (=s:resuming=, label at line 866).
+
+  VS Code has no such state:
+  - =AgentHarborChatSessions.resumeCommand=
+    (=ide-plugins/vscode/src/chat-sessions.ts:677@e6e2e741a2=) resolves the
+    task and calls =resumeTaskGroup=
+    (=ide-plugins/vscode/src/session-state.ts:359@e6e2e741a2=), which posts
+    =POST /api/v1/sessions/{id}/resume= whenever =resumeTarget= finds a
+    resumable session. Nothing records that a resume of the task is already
+    in flight, so a second invocation from the command palette or the
+    chat-session item's menu while the first request is pending (up to
+    =RESUME_TIMEOUT_MS= = 90 s, =session-state.ts:103=) sends a second POST
+    for the same session: the task's sessions are re-read from the daemon,
+    and until the daemon has moved the session out of =stopped= /
+    =interrupted= it is still the resume target.
+  - The chat-session item keeps its =Stopped= / =Interrupted= description
+    while the request is in flight; no surface writes =resuming <id>…=
+    (=rg -i resuming ide-plugins/vscode/src= finds only the status-name
+    tables and the post-completion message "Agent Harbor is resuming session
+    …", =session-state.ts:393=).
+  - The webview's =resumeTask= (=ide-plugins/vscode/src/webview/index.tsx:1109@e6e2e741a2=)
+    only disables its own Resume button for that task
+    (=TaskStatusLabel=, =ide-plugins/vscode/src/webview/task-status.tsx:69@e6e2e741a2=,
+    =disabled={props.busy === true}=); the label still reads =Stopped= /
+    =Interrupted=, and the palette and item-menu paths are not guarded by it.
+
+  The 2026-11-14 change that added the rule (be0a23e460, "fix(ide): resume
+  without blocking, and promise nothing on a timeout") implemented the
+  in-flight label and refusal for Emacs, Neovim and Vim only.
+
+  Effect: whether a second resume is sent depends on what the daemon lists
+  at that moment, not on the client. Once the daemon lists the session as
+  =resuming= (a live status, =LIVE_STATUSES=), the second call is refused as
+  "not resumable", without the in-flight wording. Before that, a second POST
+  for the same session reaches the daemon; per
+  =issues/2026-11-14-a-resume-whose-client-stops-waiting-is-abandoned-partway.org=
+  the daemon runs the resume inside the request and refuses one that finds
+  the session already =resuming= with =500= ("changed to resuming before
+  explicit resume"), which VS Code reports as "Agent Harbor could not resume
+  the session". Two requests that both pass the daemon's status check would
+  each run the resume seam; that race was not checked against the daemon.
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor; platform: any (Vitest, no VS Code host needed).
+  - Test home: =ide-plugins/vscode/src/__tests__/session-state.test.ts=
+    (beside =unit_vscode_resume_timeout_reports_an_unconfirmed_request=) or
+    a new =chat-sessions= unit test with the =vscode= module stubbed.
+  - Provocation: a task group with one =stopped= session and a REST stub
+    whose =resumeSession= returns a promise that never settles. Call
+    =resumeCommand(taskId)= twice without awaiting the first.
+  - Expected (spec): the second call is refused with a message naming the
+    in-flight session and the stub sees exactly one =resumeSession= call;
+    the item's description reads =resuming <session-id>…= while the first
+    is pending.
+  - Observed today (expected failure): the stub sees two =resumeSession=
+    calls with the same session id, and the description stays =Stopped · …=.
+  - Negative control: after the first promise settles, a further
+    =resumeCommand= is not refused for being in flight.
+
+* Notes
+
+  - Not recorded before: no issue under =issues/= (tip e6e2e741a2 or the
+    =origin/audit/*= branches) names the VS Code resume in-flight state, and
+    =git log -S'resumeTaskGroup' -- issues/= finds nothing.
+  - The VS Code PRD's own Resume bullet
+    (=specs/Editor-Support/VS-Code-Extension-PRD.md:238@e6e2e741a2=) does
+    not repeat the in-flight rule; the overview's "each client" sentence is
+    the governing statement.

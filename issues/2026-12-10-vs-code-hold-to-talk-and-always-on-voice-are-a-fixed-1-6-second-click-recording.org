@@ -1,0 +1,79 @@
+#+TITLE: VS Code hold-to-talk and always-on voice are a fixed 1.6-second click recording
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, code reading; not run)
+  :area: ide-plugins/vscode/src/webview/index.tsx (=recordVoiceBlob=, =submitVoiceFeedbackResponse=, the =reply-voice= button)
+  :spec: specs/Editor-Support/VS-Code-Extension-PRD.md § Reply input; § Configuration (=agentHarbor.voiceInput.mode=)
+  :kind: differs
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p1
+  :END:
+
+* Expected
+
+  =specs/Editor-Support/VS-Code-Extension-PRD.md:130@e6e2e741a2=, under
+  "### Reply input [status:proposed]":
+
+  #+begin_quote
+  Voice input in the modes the WebUI offers (click-to-talk, hold-to-talk,
+  always-on), through the webview's =getUserMedia=
+  #+end_quote
+
+  and line 501@e6e2e741a2 (§ Configuration): =agentHarbor.voiceInput.mode=
+  is "=disabled= \| =click-to-talk= \| =hold-to-talk= \| =always-on=".
+
+  The plan claims the three modes: M27 =:status: completed=
+  (=milestones/Editor-Support/Editor-Support.milestones.org:1328-1331@e6e2e741a2=),
+  goal "Implement the three voice-input modes (click-to-talk, hold-to-talk,
+  always-on) across all three editors" (line 1334), "[X] VS Code:
+  =MediaRecorder= in the webview, streamed via =postMessage= to the extension
+  host" (line 1344) and "[X] Always-on mode with VAD-based segmentation
+  (server-side; clients stream raw audio)" (line 1350).
+
+* Observed
+
+  - =recordVoiceBlob= (=ide-plugins/vscode/src/webview/index.tsx:1303-1346@e6e2e741a2=)
+    records for a fixed =setTimeout(resolve, 1600)= (line 1331), then stops
+    and returns one WAV, in every mode.
+  - The =reply-voice= button has only =onClick= (=index.tsx:1755-1762@e6e2e741a2=);
+    there is no pointer-down / pointer-up handling, so "hold-to-talk" is the
+    same 1.6 s click recording with a different label; releasing early or
+    holding longer changes nothing.
+  - In =always-on= mode =submitVoiceFeedbackResponse= opens a stream, sends
+    that single 1.6 s clip as one chunk marked last, and closes the stream
+    (=index.tsx:1364-1387@e6e2e741a2=); nothing streams continuously, so the
+    server-side VAD segmentation sees one clip per click.
+  - M27's VS Code verification covers click-to-talk only, from a fixture.
+
+  A reply longer than 1.6 s is cut off in every mode, and the two other
+  modes the setting offers do not behave as their names say.
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor; platform: Linux with Xvfb and Chromium's fake
+    audio capture (=--use-fake-device-for-media-stream=,
+    =--use-file-for-fake-audio-capture=<5 s wav>=).
+  - Test home: =ide-plugins/vscode/test/wdio/specs/ui/voice.e2e.ts=.
+  - Provocation 1: =agentHarbor.voiceInput.mode= = =hold-to-talk=; press and
+    hold =reply-voice= for 5 s (WDIO =performActions= pointer down, pause
+    5000, up); capture the body posted for transcription.
+  - Expected (spec): about 5 s of audio, recording starts on press and ends
+    on release.
+  - Observed today (expected failure): about 1.6 s of audio (WAV data length
+    ≈ 1.6 × 16000 × 2 bytes), recorded after the click whatever the hold.
+  - Provocation 2: =always-on=, a 10 s utterance; count the
+    =POST /api/v1/voice/always-on/:streamId/chunks= requests.
+  - Observed today (expected failure): exactly one chunk, marked last, after
+    which the stream is deleted.
+
+* Notes
+
+  - The default of the same setting is a separate cross-editor finding
+    (=issues/2026-12-10-all-three-editor-plugins-default-voice-input-to-click-to-talk-where-their-prds-say-disabled.org=).
+  - Not recorded before: =rg -il 'hold-to-talk' issues/= at e6e2e741a2 finds
+    only voice-channel issues about the TUI and the desktop keys
+    (=2026-11-03-voice-channel-names-…=, =2026-11-25-voice-input-has-no-path-…=),
+    not the VS Code webview; nothing on =origin/audit/*=.

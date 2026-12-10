@@ -1,0 +1,66 @@
+#+TITLE: VS Code multi-root mode contributes no per-folder terminal cwd, so every new terminal asks for a folder
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, code reading; not run)
+  :area: ide-plugins/vscode/src/workspace-folders.ts (=WorkspaceFoldersVM=, =openTerminalInFocused=)
+  :spec: specs/Editor-Support/VS-Code-Extension-PRD.md § Model D — Multi-root worktree workspace (opt-in), Cons
+  :kind: missing
+  :severity: low
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p1
+  :END:
+
+* Expected
+
+  =specs/Editor-Support/VS-Code-Extension-PRD.md:426@e6e2e741a2=, under
+  "#### Model D — Multi-root worktree workspace (opt-in)", Cons:
+
+  #+begin_quote
+  *Terminal CWD picker*: VS Code prompts "Select working directory for new
+  terminal" when several folders are open. Mitigation: the extension
+  contributes a per-folder =terminal.integrated.cwd= and a "Open Terminal in
+  Focused Task" command (=agentHarbor.openTerminalInFocused=) so the common
+  case is silent.
+  #+end_quote
+
+  The plan claims it: M25 =:status: completed=
+  (=milestones/Editor-Support/Editor-Support.milestones.org:1242-1245@e6e2e741a2=),
+  "[X] Per-folder =terminal.integrated.cwd= contribution to suppress the CWD
+  picker in the common case." (line 1262).
+
+* Observed
+
+  The command half exists: =agentHarbor.openTerminalInFocused= creates a
+  terminal with an explicit =cwd=
+  (=ide-plugins/vscode/src/workspace-folders.ts:341-353@e6e2e741a2=).
+  The setting half does not: nothing in =ide-plugins/vscode/src/= reads or
+  writes =terminal.integrated.cwd= (=rg -n 'terminal\.integrated' ide-plugins/vscode/src=
+  finds nothing; the only configuration write is =git.detectWorktrees= at
+  =workspace-folders.ts:565=), and =focusTaskBranch=
+  (=workspace-folders.ts:187-223=) adds a folder without any folder-scoped
+  setting. So the built-in "New Terminal" in a multi-root window with two or
+  more task folders still shows VS Code's folder picker.
+
+  M25's verification (=e2e_vscode_model_d_scoped_search=, line 1273) checks
+  only that =openTerminalInFocused= returns the focused branch cwd, so the
+  missing contribution was not exercised.
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor; platform: Linux with Xvfb.
+  - Test home: =ide-plugins/vscode/test/wdio/specs/workspace/multi-root.e2e.ts=.
+  - Provocation: =workspaceMode= = =multi-root-worktrees=; focus two tasks so
+    two branch folders are added. For each folder URI read
+    =vscode.workspace.getConfiguration('terminal.integrated', folderUri).inspect('cwd')=.
+  - Expected (spec): =workspaceFolderValue= is set for the task folders (or an
+    equivalent mechanism makes =workbench.action.terminal.new= open without
+    the picker).
+  - Observed today (expected failure): =workspaceFolderValue= is =undefined=
+    for both folders.
+
+* Notes
+
+  - Not recorded before (=rg -il 'integrated.cwd|terminal cwd' issues/= at
+    e6e2e741a2 and on =origin/audit/*=: no match).

@@ -1,0 +1,73 @@
+#+TITLE: All three editor plugins default voice input to click-to-talk where their PRDs say disabled
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test; waits on an owner decision (which default is intended)
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, code reading; not run)
+  :area: ide-plugins/vscode/package.json (=agentHarbor.voiceInput.mode=), ide-plugins/emacs/agent-harbor-voice.el (=agent-harbor-voice-mode=), ide-plugins/nvim/lua/agent-harbor/config.lua (=voice.mode=)
+  :spec: specs/Editor-Support/VS-Code-Extension-PRD.md § Configuration; specs/Editor-Support/Emacs-Extension-PRD.md § Configuration; specs/Editor-Support/Vim-Extension-PRD.md § Configuration
+  :kind: differs
+  :severity: low
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p1
+  :END:
+
+* Expected
+
+  Each PRD's Configuration section gives =disabled= as the default:
+
+  - =specs/Editor-Support/VS-Code-Extension-PRD.md:501@e6e2e741a2=, "## Configuration":
+    "| =agentHarbor.voiceInput.mode= | window | =disabled= | =disabled= \|
+    =click-to-talk= \| =hold-to-talk= \| =always-on=. |"
+  - =specs/Editor-Support/Emacs-Extension-PRD.md:436@e6e2e741a2=, "## Configuration":
+    "| =agent-harbor-voice-mode= | ='disabled= | =disabled= \| =click-to-talk= \|
+    =hold-to-talk= \| =always-on=. |"
+  - =specs/Editor-Support/Vim-Extension-PRD.md:463@e6e2e741a2=, "## Configuration":
+    "=mode = 'disabled',   -- 'disabled' | 'click-to-talk' | 'hold-to-talk' | 'always-on'="
+
+  The plan claims voice input in all three editors: M27 =:status: completed=
+  (=milestones/Editor-Support/Editor-Support.milestones.org:1328-1331@e6e2e741a2=),
+  deliverables at lines 1344-1349 (VS Code =MediaRecorder=, =agent-harbor-voice.el=,
+  =lua/agent-harbor/voice.lua=).
+
+* Observed
+
+  All three default to =click-to-talk=:
+
+  - VS Code: =ide-plugins/vscode/package.json:205-216@e6e2e741a2=,
+    =agentHarbor.voiceInput.mode= ="default": "click-to-talk"= (line 207),
+    scope =machine-overridable= (the PRD says =window=); the webview reads it
+    through =webview-host.ts:368=.
+  - Emacs: =ide-plugins/emacs/agent-harbor-voice.el:23@e6e2e741a2=,
+    =(defcustom agent-harbor-voice-mode 'click-to-talk …)=.
+  - Neovim: =ide-plugins/nvim/lua/agent-harbor/config.lua:59@e6e2e741a2=,
+    =voice = { mode = "click-to-talk", … }=.
+
+  All three were introduced with that default by the M27 commit a45859d807
+  ("feat(editors): add voice input M27"). So the voice button / command is
+  live on a fresh install, and the first click opens the microphone
+  (=getUserMedia= in the VS Code webview, an external recorder in Emacs and
+  Neovim), where the PRDs say voice is off until the user turns it on.
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor; platform: Linux (each test is per plugin).
+  - VS Code: a Vitest reading =ide-plugins/vscode/package.json= asserting the
+    =agentHarbor.voiceInput.mode= default is =disabled=; fails today
+    (=click-to-talk=). Test home =ide-plugins/vscode/src/__tests__/=.
+  - Emacs: =emacs --batch -L ide-plugins/emacs -l agent-harbor-voice --eval
+    '(message "%S" (default-value (quote agent-harbor-voice-mode)))'= prints
+    =click-to-talk= today, =disabled= per spec. Test home =ide-plugins/emacs/tests/=.
+  - Neovim: =nvim --headless -u NONE --cmd 'set rtp+=ide-plugins/nvim' -c
+    'lua print(require("agent-harbor.config").get().voice.mode)' -c q=
+    prints =click-to-talk= today. Test home =ide-plugins/nvim/tests/=.
+
+* Notes
+
+  - Owner decision: either the three PRDs move to =click-to-talk=, or the
+    three plugins move to =disabled= (the safer default for a microphone
+    feature). One decision covers all three editors.
+  - The VS Code modes themselves are a separate finding
+    (=issues/2026-12-10-vs-code-hold-to-talk-and-always-on-voice-are-a-fixed-1-6-second-click-recording.org=).
+  - Not recorded before (=rg -il 'voice.*mode|voiceInput' issues/= at
+    e6e2e741a2 and on =origin/audit/*=: no editor-default record).

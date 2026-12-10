@@ -1,0 +1,71 @@
+#+TITLE: The VS Code PRD gives three different defaults for the sidebar-surface setting
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, code reading; not run)
+  :area: specs/Editor-Support/VS-Code-Extension-PRD.md (§ Surface choice, § Configuration, § Risks); ide-plugins/vscode/package.json (=agentHarbor.sidebar.surface=); ide-plugins/vscode/src/chat-sessions.ts (=sidebarSurface=)
+  :spec: specs/Editor-Support/VS-Code-Extension-PRD.md § Surface choice: bespoke webview vs Agent HQ integration, § Configuration, § Risks
+  :kind: contradiction
+  :severity: low
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p1
+  :END:
+
+* Expected
+
+  The PRD says three things about the same default:
+
+  - =specs/Editor-Support/VS-Code-Extension-PRD.md:253@e6e2e741a2=, under
+    "### Surface choice: bespoke webview vs Agent HQ integration [status:proposed]":
+    #+begin_quote
+    When the chat-sessions API graduates from proposed to stable, the
+    bespoke webview may be optionally hidden via
+    =agentHarbor.sidebar.surface: "chat-only"= for users who prefer not to
+    maintain two surfaces. Default remains =both=.
+    #+end_quote
+    and line 251: "Users on Insiders (or stable, once the API graduates) see
+    /both/".
+  - =specs/Editor-Support/VS-Code-Extension-PRD.md:497@e6e2e741a2=, under
+    "## Configuration": "| =agentHarbor.sidebar.surface= | machine | =both= |
+    One of =webview= \| =chat-sessions= \| =both=. …"
+  - =specs/Editor-Support/VS-Code-Extension-PRD.md:812@e6e2e741a2=, under
+    "## Risks": "Default =agentHarbor.sidebar.surface = "webview"= until the
+    API graduates; =both= becomes the default once stable."
+
+  Line 253 also names a value, =chat-only=, that the line-497 table does not
+  list (it has =chat-sessions=).
+
+  The plan claims the setting: M26 =:status: completed=
+  (=milestones/Editor-Support/Editor-Support.milestones.org:1282-1285@e6e2e741a2=),
+  "[X] Setting =agentHarbor.sidebar.surface= = =webview=/=chat-sessions=/=both=" (line 1309).
+
+* Observed
+
+  =ide-plugins/vscode/package.json:194-204@e6e2e741a2=: =agentHarbor.sidebar.surface=
+  is ="default": "webview"=, enum =webview= / =chat-sessions= / =both= (no
+  =chat-only=), scope =machine-overridable=. =ide-plugins/vscode/src/chat-sessions.ts:120-124@e6e2e741a2=
+  (=sidebarSurface=) falls back to =webview= too. The
+  code follows the Risks row; the Surface-choice section and the
+  Configuration table say =both=, so a user on Insiders sees only the webview,
+  not the "both" that line 251 promises.
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor; platform: any.
+  - Spec side: a check that the Configuration table's default for every
+    =agentHarbor.*= key it shares with =package.json= equals the
+    =contributes.configuration= default (Vitest reading both files, test home
+    =ide-plugins/vscode/src/__tests__/=). Expected failure today:
+    =sidebar.surface= (=both= vs =webview=).
+  - Code side, for whichever text the owner keeps: on a fresh profile,
+    =vscode.workspace.getConfiguration('agentHarbor').get('sidebar.surface')=
+    returns ='webview'= (WDIO smoke, Linux + Xvfb).
+
+* Notes
+
+  - Owner decision: which default is intended (the Risks row reads as the
+    current intent, conditional on the API graduating), and whether
+    =chat-only= is a future value or a typo for =chat-sessions=.
+  - Not recorded before (=rg -il 'sidebar.surface' issues/= at e6e2e741a2 and
+    on =origin/audit/*=: no match).

@@ -1,0 +1,92 @@
+#+TITLE: The VS Code URI handler answers a different extension id and query form than the VS Code PRD documents
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, code reading; not run)
+  :area: ide-plugins/vscode/src/uri-handler.ts (=routeFromExtensionUri=, =parseAgentHarborUri=), ide-plugins/vscode/package.json (=name=, =publisher=)
+  :spec: specs/Editor-Support/VS-Code-Extension-PRD.md § URI Handler
+  :kind: differs
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p1
+  :END:
+
+* Expected
+
+  =specs/Editor-Support/VS-Code-Extension-PRD.md:526@e6e2e741a2=, under
+  "## URI Handler":
+
+  #+begin_quote
+  The extension registers a =vscode://= URI handler for the path
+  =agent-harbor.agent-harbor/open=. The =agent-harbor://= OS-level handler
+  (Handling-AH-URL-Scheme.md) translates =agent-harbor://task/<id>= and
+  =agent-harbor://fs/branch/<bid>= URLs to
+  =vscode://agent-harbor.agent-harbor/open?...=. The extension handles:
+  #+end_quote
+
+  and lines 528-530@e6e2e741a2:
+
+  #+begin_quote
+  - =?task=<id>= — focus or open a window for the task.
+  - =?branch=<bid>[&host=<host>][&token=<t>]= — ask the daemon to import the branch …
+  - =?snapshot=<sid>[&host=<host>][&token=<t>]= — same, for a snapshot.
+  #+end_quote
+
+  The plan claims the handler: M24 =:status: completed=
+  (=milestones/Editor-Support/Editor-Support.milestones.org:1203-1206@e6e2e741a2=),
+  deliverable "[X] VS Code: =vscode://= handler that translates incoming
+  =agent-harbor://...= URLs to extension commands" (line 1221).
+
+* Observed
+
+  - VS Code routes =vscode://<publisher>.<name>/…= to the extension whose id
+    is =<publisher>.<name>=. The extension's id is
+    =agent-harbor.agent-harbor-vscode-extension=
+    (=ide-plugins/vscode/package.json:2,6@e6e2e741a2=: ="name": "agent-harbor-vscode-extension"=,
+    ="publisher": "agent-harbor"=). A URI with the documented authority
+    =agent-harbor.agent-harbor= names no installed extension, so VS Code
+    offers to look the extension up instead of calling the handler.
+  - The handler (=registerUriHandler(this)=, =uri-handler.ts:296@e6e2e741a2=)
+    accepts only a nested URL: =routeFromExtensionUri=
+    (=ide-plugins/vscode/src/uri-handler.ts:156-168@e6e2e741a2=) reads
+    =?url=agent-harbor://…= or a path that starts with =agent-harbor://=,
+    and otherwise throws "VS Code Agent Harbor URI must include
+    ?url=agent-harbor://...". It reads no =task=, =branch= or =snapshot=
+    query parameter.
+  - The repository's own callers use the undocumented form: the WDIO test
+    (=ide-plugins/vscode/test/wdio/specs/uri/uri-handler.e2e.ts:37@e6e2e741a2=,
+    =vscode://agent-harbor.agent-harbor-vscode-extension/open?url=…=), the
+    M24 verification note (=Editor-Support.milestones.org:1232=), and the docs
+    site (=apps/docs.agent-harbor.com/app/editor-support/sharing/page.mdx:41@e6e2e741a2=).
+
+  So a link or OS handler built from the PRD (=vscode://agent-harbor.agent-harbor/open?task=<id>=)
+  reaches no handler, and with the right authority but the PRD's query
+  (=…agent-harbor-vscode-extension/open?task=<id>=) the handler throws.
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor; platform: Linux with Xvfb (the WDIO suite).
+  - Test home: =ide-plugins/vscode/test/wdio/specs/uri/uri-handler.e2e.ts=,
+    or a Vitest of =routeFromExtensionUri= with the =vscode= module stubbed.
+  - Provocation: deliver
+    =vscode://agent-harbor.agent-harbor-vscode-extension/open?task=<scenario task id>=
+    through =agentHarbor.uri.handleExternal= and read =agentHarbor.test.uri.state=.
+  - Expected (spec): the task is focused, as for the =?url=agent-harbor://task/<id>= form.
+  - Observed today (expected failure): =lastError= is "VS Code Agent Harbor
+    URI must include ?url=agent-harbor://...".
+  - Second check: a test that the PRD's authority equals the extension id
+    from =package.json= (=publisher= + "." + =name=); fails today
+    (=agent-harbor.agent-harbor= ≠ =agent-harbor.agent-harbor-vscode-extension=).
+
+* Notes
+
+  - Either side can move: the PRD can document the =?url== form and the real
+    id, or the handler can accept =task==, =branch==, =snapshot== aliases
+    (the id is harder to change once published; M42, the Marketplace
+    publication, is blocked).
+  - No OS-level =agent-harbor://= → =vscode://= translator exists
+    (=crates/ah-url-handler/= has no VS Code route); that is
+    =specs/Handling-AH-URL-Scheme.md='s scope and is left to its audit.
+  - Not recorded before: no issue at tip e6e2e741a2 or on =origin/audit/*=
+    names =routeFromExtensionUri= or the =agent-harbor.agent-harbor= authority.

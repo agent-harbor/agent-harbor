@@ -1,0 +1,100 @@
+#+TITLE: The Editor-Support overview names open-in-new-instance commands that neither its sibling PRDs nor the plugins have
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, code reading; not run)
+  :area: specs/Editor-Support/Editor-Support.md § Opening tasks in new editor instances; ide-plugins/vscode/package.json (=contributes.commands=); ide-plugins/emacs/agent-harbor-mux.el (=agent-harbor-open-in-new-instance=)
+  :spec: specs/Editor-Support/Editor-Support.md § Opening tasks in new editor instances; specs/Editor-Support/Emacs-Extension-PRD.md § Commands; specs/Editor-Support/VS-Code-Extension-PRD.md § Commands & Keybindings
+  :kind: contradiction
+  :severity: low
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p1
+  :END:
+
+* Expected
+
+  =specs/Editor-Support/Editor-Support.md:129@e6e2e741a2=, under
+  "## Opening tasks in new editor instances":
+
+  #+begin_quote
+  The action is always available as a button on each task row (next to the
+  focus action) and as a command (=agentHarbor.openTaskInNewInstance= /
+  =M-x agent-harbor-open-in-new-frame= / =:AgentHarborOpenNew=).
+  #+end_quote
+
+  and =specs/Editor-Support/Editor-Support.md:127@e6e2e741a2=, same section:
+
+  #+begin_quote
+  For GUI Emacs (running its own X11/Cocoa frame), the extension calls
+  =(make-frame)= (or, from outside the running Emacs,
+  =emacsclient -c -e '(agent-harbor-open-task "<id>")'=).
+  #+end_quote
+
+  The sibling PRDs name different commands for the same action:
+  - =specs/Editor-Support/Emacs-Extension-PRD.md:104@e6e2e741a2= and
+    =:451@e6e2e741a2= (§ Commands table): "=C-c h O= |
+    =agent-harbor-open-in-new-instance= | Open the focused (or
+    =completing-read=-picked) task in a new frame / mux pane / terminal
+    window."
+  - =specs/Editor-Support/VS-Code-Extension-PRD.md:516@e6e2e741a2=
+    (§ Commands & Keybindings): "=agentHarbor.openTaskInNewWindow= |
+    =Ctrl/Cmd+Shift+N= (when sidebar focused) | Quick-pick of active tasks,
+    opens the selected task in a new VS Code window."
+
+* Observed
+
+  - Emacs: the command is =agent-harbor-open-in-new-instance=
+    (=ide-plugins/emacs/agent-harbor-mux.el:142@e6e2e741a2=), bound to =O=
+    in the sidebar (=ide-plugins/emacs/agent-harbor-sidebar.el:115@e6e2e741a2=)
+    and in the =C-c h= map (=ide-plugins/emacs/agent-harbor.el:55@e6e2e741a2=);
+    the M18 plan wires that name
+    (=milestones/Editor-Support/Editor-Support.milestones.org:983@e6e2e741a2=).
+    No =agent-harbor-open-in-new-frame= and no =agent-harbor-open-task=
+    function exists in =ide-plugins/emacs/= (=rg -n 'defun agent-harbor-open'=
+    finds only =agent-harbor-open-in-new-instance= and
+    =agent-harbor-open-documentation=), so the overview's =emacsclient -e
+    '(agent-harbor-open-task "<id>")'= signals =void-function=.
+  - VS Code: =contributes.commands= in
+    =ide-plugins/vscode/package.json:74-112@e6e2e741a2= has neither
+    =agentHarbor.openTaskInNewInstance= nor =agentHarbor.openTaskInNewWindow=;
+    the action exists only as the webview row button "Open in new window"
+    (=ide-plugins/vscode/src/webview/index.tsx:1543@e6e2e741a2=, which calls
+    =focusOrOpenTaskBranch(group, true)=, line 1055).
+  - Neovim: =:AgentHarborOpenNew= exists
+    (=ide-plugins/nvim/lua/agent-harbor/init.lua:51@e6e2e741a2=); the overview
+    and the Vim PRD agree.
+
+  The overview and the per-editor PRDs cannot both hold for Emacs and VS
+  Code, and the overview's Emacs names match no code. (Whether VS Code
+  should contribute a palette command at all is the VS Code PRD's
+  requirement; this issue is about the overview naming commands that no
+  other document or plugin uses.)
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor; platform: Linux, macOS or Windows.
+  - Spec check: a markdown-level test (or =scripts/= lint) that every
+    command identifier the Editor-Support overview names in backticks under
+    "Opening tasks in new editor instances" occurs in the matching
+    per-editor PRD's command table. Expected failure today:
+    =agentHarbor.openTaskInNewInstance= and =agent-harbor-open-in-new-frame=
+    are not in the VS Code / Emacs tables.
+  - Code check, Emacs: =emacs --batch -L ide-plugins/emacs -l agent-harbor
+    --eval '(progn (message "%S" (fboundp (quote agent-harbor-open-in-new-frame))) (message "%S" (fboundp (quote agent-harbor-open-task))))'=
+    prints =nil= twice today; =agent-harbor-open-in-new-instance= prints =t=.
+    Test home: =ide-plugins/emacs/tests/=.
+  - Code check, VS Code: a Vitest that reads =ide-plugins/vscode/package.json=
+    and asserts the documented new-instance command id is contributed;
+    fails today for both ids. Test home: =ide-plugins/vscode/src/__tests__/=.
+
+* Notes
+
+  - Fix direction: the Emacs PRD and the code agree on
+    =agent-harbor-open-in-new-instance=, and the VS Code PRD names
+    =agentHarbor.openTaskInNewWindow=, so the overview is the odd one out.
+    The VS Code command itself is not contributed at all (the VS Code PRD's
+    whole Commands table, lines 509-521, is mostly unimplemented; see the
+    audit ledger), which the overview fix does not cover.
+  - Not recorded before: no issue at tip e6e2e741a2 or on =origin/audit/*=
+    names these identifiers (=rg -il 'open-in-new|openTaskInNew' issues/=).
