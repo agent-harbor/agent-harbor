@@ -12653,6 +12653,34 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         }
     };
 
+    // A recorded launch fed from a pipe gives the agent that pipe itself
+    // (specs/CLI/direct-launchers.md § "One-shot launches fail fast"): a
+    // caller such as a warm one-shot session writes its questions there.
+    // portable-pty would close it on the way to the PTY child, so it is
+    // offered on a private socket the supervisor takes it from
+    // (`ah_proc_contain::stdin_handoff`). A `--non-interactive` launch keeps
+    // its closed stdin, and a terminal, `/dev/null` or a file is not handed
+    // over: the agent keeps the terminal as its input, as before.
+    #[cfg(unix)]
+    if !args.non_interactive {
+        use std::os::fd::AsFd as _;
+        let stdin = std::io::stdin();
+        if ah_proc_contain::stdin_handoff::is_a_stream_from_a_caller(stdin.as_fd()) {
+            let address = ah_proc_contain::stdin_handoff::offer(stdin.as_fd())
+                .context("offer the recorded launch's piped standard input to its agent")?;
+            match address.to_str() {
+                Some(address) => pty_config.env_vars.push((
+                    ah_proc_contain::stdin_handoff::STDIN_HANDOFF_ENV.to_owned(),
+                    address.to_owned(),
+                )),
+                None => anyhow::bail!(
+                    "the recorded launch's standard input socket path is not UTF-8: {}",
+                    address.display()
+                ),
+            }
+        }
+    }
+
     // The baseline of the session cgroup is taken, and recorded, before the
     // agent starts; the PTY child joins the cgroup before it executes.
     pty_config.session_cgroup_join = session_containment.prepare();

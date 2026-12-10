@@ -5212,6 +5212,29 @@ fn sandbox_parent_env_is_allowed(key: &str) -> bool {
 /// launch arms withhold them (specs/OpenTelemetry-Observability-Export.md
 /// § "Exporter Lifecycle").
 #[cfg(target_os = "linux")]
+/// The endpoint of the launch's own that `agent` is pointed at: the first of
+/// its base-URL variables ([`ah_agents::request_capture::provider_endpoint_env_vars`])
+/// that the prepared command sets, or else that this process passes on to it.
+/// `None` when the agent is left on its provider's production host.
+fn launch_own_endpoint(agent: AgentSoftware, command: &std::process::Command) -> Option<String> {
+    let set = |value: Option<&std::ffi::OsStr>| {
+        value
+            .and_then(std::ffi::OsStr::to_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    ah_agents::request_capture::provider_endpoint_env_vars(agent)
+        .iter()
+        .find_map(|key| {
+            match command.get_envs().find(|(name, _)| *name == std::ffi::OsStr::new(key)) {
+                // The command sets it (a value) or removes it (`None`).
+                Some((_, value)) => set(value),
+                None => set(std::env::var_os(key).as_deref()),
+            }
+        })
+}
+
 fn build_sandbox_process_environment<I, J>(parent: I, command_entries: J) -> Vec<(String, String)>
 where
     I: IntoIterator<Item = (String, String)>,
@@ -5885,19 +5908,18 @@ impl AgentStartArgs {
     /// rather than an endpoint of its own.
     fn request_capture_should_wrap_agent(&self, agent_software: AgentSoftware) -> bool {
         use ah_agents::request_capture::{
-            CaptureLaunch, process_env, provider_endpoint_overridden_in_env,
-            transparent_request_capture_enabled_in_process_env,
+            CaptureLaunch, transparent_request_capture_enabled_in_process_env,
         };
         let capture_is_the_route = self.custom_llm_api_capture_backend(agent_software).is_some();
         let flag_is_set =
             |value: &Option<String>| value.as_deref().is_some_and(|value| !value.trim().is_empty());
-        let endpoint_overridden = (!capture_is_the_route && flag_is_set(&self.llm_api))
-            || flag_is_set(&self.llm_api_proxy_url)
-            || provider_endpoint_overridden_in_env(agent_software, process_env);
+        // An endpoint of the launch's own (`--llm-api`, a base-URL variable)
+        // is captured and forwarded to (HL24); only an Agent Harbor proxy,
+        // which captures itself, leaves the launch unwrapped.
         transparent_request_capture_enabled_in_process_env(CaptureLaunch {
             monitoring_enabled: !self.no_monitoring,
             capture_is_the_route,
-            endpoint_overridden,
+            endpoint_is_agent_harbor_proxy: flag_is_set(&self.llm_api_proxy_url),
         })
     }
 
@@ -6574,6 +6596,11 @@ impl AgentStartArgs {
             Some(version) => version,
             None => probe_agent_version(agent, AGENT_VERSION_PROBE_TIMEOUT).await,
         };
+        // The endpoint of the launch's own the agent was pointed at (`--llm-api`,
+        // set by the adapter, or its base-URL variable inherited from the
+        // caller): the capture forwards to it, never to the production host
+        // (HL24, specs/LLM-Request-Capture.md § "When capture runs").
+        let own_endpoint = launch_own_endpoint(agent_software, prepared.as_std());
         let wrapped = crate::agent_launchers::wrap_command_with_transparent_request_capture_backend(
             agent_software,
             child_program,
@@ -6581,6 +6608,7 @@ impl AgentStartArgs {
             &session_id,
             agent_version.as_deref(),
             self.custom_llm_api_capture_backend(agent_software),
+            own_endpoint.as_deref(),
             codex_auth,
             // The Linux sandbox arm runs this command (the wrapper) inside the
             // namespace sandbox, as it does the remote relay above, and the

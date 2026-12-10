@@ -2815,13 +2815,14 @@ fn request_capture_env_zero_disables_default_capture() {
     );
 }
 
-/// A launch that points the agent at an endpoint of its own keeps it: the
-/// default does not wrap it, because capture routes only production hosts
-/// and Claude's wrapper would replace `ANTHROPIC_BASE_URL`. Requiring
-/// capture still wraps it, which hermetic tests rely on.
+/// A launch that points the agent at an endpoint of its own is captured by
+/// default, and its traffic goes to that endpoint (HL24,
+/// specs/LLM-Request-Capture.md § "When capture runs"); a launch given an
+/// Agent Harbor proxy (`--llm-api-proxy-url`) is not wrapped, since that proxy
+/// captures itself, and requiring capture does not change either.
 #[test]
 #[serial_test::serial(env)]
-fn request_capture_default_keeps_a_launch_with_its_own_endpoint() {
+fn request_capture_default_wraps_a_launch_with_its_own_endpoint() {
     let _env = crate::test_env::EnvSnapshot::take();
     let _log = create_test_log("request-capture-default-own-endpoint");
     let _env = clear_request_capture_env();
@@ -2829,20 +2830,16 @@ fn request_capture_default_keeps_a_launch_with_its_own_endpoint() {
     let llm_api = capture_test_args("claude", &["--llm-api", "http://127.0.0.1:18081"]);
     let proxy_url = capture_test_args("claude", &["--llm-api-proxy-url", "http://127.0.0.1:18082"]);
     let plain = capture_test_args("claude", &[]);
-    assert!(!llm_api.request_capture_should_wrap_agent(AgentSoftware::Claude));
+    assert!(llm_api.request_capture_should_wrap_agent(AgentSoftware::Claude));
     assert!(!proxy_url.request_capture_should_wrap_agent(AgentSoftware::Claude));
     {
         let _base = EnvVarGuard::set("ANTHROPIC_BASE_URL", "http://127.0.0.1:18083");
-        assert!(!plain.request_capture_should_wrap_agent(AgentSoftware::Claude));
-        // Another agent's base-URL variable is not this agent's endpoint.
-        assert!(
-            capture_test_args("codex", &[]).request_capture_should_wrap_agent(AgentSoftware::Codex)
-        );
+        assert!(plain.request_capture_should_wrap_agent(AgentSoftware::Claude));
     }
 
     let _required = EnvVarGuard::set("AH_REQUEST_CAPTURE", "1");
     assert!(llm_api.request_capture_should_wrap_agent(AgentSoftware::Claude));
-    assert!(proxy_url.request_capture_should_wrap_agent(AgentSoftware::Claude));
+    assert!(!proxy_url.request_capture_should_wrap_agent(AgentSoftware::Claude));
 }
 
 #[test]
