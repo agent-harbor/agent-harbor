@@ -41,7 +41,7 @@ import {
   type StatusTone,
   type WorkspaceIndexTab,
 } from '../../viewmodel/workspace-index-vm';
-import type { WorkspaceIndexPageVM } from './workspace-index-page-vm';
+import { INDEX_FILE_LIMIT, type WorkspaceIndexPageVM } from './workspace-index-page-vm';
 
 const TONE_CLASS: Record<StatusTone, string> = {
   neutral: 'chip-neutral',
@@ -299,6 +299,9 @@ function Contents(props: { vm: WorkspaceIndexPageVM }): JSX.Element {
 // The page
 // -----------------------------------------------------------------------------
 
+/** The index's limit as the count and the notice write it (`5,000`, WSI-13). */
+const INDEX_LIMIT_TEXT = INDEX_FILE_LIMIT.toLocaleString('en-US');
+
 export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX.Element {
   const vm = props.vm;
   let filterInput: HTMLInputElement | undefined;
@@ -353,8 +356,11 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
             data-testid="workspace-index-count"
           >
             <Show when={!vm.loading() && !vm.error()}>
-              {shown()} of {total()}
-              <span class="max-lg:sr-only"> {total() === 1 ? noun() : `${noun()}s`}</span>
+              {shown()} of {vm.truncated() ? `the first ${INDEX_LIMIT_TEXT} indexed` : total()}
+              <span class="max-lg:sr-only">
+                {' '}
+                {total() === 1 && !vm.truncated() ? noun() : `${noun()}s`}
+              </span>
             </Show>
           </span>
           <label class="flex flex-none items-center gap-1.5 text-xs text-secondary">
@@ -401,6 +407,18 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
           />
         </fieldset>
       </div>
+      {/* WSI-13: the index stops at its limit; files past it are in no list and no filter's reach. */}
+      <Show when={!vm.loading() && !vm.error() && vm.truncated()}>
+        <p
+          class="flex-none border-b border-bdr-subtle px-inset-panel py-1.5 text-xs text-secondary"
+          role="note"
+          data-testid="workspace-index-truncated"
+        >
+          The index holds the workspace's first {INDEX_LIMIT_TEXT}{' '}
+          {vm.tab() === 'issues' ? 'issue' : 'spec'} files; its other files are not indexed, so no
+          filter can find them.
+        </p>
+      </Show>
 
       {/* The toolbar's inset; the scroll padding keeps it on a card brought into view. */}
       <div class="min-h-0 flex-1 scroll-py-inset-panel overflow-y-auto p-inset-panel">

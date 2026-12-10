@@ -57,6 +57,12 @@ export type { KeyOutcome };
 const notHosted = (error: unknown) =>
   typeof error === 'object' && error !== null && (error as { status?: unknown }).status === 409;
 
+/**
+ * The most files of each kind the index holds (Agentic-Issue-Tracking.md § The
+ * Daemon's In-Memory Index); a list answer cut there is `truncated` (WSI-13).
+ */
+export const INDEX_FILE_LIMIT = 5000;
+
 const message = (error: unknown) =>
   error instanceof Error ? error.message : typeof error === 'string' ? error : 'unavailable';
 
@@ -183,6 +189,8 @@ export function createWorkspaceIndexPageVM(
     issueList: issuesLoaded,
     areqList: areqsLoaded,
     loading: () => list().loading,
+    /** The current tab's list stops at the index's limit (WSI-13). */
+    truncated: () => (opts.tab() === 'issues' ? issuesLoaded() : areqsLoaded())?.truncated === true,
     error: () => (list().error ? message(list().error) : null),
     /** Why the listing is missing: the server does not host the checkout, or the request failed. */
     unavailable: (): 'not-hosted' | 'failed' | null =>

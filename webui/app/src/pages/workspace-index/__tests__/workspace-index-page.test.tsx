@@ -237,6 +237,49 @@ describe('workspace index page', () => {
     expect(screen.getByTestId('workspace-index-count').textContent).toMatch(/^\d+ of \d+ issues$/);
   });
 
+  // WSI-13: the index holds at most 5,000 files of each kind; a truncated
+  // answer's count and a notice under the toolbar say so.
+  it('a_truncated_issue_list_shows_the_index_limit', async () => {
+    const api = standInWorkspaceIndexApi();
+    renderPageWith({
+      ...api,
+      listIssues: async id => ({ ...(await api.listIssues(id)), truncated: true }),
+    });
+    await waitFor(() => expect(rows().length).toBeGreaterThan(0));
+    expect(screen.getByTestId('workspace-index-count').textContent).toMatch(
+      /^\d+ of the first 5,000 indexed issues$/,
+    );
+    const notice = screen.getByTestId('workspace-index-truncated');
+    expect(notice.textContent).toMatch(/first 5,000 issue files/);
+    expect(notice.textContent).toMatch(/not indexed, so no filter can find them/);
+  });
+
+  it('a_complete_issue_list_shows_its_total_and_no_index_notice', async () => {
+    const api = standInWorkspaceIndexApi();
+    renderPageWith({
+      ...api,
+      listIssues: async id => ({ ...(await api.listIssues(id)), truncated: false }),
+    });
+    await waitFor(() => expect(rows().length).toBeGreaterThan(0));
+    expect(screen.getByTestId('workspace-index-count').textContent).toMatch(/^\d+ of \d+ issues$/);
+    expect(screen.queryByTestId('workspace-index-truncated')).toBeNull();
+  });
+
+  it('a_truncated_areq_list_names_spec_files_in_its_notice', async () => {
+    const api = standInWorkspaceIndexApi();
+    renderPage('areqs', undefined, 'ws-agent-harbor', undefined, {
+      ...api,
+      listAreqs: async id => ({ ...(await api.listAreqs(id)), truncated: true }),
+    });
+    await waitFor(() => expect(rows().length).toBeGreaterThan(0));
+    expect(screen.getByTestId('workspace-index-count').textContent).toMatch(
+      /^\d+ of the first 5,000 indexed AREQs$/,
+    );
+    expect(screen.getByTestId('workspace-index-truncated').textContent).toMatch(
+      /first 5,000 spec files/,
+    );
+  });
+
   it('wsi_42_shows_card_skeletons_and_no_count_while_loading', async () => {
     renderPageWith({
       ...standInWorkspaceIndexApi(),
