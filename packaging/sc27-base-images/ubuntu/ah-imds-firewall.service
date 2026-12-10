@@ -1,0 +1,59 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# ah-imds-firewall.service — install the rules that reject the cloud Instance
+# Metadata Service (IMDS) for every account except root and the `ah-enroll`
+# and `spire-agent` service accounts (install-imds-firewall.sh, which the
+# session-services installer in this directory installs as
+# /usr/local/lib/agent-harbor/install-imds-firewall.sh).
+#
+# Implements BI3 of `milestones/Cloud-VM-Bootstrap-Wire.plan.org` and
+# §6 of `specs/Cloud-VM-Bootstrap-Wire.md`.
+#
+# The rules are installed BEFORE the network is brought up so no
+# unprivileged service ever has a window to query IMDS unfiltered.
+#
+# No Condition*= here: a failed condition skips a unit silently, and the
+# enrollment agent would then start sessions without the guard (the
+# `ConditionPathExists=/usr/bin/iptables` this unit had was false on Ubuntu,
+# whose iptables is in /usr/sbin). The script finds the firewall tool by
+# command lookup and fails loudly when there is none; the enrollment agent is
+# bound to this unit (BindsTo=) and verifies the rules before it starts
+# (ExecStartPre=+... --verify), so a failure here stops sessions, not the
+# guard.
+
+[Unit]
+Description=Agent Harbor IMDS-leak firewall (iptables or nft, owner match)
+Documentation=https://github.com/agent-harbor/agent-harbor
+DefaultDependencies=no
+# After the early-boot services that load or flush a whole ruleset, when an
+# image has one, so they cannot wipe the guard after it is installed.
+# firewalld is not listed: it starts after sysinit.target, and cloud-init's
+# units, which run before sysinit.target, wait for the network, which waits
+# for this unit, so ordering this unit after it would be a cycle. A firewall
+# that replaces the rules later fails the enrollment agent's --verify.
+After=local-fs.target ufw.service netfilter-persistent.service nftables.service
+Before=network-pre.target ah-bootstrap.service ah-enrollment-daemon.service ah-server-enrollment-agent.service
+Wants=network-pre.target
+# Retry a transient failure a few times, then fail for good, so the boot does
+# not wait on a guard that cannot be installed.
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=oneshot
+# bash by absolute path: the script's `#!/usr/bin/env bash` would search PATH.
+ExecStart=/bin/bash /usr/local/lib/agent-harbor/install-imds-firewall.sh
+RemainAfterExit=yes
+# The script is idempotent — re-running replaces the rules — so we let
+# systemd restart it on transient failures.
+Restart=on-failure
+RestartSec=3s
+
+# Logging.
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ah-imds-firewall
+
+[Install]
+WantedBy=sysinit.target

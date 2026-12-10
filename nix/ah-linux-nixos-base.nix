@@ -9,6 +9,8 @@
 #
 # - The flake-built `pkgs.ah` derivation (system-wide).
 # - `services.openssh` so the SC15 harness can SSH in.
+# - The IMDS leak guard (`nixos-modules/ah-imds-firewall.nix`), which the
+#   enrollment daemon is bound to.
 # - The dormant `ah-enrollment-daemon` systemd unit + service users
 #   (`ah-enroll`, `ah-enroll-admin`, `ah-enroll-client`) — these are
 #   inherited from the existing `nixosModules/ah-enrollment-daemon.nix`
@@ -94,6 +96,7 @@ in
   imports = [
     ./nixos-modules/ah-enrollment-daemon.nix
     ./nixos-modules/agentharborfs-daemon.nix
+    ./nixos-modules/ah-imds-firewall.nix
   ];
 
   # --------------------------------------------------------------------
@@ -287,6 +290,12 @@ in
     package = ahPackage;
     stateDir = "/var/lib/ah/enrollment-daemon";
   };
+
+  # The IMDS leak guard (specs/Cloud-VM-Bootstrap-Wire.md §6), as on the
+  # Ubuntu session images: the metadata service is rejected for every account
+  # but root and ah-enroll, and the enrollment daemon, which starts the
+  # sessions, runs only while that guard is active.
+  services.agent-harbor.imds-firewall.enable = true;
 
   # Session VMs are already lifecycle-managed by the VM launcher. Do not let
   # the in-VM enrollment daemon self-terminate during long-running reviews.

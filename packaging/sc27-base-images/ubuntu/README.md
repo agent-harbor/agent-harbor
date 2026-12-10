@@ -78,5 +78,12 @@ The image carries the same Layer-2 base components as Family A:
   enrollments per `Executor-Enrollment.md` §2.2.
 - `ah-bootstrap-from-carrier.service` — oneshot that reads the BI1
   carrier at first boot.
+- `ah-imds-firewall.service` — boot oneshot that runs
+  `install-imds-firewall.sh` (installed as
+  `/usr/local/lib/agent-harbor/install-imds-firewall.sh`): the instance
+  metadata service is rejected for every account but root and `ah-enroll`
+  (`Cloud-VM-Bootstrap-Wire.md` §6). The enrollment agent is bound to it
+  and verifies the rules before it starts, so no session runs without it.
+  The image needs `CAP_NET_ADMIN` in its network namespace for that.
 - `ah-enroll` user (UID 602) and `agent` user (UID 605).
 - `ah-enroll-admin`, `ah-enroll-client` groups.

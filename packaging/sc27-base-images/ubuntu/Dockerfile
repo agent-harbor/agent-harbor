@@ -32,13 +32,16 @@ FROM ubuntu:24.04
 # Standard tooling needed by the install script. systemd is needed
 # because the resulting image carries systemd units for the
 # enrollment daemon + bootstrap oneshot. SC31 adds `fuse3` so the
-# in-VM `agentharborfs-daemon` can mount its FUSE adapter.
+# in-VM `agentharborfs-daemon` can mount its FUSE adapter. `iptables`
+# is the IMDS firewall's tool (ah-imds-firewall.service); the session
+# services refuse to install without one.
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y \
         ca-certificates \
         curl \
         fuse3 \
         gnupg \
+        iptables \
         systemd \
         systemd-sysv \
         sudo \
@@ -79,15 +82,21 @@ RUN set -eux; \
     esac
 
 # The session services: the SC27-pinned ah-enroll (602) and agent (605)
-# accounts, the sudoers bridge ExecuteAgent uses, and the AH systemd units
-# (the enrollment agent, the first-boot bootstrap oneshot and, per SC31, the
-# in-VM AgentHarborFS daemon), installed and enabled. The same script
-# provisions the AWS session base AMI (infra/packer/aws-session-base.pkr.hcl),
-# so the two cannot drift apart. The bootstrap oneshot has a
+# accounts, the sudoers bridge ExecuteAgent uses, the IMDS firewall
+# (install-imds-firewall.sh and ah-imds-firewall.service: the instance
+# metadata service is rejected for every account but root and ah-enroll,
+# and the enrollment agent, which starts the sessions, starts only while
+# that guard is active), and the AH systemd units (the enrollment agent, the
+# first-boot bootstrap oneshot and, per SC31, the in-VM AgentHarborFS
+# daemon), installed and enabled. The same script provisions the AWS
+# session base AMI (infra/packer/aws-session-base.pkr.hcl), so the two
+# cannot drift apart. The bootstrap oneshot has a
 # ConditionPathExists guard so rebooted containers do not redo bootstrap
 # work; agentharborfs-daemon orders Before= the enrollment agent so its
 # socket exists by the time InVmLocalServices::execute_agent runs.
 COPY install-ah-session-services.sh \
+     install-imds-firewall.sh \
+     ah-imds-firewall.service \
      ah-server-enrollment-agent.service \
      ah-bootstrap-from-carrier.service \
      agentharborfs-daemon.service \

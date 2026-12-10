@@ -468,9 +468,33 @@ enrollment token is never readable by general processes:
    is closed by the next step.
 2. **Firewall IMDS.** Install a host-local firewall rule that blocks
    `169.254.169.254` (and `fd00:ec2::254/128` for AWS IPv6 IMDS)
-   from every UID except the `ah-enroll` and `spire-agent`
-   processes. Implementation per OS:
-   - Linux: `iptables -A OUTPUT -d 169.254.169.254 -m owner ! --uid-owner ah-enroll -j REJECT` (and the matching `ip6tables` rule).
+   from every UID except root and the `ah-enroll` and `spire-agent`
+   processes. Root is exempt: cloud-init reads the instance's metadata
+   and user data as root, and so does the Azure `userData` scrub of
+   step 1; root could remove the rule anyway. Implementation per OS:
+   - Linux: `packaging/sc27-base-images/ubuntu/install-imds-firewall.sh`,
+     run as root at boot by `ah-imds-firewall.service`, before
+     `network-pre.target`. It finds `iptables` and `ip6tables` (else
+     `nft`) by command lookup in the system directories, never at a
+     fixed path (Debian and Ubuntu install them in `/usr/sbin`, NixOS in
+     the system profile), and inserts a jump as the first `OUTPUT` rule
+     for the metadata address into a chain of
+     `-m owner --uid-owner <uid> -j RETURN` rules for root and each
+     exempt account, ending in
+     `-j REJECT --reject-with icmp-admin-prohibited` (and the matching
+     `ip6tables` chain). The unit has no `Condition*=`: a failed
+     condition skips a unit silently, and the session would start
+     without the guard. Every Linux session image installs the script
+     and the unit (`install-ah-session-services.sh` for the Ubuntu
+     images, `nix/nixos-modules/ah-imds-firewall.nix` for NixOS);
+     `scripts/check_session_image_imds_firewall.py` checks each image
+     definition.
+   - Linux readiness: the enrollment agent, which starts every session,
+     has `BindsTo=` and `After=` on `ah-imds-firewall.service` and runs
+     `install-imds-firewall.sh --verify` as root (`ExecStartPre=+`)
+     before it starts, which compares the rules in the kernel with the
+     ones the script installs. No session starts while the guard is not
+     active, and stopping the guard's unit stops the agent.
    - macOS guest (Tart): no IMDS; the equivalent is unmounting the
      `ah-bootstrap` share once consumed (§4 step 6).
    - Windows: Windows Firewall outbound rule scoped via service SID.

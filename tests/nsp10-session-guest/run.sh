@@ -163,7 +163,8 @@ EOF
   mkdir -p "$STAGE"
   cp "$PACKER_SCRIPTS/install-ah.sh" "$PACKER_SCRIPTS/harden-ssh.sh" "$PACKER_SCRIPTS/cleanup.sh" "$STAGE/"
   cp "$SERVICES_DIR/install-ah-session-services.sh" "$SERVICES_DIR/ah-server-enrollment-agent.service" \
-    "$SERVICES_DIR/ah-bootstrap-from-carrier.service" "$STAGE/"
+    "$SERVICES_DIR/ah-bootstrap-from-carrier.service" "$SERVICES_DIR/install-imds-firewall.sh" \
+    "$SERVICES_DIR/ah-imds-firewall.service" "$STAGE/"
   objcopy --strip-debug "$AH_BIN" "$STAGE/ah"
   cp "$HERE/nsp10-probe" "$STAGE/"
   # Every library the dynamic loader resolves, and the loader itself under the

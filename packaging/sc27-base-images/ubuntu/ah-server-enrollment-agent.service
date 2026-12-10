@@ -9,11 +9,23 @@
 [Unit]
 Description=Agent Harbor enrollment-daemon (server side, multiplexed)
 Documentation=https://github.com/agent-harbor/agent-harbor
-After=network.target
+After=network.target ah-imds-firewall.service
 Wants=network-online.target
+# This agent starts every session, so it runs only while the IMDS guard is up
+# (specs/Cloud-VM-Bootstrap-Wire.md §6). BindsTo= with After=: it starts only
+# once ah-imds-firewall.service has succeeded, not at all when that unit failed,
+# is masked or was skipped, and it is stopped when that unit stops.
+BindsTo=ah-imds-firewall.service
 
 [Service]
 Type=simple
+# The readiness check the start waits on: the rules in the kernel must be the
+# guard's (a flushed or edited ruleset fails it, which BindsTo= cannot see).
+# `+` runs it as root (iptables needs it) outside this unit's sandbox; there is
+# no `-`, so its failure fails the start. bash by absolute path: PATH below
+# has an agent-writable directory, which the script's `#!/usr/bin/env bash`
+# would search as root (the script itself resets PATH first).
+ExecStartPre=+/bin/bash /usr/local/lib/agent-harbor/install-imds-firewall.sh --verify
 ExecStart=/usr/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon --idle-shutdown never
 User=ah-enroll
 Group=ah-enroll

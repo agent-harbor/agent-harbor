@@ -35,8 +35,10 @@
 //!   the test asserts the userData field is empty.
 //!
 //! - `install_imds_firewall_script_check_syntax` — STATIC.  Validates
-//!   that `scripts/install-imds-firewall.sh --check-syntax` runs clean
-//!   and emits the expected iptables / ip6tables chain rules. This is
+//!   that `packaging/sc27-base-images/ubuntu/install-imds-firewall.sh --check-syntax`
+//!   runs clean and emits the expected iptables / ip6tables chain rules
+//!   (scripts/check_session_image_imds_firewall.py checks the rules in
+//!   full, and that every session image installs the script). This is
 //!   the "iptables can't run as non-root in the dev/CI sandbox" reality
 //!   check called out in the BI3 plan.
 
@@ -82,7 +84,9 @@ fn repo_root() -> PathBuf {
 }
 
 fn install_imds_firewall_script() -> PathBuf {
-    repo_root().join("scripts").join("install-imds-firewall.sh")
+    // Beside the other files the Ubuntu session images provision from (the
+    // OCI image's Docker build context).
+    repo_root().join("packaging/sc27-base-images/ubuntu/install-imds-firewall.sh")
 }
 
 fn scrub_azure_userdata_script() -> PathBuf {
@@ -268,7 +272,12 @@ fn install_imds_firewall_script_check_syntax() {
         stdout.contains("AH_IMDS_GUARD"),
         "AH_IMDS_GUARD chain missing from --check-syntax output: {stdout}"
     );
-    // RETURN rules for the allowlisted UIDs.
+    // RETURN rules for the allowlisted UIDs: root (cloud-init reads the
+    // instance metadata as root) and the service accounts' placeholders.
+    assert!(
+        stdout.contains("--uid-owner 0 -j RETURN"),
+        "root's OWNER-match RETURN rule missing: {stdout}"
+    );
     assert!(
         stdout.contains("--uid-owner 1001") && stdout.contains("--uid-owner 1002"),
         "OWNER-match RETURN rules missing: {stdout}"
@@ -278,9 +287,10 @@ fn install_imds_firewall_script_check_syntax() {
         stdout.contains("REJECT") && stdout.contains("admin-prohibited"),
         "REJECT terminal rule missing: {stdout}"
     );
-    // OUTPUT jump wired.
+    // OUTPUT jump wired, as OUTPUT's first rule: a rule before it could
+    // accept the traffic before the guard sees it.
     assert!(
-        stdout.contains("-A OUTPUT") && stdout.contains("-j AH_IMDS_GUARD"),
+        stdout.contains("-I OUTPUT 1") && stdout.contains("-j AH_IMDS_GUARD"),
         "OUTPUT chain jump missing: {stdout}"
     );
 

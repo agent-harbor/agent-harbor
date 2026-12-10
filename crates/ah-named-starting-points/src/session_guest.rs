@@ -76,7 +76,7 @@ struct ProvisioningFile {
 /// The template's provisioning files (`infra/packer/aws-session-base.pkr.hcl`
 /// uploads the same ones), compiled in so the launcher runs exactly what the
 /// image build runs.
-const PROVISIONING_FILES: [ProvisioningFile; 4] = [
+const PROVISIONING_FILES: [ProvisioningFile; 6] = [
     ProvisioningFile {
         name: "install-ah.sh",
         contents: include_bytes!("../../../infra/packer/scripts/install-ah.sh"),
@@ -97,6 +97,22 @@ const PROVISIONING_FILES: [ProvisioningFile; 4] = [
         name: "ah-bootstrap-from-carrier.service",
         contents: include_bytes!(
             "../../../packaging/sc27-base-images/ubuntu/ah-bootstrap-from-carrier.service"
+        ),
+    },
+    // The IMDS firewall: a plain cloud instance has the metadata service, so
+    // it gets the same guard, and the enrollment agent the same readiness
+    // gate, as the image (install-ah-session-services.sh refuses to run
+    // without them).
+    ProvisioningFile {
+        name: "install-imds-firewall.sh",
+        contents: include_bytes!(
+            "../../../packaging/sc27-base-images/ubuntu/install-imds-firewall.sh"
+        ),
+    },
+    ProvisioningFile {
+        name: "ah-imds-firewall.service",
+        contents: include_bytes!(
+            "../../../packaging/sc27-base-images/ubuntu/ah-imds-firewall.service"
         ),
     },
 ];
@@ -534,7 +550,7 @@ mod tests {
         );
     }
 
-    /// The template's four files are written into the root-only staging
+    /// The template's six files are written into the root-only staging
     /// directory, the binary is copied there and checked, the template's
     /// two scripts run in its order with `AH_BINARY`, and the staging
     /// directory is removed at the end.
@@ -552,6 +568,8 @@ mod tests {
                 "/var/tmp/ah-session-guest/install-ah-session-services.sh",
                 "/var/tmp/ah-session-guest/ah-server-enrollment-agent.service",
                 "/var/tmp/ah-session-guest/ah-bootstrap-from-carrier.service",
+                "/var/tmp/ah-session-guest/install-imds-firewall.sh",
+                "/var/tmp/ah-session-guest/ah-imds-firewall.service",
             ]
         );
         // The repository's own files, byte for byte.

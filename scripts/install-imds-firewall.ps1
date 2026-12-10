@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 #
 # install-imds-firewall.ps1 — Windows-guest counterpart to
-# `scripts/install-imds-firewall.sh`.
+# `packaging/sc27-base-images/ubuntu/install-imds-firewall.sh`.
 #
 # STATUS: STUB — deferred to the Windows-guest milestone tracked in
 # the BI3 Outstanding Tasks section of
@@ -38,7 +38,7 @@ install-imds-firewall.ps1 is not yet implemented.
 
 The Windows-guest IMDS-leak guard is tracked in
 `milestones/Cloud-VM-Bootstrap-Wire.plan.org §BI3` Outstanding Tasks.
-The Linux equivalent (`scripts/install-imds-firewall.sh`) is the
+The Linux equivalent (`packaging/sc27-base-images/ubuntu/install-imds-firewall.sh`) is the
 reference shape; the Windows port lands with the broader Windows-guest
 base-image milestone.
 "@

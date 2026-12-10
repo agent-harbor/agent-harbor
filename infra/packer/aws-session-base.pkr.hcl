@@ -5,6 +5,10 @@
 #
 # Builds an EBS-backed AMI from Canonical's Ubuntu 24.04 LTS image with:
 #   - the `ah` CLI (/usr/bin/ah),
+#   - the IMDS firewall (ah-imds-firewall.service running
+#     install-imds-firewall.sh), which rejects the instance metadata service
+#     for every account but root and ah-enroll; the enrollment agent is bound
+#     to it and verifies it before it starts, so no session runs without it,
 #   - the first-boot bootstrap unit (ah-bootstrap-from-carrier.service), which
 #     reads the BI1 bootstrap payload the AWS launcher puts in the instance's
 #     user data,
@@ -296,6 +300,8 @@ build {
   provisioner "file" {
     sources = [
       "${local.session_services_dir}/install-ah-session-services.sh",
+      "${local.session_services_dir}/install-imds-firewall.sh",
+      "${local.session_services_dir}/ah-imds-firewall.service",
       "${local.session_services_dir}/ah-server-enrollment-agent.service",
       "${local.session_services_dir}/ah-bootstrap-from-carrier.service",
     ]
@@ -322,7 +328,7 @@ build {
     execute_command = "{{ .Vars }} sudo -E bash '{{ .Path }}'"
   }
 
-  # --- Session services: accounts, sudoers bridge, bootstrap unit, enrollment agent ---
+  # --- Session services: accounts, sudoers bridge, IMDS firewall, bootstrap unit, enrollment agent ---
   provisioner "shell" {
     inline = [
       "sudo bash /tmp/ah-session-services/install-ah-session-services.sh /tmp/ah-session-services",

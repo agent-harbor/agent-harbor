@@ -549,7 +549,7 @@
         # ah-named-starting-points embeds the files that turn a plain machine
         # into a session guest with `include_bytes!`
         # (crates/ah-named-starting-points/src/session_guest.rs,
-        # PROVISIONING_FILES). Select the four files: the rest of the
+        # PROVISIONING_FILES). Select the six files: the rest of the
         # sc27-base-images tree and of infra/packer is not a build input, and
         # without them the source filter drops the files and rustc fails with
         # "couldn't read ...".
@@ -557,6 +557,8 @@
         ../packaging/sc27-base-images/ubuntu/install-ah-session-services.sh
         ../packaging/sc27-base-images/ubuntu/ah-server-enrollment-agent.service
         ../packaging/sc27-base-images/ubuntu/ah-bootstrap-from-carrier.service
+        ../packaging/sc27-base-images/ubuntu/install-imds-firewall.sh
+        ../packaging/sc27-base-images/ubuntu/ah-imds-firewall.service
         # ah-search-query embeds the session-search catalogue it shares with
         # the WebUI with `include_str!` (crates/ah-search-query/src/catalogue.rs).
         # Select only that file: the rest of webui/ is not a Rust build input,
