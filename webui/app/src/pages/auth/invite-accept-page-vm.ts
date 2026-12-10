@@ -24,7 +24,12 @@ import type {
   InviteAcceptViewState,
 } from '@agent-harbor/webui-shared/components/sign-in/index';
 
-import { roleLabel, sameEmail, type InvitationDetails } from './invitation-details';
+import {
+  roleLabel,
+  sameEmail,
+  type InvitationDetails,
+  type InvitationLookup,
+} from './invitation-details';
 import type { AuthPageServices } from './services';
 
 /** The page's one primary action, if it has one. */
@@ -116,10 +121,19 @@ export function createInviteAcceptPageVM(
         return;
       }
       setState('loading');
-      const [lookup, email] = await Promise.all([
-        services.invitationDetails(token()),
-        services.signedInEmail(),
-      ]);
+      let lookup: InvitationLookup;
+      let email: string | null;
+      try {
+        [lookup, email] = await Promise.all([
+          services.invitationDetails(token()),
+          services.signedInEmail(),
+        ]);
+      } catch {
+        // Services that reject are read as an unreadable answer: the page
+        // offers Accept without the details rather than load forever.
+        lookup = { kind: 'unavailable' };
+        email = null;
+      }
       setSignedInEmail(email);
       switch (lookup.kind) {
         case 'not-found':
@@ -140,7 +154,8 @@ export function createInviteAcceptPageVM(
       }
     },
     accept: async () => {
-      if (state() !== 'idle' && state() !== 'error') return;
+      // Accept is offered only in `idle` (the View draws no Accept elsewhere).
+      if (state() !== 'idle') return;
       setState('submitting');
       setMessage('');
       setNeedsAccount(false);

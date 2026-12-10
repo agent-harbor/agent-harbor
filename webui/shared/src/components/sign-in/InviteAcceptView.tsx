@@ -95,6 +95,8 @@ function InvitationLines(props: { invitation: InviteAcceptInvitation }): JSX.Ele
 export function InviteAcceptView(props: InviteAcceptViewProps): JSX.Element {
   const state = (): InviteAcceptViewState => (props.hasToken ? props.state : 'invalid');
   const refused = () => ['error', 'invalid', 'expired'].includes(state());
+  /** The context line is for an invitation still to answer, not a refused or used one. */
+  const invited = () => !refused() && state() !== 'accepted';
   const heading = () =>
     props.invitation && !refused()
       ? `Join ${props.invitation.organization}`
@@ -104,7 +106,7 @@ export function InviteAcceptView(props: InviteAcceptViewProps): JSX.Element {
   return (
     <SignInShell
       heading={heading()}
-      {...(!refused() ? { context: "You've been invited to Agent Harbor." } : {})}
+      {...(invited() ? { context: "You've been invited to Agent Harbor." } : {})}
       testId="invite-accept"
       footer={
         <Show when={footer()}>
@@ -151,11 +153,18 @@ export function InviteAcceptView(props: InviteAcceptViewProps): JSX.Element {
           <div
             data-testid="invite-details-skeleton"
             role="status"
-            aria-label="Loading the invitation"
+            aria-busy="true"
             class="flex flex-col gap-2"
           >
-            <div class="h-4 w-full rounded bg-surface-hover motion-safe:animate-pulse" />
-            <div class="h-4 w-2/3 rounded bg-surface-hover motion-safe:animate-pulse" />
+            <span class="sr-only">Loading the invitation…</span>
+            <div
+              aria-hidden="true"
+              class="h-4 w-full rounded bg-surface-skeleton motion-safe:animate-pulse"
+            />
+            <div
+              aria-hidden="true"
+              class="h-4 w-2/3 rounded bg-surface-skeleton motion-safe:animate-pulse"
+            />
           </div>
         </Match>
         <Match when={state() === 'expired'}>

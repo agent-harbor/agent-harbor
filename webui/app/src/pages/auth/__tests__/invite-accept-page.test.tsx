@@ -179,4 +179,19 @@ describe('WBG-M8: an invitation opened under another account says so', () => {
     expect(same.vm.state()).toBe('error');
     expect(same.vm.message()).toBe('Seat limit reached for this plan');
   });
+
+  it('an_invitation_whose_lookup_rejects_still_offers_accept', async () => {
+    // Services that reject (not the live ones, which answer `unavailable`)
+    // must not leave the page loading: it offers Accept without the details.
+    const services = createStandInAuthPageServices({});
+    const vm = createInviteAcceptPageVM(
+      { ...services, invitationDetails: () => Promise.reject(new Error('offline')) },
+      () => TOKEN,
+      vi.fn(),
+    );
+    await vm.load();
+    expect(vm.state()).toBe('idle');
+    expect(vm.invitation()).toBeNull();
+    expect(vm.primaryAction()).toBe('accept');
+  });
 });

@@ -15,21 +15,31 @@ import { PlatformOnly } from '../../components/platform/PlatformOnly';
 import type { InviteAcceptPageVM } from './invite-accept-page-vm';
 
 export function InviteAcceptPageView(props: { vm: InviteAcceptPageVM }): JSX.Element {
-  onMount(() => void props.vm.load());
   return (
     <PlatformOnly feature="auth" featureLabel="Authentication">
-      <InviteAcceptView
-        state={props.vm.state()}
-        hasToken={props.vm.hasToken()}
-        message={props.vm.message()}
-        invitation={props.vm.invitation()}
-        signedInEmail={props.vm.signedInEmail()}
-        needsAccount={props.vm.needsAccount()}
-        onAccept={() => void props.vm.accept()}
-        onSwitchAccount={() => void props.vm.switchAccount()}
-        signInHref={props.vm.signInHref()}
-        signUpHref={props.vm.signUpHref()}
-      />
+      <InvitePage vm={props.vm} />
     </PlatformOnly>
+  );
+}
+
+/**
+ * The page inside the gate: it reads the invitation on mount, so a deployment
+ * without hosted auth (the upgrade note) asks the server nothing.
+ */
+function InvitePage(props: { vm: InviteAcceptPageVM }): JSX.Element {
+  onMount(() => void props.vm.load());
+  return (
+    <InviteAcceptView
+      state={props.vm.state()}
+      hasToken={props.vm.hasToken()}
+      message={props.vm.message()}
+      invitation={props.vm.invitation()}
+      signedInEmail={props.vm.signedInEmail()}
+      needsAccount={props.vm.needsAccount()}
+      onAccept={() => void props.vm.accept()}
+      onSwitchAccount={() => void props.vm.switchAccount()}
+      signInHref={props.vm.signInHref()}
+      signUpHref={props.vm.signUpHref()}
+    />
   );
 }
