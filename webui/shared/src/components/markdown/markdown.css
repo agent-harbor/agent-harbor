@@ -170,7 +170,8 @@
      never a block darker than the page (the dark --surface-inset is). */
   border: 1px solid var(--border-subtle);
   border-radius: 4px;
-  background: color-mix(in oklab, var(--text-primary) 7%, transparent);
+  /* --af-fill: 1, or a dimmed feed row's fade (activity-feed.css, FEED-40). */
+  background: color-mix(in oklab, var(--text-primary) calc(7% * var(--af-fill, 1)), transparent);
   /* Long tokens break after their path separators (<wbr>, render-markdown.ts),
      anywhere only when a segment still does not fit. */
   overflow-wrap: anywhere;

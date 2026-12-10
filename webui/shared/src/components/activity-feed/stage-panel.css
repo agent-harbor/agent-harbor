@@ -187,20 +187,24 @@
   font-size: 11.5px;
   font-weight: 600;
   color: var(--text-secondary);
-  background: color-mix(in oklab, var(--text-primary) 7%, transparent);
+  background: color-mix(in oklab, var(--text-primary) calc(7% * var(--af-fill, 1)), transparent);
 }
 
 .af-pipe-chip[data-stage-status='ok'] {
   color: var(--status-success-text);
-  background: color-mix(in oklab, var(--status-success) 12%, transparent);
+  background: color-mix(in oklab, var(--status-success) calc(12% * var(--af-fill, 1)), transparent);
 }
 .af-pipe-chip[data-stage-status='failed'] {
   color: var(--status-error-text);
-  background: color-mix(in oklab, var(--status-error) 12%, transparent);
+  background: color-mix(in oklab, var(--status-error) calc(12% * var(--af-fill, 1)), transparent);
 }
 .af-pipe-chip[data-stage-status='running'] {
   color: var(--af-pipe-running);
-  background: color-mix(in oklab, var(--af-pipe-running) 12%, transparent);
+  background: color-mix(
+    in oklab,
+    var(--af-pipe-running) calc(12% * var(--af-fill, 1)),
+    transparent
+  );
 }
 .af-pipe-chip[data-stage-status='skipped'] {
   color: var(--af-pipe-skipped);

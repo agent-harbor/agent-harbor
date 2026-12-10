@@ -279,7 +279,11 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
             class="flex items-center gap-2 px-3 py-2 mb-3 rounded-lg bg-question-bg border border-question-border"
             data-testid="agent-question-blocked-banner"
           >
-            <span class="h-2 w-2 rounded-full bg-status-waiting animate-pulse" aria-hidden="true" />
+            <span
+              class="h-2 w-2 rounded-full bg-status-waiting animate-pulse"
+              aria-hidden="true"
+              data-mark
+            />
             <span class="text-xs text-question-fg font-medium">
               {props.onSubmit
                 ? 'Agent has stopped and is waiting for your answer'
@@ -397,6 +401,7 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
                         : 'border border-bdr-interactive'
                     }`}
                     aria-hidden="true"
+                    data-mark
                   >
                     <Show when={chosen(option)}>
                       <svg

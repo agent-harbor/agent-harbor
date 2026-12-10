@@ -85,42 +85,109 @@
    * drawn in --text-muted, and fades only its marks, avatars, rails and card
    * fills, to --af-dimmed-fade of their strength. The faded fills and edges
    * are computed here, from the full-strength values, and swapped in by the
-   * dimmed rule, so a dimmed row inside a dimmed row fades once.
+   * dimmed rule, so a dimmed row inside a dimmed row fades once: the feed's
+   * own, the theme's fills and edges its rows and page cards draw with, and
+   * the Tailwind status tints that are not a plain alias of a theme token.
    */
   --af-dimmed-fade: 0.45;
-  --af-dimmed-surface: color-mix(
+  --af-dimmed-pct: calc(var(--af-dimmed-fade) * 100%);
+  --af-dimmed-surface: color-mix(in oklch, var(--af-surface) var(--af-dimmed-pct), transparent);
+  --af-dimmed-surface-2: color-mix(in oklch, var(--af-surface-2) var(--af-dimmed-pct), transparent);
+  --af-dimmed-edge: color-mix(in oklch, var(--af-edge) var(--af-dimmed-pct), transparent);
+  --af-dimmed-guide: color-mix(in oklch, var(--af-guide) var(--af-dimmed-pct), transparent);
+  --af-dimmed-pipe-panel-bg: color-mix(
     in oklch,
-    var(--af-surface) calc(var(--af-dimmed-fade) * 100%),
+    var(--af-pipe-panel-bg) var(--af-dimmed-pct),
     transparent
   );
-  --af-dimmed-surface-2: color-mix(
+  --af-dimmed-pipe-panel-edge: color-mix(
     in oklch,
-    var(--af-surface-2) calc(var(--af-dimmed-fade) * 100%),
+    var(--af-pipe-panel-edge) var(--af-dimmed-pct),
     transparent
   );
-  --af-dimmed-edge: color-mix(
+  --af-dimmed-surface-hover: color-mix(
     in oklch,
-    var(--af-edge) calc(var(--af-dimmed-fade) * 100%),
+    var(--surface-hover) var(--af-dimmed-pct),
     transparent
   );
-  --af-dimmed-guide: color-mix(
+  --af-dimmed-surface-inset: color-mix(
     in oklch,
-    var(--af-guide) calc(var(--af-dimmed-fade) * 100%),
+    var(--surface-inset) var(--af-dimmed-pct),
     transparent
   );
-  --af-dimmed-question-bg: color-mix(
+  --af-dimmed-surface-overlay: color-mix(
     in oklch,
-    var(--question-bg) calc(var(--af-dimmed-fade) * 100%),
+    var(--surface-overlay) var(--af-dimmed-pct),
     transparent
   );
-  --af-dimmed-question-border: color-mix(
+  --af-dimmed-border-default: color-mix(
     in oklch,
-    var(--question-border) calc(var(--af-dimmed-fade) * 100%),
+    var(--border-default) var(--af-dimmed-pct),
+    transparent
+  );
+  --af-dimmed-border-subtle: color-mix(
+    in oklch,
+    var(--border-subtle) var(--af-dimmed-pct),
     transparent
   );
   --af-dimmed-border-interactive: color-mix(
     in oklch,
-    var(--border-interactive) calc(var(--af-dimmed-fade) * 100%),
+    var(--border-interactive) var(--af-dimmed-pct),
+    transparent
+  );
+  --af-dimmed-brand-light: color-mix(
+    in oklch,
+    var(--brand-light) var(--af-dimmed-pct),
+    transparent
+  );
+  --af-dimmed-question-bg: color-mix(
+    in oklch,
+    var(--question-bg) var(--af-dimmed-pct),
+    transparent
+  );
+  --af-dimmed-question-border: color-mix(
+    in oklch,
+    var(--question-border) var(--af-dimmed-pct),
+    transparent
+  );
+  --af-dimmed-question-chip-bg: color-mix(
+    in oklch,
+    var(--question-chip-bg) var(--af-dimmed-pct),
+    transparent
+  );
+  --af-dimmed-diff-add-bg: color-mix(
+    in oklch,
+    var(--diff-add-bg) var(--af-dimmed-pct),
+    transparent
+  );
+  --af-dimmed-diff-del-bg: color-mix(
+    in oklch,
+    var(--diff-del-bg) var(--af-dimmed-pct),
+    transparent
+  );
+  --af-dimmed-output-error-bg: color-mix(
+    in oklch,
+    var(--output-error-bg) var(--af-dimmed-pct),
+    transparent
+  );
+  --af-dimmed-color-status-error-bg: color-mix(
+    in oklch,
+    var(--color-status-error-bg) var(--af-dimmed-pct),
+    transparent
+  );
+  --af-dimmed-color-status-success-bg: color-mix(
+    in oklch,
+    var(--color-status-success-bg) var(--af-dimmed-pct),
+    transparent
+  );
+  --af-dimmed-color-status-waiting-bg: color-mix(
+    in oklch,
+    var(--color-status-waiting-bg) var(--af-dimmed-pct),
+    transparent
+  );
+  --af-dimmed-color-status-warning-bg: color-mix(
+    in oklch,
+    var(--color-status-warning-bg) var(--af-dimmed-pct),
     transparent
   );
 }
@@ -1574,21 +1641,47 @@ button.af-divider-label:hover {
  */
 .af[data-dimmed] {
   color: var(--text-muted);
+  /* A literal tint (a bubble, inline code, a stage chip) scales by --af-fill. */
   --af-fill: var(--af-dimmed-fade);
+  /* The feed's fills, edges and guide rails, and the --af-d-* aliases of them. */
   --af-surface: var(--af-dimmed-surface);
   --af-surface-2: var(--af-dimmed-surface-2);
   --af-edge: var(--af-dimmed-edge);
   --af-guide: var(--af-dimmed-guide);
+  --af-pipe-panel-bg: var(--af-dimmed-pipe-panel-bg);
+  --af-pipe-panel-edge: var(--af-dimmed-pipe-panel-edge);
   --af-d-surface: var(--af-surface);
   --af-d-surface-raised: var(--af-surface-2);
   --af-d-border: var(--af-edge);
   --af-d-rule: var(--af-edge);
   --af-d-border-strong: var(--border-interactive);
+  /* The theme's fills and edges (choices, code, diffs, the page cards' frames and fields). */
+  --surface-hover: var(--af-dimmed-surface-hover);
+  --surface-inset: var(--af-dimmed-surface-inset);
+  --surface-overlay: var(--af-dimmed-surface-overlay);
+  --border-default: var(--af-dimmed-border-default);
+  --border-subtle: var(--af-dimmed-border-subtle);
+  --border-interactive: var(--af-dimmed-border-interactive);
+  --brand-light: var(--af-dimmed-brand-light);
   --question-bg: var(--af-dimmed-question-bg);
   --question-border: var(--af-dimmed-question-border);
-  /* Controls' edges: the feed's own (choices) and the page cards' frames (Tailwind's alias). */
-  --border-interactive: var(--af-dimmed-border-interactive);
+  --question-chip-bg: var(--af-dimmed-question-chip-bg);
+  --diff-add-bg: var(--af-dimmed-diff-add-bg);
+  --diff-del-bg: var(--af-dimmed-diff-del-bg);
+  --output-error-bg: var(--af-dimmed-output-error-bg);
+  /* Tailwind's colours for the page cards: aliases of the swapped tokens, and status tints. */
+  --color-surface-hover: var(--surface-hover);
+  --color-surface-inset: var(--surface-inset);
+  --color-bdr: var(--border-default);
+  --color-bdr-subtle: var(--border-subtle);
   --color-bdr-interactive: var(--border-interactive);
+  --color-question-bg: var(--question-bg);
+  --color-question-border: var(--question-border);
+  --color-question-chip-bg: var(--question-chip-bg);
+  --color-status-error-bg: var(--af-dimmed-color-status-error-bg);
+  --color-status-success-bg: var(--af-dimmed-color-status-success-bg);
+  --color-status-waiting-bg: var(--af-dimmed-color-status-waiting-bg);
+  --color-status-warning-bg: var(--af-dimmed-color-status-warning-bg);
 }
 
 /*
@@ -1596,14 +1689,31 @@ button.af-divider-label:hover {
  * inline, a status word, a link, highlighted code): --text-muted. Marks keep
  * their colours and fade instead.
  */
-.af[data-dimmed] :not(:is(.af-mark, .af-lead), :is(.af-mark, .af-lead) *) {
+.af[data-dimmed]
+  :not(
+    :is(.af-mark, .af-lead, .af-pipe-note-dot, [data-mark]),
+    :is(.af-mark, .af-lead, .af-pipe-note-dot, [data-mark]) *
+  ) {
   color: var(--text-muted) !important;
 }
 
-/* Marks and avatars: the avatar, a work line's dot or glyph, a question's mark. */
-.af[data-dimmed] :is(.af-mark, .af-lead),
+/*
+ * Marks and avatars: the avatar, a work line's dot or glyph, a question's
+ * mark, a stage's running dot, and a page card's mark (`data-mark`: a status
+ * dot, the chosen option's check on its solid disc).
+ */
+.af[data-dimmed] :is(.af-mark, .af-lead, .af-pipe-note-dot, [data-mark]),
 .af[data-dimmed] .af-question-label::before {
   opacity: var(--af-dimmed-fade);
+}
+
+/* A choice's edge in its own colour (chosen, recommended) fades like the other edges. */
+.af[data-dimmed] .af-choice[data-chosen] {
+  border-color: color-mix(in oklch, var(--status-success) var(--af-dimmed-pct), transparent);
+}
+
+.af[data-dimmed] .af-choice[data-recommended]:not([data-chosen]) {
+  border-color: color-mix(in oklch, var(--question-edge) var(--af-dimmed-pct), transparent);
 }
 
 /*
