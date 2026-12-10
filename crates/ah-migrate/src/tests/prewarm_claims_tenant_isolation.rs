@@ -92,7 +92,10 @@ const WARM_B: &str = "warm-b";
 /// schema-wide SELECT, the owner's USAGE and CREATE on the data schema, and
 /// an owner-owned security schema whose `current_org_id()` and
 /// `current_user_id()` the request, worker and maintenance roles may execute.
-struct EmulatedPlatformPass;
+///
+/// Shared with [`super::hub_ha_tables_tenant_isolation`], whose relations the
+/// same schema-wide request grant reached.
+pub(super) struct EmulatedPlatformPass;
 
 impl EmulatedPlatformPass {
     fn sql(names: &PgNames) -> String {
@@ -167,8 +170,12 @@ impl HostedPlatformMigrator for EmulatedPlatformPass {
 
 /// Classify one probe result so the expectations name the enforcing layer: a
 /// missing grant (`permission-denied`), a tenant policy's WITH CHECK
-/// (`rls-denied`), or success with its value.
-fn probe_outcome<T: std::fmt::Debug>(result: Result<T, sqlx::Error>) -> String {
+/// (`rls-denied`), or success with its value. Any error type classifies by
+/// its message, so a store's error (which wraps the database's) reads the
+/// same as a bare statement's.
+pub(super) fn probe_outcome<T: std::fmt::Debug, E: std::fmt::Display>(
+    result: Result<T, E>,
+) -> String {
     match result {
         Ok(value) => format!("ok:{value:?}"),
         Err(error) => {
@@ -350,7 +357,7 @@ async fn seeded_claims(admin: &PgPool, org_a: &str) -> Vec<(String, String, Stri
 /// Every role the test's migration creates: the four base roles of the
 /// emulated platform pass and the three product roles convergence derives
 /// from them. Dropped after the database, derived roles first.
-fn created_roles(names: &PgNames) -> Vec<String> {
+pub(super) fn created_roles(names: &PgNames) -> Vec<String> {
     vec![
         ah_local_db::hosted_session_delivery_worker_role(&names.worker)
             .expect("derive the delivery worker role"),

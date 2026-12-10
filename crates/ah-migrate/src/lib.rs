@@ -1088,16 +1088,50 @@ const UNSERVED_TENANT_TABLES: [&str; 59] = [
 /// including the DML the platform migration grants the request role on every
 /// table. A future hosted accessor gets "permission denied" until it is
 /// designed and granted. The real-hosted boot check
-/// (`validate_real_hosted_unserved_tenantless_relation`) asserts the same.
+/// (`validate_real_hosted_unserved_tenantless_relation`) asserts the same,
+/// except for the three hub-HA relations below, which its list
+/// (`REAL_HOSTED_UNSERVED_TENANTLESS_TABLES` in
+/// `crates/ah-rest-server/src/dependencies.rs`) does not name yet: that change
+/// is in `ah-rest-server` and is recorded in the issue below.
 ///
 /// * `chat_webhook_deliveries`: the GitHub-Channel webhook delivery claims
 ///   (migration `20261204000100_github_channel_postgres_stores`, FHA-M4). A
 ///   delivery is claimed before it is routed to any organization, so the
 ///   relation has no tenant column.
 ///
+/// The hub-HA relations of FHA-M8 (Durable-Execution-State-and-HA.md § 10;
+/// migrations `20261210100100_session_owners` and
+/// `20261210100200_singleton_and_inventory_leases`), which only a hub's
+/// replicas read and write, on the hub's own database: the hub's node login
+/// owns them there and keeps every privilege. A hosted server records no
+/// session owner and takes no lease, because its `replica_node_id` is set only
+/// in the `db-claimed` coordination mode, and that mode runs on a single-owner
+/// PostgreSQL database alone and refuses one that carries the hosted security
+/// layer. Until they were listed here, nothing revoked the platform's
+/// schema-wide request grant on them, so any request transaction, signed for
+/// any organization or for none, read every organization's session ids with
+/// their owners and rewrote them, and took or released the hub's leases
+/// (issues/2026-12-10-the-hosted-request-login-reads-and-writes-session-owners-and-the-hub-leases.org):
+///
+/// * `session_owners`: which replica owns each session, keyed by the session
+///   id alone. Its rows belong to an organization only through the session
+///   they name, so it has no tenant column for a floor. A hosted request
+///   transaction that were ever given an owner node to record (the session
+///   insert writes the row in its own transaction) is refused rather than
+///   writing it;
+/// * `singleton_leases`: the fenced lease of each job one replica of a
+///   deployment runs at a time;
+/// * `inventory_leases`: the fenced lease of each cloud account's inventory
+///   worker (Durable-HA M17), with the account's shared list budget.
+///
 /// `server_nodes` has no tenant column either but is served (the gateway's
 /// [`SERVER_NODES_GATEWAY_PRIVILEGES`]), so it is converged on its own.
-const UNSERVED_TENANTLESS_TABLES: [&str; 1] = ["chat_webhook_deliveries"];
+const UNSERVED_TENANTLESS_TABLES: [&str; 4] = [
+    "chat_webhook_deliveries",
+    "session_owners",
+    "singleton_leases",
+    "inventory_leases",
+];
 
 /// The workspace feed's commit sweep (Coordinator-Agent.md "What it is fed";
 /// EP17), which the server starts at boot
@@ -3936,6 +3970,11 @@ mod tests {
     /// `prewarm_claims` under the hosted request login, through
     /// [`run_migration`] with the platform's half emulated.
     mod prewarm_claims_tenant_isolation;
+
+    /// `session_owners`, `singleton_leases` and `inventory_leases` under the
+    /// hosted request login and the owning node login, through
+    /// [`run_migration`] with the platform's half emulated.
+    mod hub_ha_tables_tenant_isolation;
 
     const TEST_ORG_CONTEXT_KEY_HEX: &str =
         "abababababababababababababababababababababababababababababababab";

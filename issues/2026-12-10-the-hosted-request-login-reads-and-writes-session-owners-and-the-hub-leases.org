@@ -1,0 +1,171 @@
+#+TITLE: The hosted request login reads and writes session_owners and the hub's leases
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agents 6b7148259a, with claude/prewarm-claims-rls-o9dbn8 (9c68c9694c) merged: ce925b2c2c (confirmed on PostgreSQL 16.15; see Confirmation)
+  :introduced_in: 427c47d67d (Merge hub-ha-replica-wip): migrations 20261210100100_session_owners and 20261210100200_singleton_and_inventory_leases, FHA-M8
+  :area: crates/ah-migrate/src/lib.rs (=UNSERVED_TENANTLESS_TABLES=); crates/ah-rest-server/src/dependencies.rs (=REAL_HOSTED_UNSERVED_TENANTLESS_TABLES=); specs/Hosted-Tenant-Isolation.md § "Registry"
+  :spec: specs/Hosted-Tenant-Isolation.md § "Registry" ("Unserved relations without a tenant column"), § "Enforcement"
+  :kind: security
+  :security: true
+  :blocking: no
+  :END:
+
+* Expected
+
+  specs/Hosted-Tenant-Isolation.md § "Enforcement" and § "Enforcement
+  gaps": every product relation in the hosted =public= schema is either
+  converged by =ah-migrate= to an exact posture or reviewed; a relation no
+  hosted serving path reads or writes, and that has no tenant column, keeps
+  no grantee but its owner (=UNSERVED_TENANTLESS_TABLES=), so the request
+  DML of the platform's schema-wide grant does not reach it.
+
+* Observed
+
+  FHA-M8 (landed with 427c47d67d) added three relations without a tenant
+  column, on both backends:
+
+  - =session_owners (session_id TEXT PRIMARY KEY, owner_node TEXT,
+    claimed_at TEXT)=: which hub replica owns each session. Keyed by the
+    session id alone, so it names the sessions of every organization;
+  - =singleton_leases (deployment_id, job, owner_node, term,
+    lease_deadline)=: the fenced lease of each job one replica runs at a
+    time;
+  - =inventory_leases (provider, account, region, deployment_id,
+    owner_node, epoch, lease_deadline, rate_budget_per_min)=: the fenced
+    lease of each cloud account's inventory worker, with its list budget.
+
+  Their only readers and writers are a hub's replicas, on the hub's own
+  single-owner database: =crates/ah-cli/src/daemon/replica.rs=
+  (=claim_reconciliation_scope=, =singleton_gate=), and
+  =ah_local_db::SessionStore= when it is given an owner node (the session
+  insert writes the owner row in its own transaction; =claim_queued= takes
+  it over). =InventoryLeaseStore= has no production caller yet.
+
+  Which login would write =session_owners= on a hosted database: the hosted
+  server builds its request session store and its placement insert with
+  =with_owner_node(config.replica_node_id)=
+  (=crates/ah-rest-server/src/dependencies.rs= in the session store wiring;
+  =crates/ah-rest-server/src/hosted_placement.rs=, inside
+  =state.db.begin_tenant_tx(&org_id)=), so with an owner node the row would
+  be written by the request login in the organization's signed transaction.
+  But =replica_node_id= is set only by the daemon runtime
+  (=crates/ah-cli/src/daemon/runtime.rs=, =replica.session_owner()=), which
+  is =Some= only in the =db-claimed= coordination mode
+  (=ah_local_db::coordination_mode=). That mode is refused unless the hub's
+  database is single-owner PostgreSQL (=resolve_replica_identity=), which is
+  a single-user deployment and refuses a database that carries the hosted
+  security layer. The hosted server leaves =replica_node_id= at =None=. So
+  no hosted serving path reads or writes any of the three relations.
+
+  =ah-migrate= did not converge them: they were in none of its lists, the
+  spec's registry had no row for them, and the real-hosted boot check did not
+  name them. The platform migration grants the request login SELECT, INSERT,
+  UPDATE and DELETE on every table in =public=
+  (=platform/crates/ah-platform-api/src/schema/rls.sql=, =GRANT … ON ALL
+  TABLES IN SCHEMA @SCHEMA@ TO @REQUEST@=, plus default privileges), and
+  maintenance SELECT on every table. Nothing took that back, and the
+  relations have no row-level security. So any request transaction, signed
+  for any organization or for none, could:
+
+  - read every organization's session ids with the replica that owns each;
+  - re-own, forge and delete those rows: a hub replica adopting or
+    reconciling sessions acts on =session_owners=, so on a hub this decides
+    which replica may interrupt a session;
+  - steal, release, forge and delete the singleton and inventory leases
+    (bumping the fencing term or zeroing an account's list budget).
+
+  On a hosted database no hosted path writes these relations, so they should
+  hold no rows today: the exposure is the posture (cross-tenant reads and
+  writes of session ids, and a hosted accessor added later would start
+  unconfined).
+
+* Confirmation
+
+  On PostgreSQL 16.15, a throwaway cluster run as a non-root OS user:
+
+  - SQL, against the real platform SQL: a database migrated with the 141
+    product PostgreSQL migrations at ce925b2c2c, then the platform's
+    =postgres.sql=, =crypto.sql= and =rls.sql= (platform 863cec96bb,
+    placeholders rendered to the production names). The three relations
+    carried =ah_request=arwd= and =ah_maintenance=r=, row-level security off.
+    Connected as =ah_request= (=session_user= =ah_request=, not superuser),
+    in rolled-back transactions: it read both organizations' owner rows,
+    re-owned another session (=UPDATE 1=), forged one (=INSERT 0 1=) and
+    deleted one (=DELETE 1=); took the singleton lease over with term 8,
+    released it, forged and deleted a lease; took the inventory lease over
+    with epoch 4 and budget 0, and deleted it.
+  - Seam in this repository:
+    =request_login_cannot_reach_session_owners_or_hub_leases=
+    (=crates/ah-migrate/src/tests/hub_ha_tables_tenant_isolation.rs=), which
+    runs =run_migration= with the platform's half emulated, failed at
+    6f8692af04 (ce925b2c2c plus the test alone, a local commit). The posture
+    of each relation was =request=["SELECT", "INSERT", "UPDATE", "DELETE"]
+    grantees=["maintenance", "request"]=. Through the real request login,
+    signed for organization A and unsigned alike, =select= returned
+    =["session-a@node-1", "session-b@node-2"]=, every insert, re-own and
+    delete of A's and B's owner rows was =ok:1=, and each lease's =select=,
+    =insert=, =steal=, =release= and =delete= succeeded; the request
+    session store given an owner node wrote =session_owners= in A's signed
+    transaction (=place(owner-node)=ok=).
+
+  The real platform harness
+  (=platform/crates/ah-migrate-hosted/tests/migration_pg.rs=) was not run:
+  it checks no relation without a tenant column (its catalog guardrail keys
+  on the tenant column, so it never saw these three), and building the
+  platform workspace was outside this task.
+
+* Fix (2026-12-10)
+
+  Per relation, the choice between revoking and a tenant floor:
+
+  - =session_owners=: revoke. No hosted path reads or writes it, so the
+    request login needs nothing on it, its own organization's rows
+    included. A floor would need an =org_id= column written by
+    =SessionOwnerStore= (a migration and a store change in =ah-local-db=)
+    for a relation the hosted server does not use; the revoke instead makes
+    a hosted request that were ever given an owner node fail closed
+    ("permission denied") rather than write it.
+  - =singleton_leases=, =inventory_leases=: revoke. They are per
+    deployment, not per organization, and only a hub's replicas take them.
+
+  The hub keeps them: on its own database its node login owns the relations
+  (it runs the product migrations), and the owner keeps every privilege.
+
+  - =crates/ah-migrate/src/lib.rs=: the three relations join
+    =UNSERVED_TENANTLESS_TABLES=. The post-platform convergence revokes
+    their complete ACL (PUBLIC, every non-owner grantee and every column
+    grantee: the request login's schema-wide DML and maintenance's
+    schema-wide SELECT included). They own no sequence.
+  - =specs/Hosted-Tenant-Isolation.md= § "Registry": a row per relation
+    under "Unserved relations without a tenant column", which
+    =registry_lists_every_relation_ah_migrate_converges= requires; §
+    "Enforcement" and § "Enforcement gaps": the boot check's coverage.
+  - Test: =request_login_cannot_reach_session_owners_or_hub_leases=. Each
+    relation's converged posture has no grantee but the owner. Through the
+    real request login, signed for organization A or unsigned, every read
+    and write of the three relations is refused, A's own session owners and
+    B's alike. The controls: the hosted session insert
+    (=SessionStore::insert_on= in A's signed transaction on the request
+    login, no owner node, as the hosted server wires it) still inserts A's
+    session; given an owner node, it is refused. A non-superuser login that
+    owns the three relations, as a hub's node login does, takes, renews,
+    releases and re-takes a singleton lease (a live peer is refused, the
+    old holder fenced) and an inventory lease, and records and reads its
+    sessions' owners through the real =ah_local_db= stores. Red at
+    6f8692af04 (see Confirmation), green with the fix.
+
+  Still open:
+
+  - The boot check. =REAL_HOSTED_UNSERVED_TENANTLESS_TABLES= in
+    =crates/ah-rest-server/src/dependencies.rs= names only
+    =chat_webhook_deliveries=, so a hosted server boots with a drifted
+    posture on the three relations. The change adds them to that list
+    (=validate_real_hosted_unserved_tenantless_relation= already asserts
+    the posture converged here) with a boot-refusal test modelled on
+    =hosted_github_channel_tables_are_unserved=. It is in =ah-rest-server=,
+    which this fix was not allowed to build, so it is not applied here.
+  - No platform test covers a relation without a tenant column, these three
+    and =chat_webhook_deliveries= included.

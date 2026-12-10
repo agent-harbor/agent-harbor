@@ -361,18 +361,34 @@ relation carries the forced tenant floor, but the request role holds nothing
 on it; signed requests read their own organization's leases only through
 `executor_gateway_presence()`.
 
-### Unserved relation without a tenant column
+### Unserved relations without a tenant column
 
-One relation that no hosted serving path reads or writes carries no tenant
-column, so it cannot take the forced tenant floor. `ah-migrate` replaces its
-complete ACL with nothing (`UNSERVED_TENANTLESS_TABLES`): every grantee but
-the owner loses every table and column privilege, the request DML of the
+Four relations that no hosted serving path reads or writes carry no tenant
+column, so they cannot take the forced tenant floor. `ah-migrate` replaces
+their complete ACL with nothing (`UNSERVED_TENANTLESS_TABLES`): every grantee
+but the owner loses every table and column privilege, the request DML of the
 platform's schema-wide grant included. The real-hosted boot check
-`validate_real_hosted_unserved_tenantless_relation` refuses any other posture.
+`validate_real_hosted_unserved_tenantless_relation` refuses any other posture
+on `chat_webhook_deliveries`; its list does not name the three hub-HA
+relations yet (see [Enforcement gaps](#enforcement-gaps)).
 
-| Relation                  | Forced RLS | `ah_request` | `ah_worker` | `ah_session_delivery_worker` | `ah_executor_gateway` | `ah_maintenance` | Notes                                                                                                                                                                                                                |
-| ------------------------- | ---------- | ------------ | ----------- | ---------------------------- | --------------------- | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `chat_webhook_deliveries` | no         | —            | —           | —                            | —                     | —                | The GitHub-Channel webhook delivery claims (migration `20261204000100_github_channel_postgres_stores`, FHA-M4). A delivery is claimed before it is routed to any organization, so the relation has no tenant column. |
+The hub-HA relations (FHA-M8,
+[Durable-Execution-State-and-HA.md § 10](Durable-Execution-State-and-HA.md#10-hub-high-availability-on-postgresql))
+are read and written only by a hub's replicas, on the hub's own single-owner
+database, where the hub's node login owns them. A hosted server records no
+session owner and takes no lease: `replica_node_id` is set only in the
+`db-claimed` coordination mode, which runs on a single-owner PostgreSQL
+database alone and refuses one that carries the hosted security layer. A
+hosted request that were ever given an owner node to record is refused
+rather than writing `session_owners`
+(`issues/2026-12-10-the-hosted-request-login-reads-and-writes-session-owners-and-the-hub-leases.org`).
+
+| Relation                  | Forced RLS | `ah_request` | `ah_worker` | `ah_session_delivery_worker` | `ah_executor_gateway` | `ah_maintenance` | Notes                                                                                                                                                                                                                                  |
+| ------------------------- | ---------- | ------------ | ----------- | ---------------------------- | --------------------- | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `chat_webhook_deliveries` | no         | —            | —           | —                            | —                     | —                | The GitHub-Channel webhook delivery claims (migration `20261204000100_github_channel_postgres_stores`, FHA-M4). A delivery is claimed before it is routed to any organization, so the relation has no tenant column.                   |
+| `session_owners`          | no         | —            | —           | —                            | —                     | —                | Which hub replica owns each session (migration `20261210100100_session_owners`, FHA-M8). Keyed by the session id alone: its rows belong to an organization only through the session they name, so it has no tenant column for a floor. |
+| `singleton_leases`        | no         | —            | —           | —                            | —                     | —                | The fenced lease of each job one replica of a hub deployment runs at a time (migration `20261210100200_singleton_and_inventory_leases`, FHA-M8). Per deployment, not per organization.                                                 |
+| `inventory_leases`        | no         | —            | —           | —                            | —                     | —                | The fenced lease of each cloud account's inventory worker, with the account's shared list budget (same migration; Durable-HA M17). Per deployment and cloud account, not per organization.                                             |
 
 ### User-scoped relations
 
@@ -673,7 +689,10 @@ Four mechanisms keep the catalog at the posture above.
      `ah_workspace_feed_sweep` policy on `workspaces`;
    - `validate_real_hosted_unserved_tenantless_relation` on
      `chat_webhook_deliveries` (`REAL_HOSTED_UNSERVED_TENANTLESS_TABLES`): no
-     role but its owner holds any table or column privilege;
+     role but its owner holds any table or column privilege. It does not
+     check the three hub-HA relations `ah-migrate` converges the same way
+     (`session_owners`, `singleton_leases`, `inventory_leases`; see
+     [Enforcement gaps](#enforcement-gaps));
    - `validate_real_hosted_share_grant_resolver`,
      `validate_real_hosted_org_resource_ledger_clear` and
      `validate_real_hosted_request_definer` on the product definers;
@@ -774,6 +793,15 @@ These are known and scheduled
   `prewarm_claims`. Until it does, `ah-migrate`'s
   `request_login_cannot_reach_another_orgs_prewarm_claims` covers that
   relation's convergence, with the platform's half emulated (same issue).
+- No boot check lists `session_owners`, `singleton_leases` or
+  `inventory_leases`: `ah-migrate` converges them as unserved relations
+  without a tenant column (`UNSERVED_TENANTLESS_TABLES`), but
+  `REAL_HOSTED_UNSERVED_TENANTLESS_TABLES` names only
+  `chat_webhook_deliveries`, so a hosted server whose posture for them drifted
+  still starts. No platform test checks a relation without a tenant column;
+  `ah-migrate`'s `request_login_cannot_reach_session_owners_or_hub_leases`
+  covers their convergence, with the platform's half emulated
+  (`issues/2026-12-10-the-hosted-request-login-reads-and-writes-session-owners-and-the-hub-leases.org`).
 - `auth_sessions.acting_org_id` is unclassified. The proposal is that the
   relation is user-scoped, because the acting org is a session selection that
   every request revalidates against live membership. It should be declared
