@@ -57,7 +57,7 @@ pub use sms::{
     TwilioProvider, compose_sms_body,
 };
 pub use webhook::{
-    SIGNATURE_HEADER, WEBHOOK_SINK_ID, WebhookBackoff, WebhookRetryPolicy, WebhookSink,
-    WebhookSinkConfig, compute_signature,
+    SIGNATURE_HEADER, WEBHOOK_SINK_ID, WebhookBackoff, WebhookRetryPolicy, WebhookSecretResolver,
+    WebhookSecretSource, WebhookSink, WebhookSinkConfig, compute_signature,
 };
 pub use webui_inbox::{WEBUI_INBOX_SINK_ID, WebUiInboxSink};

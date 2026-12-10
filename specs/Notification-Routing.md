@@ -1503,6 +1503,17 @@ The body is the JSON-encoded `Notification`. Signature in
 HTTP response (status 200 + JSON `ResponsePayload`) or a follow-up
 `POST /api/v1/notifications/{id}/respond`.
 
+`secret_id` names the signing secret in the deployment's secret store. The
+sink resolves it at delivery time, for the notification's tenant, through the
+`WebhookSecretResolver` it is built with, and signs with the resolved value.
+The key fails closed: when the sink has no store, the id is unknown, the
+value is empty or the `secret_id` is not a non-empty string, the delivery
+fails naming the id and nothing is sent. A store that cannot answer fails it
+as unavailable, again before any request. The sink never signs with an empty
+or default key in place of the one the route names. The daemon registers the
+sink without a store today, so a route that names a `secret_id` is refused
+until one is wired.
+
 ### Push
 
 ```json

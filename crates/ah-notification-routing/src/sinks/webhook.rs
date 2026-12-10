@@ -33,19 +33,33 @@
 //!   * `url` (string, required) — POST destination.
 //!   * `secret_value` (string) — the HMAC secret in plaintext.  Use
 //!     when the secret lives in the route config (operator-supplied at
-//!     route-creation time).
-//!   * `secret_id` (string) — a key into the deployment's secret store.
-//!     A.7 does not wire a secret-store lookup — when present without
-//!     `secret_value`, the sink treats it as an opaque identifier and
-//!     uses an empty secret (signature is still emitted but trivially
-//!     forgeable).  Production deployments register a wrapper sink
-//!     that resolves `secret_id` against their secret store before
-//!     delegating to the standard sink.
+//!     route-creation time).  It wins over `secret_id` when both are
+//!     given.
+//!   * `secret_id` (string) — the documented key: a reference into the
+//!     deployment's secret store (specs/Notification-Routing.md §
+//!     "Per-Sink Configuration Reference" → Webhook).  The sink resolves
+//!     it at delivery time through the [`WebhookSecretResolver`] it was
+//!     built with ([`WebhookSink::with_secret_resolver`]) and signs with
+//!     the resolved value.
 //!   * `signature_scheme` (string) — currently only `"hmac_sha256"` is
 //!     supported; other values fall back to HMAC-SHA256 with a warning
 //!     log line.
 //!   * `timeout_secs` (number) — per-request timeout.  Default 10.
 //!   * `retry_policy` — see [`WebhookRetryPolicy`].
+//!
+//! ## Signing keys fail closed
+//!
+//! A signature made with an empty key is computable by anyone, so it
+//! authenticates nothing: a receiver that trusts it accepts any forgery.
+//! The sink therefore never signs with an empty or default key in place of
+//! one the route asked for.  When the route names a `secret_id` and the
+//! sink has no resolver, the resolver does not know the id, or the
+//! resolved value is empty, the delivery fails with
+//! [`SinkError::Rejected`] and **nothing is sent**.  A resolver that
+//! cannot answer (its store is down) fails it with
+//! [`SinkError::Unavailable`], again before any request is made.  A
+//! `secret_id` or `secret_value` that is present but not a non-empty
+//! string is refused the same way, rather than read as "no secret".
 //!
 //! ## Retraction
 //!
@@ -60,6 +74,7 @@ use crate::sink::{Sink, SinkError};
 use async_trait::async_trait;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
+use std::sync::Arc;
 use std::time::Duration;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -107,14 +122,86 @@ pub enum WebhookBackoff {
     None,
 }
 
+/// Where a route's HMAC signing key comes from, as its `sink_config`
+/// names it.  Only [`WebhookSink`] turns this into key bytes (resolving a
+/// [`Self::Reference`] through its [`WebhookSecretResolver`]), so a
+/// reference can never be mistaken for a key.
+#[derive(Clone, PartialEq, Eq)]
+pub enum WebhookSecretSource {
+    /// Neither `secret_value` nor `secret_id` is configured.
+    Unconfigured,
+    /// `secret_value`: the key itself, in plaintext in the route config.
+    Inline(Vec<u8>),
+    /// `secret_id`: a reference into the deployment's secret store,
+    /// resolved at delivery time.
+    Reference(String),
+    /// A `secret_value` or `secret_id` key is present but unusable (not a
+    /// string, or empty).  The sink refuses to send rather than treat the
+    /// route as unsigned.
+    Invalid(String),
+}
+
+impl std::fmt::Debug for WebhookSecretSource {
+    // Hand-written so a config logged with `{:?}` never prints the inline
+    // key; the reference id and the reason are not secret.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unconfigured => f.write_str("Unconfigured"),
+            Self::Inline(key) => write!(f, "Inline([REDACTED; {} bytes])", key.len()),
+            Self::Reference(id) => f.debug_tuple("Reference").field(id).finish(),
+            Self::Invalid(reason) => f.debug_tuple("Invalid").field(reason).finish(),
+        }
+    }
+}
+
+impl WebhookSecretSource {
+    /// Read the signing-key keys of a route's `sink_config`.
+    fn from_json(value: &serde_json::Value) -> Self {
+        if let Some(raw) = value.get("secret_value") {
+            return match raw.as_str() {
+                Some(s) if !s.is_empty() => Self::Inline(s.as_bytes().to_vec()),
+                _ => Self::Invalid("`secret_value` must be a non-empty string".to_string()),
+            };
+        }
+        if let Some(raw) = value.get("secret_id") {
+            return match raw.as_str() {
+                Some(id) if !id.is_empty() => Self::Reference(id.to_string()),
+                _ => Self::Invalid("`secret_id` must be a non-empty string".to_string()),
+            };
+        }
+        Self::Unconfigured
+    }
+}
+
+/// Resolves a webhook route's `secret_id` to its signing key.
+///
+/// The sink calls it once per delivery, before anything is sent.  The
+/// notification's tenant is passed with the id so a store can scope its
+/// secrets per tenant: a route's owner chooses the id, and a store that
+/// answered any tenant's id for any route would let one tenant have its
+/// own notifications signed with another tenant's key.
+#[async_trait]
+pub trait WebhookSecretResolver: Send + Sync {
+    /// Look up `secret_id` for the tenant `org_id`.
+    ///
+    /// * `Ok(Some(key))` — the signing key.  An empty key is treated as
+    ///   unresolved.
+    /// * `Ok(None)` — the store does not know the id (for this tenant).
+    /// * `Err(reason)` — the store could not answer.  `reason` must not
+    ///   contain secret material: it ends up in the delivery's error.
+    async fn resolve(&self, org_id: &str, secret_id: &str) -> Result<Option<Vec<u8>>, String>;
+}
+
 /// Parsed view of the per-route `sink_config` JSON.  Construction is
 /// always infallible — missing fields fall through to defaults — but
 /// `url` is `None` when not supplied and the sink fails the delivery
-/// in that case.
+/// in that case.  A key that is configured but unusable is kept as
+/// [`WebhookSecretSource::Invalid`] and refused at delivery.
 #[derive(Debug, Clone)]
 pub struct WebhookSinkConfig {
     pub url: Option<String>,
-    pub secret: Vec<u8>,
+    /// Where the signing key comes from.  See [`WebhookSecretSource`].
+    pub secret: WebhookSecretSource,
     pub timeout: Duration,
     pub retry_policy: WebhookRetryPolicy,
     /// Whether the route declares it expects a synchronous response
@@ -130,25 +217,7 @@ impl WebhookSinkConfig {
     pub fn from_json(value: &serde_json::Value) -> Self {
         let url = value.get("url").and_then(|v| v.as_str()).map(|s| s.to_string());
 
-        let secret = if let Some(s) = value.get("secret_value").and_then(|v| v.as_str()) {
-            s.as_bytes().to_vec()
-        } else if let Some(_id) = value.get("secret_id").and_then(|v| v.as_str()) {
-            // No secret-store lookup in A.7 — the operator either
-            // supplies `secret_value` directly or wires a wrapper sink
-            // that resolves the id.  We still emit a signature header
-            // (with an empty key) so receivers that pin the header
-            // presence don't reject the request; the signature itself
-            // is forgeable in this case and the deployment is
-            // responsible for resolving the id at a higher layer.
-            tracing::debug!(
-                "webhook sink: secret_id present without secret_value; \
-                 using empty HMAC key.  Wire a wrapper sink to resolve \
-                 the id against your secret store.",
-            );
-            Vec::new()
-        } else {
-            Vec::new()
-        };
+        let secret = WebhookSecretSource::from_json(value);
 
         let timeout_secs = value
             .get("timeout_secs")
@@ -200,6 +269,10 @@ pub struct WebhookSink {
     /// webhook sinks (e.g. one per partner integration with different
     /// default secrets).  Defaults to [`WEBHOOK_SINK_ID`].
     sink_id: String,
+    /// Resolves a route's `secret_id`.  `None` means this sink has no
+    /// secret store, so every route that names a `secret_id` is refused
+    /// (see "Signing keys fail closed" in the module docs).
+    secret_resolver: Option<Arc<dyn WebhookSecretResolver>>,
 }
 
 impl Default for WebhookSink {
@@ -226,6 +299,7 @@ impl WebhookSink {
         Self {
             client,
             sink_id: WEBHOOK_SINK_ID.to_string(),
+            secret_resolver: None,
         }
     }
 
@@ -240,6 +314,58 @@ impl WebhookSink {
     pub fn with_client(mut self, client: reqwest::Client) -> Self {
         self.client = client;
         self
+    }
+
+    /// Resolve routes' `secret_id` through `resolver`.  Without one, a
+    /// route naming a `secret_id` is refused and nothing is sent.
+    pub fn with_secret_resolver(mut self, resolver: Arc<dyn WebhookSecretResolver>) -> Self {
+        self.secret_resolver = Some(resolver);
+        self
+    }
+
+    /// Turn the route's [`WebhookSecretSource`] into the HMAC key, or
+    /// refuse the delivery.  Never returns an empty key in place of a
+    /// configured one; see "Signing keys fail closed" in the module docs.
+    async fn signing_key(
+        &self,
+        org_id: &str,
+        source: &WebhookSecretSource,
+    ) -> Result<Vec<u8>, SinkError> {
+        match source {
+            // A route with no secret at all keeps its pre-existing
+            // behaviour (the header is computed with an empty key, which
+            // a receiver holding a secret rejects).  The defect this
+            // guards against is a route that *asked* for a key getting
+            // the empty one.
+            WebhookSecretSource::Unconfigured => Ok(Vec::new()),
+            WebhookSecretSource::Inline(key) => Ok(key.clone()),
+            WebhookSecretSource::Invalid(reason) => Err(SinkError::Rejected(format!(
+                "webhook sink: {reason}; refusing to send"
+            ))),
+            WebhookSecretSource::Reference(secret_id) => {
+                let resolver = self.secret_resolver.as_ref().ok_or_else(|| {
+                    SinkError::Rejected(format!(
+                        "webhook sink: secret_id `{secret_id}` cannot be resolved: this \
+                         webhook sink has no secret store; refusing to send"
+                    ))
+                })?;
+                match resolver.resolve(org_id, secret_id).await {
+                    Ok(Some(key)) if !key.is_empty() => Ok(key),
+                    Ok(Some(_)) => Err(SinkError::Rejected(format!(
+                        "webhook sink: secret_id `{secret_id}` resolved to an empty \
+                         secret; refusing to send"
+                    ))),
+                    Ok(None) => Err(SinkError::Rejected(format!(
+                        "webhook sink: secret_id `{secret_id}` cannot be resolved: not \
+                         found in the secret store; refusing to send"
+                    ))),
+                    Err(reason) => Err(SinkError::Unavailable(format!(
+                        "webhook sink: secret_id `{secret_id}` cannot be resolved: \
+                         {reason}; refusing to send"
+                    ))),
+                }
+            }
+        }
     }
 }
 
@@ -289,12 +415,16 @@ impl Sink for WebhookSink {
             SinkError::Rejected("webhook sink: missing required `url` in sink_config".to_string())
         })?;
 
+        // Resolve the signing key before anything else: a route whose key
+        // cannot be had sends nothing.
+        let key = self.signing_key(&notif.org_id, &cfg.secret).await?;
+
         // Serialize the notification once — same body for every retry.
         let body_bytes = serde_json::to_vec(notif)
             .map_err(|e| SinkError::Internal(format!("serialize notification: {e}")))?;
 
         // Sign.
-        let signature_hex = compute_signature(&cfg.secret, &body_bytes);
+        let signature_hex = compute_signature(&key, &body_bytes);
 
         // Retry loop.
         let mut attempt: u32 = 0;
@@ -515,7 +645,7 @@ mod tests {
     fn config_from_json_defaults() {
         let cfg = WebhookSinkConfig::from_json(&serde_json::Value::Null);
         assert!(cfg.url.is_none());
-        assert!(cfg.secret.is_empty());
+        assert_eq!(cfg.secret, WebhookSecretSource::Unconfigured);
         assert_eq!(cfg.timeout, Duration::from_secs(DEFAULT_TIMEOUT_SECS));
         assert_eq!(cfg.retry_policy.max_attempts, DEFAULT_MAX_ATTEMPTS);
         assert_eq!(cfg.retry_policy.backoff, WebhookBackoff::Exponential);
@@ -534,11 +664,53 @@ mod tests {
         });
         let cfg = WebhookSinkConfig::from_json(&v);
         assert_eq!(cfg.url.as_deref(), Some("https://example.com/wh"));
-        assert_eq!(cfg.secret, b"shh".to_vec());
+        assert_eq!(cfg.secret, WebhookSecretSource::Inline(b"shh".to_vec()));
         assert_eq!(cfg.timeout, Duration::from_secs(5));
         assert_eq!(cfg.retry_policy.max_attempts, 5);
         assert_eq!(cfg.retry_policy.backoff, WebhookBackoff::Linear);
         assert!(!cfg.parse_response_body);
+    }
+
+    #[test]
+    fn config_from_json_reads_secret_id_as_a_reference_not_a_key() {
+        let cfg = WebhookSinkConfig::from_json(&serde_json::json!({
+            "url": "https://example.com/wh",
+            "secret_id": "webhook-secret-marketing-bot",
+        }));
+        assert_eq!(
+            cfg.secret,
+            WebhookSecretSource::Reference("webhook-secret-marketing-bot".to_string())
+        );
+    }
+
+    #[test]
+    fn config_from_json_refuses_unusable_secret_keys() {
+        for v in [
+            serde_json::json!({ "secret_id": "" }),
+            serde_json::json!({ "secret_id": 42 }),
+            serde_json::json!({ "secret_id": null }),
+            serde_json::json!({ "secret_value": "" }),
+            serde_json::json!({ "secret_value": ["k"] }),
+        ] {
+            let cfg = WebhookSinkConfig::from_json(&v);
+            assert!(
+                matches!(cfg.secret, WebhookSecretSource::Invalid(_)),
+                "{v} gave {:?}",
+                cfg.secret
+            );
+        }
+    }
+
+    #[test]
+    fn config_debug_redacts_an_inline_secret() {
+        let cfg = WebhookSinkConfig::from_json(&serde_json::json!({
+            "secret_value": "do-not-print-me",
+        }));
+        let printed = format!("{cfg:?}");
+        assert!(!printed.contains("do-not-print-me"), "{printed}");
+        // The bytes as a Vec<u8> Debug would print them, too.
+        assert!(!printed.contains("100, 111"), "{printed}");
+        assert!(printed.contains("REDACTED"), "{printed}");
     }
 
     #[test]

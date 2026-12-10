@@ -231,8 +231,9 @@ pub use sinks::{
     ProductionChatSessionDispatch, ProductionEmailDispatch, SIGNATURE_HEADER, SMS_SINK_ID,
     SmsProvider, SmsProviderError, SmsReceipt, SmsSink, TestAgentSessionDispatch,
     TestChatSessionDispatch, TestEmailDispatch, TestSmsProvider, TwilioProvider, WEBHOOK_SINK_ID,
-    WEBUI_INBOX_SINK_ID, WebUiInboxSink, WebhookBackoff, WebhookRetryPolicy, WebhookSink,
-    WebhookSinkConfig, compose_sms_body, compute_signature, event_kind_for,
+    WEBUI_INBOX_SINK_ID, WebUiInboxSink, WebhookBackoff, WebhookRetryPolicy, WebhookSecretResolver,
+    WebhookSecretSource, WebhookSink, WebhookSinkConfig, compose_sms_body, compute_signature,
+    event_kind_for,
 };
 pub use source_publish::{
     OperatorCredential, SOURCE_TOKEN_HEADER, SessionRecipientResolver, SessionRefusal,
