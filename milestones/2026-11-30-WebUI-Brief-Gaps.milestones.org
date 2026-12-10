@@ -99,15 +99,15 @@
 *** Verification
     - test_name: a_question_answered_by_another_operator_is_not_shown_as_yours
       description: A shared session where operator B answers a question; viewer A's feed shows one answered row authored by B in the operator colour. Control: A's own answer shows as You.
-      status: passing 2026-12-10 at 68f3e4e03 (=webui/app/src/components/task-details/__tests__/AnsweredQuestionRow.test.tsx=, with a comment / long-answer case and a fork-dimming case); failing at 0bd84ae1f (=agents=): "expected [] to have a length of 1", no answered row drawn
+      status: passing 2026-12-10 at 77de81d2a (=webui/app/src/components/task-details/__tests__/AnsweredQuestionRow.test.tsx=, with comment / long-answer, fork-dimming and late-viewer cases); failing at 0bd84ae1f (=agents=): "expected [] to have a length of 1", no answered row drawn
 
 *** Implementation Details
     - The answers are not session events: the rows are built from the task's feedback requests (=GET /api/v1/tasks/{id}/feedback=, now read once in every status; the open ones stay the question rows) by =viewmodel/answered-question-vm.ts=, placed among the feed's rows by the answer's time (=updatedAt=), and drawn by =AnsweredQuestionRow= through the feed's =renderCard=. Each is a =user= item (a human act: it stays in view in Executive, FST-B-19).
-    - Author: =respondedBy= (the answerer's user id) equal to the viewer's id is "You" in =--author-self=; any other id is an operator, named and coloured as the feed's own rows name and colour that id (=humanAuthorsAmong= in =feed-items.ts=), else named by the id. The page's viewer is the platform's signed-in user (=services.platform.viewer=), now also the feed's =self=.
+    - Author: =respondedBy= (the answerer's user id) equal to the viewer's id is "You" in =--author-self=; any other id is an operator, named and coloured as the feed's own rows name and colour that id (=humanAuthorsAmong= in =feed-items.ts=), else named by the id. The page's viewer is the platform's signed-in user (=services.platform.viewer=), now also the feed's =self=, by user id alone (with the name too, the feed would match another operator of the same display name, WBG-M6).
     - One row per answer: a request listed twice keeps its latest record; a reframed question and its answered original draw the reframed one.
-    - The row is two of the feed's 24 px work lines at 13 px (48 px, FB-37), the time the feed's =FeedTime=; a =custom_form= answer is "Form answered", a one-line summary and a Show JSON control; the answerer's comment is shown beside any answer; a row past a pending fork is dimmed.
+    - The row is two of the feed's 24 px work lines at 13 px (48 px, FB-37), the time the feed's =FeedTime=; a =custom_form= answer is "Form answered", a one-line summary and a Show JSON control; the answerer's comment is shown beside any answer; a row answered after the pending fork's card is dimmed, and the fork's composer stands before the first row past the fork, an answered row included.
     - Story =pages-taskdetails--feedback-answered-in-feed= (feedback.md § 9), with a play that checks the three rows' authors and opens a form's JSON. Not run in the cloud session (Storybook needs the served stack); its capture is the lander's.
-    - Checks at 68f3e4e03, cloud session (Node 22, no Nix): the new tests, =answered-question-vm.test.ts= (8), =src/components/task-details/__tests__/=, =src/routes/(app)/__tests__/=, =src/pages/task-details= and =src/components/activity-feed/__tests__/= (592 tests pass; 4 files cannot load without the =ah= binary to record their fixtures); type-check and lint of =ah-webui-ssr-sidecar=; prettier and cspell on the changed files.
+    - Checks at 77de81d2a, cloud session (Node 22, no Nix): the new tests, =answered-question-vm.test.ts= (8), =src/components/task-details/__tests__/=, =src/routes/(app)/__tests__/=, =src/pages/task-details= and =src/components/activity-feed/__tests__/= (593 tests pass; 4 files cannot load without the =ah= binary to record their fixtures); type-check and lint of =ah-webui-ssr-sidecar=; prettier and cspell on the changed files. The fork-dimming, composer-slot and late-viewer cases each fail with their fix removed.
 
 *** Key Source Files
     - webui/app/src/viewmodel/answered-question-vm.ts - the rows: one per answered request, the answer per response shape, the author.
@@ -125,6 +125,7 @@
     - [ ] Decision: the row's time is the request's =updatedAt=; Agent-Feedback.md shows a =respondedAt= that the server's =FeedbackResponse= does not carry.
     - [ ] Decision: another operator's answer reaches the viewer's feed only when the page reads the requests again (its own answer, a reload); nothing on the session stream tells the page. Should the feed follow a =feedback_responded= event?
     - [ ] Decision: feedback.md FB-20 still says "Current: no feed row"; changing the brief is a spec change for the operator to approve.
+    - [ ] Decision: an answered row is a human row (=kind: user=), so the feed's sticky message (=StickyMessage=) can pin it like a human message. Is that wanted for answers?
 
 ** WBG-M5: The cloud-coding wrapper never fetches tsx at run time
    :PROPERTIES:
