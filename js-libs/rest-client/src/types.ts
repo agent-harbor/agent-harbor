@@ -4761,6 +4761,27 @@ export interface AcceptInvitationResponse {
 }
 
 /**
+ * An invitation as `GET /api/v1/auth/invite/:token` describes it, before it is
+ * accepted (the platform's `InvitationDetailsResponse`).
+ */
+export interface InvitationDetailsResponse {
+  /** The inviting organization's display name. */
+  orgName: string;
+  /** The inviting organization's slug. */
+  orgSlug: string;
+  /** The address the invitation was sent to. */
+  email: string;
+  /** The role the invitation grants on acceptance. */
+  role: string;
+  /** When the invitation expires, ISO-8601 UTC. */
+  expiresAt: string;
+  /** `pending` (acceptable), `accepted` (already used) or `expired`. */
+  status: 'pending' | 'accepted' | 'expired';
+  /** The inviter's display name, when the server reports it. */
+  inviterName?: string;
+}
+
+/**
  * Request body for refreshing an access token.
  */
 export interface RefreshTokenRequest {
