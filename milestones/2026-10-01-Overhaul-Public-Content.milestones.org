@@ -111,6 +111,7 @@
 
 *** Verification
     - test_name: user_docs_build_and_link_check
+      file: Justfile
       description: Runs Next.js docs site build and validates all MDX pages, code examples, and internal cross-references.
       status: passing 2026-12-10 8e5ab23bef (just user_docs_build_and_link_check: docs-site-build, verify_docs_internal_links, verify_docs_sandbox_reference with its 20 negative-control tests, verify_docs_site_lychee, verify_docs_search_indexing; 59 s; also passing at ea79032a6a). Failing at the base c36e12b57c: the sandbox reference check found 9 findings and the search check missed 7 queries
 
