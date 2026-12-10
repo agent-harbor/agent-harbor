@@ -2567,6 +2567,23 @@ mod tests {
         args
     }
 
+    /// Seat a person bound to an account in `role` of the workspace file
+    /// `ah workspace init --template` wrote in `dir`. A template declares
+    /// roles, not people, and a workspace with a spend ceiling resolves only
+    /// once someone on its `spend.approve` chain can be paged
+    /// (`OrgContext::with_governance_from_config`).
+    fn seat_bound_person(dir: &Path, role: &str) {
+        use std::io::Write as _;
+        let path = dir.join(".agents/workspace.toml");
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).expect("open");
+        write!(
+            file,
+            "\n[[org.people]]\nid = \"seated-{role}\"\nroles = [\"{role}\"]\n\
+             ah-user-ids = [\"acct-{role}\"]\n"
+        )
+        .expect("append");
+    }
+
     fn read_toml(path: &Path) -> toml::Table {
         std::fs::read_to_string(path)
             .unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
@@ -3124,6 +3141,7 @@ mod tests {
             ];
         });
         init(&args, dir.path()).expect("init");
+        seat_bound_person(dir.path(), "human_trustee");
         let toml_config = read_toml(&dir.path().join(".agents/workspace.toml"));
         let config: serde_json::Value =
             serde_json::to_value(&toml_config).expect("toml converts to json");
@@ -3224,6 +3242,7 @@ mod tests {
             dir.path(),
         )
         .expect("init");
+        seat_bound_person(dir.path(), "human_trustee");
         let file = read_toml(&dir.path().join(".agents/workspace.toml"));
 
         // --json: the REST document, matching the configuration key for key.
@@ -3312,6 +3331,7 @@ mod tests {
         // A department-owner template groups its roles by department.
         let other = tempfile::tempdir().unwrap();
         init(&init_args("solo-full-company", |_| {}), other.path()).unwrap();
+        seat_bound_person(other.path(), "founder_owner");
         let owner_text = org_chart(other.path(), false);
         assert!(
             owner_text.contains("Autonomy: department-owner; questions: manager"),

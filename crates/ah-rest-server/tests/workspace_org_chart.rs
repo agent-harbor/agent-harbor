@@ -119,7 +119,7 @@ fn zero_human_company_config() -> Value {
         "org": { "name": "Acme", "roles": roles, "escalation": spec.escalation, "spend": spend,
                  "people": [
                      { "id": "trustee", "name": "Tess Trustee", "roles": ["human_trustee"],
-                       "chat": { "slack": "U0TRUSTEE" } },
+                       "chat": { "slack": "U0TRUSTEE" }, "ah-user-ids": ["acct-trustee"] },
                      { "id": "governor-bot", "roles": ["autonomous_governor"] }
                  ] },
         "workspace_template": {
@@ -367,7 +367,8 @@ async fn test_get_workspace_org_chart_endpoint_projects_roles_escalation_and_hea
 
 /// Offline determinism and refusals: a workspace with no configuration renders
 /// an empty department-owner chart; an unknown workspace is `404`, a malformed
-/// identity `400`; a configuration the organization resolver refuses is `422`.
+/// identity `400`; a configuration the organization resolver refuses (a
+/// dangling role, a ceiling with nobody reachable to page) is `422`.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_get_workspace_org_chart_empty_missing_and_invalid_workspaces() {
     let (base, _handle, state) = spawn_server().await;
@@ -408,6 +409,40 @@ async fn test_get_workspace_org_chart_empty_missing_and_invalid_workspaces() {
         body.contains("ghost"),
         "the refusal names the dangling role: {body}"
     );
+
+    // A workspace with a breaker ceiling whose spend.approve chain has nobody
+    // bound to an account would trip and page nobody: its configuration does
+    // not resolve, so the chart is refused (Spend Circuit-Breakers M7-2 (a)),
+    // in the department-owner mode too, which the zero-human rule does not
+    // cover. The same configuration with the trustee bound projects (vacuity
+    // guard: the refusal is the missing account's, not the fixture's).
+    let mut owner_config = zero_human_company_config();
+    owner_config["workspace_template"]["autonomy_mode"] = json!("department-owner");
+    owner_config.as_object_mut().expect("config").remove("question_automation");
+    assert_eq!(
+        owner_config["extensions"]["zero-human-company"]["options"]["daily_spend_cap_usd"],
+        100
+    );
+    let mut unreachable_config = owner_config.clone();
+    for person in unreachable_config["org"]["people"].as_array_mut().expect("people") {
+        person.as_object_mut().expect("person").remove("ah-user-ids");
+    }
+    let unreachable = create_workspace(&base, "unreachable").await;
+    put_workspace_layer(&state, &unreachable, unreachable_config).await;
+    let response = get_chart(&base, &unreachable.id).await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body = response.text().await.expect("body");
+    assert!(
+        body.contains("org.escalation.spend.approve") && body.contains("bound to an account"),
+        "the refusal names the chain and why nobody is reachable: {body}"
+    );
+    let reachable = create_workspace(&base, "reachable").await;
+    put_workspace_layer(&state, &reachable, owner_config).await;
+    let response = get_chart(&base, &reachable.id).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let chart: WorkspaceOrgChartResponse = response.json().await.expect("json");
+    assert_eq!(chart.autonomy_mode, OrgAutonomyMode::DepartmentOwner);
+    assert_eq!(chart.circuit_breaker.daily.ceiling_usd, Some(100.0));
 
     let bad_schedule = create_workspace(&base, "bad-schedule").await;
     put_workspace_layer(
