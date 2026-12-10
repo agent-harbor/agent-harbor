@@ -273,19 +273,35 @@ const NOTIFIED_LEGACY_SYSCALLS: &[NotifiedSyscall] = &[
 #[cfg(not(target_arch = "x86_64"))]
 const NOTIFIED_LEGACY_SYSCALLS: &[NotifiedSyscall] = &[];
 
-/// The filesystem syscalls the dynamic filter fails with `ENOSYS` itself,
-/// without asking the supervisor.
+/// A syscall the dynamic filter fails itself, without asking the
+/// supervisor: its number, its name and the errno.
+type DeniedSyscall = (libc::c_long, &'static str, i32);
+
+/// The path syscalls the dynamic filter fails itself.
 ///
-/// `openat2(2)` opens a path like `openat`, but takes its flags, mode and
-/// `RESOLVE_*` restrictions in a `struct open_how` in the caller's memory.
-/// The supervisor would have to read and validate that structure, and repeat
-/// the restrictions relative to the caller's directory descriptor in its
-/// proxy open; a proxy open that dropped them would open more than the caller
-/// asked for. `ENOSYS` is what every kernel before 5.6 answers, so callers of
-/// `openat2` fall back to `openat`, which the supervisor gates. The deny-risky
-/// filter answers `clone3` the same way, for the same reason
-/// ([`crate::deny_risky_filter`]).
-const ENOSYS_SYSCALLS: &[(libc::c_long, &str)] = &[(libc::SYS_openat2, "openat2")];
+/// - `openat2(2)` opens a path like `openat`, but takes its flags, mode and
+///   `RESOLVE_*` restrictions in a `struct open_how` in the caller's memory.
+///   The supervisor would have to read and validate that structure, and
+///   repeat the restrictions relative to the caller's directory descriptor in
+///   its proxy open; a proxy open that dropped them would open more than the
+///   caller asked for. `ENOSYS` is what every kernel before 5.6 answers, so
+///   callers fall back to `openat`, which the supervisor gates. The
+///   deny-risky filter answers `clone3` the same way, for the same reason
+///   ([`crate::deny_risky_filter`]).
+/// - io_uring runs `openat`, `statx`, `renameat`, `unlinkat`, `mkdirat`,
+///   `symlinkat`, `linkat` and the xattr operations in the kernel, from a
+///   submission queue in memory, without any syscall this filter sees. It
+///   fails with `EPERM`, as the deny-risky filter fails it in static mode.
+const DENIED_SYSCALLS: &[DeniedSyscall] = &[
+    (libc::SYS_openat2, "openat2", libc::ENOSYS),
+    (libc::SYS_io_uring_setup, "io_uring_setup", libc::EPERM),
+    (libc::SYS_io_uring_enter, "io_uring_enter", libc::EPERM),
+    (
+        libc::SYS_io_uring_register,
+        "io_uring_register",
+        libc::EPERM,
+    ),
+];
 
 /// The syscalls the dynamic filter sends to the supervisor on this
 /// architecture.
@@ -322,19 +338,22 @@ impl FilterBuilder {
     }
 
     /// Sends the filesystem syscalls of the dynamic read allow-list to the
-    /// supervisor (`SCMP_ACT_NOTIFY`), and fails `openat2` with `ENOSYS` so
-    /// that its callers fall back to the gated `openat` (see the
-    /// `NOTIFIED_SYSCALLS` and `ENOSYS_SYSCALLS` tables).
+    /// supervisor (`SCMP_ACT_NOTIFY`), and fails the ones it cannot mediate
+    /// itself: `openat2` with `ENOSYS`, so that its callers fall back to the
+    /// gated `openat`, and io_uring with `EPERM` (see the `NOTIFIED_SYSCALLS`
+    /// and `DENIED_SYSCALLS` tables).
     pub fn block_filesystem_operations(&mut self) -> Result<&mut Self> {
         for (syscall, name, _) in notified_syscalls() {
             debug!("Sending syscall {} ({}) to the supervisor", syscall, name);
             self.filter.add_rule(*syscall as i32, SCMP_ACT_NOTIFY, &[])?;
         }
 
-        for (syscall, name) in ENOSYS_SYSCALLS {
-            debug!("Failing syscall {} ({}) with ENOSYS", syscall, name);
-            self.filter
-                .add_rule(*syscall as i32, SCMP_ACT_ERRNO(libc::ENOSYS as u16), &[])?;
+        for (syscall, name, errno) in DENIED_SYSCALLS {
+            debug!(
+                "Failing syscall {} ({}) with errno {}",
+                syscall, name, errno
+            );
+            self.filter.add_rule(*syscall as i32, SCMP_ACT_ERRNO(*errno as u16), &[])?;
         }
 
         Ok(self)
@@ -1057,5 +1076,25 @@ mod tests {
             "openat2 ({}) must fail with ENOSYS in the filter; PFC:\n{pfc}",
             libc::SYS_openat2
         );
+    }
+
+    /// io_uring runs `openat`, `statx`, `renameat` and the other path
+    /// operations in the kernel, from a submission queue in memory, without
+    /// any syscall the filter sees. The dynamic filter fails its syscalls
+    /// with `EPERM`, as the deny-risky filter does in static mode.
+    #[test]
+    fn dynamic_filter_denies_io_uring() {
+        let (actions, pfc) = dynamic_filter_actions();
+        for (number, name) in [
+            (libc::SYS_io_uring_setup, "io_uring_setup"),
+            (libc::SYS_io_uring_enter, "io_uring_enter"),
+            (libc::SYS_io_uring_register, "io_uring_register"),
+        ] {
+            assert_eq!(
+                actions.get(&number),
+                Some(&PfcAction::Errno(libc::EPERM)),
+                "{name} ({number}) must fail with EPERM in the filter; PFC:\n{pfc}"
+            );
+        }
     }
 }
