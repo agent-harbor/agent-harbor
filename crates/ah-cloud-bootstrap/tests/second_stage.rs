@@ -23,6 +23,14 @@
 //!   returns [`ah_cloud_bootstrap::PickupError::TlsPinMismatch`] and
 //!   that the mock did NOT observe a request (the bearer token never
 //!   left the box).
+//!
+//! - `second_stage_impostor_with_pinned_leaf_rejected_tls13` /
+//!   `..._tls12` — an impostor presents the genuine (public) pinned leaf
+//!   certificate but signs the handshake with its own key pair of the
+//!   same algorithm. The pin alone matches, so only handshake-signature
+//!   verification can refuse it; assert the client fails and the mock
+//!   saw no request and no bearer token (Cloud-VM-Bootstrap-Wire.md §2,
+//!   §5 Stage 2).
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -43,8 +51,10 @@ use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::{
-    ServerConfig as RustlsServerConfig,
+    ServerConfig as RustlsServerConfig, SupportedProtocolVersion,
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+    server::{ClientHello, ResolvesServerCert},
+    sign::CertifiedKey,
 };
 
 // ---------------------------------------------------------------------------
@@ -159,6 +169,17 @@ async fn spawn_mock_pickup_server(payload_bytes: Vec<u8>) -> (SocketAddr, [u8; 3
     // tokio-rustls duplex stream would be more code than is worth
     // for a unit test. HTTP/1.1 keeps the surface small.
     tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+
+    let (addr, state) = serve_mock_pickup(tls_config, payload_bytes).await;
+    (addr, leaf_sha256, state)
+}
+
+/// Serve the mock pickup endpoint over TLS with `tls_config`. Returns the
+/// bound address and the shared state (for post-condition assertions).
+async fn serve_mock_pickup(
+    tls_config: RustlsServerConfig,
+    payload_bytes: Vec<u8>,
+) -> (SocketAddr, MockState) {
     let acceptor = TlsAcceptor::from(Arc::new(tls_config));
 
     // 3. Build the axum router. We share state via `with_state` so the
@@ -212,6 +233,70 @@ async fn spawn_mock_pickup_server(payload_bytes: Vec<u8>) -> (SocketAddr, [u8; 3
         }
     });
 
+    (addr, state)
+}
+
+/// Server certificate resolver of the impostor: always presents the given
+/// [`CertifiedKey`], whose certificate and signing key do not match.
+/// `with_single_cert` may refuse such a pair (rustls checks the key
+/// against the certificate there), so the impostor goes around it.
+#[derive(Debug)]
+struct FixedCertResolver(Arc<CertifiedKey>);
+
+impl ResolvesServerCert for FixedCertResolver {
+    fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(self.0.clone())
+    }
+}
+
+/// Spawn an impostor pickup server restricted to `version`. It presents
+/// the genuine leaf certificate (public: anyone who connected to the
+/// real server has its DER) but holds a DIFFERENT key pair of the same
+/// algorithm, with which it signs the handshake. Returns the bound
+/// address, the SHA-256 of the genuine leaf (the descriptor's pin) and
+/// the shared state.
+async fn spawn_impostor_pickup_server(
+    payload_bytes: Vec<u8>,
+    version: &'static SupportedProtocolVersion,
+) -> (SocketAddr, [u8; 32], MockState) {
+    // The genuine server's certificate. Its private key is used only for
+    // its algorithm: the impostor never has it.
+    let rcgen::CertifiedKey {
+        cert: genuine_cert,
+        key_pair: genuine_key,
+    } = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string(), "localhost".to_string()])
+        .expect("generate genuine self-signed cert");
+    let genuine_der: CertificateDer<'static> = genuine_cert.der().clone();
+    let leaf_sha256: [u8; 32] = Sha256::digest(genuine_der.as_ref()).into();
+
+    // The impostor's own key pair, of the same algorithm as the genuine
+    // one, so the handshake negotiates a scheme the certificate allows
+    // and only the signature itself is wrong.
+    let impostor_key =
+        rcgen::KeyPair::generate_for(genuine_key.algorithm()).expect("generate impostor key pair");
+    let impostor_der: PrivateKeyDer<'static> =
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(impostor_key.serialize_der()));
+
+    let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
+    let _ = (*provider).clone().install_default();
+    let signing_key = provider
+        .key_provider
+        .load_private_key(impostor_der)
+        .expect("load impostor signing key");
+    let certified = Arc::new(CertifiedKey::new(vec![genuine_der], signing_key));
+    assert!(
+        certified.keys_match().is_err(),
+        "the impostor's key must not match the pinned certificate"
+    );
+
+    let mut tls_config = RustlsServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[version])
+        .expect("set impostor protocol version")
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(FixedCertResolver(certified)));
+    tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+
+    let (addr, state) = serve_mock_pickup(tls_config, payload_bytes).await;
     (addr, leaf_sha256, state)
 }
 
@@ -452,4 +537,55 @@ async fn second_stage_tls_pin_mismatch_rejected() {
         state.observed_bearer.read().await.is_none(),
         "the bearer token MUST NOT be visible to the server when the TLS pin mismatches"
     );
+}
+
+/// Drive the pickup client at an impostor that presents the pinned leaf
+/// with a key it does not belong to, restricted to `version`, and assert
+/// the bearer token never reaches it (Cloud-VM-Bootstrap-Wire.md §2: the
+/// pin defends against an attacker who controls DNS or the path; §5
+/// Stage 2: the pin is checked before the bearer token is sent).
+async fn assert_impostor_with_pinned_leaf_rejected(version: &'static SupportedProtocolVersion) {
+    let staged_bytes = sample_payload().to_json_bytes().expect("serialize sample payload");
+    let (addr, genuine_pin, state) = spawn_impostor_pickup_server(staged_bytes, version).await;
+
+    // The descriptor carries the GENUINE pin: the leaf the impostor
+    // presents hashes to it, so the pin comparison alone admits it.
+    let descriptor = SecondStageDescriptor::new(
+        format!(
+            "https://127.0.0.1:{}/api/v1/executors/bootstrap-pickup/{TEST_VM_ID}",
+            addr.port()
+        ),
+        TEST_BEARER,
+        "2099-06-10T13:05:00Z",
+        hex::encode(genuine_pin),
+    );
+
+    let result = fetch_bootstrap_payload(&descriptor, Utc::now()).await;
+    assert!(
+        result.is_err(),
+        "{version:?}: the pickup client must refuse a server that presents the pinned leaf \
+         without holding its private key; it accepted the payload {result:?}"
+    );
+
+    // Same grace period as the mismatch test, to rule out a race.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !state.saw_request.load(Ordering::SeqCst),
+        "{version:?}: the impostor must not observe a pickup request"
+    );
+    assert!(
+        state.observed_bearer.read().await.is_none(),
+        "{version:?}: the bearer token MUST NOT reach a server that cannot prove possession \
+         of the pinned certificate's key"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn second_stage_impostor_with_pinned_leaf_rejected_tls13() {
+    assert_impostor_with_pinned_leaf_rejected(&tokio_rustls::rustls::version::TLS13).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn second_stage_impostor_with_pinned_leaf_rejected_tls12() {
+    assert_impostor_with_pinned_leaf_rejected(&tokio_rustls::rustls::version::TLS12).await;
 }
