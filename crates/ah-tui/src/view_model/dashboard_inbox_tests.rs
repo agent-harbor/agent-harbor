@@ -62,6 +62,7 @@ fn item(session: &str, position: u32, server: Option<&str>) -> InboxItem {
         note: None,
         last_message: None,
         manager_disposition: None,
+        rotation: None,
     }
 }
 

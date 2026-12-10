@@ -782,6 +782,7 @@ mod tests {
             note: None,
             last_message: None,
             manager_disposition: None,
+            rotation: None,
         };
         let consenting = item(
             "a",

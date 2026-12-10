@@ -1201,6 +1201,7 @@ fn wire(id: &str, priority: SessionPriority, boost_until: Option<u64>, entered: 
         note: None,
         last_message: None,
         manager_disposition: None,
+        rotation: None,
     }
 }
 
