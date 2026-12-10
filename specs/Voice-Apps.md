@@ -6,7 +6,7 @@ last_updated: 2026-12-10
 
 # Voice Apps
 
-<!-- cspell:words пансион Банско VAD TitaNet earcon BgTTS добре започваме играта край часа screenless unpairing Unpairing RSSI OLED Kodi Onkyo ISCP SSAP eiscp Integra SSDP -->
+<!-- cspell:words пансион Банско VAD TitaNet earcon BgTTS добре започваме играта край часа screenless unpairing Unpairing RSSI OLED Kodi Onkyo ISCP SSAP eiscp Integra SSDP COPPA -->
 
 > **Status:** ☐ Planned, not implemented. Approved by ZK: the model, the trigger pipeline, speaker
 > gating, voice endpoints, Extension packaging with a setup prompt, characters and child audiences
@@ -651,7 +651,12 @@ b. **Data stays home.** Every backend the session uses (the STT, the talker's LL
 model, the TTS) runs on an executor the user has tagged `home`, and the profile's network
 allowlist is exactly those endpoints. There is no fallback: if a home backend is unavailable, the
 session does not start, and the endpoint says so in one short line. Residency is checked when the
-session starts and on every connection the call opens.
+session starts and on every connection the call opens. **Correction stays on the device:** domain
+correction ([Voice Transcription → Stage 2](Voice-Transcription.md#stage-2-domain-error-correction))
+runs where the utterance was transcribed, with the local strategies only (1 to 3 of
+[Correction Strategies](Voice-Transcription.md#correction-strategies)). The contextual pass
+(strategy 4), a one-shot call to the user's agent and its hosted model, never runs for the
+session, whatever `[voice.correction] contextual_pass` says. _Proposed (#139a)._
 
 c. **Retention, strictest by default.** No audio is kept, whatever `save_audio` says. Transcripts
 exist in memory for the session only and are deleted when it ends. The session record keeps the
@@ -659,7 +664,22 @@ app, the endpoint, the start and end, the trigger verdicts and the count of safe
 with no text. Nothing reaches [Agent Memory](Agent-Memory.md) or the platform, and nothing is
 used for any other purpose. A parent may opt in, on a trusted device and per app, to keeping text
 transcripts (never audio) for up to 7 days to review them; the opt-in is shown in the app's
-settings.
+settings. **No speech is logged:** the
+[correction log](Voice-Transcription.md#the-correction-log) is not written for the session,
+[Real-Use Data Collection](Voice-Transcription.md#real-use-data-collection) keeps none of its
+utterances, whatever `[voice.correction] log` and `[voice.collection] enabled` say, and no process
+writes its audio, a transcript or a correction's text to a log, at any log level. The session
+record counts the corrections per strategy, with no text. _Proposed (#139a)._
+
+What a child-audience session keeps, and for how long (_Proposed (#139a)_):
+
+| What                                                                                                                                               | Where it exists                                                                      | How long                                                                                             |
+| -------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------- |
+| audio                                                                                                                                              | the endpoint's [rolling buffer](#the-rolling-buffer) and the excerpt, in memory only | overwritten within 30 s, or dropped when the session ends; never written, whatever `save_audio` says |
+| transcripts, corrected text, `Correction` records                                                                                                  | the memory of the session's processes on its home executors                          | deleted when the session ends                                                                        |
+| text transcripts a parent opted in to keep                                                                                                         | the hub, under the parent's account; never audio, never `Correction` records         | at most 7 days after the session, then deleted                                                       |
+| the correction log, Real-Use Data Collection, process logs, [Agent Memory](Agent-Memory.md), the platform                                          | nothing from the session                                                             | not applicable                                                                                       |
+| the session record: the app, the endpoint, the start and end, the trigger verdicts, the counts of safety-gate hits and of corrections per strategy | the hub's session store, with no text and no audio                                   | as long as the hub keeps session records                                                             |
 
 d. **Content safety.** A product-owned child-safety prompt fragment, for the app's language and
 age, opens the brain's and the talker's prompts; the Extension cannot replace or reorder it.
@@ -797,14 +817,38 @@ does. Each row names the threat, where it arises, the rule that answers it, and 
 criteria that check the rule. _Proposed 2026-12-10 for the security and privacy findings of that
 day; not approved._
 
-| Threat                                                                                                                                                                                                                                                                                                    | Where it arises                                                                                                                                                                                                 | The rule                                                                                                                                                                                                                                                                                                   | Checked by                                                                                     |
-| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| **T1 (#138): a voice that is not the user's commits input to the fleet.** A call on a speaker, a video, a television or a visitor says the Manager's name, a request and "go ahead right away", or speaks while `auto_submit` is on, and the request reaches a waiting session or the Manager with no OK. | the desktop's always-on Manager wake while the operator is present ([The desktop's always-on Manager wake](#the-desktops-always-on-manager-wake)); presence says that someone is at the device, never who spoke | ambient input never goes ahead at once, and only the user's own confirmation commits it: a confirm on the device, or a spoken OK that passes the user's speaker verification ([Voice Read-Back → Ambient input waits for the enrolled user](Voice-Read-Back.md#ambient-input-waits-for-the-enrolled-user)) | the ambient gates of [Voice Read-Back → Acceptance Gates](Voice-Read-Back.md#acceptance-gates) |
+| Threat                                                                                                                                                                                                                                                                                                                                                                                                  | Where it arises                                                                                                                                                                                                                         | The rule                                                                                                                                                                                                                                                                                                   | Checked by                                                                                     |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| **T1 (#138): a voice that is not the user's commits input to the fleet.** A call on a speaker, a video, a television or a visitor says the Manager's name, a request and "go ahead right away", or speaks while `auto_submit` is on, and the request reaches a waiting session or the Manager with no OK.                                                                                               | the desktop's always-on Manager wake while the operator is present ([The desktop's always-on Manager wake](#the-desktops-always-on-manager-wake)); presence says that someone is at the device, never who spoke                         | ambient input never goes ahead at once, and only the user's own confirmation commits it: a confirm on the device, or a spoken OK that passes the user's speaker verification ([Voice Read-Back → Ambient input waits for the enrolled user](Voice-Read-Back.md#ambient-input-waits-for-the-enrolled-user)) | the ambient gates of [Voice Read-Back → Acceptance Gates](Voice-Read-Back.md#acceptance-gates) |
+| **P1 (#139a): a child's speech leaves the home, or stays on disk.** A child-audience session's transcript goes to the contextual pass's hosted model (the user's agent's `fast` tier), and its corrections, with their original and corrected text, go to the on-disk correction log for `retention_days` (30 by default). A child's speech is a child's personal data, with COPPA and GDPR-K exposure. | [Voice Transcription → Stage 2](Voice-Transcription.md#stage-2-domain-error-correction), which every voice session uses; [Child audiences](#child-audiences) b named the STT, the talker, the brain and the TTS, but not the correction | correction stays on the device with strategies 1 to 3; no correction log, no collection and no process log carries the session's speech; the retention is stated ([Child audiences](#child-audiences), b and c)                                                                                            | P1a to P1c below                                                                               |
 
 **What remains.** T1: a recording or a close imitation of the user's voice can pass speaker
 verification ([Voice Activation → Voice enrollment](Voice-Activation.md#voice-enrollment) does not
 expect it to reject a replay). Against that, the device confirm is always offered, and
-`[voice.readback] ambient_confirm = "device"` makes it the only confirmation.
+`[voice.readback] ambient_confirm = "device"` makes it the only confirmation. P1: with a parent's
+opt-in, text transcripts stay on the hub for up to 7 days; that is the parent's choice, shown in
+the app's settings.
+
+### Acceptance criteria
+
+Proposed with the rows above. T1's are the ambient gates of
+[Voice Read-Back → Acceptance Gates](Voice-Read-Back.md#acceptance-gates).
+
+- **P1a, no hosted correction for a child.** A fixture child-audience call with
+  `[voice.correction] contextual_pass = true` runs strategies 1 to 3 and makes no
+  `voice.contextual_pass` one-shot call: a recording stub in place of the user's agent sees none,
+  and no connection leaves the session's home allowlist while it corrects. The control: the same
+  fixture as an adult dictation makes one call per utterance.
+- **P1b, nothing of a child's speech on disk.** The fixture's utterances carry a sentinel word.
+  With `[voice.correction] log = true`, `[voice.collection] enabled = true` and logging at debug
+  level, after the session ends the sentinel is in no file under the hub's and the executors'
+  data, state and log directories, `voice-corrections/` and the collection directory included;
+  the session record holds the counts of corrections per strategy and no text. The control: the
+  same fixture as an adult dictation writes its corrections, sentinel included, to the correction
+  log.
+- **P1c, the parent's opt-in.** With the opt-in on, the session's text transcripts are on the hub
+  with no audio and no `Correction` records, and on a fixture clock they are gone 7 days after
+  the session.
 
 ## Cross-References
 

@@ -1,7 +1,7 @@
 ---
 title: Voice Transcription and Correction
 status: Draft
-last_updated: 2026-11-27
+last_updated: 2026-12-10
 ---
 
 # Voice Transcription and Correction
@@ -9,7 +9,8 @@ last_updated: 2026-11-27
 <!-- cspell:words ASR realvoice Говорим български имената кода пишем латиница -->
 
 > **Status:** ☐ Planned; the prompt contract (Stage 1) carries the measured findings of the
-> voice prototypes.
+> voice prototypes. What a child-audience session's correction may do (privacy finding #139a,
+> 2026-12-10) is Proposed, marked where it stands, and not approved.
 
 ## Summary
 
@@ -211,6 +212,13 @@ use and keep the record. _Approved 2026-12-07 by ZK (VUC correction: all live, l
 _Approved 2026-12-07 by ZK (VUC correction: all live, logged). The model path (the first two
 items): approved 2026-12-07 by ZK (VUC strategy 4 via the AH LLM path)._
 
+**Never in a child-audience session.** A session of a voice app with a child audience corrects on
+the device: strategies 1 to 3 run where the utterance was transcribed, and strategy 4 does not
+run, whatever `contextual_pass` says, because its model is the user's agent's hosted one
+([Voice Apps → Child Audiences](Voice-Apps.md#child-audiences), b). _Proposed (#139a)._
+
+<a id="the-correction-log"></a>
+
 **The correction log.** Every correction a strategy makes, applied or not, is logged with its
 strategy, its original span and text, its corrected text, whether it was applied or rejected and why
 (`overlap`, `not_a_spelling`, `adds_content`, `late`, `no_model`, `failed`), and its latency. The read-back shows
@@ -220,7 +228,10 @@ under the same directory modes, redaction and `retention_days` as
 [Real-Use Data Collection](#real-use-data-collection), whether or not collection is enabled; it is
 sent nowhere. `[voice.correction] log = false` turns it off. When collection is enabled, the same
 records are also part of the utterance's record. _Approved 2026-12-07 by ZK (VUC correction: all
-live, logged)._
+live, logged)._ It is never written for a child-audience session, whatever `log` says: none of its
+corrections is recorded, applied or not, and the session record keeps only their count per
+strategy, with no text ([Voice Apps → Child Audiences](Voice-Apps.md#child-audiences), c).
+_Proposed (#139a)._
 
 **Gaze ranking.** With gaze context, a candidate term that occurs in an object the user looked at
 during the utterance ranks above an otherwise equal one ([Eye Tracking](Eye-Tracking.md)),
@@ -333,7 +344,8 @@ and screens. An experimental mode therefore keeps each real utterance with what 
 made of it, so that the strategies can be compared on the same real data and the comparison can
 decide which of them is live. It is off by default and is turned on only by configuration
 (`[voice.collection] enabled = true`). While it is on, every voice surface shows that it is
-collecting.
+collecting. It never keeps an utterance of a child-audience session, whatever `enabled` says
+([Voice Apps → Child Audiences](Voice-Apps.md#child-audiences), c). _Proposed (#139a)._
 
 **What is kept, per utterance:**
 
@@ -406,15 +418,15 @@ max_edit_distance = 2
 phonetic_matching = true
 context_disambiguation = true    # strategy 2
 compound_terms = true            # strategy 3
-contextual_pass = true           # strategy 4, a one-shot call of the user's agent (Strategy 4 live)
+contextual_pass = true           # strategy 4, a one-shot call of the user's agent (Strategy 4 live); never in a child-audience session (Proposed, #139a)
 contextual_pass_model = "fast"   # a model tier (agent-config.model-tiers) or a model name
 contextual_pass_agent = ""       # the agent to launch; "" = the user's default agent (One-Shot-LLM-Calls)
 contextual_pass_provider = ""    # the user's own [[llm-provider]], the proxy's upstream for the call; "" = the agent's own provider
 contextual_pass_budget_ms = 800  # the read-back waits no longer for strategy 4
-log = true                       # the correction log (The correction log)
+log = true                       # the correction log (The correction log); never for a child-audience session (Proposed, #139a)
 
 [voice.collection]             # Real-Use Data Collection
-enabled = false                # on only by configuration
+enabled = false                # on only by configuration; never for a child-audience session (Proposed, #139a)
 keep_audio = true
 retention_days = 30
 redact = true                  # secret scanner and context exclusions before any write

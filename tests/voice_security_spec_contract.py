@@ -12,6 +12,11 @@ The findings of 2026-12-10 were answered in the specs as Proposed text:
   ambient input, and only the enrolled user's confirmation (a confirm on the
   device, or a spoken OK that passes the user's speaker verification) commits
   it (specs/Voice-Read-Back.md, "Ambient input waits for the enrolled user").
+* #139a (privacy): a child voice-app session's speech reached the hosted
+  correction model and the on-disk correction log. The amendment: a
+  child-audience session corrects on the device with strategies 1 to 3, writes
+  no correction log, collection record or process log of its speech, and its
+  retention is stated (specs/Voice-Apps.md, "Child Audiences" b and c).
 
 Each RULE names a spec, the text that must be in it and what that text stands
 for. Text is matched with its whitespace collapsed, so rewrapping a paragraph
@@ -215,6 +220,129 @@ RULES: tuple[Rule, ...] = (
         "anything on its own",
         "the desktop's always-on entry never commits on its own",
     ),
+    # --- #139a: a child-audience session's speech stays on the device ---
+    Rule(
+        "P1.correction-on-device",
+        APPS,
+        "**Correction stays on the device:** domain correction",
+        "a child-audience session corrects on the device",
+    ),
+    Rule(
+        "P1.no-hosted-correction",
+        APPS,
+        "The contextual pass (strategy 4), a one-shot call to the user's agent and its hosted "
+        "model, never runs for the session, whatever `[voice.correction] contextual_pass` says.",
+        "the hosted contextual pass never runs for a child-audience session",
+    ),
+    Rule(
+        "P1.no-speech-logged",
+        APPS,
+        "**No speech is logged:** the [correction log](Voice-Transcription.md#the-correction-log) "
+        "is not written for the session",
+        "a child-audience session writes no correction log",
+    ),
+    Rule(
+        "P1.no-process-log",
+        APPS,
+        "no process writes its audio, a transcript or a correction's text to a log, at any log "
+        "level",
+        "no process log carries a child-audience session's speech",
+    ),
+    Rule(
+        "P1.retention-stated",
+        APPS,
+        "What a child-audience session keeps, and for how long",
+        "the child-audience retention is stated",
+    ),
+    Rule(
+        "P1.retention-transcripts",
+        APPS,
+        r"\| transcripts, corrected text, `Correction` records \| [^|]* \| deleted when the "
+        r"session ends \|",
+        "a child-audience session's transcripts and corrections end with the session",
+        regex=True,
+    ),
+    Rule(
+        "P1.retention-opt-in",
+        APPS,
+        r"\| text transcripts a parent opted in to keep \| [^|]* \| at most 7 days after the "
+        r"session, then deleted \|",
+        "a parent's opt-in keeps text for at most 7 days",
+        regex=True,
+    ),
+    Rule(
+        "P1.retention-nothing-logged",
+        APPS,
+        r"\| the correction log, Real-Use Data Collection, process logs, \[Agent Memory\]"
+        r"\(Agent-Memory\.md\), the platform \| nothing from the session \|",
+        "the logs, the collection and memory keep nothing of a child-audience session",
+        regex=True,
+    ),
+    Rule(
+        "P1.threat-row",
+        APPS,
+        "**P1 (#139a): a child's speech leaves the home, or stays on disk.**",
+        "the threat table has the #139a row",
+    ),
+    Rule(
+        "P1.criterion-no-hosted-correction",
+        APPS,
+        "**P1a, no hosted correction for a child.**",
+        "an acceptance criterion: no hosted correction for a child, with an adult control",
+    ),
+    Rule(
+        "P1.criterion-nothing-on-disk",
+        APPS,
+        "**P1b, nothing of a child's speech on disk.** The fixture's utterances carry a sentinel "
+        "word.",
+        "an acceptance criterion: a sentinel word is found on no disk",
+    ),
+    Rule(
+        "P1.criterion-opt-in",
+        APPS,
+        "**P1c, the parent's opt-in.**",
+        "an acceptance criterion: the parent's opt-in keeps text only, for 7 days",
+    ),
+    Rule(
+        "P1.transcription-on-device",
+        TRANSCRIPTION,
+        "**Never in a child-audience session.** A session of a voice app with a child audience "
+        "corrects on the device: strategies 1 to 3 run where the utterance was transcribed, and "
+        "strategy 4 does not run, whatever `contextual_pass` says",
+        "the transcription spec keeps strategy 4 away from a child",
+    ),
+    Rule(
+        "P1.transcription-log-anchor",
+        TRANSCRIPTION,
+        '<a id="the-correction-log"></a>',
+        "the correction log has the anchor the child rule links to",
+    ),
+    Rule(
+        "P1.transcription-no-log",
+        TRANSCRIPTION,
+        "It is never written for a child-audience session, whatever `log` says",
+        "the correction log is never written for a child",
+    ),
+    Rule(
+        "P1.transcription-no-collection",
+        TRANSCRIPTION,
+        "It never keeps an utterance of a child-audience session, whatever `enabled` says",
+        "Real-Use Data Collection never keeps a child's utterance",
+    ),
+    Rule(
+        "P1.config-contextual-pass",
+        TRANSCRIPTION,
+        r"contextual_pass = true #[^#\n]*; never in a child-audience session \(Proposed, #139a\)",
+        "the configuration says strategy 4 never runs for a child",
+        regex=True,
+    ),
+    Rule(
+        "P1.config-log",
+        TRANSCRIPTION,
+        r"\blog = true #[^#\n]*; never for a child-audience session \(Proposed, #139a\)",
+        "the configuration says the correction log is never written for a child",
+        regex=True,
+    ),
 )
 
 
@@ -327,6 +455,72 @@ MUTATIONS: tuple[Mutation, ...] = (
         "so its utterance never launches, sends or saves anything on its own",
         "so its utterance launches as hold-to-talk's does",
     ),
+    Mutation(
+        "p1-correction-anywhere",
+        APPS,
+        "**Correction stays on the device:**",
+        "**Correction runs anywhere:**",
+    ),
+    Mutation(
+        "p1-hosted-correction-for-child",
+        APPS,
+        "never runs for the session, whatever `[voice.correction] contextual_pass` says",
+        "runs for the session when `[voice.correction] contextual_pass` says so",
+    ),
+    Mutation(
+        "p1-process-logs-carry-speech",
+        APPS,
+        "no process writes its audio, a transcript or a correction's text to a log, at any log level",
+        "processes log as usual",
+    ),
+    Mutation(
+        "p1-opt-in-kept-longer",
+        APPS,
+        "at most 7 days after the session, then deleted",
+        "at most 30 days after the session, then deleted",
+    ),
+    Mutation(
+        "p1-transcripts-outlive-the-session",
+        APPS,
+        "| deleted when the session ends |",
+        "| deleted after `retention_days` |",
+    ),
+    Mutation(
+        "p1-threat-row-dropped",
+        APPS,
+        "**P1 (#139a): a child's speech leaves the home, or stays on disk.**",
+        "",
+    ),
+    Mutation(
+        "p1-sentinel-criterion-dropped",
+        APPS,
+        "**P1b, nothing of a child's speech on disk.**",
+        "**P1b.**",
+    ),
+    Mutation(
+        "p1-strategy-4-for-child",
+        TRANSCRIPTION,
+        "strategy 4 does not run, whatever `contextual_pass` says",
+        "strategy 4 runs when `contextual_pass` says so",
+    ),
+    Mutation(
+        "p1-correction-log-written",
+        TRANSCRIPTION,
+        "It is never written for a child-audience session, whatever `log` says",
+        "It is written for a child-audience session when `log` says so",
+    ),
+    Mutation(
+        "p1-collection-keeps-child",
+        TRANSCRIPTION,
+        "It never keeps an utterance of a child-audience session",
+        "It keeps an utterance of a child-audience session too",
+    ),
+    Mutation(
+        "p1-anchor-dropped",
+        TRANSCRIPTION,
+        '<a id="the-correction-log"></a>',
+        "",
+    ),
 )
 
 
@@ -360,7 +554,11 @@ def check(root: Path) -> list[str]:
     """Every violation of the contract in the checkout at `root`."""
     texts, violations = read_specs(root)
     for rule in CONTROLS + RULES:
-        if not holds(rule, texts):
+        # A literal with a backslash is a regular expression that lost its
+        # flag: it would never match, and fail for the wrong reason.
+        if not rule.regex and "\\" in rule.text:
+            violations.append(f"{rule.rule_id}: a literal rule holds a backslash; mark it regex")
+        elif not holds(rule, texts):
             violations.append(f"{rule.rule_id}: {rule.path} lacks the text for: {rule.means}")
     return violations
 
