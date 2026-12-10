@@ -3548,7 +3548,7 @@ loop's decision point and an agentic campaign manager all claim here.
       feedback, a sudo or egress gate, an AREQ's approval, an interactive
       command, a call's verdict, an unreviewed note) is a person's to decide, which no consent covers: a Manager's
       claim on it is refused with `403`. _Approved 2026-12-09 by ZK (Manager claim kinds)._
-      ☐ Proposed (ah-manager-questions q7; amends the 2026-12-09 ruling above; the operator, 2026-12-10: "Yes, when opted in"): async feedback leaves that list. An
+      ☐ Not built. _Approved 2026-12-10 by ZK (q7: Manager auto-answer of async feedback; user default set)._ (ah-manager-questions q7, amending the 2026-12-09 Manager claim kinds ruling; the operator, 2026-12-10: "Yes, when opted in"): async feedback leaves that list. An
       `async_feedback` item's claim needs its session's consent to `feedback`
       (or `all`), since the Manager answering the agent's request is that
       category's act ([Agent-Question-Automation.md → the categories](../Agent-Question-Automation.md));
@@ -6890,7 +6890,7 @@ are updated.
     chip of a task card or list row show the real figure when it is `true` and
     the API-equivalent one when it is `false`
     ([WPAR-AREQ1](../WebUI-PRD.md#wpar-areq1)).
-  - ☐ Proposed (ah-manager-questions q7; amends the 2026-12-09 ruling above; the operator, 2026-12-10: "Yes, when opted in", option (b)): `manager_default_auto_answer`
+  - ☐ Not built. _Approved 2026-12-10 by ZK (q7: Manager auto-answer of async feedback; user default set)._ (ah-manager-questions q7, amending the 2026-12-09 Manager claim kinds ruling; the operator, 2026-12-10: "Yes, when opted in", option (b)): `manager_default_auto_answer`
     (array of auto-answer category strings, the values of
     [Agent-Question-Automation.md § Category values](../Agent-Question-Automation.md#category-values))
     is the user's **default auto-answer set**. When it is unset, the set is
