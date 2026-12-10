@@ -7703,7 +7703,7 @@ an absent hook, which is the
 right shape — a hook that is present everywhere and declines to act on one
 platform is auditable; a hook that is absent from a file is not.
 
-**** The live defect: an unquoted Windows path is invisible to the guard
+**** The live defect: an unquoted Windows path is invisible to the guard — FIXED BY =9964f1ef3a= and =908a3057c4=
 **This is the one thing in M39 that is still open**, and it is half of what it
 was: the =.cmd=/=.exe= SUFFIX blindness has been fixed, the BACKSLASH blindness
 has not. =scripts/check_rust_gates_locked.py:390-395= now carries
@@ -7747,6 +7747,82 @@ must still honour =--locked= so it does not become a nuisance
 backslash-aware is a change to the escape rule those cases sit on top of. That is
 a considered fix with its own before/after, not a one-line widening.
 
+**** The fix: inert escapes stay visible, and a word's role decides what they mean
+=9964f1ef3a= and =908a3057c4= take the considered route the paragraph above
+asked for, not a one-line widening, and its before/after covers the malformed-input cases.
+
+The mechanism. An unquoted backslash before a letter, digit, =.=, =_= or =-= is
+an INERT escape in POSIX: =\x= and =x= are the same word. Those backslashes,
+and only those, are replaced by a private-use mark before =shlex= runs
+(=_mark_inert_escapes=), so they survive lexing. Each token then has two
+readings, and the walker picks one by role (=_command_word=, =_shell_value=):
+- a COMMAND WORD shaped like a Windows path (a drive =C:\=, a =.\= or =..\=
+  prefix, or a basename with one of =_EXECUTABLE_SUFFIXES=) reads the mark as a
+  path separator, so =_program_name= finds =cargo= in =C:\tools\cargo.exe=.
+  The Windows reading is taken only when the POSIX reading names no program
+  the guard acts on, so a word the old lexer already resolved keeps that
+  reading: the change can make calls visible, never invisible;
+- every other token gets the POSIX reading: the mark vanishes, so
+  =cargo bu\ild= still builds, =--loc\ked= is still the pinning flag, and
+  =echo C:\tools\cargo.exe build= stays data.
+Meaningful escapes (=\<newline>=, =\"=, =\'=, =\$=, =\\=, =\ =) and
+quoted text are lexed as before, which is why the malformed-input cases do not
+move. The module header's *HOW COMMANDS ARE RECOGNISED* section documents the
+rule.
+
+Red before the change (=c8c26f326= with only the new tests applied):
+=python3 -m unittest scripts/test_check_rust_gates_locked.py= exits 1,
+=Ran 62 tests=, =FAILED (failures=11, errors=1)=. Every failure is in the two
+new Windows-path cases; the five-row table's first row fails with
+=Lists differ: [(1, 'build')] != []=.
+
+Before/after, driving =cargo_commands()= on the old module (=c8c26f326=) and the
+new one; each cell is =(line, subcommand, argv[0], --locked present)=:
+
+| input | before | after |
+|-------+--------+-------|
+| =bash -lc 'cargo build -p ah-cli= (unbalanced quote) | =(1, build, cargo, False)= | same |
+| =bash -lc 'cargo build --locked -p ah-cli= (fallback honours the flag) | =(1, build, cargo, True)= | same |
+| =bash -lc 'cargo.cmd build -p ah-cli= (shim on an unparseable line) | =(1, build, cargo.cmd, False)= | same |
+| =bash -c \= + newline + ='cargo build -p ah-cli'= | =(2, build, cargo, False)= | same |
+| =bash \= + newline + =-c 'cargo build -p ah-cli'= | =(2, build, cargo, False)= | same |
+| =cargo \= + newline + =build -p ah-cli= | =(1, build, cargo, False)= | same |
+| =edit cargo.toml build now= | none | none |
+| =notcargo.cmd build --workspace= | none | none |
+| =cargo-nextest.cmd build --workspace= | none | none |
+| =C:\tools\cargo.exe build= | none — MISSED | =(1, build, C:\tools\cargo.exe, False)= |
+| ="C:\tools\cargo.exe" build= | =(1, build, C:\tools\cargo.exe, False)= | same |
+| =C:/tools/cargo.exe build= | =(1, build, C:/tools/cargo.exe, False)= | same |
+| =cargo.cmd build= | =(1, build, cargo.cmd, False)= | same |
+| =dev-bin/cargo.cmd build= | =(1, build, dev-bin/cargo.cmd, False)= | same |
+
+Over the tree, the same differential compares =shell_invocations()= for every
+hook entry of =.pre-commit-config.yaml= and every recipe body of the
+=Justfile=: 1169 inputs, 0 differ. =python3 scripts/check_rust_gates_locked.py=
+exits 0 before and after, and the shared walker's other consumer,
+=check_test_recipes_use_runner.py=, passes its 23 tests and its tree check.
+
+The suite is 64 cases, not 54: it had grown to 59 by =c8c26f326=, and this
+milestone adds five — the Windows-path spellings (all five table rows, plus
+=c:\tools\cargo=, =.\cargo.exe=, =..\dev-bin\cargo.cmd=,
+=dev-bin\cargo.cmd=, =\\server\share\cargo.exe=, an assignment prefix, a
+=nix develop -c= wrapper, a double-quoted =bash -c= script and a =&&= chain),
+the end-to-end policy failure and its =--locked= counterpart, the POSIX
+reading everywhere else, the never-fewer rule for a word POSIX already
+resolved (=ca\rgo.exe=, =en\v.exe cargo=, =bas\h.exe -c=, =ju\st.cmd=; red
+against =9964f1ef3a= with =failures=6=, found by this milestone's review), and
+a literal private-use mark in the source, which turns marking off for that
+text so it is read purely as POSIX.
+
+A second differential, over the adversarial inputs, 200k fuzzed strings and the
+1169 real inputs, finds no input on which the new guard sees FEWER cargo calls,
+=just= delegations or runner invocations than =c8c26f326=, and no crash.
+
+Not covered, and unchanged by this milestone (the old guard misses them too):
+a capitalised =Cargo.exe= (the name match is case-sensitive), and a bare
+relative backslash path with no drive, dot prefix or executable suffix
+(=tools\cargo build=), whose POSIX reading the guard keeps.
+
 **** A bound on what any Windows hook result can mean — RE-MEASURED, still a bound
 The mechanism survived the environment change; only the thing being bypassed
 changed. =Justfile:27= is now
@@ -7768,15 +7844,25 @@ configuration assumes.
 *** Deliverables
 - [X] Each of the nine absent hooks has a stated decision — **SUPERSEDED BY =03ecefa92=, NOT SATISFIED BY US.** The decision was taken once for all nine by deleting the file they were absent from. Windows now runs =.pre-commit-config.yaml=, so every row of the table above is present there by construction
 - [X] =verify-rust-gates-locked= specifically is either present in the Windows config or the Windows config carries a comment naming what catches its edits instead — **SUPERSEDED BY =03ecefa92=.** It is present on Windows for the same reason: there is one configuration and Windows runs it
-- [ ] The =shlex= backslash blind spot is either fixed with a before/after over the existing malformed-input cases, or recorded in =scripts/check_rust_gates_locked.py='s header as a known and accepted limit with the five-row table above. **THIS IS THE ONLY LIVE DELIVERABLE IN M39**
+- [X] The =shlex= backslash blind spot is either fixed with a before/after over the existing malformed-input cases, or recorded in =scripts/check_rust_gates_locked.py='s header as a known and accepted limit with the five-row table above. **THIS IS THE ONLY LIVE DELIVERABLE IN M39**. **FIXED BY =9964f1ef3a= and =908a3057c4=**, with the before/after over the malformed-input cases and the five-row table in *The fix: inert escapes stay visible, and a word's role decides what they mean*: only the unquoted =C:\tools\cargo.exe= row changes, and 1169 hook entries and recipe bodies on the tree lex identically
 - [X] The 18 shebang recipes are enumerated — **SUPERSEDED IN PREMISE, RE-MEASURED INSTEAD.** There is no Windows hook configuration whose greens this enumeration would have bounded. The count is 20 at =f91a40db5=, and the bound it expresses is recorded against =repro exec= in *A bound on what any Windows hook result can mean* above. Enumerating the other eighteen would qualify a green that no longer exists
 
 *** Verification
 - [X] =grep -cE '^\s+- id: '= on both configs — **SUPERSEDED BY =03ecefa92=.** There is one config. It has 32 hooks at =f91a40db5=; the second path does not exist
 - [X] =comm -23= over the two sorted =id= lists — **SUPERSEDED BY =03ecefa92=.** There is no second list to compare
 - [X] =prek -c scripts/windows-devenv/pre-commit-config.yaml run --all-files= exits 0 on Windows — **SUPERSEDED BY =03ecefa92=**, which reports the successor command =prek run --all-files= at 27 passed and 0 failed on Windows. That is a Windows measurement in the record, not an inference drawn here
-- [ ] If the lexer is changed: =python3 -m unittest scripts/test_check_rust_gates_locked.py= exits 0, the case count is still at least 54, and a NEW case asserts =C:\tools\cargo.exe build= is now seen. That new case is shown to FAIL against the current lexer before the change, and that failure is recorded
-- [ ] =python3 scripts/check_rust_gates_locked.py= exits 0 on the working tree, captured directly
+- [X] If the lexer is changed: =python3 -m unittest scripts/test_check_rust_gates_locked.py= exits 0, the case count is still at least 54, and a NEW case asserts =C:\tools\cargo.exe build= is now seen. That new case is shown to FAIL against the current lexer before the change, and that failure is recorded
+  status: passing (2026-12-10, =908a3057c4=): exit 0, =Ran 64 tests=. The new case is =test_an_unquoted_windows_path_to_cargo_is_seen=; its failure before the change (=c8c26f326=: =FAILED (failures=11, errors=1)=) is recorded in *The fix: inert escapes stay visible, and a word's role decides what they mean*
+- [X] =python3 scripts/check_rust_gates_locked.py= exits 0 on the working tree, captured directly
+  status: passing (2026-12-10, =908a3057c4=): exit 0, read from =$?= directly, not through a pipe
+
+*** Key Source Files
+- =scripts/check_rust_gates_locked.py= — the lockfile guard; =_mark_inert_escapes=, =_command_word= and =_shell_value= carry the backslash fix, and the module header's *HOW COMMANDS ARE RECOGNISED* documents it
+- =scripts/test_check_rust_gates_locked.py= — the guard's suite; the five M39 cases sit beside the other Windows-shim cases
+- =scripts/check_test_recipes_use_runner.py= — shares the shell walker; unchanged, and re-run because the walker changed
+
+*** Outstanding Tasks
+- None in this milestone's scope. Not run from the cloud session that made =9964f1ef3a= and =908a3057c4=, and left to the landing gates: the pre-commit configuration under =prek= (no dev environment there) and =milestone-lint= (it needs the =ah= binary)
 
 ** M40: =bump-version.sh='s root guard is a workspace check, not an identity check
 :PROPERTIES:
