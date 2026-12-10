@@ -124,6 +124,12 @@ impl PathResolver {
         self.resolve_path(path).is_ok()
     }
 
+    /// The `O_PATH` descriptor of the root directory, once
+    /// [`Self::initialize`] opened it.
+    pub(crate) fn root_fd(&self) -> Option<i32> {
+        self.root_fd
+    }
+
     /// Get the root directory
     pub fn root_dir(&self) -> &Path {
         &self.root_dir

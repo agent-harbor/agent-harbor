@@ -219,7 +219,7 @@ impl Drop for SeccompFilter {
 }
 
 /// The supervisor handler that answers a filesystem syscall the dynamic
-/// filter sends to it.
+/// filter sends to it ([`crate::mediation`] decodes each one).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FsSyscallKind {
     /// Opens a path; the supervisor opens it itself and injects the
@@ -311,7 +311,9 @@ fn notified_syscalls() -> impl Iterator<Item = &'static NotifiedSyscall> {
 
 /// The handler for a syscall the dynamic filter sends to the supervisor, or
 /// `None` for one it does not send there (the supervisor denies such a
-/// syscall if it arrives anyway).
+/// syscall if it arrives anyway). The supervisor decodes the call itself
+/// ([`crate::mediation::decode`]); the tests check the two agree.
+#[cfg(test)]
 pub(crate) fn notified_syscall_kind(syscall: libc::c_long) -> Option<FsSyscallKind> {
     notified_syscalls()
         .find(|(number, _, _)| *number == syscall)
@@ -1055,7 +1057,10 @@ mod tests {
             .iter()
             .filter(|(_, action)| **action == PfcAction::Notify)
             .map(|(number, _)| *number)
-            .filter(|number| notified_syscall_kind(*number).is_none())
+            .filter(|number| {
+                notified_syscall_kind(*number).is_none()
+                    || crate::mediation::decode(*number, &[0; 6]).is_none()
+            })
             .collect();
         assert!(
             unhandled.is_empty(),

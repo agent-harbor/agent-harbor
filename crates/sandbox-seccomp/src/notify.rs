@@ -26,7 +26,7 @@
 
 use crate::Result;
 use crate::error::Error;
-use crate::filter::{FsSyscallKind, notified_syscall_kind};
+use crate::mediation::Mediator;
 use crate::path_resolver::PathResolver;
 use async_trait::async_trait;
 use libseccomp_sys::*;
@@ -63,7 +63,7 @@ use tracing::{debug, info, warn};
 /// the target process.
 ///
 /// See: https://man7.org/linux/man-pages/man2/seccomp_unotify.2.html
-const SECCOMP_IOCTL_NOTIF_ADDFD: libc::c_ulong = 0x40182103;
+pub(crate) const SECCOMP_IOCTL_NOTIF_ADDFD: libc::c_ulong = 0x40182103;
 
 /// Supervisor client for communicating filesystem access decisions
 #[async_trait]
@@ -279,17 +279,6 @@ impl SupervisorClient for LegacyChannelSupervisorClient {
     }
 }
 
-/// Index in `seccomp_data.args` of the pathname a stat- or access-family
-/// syscall names: the `*at` forms (`newfstatat`, `statx`, `faccessat`,
-/// `faccessat2`) take a directory descriptor first, `stat`, `lstat` and
-/// `access` take the pathname first.
-fn stat_or_access_pathname_arg(syscall: i32) -> usize {
-    match libc::c_long::from(syscall) {
-        libc::SYS_newfstatat | libc::SYS_statx | libc::SYS_faccessat | libc::SYS_faccessat2 => 1,
-        _ => 0,
-    }
-}
-
 /// Seccomp notification handler
 pub struct NotificationHandler {
     supervisor: Box<dyn SupervisorClient>,
@@ -489,8 +478,10 @@ impl NotificationHandler {
         self.answer_notification(notify_fd, &req, path_resolver).await
     }
 
-    /// Dispatches a received notification to its handler and sends the
-    /// handler's response.
+    /// Answers a received notification and sends the answer
+    /// ([`crate::mediation`]): every notification gets exactly one answer,
+    /// unless it stopped pending, and a call the supervisor cannot read,
+    /// resolve or allow fails with an errno instead of waiting.
     async fn answer_notification(
         &self,
         notify_fd: RawFd,
@@ -501,493 +492,13 @@ impl NotificationHandler {
             "Received seccomp notification: syscall={}, pid={}",
             req.data.nr, req.pid
         );
-
-        // Process the notification based on syscall type. The filter's own
-        // table (`crate::filter`) names the handler of every syscall it sends
-        // here, so the filter and this dispatch cannot disagree on which
-        // handler answers a syscall. Each handler still decides by itself
-        // which argument holds the pathname (`stat_or_access_pathname_arg`
-        // for the stat and access handlers).
-        // `handle_open_request` returns `Option<seccomp_notif_resp>`:
-        //   - `Some(resp)`: We need to send the response
-        //   - `None`: Response was already sent via ADDFD with FLAG_SEND
-        //
-        // Other handlers always return `Some(resp)` wrapped in `Ok(Some(...))`.
-        let maybe_response: Option<seccomp_notif_resp> =
-            match notified_syscall_kind(libc::c_long::from(req.data.nr)) {
-                Some(FsSyscallKind::Open) => {
-                    self.handle_open_request(notify_fd, req, path_resolver).await?
-                }
-                Some(FsSyscallKind::Stat) => {
-                    Some(self.handle_stat_request(req, path_resolver).await?)
-                }
-                Some(FsSyscallKind::Access) => {
-                    Some(self.handle_access_request(req, path_resolver).await?)
-                }
-                Some(FsSyscallKind::Exec) => {
-                    Some(self.handle_exec_request(req, path_resolver).await?)
-                }
-                None => {
-                    // Unknown syscall - deny
-                    warn!("Unknown syscall in notification: {}", req.data.nr);
-                    Some(seccomp_notif_resp {
-                        id: req.id,
-                        val: -libc::EACCES as i64,
-                        error: -libc::EACCES,
-                        flags: 0,
-                    })
-                }
-            };
-
-        // Send the response if we have one.
-        // If `maybe_response` is `None`, the notification was already completed
-        // by `inject_fd_for_path` using ADDFD with SECCOMP_ADDFD_FLAG_SEND.
-        if let Some(mut response) = maybe_response {
-            let ret = unsafe { seccomp_notify_respond(notify_fd, &mut response) };
-            if ret != 0 {
-                return Err(Error::Notification(format!(
-                    "Failed to send seccomp response: {}",
-                    ret
-                )));
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Handle open/openat syscalls.
-    ///
-    /// This function intercepts `open()` and `openat()` syscalls, resolves the requested
-    /// path securely, asks the supervisor for permission, and if approved, opens the file
-    /// and injects the resulting file descriptor into the target process using ADDFD.
-    ///
-    /// ## Return Value
-    ///
-    /// Returns `Ok(Some(response))` when the caller should send the response via
-    /// `seccomp_notify_respond`. Returns `Ok(None)` when the notification was already
-    /// completed via ADDFD with `SECCOMP_ADDFD_FLAG_SEND` (which atomically injects
-    /// the fd and completes the notification).
-    ///
-    /// ## Syscall argument layouts
-    ///
-    /// - `open(pathname, flags, mode)`:
-    ///   - arg0: pathname pointer
-    ///   - arg1: flags (O_RDONLY, O_WRONLY, etc.)
-    ///   - arg2: mode (only used with O_CREAT)
-    ///
-    /// - `openat(dirfd, pathname, flags, mode)`:
-    ///   - arg0: dirfd (or AT_FDCWD)
-    ///   - arg1: pathname pointer
-    ///   - arg2: flags
-    ///   - arg3: mode
-    ///
-    /// ## TOCTOU Safety
-    ///
-    /// When using `SECCOMP_ADDFD_FLAG_SEND`, the fd injection and notification response
-    /// happen atomically. This prevents TOCTOU attacks where the target process could
-    /// manipulate the path between the supervisor's permission check and the actual open.
-    /// The supervisor is the one opening the file, not the sandboxed process.
-    ///
-    /// ## Remaining TOCTOU considerations
-    ///
-    /// - The path is read from the target's memory space, which could theoretically be
-    ///   modified by another thread. However, seccomp notify provides the notification ID
-    ///   which can be used with `SECCOMP_IOCTL_NOTIF_ID_VALID` to detect if the target
-    ///   has exited or been signaled, invalidating the notification.
-    /// - Symlink races are prevented by the path resolver using `openat2()` with
-    ///   `RESOLVE_NO_MAGICLINKS` and `RESOLVE_NO_SYMLINKS` flags.
-    async fn handle_open_request(
-        &self,
-        notify_fd: RawFd,
-        req: &seccomp_notif,
-        path_resolver: &PathResolver,
-    ) -> Result<Option<seccomp_notif_resp>> {
-        // Extract path and flags from syscall arguments based on syscall type
-        let (pathname_ptr, open_flags, _mode) = if req.data.nr == libc::SYS_openat as i32 {
-            // openat(dirfd, pathname, flags, mode)
-            (
-                req.data.args[1] as *const libc::c_char,
-                req.data.args[2] as i32,
-                req.data.args[3] as u32,
-            )
-        } else {
-            // open(pathname, flags, mode)
-            (
-                req.data.args[0] as *const libc::c_char,
-                req.data.args[1] as i32,
-                req.data.args[2] as u32,
-            )
+        let mediator = Mediator {
+            supervisor: self.supervisor.as_ref(),
+            resolver: path_resolver,
         };
-
-        // SAFETY: We're reading from the target process's memory. The path pointer
-        // comes from the seccomp notification which snapshots the syscall arguments.
-        // We should validate the notification ID is still valid before trusting this.
-        let pathname = unsafe { std::ffi::CStr::from_ptr(pathname_ptr) }
-            .to_str()
-            .map_err(|_| Error::Notification("Invalid pathname in open syscall".into()))?;
-
-        // Resolve the path securely using openat2 with path traversal protections
-        let resolved_path = path_resolver.resolve_path(std::path::Path::new(pathname))?;
-
-        // Determine the operation type based on flags
-        let operation = if open_flags & libc::O_WRONLY != 0 || open_flags & libc::O_RDWR != 0 {
-            "write"
-        } else {
-            "read"
-        };
-
-        // Create filesystem request for the supervisor
-        let fs_request = FilesystemRequest {
-            path: resolved_path.to_string_lossy().to_string(),
-            operation: operation.to_string(),
-            pid: req.pid,
-        };
-
-        // Ask supervisor for permission
-        let response = self.supervisor.request_access(fs_request).await?;
-
-        // Send audit entry
-        let audit_entry = AuditEntry {
-            timestamp: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs(),
-            event: "fs_access".to_string(),
-            details: serde_json::json!({
-                "path": pathname,
-                "resolved_path": resolved_path.to_string_lossy(),
-                "operation": "open",
-                "flags": open_flags,
-                "pid": req.pid,
-                "allowed": response.allow
-            }),
-        };
-        let _ = self.supervisor.send_audit(audit_entry).await;
-
-        if response.allow {
-            // Access approved - perform ADDFD injection
-            // We use SECCOMP_ADDFD_FLAG_SEND to atomically inject the fd and respond
-            // to the notification, preventing TOCTOU attacks.
-            match self.inject_fd_for_path(notify_fd, req.id, &resolved_path, open_flags).await {
-                Ok(injected_fd) => {
-                    debug!(
-                        "Successfully injected fd {} for path {:?} into pid {}",
-                        injected_fd, resolved_path, req.pid
-                    );
-                    // When using SECCOMP_ADDFD_FLAG_SEND, the ioctl already responds
-                    // to the notification atomically. Returning None tells the caller
-                    // not to call seccomp_notify_respond (which would fail anyway since
-                    // the notification is already complete).
-                    Ok(None)
-                }
-                Err(e) => {
-                    warn!(
-                        "Failed to inject fd for path {:?}: {}, returning EACCES",
-                        resolved_path, e
-                    );
-                    // If injection fails, we need to send a deny response manually.
-                    // Note: If the injection failed because ADDFD partially succeeded
-                    // (e.g., ENOENT because the notification became invalid), attempting
-                    // to send a response here may also fail, but that's acceptable.
-                    Ok(Some(seccomp_notif_resp {
-                        id: req.id,
-                        val: -libc::EACCES as i64,
-                        error: -libc::EACCES,
-                        flags: 0,
-                    }))
-                }
-            }
-        } else {
-            // Deny access - return response for caller to send
-            Ok(Some(seccomp_notif_resp {
-                id: req.id,
-                val: -libc::EACCES as i64,
-                error: -libc::EACCES,
-                flags: 0,
-            }))
-        }
-    }
-
-    /// Handle stat syscalls
-    async fn handle_stat_request(
-        &self,
-        req: &seccomp_notif,
-        path_resolver: &PathResolver,
-    ) -> Result<seccomp_notif_resp> {
-        // For stat operations, we allow them to proceed but log them
-        let ptr = req.data.args[stat_or_access_pathname_arg(req.data.nr)] as *const libc::c_char;
-        let pathname = unsafe { std::ffi::CStr::from_ptr(ptr) }
-            .to_str()
-            .map_err(|_| Error::Notification("Invalid pathname in stat syscall".into()))?;
-
-        let _resolved_path = path_resolver.resolve_path(std::path::Path::new(pathname))?;
-
-        // For now, allow stat operations but audit them
-        let audit_entry = AuditEntry {
-            timestamp: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs(),
-            event: "fs_access".to_string(),
-            details: serde_json::json!({
-                "path": pathname,
-                "operation": "stat",
-                "pid": req.pid,
-                "allowed": true
-            }),
-        };
-        let _ = self.supervisor.send_audit(audit_entry).await;
-
-        Ok(seccomp_notif_resp {
-            id: req.id,
-            val: 0, // Allow
-            error: 0,
-            flags: 0,
-        })
-    }
-
-    /// Handle access syscalls
-    async fn handle_access_request(
-        &self,
-        req: &seccomp_notif,
-        path_resolver: &PathResolver,
-    ) -> Result<seccomp_notif_resp> {
-        // Similar to stat, allow access operations but audit them
-        let ptr = req.data.args[stat_or_access_pathname_arg(req.data.nr)] as *const libc::c_char;
-        let pathname = unsafe { std::ffi::CStr::from_ptr(ptr) }
-            .to_str()
-            .map_err(|_| Error::Notification("Invalid pathname in access syscall".into()))?;
-
-        let _resolved_path = path_resolver.resolve_path(std::path::Path::new(pathname))?;
-
-        let audit_entry = AuditEntry {
-            timestamp: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs(),
-            event: "fs_access".to_string(),
-            details: serde_json::json!({
-                "path": pathname,
-                "operation": "access",
-                "pid": req.pid,
-                "allowed": true
-            }),
-        };
-        let _ = self.supervisor.send_audit(audit_entry).await;
-
-        Ok(seccomp_notif_resp {
-            id: req.id,
-            val: 0, // Allow
-            error: 0,
-            flags: 0,
-        })
-    }
-
-    /// Handle exec syscalls
-    async fn handle_exec_request(
-        &self,
-        req: &seccomp_notif,
-        path_resolver: &PathResolver,
-    ) -> Result<seccomp_notif_resp> {
-        // Extract executable path
-        let pathname = unsafe { std::ffi::CStr::from_ptr(req.data.args[0] as *const libc::c_char) }
-            .to_str()
-            .map_err(|_| Error::Notification("Invalid pathname in exec syscall".into()))?;
-
-        let resolved_path = path_resolver.resolve_path(std::path::Path::new(pathname))?;
-
-        // Create filesystem request for execution
-        let fs_request = FilesystemRequest {
-            path: resolved_path.to_string_lossy().to_string(),
-            operation: "execute".to_string(),
-            pid: req.pid,
-        };
-
-        let response = self.supervisor.request_access(fs_request).await?;
-
-        let audit_entry = AuditEntry {
-            timestamp: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs(),
-            event: "fs_access".to_string(),
-            details: serde_json::json!({
-                "path": pathname,
-                "operation": "execute",
-                "pid": req.pid,
-                "allowed": response.allow
-            }),
-        };
-        let _ = self.supervisor.send_audit(audit_entry).await;
-
-        if response.allow {
-            // For exec, we allow the syscall to proceed normally
-            Ok(seccomp_notif_resp {
-                id: req.id,
-                val: 0,
-                error: 0,
-                flags: 0,
-            })
-        } else {
-            Ok(seccomp_notif_resp {
-                id: req.id,
-                val: -libc::EACCES as i64,
-                error: -libc::EACCES,
-                flags: 0,
-            })
-        }
-    }
-
-    /// Inject a file descriptor for the given path into the target process.
-    ///
-    /// This function implements the ADDFD injection mechanism:
-    /// 1. Opens the file in the supervisor process with the requested flags
-    /// 2. Uses `SECCOMP_IOCTL_NOTIF_ADDFD` with `SECCOMP_ADDFD_FLAG_SEND` to atomically:
-    ///    - Install the fd into the target process's fd table
-    ///    - Complete the seccomp notification with the new fd as the return value
-    ///
-    /// ## Arguments
-    ///
-    /// - `notify_fd`: The seccomp listener the notification came from
-    /// - `notif_id`: The seccomp notification ID from the intercepted syscall
-    /// - `path`: The resolved filesystem path to open
-    /// - `open_flags`: The open flags from the original syscall (O_RDONLY, O_WRONLY, etc.)
-    ///
-    /// ## Returns
-    ///
-    /// On success, returns the fd number that was injected into the target process.
-    /// This is the value that the target's `open()` syscall will return.
-    ///
-    /// ## Errors
-    ///
-    /// - `Error::FdInjection`: If opening the file or the ADDFD ioctl fails
-    /// - `Error::NotificationIdInvalid`: If the target process has exited or been signaled
-    ///
-    /// ## TOCTOU Safety
-    ///
-    /// By using `SECCOMP_ADDFD_FLAG_SEND`, the fd injection and notification completion
-    /// happen atomically. The supervisor opens the file (not the target), so the target
-    /// cannot manipulate the path after approval.
-    ///
-    /// ## Linux Version Requirements
-    ///
-    /// - `SECCOMP_IOCTL_NOTIF_ADDFD`: Linux 5.9+
-    /// - `SECCOMP_ADDFD_FLAG_SEND`: Linux 5.9+
-    async fn inject_fd_for_path(
-        &self,
-        notify_fd: RawFd,
-        notif_id: u64,
-        path: &std::path::Path,
-        open_flags: i32,
-    ) -> Result<i32> {
-        // First, verify the notification is still valid. This helps detect if the
-        // target process has exited or been signaled (e.g., by another thread calling exit()).
-        // See: https://man7.org/linux/man-pages/man2/seccomp_unotify.2.html
-        let id_valid_result = unsafe { seccomp_notify_id_valid(notify_fd, notif_id) };
-        if id_valid_result != 0 {
-            return Err(Error::NotificationIdInvalid);
-        }
-
-        // Sanitize the open flags for safety:
-        // - Remove O_CREAT, O_EXCL, O_TRUNC which could create/modify files unexpectedly
-        // - Keep access mode (O_RDONLY, O_WRONLY, O_RDWR)
-        // - Keep useful flags like O_NONBLOCK, O_SYNC, O_NOFOLLOW, etc.
-        //
-        // Note: We're being conservative here. A production implementation might
-        // want to be more permissive based on the supervisor's policy.
-        let sanitized_flags = open_flags
-            & (libc::O_ACCMODE    // O_RDONLY | O_WRONLY | O_RDWR
-             | libc::O_APPEND
-             | libc::O_NONBLOCK
-             | libc::O_SYNC
-             | libc::O_DSYNC
-             | libc::O_RSYNC
-             | libc::O_NOATIME
-             | libc::O_LARGEFILE
-             | libc::O_CLOEXEC
-             | libc::O_NOCTTY
-             | libc::O_NOFOLLOW
-             | libc::O_DIRECTORY);
-
-        // Open the file in the supervisor process
-        let path_cstr =
-            std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| {
-                Error::FdInjection(format!("Invalid path (contains null byte): {:?}", path))
-            })?;
-
-        // SAFETY: We're calling libc::open with a valid CString path.
-        // The path has been resolved by the path_resolver which validates it.
-        let supervisor_fd = unsafe { libc::open(path_cstr.as_ptr(), sanitized_flags) };
-        if supervisor_fd < 0 {
-            let errno = std::io::Error::last_os_error();
-            return Err(Error::FdInjection(format!(
-                "Failed to open {:?} with flags {}: {}",
-                path, sanitized_flags, errno
-            )));
-        }
-
-        // Create the ADDFD request structure
-        // Using SECCOMP_ADDFD_FLAG_SEND to atomically inject the fd AND complete the notification
-        //
-        // From linux/seccomp.h:
-        //   SECCOMP_ADDFD_FLAG_SETFD: Use newfd as the exact fd number in the target
-        //   SECCOMP_ADDFD_FLAG_SEND:  Atomically add the fd and complete the notification
-        //
-        // We use FLAG_SEND to prevent TOCTOU between injection and notification completion.
-        // We don't use FLAG_SETFD so the kernel picks the lowest available fd number.
-        let addfd_req = seccomp_notif_addfd {
-            id: notif_id,
-            flags: SECCOMP_ADDFD_FLAG_SEND,
-            srcfd: supervisor_fd as u32,
-            newfd: 0,       // Ignored when FLAG_SETFD is not set
-            newfd_flags: 0, // Could use O_CLOEXEC here if desired
-        };
-
-        // Perform the ADDFD ioctl
-        // On success, returns the fd number in the target process (>= 0)
-        // On failure, returns -1 and sets errno
-        //
-        // SAFETY: We're calling ioctl with a valid fd and properly initialized structure.
-        // The structure is repr(C) and matches the kernel's expected layout.
-        // Note: We cast the ioctl constant to `_` because:
-        // - glibc ioctl expects `unsigned long` (c_ulong)
-        // - musl ioctl expects `int` (c_int)
-        let result = unsafe {
-            libc::ioctl(
-                notify_fd,
-                SECCOMP_IOCTL_NOTIF_ADDFD as _,
-                &addfd_req as *const _,
-            )
-        };
-
-        // Close our copy of the fd - it's now been transferred to the target
-        // SAFETY: supervisor_fd is a valid fd we opened above
-        unsafe { libc::close(supervisor_fd) };
-
-        if result < 0 {
-            let errno = std::io::Error::last_os_error();
-            // Check for common error cases
-            if errno.raw_os_error() == Some(libc::ENOENT) {
-                // The notification ID is no longer valid (target exited/signaled)
-                return Err(Error::NotificationIdInvalid);
-            }
-            return Err(Error::FdInjection(format!(
-                "ADDFD ioctl failed for {:?}: {} (errno={})",
-                path,
-                errno,
-                errno.raw_os_error().unwrap_or(-1)
-            )));
-        }
-
-        // The ioctl returns the fd number that was assigned in the target process
-        let target_fd = result as i32;
-
-        info!(
-            "Injected fd {} for path {:?} (supervisor fd was {})",
-            target_fd, path, supervisor_fd
-        );
-
-        Ok(target_fd)
+        let reply = mediator.answer(notify_fd, req).await;
+        debug!("Answering notification {}: {:?}", req.id, reply);
+        reply.send(notify_fd, req.id)
     }
 }
 
@@ -1002,6 +513,7 @@ impl Drop for NotificationHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::filter::notified_syscall_kind;
     use sandbox_proto::supervisor::SupervisorChannel;
     use std::sync::Arc;
     use tokio::sync::Mutex as TokioMutex;
@@ -1766,11 +1278,6 @@ mod tests {
         );
     }
 
-    /// A syscall number as `seccomp_data.nr` carries it.
-    fn notified_nr(syscall: libc::c_long) -> i32 {
-        i32::try_from(syscall).expect("syscall numbers fit an int")
-    }
-
     /// `statx` and `faccessat2` go to the handlers of their older forms,
     /// `newfstatat` and `faccessat`. `openat2` never reaches the supervisor
     /// (the filter fails it with `ENOSYS`); one that arrived anyway would be
@@ -1795,34 +1302,6 @@ mod tests {
             notified_syscall_kind(libc::SYS_openat2),
             None,
             "openat2 is answered by the filter, never by a handler"
-        );
-    }
-
-    /// The stat and access handlers read the pathname of `statx` and
-    /// `faccessat2` after the directory descriptor, as they do for
-    /// `newfstatat` and `faccessat`.
-    #[test]
-    fn dynamic_filter_reads_statx_and_faccessat2_pathnames_after_the_dirfd() {
-        for (newer, older) in [
-            (libc::SYS_statx, libc::SYS_newfstatat),
-            (libc::SYS_faccessat2, libc::SYS_faccessat),
-        ] {
-            assert_eq!(
-                stat_or_access_pathname_arg(notified_nr(older)),
-                1,
-                "control: syscall {older} names its path in args[1]"
-            );
-            assert_eq!(
-                stat_or_access_pathname_arg(notified_nr(newer)),
-                1,
-                "syscall {newer} names its path in args[1], after the dirfd"
-            );
-        }
-        #[cfg(target_arch = "x86_64")]
-        assert_eq!(
-            stat_or_access_pathname_arg(notified_nr(libc::SYS_stat)),
-            0,
-            "control: stat names its path in args[0]"
         );
     }
 }

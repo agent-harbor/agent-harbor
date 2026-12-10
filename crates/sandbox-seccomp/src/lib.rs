@@ -8,8 +8,10 @@
 pub mod deny_risky_filter;
 pub mod error;
 pub mod filter;
+mod mediation;
 pub mod notify;
 pub mod path_resolver;
+mod target;
 
 pub use deny_risky_filter::{DenyRiskySeccompProgram, build_deny_risky_seccomp_program};
 pub use filter::{FilterBuilder, SeccompFilter};
