@@ -166,7 +166,8 @@ Each sandbox runs under its own limits (a cgroup on Linux, a Job Object on Windo
 | Private `/tmp`  | `--tmpfs-size`  | half of the memory ceiling           |
 
 The defaults are measured on the host the sandbox runs on, so a build that fits on your
-machine is not slowed down by an arbitrary cap. A process that exceeds the memory ceiling
+machine is not slowed down by an arbitrary cap. `--tmpfs-size` applies to `ah sandbox`;
+an agent launch keeps a fixed-size private `/tmp` and refuses the setting. A process that exceeds the memory ceiling
 is killed inside the sandbox; your desktop and editor are not.
 
 ## Privileged commands
