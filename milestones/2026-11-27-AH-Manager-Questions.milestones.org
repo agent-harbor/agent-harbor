@@ -3,9 +3,9 @@
 * Document
   :PROPERTIES:
   :manager: @voice-mgr
-  :next_steps: MQ0: the spec text is approved by the operator (questions 2 and 3, 2026-11-27) and pushed on the ah-manager-questions branch; it lands after fm-mgr's and ux-home's reviews
-  :last_updated: 2026-11-27
-  :current_milestone: MQ0
+  :next_steps: MQ3's remaining deliverables, test-first: async feedback requests as inbox items (fm-mgr handed both halves back on 2026-12-10), the session-less item and its page (q6), and the Manager's feedback consent gate once the operator approves the q7 wording. The draft step, the reframe and pass-on actions, the disposition record and the Layer 4 cases are manager-act's. When manager-act's FM-AREQ55 rewrite lands, Agent-Feedback.md's server-stamped `reframes` passage is aligned to it.
+  :last_updated: 2026-12-10
+  :current_milestone: MQ3
   :executive_summary: When a session the Manager manages asks the operator a question, the Manager answers it from the specs, reframes it to only the specs' gaps (with options, implications, linked specs and research citations), or passes it on as the agent's own, as the session's answering modes allow; the WebUI shows the question's form first, pairs the Manager with the asking agent in the top bar, and renders interconnected options as a tree or matrix.
   :END:
 
@@ -49,15 +49,15 @@
 
 ** MQ0: The operator approves the specs
    :PROPERTIES:
-   :status: in_progress
+   :status: done
    :depends_on:
    :complexity: small
    :END:
 
 *** Deliverables
-    - [ ] Question 2's text and Q7-Q13 answered by the operator.
-    - [ ] fm-mgr reviews the Manager, inbox and answering-mode text before it lands.
-    - [ ] ux-home@agent-upgrades reviews TDP-AREQ26 and the related-options rendering.
+    - [x] Question 2's text and Q7-Q13 answered by the operator.
+    - [x] fm-mgr reviews the Manager, inbox and answering-mode text before it lands.
+    - [x] ux-home@agent-upgrades reviews TDP-AREQ26 and the related-options rendering.
 
 *** Verification
     - The operator's approval is recorded by name in each spec's status line;
@@ -65,15 +65,17 @@
 
 ** MQ1: Spec links open unchanged files
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: MQ0
    :complexity: small
    :END:
 
 *** Deliverables
-    - [ ] issues/2026-11-05-session-file-content-refuses-unchanged-files.org fixed:
+    - [x] issues/2026-11-05-session-file-content-refuses-unchanged-files.org fixed:
           the session file routes serve any file of the session's workspace,
           contained, read-only.
+
+    Landed in =8c653b7e54=.
 
 *** Verification
     - A REST test that an unchanged file's content is served and a path out of
@@ -81,35 +83,51 @@
 
 ** MQ2: FM-AREQ55 and the reframed question in the Manager specs
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: MQ0
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Manager-Agent.md, Manager-Agent-Invocations.md and
+    - [x] Manager-Agent.md, Manager-Agent-Invocations.md and
           Agent-Question-Automation.md text, after fm-mgr's review, rebased on
           manager-act's and mgr-substrate's latest.
     - [ ] The ownership rewrite of § An evaluation that asks the operator, and
           the disposition record on the item.
+
+    The spec text landed in =fc2b7763d7=. The ownership rewrite is in that text;
+    the disposition record, the reframe and pass-on actions and the scheduler's
+    draft step went to manager-act (fm-mgr, 2026-12-01), which builds them with
+    the operator's 2026-12-01 simplification of FM-AREQ55.
 
 *** Verification
     - =just lint-specs= on the changed specs; fm-mgr's review.
 
 ** MQ3: Async feedback requests are inbox items
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: MQ0
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Inbox-Prioritization.md § How the server serves it, after
+    - [x] Inbox-Prioritization.md § How the server serves it, after
           mgr-substrate's FM25 S1/S1b edits.
-    - [ ] Feedback create requires =sessionId=: the server, both SDK wrappers,
+    - [x] Feedback create requires =sessionId=: the server, both SDK wrappers,
           their callers and tests.
     - [ ] =crates/ah-rest-server/src/inbox.rs= collects them; the evaluation
           scheduler takes the kind; =ah inbox= lists them; tests on a real server.
+    - [ ] A request that names no session is a =feedback:<requestId>= item, and
+          its task's page opens with no session (Agent-Feedback.md § Create the
+          request; Inbox-Prioritization.md § How the server serves it; TDP-AREQ22).
+    - [ ] The Manager may claim and answer an async feedback item its session
+          consented to with =feedback= (REST-Service/API.md § A Manager session's
+          own claim; Manager-Agent.md § The evaluation scheduler), once q7 is approved.
+
+    The spec text landed in =fc2b7763d7=; the =sessionId= requirement in
+    =62a197ba0b=; the approved q6 text in =1d9605aa21=. Collecting async
+    requests into the inbox went to mgr-substrate (fm-mgr, 2026-12-01, Q11)
+    and came back with the session-less items (fm-mgr, 2026-12-10).
 
 *** Verification
     - A REST test that a pending feedback request is an =async_feedback= item
@@ -118,17 +136,20 @@
 
 ** MQ4: The Manager prompts
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: MQ2
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] ah-lib: the shared prefix, Answer-Implementer-Question.md and
+    - [x] ah-lib: the shared prefix, Answer-Implementer-Question.md and
           Draft-Answer.md (reframing is an outcome of both).
-    - [ ] =crates/ah-manager-agent/src/decision=: the DraftAnswer situation and
+    - [x] =crates/ah-manager-agent/src/decision=: the DraftAnswer situation and
           its placeholders; the Layer 4
           Manager-reply scenarios gain one case per disposition (LLM mocked only).
+
+    Landed in =8ee01642a4=. The Layer 4 cases for the reframed and passed-on
+    questions go to whoever lands the last of manager-act's actions (fm-mgr).
 
 *** Verification
     - The prompt assembly tests (no unfilled placeholder, a stable cache prefix)
@@ -136,18 +157,20 @@
 
 ** MQ4b: The Draft answer's session status and the operator's recent answers
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: MQ4
    :complexity: small
    :END:
 
 *** Deliverables
-    - [ ] Two =DecisionContext= fields in =crates/ah-manager-agent=: the asking
+    - [x] Two =DecisionContext= fields in =crates/ah-manager-agent=: the asking
           session's =ah session status=, and the operator's recent answers to
           that session from the feedback store, each read from its real source.
-    - [ ] Their lines in =ah-lib/agents/manager/Draft-Answer.md=
+    - [x] Their lines in =ah-lib/agents/manager/Draft-Answer.md=
           (Manager-Agent-Invocations.md § Draft answer lists both), and the
           unfilled-placeholder guard covering them.
+
+    Landed in =ac51369e08=, with fm-mgr's review.
 
 *** Verification
     - Prompt-assembly tests: every placeholder filled, the cache prefix stable;
@@ -155,7 +178,7 @@
 
 ** MQ5: Related options in feedback requests
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: MQ0
    :complexity: large
    :END:
@@ -166,23 +189,27 @@
     - [x] The WebUI rendering (tree, matrix, disabled with the reason), its stories
           and component tests; the CLI's numbered form.
 
+    Landed in =3ddfc7e752=, with ux-home's review and the operator's q4.
+
 *** Verification
     - Server tests of the impossible-option refusal and the response check;
       component tests and stories of a tree and a matrix; a CLI test.
 
 ** MQ6: The WebUI: the form first, the Manager beside the asker
    :PROPERTIES:
-   :status: in_progress
+   :status: done
    :depends_on: MQ2, MQ3
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] TDP-AREQ26 in WebUI-Task-Details-Page.md and the live-agents pill
+    - [x] TDP-AREQ26 in WebUI-Task-Details-Page.md and the live-agents pill
           amendment in WebUI-PRD.md, after ux-home's review.
-    - [ ] Next lands on the expanded form; the paired glyphs switch the
+    - [x] Next lands on the expanded form; the paired glyphs switch the
           transcript; async items show no session transcript; stories and
           component tests.
+
+    Landed in =0b63538687=, with ux-home's review.
 
 *** Verification
     - Component tests that Next opens the form with focus in it and that the
@@ -190,7 +217,7 @@
 
 ** MQ6b: One terminal and LLM model per session on the task page
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: MQ6
    :complexity: medium
    :END:
@@ -200,6 +227,8 @@
           session, not only for the focused one, so the column can show the
           Manager's TUI and LLM views while the asker's viewer is in the
           reframed question (TDP-AREQ26), in place of "Open the Manager".
+
+    Landed in =526fa9c19a=, with ux-home's review and the operator's q5.
 
 *** Verification
     - Component tests that the column's Manager TUI and LLM views show the
