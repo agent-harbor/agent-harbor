@@ -7,7 +7,7 @@
   :observed_in: agent-harbor =halt-leaves= @ =d0f726c976= (Session-Analytics M7 D6)
   :area: =crates/ah-rest-api-contract/src/types.rs= (the =timestamp= field docs of the SessionEvent payload structs), =ah session-file inspect-ahr --prevented-halts= (=crates/ah-cli/src/session_file_cmd.rs=)
   :owner: [[file:../specs/Session-Events.md][Session-Events.md]]
-  :related: [[file:2026-10-12-analytics-treats-millisecond-events-as-seconds.org][Analytics treats millisecond lifecycle intervals as seconds]]
+  :related: Analytics treats millisecond lifecycle intervals as seconds (issue of 2026-10-12, fixed by =fix(ah-analytics): normalise event units, idle budget pauses, union waits=)
   :severity: low (a reader cannot tell how to render the field; the related issue shows the units really are mixed)
   :END:
 

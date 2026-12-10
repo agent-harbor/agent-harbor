@@ -98,8 +98,9 @@
     and warnings. Ties keep store order.
 
   Add a sort test with each variant among millisecond statuses. Related but
-  separate: =issues/2026-10-12-analytics-treats-millisecond-events-as-seconds.org=
-  (analytics reads millisecond intervals as seconds).
+  separate: the issue of 2026-10-12, analytics reads millisecond intervals as
+  seconds (fixed by =fix(ah-analytics): normalise event units, idle budget
+  pauses, union waits=).
 
 * Related
 
