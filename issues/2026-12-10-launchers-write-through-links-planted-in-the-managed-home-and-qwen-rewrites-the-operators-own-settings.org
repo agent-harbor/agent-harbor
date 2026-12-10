@@ -109,6 +109,13 @@
     helper (a link refuses the launch, and the file is made =0600=, since a
     server definition can carry header and environment values); in the
     caller's own home as before (see "Open").
+  - *Prompt files (Claude Code, Gemini CLI, Codex).* The file a launch feeds
+    the agent on standard input, =~/.<agent>/agent-harbor-prompts/<uuid>.prompt=,
+    is written by =prompt_stdin::write_prompt_file=, which replaces the three
+    launchers' identical writers: in a managed home through the helper's
+    =write_if_absent=, so a link on the way refuses the launch instead of
+    carrying the prompt into the directory it names; in the caller's own
+    home as before.
   - *Behaviour changes.* New directories are =0700= and new files =0600=
     (before: the umask). A link planted in a managed home fails the launch
     (before: the write went through it). A host-home launch no longer
@@ -150,6 +157,9 @@
   | red, MCP config         | 9ee3f40b6d (84784f626d + tests)         | both fail: the file behind the link was rewritten             |
   | mutation F              | the plain write at both call sites      | both fail as on the base                                      |
   | green, MCP config       | 39d64ffbe1 (9ee5188a1b + this fix)      | =claude::=, =copilot::=, =mcp_config::=: 142 passed           |
+  | red, prompt file        | 6e004c2d30 (91f9e53ae1 + tests)         | all three fail: the file was created behind the link          |
+  | mutation G              | =create_dir_all= at all three sites     | all three fail as on the base                                 |
+  | green, prompt file      | 25165d29d0 (9921b321be + this fix)      | the four modules' tests: 284 passed                           |
 
   The two failures of green 4 are older Copilot tests
   (=placeholder_after_agent_launch_config_preserves_both_copilot_credential_roles=,
@@ -189,6 +199,12 @@
   two new tests, and mutation F passes =managed_home = false= at both call
   sites, which is the plain write again.
 
+  The "prompt file" rows (Claude Code, Gemini CLI, Codex) came after those:
+  the red tree is =agents= 91f9e53ae1 with only the three new tests,
+  mutation G passes =managed_home = false= at the three launch call sites,
+  which is the plain =create_dir_all= again, and the green run covers the
+  =claude::=, =gemini::=, =codex::= and =prompt_stdin::= tests.
+
   The tests, in the module of the code they cover:
   - =qwen.rs=: =qwen_refuses_a_link_planted_at_the_qwen_dir_of_a_managed_home=,
     =qwen_refuses_a_link_planted_at_the_settings_file_of_a_managed_home=,
@@ -204,8 +220,10 @@
     =goose_launch_in_the_callers_own_home_copies_nothing_into_it=,
     =copilot_never_writes_through_a_config_json_link_in_a_managed_home=,
     =codex_custom_api_launch_never_removes_the_operators_exported_login=, and
-    =claude_never_writes_mcp_config_through_a_link_planted_in_a_managed_home=
-    and =copilot_never_writes_mcp_config_through_a_link_planted_in_a_managed_home=.
+    =claude_never_writes_mcp_config_through_a_link_planted_in_a_managed_home=,
+    =copilot_never_writes_mcp_config_through_a_link_planted_in_a_managed_home=
+    and the three =<agent>_never_writes_a_prompt_file_through_a_link_planted_in_a_managed_home=
+    tests (=claude.rs=, =gemini.rs=, =codex.rs=).
 
 * Sweep: every launcher in =crates/ah-agents=
 
@@ -216,8 +234,8 @@
   | Launcher          | At the base      | Now                                                                                                                                                                                                                                 |
   |-------------------+------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
   | Qwen Code         | link, host       | fixed                                                                                                                                                                                                                               |
-  | Claude Code       | link, host       | fixed: session home directories, hook settings, =.claude.json=, skills, =mcp-config.json= in a managed home; open: =mcp-config.json= on a host-home launch, the prompt directory, the resumed transcript                            |
-  | Gemini CLI        | link             | fixed: =settings.json= (auth, hooks), skills; MCP excluded (its own rework); open: the resumed session, the Windows exit-race script, the prompt directory                                                                          |
+  | Claude Code       | link, host       | fixed: session home directories, hook settings, =.claude.json=, skills; in a managed home also =mcp-config.json= and the prompt file; open: those two on a host-home launch, the resumed transcript                                 |
+  | Gemini CLI        | link             | fixed: =settings.json= (auth, hooks), skills, the prompt file in a managed home; MCP excluded (its own rework); open: the resumed session, the Windows exit-race script, the host-home prompt file                                  |
   | Goose             | link, host       | fixed: the session home is prepared only when isolated, its directories through the helper; open: the resumed session store                                                                                                         |
   | ACP               | host             | fixed: the bridged agents' homes are prepared only when isolated; a host-home codex-acp runs on the launch's =CODEX_HOME=                                                                                                          |
   | opencode          | link             | fixed: the data directory; open: the snapshot plugin in the working tree                                                                                                                                                            |
@@ -225,7 +243,7 @@
   | Muse              | link             | fixed: =settings.json= seeding, the snapshot plugin bundle                                                                                                                                                                          |
   | Copilot CLI       | link, host       | fixed: =config.json= (Copilot's own migration link is left alone and the rewrite skipped), skills, =mcp-config.json= in a managed home; open: =mcp-config.json= on a host-home launch                                               |
   | Amp               | link, host       | fixed: the data and config directories, skills                                                                                                                                                                                      |
-  | Codex CLI         | link, host       | fixed: the login and config copy, MCP =config.toml= (host home: =-c= overrides), skills, the =auth.json= removal from an exported login's =CODEX_HOME=; open: the resumed rollout, the prompt directory                       |
+  | Codex CLI         | link, host       | fixed: login and config copy, MCP =config.toml= (host home: =-c=), skills, the =auth.json= removal, the prompt file in a managed home; open: the resumed rollout, the host-home prompt file                                         |
   | Antigravity CLI   | link (partly)    | the credential copy and turn hooks go through the fixed shared writers; open: the home directory, the settings seed (it checks the directories before writing, not the files), the keyring markers                                  |
   | Antigravity GUI   | host             | open: =resolve_project= writes =~/.gemini/config/projects/<uuid>.json= (all policies =ALLOW=) and =projects.json= into the home of the running desktop app, which is the operator's own by construction; needs a design decision |
   | Cursor, Cursor GUI | --              | excluded (covered by =ahsec-agent-sandbox-cursor-minimax-delivery=); their turn hooks and credential copy go through the fixed shared writers                                                                                       |
@@ -242,9 +260,10 @@
     directory (=$AH_HOME/agent-config/sessions/<unique>/=), which
     =AgentLaunchConfig= does not carry, so the fix needs that directory from
     the launch's callers in other crates.
-  - *Prompt directories* (Claude Code, Gemini CLI, Codex):
-    =create_dir_all(<home>/.<agent>/agent-harbor-prompts)= follows a link;
-    the prompt file itself is =O_EXCL=, =0600=.
+  - *Prompt files on a host-home launch* (Claude Code, Gemini CLI, Codex):
+    the launch still creates =~/.<agent>/agent-harbor-prompts/<uuid>.prompt=
+    in the operator's home (exclusively, =0600=); the wrapper removes the
+    file once the agent has read it, and the directory stays.
   - *Resumed sessions* (=resumed_session.rs=: Claude Code, Gemini CLI,
     Goose, Codex, Grok): =create_dir_all= and path-based opens; on a host
     home they write the operator's own store by design.
