@@ -2,13 +2,15 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: provisional
   :recorded: 2026-12-10
   :observed_in: agent-harbor =agents= @ 0abed1535a29 (re-checked unchanged at 70a2eb2caeb7)
   :area: crates/ah-rest-server/src/cross_agent_human.rs (handle_cross_agent_request, dispatch_human); specs/Cross-Agent-Messaging.md § Policy and Governance
-  :severity: high — any agent session can cold-contact any person bound to an org role, with no approval and no grant
-  :classification: DIFFERS
-  :found_by: spec-vs-implementation audit ah-top-2 (2026-12-10)
+  :kind: divergence
+  :severity: high
+  :source: audit-ah-top-2, spec-vs-implementation audit, 2026-12-10
+  :class: security
+  :fix: owner decision first (the code comment at cross_agent_human.rs:459 says the direct delivery is deliberate); no fix task until then
   :END:
 
 * Observed
@@ -43,6 +45,8 @@
   unimplemented. Either the code or the spec must change; if the reading is
   intended, the spec should say so and drop the mediation default.
 
+  Severity: high. Any agent session can cold-contact any person bound to an org role, with no approval and no grant.
+
 * Expected
   =specs/Cross-Agent-Messaging.md:203-212@0abed1535a29= (§ Policy and Governance):
   "Messaging a human, or a production-owning agent, defaults to this gate: the
@@ -59,10 +63,6 @@
   policy function; grep found no other caller that routes an outbound human
   hold into the suggestion / approval queue (=post_agent_message='s A9 queue
   serves only the inbound =InboundAgentMessageRequest= shape). No program run.
-  Test idea: in =cross_agent_server_m3.rs=, send =role:sre= with no category
-  from a principal with no grants; assert no notification reaches the =sre=
-  role inbox and the response decision is =hold= (a proposal visible to the
-  Manager / approver). Fails today: the notification is published.
 
 * Related
   - milestones/Session-Sharing.milestones.org M3 (deliverable "human /
@@ -70,3 +70,11 @@
   - issues/2026-12-05-cross-agent-selectors-resolve-across-the-organization-and-send-to-the-first-of-several-matches.org
     (the person reached is also the first of several matches, org-wide).
   - specs/Manager-Agent.md, specs/Session-Sharing.md § Moderated Driving.
+
+* Confirmation
+  Not yet confirmed.
+
+  Test idea: in =cross_agent_server_m3.rs=, send =role:sre= with no category
+  from a principal with no grants; assert no notification reaches the =sre=
+  role inbox and the response decision is =hold= (a proposal visible to the
+  Manager / approver). Fails today: the notification is published.

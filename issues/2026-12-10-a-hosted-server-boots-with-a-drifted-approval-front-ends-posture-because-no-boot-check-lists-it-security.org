@@ -8,8 +8,10 @@
   :area: crates/ah-rest-server/src/dependencies.rs (=REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES=, =validate_real_hosted_signed_request_tenant_relation=)
   :spec: specs/Hosted-Tenant-Isolation.md § "What counts as a tenant table", § "Enforcement" mechanism 3
   :kind: gap
-  :severity: medium
+  :severity: low
   :source: audit-ah-top-4b, spec-vs-implementation audit, 2026-12-10
+  :class: security
+  :fix: ahfix-c task B (approval_front_ends boot posture)
   :END:
 
 * Observed
@@ -90,6 +92,8 @@
   - specs/Interactive-Login-Requests.md APR-AREQ12 (the relation's owner spec).
 
 * Confirmation
+
+  Not yet confirmed.
 
   In =hosted_rls_boot.rs=, after a =full-current= migration, run
   =ALTER TABLE approval_front_ends NO FORCE ROW LEVEL SECURITY= (or

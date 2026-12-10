@@ -1,10 +1,13 @@
 #+TITLE: FilteredSnapshotPolicy skips the events the forking spec says it snapshots, and has no rate limit
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents 0abed1535a29 (read, not run)
+  :observed_in: agent-harbor agents @ 0abed1535a29 (spec-vs-implementation audit, code reading; not run)
   :area: =specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md= (§ Snapshot Creation Policy / FilteredSnapshotPolicy); =FilteredSnapshotPolicy::should_snapshot= in =crates/ah-core/src/filtered_snapshot_policy.rs=; its use in =crates/ah-rest-server/src/executor.rs=
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-3p-c, spec-vs-implementation audit, 2026-12-10
   :END:
 
 * Observed
@@ -27,8 +30,7 @@
   - an empty expected timeline → every event skipped (=NoMatchingExpected=),
     filesystem-modifying or not;
   - a matched read-only event → Create, Normal (the spec skips it);
-  - filtering disabled → Create, Low (the spec's no-timeline case is
-    Normal).
+  - filtering disabled → Create, Low for a filesystem-modifying event, else Skip (the spec's no-timeline case is Normal).
 
   The executor uses it when =enable_filtered_snapshot_policy= is set
   (=executor.rs=, the =policy.should_snapshot(&observed)= call), so with no
@@ -48,12 +50,10 @@
 
 * Evidence
 
+  Inferred from reading at 0abed1535a29 (re-checked at 70a2eb2caeb7); nothing was run.
+
   - =sed -n '/^### FilteredSnapshotPolicy/,/^## /p' specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md=
   - =grep -n -A60 'pub fn should_snapshot' crates/ah-core/src/filtered_snapshot_policy.rs=
-  - Test idea: a unit test of =should_snapshot= on an =ObservedEvent= of
-    kind =FileModification= against an empty timeline (spec: Create
-    Normal; code: Skip), and on an unmatched write against a non-empty
-    timeline (spec: Create Low; code: Skip).
 
   Severity: medium. Unpredicted writes leave no snapshot and no fork point.
 
@@ -61,4 +61,12 @@
 
   - =milestones/3rd-Party-Agent-Snapshots-Support.plan.org= (snapshot
     filtering).
-  - Audit ledger =Measurements/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+  - Audit ledger =docs/audits/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: a unit test of =should_snapshot= on an =ObservedEvent= of
+  kind =FileModification= with no expected timeline (spec: Create Normal; code with an empty timeline: Skip), and on an unmatched write against a non-empty
+  timeline (spec: Create Low; code: Skip).

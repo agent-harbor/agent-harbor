@@ -63,6 +63,8 @@
 
 * Confirmation
 
+  Not yet confirmed.
+
   Setup: a recorded session whose agent runs a long =sleep= child. The
   silence is classified =turn_ended= or =error_returned=, and no
   hang-diagnosis bundle exists. =on_silence = "investigate"=, with a

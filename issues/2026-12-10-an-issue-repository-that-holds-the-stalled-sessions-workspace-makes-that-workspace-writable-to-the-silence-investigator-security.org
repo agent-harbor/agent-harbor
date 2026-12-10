@@ -10,6 +10,8 @@
   :kind: divergence
   :severity: medium
   :source: audit-ah-top-4b, spec-vs-implementation audit, 2026-12-10
+  :class: security
+  :fix: ahfix-c task C (investigator mount)
   :END:
 
 * Observed
@@ -83,6 +85,8 @@
   (the credential half of the same "What it can see" paragraph; still open).
 
 * Confirmation
+
+  Not yet confirmed.
 
   Setup: a temporary git repository R with =issues/=. A recorded session
   whose =--repo= is R (or =R/sub=). =issue_repository= set to R. A scripted
