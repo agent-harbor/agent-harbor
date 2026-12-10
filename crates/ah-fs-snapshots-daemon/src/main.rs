@@ -93,6 +93,18 @@ struct Args {
     #[arg(long)]
     unrestricted: bool,
 
+    /// Let a macOS sandbox launch request (`LaunchAgentHarborFsSandbox`)
+    /// turn Seatbelt off (`apply_seatbelt: false`). Without this flag the
+    /// daemon refuses such a request before it chroots, drops privileges or
+    /// spawns anything: neither the request nor the environment of the
+    /// client that sent it can turn Seatbelt off
+    /// (specs/Sandboxing/Privileged-Daemon.md, "A request cannot turn
+    /// Seatbelt off"). A debugging aid for the PTY/control transport on a
+    /// development host; never pass it to a daemon a sandboxed workload can
+    /// reach. The daemon logs a warning at startup when it is set.
+    #[arg(long)]
+    allow_seatbelt_opt_out: bool,
+
     /// Exit after this long with no live work: no client connection, no
     /// spawned child, no AgentHarborFS mount host or interpose supervisor,
     /// and no unconsumed elevation token. Takes seconds, or a number with an
@@ -399,14 +411,22 @@ async fn main() -> Result<()> {
     // resolution, which is why the system-wide socket is excluded here.
     let unrestricted =
         args.unrestricted || server::dev_mode_default_open_for(client::is_dev_mode(), &socket_path);
-    let daemon_state = Arc::new(DaemonState::new_with_options(
-        log_level_str,
-        should_log_to_file,
-        log_dir_for_agentharborfs,
-        args.allowed_zfs_dataset,
-        args.allowed_btrfs_path,
-        unrestricted,
-    ));
+    // The Seatbelt opt-out of sandbox launches comes from this command line
+    // only, which whoever starts the root daemon controls; never from a
+    // request or a client's environment.
+    let daemon_state = Arc::new(
+        DaemonState::new_with_options(
+            log_level_str,
+            should_log_to_file,
+            log_dir_for_agentharborfs,
+            args.allowed_zfs_dataset,
+            args.allowed_btrfs_path,
+            unrestricted,
+        )
+        .with_sandbox_launch_config(server::SandboxLaunchConfig {
+            allow_seatbelt_opt_out: args.allow_seatbelt_opt_out,
+        }),
+    );
     debug!(
         operation = "daemon_state_init",
         "Daemon state initialized successfully"

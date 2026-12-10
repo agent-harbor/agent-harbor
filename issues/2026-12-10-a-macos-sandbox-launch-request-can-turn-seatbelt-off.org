@@ -1,0 +1,98 @@
+#+TITLE: A macOS sandbox launch request can turn Seatbelt off, so a workload that reaches the daemon's socket can escape its profile
+
+* Issue
+  :PROPERTIES:
+  :status: open (daemon half resolved; ah-cli half open)
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 6b7148259 (read from the source); not exercised on macOS
+  :area: crates/ah-fs-snapshots-daemon/src/server.rs (dispatch of LaunchAgentHarborFsSandbox, handle_launch_agentharborfs_sandbox), crates/ah-fs-snapshots-daemon/src/types.rs (MacosLaunchRequest.apply_seatbelt), crates/ah-cli/src/sandbox.rs (build_macos_launch_request)
+  :severity: medium (Seatbelt escape for a workload that can reach the privileged daemon's socket; no uid change, the identity rule still holds)
+  :END:
+
+* Observed
+
+  ~LaunchAgentHarborFsSandbox~ carries ~MacosLaunchRequest.apply_seatbelt~,
+  documented as a "testing-only escape hatch". The macOS handler read it
+  from the request and skipped the Seatbelt profile when it was ~false~,
+  in both the chroot and the no-chroot ~pre_exec~ paths. Nothing on the
+  daemon side gated it.
+
+  The identity rule (~authorize_requested_identity~) lets a peer name its
+  own uid, so a client that can open the socket gets its argv run by the
+  root daemon with the chroot and the privilege drop but no Seatbelt. The
+  daemon's child does not inherit the caller's Seatbelt profile, so a
+  workload confined by Seatbelt that can reach the socket runs its code
+  unconfined: a sandbox escape. The socket comment in ~DaemonServer::new~
+  names this very request shape as the escalation.
+
+  On the client side, ~ah~ sets the field from the user's environment,
+  ~AH_MACOS_DISABLE_SEATBELT~ (~build_macos_launch_request~), and the
+  macOS harness probe T15.99 (~scripts/test-agentharborfs-sandbox.sh~) uses
+  it.
+
+* Expected
+
+  ~specs/Sandboxing/Local-Sandboxing-on-macOS.md~ and
+  ~specs/Sandboxing/Privileged-Daemon.md~ describe the daemon launch as
+  chroot, privilege drop, Seatbelt, exec. Only the daemon's trusted
+  configuration, never the request or the client's environment, may turn
+  Seatbelt off.
+
+* Resolution (daemon half)
+
+  - ~seatbelt_opt_out_allowed(request_wants_off, &SandboxLaunchConfig)~ in
+    ~crates/ah-fs-snapshots-daemon/src/server.rs~ decides, on every
+    platform: a request that keeps Seatbelt on needs nothing; one that
+    turns it off is allowed only when ~SandboxLaunchConfig.allow_seatbelt_opt_out~
+    is set, and is otherwise refused with an error naming the request and
+    the flag.
+  - That configuration is set only by the daemon's new
+    ~--allow-seatbelt-opt-out~ startup flag (~DaemonState::with_sandbox_launch_config~);
+    every ~DaemonState~ constructor denies the opt-out, ~--unrestricted~
+    and dev mode included. The daemon logs a warning once at startup when
+    the flag is set, and for each launch it then runs without Seatbelt.
+    There is no dev/test daemon build feature on ~agents~ to tie it to, so
+    it is a startup flag.
+  - The dispatcher applies it after the identity check and before the
+    handler, so a refused request chroots nothing, drops no privilege and
+    spawns nothing; ~handle_launch_agentharborfs_sandbox~ checks again
+    before anything else.
+  - ~MacosLaunchRequest.apply_seatbelt~'s documentation and
+    ~specs/Sandboxing/Privileged-Daemon.md~ § "A request cannot turn
+    Seatbelt off" state the rule.
+
+  Tests (~server::security_regression_tests~, all named ~*seatbelt*~):
+  - ~seatbelt_opt_out_request_is_refused_by_the_dispatcher_before_the_handler~
+    (dispatch level, an unprivileged peer naming its own identity): failed
+    at 6b7148259 on Linux, because the request passed the dispatcher and
+    stopped only at "macOS launcher not available on this platform" (on
+    macOS it reaches the spawn); passes after the fix. The control
+    ~seatbelt_on_request_passes_the_dispatchers_seatbelt_gate~ passed at
+    both.
+  - ~seatbelt_opt_out_is_refused_without_the_daemons_trusted_opt_out~,
+    ~seatbelt_opt_out_is_off_in_every_daemon_state_constructor~ and the
+    controls ~seatbelt_on_request_proceeds_whatever_the_daemon_configuration~,
+    ~seatbelt_opt_out_proceeds_when_the_daemons_trusted_configuration_allows_it~
+    and ~seatbelt_opt_out_passes_the_dispatcher_when_the_daemon_allows_it~
+    use the new API, so they did not compile at 6b7148259.
+  - Falsification: with ~seatbelt_opt_out_allowed~ returning ~Ok(())~
+    unconditionally, both refusal tests fail and the five controls pass.
+
+  Not verified: macOS. The handler's own check is in macOS-only code that
+  was neither compiled nor run, and no launch reached a real Seatbelt.
+
+* Remaining (ah-cli half)
+
+  - ~crates/ah-cli/src/sandbox.rs~ ~build_macos_launch_request~ still reads
+    ~AH_MACOS_DISABLE_SEATBELT~ and sends ~apply_seatbelt: false~. Stop
+    reading it in release builds (or drop it), and send ~true~ unless the
+    daemon is known to allow the opt-out. Until then such a launch is
+    refused by the daemon and ~ah~ falls back to its local launcher
+    (~DaemonLaunchOutcome::NotStarted~).
+  - The stand-in test request ~stand_in_request~ in the same file sends
+    ~apply_seatbelt: false~; it should model the production shape (~true~).
+  - The macOS harness probe T15.99 in ~scripts/test-agentharborfs-sandbox.sh~
+    sets ~AH_MACOS_DISABLE_SEATBELT=1~ to exercise the daemon's transport.
+    It now reaches the local launcher instead, unless the test daemon is
+    started with ~--allow-seatbelt-opt-out~.
+  - The macOS e2e of a daemon launch runs on a macOS fleet host.

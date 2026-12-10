@@ -393,7 +393,17 @@ pub struct MacosLaunchRequest {
     pub mmap_exec_allowlist: Vec<Vec<u8>>,
     /// Seatbelt: harden process info (deny process-info globally, allow self).
     pub harden_process: bool,
-    /// Whether to apply seatbelt at all (testing-only escape hatch).
+    /// Whether the daemon applies the Seatbelt profile built from the fields
+    /// above. Clients send `true`.
+    ///
+    /// `false` is a debugging opt-out (the PTY/control transport without
+    /// sandbox policy) that the request alone cannot grant: the daemon
+    /// refuses it before it chroots, drops privileges or spawns anything,
+    /// unless its own trusted configuration allows the opt-out (the daemon's
+    /// `--allow-seatbelt-opt-out` startup flag; never the request, never the
+    /// client's environment). See `server::seatbelt_opt_out_allowed` and
+    /// `specs/Sandboxing/Privileged-Daemon.md` § "A request cannot turn
+    /// Seatbelt off".
     pub apply_seatbelt: bool,
     /// Optional session socket path for PTY/control plane.
     pub session_socket: Vec<u8>,

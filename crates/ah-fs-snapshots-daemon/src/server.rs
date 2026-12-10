@@ -525,6 +525,95 @@ fn refuse_unauthorized_identity(
     Some(Response::error(msg))
 }
 
+/// The daemon's trusted configuration of the macOS sandbox trampoline
+/// (`LaunchAgentHarborFsSandbox`), fixed when the daemon starts.
+///
+/// Nothing a client sends can change it. The daemon binary builds it from its
+/// own command line ([`DaemonState::with_sandbox_launch_config`]), which only
+/// whoever starts the root daemon controls: the LaunchDaemon plist, a service
+/// unit, `sudo`. The default denies every opt-out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SandboxLaunchConfig {
+    /// Whether a launch request may turn Seatbelt off (`apply_seatbelt:
+    /// false`). Set only by the daemon's `--allow-seatbelt-opt-out` startup
+    /// flag: a debugging aid for the PTY/control transport on a development
+    /// host, never for a daemon a sandboxed workload can reach.
+    pub allow_seatbelt_opt_out: bool,
+}
+
+/// Decide whether a `LaunchAgentHarborFsSandbox` request may have its workload
+/// run without the Seatbelt profile.
+///
+/// SECURITY contract (`specs/Sandboxing/Privileged-Daemon.md` § "A request
+/// cannot turn Seatbelt off"):
+///
+/// * A request that keeps Seatbelt on (`request_wants_off == false`) needs no
+///   authorisation.
+/// * A request that turns it off is allowed only when the daemon's trusted
+///   configuration allows the opt-out
+///   ([`SandboxLaunchConfig::allow_seatbelt_opt_out`]). Neither the request
+///   nor the environment of the client that sent it can. A workload confined
+///   by Seatbelt that reaches the daemon's socket could otherwise have the
+///   root daemon start a fresh process for it, naming its own uid (which
+///   `authorize_requested_identity` allows). That process does not inherit
+///   the caller's profile, so the caller's code would run unconfined.
+///
+/// Pure and platform-independent, so it is tested on every platform. The
+/// dispatcher applies it (`refuse_seatbelt_opt_out`) before the macOS handler
+/// chroots, drops privileges or spawns anything, and the handler applies it
+/// again before it does any of these.
+pub fn seatbelt_opt_out_allowed(
+    request_wants_off: bool,
+    config: &SandboxLaunchConfig,
+) -> std::result::Result<(), String> {
+    if !request_wants_off || config.allow_seatbelt_opt_out {
+        return Ok(());
+    }
+    Err(
+        "LaunchAgentHarborFsSandbox refused: the request turns Seatbelt off \
+         (apply_seatbelt: false), which a request cannot do; only the daemon's own \
+         configuration can allow it (the --allow-seatbelt-opt-out startup flag), and \
+         this daemon was not started with it"
+            .to_string(),
+    )
+}
+
+/// Apply [`seatbelt_opt_out_allowed`] to a `LaunchAgentHarborFsSandbox` request
+/// in the dispatcher. Returns the error response to send when the request
+/// turns Seatbelt off on a daemon that does not allow the opt-out, `None` when
+/// it may proceed. Logs the refusal, and also a launch the daemon's opt-out
+/// lets run without Seatbelt, so neither goes unrecorded.
+fn refuse_seatbelt_opt_out(
+    apply_seatbelt: bool,
+    config: &SandboxLaunchConfig,
+    peer_cred: Option<PeerCred>,
+) -> Option<Response> {
+    match seatbelt_opt_out_allowed(!apply_seatbelt, config) {
+        Ok(()) => {
+            if !apply_seatbelt {
+                warn!(
+                    operation = "seatbelt_opt_out_granted",
+                    peer_uid = ?peer_cred.map(|c| c.uid),
+                    peer_gid = ?peer_cred.map(|c| c.gid),
+                    "Launching a sandbox workload WITHOUT Seatbelt: the request opted out and \
+                     this daemon was started with --allow-seatbelt-opt-out"
+                );
+            }
+            None
+        }
+        Err(msg) => {
+            warn!(
+                operation = "seatbelt_opt_out_denied",
+                peer_uid = ?peer_cred.map(|c| c.uid),
+                peer_gid = ?peer_cred.map(|c| c.gid),
+                reason = %msg,
+                "Rejected sandbox launch request that turns Seatbelt off"
+            );
+            Some(Response::error(msg))
+        }
+    }
+}
+
 /// Confirm the daemon can actually assume `requested_uid` for a `RunElevated`
 /// child. A daemon running as root may run as any identity; otherwise it can
 /// only run as its own euid. This keeps the unprivileged test path working
@@ -986,7 +1075,12 @@ impl DaemonServer {
         // a local privilege escalation: any user account could send a
         // `LaunchAgentHarborFsSandbox{ uid: 0, apply_seatbelt: false,
         // apply_chroot: false, argv: [...] }` request and have the
-        // root daemon execute it.
+        // root daemon execute it. The dispatcher now refuses both halves
+        // of that shape as well: a uid the peer does not hold
+        // (`authorize_requested_identity`) and `apply_seatbelt: false` on a
+        // daemon not started with `--allow-seatbelt-opt-out`
+        // (`seatbelt_opt_out_allowed`). The socket mode stays the first
+        // line of defence.
         //
         // 0o660 keeps the legitimate "tests/clients run as the same
         // user as the daemon" workflow (the previous justification for
@@ -1745,6 +1839,10 @@ pub struct DaemonState {
     /// so a root daemon can never be coaxed into destroying/cloning an
     /// arbitrary host dataset.
     unrestricted: bool,
+    /// Trusted configuration of the macOS sandbox trampoline, fixed when the
+    /// daemon starts ([`Self::with_sandbox_launch_config`]). Denies every
+    /// opt-out unless the daemon's own command line allowed it.
+    sandbox_launch: SandboxLaunchConfig,
     /// Sudo-Broker M7 single-use elevation capability table (decision tokens).
     decision_tokens: DecisionTokenTable,
     /// Serialize owned ZFS allocation, renewal, and teardown. In particular a
@@ -1825,9 +1923,30 @@ impl DaemonState {
             allowed_zfs_datasets,
             allowed_btrfs_paths,
             unrestricted,
+            sandbox_launch: SandboxLaunchConfig::default(),
             decision_tokens: DecisionTokenTable::default(),
             zfs_mutations: Mutex::new(()),
         }
+    }
+
+    /// Set the trusted configuration of the macOS sandbox trampoline
+    /// ([`SandboxLaunchConfig`]). The daemon binary calls this once, at start,
+    /// with what its own command line says; nothing a client sends reaches it.
+    ///
+    /// Logs a warning when the configuration allows the Seatbelt opt-out, so a
+    /// daemon started with `--allow-seatbelt-opt-out` says so once, at startup.
+    #[must_use]
+    pub fn with_sandbox_launch_config(mut self, config: SandboxLaunchConfig) -> Self {
+        if config.allow_seatbelt_opt_out {
+            warn!(
+                operation = "seatbelt_opt_out_enabled",
+                "Started with --allow-seatbelt-opt-out: a LaunchAgentHarborFsSandbox request may \
+                 turn Seatbelt off and have its workload run unconfined. A debugging aid for a \
+                 development host; never use it on a daemon a sandboxed workload can reach."
+            );
+        }
+        self.sandbox_launch = config;
+        self
     }
 
     pub fn fuse_manager(&self) -> &AgentHarborFsFuseManager {
@@ -2447,6 +2566,19 @@ impl DaemonState {
                 ) {
                     return refusal;
                 }
+                // SECURITY: the request cannot turn Seatbelt off. A workload
+                // confined by Seatbelt that reaches this socket would
+                // otherwise have the root daemon start a fresh process, which
+                // does not inherit the caller's profile, under the caller's
+                // own uid (allowed above). Only the daemon's trusted
+                // configuration (`--allow-seatbelt-opt-out`) allows the
+                // opt-out. Checked on every platform, before the handler
+                // chroots, drops privileges or spawns anything.
+                if let Some(refusal) =
+                    refuse_seatbelt_opt_out(req.apply_seatbelt, &self.sandbox_launch, peer_cred)
+                {
+                    return refusal;
+                }
                 #[cfg(target_os = "macos")]
                 {
                     self.handle_launch_agentharborfs_sandbox(req, fds, active_sessions).await
@@ -2653,6 +2785,15 @@ impl DaemonState {
         use std::fs::{OpenOptions, create_dir_all};
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
+
+        // Defence in depth: the dispatcher has already refused a request that
+        // turns Seatbelt off on a daemon that does not allow the opt-out
+        // (`refuse_seatbelt_opt_out`). Check again before anything else, so
+        // this handler never chroots, drops privileges or spawns an unconfined
+        // workload, whoever calls it.
+        if let Err(msg) = seatbelt_opt_out_allowed(!request.apply_seatbelt, &self.sandbox_launch) {
+            return Response::error(msg);
+        }
 
         // Capture session start time for telemetry
         let session_start = std::time::Instant::now();
@@ -6302,6 +6443,285 @@ exit 99
             !state.interpose_manager().has_live_session().await,
             "a refused interpose request left a live session; log={}",
             log_path.display()
+        );
+    }
+
+    // ── A request cannot turn Seatbelt off ──────────────────────────────
+    //
+    // `specs/Sandboxing/Privileged-Daemon.md` § "A request cannot turn
+    // Seatbelt off". The attack: a workload confined by Seatbelt that can
+    // reach the daemon's socket asks the root daemon to launch a fresh
+    // process, naming its own identity (which `authorize_requested_identity`
+    // allows) and `apply_seatbelt: false`. The daemon's child does not
+    // inherit the caller's profile, so honouring the flag would run the
+    // caller's code unconfined. Only the daemon's trusted configuration (its
+    // `--allow-seatbelt-opt-out` startup flag) may allow the opt-out.
+
+    /// The phrase every Seatbelt opt-out refusal carries.
+    const SEATBELT_REFUSAL: &str = "turns Seatbelt off";
+
+    /// A launch request naming the attacker peer's own identity, so that the
+    /// identity rule passes it and only the Seatbelt rule can refuse it.
+    ///
+    /// The controls pass an empty `argv`: a request that clears every
+    /// dispatcher check then fails in the macOS handler's argv validation
+    /// ("argv is empty") before it chroots, drops privileges or spawns
+    /// anything, and elsewhere at "macOS launcher not available". No test
+    /// here starts a workload on any platform.
+    fn seatbelt_launch_request(
+        apply_seatbelt: bool,
+        argv: Vec<Vec<u8>>,
+    ) -> crate::types::MacosLaunchRequest {
+        crate::types::MacosLaunchRequest {
+            argv,
+            env: Vec::new(),
+            workdir: b"/".to_vec(),
+            chroot: Vec::new(),
+            uid: ATTACKER_UID,
+            gid: ATTACKER_GID,
+            allow_read: Vec::new(),
+            allow_write: Vec::new(),
+            allow_exec: Vec::new(),
+            deny_read: Vec::new(),
+            allow_unix_sockets: Vec::new(),
+            allow_network: false,
+            allow_file_map: false,
+            mmap_exec_policy: 0,
+            mmap_exec_allowlist: Vec::new(),
+            harden_process: false,
+            apply_seatbelt,
+            session_socket: Vec::new(),
+            stdio_mode: 0,
+            fd_count: 0,
+            apply_chroot: false,
+        }
+    }
+
+    /// Send `request` through the dispatcher as the attacker peer and record
+    /// the response in the test's log.
+    async fn dispatch_seatbelt_launch(
+        state: &DaemonState,
+        request: crate::types::MacosLaunchRequest,
+        log_path: &Path,
+    ) -> Response {
+        let response = state
+            .process_request(
+                Request::LaunchAgentHarborFsSandbox(request),
+                "seatbelt-opt-out".to_string(),
+                Vec::new(),
+                ActiveSessions::new(),
+                attacker_peer(),
+            )
+            .await;
+        let summary = match &response {
+            Response::Error(message) => format!("Error({})", String::from_utf8_lossy(message)),
+            other => format!("{other:?}"),
+        };
+        use std::io::Write as _;
+        let mut log = std::fs::OpenOptions::new()
+            .append(true)
+            .open(log_path)
+            .expect("open seatbelt test log");
+        writeln!(log, "response={summary}").expect("append seatbelt test response");
+        response
+    }
+
+    /// Assert that a launch request with an empty `argv` cleared every
+    /// dispatcher check, the Seatbelt rule included, and failed only where
+    /// the platform's launcher rejects it, before anything is spawned.
+    fn expect_past_the_seatbelt_gate(response: Response, what: &str, log_path: &Path) {
+        let Response::Error(message) = response else {
+            panic!(
+                "{what}: a launch with an empty argv was accepted; log={}",
+                log_path.display()
+            );
+        };
+        let message = String::from_utf8_lossy(&message);
+        #[cfg(target_os = "macos")]
+        let platform_refusal = "argv is empty";
+        #[cfg(not(target_os = "macos"))]
+        let platform_refusal = "macOS launcher not available on this platform";
+        assert!(
+            !message.contains(SEATBELT_REFUSAL) && message.contains(platform_refusal),
+            "{what}: expected the request to pass the Seatbelt rule and stop at \
+             {platform_refusal:?}, got: {message}; log={}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn seatbelt_opt_out_is_refused_without_the_daemons_trusted_opt_out() {
+        let log_path = write_zfs_security_test_log(
+            "seatbelt-opt-out-refused-without-trusted-opt-out",
+            "seatbelt_opt_out_allowed(request_wants_off: true) under the default daemon \
+             configuration must refuse, naming the request, the reason and the startup flag.\n",
+        );
+        let _failure_log = FailureLog(log_path.clone());
+        let message = seatbelt_opt_out_allowed(true, &SandboxLaunchConfig::default())
+            .expect_err("a request alone must not turn Seatbelt off");
+        assert!(
+            message.contains("LaunchAgentHarborFsSandbox refused")
+                && message.contains(SEATBELT_REFUSAL)
+                && message.contains("--allow-seatbelt-opt-out"),
+            "the refusal must name the request, the reason and the only remedy: {message}; \
+             log={}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn seatbelt_opt_out_is_off_in_every_daemon_state_constructor() {
+        let log_path = write_zfs_security_test_log(
+            "seatbelt-opt-out-off-by-default",
+            "Every DaemonState constructor, --unrestricted and dev mode included, must deny the \
+             Seatbelt opt-out until the daemon's own startup configuration allows it.\n",
+        );
+        let _failure_log = FailureLog(log_path.clone());
+        assert!(
+            !SandboxLaunchConfig::default().allow_seatbelt_opt_out,
+            "the default configuration must deny the opt-out; log={}",
+            log_path.display()
+        );
+        let states = [
+            (
+                "new_with_options, restricted",
+                state_with_allowlist(vec![], vec![], false),
+            ),
+            (
+                "new_with_options, --unrestricted",
+                state_with_allowlist(vec![], vec![], true),
+            ),
+            (
+                "new (dev-mode-derived)",
+                DaemonState::new(
+                    "info".to_string(),
+                    false,
+                    std::env::temp_dir(),
+                    vec![],
+                    vec![],
+                ),
+            ),
+        ];
+        for (constructor, state) in states {
+            assert_eq!(
+                state.sandbox_launch,
+                SandboxLaunchConfig::default(),
+                "{constructor}: the opt-out must stay denied; log={}",
+                log_path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn seatbelt_on_request_proceeds_whatever_the_daemon_configuration() {
+        let log_path = write_zfs_security_test_log(
+            "seatbelt-on-request-proceeds",
+            "A request that keeps Seatbelt on needs no opt-out, with or without the daemon's.\n",
+        );
+        let _failure_log = FailureLog(log_path.clone());
+        for allow_seatbelt_opt_out in [false, true] {
+            let config = SandboxLaunchConfig {
+                allow_seatbelt_opt_out,
+            };
+            assert_eq!(
+                seatbelt_opt_out_allowed(false, &config),
+                Ok(()),
+                "apply_seatbelt: true must proceed (allow_seatbelt_opt_out = \
+                 {allow_seatbelt_opt_out}); log={}",
+                log_path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn seatbelt_opt_out_proceeds_when_the_daemons_trusted_configuration_allows_it() {
+        let log_path = write_zfs_security_test_log(
+            "seatbelt-opt-out-allowed-by-trusted-config",
+            "With --allow-seatbelt-opt-out the daemon honours apply_seatbelt: false.\n",
+        );
+        let _failure_log = FailureLog(log_path.clone());
+        let config = SandboxLaunchConfig {
+            allow_seatbelt_opt_out: true,
+        };
+        assert_eq!(
+            seatbelt_opt_out_allowed(true, &config),
+            Ok(()),
+            "the daemon's trusted opt-out must let the request turn Seatbelt off; log={}",
+            log_path.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn seatbelt_opt_out_request_is_refused_by_the_dispatcher_before_the_handler() {
+        let log_path = write_zfs_security_test_log(
+            "seatbelt-opt-out-refused-at-dispatch",
+            "LaunchAgentHarborFsSandbox with apply_seatbelt: false from an unprivileged peer \
+             naming its own identity, sent to a daemon without --allow-seatbelt-opt-out (but \
+             with --unrestricted), must be refused by the dispatcher before the handler \
+             chroots, drops privileges or spawns.\n",
+        );
+        let _failure_log = FailureLog(log_path.clone());
+        let state = state_with_allowlist(vec![], vec![], true);
+        let argv = vec![
+            b"/bin/sh".to_vec(),
+            b"-c".to_vec(),
+            b"echo unconfined".to_vec(),
+        ];
+        let response =
+            dispatch_seatbelt_launch(&state, seatbelt_launch_request(false, argv), &log_path).await;
+        let Response::Error(message) = response else {
+            panic!(
+                "a request turning Seatbelt off was accepted by a daemon that does not allow \
+                 the opt-out; log={}",
+                log_path.display()
+            );
+        };
+        let message = String::from_utf8_lossy(&message);
+        assert!(
+            message.contains(SEATBELT_REFUSAL),
+            "the request failed, but not because it turns Seatbelt off: {message}; log={}",
+            log_path.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn seatbelt_on_request_passes_the_dispatchers_seatbelt_gate() {
+        let log_path = write_zfs_security_test_log(
+            "seatbelt-on-request-passes-dispatch",
+            "LaunchAgentHarborFsSandbox with apply_seatbelt: true must pass the dispatcher's \
+             Seatbelt rule on a daemon with the default configuration.\n",
+        );
+        let _failure_log = FailureLog(log_path.clone());
+        let state = state_with_allowlist(vec![], vec![], false);
+        let response =
+            dispatch_seatbelt_launch(&state, seatbelt_launch_request(true, Vec::new()), &log_path)
+                .await;
+        expect_past_the_seatbelt_gate(response, "apply_seatbelt: true", &log_path);
+    }
+
+    #[tokio::test]
+    async fn seatbelt_opt_out_passes_the_dispatcher_when_the_daemon_allows_it() {
+        let log_path = write_zfs_security_test_log(
+            "seatbelt-opt-out-passes-dispatch-with-trusted-opt-out",
+            "LaunchAgentHarborFsSandbox with apply_seatbelt: false must pass the dispatcher's \
+             Seatbelt rule on a daemon started with --allow-seatbelt-opt-out.\n",
+        );
+        let _failure_log = FailureLog(log_path.clone());
+        let state = state_with_allowlist(vec![], vec![], false).with_sandbox_launch_config(
+            SandboxLaunchConfig {
+                allow_seatbelt_opt_out: true,
+            },
+        );
+        let response = dispatch_seatbelt_launch(
+            &state,
+            seatbelt_launch_request(false, Vec::new()),
+            &log_path,
+        )
+        .await;
+        expect_past_the_seatbelt_gate(
+            response,
+            "apply_seatbelt: false with --allow-seatbelt-opt-out",
+            &log_path,
         );
     }
 }

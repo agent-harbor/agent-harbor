@@ -98,6 +98,43 @@ Clients therefore name an identity they hold. A non-root AgentHarborFS client na
 Per-principal scoping of the ZFS dataset allowlist by socket credentials is
 planned in [Per-principal ZFS dataset scoping](#per-principal-zfs-dataset-scoping).
 
+### A request cannot turn Seatbelt off
+
+`LaunchAgentHarborFsSandbox` carries `apply_seatbelt`. Clients send `true`, and
+the daemon applies the Seatbelt profile built from the request's allow and deny
+lists ([Sandbox launch flow](#sandbox-launch-flow-macos), step 5). `false` asks
+for the chroot and the privilege drop without Seatbelt. A request cannot grant
+itself that. A workload confined by Seatbelt that can reach the socket would
+otherwise have the root daemon start a fresh process for it, naming its own uid
+(which the rule above allows). That process does not inherit the caller's
+profile, so the caller's code would run unconfined: a sandbox escape.
+
+Only the daemon's trusted configuration may allow the opt-out: the
+`--allow-seatbelt-opt-out` startup flag, which only whoever starts the root
+daemon controls (the LaunchDaemon plist, a service unit, `sudo`). Neither the
+request nor the environment of the client that sent it can. One function
+decides (`seatbelt_opt_out_allowed` in
+`crates/ah-fs-snapshots-daemon/src/server.rs`):
+
+- `apply_seatbelt: true` needs no authorisation.
+- `apply_seatbelt: false` is allowed only when the daemon was started with
+  `--allow-seatbelt-opt-out`. Otherwise the request is refused with an `Error`
+  that names the request and the flag.
+
+The dispatcher applies it after the identity check and before the handler, on
+every platform, so a refused request chroots nothing, drops no privilege and
+spawns nothing. The macOS handler checks again before it does any of these.
+The daemon logs a warning once at startup when the flag is set, and again for
+each launch it runs without Seatbelt. The flag is a debugging aid for the PTY
+and control transport on a development host. The installed LaunchDaemon never
+passes it.
+
+Before 2026-12-10 the daemon honoured `apply_seatbelt: false` from any request.
+`ah` still sends it when the user sets `AH_MACOS_DISABLE_SEATBELT`; the daemon
+now refuses such a launch unless it allows the opt-out, and `ah` then runs the
+command with its local launcher, as for any refusal
+(`issues/2026-12-10-a-macos-sandbox-launch-request-can-turn-seatbelt-off.org`).
+
 ---
 
 ## Wire protocol
@@ -178,6 +215,9 @@ When the daemon receives a `LaunchAgentHarborFsSandbox` request, it performs the
 
 ### 1. Input validation
 
+- Refuse `apply_seatbelt=false` unless the daemon was started with
+  `--allow-seatbelt-opt-out` ([A request cannot turn Seatbelt off](#a-request-cannot-turn-seatbelt-off)).
+  The dispatcher does this, after the identity check, before the handler runs.
 - Decode argv, environment variables, and paths from UTF‑8.
 - Validate the chroot path exists and is a directory (if chroot is requested).
 
@@ -202,7 +242,7 @@ In the forked child, before `execve()`:
 2. **Chdir** — `chdir(working_directory)` relative to the chroot root.
 3. **Setgid** — `setgid(target_gid)` to the requesting user's group.
 4. **Setuid** — `setuid(target_uid)` to the requesting user. **This is the privilege drop point** — after this call the process can no longer regain root.
-5. **Seatbelt** — If `apply_seatbelt=true`, build and apply a Seatbelt (SBPL) profile from the request's allow/deny lists:
+5. **Seatbelt** — If `apply_seatbelt=true`, build and apply a Seatbelt (SBPL) profile from the request's allow/deny lists. A request with `apply_seatbelt=false` gets this far only on a daemon started with `--allow-seatbelt-opt-out` ([A request cannot turn Seatbelt off](#a-request-cannot-turn-seatbelt-off)):
    - `allow_read`, `allow_write`, `allow_exec` — path lists for Seatbelt file policy.
    - `deny_read` — paths explicitly denied.
    - `allow_unix_sockets` — paths for Unix socket access.
