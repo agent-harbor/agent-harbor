@@ -4138,7 +4138,11 @@ windows_kill_on_job_close = true
 The table is `AntiHaltingSettings` (`crates/ah-command-trace-server/src/anti_halting/config.rs`),
 mapped onto the monitor by `AntiHaltingSettings::to_monitor_config`. **Honoured:**
 
-- `enabled` — whether live command execution runs monitors at all;
+- `enabled` — whether live command execution runs monitors at all. **Security-critical**: it
+  also switches session silence detection off, so it is read from trusted scopes only, under
+  both spellings of the table; a repository's or un-enrolled workspace file's value is
+  ignored, for this monitor as for the detector
+  ([Configuration.md § `[anti_halting.proxy_silence]` Section](Configuration.md#anti_haltingproxy_silence-section));
 - `interactive_patterns` — prompt patterns (regular expressions) the engine matches a command's
   output against, **in addition to** its built-in ones; one that does not compile is ignored with
   a warning;

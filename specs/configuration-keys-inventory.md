@@ -674,18 +674,33 @@ Configuration keys (under `[monitoring]`; both security-critical):
 passed to the proxy by `ah-cli`'s capture launcher, detected by `llm-api-proxy`
 (`silence`), decided and recorded by the recorder (`ah agent record`)
 
-Configuration keys (under `[anti_halting.proxy_silence]`; `on_silence` is
-security-critical, the other three are not). The underscore spelling is the only
-one accepted, because the policy floor matches the literal dotted path:
+Configuration keys (under `[anti_halting.proxy_silence]`, plus `[anti_halting] enabled`,
+which the detector also needs). **All five are security-critical**: `on_silence` on its
+ladder; the other four read from trusted scopes only, under both spellings of the table
+(`[anti_halting]` and its `[anti-halting]` alias), so a repository can neither switch
+detection off nor turn it on or shorten the threshold (since 2026-12-10; Configuration.md
+§"`[anti_halting.proxy_silence]` Section"). The launcher reads the four through
+`ah_config_types::silence_detection::SilenceDetectionSettings::from_floor`, never from the
+parsed merged table. The subsection's underscore spelling is the only one accepted, because
+the policy floor matches the literal dotted path:
 
+- `anti_halting.enabled` (boolean, default `true`) - The `[anti_halting]` table's switch:
+  live command execution is monitored, and the session watched for silence, only while it
+  is on. **Security-critical**: trusted scopes only, for the stall monitor as for the
+  detector
+  - **Sources**: Agent-Anti-Halting.md §"Configuration", Configuration.md
+    §"`[anti_halting.proxy_silence]` Section"
 - `anti_halting.proxy_silence.enabled` (boolean, default `false`) - Watch the session for
   silence: when the proxy has seen no LLM request for `threshold`, classify the silence by
-  how the last exchange ended and raise one incident per silent period
+  how the last exchange ended and raise one incident per silent period.
+  **Security-critical**: trusted scopes only
   - **CLI** (proxy): `--proxy-silence-threshold` (its presence is the switch)
   - **Sources**: Halt-Discovery.md §"Session silence detection", Configuration.md
     §"`[anti_halting.proxy_silence]` Section"
 - `anti_halting.proxy_silence.threshold` (duration text, default `"10m"`) - How long without
-  an LLM request before the session counts as silent; needs a unit, a bare number is refused
+  an LLM request before the session counts as silent; needs a unit, a bare number is refused.
+  **Security-critical**: trusted scopes only; a trusted value without a unit falls back to
+  the default
   - **CLI** (proxy): `--proxy-silence-threshold`
   - **Sources**: Halt-Discovery.md §"Session silence detection"
 - `anti_halting.proxy_silence.on_silence` (`"notify"` | `"investigate"`, default `"notify"`) -
@@ -698,7 +713,7 @@ one accepted, because the policy floor matches the literal dotted path:
     floor"
 - `anti_halting.proxy_silence.unattended_only` (boolean, default `true`) - Suppress a
   `turn_ended` silence in an attended session; a human who typed after the turn ended
-  suppresses it in any case
+  suppresses it in any case. **Security-critical**: trusted scopes only
   - **CLI** (proxy): `--proxy-silence-unattended-only`
   - **Sources**: Halt-Discovery.md §"Session silence detection"
 

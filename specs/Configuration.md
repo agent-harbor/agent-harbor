@@ -706,6 +706,13 @@ on-demand-accounts` — honoured only from trusted scopes. A repository
     into a repository, so a repository or workspace layer may only set
     `notify` (see
     [`[anti_halting.proxy_silence]`](#anti_haltingproxy_silence-section)).
+  - `[anti_halting] enabled` and `[anti_halting.proxy_silence]` `enabled`,
+    `threshold` and `unattended_only`, under both spellings of the table —
+    they decide whether the investigation `on_silence` asks for can run at
+    all, so they are read from trusted scopes only (`TrustedScopesOnly`) and
+    a repository or un-enrolled workspace layer's value is ignored, in either
+    direction (see
+    [`[anti_halting.proxy_silence]`](#anti_haltingproxy_silence-section)).
   - the `[telemetry.otel]` export settings — `preset`, `protocol`,
     `endpoint`, every credential reference (`public_key_env`,
     `public_key_file`, `secret_key_env`, `secret_key_file`, `api_key_env`,
@@ -4240,18 +4247,75 @@ ever set `notify` and a request for `investigate` from one is clamped. The
 reason is what `investigate` does — by
 [Halt-Discovery.md § Investigation of silent sessions](Halt-Discovery.md#investigation-of-silent-sessions)
 it launches an agent session on a time budget that reads the stalled
-session's evidence and **files issues into a repository**. `enabled`,
-`threshold` and `unattended_only` carry no floor: they decide only whether,
-and how soon, an incident is recorded, so a repository may set them.
+session's evidence and **files issues into a repository**.
+
+**The detector's settings are security-critical too** (since 2026-12-10,
+[issue](../issues/2026-12-10-a-repository-can-switch-off-the-investigation-a-trusted-scope-asked-for-by-turning-silence-detection-off.org)).
+`enabled`, `threshold` and `unattended_only` — and `[anti_halting] enabled`,
+which the detector needs as well — decide whether, and how soon, a silence is
+detected at all, and so whether the investigation a trusted scope asked for
+can run: `enabled = false`, a threshold no session reaches (`"9999h"`) or
+exempting attended sessions suppresses it as surely as
+`[anti_halting.proxy_silence.investigator] cooldown = "9999h"` does, and that
+table is read from trusted scopes only. So are these four, under both
+spellings of the table (`[anti_halting]` and its `[anti-halting]` alias): a
+value from the `repo`, `repo-user` or un-enrolled workspace-file layer is
+**ignored**, whatever it is, and reported, and the highest-precedence trusted
+value stands, else the default. Neither direction has a safe rung to clamp
+to, so **neither is left to a repository**: it can no longer switch detection
+off, and no longer turn it on, shorten the threshold or include attended
+sessions either, even where the user left the setting unset. This replaces
+the earlier rule that these three keys carried no floor and a repository
+might set them.
+
+The launcher reads the four through one accessor,
+`ah_config_types::silence_detection::SilenceDetectionSettings::from_floor`,
+from the policy floor's effective values and **never from the parsed merged
+table**:
+
+- The two spellings are one setting, whichever table a merged read took (a
+  merged read takes `[anti_halting]` whenever the document has one and drops
+  `[anti-halting]` whole).
+- Trusted layers that set a setting under **both** spellings make the launch
+  ambiguous, and it is refused with an error naming the keys and the scopes,
+  even where the values agree. An untrusted value is ignored before this
+  check, so a repository cannot cause the refusal.
+- An untrusted layer's value is ignored even when it is malformed, and a
+  merged table that no longer deserializes because of it changes none of the
+  four.
+- A trusted layer's value the setting cannot take (a switch that is not a
+  boolean, a threshold without a unit) falls back to that setting's default
+  and leaves the others as they are. The default of `[anti_halting] enabled`
+  is `true`, so a malformed master switch leaves detection on; a malformed
+  `proxy_silence.enabled` reads as unset (`false`).
+
+`[anti_halting] enabled` also decides whether live command execution is
+monitored for stalls at all
+([Agent-Anti-Halting.md § Configuration](Agent-Anti-Halting.md)); the floored
+value replaces the merged one for that monitor too.
+
+**Open (operator decision; fleet-review-1, 2026-12-10, finding 4).** Under a
+third-party grant, the invoking user's own layers — the command line,
+`--config`, the environment and managed configuration — are trusted for
+these four keys (`GrantFloor::LatticeOnly`), so they may switch off detection
+the configured scopes asked for. `GrantFloor::ConfiguredScopesOnly` would
+refuse that under a grant, as it does for the keys that already take it. The
+keys stay `LatticeOnly` until the operator decides. Also open:
+`on_silence`'s ladder lets a repository choose `notify` over a trusted
+`investigate`, which declines the investigation without touching the
+detector.
 
 The **underscore spelling is the only one** this subsection accepts. The
 other `[anti_halting]` subsections take a kebab alias; this one does not,
 because the floor matches the literal dotted path a layer wrote and a second
 accepted spelling of a floored key would be a bypass. A kebab spelling is
-reported through `settings_notices` and ignored.
+reported through `settings_notices` and ignored. That is the subsection and
+its keys; the table above it is read as `[anti_halting]` or
+`[anti-halting]`, so every floored key here is declared under both.
 
-The launcher passes the resolved settings — `on_silence` read through the
-floor — to the capture proxy as `--proxy-silence-threshold`,
+The launcher passes the resolved settings — the four detection settings from
+the accessor above and `on_silence` read through the floor — to the capture
+proxy as `--proxy-silence-threshold`,
 `--proxy-silence-on` and `--proxy-silence-unattended-only`. Only an action
 this build performs is passed: a spelling it does not perform is reported by
 `settings_notices` rather than travelling to a proxy and a recorder that
