@@ -2304,6 +2304,27 @@ user's own Mail store is classified as missing Full Disk Access; it is never rep
 and `envelope-index-unreadable` (busy, or an unexpected schema) are the other failures. AppleScript calls also need the Automation permission
 for Mail, which macOS asks for once.
 
+**The mail-arrival check.** This command checks, without spending a sign-in, that an account's
+sign-in mail reaches a mail host:
+
+```text
+ah credentials email-forwarding apple-mail-check --account-email <EMAIL>
+    [--mail-host <local|HOST>]... [--since <RFC 3339>] [--wait-seconds <1-900>] [--json]
+```
+
+The mail is requested beforehand, by any means: a script on the sign-in page, or a run of the
+driver. `--since` is the time of that request (default: ten minutes ago; at most 24 hours ago).
+The check then reads the mail hosts through the same inbox and rules as a sign-in: DKIM, the signed
+`To:`, the window from `--since`, and the link shape. There is no baseline, because the explicit
+start already excludes earlier mail. It polls every 2 seconds for at most `--wait-seconds`
+(default 120).
+
+It reports `found`, `host`, `senderDomain`, `linkFound`, the hosts read and the seconds waited.
+The link is wiped unread: it is never printed or opened, so the sign-in it carries is not spent.
+A miss exits non-zero (`no-login-mail`). The live verification
+`live_mail_arrives_for_each_of_28_addresses` runs it once per address. Its hermetic test is
+`apple_mail_check_finds_the_mail_without_spending_it`.
+
 **Never logged.** The account's address, subjects, bodies, links and message paths are never
 logged. Reports carry the account, the baseline size and the outcome.
 
