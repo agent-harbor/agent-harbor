@@ -267,8 +267,8 @@ async fn a_crash_between_the_merge_commits_leaves_the_loser_beside_its_winner() 
     assert_eq!(
         files.aliases().await,
         vec![
-            (OLDER.to_string(), WINNER.to_string()),
             (LOSER.to_string(), WINNER.to_string()),
+            (OLDER.to_string(), WINNER.to_string()),
         ]
     );
     files.assert_sync_state_names_only_records("after the second open").await;

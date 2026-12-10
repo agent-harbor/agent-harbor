@@ -28,11 +28,16 @@
 //! merge and seeding, label rewrites) runs the SDS8 code
 //! (`chat_history::sync`) with the records on a second connection
 //! (`RecordConn::Paged`). Every operation that writes both files holds the
-//! `daemon.sqlite` write lock first and commits `history.sqlite` first. A
-//! crash between the two commits leaves records ahead of the sync state;
-//! the open-time repair ([`Fts5HistoryStore::with_sync_state`]) restores the
-//! account rows and labels such records need, and the seeding links them to
-//! sync rows, as the spec describes.
+//! `daemon.sqlite` write lock first ([`commit_both`]). A write that adds or
+//! changes records (an upsert, a listing page) commits `history.sqlite`
+//! first: a crash between the two commits leaves records ahead of the sync
+//! state, and the open-time repair ([`Fts5HistoryStore::with_sync_state`])
+//! restores the account rows and labels such records need, and the seeding
+//! links them to sync rows. The open-time steps, whose duplicate merge
+//! removes records, commit `daemon.sqlite` first: a crash between the
+//! commits leaves the loser beside its winner, which the next open merges
+//! again. Neither order leaves a sync row or an alias naming a record that
+//! is not there, as the spec describes.
 
 use std::sync::Arc;
 
@@ -113,7 +118,15 @@ impl Fts5HistoryStore {
     /// and the seeding, then the repair of what a crash between the two
     /// files' commits can leave (a keyed session without its account row, or
     /// with a label its account no longer has), in one transaction of each
-    /// file.
+    /// file, `daemon.sqlite`'s committed first ([`CommitOrder::StateFirst`]):
+    /// the merge re-points the loser's sync row and aliases there and
+    /// deletes the loser from `history.sqlite`, so a crash between the
+    /// commits leaves the loser beside its winner for the next open to merge
+    /// again, never a sync row or alias naming the deleted loser. The
+    /// seeding and the repair are safe in this order too: they link and
+    /// restore only sessions `history.sqlite` holds, and the records this
+    /// transaction can roll back are only the merge's deletions and the
+    /// repair's label rewrites, which the next open makes again.
     ///
     /// # Errors
     ///
@@ -146,7 +159,8 @@ impl Fts5HistoryStore {
             Ok((report, repair))
         }
         .await;
-        let (report, repair) = commit_both(tx, Some(state_tx), result).await?;
+        let (report, repair) =
+            commit_both(tx, Some(state_tx), CommitOrder::StateFirst, result).await?;
         if repair != OpenRepairReport::default() {
             tracing::info!(
                 accounts_restored = repair.accounts_restored,
@@ -559,7 +573,7 @@ impl Fts5HistoryStore {
                 mode,
             )
             .await;
-        commit_both(tx, state_tx, result).await
+        commit_both(tx, state_tx, CommitOrder::RecordsFirst, result).await
     }
 
     /// Store `record` under its own id unless a session with that id is
@@ -966,7 +980,7 @@ impl ChatSessionStore for Fts5HistoryStore {
             &sealed,
         )
         .await;
-        commit_both(tx, Some(state_tx), result).await
+        commit_both(tx, Some(state_tx), CommitOrder::RecordsFirst, result).await
     }
 
     async fn store_sync_read(
@@ -1039,43 +1053,70 @@ fn combined_open_report(
     merged
 }
 
-/// Commit `history.sqlite`'s transaction, then the sync state's, when
-/// `result` is `Ok`; roll both back otherwise. `history.sqlite` goes first, so
-/// a crash between the two commits leaves records ahead of the sync state,
-/// which the open-time repair and seeding restore
-/// ([`Fts5HistoryStore::with_sync_state`]); never sync rows naming a record
-/// that is not there.
+/// Which file's transaction [`commit_both`] commits first (spec
+/// `Encrypted-Chat-History-Database.md` § "Page-level encryption of the
+/// history database (SDS2, SDS3)", "Every write to both files").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommitOrder {
+    /// `history.sqlite` first, for a write that adds or changes records (an
+    /// upsert, a listing page): a crash between the two commits leaves
+    /// records ahead of the sync state, which the open-time repair and
+    /// seeding restore ([`Fts5HistoryStore::with_sync_state`]).
+    RecordsFirst,
+    /// `daemon.sqlite` first, for a write that removes records (the
+    /// open-time duplicate merge, `Chat-History-Sync-State.md` §6.3): it
+    /// re-points the loser's sync row and aliases before the loser's
+    /// deletion commits, so a crash between the two commits leaves the loser
+    /// beside its winner, which the next open merges again.
+    StateFirst,
+}
+
+/// Commit `history.sqlite`'s transaction `tx` and the sync state's
+/// `state_tx` in `order` when `result` is `Ok`; roll both back otherwise
+/// (and the second one when the first one's commit fails). Either order
+/// keeps the spec's guarantee for the writes it is chosen for: a crash
+/// between the two commits never leaves a sync row or an alias naming a
+/// record that is not there. Without a sync-state transaction, `order` does
+/// not apply.
 async fn commit_both<T>(
     tx: ImmediateTx,
     state_tx: Option<ImmediateTx>,
+    order: CommitOrder,
     result: ChatHistoryResult<T>,
 ) -> ChatHistoryResult<T> {
-    let committed = tx.finish(result).await;
-    match (committed, state_tx) {
-        (Ok(value), Some(state)) => {
-            if crash_after_first_commit() {
-                state.rollback().await;
-                return Err(injected_crash());
-            }
-            state.commit().await.map(|()| value)
+    let Some(state_tx) = state_tx else {
+        return tx.finish(result).await;
+    };
+    let (first, second) = match order {
+        CommitOrder::RecordsFirst => (tx, state_tx),
+        CommitOrder::StateFirst => (state_tx, tx),
+    };
+    let value = match first.finish(result).await {
+        Ok(value) => value,
+        Err(error) => {
+            second.rollback().await;
+            return Err(error);
         }
-        (Ok(value), None) => Ok(value),
-        (Err(error), Some(state)) => {
-            state.rollback().await;
-            Err(error)
-        }
-        (Err(error), None) => Err(error),
+    };
+    if crash_after_first_commit() {
+        second.rollback().await;
+        return Err(injected_crash());
     }
+    second.commit().await.map(|()| value)
 }
 
-/// The open-time repair of what a crash between the two commits can leave
-/// (see [`commit_both`]): a keyed session whose account has no row gets one,
-/// with the session's label, as the write would have created it; and the
-/// sessions of an account whose label differs from the account's (a label
-/// rewrite committed in `history.sqlite` only) take the account's label
-/// again, so that every keyed session's label is its account's (spec
+/// The open-time repair of what a crash between the two commits of a write
+/// committed `history.sqlite` first ([`CommitOrder::RecordsFirst`]) can
+/// leave: a keyed session whose account has no row gets one, with the
+/// session's label, as the write would have created it; and the sessions of
+/// an account whose label differs from the account's (a label rewrite
+/// committed in `history.sqlite` only) take the account's label again, so
+/// that every keyed session's label is its account's (spec
 /// `Chat-History-Sync-State.md` §4.1.3). A missing sync row is the
-/// seeding's to restore, which runs before this.
+/// seeding's to restore, which runs before this. What a crash in the
+/// open-time steps' own commits ([`CommitOrder::StateFirst`]) leaves, a
+/// loser beside its winner, is the duplicate merge's to finish, which runs
+/// before both.
 async fn repair_in(
     state: &mut AnyConnection,
     records: &mut AnyConnection,
