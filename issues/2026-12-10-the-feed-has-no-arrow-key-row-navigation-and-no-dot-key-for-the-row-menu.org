@@ -1,0 +1,37 @@
+#+TITLE: The feed has no ↑/↓ row navigation and no "." key for the row menu
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/shared/src/components/activity-feed/ActivityFeedView.tsx= (=Row= =onKeyDown=)
+  :spec: =specs/Design-System/WebUI/activity-feed.md= FEED-78, § 6 Interaction states
+  :severity: medium -- keyboard readers must Tab through every control of every row
+  :END:
+
+* Observed
+
+  =Row='s =onKeyDown= (=ActivityFeedView.tsx:741-750@0abed1535a=) handles only
+  =ContextMenu= and Shift+F10. No handler moves focus between rows.
+
+* Expected
+
+  =activity-feed.md:610-613@0abed1535a= (FEED-78): "Keyboard: Tab enters the
+  feed; ↑/↓ move between rows, Enter expands, =.= or Shift+F10 opens the row
+  menu, Ctrl+F / =/= opens timeline search …". (The search part is already
+  recorded: =issues/2026-11-30-the-feed-requires-a-timeline-search-whose-overlay-its-own-spec-deleted.org=.)
+
+* Evidence
+
+  Inferred from code reading; =grep -rn "ArrowUp\|ArrowDown" webui/shared/src/components/activity-feed webui/app/src/components/task-details/ActivityFeed.tsx=
+  finds only =RowMenu.tsx:103-106= (inside the open menu).
+
+* Reproduction / test idea
+
+  vitest + user-event: focus the first row, press ↓ twice, assert focus is on
+  the third =[data-feed-row]=; press "." and assert =[data-af-menu]= opens.
+
+* Related
+
+  FEED-46/47 row-actions draft and FEED-39 keyboard draft of this audit.

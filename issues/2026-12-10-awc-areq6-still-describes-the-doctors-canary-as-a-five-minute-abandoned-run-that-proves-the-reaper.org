@@ -1,0 +1,80 @@
+#+TITLE: AWC-AREQ6 still describes =ah cloud aws doctor --canary= as a five-minute abandoned run that proves the reaper; the doctor section, the CLI page and the code run a 15-minute canary the doctor tears down itself
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (spec-vs-implementation audit, code reading)
+  :area: =specs/Cloud-VM-AWS-Account-Contract.md= (AWC-AREQ6); =crates/ah-cloud-vm/src/aws_doctor.rs= (=CanaryOptions=, =run_canary=)
+  :spec: =specs/Cloud-VM-AWS-Account-Contract.md= AWC-AREQ6 vs "The doctor"; =specs/CLI/cloud-aws.md= "ah cloud aws doctor" (=--canary=)
+  :severity: medium
+  :END:
+
+* Observed
+
+  The code follows the doctor section and the CLI page: a 15-minute
+  deadline, the guest's dead-man kept, and the doctor's own teardown.
+
+  #+begin_src rust
+  // crates/ah-cloud-vm/src/aws_doctor.rs:1094-1100@0abed1535 (impl Default for CanaryOptions)
+  deadline_after: Duration::from_secs(15 * 60),
+  #+end_src
+
+  =run_canary= (aws_doctor.rs:2224ff@0abed1535) launches "the first type
+  of =[cloud.aws.limits] instance-types=" (=flavor:
+  adapter.config().limits.instance_types.first()=, :2294), then tears the
+  run down and verifies nothing remains; it never waits for the reaper.
+
+* Expected
+
+  The contract contradicts itself (and the CLI page):
+
+  - specs/Cloud-VM-AWS-Account-Contract.md:143-146@0abed1535,
+    *AWC-AREQ6* (an authoritative requirement): "Its checks are
+    read-only except the optional *canary*, which launches the smallest
+    instance with a five-minute deadline and a deliberately abandoned run
+    and confirms the reaper deletes it (it costs cents and proves L3 end
+    to end)."
+  - specs/Cloud-VM-AWS-Account-Contract.md:651-660@0abed1535, "The
+    doctor" → "The canary": "of the first type of =[cloud.aws.limits]
+    instance-types= ... with a deadline 15 minutes after the launch ...
+    the doctor tears the run down itself ... The canary does not prove
+    the reaper"; and :591 says these details "refine AWC-AREQ6 and change
+    no other requirement".
+  - specs/CLI/cloud-aws.md:45-49@0abed1535 (=--canary=): "the first
+    type of [cloud.aws.limits] instance-types with a 15-minute deadline
+    ... then tear it down and verify nothing remains."
+
+  The change was the manager's decision of 2026-12-05 (decision (5) in
+  =milestones/2026-11-25-AWS-Provisioning-Contract.milestones.org=:413:
+  "the canary keeps the guest's dead-man, has a 15-minute deadline and is
+  torn down by the doctor itself ... the deliberate proof that the
+  account's reaper removes an abandoned run is the proof run's (AWP6)"),
+  but AWC-AREQ6 was not amended, so the authoritative text still promises
+  an L3 proof the command does not give. The same milestone's AWP3
+  deliverable (line 362) also still reads "=--canary= (smallest
+  instance, five-minute deadline, abandoned run, confirms the reaper
+  removes it)", checked =[X]=.
+
+  AWC-AREQ6 should be amended (with the operator's approval it needs) to
+  the decided canary, pointing at AWP6 for the reaper's proof.
+
+* Evidence
+
+  Spec reading plus code reading at 0abed1535; not measured. Searched
+  =issues/= for =canary= (only unrelated hits: sandbox enforcement
+  canaries, layer-3 timeout canary) and the AWS milestone for an open
+  item on the AREQ text (none).
+
+* Reproduction or test idea
+
+  A spec lint or review check: AWC-AREQ6's canary sentence and "The
+  doctor" → "The canary" must name the same deadline and the same
+  teardown; today one says five minutes and abandoned, the other 15
+  minutes and torn down.
+
+* Related
+
+  - =crates/ah-cli/src/cloud/aws.rs:106-110= (=DoctorArgs::canary= help
+    still says "the smallest allowed instance"), drafted separately as a
+    help-text issue.

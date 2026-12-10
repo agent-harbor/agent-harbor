@@ -1,0 +1,70 @@
+#+TITLE: The macOS multi-version spec says implemented for Ventura and Tahoe, but the tree has no Ventura packages and a placeholder Tahoe hash
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: specs/Internal/macOS-Multi-Version-Support.md, specs/Internal/ADR-macOS-Installation-Images.md, nix/vm-recipes/default.nix
+  :spec: specs/Internal/macOS-Multi-Version-Support.md (Status, § Goals, § Version-Specific Configurations, § Package Structure, § Changelog)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =nix/vm-recipes/default.nix= defines macOS packages for Sonoma, Sequoia and Tahoe only. No
+  =macos-ventura-*= attribute exists anywhere under =nix/= (=git grep -i ventura 3ea0520f -- nix/=
+  → no output). For Tahoe, =macos-tahoe-installassistant= is
+  =fetchMacOSInstallAssistant { majorVersion = 16; sha256 = lib.fakeSha256; }= with the comment
+  "Will be updated after first build", so the fixed-output fetch, and every package built on it
+  (=macos-tahoe-vm=, =macos-tahoe-vm-test=), fails with a hash mismatch by construction.
+  =milestones/VM-Recipes-for-Multi-OS-Testing.status.md= agrees with the code, not the spec:
+  "M22: ⏸️ Tahoe VM build pending Sequoia completion"; the Ventura packages it describes
+  (=macos-ventura-basesystem=, =-installassistant=, =-vm=, =unattended-ventura.yml=) are no longer
+  in the tree.
+
+* Expected
+
+  What the spec claims:
+  - Header: "Status: Implemented".
+  - § Goals 1: "Build VMs for macOS 13 (Ventura), 14 (Sonoma), 15 (Sequoia), and 16 (Tahoe)".
+  - § Version-Specific Configurations: a Ventura row with =unattended-ventura.yml=.
+  - § Package Structure: =macos-<version>-{basesystem,installassistant,vm,vm-test}= per version.
+  - § Changelog 2026-01-28: "✅ Ventura (13.x): Working and tested", "✅ Tahoe (16.x): YAML config
+    created, ready to build".
+  - ADR-macOS-Installation-Images.md § Changelog: "Implemented for Sonoma, Sequoia, Tahoe";
+    § Verification: "⏳ Tahoe (16.x): Ready to build".
+  Either the packages exist and build, or the status says which versions are supported and which
+  are pending.
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  At agents 3ea0520f:
+  - =specs/Internal/macOS-Multi-Version-Support.md=: lines 4, 9, 13, 195, 377-392, 644-649.
+  - =specs/Internal/ADR-macOS-Installation-Images.md=: lines 233-237, 357.
+  - =nix/vm-recipes/default.nix=: lines 184-210 (Tahoe fetchers; =lib.fakeSha256= at line 205), 216-345
+    (Sonoma/Sequoia/Tahoe VMs; no Ventura).
+  - =milestones/VM-Recipes-for-Multi-OS-Testing.status.md=: lines 12, 47-48, 1018-1050, 1367-1389.
+
+* Suggested direction
+
+  Downgrade the status to "Implemented for Sonoma and Sequoia; Tahoe pending (M22); Ventura
+  dropped" (or restore the Ventura packages if they are still wanted), and point the version table
+  at the status tracker instead of restating it.
+
+* Related
+
+  - =issues/2026-12-10-the-internal-vm-docs-describe-a-fleets-repository-layout-and-future-windows-and-macos-phases-the-tree-has-moved-past.org=
+
+* Confirmation
+
+  Not yet confirmed.
+
+  On a Linux host: =nix eval .#packages.x86_64-linux --apply 'ps: builtins.filter (n: builtins.match "macos-ventura.*" n != null) (builtins.attrNames ps)'=
+  returns =[ ]=, and =nix eval --raw .#packages.x86_64-linux.macos-tahoe-installassistant.outputHash=
+  returns the fake hash (=sha256-AAAA...=). Negative control: the same evaluation for
+  =macos-sequoia-installassistant= returns the real hash pinned in =default.nix=.

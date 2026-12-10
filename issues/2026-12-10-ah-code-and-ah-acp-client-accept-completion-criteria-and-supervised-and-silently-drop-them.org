@@ -1,0 +1,79 @@
+#+TITLE: ah code and ah acp client accept --completion-criteria (and --supervised) and silently drop them
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f0
+  :area: crates/ah-cli/src/common_agent_flags.rs (into_agent_start_args), crates/ah-cli/src/code.rs, crates/ah-cli/src/acp.rs
+  :spec: specs/Task-Completion-Criteria.md TCC-AREQ1; specs/CLI/direct-launchers.md; specs/CLI/code.md
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =CommonAgentFlags= declares =--supervised= and =--completion-criteria <FILE>=
+  (=crates/ah-cli/src/common_agent_flags.rs:200-211@3ea0520f0=). Its help
+  says: "Only a supervised launch carries it (the daemon evaluates it); an
+  unsupervised launch refuses it."
+
+  The struct is flattened into =ah code= (=CodeArgs=, =code.rs:26=) and
+  =ah acp client= (=AcpClientArgs=, =acp.rs:112=). Both =run= methods call
+  =common.into_agent_start_args(..)= and then =AgentStartArgs::run()=
+  (=code.rs:52-56=, =acp.rs:127-139=). =into_agent_start_args=
+  (=common_agent_flags.rs:1077=) never reads =completion_criteria= or
+  =supervised=, and =AgentStartArgs= (=agent/start.rs:3788=) has neither
+  field. So both flags are parsed and then dropped. The agent runs in the
+  foreground, unsupervised, as if no criteria had been declared. Nothing is
+  printed about it.
+
+  The refusal exists only on the direct-launcher path:
+  =crates/ah-cli/src/agent_launchers.rs:3879-3890= runs
+  =supervised_cli_launch::run= for =--supervised=, else bails with
+  "--completion-criteria needs a supervised launch (--supervised)".
+  =ah <agent>= and =ah session new= (an =AgentLaunch=) take that path.
+  =ah code= and =ah acp client= do not.
+
+* Expected
+
+  - =specs/Task-Completion-Criteria.md:96-100@3ea0520f0= (TCC-AREQ1):
+    "=ah <agent> --supervised --completion-criteria <FILE>= ... carries the same
+    object in the task the daemon creates for the supervised launch ... An
+    unsupervised direct launch refuses the flag." And =:110-118=: both routes
+    "refuse criteria" because nothing on them could evaluate them.
+  - =specs/CLI/direct-launchers.md:130-134@3ea0520f0=: "=--completion-criteria
+    <FILE>= ... Needs --supervised (the daemon evaluates them); refused
+    otherwise."
+  - =specs/CLI/code.md:13-22@3ea0520f0=: =ah code= is "Like the direct agent
+    launchers", and "(All common options from section 20 apply)".
+
+* Evidence
+
+  Found by reading code at 3ea0520f0; nothing was run.
+
+  - =rg -n 'completion_criteria' crates/ah-cli/src/common_agent_flags.rs= finds
+    only the declaration (=211=) and a test constructor (=2840=).
+    =rg -n 'supervised' crates/ah-cli/src/agent/start.rs= finds no field.
+  - This is inferred from the code. It was not measured.
+  - Fix direction (not applied): route =ah code= through the direct-launcher
+    path, or refuse both flags in =into_agent_start_args= callers that cannot
+    honour them.
+
+* Related
+
+  - specs/Agent-Session-Supervision.md §3.2 (=--supervised= being dropped
+    belongs to that spec too)
+  - issues/2026-12-10-completion-criteria-are-never-evaluated-when-an-image-backed-starting-point-hands-the-session-to-a-container-or-cloud-vm.org
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Reproduction: =ah code --completion-criteria /tmp/c.json "x"= with any valid
+  file, and =ah code --supervised --completion-criteria /tmp/c.json "x"=. I
+  expect both to start an unsupervised foreground agent and exit 0, with no
+  refusal. A CLI test could assert that the first is refused with the
+  direct-launcher message, and that the second either reaches
+  =supervised_cli_launch::run= or is refused.

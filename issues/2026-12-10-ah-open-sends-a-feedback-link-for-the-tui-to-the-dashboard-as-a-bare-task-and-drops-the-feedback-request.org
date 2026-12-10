@@ -50,6 +50,8 @@
 
 * Confirmation
 
+  Not yet confirmed.
+
   With a primary dashboard running and no app (=AH_DESKTOP_APP=none=), run
   =ah open 'agent-harbor://task/<id>?feedback=fb1&surface=tui'=. Check: the
   JSON line is =delivered= and the dashboard shows the task with no feedback

@@ -1,0 +1,46 @@
+#+TITLE: probe-agent-fault-matrix rows omit the agent version, binary path, platform, transport mode and model every experiment must record
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading in a spec-vs-implementation audit; not measured)
+  :area: scripts/probe_agent_fault_matrix.py summarize_probe; scripts/probe_agent_credential_reload.py main result
+  :spec: specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md § Experiment Matrix
+  :severity: medium -- the documented record format is missing fields, so a stored row cannot be tied to the agent version whose behaviour it measured; the spec stresses that retry behaviour is version-specific (OpenCode 1.14.35 vs dev)
+  :END:
+
+* Observed
+
+  The reload probe's result object (scripts/probe_agent_credential_reload.py:1841-1866@0abed1535a)
+  records agent, auth_scenario, billing_model, subscription_protocol,
+  origin_hosts, routes, credential_path, fault_status, fault_profile, attempt
+  counts, classification and attempts. It records no agent version, no agent
+  binary path (ProbeSpec.binary_name is not copied), no platform, no transport
+  mode and no model (the model is hard-coded in each ProbeSpec command, e.g.
+  "gpt-5.5" at :1128-1129, and not reported).
+  summarize_probe in scripts/probe_agent_fault_matrix.py:64-90@0abed1535a copies
+  only fields of that object, so the matrix rows lack the same fields.
+
+* Expected
+
+  Fault-Injection-and-Credential-Switching.md:1333-1342@0abed1535a: "Every
+  experiment must run under transparent proxy injection and must record: Agent
+  name, version, binary path, platform, and transport mode. Provider hostname,
+  model, and route rule. ..."
+  Also :161-163: record "the exact agent version and fault payload that drove
+  each retry-or-halt decision".
+
+* Evidence
+
+  Code reading. Run `just probe-agent-fault-matrix 60 --agent codex --fault-status 505 --output /tmp/m.json`
+  and inspect a row: a correct runner shows agent_version (e.g. from
+  `codex --version`), agent_binary, platform, transport and model; the current
+  one shows none of them.
+
+* Related
+
+  - milestones/2026-11-30-Fault-Injection-and-Forking-Gaps.milestones.org AFG-M3
+    (same runner; covers the loopback boundary, not the record fields).
+  - The newer scripts/probe_agent_credential_switch.py records per agent version;
+    the fault matrix is still the runner the spec prescribes for F1-F7.

@@ -1,0 +1,48 @@
+#+TITLE: Claude-Code-Recording-Notes.md says thinking blocks are never captured and =is_thinking= is always false; the watcher emits thinking messages
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading in a spec-vs-implementation audit; not measured)
+  :area: crates/ah-agents/src/session_watchers/claude_code.rs (=convert_blocks=)
+  :spec: specs/3rd-Party-Agents/Claude-Code-Recording-Notes.md § Session Conversion Notes, "Thinking blocks"
+  :severity: low -- spec text only; a converter written from the spec would drop thinking that Agent Harbor records
+  :END:
+
+* Observed
+
+  =convert_blocks= (session_watchers/claude_code.rs:843-917@0abed1535a) turns
+  a non-empty =thinking= block into an agent message with =is_thinking: true=:
+  #+begin_example
+  ClaudeContentBlock::Thinking { thinking, .. } if !thinking.is_empty() => {
+      (true, thinking.as_str())
+  }
+  ...
+  SessionEntryType::AgentMessage { content, is_thinking: true }
+  #+end_example
+  Only an empty (redacted) thinking block is skipped. The module's tests
+  cover both cases (around line 1601-1672).
+
+* Expected
+
+  specs/3rd-Party-Agents/Claude-Code-Recording-Notes.md:105@0abed1535a:
+  "Thinking blocks: NOT captured in session files. The =is_thinking= field is
+  always false in the watcher; thinking content is stripped before
+  serialization."
+
+  docs/research/Claude-Session-File-Format.md:481-494@0abed1535a describes the
+  current behaviour: thinking blocks are present, most are redacted to a
+  signature, and a non-empty one is a thinking message.
+
+* Evidence
+
+  Code reading. The existing unit test of FSA2 round C2 in
+  session_watchers/claude_code.rs (records with ={"type":"thinking","thinking":"one"}=)
+  shows a =think:= event. The spec line should say that Claude Code 2.1
+  redacts most thinking, and that non-empty thinking is recorded with
+  =is_thinking: true=.
+
+* Related
+
+  issues-draft 2026-12-10-claude-recording-notes-session-format-misstates-project-dir-encoding-and-entry-field-names.org.

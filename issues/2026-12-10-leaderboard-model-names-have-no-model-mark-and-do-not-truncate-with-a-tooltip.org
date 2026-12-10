@@ -1,0 +1,31 @@
+#+TITLE: Leaderboard model names have no model mark and do not truncate with a tooltip
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/pages/leaderboard/LeaderboardPageView.tsx= (=LeaderboardPageView=)
+  :spec: =specs/Design-System/WebUI/arena-leaderboard.md= ARENA-24, § 2.2
+  :severity: low -- missing mark; long names widen the column
+  :END:
+
+* Observed
+
+  webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:153@0abed1535a: =<td class="px-3 py-2.5 font-medium text-primary">{rating.modelName}</td>=: text only, no mark, no =truncate=/=max-w=, no =title=.
+
+* Expected
+
+  arena-leaderboard.md:137-138@0abed1535a (ARENA-24): "The model mark (16–20 px) and friendly name (14 px 500); long names truncate with a tooltip at ~280 px."
+
+* Evidence
+
+  Read of LeaderboardPageView.tsx. Inferred from code reading.
+
+* Reproduction / test idea
+
+  vitest: a rating with a 60-character name renders a cell with =truncate max-w-[280px]= and =title= equal to the full name, preceded by a 16–20 px mark.
+
+* Related
+
+  ARENA-8 (same mark in the arena reveal).

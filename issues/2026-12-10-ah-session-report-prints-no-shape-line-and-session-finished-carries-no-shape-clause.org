@@ -1,0 +1,63 @@
+#+TITLE: =ah session report= prints no shape line, its report stores no =shape=, and =session.finished= carries no shape clause
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec/implementation audit; not measured)
+  :area: =crates/ah-cli/src/session_report.rs= (=SessionReport=, =render=); =crates/ah-cli/src/session_settle.rs=; =crates/ah-notification-routing= (=session.finished= summary)
+  :spec: =specs/CLI/session.md= § "ah session report" and § "The shape line", lines 740-743, 771-773, 785-866 @0abed1535a
+  :severity: medium
+  :END:
+
+* Observed
+
+  =SessionReport= (=crates/ah-cli/src/session_report.rs:317-440@0abed1535a=)
+  has no =shape= object and none of its fields (=final_message_bytes=,
+  =final_message_lines=, =final_message_truncated=, =uncommitted_files=,
+  =uncommitted_new_files=, =diff_files=, =diff_insertions=,
+  =diff_deletions=, =turns=, =tool_calls=, =retries=, =restarts=,
+  =stall_warnings=, =log_bytes=). =render= (=session_report.rs:1220=) prints
+  the verdict, the retry line, the annotations and =next:=; no =shape:= line.
+  No crate on =origin/agents= names any of those fields, so the settle step
+  measures none of them and the =session.finished= summary has no shape
+  clause. The only related stored fact is =conclusion_truncated=.
+
+* Expected
+
+  =specs/CLI/session.md:793-795@0abed1535a= (§ "The shape line"): "one line
+  of numbers Agent Harbor measured itself when the session settled, printed
+  after the verdict and before the retry line", with the field table at
+  lines 835-845, =n/a= for unobserved fields, stored with the report as its
+  =shape= object under =--json= (lines 847-852), and (lines 854-861) "The
+  event's summary ends with a shape clause". Lines 740-743 list the SHAPE
+  among the five things the concise output states, and lines 771-773 say
+  "How long the kept message is, and whether the bound cut it, is stated on
+  the shape line." No status marker makes the section planned. The same
+  requirement is restated in =specs/Sub-Session-Reporting.md:245-253= and
+  its Tests (line 268), and in =specs/Agent-Notification-Channel.md:1071-1083=.
+
+* Evidence
+
+  Inferred from code reading: =git grep -n -E
+  'final_message_bytes|diff_insertions|stall_warnings|log_bytes|uncommitted_new_files|final_message_truncated'
+  origin/agents -- crates/= returns nothing; =git grep -i shape
+  origin/agents -- crates/ah-cli/src/session_report.rs= finds only prose
+  comments. No milestone or issue names the shape line (=git grep -i 'shape
+  line' origin/agents -- milestones issues= returns nothing).
+
+* Reproduction
+
+  Run any detached launch (=ah codex --detach "hello"=), wait for it to
+  settle, then =ah session report <id>= and =ah --json session report <id>=:
+  expected a =shape: …= line between the verdict and the retry line and a
+  =shape= object in the JSON; neither appears. A render unit test over a
+  settled =SessionReport= would pin the line.
+
+* Related
+
+  - =specs/Sub-Session-Reporting.md= § "How the result reaches the parent"
+    (triage clause, tests).
+  - =specs/Agent-Notification-Channel.md= § "What the notification may say".
+  - =issues/2026-10-27-ah-session-report-presents-a-truncated-final-message-conclusion-as-complete.org=
+    (the truncation flag the shape line should report).

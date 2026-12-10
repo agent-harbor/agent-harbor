@@ -1,0 +1,33 @@
+#+TITLE: DASH-11 requires blank placeholder activity rows that DASH-74 lists as an anti-pattern
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =specs/Design-System/WebUI/dashboard.md= (DASH-11, DASH-74)
+  :spec: =specs/Design-System/WebUI/dashboard.md= DASH-11, DASH-74
+  :severity: low -- wording conflict inside the brief
+  :END:
+
+* Observed
+
+  =SessionCardView= renders the VM's blank padding lines as empty 20 px rows (webui/shared/src/components/task-feed/session/SessionCardView.tsx:633-660@0abed1535a).
+
+* Expected
+
+  specs/Design-System/WebUI/dashboard.md:129-130@0abed1535a (DASH-11): "before the session's first event the rows are blank placeholders".
+  specs/Design-System/WebUI/dashboard.md:416-417@0abed1535a (DASH-74): "Activity rows that change card height, show placeholders, or jump when an
+  event arrives." Proposed: DASH-74 says "show placeholder text (e.g. "Waiting for agent activity")".
+
+* Evidence
+
+  Reads named above. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  Spec-only change.
+
+* Related
+
+  —

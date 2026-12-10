@@ -1,10 +1,13 @@
 #+TITLE: The third-party-agents media draft names two media staging paths, and the ACP server milestone a third
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents 0abed1535a29 (read, not run)
+  :observed_in: agent-harbor agents @ 0abed1535a29 (spec-vs-implementation audit, code reading; not run)
   :area: =specs/3rd-Party-Agents/README.md= (§ 2 "ACP Background" list, § 3 "Staging & lifecycle design"); =milestones/ACP.server.status.md= (media staging deliverable)
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-3p-c, spec-vs-implementation audit, 2026-12-10
   :END:
 
 * Observed
@@ -36,6 +39,8 @@
 
 * Evidence
 
+  Inferred from reading at 0abed1535a29 (re-checked at 70a2eb2caeb7); nothing was run.
+
   - =grep -n 'ah-media' specs/3rd-Party-Agents/README.md milestones/ACP.server.status.md=
   - =grep -rn 'ah-media\|harborMediaId' crates/= (no matches)
 
@@ -49,4 +54,12 @@
     =session/prompt= is recorded in
     =2026-11-12-the-daemons-acp-socket-closes-every-connection-without-a-remote-server.org=;
     this issue is only about the path contradiction.
-  - Audit ledger =Measurements/2026-12-10-spec-impl-audit-ah-3p-c.md=.
+  - Audit ledger =docs/audits/2026-12-10-spec-impl-audit-ah-3p-c.md=.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Two documents disagree and no program checks either statement. It is
+  confirmed by an independent reader re-checking both quotes at the current
+  tip, and resolved by the owner choosing which statement governs.

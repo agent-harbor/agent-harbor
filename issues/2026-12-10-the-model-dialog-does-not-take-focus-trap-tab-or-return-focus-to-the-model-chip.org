@@ -1,0 +1,39 @@
+#+TITLE: The model dialog does not take focus, trap Tab, or return focus to the model chip when it closes
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/components/task-details/ModelSwitchDialog.tsx= (=ModelSwitchDialog=)
+  :spec: =specs/Design-System/WebUI/instruction-card.md= CARD-21, § 2.4 The popups and the model dialog
+  :severity: medium -- an aria-modal dialog whose focus stays on the page behind it
+  :END:
+
+* Observed
+
+  The dialog is =role="dialog" aria-modal="true"= (webui/app/src/components/task-details/ModelSwitchDialog.tsx:82-90@0abed1535a) but its only key
+  handler is a document-level Escape (webui/app/src/components/task-details/ModelSwitchDialog.tsx:62-72@0abed1535a); it never focuses its contents, has
+  no Tab trap, and =vm.close()= does not refocus the chip. =grep -n "'Tab'\|focus()"
+  webui/app/src/components/task-details/ModelSwitchDialog.tsx webui/app/src/pages/task-details/session-models.ts= finds nothing. The cost and
+  context popups do all three (StatusRowChips =trapTab=, =close(true)=).
+
+* Expected
+
+  specs/Design-System/WebUI/instruction-card.md:230-232@0abed1535a (CARD-21): "Popups close on Escape and outside click, return focus to
+  their chip, trap Tab while modal (the dialog), and are fully operable by keyboard
+  (arrows in lists)."
+
+* Evidence
+
+  Code reading of the component and its VM.
+
+* Reproduction / test idea
+
+  Vitest: open the dialog from =usage-model=, expect =document.activeElement= inside
+  =model-switch-dialog=; Tab past the last button stays inside; Escape closes and
+  focuses =usage-model=.
+
+* Related
+
+  modals-and-popups.md (POP focus rules).

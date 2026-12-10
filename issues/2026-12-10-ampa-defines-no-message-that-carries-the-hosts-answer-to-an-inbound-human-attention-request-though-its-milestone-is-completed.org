@@ -1,0 +1,117 @@
+#+TITLE: AMPA defines no message that carries the host's answer to an inbound/human_attention request, though its milestone is completed
+
+* Issue
+  :PROPERTIES:
+  :status: provisional (awaiting decision)
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 85225edc19
+  :area: specs/Agent-Messaging-and-Presence-Adapters.md, milestones/AMPA-v1.1.milestones.org, crates/ah-ampa-ui-adapter-sdk/src/lib.rs
+  :kind: contradiction
+  :severity: medium
+  :source: review-ah-p5, spec deep review, 2026-12-10
+  :spec: specs/Agent-Messaging-and-Presence-Adapters.md § 5.2 "inbound/* — adapter pushes events to host", § 5.7 "tool/*", § 4.1 "Handshake", § 11.7 "Per-method payloads", § 12.1 "Protocol version"; specs/UI-Automation-Adapter-Authoring.md § "2. First-time login (human bootstrap)"
+  :END:
+
+* Observed
+
+  AMPA's § 5.2 row for =inbound/human_attention= (line 291) says the host's
+  reply is "delivered as a =tool/event= or as a follow-up
+  =inbound/human_attention_response= notification per the negotiated
+  =attention_response_mode=". The text under the payload (lines 317-320) gives
+  a different pair: "=tool/event= notification carrying ={ correlation_id,
+  response: ResponsePayload }=, if the adapter declared
+  =attention_response_mode = "tool_event"= in =init/initialize=; or
+  =outbound/send=-style =attention_response= request, if
+  =attention_response_mode = "request"=."
+
+  Neither option fits the rest of the spec:
+
+  - =tool/event= flows adapter → host (§ 5.7 table, line 386), and its payload
+    is ={ correlation_id, event: JsonValue }= (§ 11.7, line 995), not
+    =response=.
+  - =inbound/*= is the adapter → host namespace (line 223). A host-sent
+    =inbound/human_attention_response= would break that, and the spec defines
+    no such method.
+  - No method named =attention_response= is defined.
+  - =attention_response_mode= appears only at lines 291 and 319-320. It is not
+    in the § 4.1 handshake (the =capabilities= at line 210 define no such
+    field), not in § 7, and not in the manifest (§ 8).
+
+  § 12.1 (line 1012) has the receiver "Treat unknown notification methods as
+  no-ops (the receiving peer logs and drops)". A host that answers with one
+  of the notification readings, to an adapter that expects another, loses
+  the operator's answer without an error, and the adapter waits until the
+  request expires. Only the request reading (=attention_response=) draws an
+  error, =-32601 method_not_found= (§ 12.1, line 1011), and that error
+  reaches the host, not the operator.
+  UI-Automation-Adapter-Authoring.md § 2 step 5 (lines 239-240) also has the
+  adapter "resolve" the request itself when it sees a login. No message
+  withdraws a request.
+
+  milestones/AMPA-v1.1.milestones.org marks E.3, "inbound/human_attention
+  notification kind", =:status: completed= (line 382). All four of its
+  deliverables are unchecked (lines 398-414), including "Response routing per
+  =attention_response_mode= ({tool/event, inbound/human_attention_response})".
+  No AMPA wire protocol is implemented. The in-tree SDK avoids the
+  question: =request_human_attention= calls
+  =ampa_request_human_attention= on an in-process router and awaits the
+  answer there (crates/ah-ampa-ui-adapter-sdk/src/lib.rs lines 549-577), with
+  no wire message.
+
+* Expected
+
+  Not specified. Proposed: one host → adapter Request carries the outcome,
+  e.g. =attention/resolve { correlation_id, outcome: answered | declined |
+  expired | withdrawn, response? }=, and one adapter → host
+  =attention/withdraw { correlation_id }= retracts the notification when the
+  adapter resolves the situation itself. Delete =attention_response_mode=.
+  Define both payloads in § 11.7. Reopen E.3 until its deliverables are met.
+
+* Evidence
+
+  Inferred from reading at agents 85225edc19. Nothing was run. Searched:
+  =rg -n 'attention_response_mode|human_attention_response' specs/ crates/ milestones/=
+  finds only AMPA lines 291 and 319-320 and the milestone (lines 393 and
+  411-412). Under =crates/=, =inbound/human_attention= and
+  =attention_response_mode= appear only in doc comments.
+
+  An independent reader (a separate sub-agent, given only the claim and its
+  citations) re-read every cite at 85225edc and upheld the finding as a
+  contradiction of medium severity. It added two points, both used above: the
+  two passages disagree with each other, and the =capabilities= object at
+  line 210 defines no mode.
+
+* Related
+
+  - issues/2026-12-10-an-ampa-attention-request-publishes-the-adapters-handoff-url-to-every-sink-without-the-person-answer-protection.org
+    (the same request's handoff URL).
+  - docs/audits/2026-12-10-spec-deep-review-review-ah-p5.md
+
+* Confirmation
+
+  Not yet confirmed. No program can detect this today, because the wire
+  protocol is not implemented. The independent reader's check upheld it.
+
+  A lint could check it once § 11.7 is the method registry. For every method
+  named in AMPA prose, assert that § 5 has a row for it, that its direction
+  matches its namespace, and that § 11.7 gives its payload. Such a lint fails
+  today on =inbound/human_attention_response= and =attention_response=. It
+  passes under any resolution that defines the reply method.
+
+* Decision needed
+
+  Which message carries the host's answer to =inbound/human_attention=?
+
+  - (a) A new host → adapter Request (proposed above). This is consistent with
+    § 4.2's namespaces and lets the host learn that the adapter received the
+    answer.
+  - (b) Reuse =tool/event= with a host → adapter direction. That changes
+    § 5.7's direction and § 11.7's payload, and =tool/event= is a
+    Notification, so the host cannot know the answer arrived.
+  - (c) =inbound/human_attention_response= sent by the host. That breaks the
+    =inbound/*= direction rule at line 223.
+
+  The spec's order of authority does not settle it: both passages are in the
+  same draft section, and neither is marked as decided. Whichever answer is
+  chosen changes § 5.2, § 5.7 or § 11.7, the E.3 deliverables, and the SDK's
+  =request_human_attention=.

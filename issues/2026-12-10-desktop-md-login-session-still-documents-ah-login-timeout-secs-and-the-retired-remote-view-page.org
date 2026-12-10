@@ -1,0 +1,75 @@
+#+TITLE: desktop.md's ah desktop login-session still documents AH_LOGIN_TIMEOUT_SECS and the retired WebUI /remote-view page, contradicting Interactive-Login-Requests.md
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/use_cmd/desktop/login_session_cmd.rs= (=LoginSessionArgs=, =run_embedded_login_with_display=)
+  :spec: =specs/CLI/desktop.md= "ah desktop login-session"
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-cli-a, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The timeout variable is gone on purpose:
+
+  #+begin_example
+  // The login surface's lifetime is the request's lifetime, not a clock
+  // (Interactive-Login-Requests M2, normative decision 3): there is no
+  // `AH_LOGIN_TIMEOUT_SECS` bound. Pass an unbounded (zero-sentinel) timeout to
+  // the await-login RPC so it waits for as long as the request stays Pending.
+  let login_timeout = Duration::ZERO;
+  #+end_example
+
+  (crates/ah-cli/src/use_cmd/desktop/login_session_cmd.rs:671-676@0abed1535a,
+  =run_embedded_login_with_display=; again at :794-798). =grep -rn 'AH_LOGIN_TIMEOUT_SECS' crates=
+  finds only comments and tests that set it to prove it is ignored.
+
+  A remote-view login is reached through the request-scoped =/novnc/{request_id}/= proxy and the
+  Inbox login card (login_session_cmd.rs:22, 333-357), not a WebUI =/remote-view= page. With
+  =--request= the surface is always remote-view regardless of the local display (:346-347).
+  =LoginSessionArgs= (:215-261) also has =--url=, =--browser= and =--request=, which the CLI spec
+  does not document.
+
+* Expected
+
+  The CLI spec should match the domain spec it defers to. Today the two contradict each other.
+
+  specs/CLI/desktop.md:272-273@0abed1535a ("ah desktop login-session", EXAMPLES):
+
+  #+begin_example
+  # Bind a remote-view login session with a 15-minute timeout
+  AH_LOGIN_TIMEOUT_SECS=900 ah desktop login-session --service gemini
+  #+end_example
+
+  specs/CLI/desktop.md:241-242 and :255-257: the window is surfaced "through the WebUI
+  =/remote-view= flow" and "the user completes login through the WebUI =/remote-view= page".
+
+  specs/Interactive-Login-Requests.md:274-281@0abed1535a (normative decision 3): "There is: - **no
+  =AH_LOGIN_TIMEOUT_SECS=** governing when the window dies — the login window's lifetime is bound to
+  the request, not a clock"; :440 "**No ad-hoc =/remote-view=.**"; and
+  milestones/Interactive-Login-Requests.milestones.org (M6) says "the standalone WebUI =/remote-view=
+  route was retired".
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Code reading plus =grep -n 'AH_LOGIN_TIMEOUT_SECS\|/remote-view' specs/Interactive-Login-Requests.md specs/CLI/desktop.md=.
+  No issue records it. Inferred from code reading, not run.
+
+* Related
+
+  - =2026-12-10-the-ah-desktop-synopsis-gives-wrong-arguments-and-lists-commands-and-options-that-do-not-exist.org=
+    (the removed =remote-view-start/stop= subcommands).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Doc-only: running the spec's example =AH_LOGIN_TIMEOUT_SECS=900 ah desktop login-session --service gemini=
+  gives no 15-minute bound; the window stays until the request ends or Ctrl-C. A lint that fails
+  when a =specs/CLI/= example sets an environment variable no crate reads would catch it.

@@ -1,0 +1,92 @@
+#+TITLE: The macOS install script does not install the snapshot daemon's LaunchDaemon, though User-Onboarding.md and Packaging.md say it does and the Desktop App relies on it
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f0
+  :area: install/install-native.sh (=install_macos=), install/install.sh (=print_completion_message=), install/lib/common.sh
+  :spec: specs/User-Onboarding.md § Install Script Automation ("macOS: LaunchDaemon", "Integration with GUI"); specs/Packaging.md § Native Installation Flow → macOS (DMG/App Bundle), steps 6, 7 and 12
+  :kind: gap
+  :severity: medium
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  On macOS the install script runs =install_macos=
+  (=install/install-native.sh:163-324@3ea0520f0=). It installs tmux with
+  Homebrew, downloads and mounts the DMG, copies =Agent Harbor.app= into
+  =/Applications=, symlinks =/usr/local/bin/ah= to the bundle's =ah-launcher=,
+  and runs =ah system enable-extensions= for FSKit. It never runs
+  =ah-fs-snapshots-daemon install=, with or without =sudo=, and writes no
+  LaunchDaemon. =print_completion_message= then prints only "Agent Harbor
+  installed. Run 'ah --help' to get started." for macOS
+  (=install/install.sh:327-329@3ea0520f0=).
+
+  =setup_snapshot_daemon_launchd_for_macos()= does not exist:
+  =git grep -n setup_snapshot 3ea0520f0 -- install/= finds nothing, and
+  =install/lib/common.sh= mentions the snapshot daemon only for Linux. The
+  omission is deliberate on the code side: =install/README.md:82-92@3ea0520f0=
+  says "The install script does not install the daemon on macOS. Users can
+  install it manually: =sudo ah-fs-snapshots-daemon install= ... Or via the GUI
+  onboarding wizard (macOS .dmg users)." The specs were not changed to match,
+  and the wizard step the README points to cannot install it (see Related).
+
+  So an install-script user on macOS ends without the privileged daemon. The
+  Desktop App's wizard then offers its System Setup step, whose "Install" does
+  nothing either (see Related), and =ah= falls back to an on-demand spawn that
+  cannot bind the root-owned socket.
+
+* Expected
+
+  =specs/User-Onboarding.md:2429-2444@3ea0520f0= ("macOS: LaunchDaemon"):
+  "*Function:* =setup_snapshot_daemon_launchd_for_macos()= *Location:*
+  =install/lib/common.sh= ... 3. Run =sudo "$daemon_bin" install= ... 5. On
+  success: Print "✓ Daemon installed successfully" 6. On failure: Print warning
+  with manual install instructions. *Result:* Daemon installed and running
+  immediately after install script completes."
+
+  =specs/User-Onboarding.md:2446-2464@3ea0520f0= ("Integration with GUI"):
+  "*Install script user*: Single =sudo= prompt during installation → Daemon
+  ready → GUI skips daemon step".
+
+  =specs/Packaging.md= § Native Installation Flow → macOS (DMG/App Bundle),
+  step 7 "Install daemon as LaunchDaemon (using existing sudo) - Execute:
+  =sudo "$daemon_bin" install=", and step 12, whose completion box says "The
+  daemon has been installed and is running."
+
+* Evidence
+
+  Found by reading code at 3ea0520f0; nothing was run. =install/= was read with
+  =git show=.
+
+  - Code read with =git show 3ea0520f0:install/install-native.sh=,
+    =install/install.sh=, =install/lib/common.sh= and =install/README.md=;
+    =git grep -n 'snapshots-daemon.* install' 3ea0520f0 -- install/= finds only
+    the README's manual instruction and a Linux comment.
+  - issues/2026-11-19-packaging-md-specifies-the-macos-install-flow-twice-and-the-second-copy-installs-nix.org
+    already noted that the function does not exist. Its fix (IS-M2, S6)
+    deleted Packaging.md's second macOS flow and said the remaining DMG flow is
+    what =install_macos= follows. That flow's steps 6, 7 and 12 and
+    User-Onboarding.md's section were left as they are, so both specs still
+    promise the install.
+  - Inferred from code, not measured.
+  - Either the script gains the step (the daemon's own =install= subcommand
+    exists and is what the specs name), or both specs are amended to say the
+    macOS install script installs no daemon and name what does.
+
+* Related
+
+  - issues/2026-12-10-the-desktop-wizards-system-setup-step-cannot-install-the-snapshot-daemon-or-the-cli-symlink.org
+  - issues/2026-11-19-packaging-md-specifies-the-macos-install-flow-twice-and-the-second-copy-installs-nix.org (resolved; Packaging.md side only)
+  - issues/2026-11-06-ah-branch-create-agentharborfs-fails-on-macos-because-the-fs-snapshots-daemon-is-not-running-and-cannot-be-spawned-on-demand.org
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Reproduction: on a Mac without the daemon, run =curl -fsSL
+  https://install.agent-harbor.com | sh=, then =ls
+  /Library/LaunchDaemons/com.agentharbor.daemon.plist= and =launchctl print
+  system/com.agentharbor.daemon=: neither exists.

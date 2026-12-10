@@ -1,0 +1,56 @@
+#+TITLE: The marketplace registry env var is =AH_EXTRAS_MARKETPLACE=; the documented =AH_EXTENSIONS_MARKETPLACE= (and =extensions.marketplace= key) do nothing
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: crates/ah-rest-server/src/handlers/config_reload.rs, crates/ah-rest-server/src/handlers/extensions.rs, crates/ah-cli/src/extensions/commands.rs
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =crates/ah-rest-server/src/handlers/config_reload.rs:77@3f2dea326c=
+  (=marketplace_registry_dir=) and
+  =crates/ah-cli/src/extensions/commands.rs:365= read only
+  =AH_EXTRAS_MARKETPLACE=; the server has no =--marketplace= flag;
+  =ExtensionsConfig= (=crates/ah-config-types/src/extensions.rs:316=) has
+  only =default= and =trust=. =browse_marketplace=
+  (=handlers/extensions.rs=) ignores the variable entirely and uses
+  =cwd/.ah/org/extensions= or a path the request names, so even with the
+  old variable =POST /config/reload= diffs one directory while
+  =GET /marketplace/extensions= lists another.
+
+* Expected
+
+  =specs/Extensions.md:2029@3f2dea326c= ("=--marketplace <DIR>= /
+  =AH_EXTENSIONS_MARKETPLACE="), =specs/CLI/config.md:133=,
+  =specs/REST-Service/API.md:10406=, and the configuration-keys inventory
+  (:253, which also lists =extensions.marketplace=; adding it would
+  require reserving "marketplace" as an Extension name, :276).
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only. Audit item EXT-3 in
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  - A security record held until its fix lands.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test, beside =crates/ah-rest-server/tests/config_reload.rs=: set
+  =AH_EXTENSIONS_MARKETPLACE= to a temporary registry, publish an
+  Extension into it, call =POST /api/v1/config/reload= with
+  ={"subsystems":["marketplace"]}= and assert the Extension is in the
+  diff; then assert =GET /api/v1/marketplace/extensions= lists the same
+  directory. Both fail today. Control: the same run with
+  =AH_EXTRAS_MARKETPLACE= set shows the Extension in the reload diff.

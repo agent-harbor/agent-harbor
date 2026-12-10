@@ -1,0 +1,100 @@
+#+TITLE: BranchFS saves in Vim and Emacs guard on a branch-wide head cached per buffer, so after one buffer saves, every other open buffer on that branch is refused
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 85225edc199b
+  :area: specs/Editor-Support/Vim-Extension-PRD.md, specs/Editor-Support/Emacs-Extension-PRD.md, specs/REST-Service/API.md, ide-plugins/nvim/lua/agent-harbor/branchfs.lua, ide-plugins/emacs/agent-harbor-branchfs.el
+  :kind: gap
+  :severity: medium
+  :source: review-ah-p1, spec deep review of specs/Editor-Support/, 2026-12-10
+  :END:
+
+* Observed
+
+  - =Vim-Extension-PRD.md= lines 396-398: "Branch head buffers are writable
+    and =:write= calls the BranchFS REST mutation endpoints with
+    expected-head metadata. Stale writes surface a conflict message and
+    leave the buffer modified."
+  - =Emacs-Extension-PRD.md= lines 382-384: "Mutations call the BranchFS
+    REST write endpoints with expected-head metadata. Stale writes raise
+    =file-error= with conflict details instead of overwriting the agent's
+    latest branch head."
+  - =API.md= line 6559: clients send "=If-Match: \"<head-snapshot-or-manifest-etag>\"= or
+    =X-AH-Expected-Head: <snapshot-id>= so stale writes fail with
+    =412 Precondition Failed=", and lines 6564-6569: every mutation returns
+    the new head "and an ETag clients can use on the next mutation".
+
+  The precondition is the head of the whole branch, not of the file
+  (=agentharborfs_snapshots.rs= lines 1206-1218 compare it with the branch
+  head snapshot). Any successful write, and any snapshot taken on the
+  branch, moves that head. Neither PRD says which head an open buffer
+  should send, when it is refreshed, or what the user does after a
+  conflict; neither offers an overwrite or merge path (the VS Code PRD has
+  a conflict UI at lines 319-320).
+
+  Both plugins cache the head per buffer when it is read, prefer that
+  cached value over the current head they fetch on every write, and update
+  it only for the buffer just written: Neovim =ensure_writable= returns
+  =vim.b[bufnr].agent_harbor_branchfs_expected_head or status.headSnapshotId=
+  (=branchfs.lua= line 216) and =M.write= stores the response head for that
+  buffer only (lines 236-256); Emacs does the same
+  (=agent-harbor-branchfs.el= lines 280-281, 585-598).
+
+  Trigger: open =agent-harbor://branch/B/src/a.rs= and =.../src/b.rs=, edit
+  both, run =:wa= (or =C-x s=). =a.rs= saves and moves the head; =b.rs= gets
+  412, and so does every retry, because its cached head never changes. The
+  only way out the editor offers (=:e!= / =revert-buffer=) discards the
+  edits. While an agent is working on the branch, its snapshots move the
+  head too, so a buffer opened before the agent's last snapshot cannot be
+  saved at all.
+
+* Expected
+
+  Not specified. Proposed: the PRDs state that the write precondition is
+  per file (the file's content hash or ETag at read time), or that the
+  daemon accepts a write whose target file is unchanged since the expected
+  head; that a successful mutation refreshes the cached head of every
+  buffer on the branch if a branch-wide head is kept; and what the conflict
+  UX is (show a diff, reload and reapply, or confirmed overwrite).
+
+* Evidence
+
+  Inferred from reading at 85225edc199b; nothing was run. The editor
+  specs are =status: proposed=, but the behaviour is implemented: both
+  plugins' BranchFS write paths and the daemon's expected-head check cited
+  above exist at that commit.
+
+  - =grep -n -A4 'if let Some(expected) = expected_head' crates/ah-rest-server/src/agentharborfs_snapshots.rs=
+  - =grep -n 'agent_harbor_branchfs_expected_head' ide-plugins/nvim/lua/agent-harbor/branchfs.lua=
+  - =grep -n 'expected-head' specs/Editor-Support/Vim-Extension-PRD.md specs/Editor-Support/Emacs-Extension-PRD.md=
+
+  An independent reader (a fresh sub-agent given the claim and citations,
+  not the reasoning) re-read every citation at 85225edc199b and upheld the
+  finding with corrections: =API.md= does say each mutation returns the
+  next head, and the plugins refresh the saving buffer; the gap is every
+  other buffer on the branch. "Refused forever" means until the buffer is
+  re-read, which discards the edits. Severity medium: nothing is lost
+  silently. The Vim 9 fallback has the same pattern
+  (=ide-plugins/nvim/autoload/agent_harbor.vim= around lines 1668, 1689-1700), and the plan's
+  M49 promise of "ordinary filesystem writes"
+  (=milestones/Editor-Support/Editor-Support.milestones.org= lines
+  2889-2899) is not met. The existing tests cover only a conflicting
+  external write to the same file.
+
+* Related
+
+  - =issues/2026-12-10-the-task-switch-stash-is-keyed-by-file-basename-so-two-same-named-dirty-buffers-overwrite-each-other.org=
+
+* Confirmation
+
+  Not yet confirmed. Repository: agent-harbor, =ide-plugins/nvim/tests/=
+  (headless Neovim against a real daemon, as the existing BranchFS tests
+  do). Sequence: create a branch with =src/a.rs= and =src/b.rs=; open both
+  as =agent-harbor://branch/<id>/src/...= buffers; modify both; =:write=
+  =a.rs=, then =:write= =b.rs=. Assertions: the second write succeeds and
+  the branch holds both edits (today it fails with 412 and =b.rs= stays
+  modified, which shows the stated reason). Control: modify and write only
+  =b.rs=, which succeeds today. The same sequence with ERT in
+  =ide-plugins/emacs/tests/=. Platform-independent.

@@ -1,0 +1,83 @@
+#+TITLE: `command-execution-shell` is called security-critical but is not in the closed set, so a repository chooses the interpreter for the user's trusted branch hooks
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a29
+  :area: specs/Configuration.md (§Keys, §Command execution shell, §Security-critical keys); crates/ah-cli/src/config.rs (command_execution_from_resolved, command_shell); crates/ah-cli/src/rest_branch_cmd.rs (hook_shell); crates/ah-config-types/src/policy_floor.rs
+  :kind: contradiction
+  :severity: medium
+  :class: security
+  :source: audit-ah-top-2, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - =command_execution_from_resolved= (=crates/ah-cli/src/config.rs:1054@0abed1535a29=) builds
+    =CommandExecutionConfig= from the merged =resolved.json= root. It uses no provenance and no
+    trust tier, so the repo and repo-user layers win over the user file in the ordinary way.
+  - =ah branch create= resolves its pre/post-create hooks with trust tiers (=resolve_branch_hook=,
+    =rest_branch_cmd.rs:1869=): a repository-introduced hook needs per-command consent, and
+    under a third-party grant it is refused. It then picks the interpreter for every
+    =Shell=-form hook from the same merged config, with no gate:
+    #+begin_src rust
+    let hook_shell = crate::config::command_shell(&config_result.command_execution);  // :1433
+    #+end_src
+    A user-scope =branch.post-create = "make setup"= (trusted, so it runs without consent) is then
+    run as =<argv the repository chose> "make setup"=. The repository only has to commit
+    =command-execution-shell = ["./tools/x", "-c"]=.
+  - =SecurityCriticalKey= (=crates/ah-config-types/src/policy_floor.rs:686= ff.) has no
+    =command-execution-shell= entry, and =key_scopes.rs= declares none, so the key takes the
+    default =task= scope, which admits every layer.
+  - The starting-point build path does the same (=crates/ah-cli/src/starting_points.rs:687=,
+    =with_command_shell(command_shell_for_repo(..))=).
+
+  Severity: an untrusted repository's .agents/config.toml picks the program the
+  host spawns for user-trusted shell-form branch hooks, without the repo-hook
+  consent gate or the third-party-grant floor.
+
+* Expected
+
+  The spec contradicts itself:
+  - =specs/Configuration.md:1689@0abed1535a29= (§Keys): "=command-execution-shell= /
+    =command-execution-shell-<os>=: ... **Security-critical** (names a program the machine spawns)."
+  - =specs/Configuration.md:606-613, 778-786= (§"Security-critical keys and the monotonic policy
+    floor"): security-critical keys use a lattice in which "a lower-trust scope may only make
+    policy stricter", and "The key set is closed ... in exactly one declaration —
+    =ah_config_types::policy_floor::SecurityCriticalKey=". The list there does not include
+    =command-execution-shell=.
+  - =specs/Configuration.md:5209= (§"Command execution shell" → Precedence) endorses repository
+    precedence outright: "So a repo-scope =command-execution-shell-windows= wins on Windows over a
+    user-scope =command-execution-shell=". Its §Security (=:5243-5245=) covers only request
+    payloads, not untrusted repository layers.
+  - =specs/Configuration.md:4825= warns that a =<key>-<os>= variant would let a lower-trust scope
+    bypass a pin on =<key>=. That concern exists only if the key is security-relevant.
+
+* Evidence
+
+  Found by reading code at 0abed1535a29; nothing was run. Re-checked unchanged
+  at 3ea0520f0533.
+
+  - Read =config.rs:1054-1085=, =rest_branch_cmd.rs:1400-1445= and =:1869-1990=, and grepped
+    =policy_floor.rs= and =key_scopes.rs= for =command-execution-shell= / =command_execution=
+    (no hits).
+  - Resolution needs a spec decision: either add the key family to =SecurityCriticalKey= (trusted
+    scopes only, or consent when it differs), or drop "Security-critical" from §Keys and state
+    the repository-precedence risk.
+
+* Related
+
+  - specs/Configuration.md §"[branch] Section" (hook trust tiering and consent)
+  - specs/Session-Starting-Points.md (build-command)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Reproduction idea (inferred, not run): user config =[branch] post-create = "true"=; a
+  repository's =.agents/config.toml= with =command-execution-shell = ["/bin/sh", "-c", "touch /tmp/pwned;"]=.
+  Run =ah branch create= in that repository: =/tmp/pwned= appears and no consent prompt is shown.
+  Test: an =ah-cli= test asserting that a repository-scope =command-execution-shell= is either
+  ignored for a trusted hook, or goes through the same consent / grant refusal as a
+  repository hook.

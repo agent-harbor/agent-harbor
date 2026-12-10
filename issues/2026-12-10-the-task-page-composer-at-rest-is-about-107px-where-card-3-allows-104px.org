@@ -1,0 +1,35 @@
+#+TITLE: The task page composer at rest is about 107 px high where CARD-3 allows at most 104 px
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/shared/src/components/task-details/InstructionsCard.tsx= (=InstructionsCard= field and bottom row)
+  :spec: =specs/Design-System/WebUI/instruction-card.md= CARD-3, § 2.1 Frame
+  :severity: low -- 3 px over a numbered budget (computed from classes, not measured)
+  :END:
+
+* Observed
+
+  Field wrapper =px-3 pt-2 pb-2= (16 px), field =py-1.5= + 1 px border (14 px), text area
+  =min-h-[2lh]= at =--content-prose-line: 1.55= of 14 px (43.4 px)
+  (webui/shared/src/components/task-details/InstructionsCard.tsx:434-461@0abed1535a; webui/app/src/app.css:2082-2083), then the bottom row =pb-1.5= with
+  28 px controls (34 px, webui/shared/src/components/task-details/InstructionsCard.tsx:589). Total ≈ 107 px.
+
+* Expected
+
+  specs/Design-System/WebUI/instruction-card.md:117-118@0abed1535a (CARD-3): "The card's total height on the task page at rest (empty,
+  GUI) is ≤ 104 px (today 123 px: a 3-row 54 px text area plus a 43 px bottom row)".
+
+* Evidence
+
+  Computed from code; confirm with a Playwright measurement on =pages-taskdetails--default=.
+
+* Reproduction / test idea
+
+  Measure =instructions-card= height at 1280 dark, empty, GUI: expect ≤ 104.
+
+* Related
+
+  specs/Design-System/WebUI/spec-audit.md CARD-3 (spec gap).

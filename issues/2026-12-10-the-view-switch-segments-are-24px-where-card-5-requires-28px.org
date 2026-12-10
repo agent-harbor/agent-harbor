@@ -1,0 +1,36 @@
+#+TITLE: The view switch's segments are 24 px high where CARD-5 requires each segment ≥ 28 px
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/app.css= (=.segmented-item=), =webui/app/src/pages/task-details/SessionViewSwitch.tsx=
+  :spec: =specs/Design-System/WebUI/instruction-card.md= CARD-5, § 2.2 The view switch
+  :severity: low -- a visible size deviation from a numbered requirement; the track is 28 px, the targets 24 px
+  :END:
+
+* Observed
+
+  =.segmented-item= sets =min-height: 1.5rem;= (webui/app/src/app.css:3020@0abed1535a) inside a
+  track with =padding: 2px= (app.css:3006-3013); the GUI segment's button uses =py-0.5=
+  (webui/app/src/pages/task-details/SessionViewSwitch.tsx:84). The switch adds no height override.
+
+* Expected
+
+  specs/Design-System/WebUI/instruction-card.md:127-133@0abed1535a (CARD-5): "...and a text colour and weight change (not colour alone),
+  each segment ≥ 28 px high."
+
+* Evidence
+
+  Code reading of the shared class and the switch; no =h-7= / =min-h-7= on the tabs.
+
+* Reproduction / test idea
+
+  Playwright/storybook play on =pages-taskdetails--default=: measure
+  =[data-testid^="center-view-tab-"]= bounding boxes, expect height ≥ 28.
+
+* Related
+
+  specs/Design-System/WebUI/arena-leaderboard.md ARENA-80 also asks ≥ 28 px segments of the
+  same shared control.
