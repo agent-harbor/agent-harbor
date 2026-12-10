@@ -14,7 +14,8 @@ use std::path::{Path, PathBuf};
 
 use ah_scenario_format::agent_question::QuestionAgent;
 use ah_scenario_format::agent_question::capabilities::{
-    AgentMode, ModeEntryMechanism, QuestionTransport, capability_for, classify_question,
+    AgentMode, ModeEntryMechanism, QuestionTransport, VersionScope, capability_for,
+    classify_question,
 };
 use ah_scenario_format::agent_question::modes::{
     ApprovalBehavior, DEFAULT_MODE, FeatureResolution, MODES, PLAN_MODE, mode_descriptor,
@@ -287,6 +288,12 @@ fn test_zcode_goal_mode_records_the_measured_slash_command() {
             )
         });
     assert_eq!(goal.mode_id, GOAL, "{hint}");
+    // Per version: the row is anchored at the version whose `--help` was read.
+    assert!(
+        matches!(goal.versions, VersionScope::From(anchor) if anchor == ZCODE_MEASURED_VERSION),
+        "the goal row must hold from {ZCODE_MEASURED_VERSION} on, got {:?}; {hint}",
+        goal.versions
+    );
     assert_eq!(
         goal.entry,
         Some(ModeEntryMechanism::SlashCommand("/goal")),
@@ -337,8 +344,8 @@ fn test_zcode_goal_mode_records_the_measured_slash_command() {
     assert!(
         target_modes.is_empty(),
         "`--target` has no measurement (Zai-ZCode.md obligation 6), yet the modes \
-         {target_modes:?} are entered with it; record it together with its measurement and \
-         update this test; {hint}"
+         {target_modes:?} are entered with it; record it only with its measurement (a row \
+         holds one entry, so beside `/goal` it needs a second) and update this test; {hint}"
     );
 }
 

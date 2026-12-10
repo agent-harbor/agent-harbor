@@ -37,3 +37,27 @@
 * Related
 
   - Audit ledger =Measurements/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+
+* Resolution
+
+  The finding held at agents 6f500b672: =modes.rs= had only ZCode's =build=
+  and =plan= rows. The spec's evidence shows one goal-mode entry: its M12
+  note says =zcode --help= 0.18.0 lists =/goal=. =--target= is known only
+  from the handbook, with no measurement.
+
+  - =modes.rs= (ba1e6de44a): a ZCode =goal= row entered with
+    =SlashCommand("/goal")=, =VersionScope::From("0.18.0")=; =--target= is
+    not recorded.
+  - =Zai-ZCode.md= obligation 6 is partly done: =--target= awaits a
+    measurement, and a row holds one entry, so recording it beside =/goal=
+    needs a row that holds more than one.
+  - Tests, in =crates/ah-scenario-format/tests/capability_model_cm1.rs=:
+    =test_zcode_goal_mode_records_the_measured_slash_command= (red at
+    6f500b672, green with the row) and the control
+    =test_zcode_build_and_plan_descriptors_unchanged=.
+
+  Left open, outside this crate: with a ZCode version of 0.18.0 or later,
+  =ah session goal= now resolves to the native =/goal= entry
+  (=FeatureAction::EnterMode=) instead of the AH loop driver. =EnterMode=
+  carries no objective, and =run_session_feature= only reports the entry
+  for a REST session, so the objective is no longer sent to the session.

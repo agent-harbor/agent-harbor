@@ -629,8 +629,10 @@ state):
    goal mode (`goal`) is entered with `/goal` from 0.18.0, the version whose
    `--help` lists it. _Partly done:_ `--target` is known only from the
    handbook (`02-cli-reference.md`) and awaits a measurement on a pinned
-   version, so the mode table leaves it out. The in-session plan entry, still
-   _(measure)_, is not recorded either.
+   version, so the mode table leaves it out. A table row holds one entry, so
+   recording `--target` beside `/goal`, or `/mode plan` (which the same
+   `--help` lists) beside `--mode plan`, needs a row that holds more than
+   one; the `EnterPlanMode` tool / key chord entry is still _(measure)_.
 7. **`matrix_native_tui.rs`** entry: real `zcode` asks a genuine
    `AskUserQuestion`, parked by the M12 pipe, answered by both human and
    Manager paths; tracked skip (`ci_skip_tracker`) when the binary is absent.

@@ -356,13 +356,15 @@ pub const MODES: &[AgentModeDescriptor] = &[
         },
     },
     // Goal mode (Zai-ZCode.md § Agent-Question Automation, obligation 6), with
-    // its MEASURED entry only: `zcode --help` 0.18.0 lists the in-session
-    // `/goal` command, so the mode is entered with it from that change point
-    // on. The handbook's `--target <objective>` launch flag has no measurement
-    // and is not recorded; it is never substituted for `/goal` either. The
-    // other facets are not captured in goal mode: `tools` is an honest TBD,
-    // the question tool is declared in every mode (tools.json 0.18.0), and the
-    // approval is that of the TUI default `build` the command is typed into.
+    // the one entry the spec's evidence shows: `zcode --help` 0.18.0 lists the
+    // in-session `/goal` command. 0.18.0 is the first version read, not where
+    // `/goal` appeared, so nothing earlier is claimed. The handbook's
+    // `--target <objective>` launch flag has no measurement and is neither
+    // recorded nor substituted; a row holds one entry, so recording it beside
+    // `/goal` needs a second. Goal mode's other facets are not captured:
+    // `tools` is an honest TBD, the question tool is declared in every mode
+    // (tools.json 0.18.0), and the approval is the session's own `--mode`'s,
+    // here the TUI default `build` (AH's unrestricted launch passes `yolo`).
     AgentModeDescriptor {
         agent: QuestionAgent::Zcode,
         versions: VersionScope::From("0.18.0"),
