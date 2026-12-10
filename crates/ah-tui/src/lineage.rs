@@ -230,6 +230,47 @@ pub async fn resolve_lineage(
     Ok(Some(lineage))
 }
 
+/// How long a lineage read through the daemon may take.
+pub const LINEAGE_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// [`resolve_lineage`] performed by the daemon on its own store, read through
+/// `registry` (a hub whose state is in PostgreSQL). A lineage marked
+/// unavailable when the daemon cannot answer.
+pub async fn resolve_lineage_through(
+    registry: &dyn ah_server::session_registry_reader::RegistryReader,
+    session_id: &str,
+    native_ids: &BTreeSet<String>,
+    resumed: bool,
+) -> Option<CostLineage> {
+    // Never a local or an empty lineage in its place: the view says the
+    // lineage is unavailable.
+    let unavailable = || {
+        Some(CostLineage {
+            partial: true,
+            unavailable: true,
+            ..CostLineage::default()
+        })
+    };
+    let op = ah_core::session_registry_wire::RegistryOp::CostLineage {
+        session_id: session_id.to_string(),
+        native_ids: native_ids.iter().cloned().collect(),
+        resumed,
+    };
+    match registry.read(&op).await {
+        Ok(value) => match serde_json::from_value::<Option<CostLineage>>(value) {
+            Ok(lineage) => lineage,
+            Err(error) => {
+                tracing::debug!(%error, "lineage: the daemon's answer does not decode");
+                unavailable()
+            }
+        },
+        Err(error) => {
+            tracing::debug!(%error, "lineage: the daemon cannot read the session events");
+            unavailable()
+        }
+    }
+}
+
 /// [`resolve_lineage`] against the local daemon's database
 /// (`ah_local_db::Database::default_daemon_path`); `None` when it cannot be
 /// opened (no daemon ever ran here) and the launch did not resume, a partial
@@ -248,10 +289,48 @@ pub async fn resolve_lineage_locally(
     let Ok(path) = ah_local_db::Database::default_daemon_path() else {
         return partial_if_resumed();
     };
+    // On a hub whose state is in PostgreSQL the session events are the
+    // daemon's to read (`specs/Auto-Daemonization.md` § "Work that runs once
+    // per host", the registry's other readers); the file holds none.
+    let hub = ah_server::session_registry_reader::registry_is_the_daemons(&path).then(|| {
+        ah_server::session_registry_reader::DaemonRegistryReader::for_database(
+            &path,
+            LINEAGE_READ_DEADLINE,
+        )
+    });
+    resolve_lineage_at(
+        &path,
+        hub.as_ref()
+            .map(|hub| hub as &dyn ah_server::session_registry_reader::RegistryReader),
+        session_id,
+        native_ids,
+        resumed,
+    )
+    .await
+}
+
+/// [`resolve_lineage_locally`] for the daemon database at `path`: through
+/// `hub` (the hub's daemon) when given, else from the file.
+pub async fn resolve_lineage_at(
+    path: &std::path::Path,
+    hub: Option<&dyn ah_server::session_registry_reader::RegistryReader>,
+    session_id: &str,
+    native_ids: &BTreeSet<String>,
+    resumed: bool,
+) -> Option<CostLineage> {
+    let partial_if_resumed = || {
+        resumed.then(|| CostLineage {
+            partial: true,
+            ..CostLineage::default()
+        })
+    };
+    if let Some(registry) = hub {
+        return resolve_lineage_through(registry, session_id, native_ids, resumed).await;
+    }
     if !path.exists() {
         return partial_if_resumed();
     }
-    let pool = match ah_local_db::connection::open_sqlite_read_only(&path).await {
+    let pool = match ah_local_db::connection::open_sqlite_read_only(path).await {
         Ok(pool) => pool,
         Err(error) => {
             tracing::debug!(%error, "lineage: the daemon database cannot be opened");

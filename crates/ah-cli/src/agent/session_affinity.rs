@@ -1928,4 +1928,156 @@ mod tests {
             .context("recording the session's account binding");
         assert!(!binding_error_refuses_launch(&degraded));
     }
+
+    /// R3: on a PostgreSQL hub a session's cost lineage is resolved from the
+    /// hub's session events through the daemon: the viewed session resumes
+    /// the native session an earlier hub session reported, whose usage is in
+    /// the lineage. `daemon.sqlite` is never opened or created.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
+    async fn the_cost_lineage_on_a_postgres_hub_is_read_through_the_daemon() {
+        let earlier = "ses-r3-earlier";
+        let (_dir, daemon_db, hub, _route) = postgres_hub(earlier, "completed").await;
+        let events = ah_local_db::session_events::SessionEventStore::new(hub.pool());
+        let report = ah_rest_api_contract::SessionEvent::AgentSessionReport(
+            ah_rest_api_contract::SessionAgentSessionReportEvent {
+                agent: b"claude".to_vec(),
+                native_session_id: b"n-hub-1".to_vec(),
+                total_cost_micro_usd: Some(500_000),
+                resumed: false,
+                timestamp: 1_794_312_000_000,
+                source: b"status-line".to_vec(),
+            },
+        );
+        let usage = ah_rest_api_contract::SessionEvent::LlmUsage(
+            ah_rest_api_contract::SessionLlmUsageEvent {
+                request_id: b"req-1".to_vec(),
+                role: b"main".to_vec(),
+                model: b"claude-opus-5-5".to_vec(),
+                usage: Some(std::sync::Arc::new(ah_rest_api_contract::TokenUsage {
+                    input_tokens: Some(1_000),
+                    output_tokens: Some(100),
+                    ..ah_rest_api_contract::TokenUsage::default()
+                })),
+                source: b"local-proxy".to_vec(),
+                started_at_ms: 1_794_311_990_000,
+                completed_at_ms: 1_794_312_000_000,
+                timestamp: 1_794_312_000,
+                ..Default::default()
+            },
+        );
+        for event in [&report, &usage] {
+            let (kind, payload) =
+                ah_rest_api_contract::durable_session_event(event).expect("contract JSON");
+            events.append(earlier, &kind, Some(&payload)).await.expect("append on the hub");
+        }
+        let writer =
+            crate::daemon::session_writer::DaemonSessionWriter::for_hub(&daemon_db, hub.clone());
+        let registry = InProcessRegistry {
+            writer,
+            database: daemon_db.clone(),
+            runtime: tokio::runtime::Handle::current(),
+        };
+        let native_ids = std::collections::BTreeSet::from(["n-hub-1".to_string()]);
+        assert!(ah_server::session_registry_reader::registry_is_the_daemons(
+            &daemon_db
+        ));
+        let lineage = ah_tui::lineage::resolve_lineage_at(
+            &daemon_db,
+            Some(&registry),
+            "ses-r3-viewed",
+            &native_ids,
+            true,
+        )
+        .await
+        .expect("a lineage");
+        assert_eq!(lineage.sessions, 1, "{lineage:?}");
+        assert!(lineage.api_equivalent_usd > 0.0, "{lineage:?}");
+        assert!(
+            !daemon_db.exists(),
+            "the lineage opened daemon.sqlite on a hub"
+        );
+    }
+
+    /// A hub's daemon that does not answer.
+    #[derive(Debug)]
+    struct NoDaemonRegistry;
+
+    #[async_trait::async_trait]
+    impl ah_server::session_registry_reader::RegistryReader for NoDaemonRegistry {
+        async fn read(
+            &self,
+            _op: &crate::session_write::RegistryOp,
+        ) -> std::result::Result<serde_json::Value, String> {
+            Err("no daemon is running".to_string())
+        }
+    }
+
+    /// R3: on a hub whose daemon does not answer, the lineage is shown as
+    /// unavailable, never as a local or an empty lineage (hub-ha, 2026-12-10),
+    /// whether or not the agent was resumed.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn an_unreadable_lineage_on_a_hub_is_unavailable_not_empty() {
+        let dir = tempfile::tempdir().expect("state directory");
+        let daemon_db = dir.path().join("daemon.sqlite");
+        ah_notification_routing::queue_location::write_postgres(&daemon_db, "hub-test")
+            .expect("the hub's marker");
+        let native_ids = std::collections::BTreeSet::from(["n-1".to_string()]);
+        for resumed in [false, true] {
+            let lineage = ah_tui::lineage::resolve_lineage_at(
+                &daemon_db,
+                Some(&NoDaemonRegistry),
+                "ses-r3-absent",
+                &native_ids,
+                resumed,
+            )
+            .await
+            .expect("a lineage that says it is unavailable");
+            assert!(lineage.unavailable, "{lineage:?}");
+        }
+        assert!(!daemon_db.exists());
+    }
+
+    /// R4: on a PostgreSQL hub a sub-session's spawn parentage is recorded on
+    /// its row in the hub's database through the daemon, and
+    /// `daemon.sqlite` is never opened or created.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_sub_sessions_parentage_on_a_postgres_hub_is_recorded_through_the_daemon() {
+        let parent = "ses-r4-parent";
+        let (_dir, daemon_db, hub, route) = postgres_hub(parent, "running").await;
+        let handle = crate::run_sessions::RunSessions::registry_handle_with(
+            &daemon_db,
+            "sub-session-reporting",
+            route,
+        )
+        .expect("the hub's marker makes a hub handle");
+        let child = crate::sub_session_reporting::record_parentage_at(
+            &daemon_db,
+            Some(&handle),
+            Some("ses-r4-child"),
+            vec![parent.to_string()],
+            None,
+            "/work/ses-r4".to_string(),
+        )
+        .await
+        .expect("the parentage is recorded")
+        .expect("a session to report on");
+        assert_eq!(
+            child,
+            ("ses-r4-child".to_string(), vec![parent.to_string()])
+        );
+        let store = SessionStore::for_database(&hub, &TenantContext::default());
+        let row = store.get("ses-r4-child").await.expect("read").expect("the hub's row");
+        assert_eq!(
+            ah_local_db::SpawnParentage::decode(row.parent_session_ids.as_deref()).ids(),
+            &[parent.to_string()]
+        );
+        assert_eq!(row.workspace_path.as_deref(), Some("/work/ses-r4"));
+        assert!(
+            !daemon_db.exists(),
+            "the parentage opened daemon.sqlite on a hub"
+        );
+    }
 }

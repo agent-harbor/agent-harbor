@@ -494,6 +494,7 @@ fn subscription_requests_make_the_real_figure_approximate() {
         },
         sessions: 1,
         partial: false,
+        unavailable: false,
     };
     let lineage = cost.with_lineage(prior).lineage_total(CostChoice::ApiEquivalent);
     assert_eq!(

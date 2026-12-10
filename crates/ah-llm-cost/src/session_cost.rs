@@ -663,6 +663,9 @@ pub struct LineagePrior {
     /// Whether some earlier session's cost could not be read, so the lineage
     /// total is at least this.
     pub partial: bool,
+    /// Whether the lineage could not be read at all, so there is no lineage
+    /// total to show ([`SessionCost::lineage_total`] is `None`).
+    pub unavailable: bool,
 }
 
 /// A session's cost ledger, built from its usage ledger.
@@ -772,7 +775,7 @@ impl SessionCost {
     /// The lineage total of `choice` (the earlier sessions' and this
     /// one's), when the conversation continues earlier sessions.
     pub fn lineage_total(&self, choice: CostChoice) -> Option<CostFigure> {
-        let prior = self.lineage?;
+        let prior = self.lineage.filter(|prior| !prior.unavailable)?;
         let session = self.total(choice);
         let earlier = prior.totals.figure(choice);
         Some(CostFigure {

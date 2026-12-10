@@ -507,6 +507,34 @@ pub(crate) async fn execute_registry(
             RegistryOp::RecordWorkspaceFacts { session_id, facts } => {
                 serde_json::to_value(store.record_workspace_facts(&session_id, &facts).await?)?
             }
+            RegistryOp::CostLineage {
+                session_id,
+                native_ids,
+                resumed,
+            } => serde_json::to_value(
+                ah_tui::lineage::resolve_lineage(
+                    db.pool(),
+                    &session_id,
+                    &native_ids.into_iter().collect(),
+                    resumed,
+                )
+                .await?,
+            )?,
+            RegistryOp::RecordSpawnParentage {
+                session_id,
+                recorded_parents,
+                recipient,
+                workspace_path,
+            } => serde_json::to_value(
+                crate::sub_session_reporting::record_parentage(
+                    db,
+                    session_id.as_deref(),
+                    recorded_parents,
+                    recipient,
+                    workspace_path,
+                )
+                .await?,
+            )?,
             RegistryOp::StartingPointInUse { starting_point_id } => {
                 serde_json::to_value(store.starting_point_in_use(&starting_point_id).await?)?
             }

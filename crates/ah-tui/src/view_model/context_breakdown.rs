@@ -277,6 +277,7 @@ impl SessionUsage {
                     },
                     sessions: lineage.sessions as usize,
                     partial: lineage.partial,
+                    unavailable: lineage.unavailable,
                 }));
                 Some(true)
             }

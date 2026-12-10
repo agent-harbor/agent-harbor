@@ -83,70 +83,33 @@ async fn configure_inner(
         supervisor.as_deref(),
     );
     let db_path = Database::default_daemon_path()?;
+    // On a hub whose state is in PostgreSQL the session rows are the
+    // daemon's: the parentage is recorded through it, and the file (which
+    // holds no registry there, and may not exist) is never opened
+    // (`specs/Auto-Daemonization.md` § "Work that runs once per host").
+    let hub = crate::run_sessions::RunSessions::registry_handle(
+        &db_path,
+        session_id.unwrap_or("sub-session-reporting"),
+    );
     // Ordinary top-level config assembly must not create a ledger.
     if recipient.is_none()
         && recorded_parents.is_empty()
-        && (session_id.is_none() || !db_path.exists())
+        && (session_id.is_none() || (hub.is_none() && !db_path.exists()))
     {
         return Ok(());
     }
-    if let Some(parent) = db_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let db = Database::open_sqlite_path(&db_path, &Default::default()).await?;
-    let tenant = match session_id {
-        Some(id) => SessionStore::tenant_id_for_session(db.pool(), id)
-            .await?
-            .map(|id| ah_local_db::TenantId::new(&id))
-            .transpose()?
-            .map(TenantContext::new)
-            .unwrap_or_default(),
-        None => TenantContext::default(),
-    };
-    let store = SessionStore::new(db.pool(), &tenant);
-    let existing = match session_id {
-        Some(id) => store.get(id).await?,
-        None => None,
-    };
-    if existing
-        .as_ref()
-        .is_some_and(|row| row.forked_from_session_id.is_some() || row.continues_from.is_some())
-    {
+    let Some((id, parents)) = record_parentage_at(
+        &db_path,
+        hub.as_ref(),
+        session_id,
+        recorded_parents,
+        recipient.map(|parent| parent.session_id),
+        config.working_dir.to_string_lossy().into_owned(),
+    )
+    .await?
+    else {
         return Ok(());
-    }
-    let mut parents = existing
-        .as_ref()
-        .map(|row| SpawnParentage::decode(row.parent_session_ids.as_deref()).ids().to_vec())
-        .unwrap_or_default();
-    for parent in recorded_parents {
-        if !parents.contains(&parent) {
-            parents.push(parent);
-        }
-    }
-    if let Some(parent) = recipient {
-        // A recorder/daemon re-exec names THIS session in AH_SESSION_ID.
-        // The waiting session in that case is carried separately or in the row.
-        if Some(parent.session_id.as_str()) != session_id && !parents.contains(&parent.session_id) {
-            parents.push(parent.session_id);
-        }
-    }
-    if parents.is_empty() {
-        return Ok(());
-    }
-    let id = session_id
-        .filter(|id| !parents.iter().any(|parent| parent == id))
-        .map(str::to_owned)
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let mut row = existing
-        .filter(|row| row.id == id)
-        .unwrap_or_else(|| crate::run_sessions::blank_record(&id));
-    SpawnParentage::from_ids(&parents).record_on(&mut row);
-    row.workspace_path = Some(config.working_dir.to_string_lossy().into_owned());
-    if store.get(&id).await?.is_some() {
-        store.update(&row).await?;
-    } else {
-        store.insert(&row).await?;
-    }
+    };
     let report = ah_core::session_report_file::session_report_file(&id)
         .ok_or_else(|| anyhow::anyhow!("invalid reporting session id: {id}"))?;
     let artifacts = report.parent().expect("report has an artifacts directory");
@@ -213,6 +176,107 @@ async fn configure_inner(
     );
     deliver(software, acp, text, config);
     Ok(())
+}
+
+/// Record the parentage of a launch where the registry is: through the hub's
+/// daemon (`hub`, a hub whose state is in PostgreSQL; it fails at once when no
+/// daemon answers, and the launch goes on without its report file), else in
+/// the daemon database at `db_path`.
+pub(crate) async fn record_parentage_at(
+    db_path: &std::path::Path,
+    hub: Option<&crate::run_sessions::RunSessions>,
+    session_id: Option<&str>,
+    recorded_parents: Vec<String>,
+    recipient: Option<String>,
+    workspace_path: String,
+) -> anyhow::Result<Option<(String, Vec<String>)>> {
+    if let Some(hub) = hub {
+        let op = crate::session_write::RegistryOp::RecordSpawnParentage {
+            session_id: session_id.map(str::to_owned),
+            recorded_parents,
+            recipient,
+            workspace_path,
+        };
+        return match hub.registry(op).await {
+            crate::run_sessions::RegistryAnswer::Value(value) => Ok(serde_json::from_value(value)?),
+            other => {
+                anyhow::bail!("the hub's daemon did not record the session's parentage: {other:?}")
+            }
+        };
+    }
+    if let Some(parent) = db_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let db = Database::open_sqlite_path(db_path, &Default::default()).await?;
+    record_parentage(&db, session_id, recorded_parents, recipient, workspace_path).await
+}
+
+/// Record a launch's spawn parentage and workspace on its session row in
+/// `db`: the daemon's store on a hub, the file on a SQLite host. `None` when
+/// there is nothing to record (a fork or a continuation, or no parent); else
+/// the session it was recorded on and its parents, first the one it reports
+/// to.
+pub(crate) async fn record_parentage(
+    db: &Database,
+    session_id: Option<&str>,
+    recorded_parents: Vec<String>,
+    recipient: Option<String>,
+    workspace_path: String,
+) -> anyhow::Result<Option<(String, Vec<String>)>> {
+    let tenant = match session_id {
+        Some(id) => SessionStore::tenant_id_for_session(db.pool(), id)
+            .await?
+            .map(|id| ah_local_db::TenantId::new(&id))
+            .transpose()?
+            .map(TenantContext::new)
+            .unwrap_or_default(),
+        None => TenantContext::default(),
+    };
+    let store = SessionStore::new(db.pool(), &tenant);
+    let existing = match session_id {
+        Some(id) => store.get(id).await?,
+        None => None,
+    };
+    if existing
+        .as_ref()
+        .is_some_and(|row| row.forked_from_session_id.is_some() || row.continues_from.is_some())
+    {
+        return Ok(None);
+    }
+    let mut parents = existing
+        .as_ref()
+        .map(|row| SpawnParentage::decode(row.parent_session_ids.as_deref()).ids().to_vec())
+        .unwrap_or_default();
+    for parent in recorded_parents {
+        if !parents.contains(&parent) {
+            parents.push(parent);
+        }
+    }
+    if let Some(parent) = recipient {
+        // A recorder/daemon re-exec names THIS session in AH_SESSION_ID.
+        // The waiting session in that case is carried separately or in the row.
+        if Some(parent.as_str()) != session_id && !parents.contains(&parent) {
+            parents.push(parent);
+        }
+    }
+    if parents.is_empty() {
+        return Ok(None);
+    }
+    let id = session_id
+        .filter(|id| !parents.iter().any(|parent| parent == id))
+        .map(str::to_owned)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let mut row = existing
+        .filter(|row| row.id == id)
+        .unwrap_or_else(|| crate::run_sessions::blank_record(&id));
+    SpawnParentage::from_ids(&parents).record_on(&mut row);
+    row.workspace_path = Some(workspace_path);
+    if store.get(&id).await?.is_some() {
+        store.update(&row).await?;
+    } else {
+        store.insert(&row).await?;
+    }
+    Ok(Some((id, parents)))
 }
 
 fn deliver(software: AgentSoftware, acp: bool, text: String, config: &mut AgentLaunchConfig) {

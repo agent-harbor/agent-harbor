@@ -85,7 +85,13 @@ impl CostPopupViewModel {
             ));
             rows.extend(basis_rows(cost, choice));
         }
-        if let Some(lineage) = cost.lineage() {
+        if let Some(lineage) = cost.lineage().filter(|lineage| lineage.unavailable) {
+            let _ = lineage;
+            rows.push(BreakdownRow::figure("Lineage", "unavailable".to_string()));
+            rows.push(BreakdownRow::note(
+                "  the hub's daemon did not answer for the earlier sessions",
+            ));
+        } else if let Some(lineage) = cost.lineage() {
             let total = cost.lineage_total(shown).unwrap_or(cost.total(shown));
             rows.push(BreakdownRow::figure(
                 format!(

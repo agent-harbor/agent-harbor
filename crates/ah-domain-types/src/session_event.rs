@@ -850,4 +850,9 @@ pub struct CostLineage {
     /// machine's, a recording made before usage records existed) or none
     /// was found although the agent was resumed.
     pub partial: bool,
+    /// Whether the lineage could not be read at all: on a hub whose state is
+    /// in PostgreSQL its session events are the daemon's, and the daemon did
+    /// not answer. The view says so instead of showing a lineage.
+    #[serde(default)]
+    pub unavailable: bool,
 }

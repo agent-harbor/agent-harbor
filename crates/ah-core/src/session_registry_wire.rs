@@ -61,6 +61,24 @@ pub enum RegistryOp {
     StartingPointInUse { starting_point_id: String },
     /// Whether a live or resumable session uses the image artifact: `bool`.
     StartingPointArtifactInUse { artifact_identity: String },
+    /// The cost lineage of a session whose agent reported `native_ids`
+    /// (`ah_tui::lineage::resolve_lineage` over the registry's session
+    /// events): `Option<CostLineage>`.
+    CostLineage {
+        session_id: String,
+        native_ids: Vec<String>,
+        resumed: bool,
+    },
+    /// Record a launch's spawn parentage and workspace on its session row
+    /// (`ah-cli`'s sub-session reporting): `Option<(String, Vec<String>)>`,
+    /// the session it was recorded on and its parents, `None` when there was
+    /// nothing to record.
+    RecordSpawnParentage {
+        session_id: Option<String>,
+        recorded_parents: Vec<String>,
+        recipient: Option<String>,
+        workspace_path: String,
+    },
 }
 
 impl RegistryOp {
