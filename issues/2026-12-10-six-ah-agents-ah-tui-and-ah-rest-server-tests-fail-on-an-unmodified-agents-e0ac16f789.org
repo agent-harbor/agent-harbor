@@ -28,11 +28,13 @@
   - =muse= =test_muse_snapshot_hook_fires_after_tool_use=: runs past nextest's 60 s limit.
   - =dashboard_view_render=: the insta snapshots =footer_bar_settings_modal= and
     =settings_dialog_general_tab__default__80x24= no longer match the rendered screens.
-  - =status_row_popup=: "LiveNative: the contributed widget never showed" at the test's 45 s
-    deadline (=status_row_popup.rs:684=). On the CLK2 tree the same test runs past nextest's 60 s
-    limit instead; run with =cargo test= and no limit it passed there after 209 s, so the widget
-    does show, late.
-  - =gw_builder=: "the typescript builder program failed".
+  - =status_row_popup=: runs past nextest's 60 s limit (TIMEOUT) on both trees; with =cargo test=
+    and no limit it passes on both (219.26 s on e0ac16f789, 182.76 s on the CLK2 tree, 2026-12-10).
+    The "LiveNative: the contributed widget never showed" failure at its 45 s deadline came from
+    a proof worktree without =node_modules=: the test's plugin host runs
+    =node_modules/.bin/tsx=.
+  - =gw_builder=: "the typescript builder program failed": on both trees the builder cannot load
+    =node_modules/@agent-harbor/milestones-file/dist/index.js=, which nothing built.
   - =account_limits_view= =a_warm_read_issues_no_statement=: "the statement log is on"
     (=account_limits_view.rs:116=).
   - =session_liveness_state=: "fatal runtime error: stack overflow, aborting".

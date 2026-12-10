@@ -178,6 +178,12 @@ Serves =CLK-AREQ1=, =CLK-AREQ2= (the mechanism), =CLK-AREQ5=, =CLK-AREQ9=.
   =tool_result_overwrites_log_message_when_no_log_received= and
   =test_shell_execution_forwarded_as_tool_result_with_metrics= pass, and every =ah-tui= test
   binary that fails on the merged tree fails the same way on a clean =origin/agents= e0ac16f789.
+  The file-path tests that drove the deleted resolver and byte scanner
+  (=crates/ah-recorder/tests/link_resolver.rs=, and FM3/FM4 in
+  =crates/ah-rest-server/src/executor/tests/mod.rs=) now drive the stage with the same inputs
+  and expectations, except that the overwrite case writes its =\r= in a later chunk (the stage
+  reads the grid after each coalesced run, § "The annotation stage") and FM4's PTY lines end
+  in =\r\n=.
 
 *** Verification
 - test_name: test_registry_lookup_zero_one_many
@@ -223,8 +229,9 @@ on a clean worktree of e0ac16f789 failed the same tests.
   captures), =native_question_answer_followups= (4), =arena_opponent_defaults_tests= (2),
   =dashboard_view_render= (2), =model_viewmodel_tests= (2), =status_row_layout= (2 timeouts),
   =dashboard_defaults_tests=, =event_loop_harness_tests=, =prd_input_tests=,
-  =status_row_template= (1 each) and =status_row_popup= (fails on e0ac16f789, times out at 60 s
-  here; run without that limit it passes here after 209 s).
+  =status_row_template= (1 each) and =status_row_popup= (runs past nextest's 60 s limit on both
+  trees; run with =cargo test= and no limit it passes on both, 182.76 s here and 219.26 s on
+  e0ac16f789).
 - =ah-rest-server=: lib 2694 run, 8 failed (7 the same on e0ac16f789; the eighth,
   =test_ni_m3_a_session_stopped_on_a_question_waits_in_every_channel=, passed 5 of 5 under
   =--stress-count 5= on both trees); integration binaries a–m 1421 run, 15 failed or timed out,
@@ -235,6 +242,38 @@ on a clean worktree of e0ac16f789 failed the same tests.
 - Click matrix (=clickable_identifiers_matrix=, all four surfaces): 1 passed.
 The pre-existing failures are recorded in =issues/= (the six no earlier issue named in
 =issues/2026-12-10-six-ah-agents-ah-tui-and-ah-rest-server-tests-fail-on-an-unmodified-agents-e0ac16f789.org=).
+
+Review, 2026-12-10, on nixos-ci-bare-002, against a clean worktree of e0ac16f789 that has the
+WebUI's =node_modules= (the first e0ac16f789 worktree had none, so its =status_row_popup= and
+=gw_builder= runs failed for that alone):
+- =status_row_popup= on e0ac16f789: TIMEOUT at 60 s under nextest, as here; =cargo test= passes.
+- =gw_builder= fails on both trees for the same reason: =@agent-harbor/milestones-file= is not
+  built (=Cannot find module …/milestones-file/dist/index.js=).
+- The named tool-card tests =tool_result_overwrites_log_message_when_no_log_received=,
+  =tool_result_events_for_unknown_tool_execution_are_ignored= (2 passed) and
+  =test_shell_execution_forwarded_as_tool_result_with_metrics= (1 passed) are byte-identical to
+  e0ac16f789.
+- =cargo-test-catalog=: 838 run, 836 passed, 2 failed
+  (=detected_pty_test_sources_are_accounted_for_by_resource_group=, the same eight sources, and
+  =e2e_signed_context_postgres_fixtures_share_one_exact_cluster_authority_group=), both the same
+  on e0ac16f789. =js-libs/rest-client= vitest: 36 files, 309 passed.
+- =public-repo/api/openapi.json= is byte-identical to the =dump_openapi= output of this tree.
+- =ah-cli= lib: 5020 run, 9 failed, the same nine with the same messages on e0ac16f789. =ah-cli=
+  integration binaries a–m: four =daemon_hot_upgrade_m3= tests failed here and passed on
+  e0ac16f789 ("runner did not exit after stop file"). Cause: under a launcher's command-trace
+  bridge (=AH_CMDTRACE_SOCKET=) the passthrough recorder's relayed-output annotation task held the
+  recorder's session-event feed until the bridge shut down, after the recorder returned, so every
+  such recording waited the recorder's 12 s feed-drain deadline before it ended. Fixed in
+  =fix(tui): end relayed-output annotation when the agent exits= (test
+  =test_relayed_command_output_annotation_ends_when_the_agent_exits=); with it three of the four
+  pass, and the fourth fails on the daemon start ("daemon REST server exited unexpectedly"), as
+  other trees' runs of the same binary do on this host.
+- Not yet done: the =ah-cli= integration binaries h–z have not been compared with e0ac16f789
+  test by test (n–r ran before the fix: 354 run, 52 failed, 19 timed out; s and t–z did not run),
+  and the Playwright spec =session-viewer-m6-click-to-open.spec.ts= did not run.
+- =origin/agents= appended =SessionEvent::BudgetConstraintExpired= after e0ac16f789 at the union
+  index this branch gives =IdentifierSpans=; the next merge must put =IdentifierSpans= after it
+  and regenerate =openapi.json= and the wire golden.
 
 *** Key Source Files
 - crates/ah-identifiers/ - new crate: registry and kind registration
