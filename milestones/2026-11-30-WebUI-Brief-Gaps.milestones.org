@@ -249,18 +249,26 @@
    :END:
 
 *** Deliverables
-    - [ ] When a list answer is =truncated=, the count reads =N of the first 5,000 indexed= and a notice under the toolbar says the workspace's other files are not indexed ([[file:../specs/Design-System/WebUI/workspace-index.md][workspace-index.md]] WSI-13); today the page reads only the per-file =truncated= of an issue's text and an AREQ's section.
+    - [X] When a list answer is =truncated=, the count reads =N of the first 5,000 indexed= and a notice under the toolbar says the workspace's other files are not indexed ([[file:../specs/Design-System/WebUI/workspace-index.md][workspace-index.md]] WSI-13); today the page reads only the per-file =truncated= of an issue's text and an AREQ's section.
 
 *** Verification
     - test_name: a_truncated_issue_list_shows_the_index_limit
       description: Services whose issue list answer has =truncated: true=; the page shows the first-5,000 count and the notice. Control: an untruncated answer shows =N of M= and no notice.
-      status: pending
+      status: passing (2026-12-10, on bc78f1c71: workspace-index-page.test.tsx 20 passed, with the control (an untruncated answer: =N of M issues=, no notice) and a truncated AREQ answer whose notice follows the tab; red first on 8f838e26f as =it.fails= in da871f59a, "expected '45 of 60 issues' to be '45 of the first 5,000 indexed'")
+
+*** Implementation Details
+    - =WorkspaceIndexPageView= reads the current tab's list answer's =truncated= (not while it loads or failed). The issue count then reads =N of the first 5,000 indexed=; below 1024 px its words yield as the noun does (=N of 5,000=), the whole text kept for assistive technology. The limit (=INDEXED_FILES_LIMIT_TEXT=) is the index's 5,000 files of each kind (Agentic-Issue-Tracking.md § The Daemon's In-Memory Index); the list answer carries only the flag.
+    - The limit counts files: one issue is one file, while a spec file holds several AREQs, so a truncated AREQ answer reads =N of M AREQs in the first 5,000 indexed files= (=N of M= below 1024 px).
+    - A one-line note between the toolbar and the cards (=data-testid= =workspace-index-truncated=, =role= =note=; its end truncates, the tooltip keeps it): the workspace's other files are not indexed, so no filter can find them.
 
 *** Key Source Files
-    - webui/app/src/pages/workspace-index/WorkspaceIndexPageView.tsx - the count (=shown() of total()=) and the notices.
+    - webui/app/src/pages/workspace-index/WorkspaceIndexPageView.tsx - the count (=shown() of total()=, or the first-5,000 form) and the notices.
+    - webui/app/src/pages/workspace-index/__tests__/workspace-index-page.test.tsx - the Verification test, its control and the AREQ case.
 
 *** Outstanding Tasks
-    - [ ] Write the test above first; it fails on today's page.
+    - [X] Write the test above first; it fails on today's page.
+    - [ ] The workspace index captures with a truncated fixture and the WebUI Playwright suites need the served stack; not run in the cloud session that implemented this, they run on the landing host.
+    - [ ] Decision for the owner: the AREQ count's wording when its answer is truncated (WSI-13 gives only the issue form), and whether the list answers should carry the index's limit instead of the UI's copy of 5,000.
 
 ** WBG-M12: At 900 px the task page opens with the right sidebar collapsed
    :PROPERTIES:
