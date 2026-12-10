@@ -373,11 +373,12 @@ mod tests {
     }
 
     #[test]
-    fn unanswered_wait_at_end_is_not_idle() {
-        // start@0 → await@10 → end@40 (never resumed).
+    fn unanswered_wait_at_end_is_idle_until_the_end() {
+        // start@0 → await@10 → end@40 (never resumed). The session sat
+        // waiting from the question to the end.
         let events = vec![started(0), awaiting(10), ended(40)];
         let a = reconstruct(&events);
-        assert!(a.idle.is_empty());
+        assert_eq!(a.idle, vec![Interval { start: 10, end: 40 }]);
         // The open turn closes at the await point (work stopped there).
         assert_eq!(a.turns, vec![Interval { start: 0, end: 10 }]);
     }

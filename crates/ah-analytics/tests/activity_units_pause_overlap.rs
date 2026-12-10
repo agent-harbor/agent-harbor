@@ -18,14 +18,19 @@
 //!
 //! Synthetic events only: no clocks, no network.
 
+use std::collections::BTreeMap;
+
 use ah_analytics::activity::Interval;
 use ah_analytics::pipeline::ingest_session;
 use ah_analytics::processor::{MetricProcessor, SessionContext};
-use ah_analytics::reconstruct;
 use ah_analytics::store::{AnalyticsStore, Metric, Scope};
 use ah_analytics::wait_time::{RequestTiming, request_totals, totals};
+use ah_analytics::{reconstruct, session_cost_report};
+use ah_llm_cost::PriceTable;
 use ah_rest_api_contract::{
-    SessionBudgetCircuitBreakerTrippedEvent, SessionDeliverer, SessionEndOutcome, SessionEvent,
+    SessionBudgetCircuitBreakerTrippedEvent, SessionBudgetConstraintExpiredEvent,
+    SessionBudgetOverrideApprovedEvent, SessionDeliverer, SessionEndOutcome, SessionEvent,
+    SessionLlmRequestEvent, TokenUsage, TokenUsageSource,
 };
 
 /// A recording timestamp in milliseconds, as current producers stamp it.
@@ -65,6 +70,33 @@ fn budget_tripped(tripped_at_ms: u64) -> SessionEvent {
         100,
         tripped_at_ms,
     ))
+}
+
+/// The approval of the trip `budget_tripped` raised, decided at
+/// `timestamp_ms`; its `SessionResumed` (deliverer `human`) follows it.
+fn budget_approved(timestamp_ms: u64) -> SessionEvent {
+    SessionEvent::BudgetOverrideApproved(SessionBudgetOverrideApprovedEvent {
+        override_id: b"ovr-1".to_vec(),
+        scope: b"campaign".to_vec(),
+        window: b"per_campaign".to_vec(),
+        unit: b"usd".to_vec(),
+        delta: 5_000_000,
+        new_limit: 15_000_000,
+        approved_by: b"approver".to_vec(),
+        reason: b"weekend run".to_vec(),
+        timestamp: timestamp_ms,
+    })
+}
+
+/// The release of the same trip by its window rolling over, at
+/// `timestamp_ms`; its `SessionResumed` (deliverer `system`) follows it.
+fn budget_expired(timestamp_ms: u64) -> SessionEvent {
+    SessionEvent::BudgetConstraintExpired(SessionBudgetConstraintExpiredEvent {
+        scope: b"campaign".to_vec(),
+        window: b"per_campaign".to_vec(),
+        unit: b"usd".to_vec(),
+        timestamp: timestamp_ms,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -226,17 +258,23 @@ fn budget_pause_during_a_pending_question_is_idle_from_the_question() {
     assert_eq!(activity.turn_count(), 2);
 }
 
-/// A pause still standing when the session ends is treated like a question
-/// never answered: the turn closes at the trip, and the unreleased pause is
-/// not counted as idle time (nor as active time).
+/// A pause still standing when the session ends was idle up to the end:
+/// the spec makes a budget pause idle "however long that takes". The turn
+/// closes at the trip.
 #[test]
-fn budget_pause_never_released_closes_the_turn_at_the_trip() {
+fn budget_pause_never_released_is_idle_until_the_session_ends() {
     let activity = reconstruct(&[
         started(FRI_0900 * 1_000),
         budget_tripped(FRI_1800 * 1_000),
         ended(MON_0900 * 1_000),
     ]);
-    assert!(activity.idle.is_empty());
+    assert_eq!(
+        activity.idle,
+        vec![Interval {
+            start: FRI_1800,
+            end: MON_0900
+        }]
+    );
     assert_eq!(
         activity.turns,
         vec![Interval {
@@ -244,6 +282,74 @@ fn budget_pause_never_released_closes_the_turn_at_the_trip() {
             end: FRI_1800
         }]
     );
+}
+
+/// A question still unanswered when the session ends runs through the same
+/// rule: idle from the question to the end.
+#[test]
+fn question_unanswered_at_the_end_is_idle_until_the_session_ends() {
+    let activity = reconstruct(&[
+        started(T0_MS),
+        awaiting(T0_MS + 10_000),
+        ended(T0_MS + 40_000),
+    ]);
+    assert_eq!(
+        activity.idle,
+        vec![Interval {
+            start: T0_SECS + 10,
+            end: T0_SECS + 40
+        }]
+    );
+    assert_eq!(activity.non_idle_secs(), 10);
+}
+
+/// A Manager answer to a question while the budget pause stands does not end
+/// the pause: only the release (the approval's `BudgetOverrideApproved`, or
+/// the window's `BudgetConstraintExpired`) and the resume after it do.
+#[test]
+fn manager_answer_during_a_budget_pause_does_not_end_it() {
+    let activity = reconstruct(&[
+        started(FRI_0900 * 1_000),
+        budget_tripped(FRI_1800 * 1_000),
+        awaiting((FRI_1800 + 60) * 1_000),
+        resumed(SessionDeliverer::Manager, (FRI_1800 + 120) * 1_000),
+        budget_approved(MON_0900 * 1_000),
+        resumed(SessionDeliverer::Human, MON_0900 * 1_000),
+        ended((MON_0900 + HOUR) * 1_000),
+    ]);
+    assert_eq!(
+        activity.idle,
+        vec![Interval {
+            start: FRI_1800,
+            end: MON_0900
+        }]
+    );
+    assert_eq!(activity.non_idle_secs(), 10 * HOUR);
+    assert_eq!(activity.turn_count(), 2);
+}
+
+/// Where the recording carries the release events, a human answering a
+/// question during the pause does not end it either: the session is still
+/// held until the release.
+#[test]
+fn human_answer_before_the_release_does_not_end_a_pause() {
+    let activity = reconstruct(&[
+        started(FRI_0900 * 1_000),
+        budget_tripped(FRI_1800 * 1_000),
+        awaiting((FRI_1800 + 60) * 1_000),
+        resumed(SessionDeliverer::Human, (FRI_1800 + 120) * 1_000),
+        budget_expired(MON_0900 * 1_000),
+        resumed(SessionDeliverer::System, MON_0900 * 1_000),
+        ended((MON_0900 + HOUR) * 1_000),
+    ]);
+    assert_eq!(
+        activity.idle,
+        vec![Interval {
+            start: FRI_1800,
+            end: MON_0900
+        }]
+    );
+    assert_eq!(activity.turn_count(), 2);
 }
 
 /// A recording cut off while paused (no `SessionEnded`) closes the open turn
@@ -301,4 +407,91 @@ fn single_request_wait_is_its_latency() {
     let one = [model_request(0, 10)];
     assert_eq!(totals(&one).model_wait_ms, 10_000);
     assert_eq!(totals(&one), request_totals(&one));
+}
+
+// ---------------------------------------------------------------------------
+// 4. Pricing date
+// ---------------------------------------------------------------------------
+
+/// Thursday 2026-12-31 12:00:00 UTC, Unix seconds.
+const DEC31_NOON: u64 = 1_798_718_400;
+
+/// A table where model `m` costs $1 per million input tokens through
+/// 2026-12-31 and $3 afterwards.
+fn dated_price_table() -> PriceTable {
+    PriceTable::from_toml_str(
+        r#"schema_version = 1
+version = "t"
+currency = "USD"
+unit = "per_million_tokens"
+[[provider]]
+id = "x"
+source = "s"
+retrieved = "2026-10-12"
+verified = "table"
+cache_read_multiplier = 0.1
+cache_write_multipliers = { "default" = 1.0 }
+[[provider.model]]
+id = "m"
+input = 1.0
+output = 0.0
+valid_until = "2026-12-31"
+[[provider.model]]
+id = "m"
+input = 3.0
+output = 0.0
+"#,
+    )
+    .expect("price table")
+}
+
+/// One million uncached input tokens of model `m`, at `timestamp`.
+fn priced_request(timestamp: u64) -> SessionEvent {
+    SessionEvent::LlmRequest(SessionLlmRequestEvent {
+        model: b"m".to_vec(),
+        message_count: 1,
+        response_summary: Vec::new(),
+        has_tool_calls: false,
+        usage: Some(
+            TokenUsage {
+                source: TokenUsageSource::ProviderReported,
+                input_tokens: Some(1_000_000),
+                output_tokens: Some(0),
+                total_tokens: Some(1_000_000),
+                ..TokenUsage::default()
+            }
+            .into(),
+        ),
+        serving_credential_account: None,
+        is_session_tied: true,
+        timestamp,
+        capture: None,
+    })
+}
+
+/// A request stamped in milliseconds is priced on its own day, 2026-12-31
+/// ($1), not on a day tens of thousands of years later ($3).
+#[test]
+fn millisecond_llm_request_is_priced_on_its_own_date() {
+    let report = session_cost_report(
+        &[priced_request(DEC31_NOON * 1_000)],
+        &dated_price_table(),
+        &BTreeMap::new(),
+    );
+    let request = &report.requests[0];
+    assert_eq!(request.timestamp.timestamp(), DEC31_NOON as i64);
+    let usd = request.cost_usd.expect("priced");
+    assert!((usd - 1.0).abs() < 1e-9, "priced at {usd}, want 1.0");
+}
+
+/// Control: the same request from an older build, stamped in seconds.
+#[test]
+fn legacy_second_llm_request_is_priced_on_its_own_date() {
+    let report = session_cost_report(
+        &[priced_request(DEC31_NOON)],
+        &dated_price_table(),
+        &BTreeMap::new(),
+    );
+    let usd = report.requests[0].cost_usd.expect("priced");
+    assert!((usd - 1.0).abs() < 1e-9, "priced at {usd}, want 1.0");
 }

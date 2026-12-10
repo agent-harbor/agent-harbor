@@ -366,11 +366,13 @@ fn test_activity_model_idle_nonidle_turn_intervals() {
     assert_eq!(a.non_idle_secs(), 35);
     assert_eq!(a.turn_count(), 2);
 
-    // An unanswered human-input request at end is a non-response, not idle time.
+    // An unanswered human-input request at end left the session idle until
+    // the end (human response time still counts it as a non-response).
     let unanswered = reconstruct(&[started(0), awaiting(10), ended(40)]);
-    assert!(
-        unanswered.idle.is_empty(),
-        "an unresolved await is a non-response, not idle"
+    assert_eq!(
+        unanswered.idle,
+        vec![Interval { start: 10, end: 40 }],
+        "an unresolved await is idle until the session ends"
     );
     assert_eq!(unanswered.turns, vec![Interval { start: 0, end: 10 }]);
 
