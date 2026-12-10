@@ -38,15 +38,15 @@ above `stopped`, `interrupted` and `ended`
 ([§ A stop or a lost execution does not end a session](#a-stop-or-a-lost-execution-does-not-end-a-session),
 operator decision, 2026-11-10).
 
-| State                   | Holds when                                                                                                                                                                                                                                                                                                                         | Needs input |
-| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
-| `waiting_on_operator`   | (a) a question, permission prompt, menu or login request is open, **whatever else runs**, and also after the agent process has exited ([§ A question outlives its agent](#a-question-outlives-its-agent)); or (b) the turn has ended and the record holds no self-resuming work, also after the session was stopped or interrupted | **yes**     |
-| `stopped`               | an operator, a manager or policy stopped the session deliberately (status `stopped`); it is resumed on request                                                                                                                                                                                                                     | no          |
-| `interrupted`           | the session's execution was lost without anyone deciding to stop it: its host crashed, restarted or went away, its recorder vanished, or its agent process crashed (status `interrupted`); it is expected to resume                                                                                                                | no          |
-| `ended`                 | the session's work has ended: a final status other than `stopped` and `interrupted` (`completed`, `failed`, `cancelled`, `finished`, `reclaimed`), which the REST server keeps beside the state                                                                                                                                    | no          |
-| `waiting_on_background` | the turn has ended and self-resuming work runs: sub-agents, tool executions, background commands, watchers, pending schedules                                                                                                                                                                                                      | no          |
-| `working`               | a turn is running                                                                                                                                                                                                                                                                                                                  | no          |
-| `idle`                  | the agent sits at its prompt and no turn has run since it started: a session launched without a task, or not yet given one                                                                                                                                                                                                         | no          |
+| State                   | Holds when                                                                                                                                                                                                                                                                                                                                                                                                     | Needs input |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
+| `waiting_on_operator`   | (a) a question, permission prompt, menu or login request is open, or the agent's login has expired ([§ An expired login](#an-expired-login)), **whatever else runs**, and also after the agent process has exited ([§ A question outlives its agent](#a-question-outlives-its-agent)); or (b) the turn has ended and the record holds no self-resuming work, also after the session was stopped or interrupted | **yes**     |
+| `stopped`               | an operator, a manager or policy stopped the session deliberately (status `stopped`); it is resumed on request                                                                                                                                                                                                                                                                                                 | no          |
+| `interrupted`           | the session's execution was lost without anyone deciding to stop it: its host crashed, restarted or went away, its recorder vanished, or its agent process crashed (status `interrupted`); it is expected to resume                                                                                                                                                                                            | no          |
+| `ended`                 | the session's work has ended: a final status other than `stopped` and `interrupted` (`completed`, `failed`, `cancelled`, `finished`, `reclaimed`), which the REST server keeps beside the state                                                                                                                                                                                                                | no          |
+| `waiting_on_background` | the turn has ended and self-resuming work runs: sub-agents, tool executions, background commands, watchers, pending schedules                                                                                                                                                                                                                                                                                  | no          |
+| `working`               | a turn is running                                                                                                                                                                                                                                                                                                                                                                                              | no          |
+| `idle`                  | the agent sits at its prompt and no turn has run since it started: a session launched without a task, or not yet given one                                                                                                                                                                                                                                                                                     | no          |
 
 The recorder publishes `ended` when the agent process exits (rule T6). That
 is a fact about one execution, not about the session: the REST server reads
@@ -136,6 +136,90 @@ whatever its recorder publishes. A multi-tenant server keeps no such rows,
 and its session list carries none of these fields (same section). A question on a session that will not be resumed stays an inbox
 item until the session is deleted
 ([NI-OD6](#ni-od6-dismissing-a-question-whose-session-will-not-be-resumed)).
+
+### An expired login
+
+> ☐ Proposed (cloud-mgr via fm-mgr, 2026-12-10;
+> [NI-AREQ3](WebUI-PRD.md#needs-input-authoritative-requirements)), pending the
+> operator's approval.
+
+When a turn ends because the provider no longer accepts the agent's login, the
+session waits on the operator with the wait reason `login_expired`. This is a
+wait of kind (a): it holds whatever else runs and outlives the agent process,
+as an open question does ([§ A question outlives its agent](#a-question-outlives-its-agent)),
+because no work the agent resumes by itself can succeed without a login.
+
+**What the detector reads.** The runner sets `login_expired` at the turn end
+when either of the following signals was seen in that turn:
+
+- **The agent's own expired-login message.** For Claude Code this is a main-transcript
+  `assistant` line with `model: "<synthetic>"`, `isApiErrorMessage: true` and
+  `error: "authentication_failed"`, an API-error turn end (§ Turn starts).
+  The detector keys on the `error` field, not on the wording, because the
+  wording changes between releases. Measured examples:
+  - Claude Code 2.1.322 writes "Login reached its time limit · Please run
+    /login" (four home-pc sessions, 2026-12-08).
+  - Claude Code 2.1.198 writes "Not logged in · Please run /login".
+  - The provider's `401` body behind both reads `authentication_error`,
+    "OAuth token has expired."
+    ([Credential-Switching.md](3rd-Party-Agents/Credential-Switching.md), Q2).
+
+  Each other agent's expired-login message is recognised from captures, one
+  recognizer per agent, beside its other turn-end signals
+  ([§ Other agents](#other-agents)). An agent with no recognised message uses
+  the proxy's signal alone.
+
+- **The `401` the LLM proxy passed to the agent.** The proxy, remote or local,
+  records a provider `401` that it passes on to the agent for the session's
+  request ([Remote-LLM-Proxy-Account-Selection.md § What each state does](Remote-LLM-Proxy-Account-Selection.md#what-each-state-does)).
+  A `401` the proxy detoured to an alternate account and answered with a
+  success does not count. Neither do the proxy's own `401`/`407` answers, nor
+  the `401` the switch coordinator sends to make the agent re-read its
+  login (M1′), because the agent's next request succeeds
+  ([§ What counts as a `401`](Remote-LLM-Proxy-Account-Selection.md#what-counts-as-a-401)).
+  The proxy's `403` organization refusal is not an expired login; it keeps
+  its own handling ([§ The organization refusal](Remote-LLM-Proxy-Account-Selection.md#the-organization-refusal)).
+
+A turn that ends on any other API error (a rate limit, a lost connection, a
+refused proxy tunnel) is an ended turn, as before.
+
+**How it travels.** The recorder parks with the `SessionAwaitingInputKind`
+refinement `login_expired`, which is appended to `AwaitingInputKind` under
+rule 3 of
+[Session-Events.md § Wire compatibility of the SSZ union](Session-Events.md#wire-compatibility-of-the-ssz-union).
+A peer that predates it reads the wait as a park of unknown kind, so the
+session still needs input. The recorder also publishes `session.activity.state`
+with `reason: "login_expired"`, and when it knows the session's account
+(`<agent>:<name>`, as the proxy keys it), it adds `account`. The session view
+and the inbox read it as `state_reason` (§ Where the state is computed and how
+it travels).
+
+**Credential rotation.** The item is not answered with text. The inbox hands
+it to credential rotation, which tries these remedies in order:
+
+1. **Switch the account.** If the session's policy permits another account and
+   the session is not named to one account, the session is switched to it.
+   This is the switch an unhealthy account triggers
+   (`account_switched`, reason `account_unhealthy`).
+2. **Renew the login.** Otherwise the account is re-authenticated
+   (`ah credentials reauth <account>`,
+   [Credentials-Management.md](Credentials-Management.md#ah-credentials-reauth)).
+   Where this needs a person, it raises a `login_request`.
+
+Once the session has a working login, rotation resumes it (`SessionResumed`)
+with a continuation prompt, so the interrupted turn runs again. When rotation
+cannot act, the item stays with the operator and offers the actions it has:
+
+- for an account that Agent Harbor does not hold, such as the agent's own
+  login in the operator's home, it offers to send `/login` to the session,
+  after which the agent's sign-in is an
+  [AQA-AREQ4](Agent-Question-Automation.md#aqa-areq4) prompt of kind `login`;
+- for an account that rotation tried to renew and failed, it offers to
+  re-authenticate that account.
+
+**Release.** The wait is released as a question's is: by a resume, by a
+published state other than `waiting_on_operator` and `ended`, or by
+`cancelled` or `reclaimed`.
 
 ### A stop or a lost execution does not end a session
 
@@ -753,6 +837,7 @@ transcripts of 214 sessions on one host (§ Evidence).
 | the main transcript `<native id>.jsonl` and every sub-agent transcript `<native id>/subagents/agent-<id>.jsonl` | `sub_agents`, `background`, `watchers`, `schedules` (the task ledger below) |
 | a user entry's `origin.kind` (`human`, `task-notification`, `peer`, `coordinator`, `auto-continuation`)         | that a turn started, and who started it (§ Turn starts)                     |
 | the agent process exiting                                                                                       | every task of that process ends (rule T6)                                   |
+| a `<synthetic>` API-error line with `error: "authentication_failed"`, or a proxy-passed `401` in the turn       | `waiting_on_operator`, reason `login_expired` (§ An expired login)          |
 
 `SubagentStop` fires when a sub-agent finishes, but no hook announces that
 a background task or Monitor started or ended, and none carries the task's
@@ -1091,6 +1176,7 @@ gains a sub-agent report moves that agent onto the full rule.
   | -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
   | `state`              | `idle`, `working`, `waiting_on_background`, `waiting_on_operator`, `stopped`, `interrupted` or `ended` (§ States)                                                                                                                                                                                                                |
   | `state_source`       | what decided it: `claude-task-ledger` (hooks and the transcript ledger), `turn-end-hook` (an agent with no sub-agent report), `native-question`, `session-status` (the session's status: `stopped`, `interrupted` or `ended`), `legacy-park` (no state published: `waiting_on_operator` from a park, `working` from its release) |
+  | `state_reason`       | ☐ for `waiting_on_operator`, the wait's reason, named as the inbox item's `kind` (`blocked_question`, `permission_gate`, `login_request`, `login_expired`, `ended_turn`, …; [§ An expired login](#an-expired-login))                                                                                                             |
   | `state_since`        | when the session entered the state (epoch ms)                                                                                                                                                                                                                                                                                    |
   | `state_counts`       | `{ sub_agents, tool_executions, background, watchers, schedules, queued_input }`                                                                                                                                                                                                                                                 |
   | `state_unobservable` | the classes this agent's signals cannot observe                                                                                                                                                                                                                                                                                  |

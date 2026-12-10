@@ -831,6 +831,37 @@ a simple, task-focused design with two main areas:
     matches the expected states at any time."
   - _Observed by:_ `tests/scenarios/session-state/*.yaml` and the tests that
     play them (milestones NI-M1 and NI-M3).
+
+  ###### NI-AREQ3: A session whose agent's login expired waits on the operator, and its wait goes to credential rotation
+
+  ☐ Proposed (cloud-mgr via fm-mgr, 2026-12-10), pending the operator's approval.
+
+  A turn that ends because the agent's login expired puts the session in
+  `waiting_on_operator` with the wait reason `login_expired`. It is shown as
+  "Needs your input", it is an inbox item of kind `login_expired`, and Prev /
+  Next stop on it, as for the other wait reasons (a question, a permission
+  gate, a login request, an ended turn). It is never shown as `idle`, and it is
+  not answered by typing a reply: its item is routed to credential rotation,
+  which renews or replaces the session's login and then resumes the session.
+  The detector recognises the expiry from the agent's own expired-login
+  message and from the `401` the LLM proxy passed to the agent
+  ([Session-Activity-States.md § An expired login](Session-Activity-States.md#an-expired-login)).
+  - _Rationale:_ on 2026-12-08 four Claude Code sessions on home-pc ended
+    their turns on "Login reached its time limit · Please run /login" and were
+    reported as IDLE, so nothing showed that they needed the operator or that
+    a credential had to be renewed.
+  - _Consistency:_ `login_expired` is the agent's own login lapsing mid-session.
+    It differs from `login_request`, a login Agent Harbor itself needs
+    ([Interactive-Login-Requests.md](Interactive-Login-Requests.md)), and from
+    a sign-in dialog the agent shows on its screen, which is an
+    [AQA-AREQ4](Agent-Question-Automation.md#aqa-areq4) prompt of kind `login`
+    (`promptKind: login`). Credential rotation can raise a `login_request`, and
+    `/login` can make the agent show its `login` prompt. Each is then its own
+    wait, and the `login_expired` wait stays open until the session is resumed.
+  - _Observed by:_ a scenario of NI-AREQ2 that plays Claude Code's
+    expired-login transcript line and a proxy-passed `401`, and expects
+    `waiting_on_operator` / `login_expired` after the turn end and `working`
+    after the resume.
   - **Search Bar** (centered): Trigger button with search icon + "⌘K" shortcut hint.
     ☐ Amended (operator, 2026-11-19): on the home, Manager conversation and task-details pages the search box opens no full-screen overlay; completion results appear in a popup anchored below it as the operator types ([TDP-AREQ20](WebUI-Task-Details-Page.md#tdp-areq20-the-search-box-completes-in-a-dropdown-below-it)).
     The completion popup searches across (the full-screen `GlobalSearchPanel` it replaced was removed, 2026-11-24):
