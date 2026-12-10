@@ -380,6 +380,12 @@ impl RingStore {
     }
 
     /// The call the answer to `ring_id` opened, if it was answered.
+    /// Where the confirmed verdict of `ring_id` goes back, if it named that.
+    pub fn origin(&self, tenant: &str, ring_id: &str) -> Option<CallOrigin> {
+        let tenants = self.lock();
+        tenants.get(tenant)?.records.get(ring_id)?.origin.clone()
+    }
+
     pub fn answered(&self, tenant: &str, ring_id: &str) -> Option<AnsweredCall> {
         let tenants = self.lock();
         let record = tenants.get(tenant)?.records.get(ring_id)?;
