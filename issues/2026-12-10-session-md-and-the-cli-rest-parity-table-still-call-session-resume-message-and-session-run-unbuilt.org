@@ -1,0 +1,61 @@
+#+TITLE: =session.md= § 4.2 and the CLI/REST parity table still call =ah session resume --message= and =ah session run= unbuilt, which § 3 and the code contradict
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec/implementation audit; not measured)
+  :area: =specs/CLI/session.md= § 4.2; =specs/CLI/snapshot.md= and =specs/REST-Service/API.md= parity tables; =crates/ah-cli/src/session_cmd.rs= (=SessionResumeArgs::message= help text)
+  :spec: =specs/CLI/session.md:1164-1166= vs =:2109-2110= and =:2646-2648=; =specs/CLI/snapshot.md:674,676=; =specs/REST-Service/API.md:11809,11811= @0abed1535a
+  :severity: low
+  :END:
+
+* Observed
+
+  - =ah session resume <ID> --message <TEXT>= is built: the
+    =SessionCommands::Resume= arm (=session_cmd.rs:1803-1820@0abed1535a=)
+    posts =/resume= and then delivers the message through
+    =prompt_session=, "so the continued process consumes it as the next
+    turn". The clap help of =SessionResumeArgs::message=
+    (=session_cmd.rs:501-503=) still says "Planned server-side behavior:
+    the current endpoint only resumes; use =ah session prompt= for a
+    message", so =--help= contradicts the behaviour.
+  - =ah session run= is built for local sessions (=crates/ah-cli/src/session_run.rs=,
+    =SessionRunArgs=, wired as =SessionCommands::Run=), refusing
+    devcontainer, VM and remote sessions until TUI Workspace Tools M5.
+
+* Expected
+
+  The specs disagree with one another:
+  - =specs/CLI/session.md:1164-1166@0abed1535a= (§ "ah session resume"):
+    "ask the server to resume … --message is then delivered as the next
+    turn." =milestones/Session-Lifecycle.milestones.org:412= records it
+    done.
+  - =specs/CLI/session.md:2109-2110= (§ "ah session pause/resume/stop/cancel"):
+    "=resume --message= is explicitly planned, not implemented … Resume
+    first, then use =ah session prompt=."
+  - =specs/CLI/snapshot.md:674= and =specs/REST-Service/API.md:11809=
+    (parity rows): =ah session resume <SESSION_ID> --message <TEXT>= planned.
+  - =specs/CLI/session.md:2646-2648=: "=ah session run <SESSION_ID>= …
+    its CLI command is implemented for a session on this machine only",
+    against =specs/CLI/snapshot.md:676= and =API.md:11811=: planned, "no
+    REST endpoint or CLI implementation in M18".
+
+* Evidence
+
+  Inferred from reading the =Resume= arm and =SessionResumeArgs= in
+  =session_cmd.rs= and =session_run.rs= at =0abed1535a=, and
+  =git show origin/agents:specs/CLI/snapshot.md | grep -n 'resume <SESSION_ID> --message'=.
+
+* Reproduction
+
+  =ah session resume <paused-id> --message "continue"=: the session is
+  resumed and the message is delivered as its next turn, which § 4.2 and
+  the parity tables say does not happen. =ah session resume --help= prints
+  the stale "Planned" text.
+
+* Related
+
+  - =milestones/Session-Lifecycle.milestones.org= (resume with message done).
+  - The § 3 "ah session run" =☐= marker (line 641) covers only the
+    devcontainer/VM/remote parts and is consistent with the code.

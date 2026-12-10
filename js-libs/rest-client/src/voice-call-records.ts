@@ -14,10 +14,20 @@ import type { VoiceRingKind, VoiceRingOutcome } from './voice-rings.js';
 /** The user's "was this urgent?" mark of an urgent call. */
 export type VoiceUrgentMark = 'yes' | 'no';
 
-/** A verdict's number and state, as the record keeps them. */
+/** A verdict, as the record keeps it: its number, state, text and confidence. */
 export interface VoiceCallRecordVerdict {
   n: number;
   state: string;
+  text?: string;
+  /** The thinking assistant's confidence and the turns it cites, when it named one. */
+  confidence?: { level: string; turns: number[] };
+}
+
+/** One spoken turn of the call. */
+export interface VoiceCallRecordTurn {
+  role: string;
+  turn: number;
+  text: string;
 }
 
 /** One call request's or urgent call's record. */
@@ -38,6 +48,10 @@ export interface VoiceCallRecord {
   /** The call's decisions, as its `decision` events carried them. */
   decisions: unknown[];
   verdicts: VoiceCallRecordVerdict[];
+  /** The call's spoken turns, in order. */
+  transcript: VoiceCallRecordTurn[];
+  /** The brief the call was placed with. */
+  brief?: string;
   /** RFC 3339. */
   rangAt: string;
   answeredAt?: string;
@@ -63,6 +77,24 @@ function text(value: unknown): string | undefined {
   return typeof value === 'string' ? value : undefined;
 }
 
+function readVerdict(
+  value: Record<string, unknown>,
+  n: number,
+  state: string,
+): VoiceCallRecordVerdict {
+  const verdict: VoiceCallRecordVerdict = { n, state };
+  const body = text(value['text']);
+  if (body !== undefined) verdict.text = body;
+  const confidence = value['confidence'];
+  if (isRecord(confidence) && typeof confidence['level'] === 'string') {
+    const turns = Array.isArray(confidence['turns'])
+      ? confidence['turns'].filter((t): t is number => typeof t === 'number')
+      : [];
+    verdict.confidence = { level: confidence['level'], turns };
+  }
+  return verdict;
+}
+
 function readRecord(value: unknown): VoiceCallRecord | null {
   if (!isRecord(value)) return null;
   const recordId = text(value['recordId']);
@@ -78,10 +110,20 @@ function readRecord(value: unknown): VoiceCallRecord | null {
     decisions: Array.isArray(value['decisions']) ? value['decisions'] : [],
     verdicts: (Array.isArray(value['verdicts']) ? value['verdicts'] : []).flatMap(verdict =>
       isRecord(verdict) && typeof verdict['n'] === 'number' && typeof verdict['state'] === 'string'
-        ? [{ n: verdict['n'], state: verdict['state'] }]
+        ? [readVerdict(verdict, verdict['n'], verdict['state'])]
+        : [],
+    ),
+    transcript: (Array.isArray(value['transcript']) ? value['transcript'] : []).flatMap(turn =>
+      isRecord(turn) &&
+      typeof turn['role'] === 'string' &&
+      typeof turn['turn'] === 'number' &&
+      typeof turn['text'] === 'string'
+        ? [{ role: turn['role'], turn: turn['turn'], text: turn['text'] }]
         : [],
     ),
   };
+  const brief = text(value['brief']);
+  if (brief !== undefined) record.brief = brief;
   const outcome = text(value['outcome']);
   if (outcome && OUTCOMES.includes(outcome)) record.outcome = outcome as VoiceRingOutcome;
   const mark = text(value['urgentMark']);

@@ -1,0 +1,42 @@
+#+TITLE: A deleted file reads as an edit: a pencil and "+0 −N", with no delete glyph or the word "Deleted"
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/shared/src/components/activity-feed/ActivityFeedView.tsx= (=EditRow=)
+  :spec: =specs/Design-System/WebUI/activity-feed.md= FEED-27, § 2.3 Row kinds
+  :severity: medium -- a destructive change is indistinguishable from a large edit
+  :END:
+
+* Observed
+
+  =FeedDiff.change= can be ='deleted'= (=feed-items.ts:99-100, 461, 496@0abed1535a=),
+  but =EditRow= (=ActivityFeedView.tsx:1238-1256@0abed1535a=) always leads
+  with =<Pencil />= and its detail only special-cases =added= ("new", via
+  =createdFile=); for a deleted file it shows =+0= and =−N=:
+
+  #+begin_src tsx
+  createdFile(item()) && { text: 'new' },
+  { text: `+${diff()!.added}`, cls: 'af-add' },
+  diff()!.change !== 'added' && { text: `−${diff()!.removed}`, cls: 'af-del', sep: ' ' },
+  #+end_src
+
+* Expected
+
+  =specs/Design-System/WebUI/activity-feed.md:286-288@0abed1535a= (FEED-27):
+  "a delete is marked by a glyph and the word "Deleted", not only red."
+
+* Evidence
+
+  Inferred from code reading; =grep -n "Deleted\|'deleted'" webui/shared/src/components/activity-feed/ActivityFeedView.tsx= finds nothing.
+
+* Reproduction / test idea
+
+  vitest: an apply_patch "*** Delete File: a.rs" event; assert the row shows a
+  delete glyph (not the pencil) and the text "Deleted".
+
+* Related
+
+  baseline-review.md:2048 (the old DeletedCard; gone since 854d849a9d).

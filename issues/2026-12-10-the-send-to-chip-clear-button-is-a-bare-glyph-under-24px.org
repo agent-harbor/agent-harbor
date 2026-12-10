@@ -1,0 +1,39 @@
+#+TITLE: The Send-to chip's clear (✕) button is a bare glyph well under the 24 x 24 px HOME-10 requires
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/pages/home/HomePageView.tsx= (=HomePageView=, =home-send-to-clear=)
+  :spec: =specs/Design-System/WebUI/home.md= HOME-10, HOME-42, HOME-44
+  :severity: medium -- numbered target-size requirement; no focus ring either
+  :END:
+
+* Observed
+
+  HomePageView.tsx:603-611@0abed1535a:
+
+  : <button type="button" class="text-muted hover:text-heading" aria-label="Clear Send to" data-testid="home-send-to-clear" ...>✕</button>
+
+  Inside an 11 px chip (=text-[11px] ... py-0.5=, line 580), the button has no size or padding, so its box is
+  the glyph's (~8 x 14 px), and no =focus-ring= class (HOME-44: "focus rings visible on every control").
+
+* Expected
+
+  home.md:102-103@0abed1535a, HOME-10: "a chip above the input reads "Send to: Manager conversation · <model>"
+  with a clear (✕) button ≥ 24×24 px." home.md:257-258, HOME-42: "the chip clear and citation chips ≥ 24 px."
+
+* Evidence
+
+  Read of the button classes. Inferred from code reading.
+
+* Reproduction / test idea
+
+  Story =pages-home--coding-task-chosen= (or the needed =pages-home--send-to-chip=): assert
+  =[data-testid=home-send-to-clear]= bounding box >= 24 x 24 and that it shows the focus ring on Tab.
+  Fix: =flex h-6 w-6 -my-1 items-center justify-center rounded focus-ring=.
+
+* Related
+
+  HOME-42, HOME-44.

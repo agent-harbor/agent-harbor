@@ -1,0 +1,100 @@
+#+TITLE: Onboarding looks for =claude-code= and =github-copilot-cli= binaries, so an installed Claude Code or Copilot CLI is reported "not installed"
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f0
+  :area: crates/ah-core/src/onboard/detection.rs (=detect_agents_in=, the agent table), crates/ah-cli/src/onboard/mod.rs (agent precondition), crates/ah-cli/src/main.rs (first-use trigger)
+  :spec: specs/User-Onboarding.md § Wizard Implementation "Detection Rules", § Step 4, § GUI Step 7
+  :kind: divergence
+  :severity: high
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =detect_agents_in= decides whether an agent is installed by looking its binary
+  up on =PATH= (=crates/ah-core/src/onboard/detection.rs:157@3ea0520f0=,
+  =which::which(bin)=). The binary names come from the table at
+  =detection.rs:142-149@3ea0520f0=:
+
+  #+begin_example
+  ("claude-code", vec!["claude-code"], "Claude Code"),
+  ("codex", vec!["codex"], "Codex"),
+  ("copilot", vec!["github-copilot-cli"], "Copilot"),
+  #+end_example
+
+  Agent Harbor itself launches these agents as =claude= and =copilot=
+  (=crates/ah-agents/src/binary_resolver.rs:627,630@3ea0520f0=,
+  =preferred("claude", "AH_CLAUDE_BINARY")=, =preferred("copilot", "AH_COPILOT_BINARY")=).
+  Those are the names the Claude Code and Copilot CLI packages install. No file
+  in the repository installs a =claude-code= or =github-copilot-cli= executable.
+  So on a machine where Claude Code or the Copilot CLI is installed the normal
+  way, onboarding reports it =installed: false=, with no version and no
+  credential source.
+
+  The consequences:
+  - The TUI agent step shows "(not installed)" and the cursor skips the agent, so
+    it cannot be selected, imported or authenticated.
+  - When Claude Code (or Copilot) is the only agent installed,
+    =OnboardArgs::run= stops before the wizard with "No supported coding agent
+    found" (=crates/ah-cli/src/onboard/mod.rs:462-473@3ea0520f0=). The first-use
+    trigger runs the wizard with =?= (=crates/ah-cli/src/main.rs:873@3ea0520f0=),
+    so an interactive =ah=, =ah tui= or =ah webui= on such a machine exits with
+    that error every time, until the user sets =AH_SKIP_ONBOARDING=.
+  - =GET /api/onboard/status= reports the agent =installed: false= to the
+    Desktop App, whose agent step does not let the user select it.
+  - A credential the vault sync just brought down does not help: an agent that
+    is not "installed" gets =CredentialSource::None= before the registry is
+    consulted (=detection.rs:162-163@3ea0520f0=), so a Claude Code login synced
+    from the user's other machine is shown as "not installed" and is never
+    pre-selected, which is the login-first flow's main case.
+
+  The tests do not see this because they put shims with the wrong names on
+  =PATH=: =write_shim(&bin_dir.join("claude-code"))=
+  (=crates/ah-cli/tests/onboard_wizard_e2e.rs:975@3ea0520f0=),
+  =write_agent_shim(&bin.join("claude-code"))= (=detection.rs:980=,
+  =crates/ah-cli/src/onboard/wizard.rs:4014=), and =writeAgentShim(join(bin, 'claude-code'))=
+  (=electron-app/tests/e2e/onboarding-login-first.spec.ts:398=).
+
+* Expected
+
+  =specs/User-Onboarding.md:688@3ea0520f0= (§ Wizard Implementation, Detection
+  Rules): "Reuses =ah health= and =ah-credentials= detection routines". =ah health=
+  detects agents through =ah-agents=, which looks for =claude= and =copilot=.
+
+  =specs/User-Onboarding.md:272@3ea0520f0=: =installed: bool, // Binary found on system=.
+  =specs/User-Onboarding.md:1026@3ea0520f0=: only an agent that is really not
+  installed is shown "(not installed)" and is not selectable. The agent id
+  =claude-code= is the configuration id (=[general].agents=); it is not the name
+  of the executable.
+
+* Evidence
+
+  Found by reading code at 3ea0520f0; nothing was run.
+
+  - Code read: the table above, =binary_resolver.rs:617-650= (=launch_resolution=), and
+    =rg -n '"claude-code"|github-copilot-cli' nix/ packaging/ scripts/= (no
+    executable of either name is installed anywhere).
+  - Inferred from code, not measured.
+
+* Related
+
+  - issues/2026-11-16-onboarding-agent-detection-does-blocking-file-io-on-the-async-runtime.org (same function, different defect)
+  - issues/2026-12-10-onboarding-checks-local-agent-credentials-in-places-the-agents-do-not-keep-them.org (the credential half of the same detection)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Reproduction: on a machine with Claude Code installed from npm (=claude= on
+  =PATH=, no =claude-code=) and no other agent, with no =[onboarding]= record,
+  run =ah tui= in a terminal. Expected today: the onboarding header, then
+  "Error: No supported coding agent found." and exit 1.
+
+  Test idea: in =crates/ah-core/src/onboard/detection.rs= tests, put a shim
+  named =claude= (and one named =copilot=) on =PATH= and assert
+  =detect_agents_in= reports =claude-code= and =copilot= =available=. The
+  agent table could take its binary names from
+  =ah_agents::binary_resolver::launch_resolution= so the two cannot drift.

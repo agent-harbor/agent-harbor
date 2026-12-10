@@ -124,6 +124,8 @@
 
 * Confirmation
 
+  Not yet confirmed.
+
   - Lineage: a parent run with =maxConcurrency: 1= whose registered router
     starts two child runs through its execution token. The spec says the
     second child is refused =limit_exceeded= naming the parent. On this tip

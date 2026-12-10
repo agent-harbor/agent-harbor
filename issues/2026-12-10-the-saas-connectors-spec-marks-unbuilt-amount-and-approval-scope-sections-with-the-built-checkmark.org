@@ -1,0 +1,65 @@
+#+TITLE: The SaaS connectors spec marks the unbuilt amount and approval-scope sections with the "built" checkmark
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: specs/Department-SaaS-Connectors.md
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  In most of =specs/Department-SaaS-Connectors.md= a leading "✓" means
+  "built" (e.g. :1810 "✓ =ExtraManifest::validate= ... enforces"). In
+  § "Amounts in minor units and other currencies" (:4705@3f2dea326c) and
+  § "Approval per scope" (:4788) "✓" means only "approved"; neither is
+  built:
+
+  - =WriteGatedToolRuleDocument= (=crates/ah-extensions/src/schema.rs=) has
+    no =amount= key and is =deny_unknown_fields=, so a rule with
+    =amount = { unit = "minor", ... }= as § Amounts shows is refused.
+  - =approvalScope= is open work in milestone M15
+    (=milestones/2026-10-22-Department-SaaS-Connectors.milestones.org=).
+
+  The front matter says =status: Draft= and :11 "☐ Proposed" while the
+  body marks many parts built, with amendments through 2026-12-05.
+
+  Severity: low. Spec defect; the audit's verdict: contradicts.
+
+* Expected
+
+  One meaning per marker across the spec, as the spec-driven guide's
+  status conventions intend: "approved, not built" sections should not
+  carry the "built" mark, so a reader can tell what to rely on.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only. Audit item SAAS-3 in
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  - =milestones/2026-10-22-Department-SaaS-Connectors.milestones.org= § M15,
+    "Broker-Issued Scoped Credentials and Access Requests (Path B)"
+    (planned): the open =approvalScope= work.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate the marker's two meanings: it is two
+  uses of the same mark in one document that disagree. It is confirmed by
+  an independent reader re-checking the quotes in * Observed against the
+  cited code at the current tip, and closed by the edit to the document.
+
+  The § Amounts half has a check: parse a manifest carrying the § Amounts
+  rule (=amount = { unit = "minor", ... }=) with
+  =ExtensionManifest::from_str=. It is refused today with an
+  unknown-field error, which shows the section is not built while it
+  carries the "built" mark.

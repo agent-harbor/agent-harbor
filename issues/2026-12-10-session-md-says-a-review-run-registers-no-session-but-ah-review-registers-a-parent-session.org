@@ -1,0 +1,51 @@
+#+TITLE: =session.md= says a review run "registers no session", but =ah review= registers a parent session whose id is the run id
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec/implementation audit; not measured)
+  :area: =specs/CLI/session.md= § "ah session report"; =crates/ah-cli/src/review/run.rs= (=ReviewRun::begin=); =crates/ah-cli/src/session_report.rs= (=SessionReportArgs=)
+  :spec: =specs/CLI/session.md= § "ah session report", lines 684-685 @0abed1535a; =specs/Agent-Notification-Channel.md:1109= @0abed1535a
+  :severity: low
+  :END:
+
+* Observed
+
+  =ReviewRun::begin= (=crates/ah-cli/src/review/run.rs:219-237@0abed1535a=)
+  registers "its parent session (whose id is the run id) and a child row
+  per reviewer", so =ah session report|show <run-id>= resolve as session
+  ids. =SessionReportArgs::id= (=session_report.rs:151-161=) documents "One
+  id namespace … there is no longer a run-id special case (milestone M8)".
+
+* Expected
+
+  This is a contradiction between two specs (and between one spec and the
+  code):
+  - =specs/CLI/session.md:684-685@0abed1535a=: "ID is a session id or a run
+    id. A review run is identified by its run directory's name and
+    registers no session, so both resolve." (ARGS, line 776: "The session
+    or run id the notification named".)
+  - =specs/Agent-Notification-Channel.md:1109@0abed1535a=: the report takes
+    "one id namespace — the run-id special case is gone", matching
+    =milestones/2026-09-26-Agent-Notification-Channel.milestones.org:1417=
+    (=[x]=).
+
+  =session.md= should say that a review run registers a parent session
+  whose id is the run id, and drop the separate run-id case.
+
+* Evidence
+
+  Inferred from reading =review/run.rs:215-240= and =session_report.rs:151-161=
+  at =0abed1535a=, and =git grep -n -i 'run-id special case'= over specs and
+  milestones.
+
+* Reproduction
+
+  Start =ah review=, take the run id it prints, and run =ah session show <run-id>=:
+  it resolves to a session (its children are the reviewers), which the
+  sentence in =session.md= says cannot exist.
+
+* Related
+
+  - =specs/Agent-Notification-Channel.md= § "The final report".

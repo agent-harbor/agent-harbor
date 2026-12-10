@@ -1,0 +1,88 @@
+#+TITLE: The FUSE mount root also lists and serves the caller's process-bound branch (normally the default branch) beside branches/ and .agentharborfs/, resolved by PID and under different inode numbers
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/agentharborfs-fuse-host/src/adapter.rs= (=root_directory_entries=, the =ResolvedPath::NotFound | ResolvedPath::Root= arms of =lookup=, =getattr=, =readdir=, and the non-branch paths of =create=, =mkdir=, =unlink=, ...); =crates/agentharborfs-core/src/vfs.rs= (=branch_for_process=)
+  :spec: =specs/AgentHarborFS/AgentHarborFS-FUSE-Adapter.md= (Branch Directory Model: Mount Layout, Path Resolution, Process Identity); =specs/AgentHarborFS/Branch-Directory-Architecture.md= (Mount Layout, Breaking Changes)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The mount root lists =branches=, =.agentharborfs= *and* every entry of
+  =FsCore::opendir(pid, "/")= (=crates/agentharborfs-fuse-host/src/adapter.rs:1318-1362@3ea0520f05=;
+  the readdir comment at =:3574-3576=: "the remaining lazy-overlay lower/upper
+  union is visible beside them"). Names under the root that are not
+  =branches/...= or =.agentharborfs/...= are served by the non-branch core calls
+  with the caller's PID: =lookup= (=adapter.rs:2936=), =getattr= (=:3073-3085=,
+  "check the core filesystem directly. This handles files created at the root
+  level in overlay mode"), =readdir= (=:3857-3930=), and =create= / =mkdir= /
+  =mknod= / =unlink= / =rename= / =link= / =symlink= when =resolve_branch_context=
+  returns =None= (e.g. =create= at =adapter.rs:3976-3993=: =self.core.create(&client_pid, path, ...)=).
+
+  Those core calls resolve the branch with =branch_for_process(pid)=: the
+  branch the PID is bound to, else =BranchId::DEFAULT=
+  (=crates/agentharborfs-core/src/vfs.rs:3366-3369=). So:
+
+  - For a plain FUSE host, the mount root is a full read/write view of branch
+    =0000000000000000=, the same objects as =<M>/branches/0000000000000000/=.
+    The root names get node-derived inodes (=ensure_inode_for_path= →
+    =fuse_ino_from_node= = =node_id + 5=, =adapter.rs:1270-1298=); the same objects
+    under =branches/0000000000000000/= get =generate_inode(branch, path, node)=.
+    The kernel therefore holds two inodes, with separate attribute and page
+    caches, for one object.
+  - In a branch view (the FUSE mount of a core that also serves interposed
+    processes, =crates/agentharborfs-fuse-host/src/branch_view.rs=), a PID that
+    the interpose daemon bound to a branch sees *that* branch at the root, and
+    another PID sees the default branch, while the kernel's dentry and attribute
+    caches for root names are shared by all processes.
+
+  Severity: a second, writable name tree for the default branch with its own
+  inode numbers (incoherent kernel caches), and its content depends on the
+  caller's PID binding while the kernel caches it for every process.
+
+* Expected
+
+  =specs/AgentHarborFS/AgentHarborFS-FUSE-Adapter.md:136-147@3ea0520f05=: the
+  mount root holds =branches/= and =.agentharborfs/= only; =:154= "Returns
+  synthesized directory entries for =/= and =/branches/= container"; =:160=
+  "*Branch resolution is NOT PID-based*; it comes from the path prefix".
+  =specs/AgentHarborFS/Branch-Directory-Architecture.md:65-71= lists the same
+  root (plus an optional =snapshots/=), and =:455-458= ("Content at
+  =/branches/<id>/= instead of root"; "Default branch path:
+  =/branches/0000000000000000/= instead of =/="; "No Backward Compatibility").
+  Its resolver returns =NotFound= for any other root name (=:186-195=).
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  - The readdir comment says the root arm exists for "workspace_roots=["/"]"
+    configurations and "when the test harness creates directories outside the
+    =/branches/<id>/…= hierarchy". If a root view of the default branch is a
+    wanted feature, the spec should say so and the adapter should give it the
+    branch's inode numbers and resolve it from the path, not the PID; otherwise
+    the root arm should go and the tests should use branch paths.
+
+* Related
+
+  - Related (cross-branch =link= / =rename=):
+    =issues/2026-12-10-a-hard-link-from-one-agentharborfs-branch-directory-into-another-links-the-target-branchs-file-of-the-same-name-instead-of-failing-exdev.org=.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  #+begin_src sh
+  ls -a <M>                                 # today: .agentharborfs branches + the workspace's entries
+  echo x > <M>/rootfile
+  ls -i <M>/rootfile <M>/branches/0000000000000000/rootfile   # same file, two inode numbers
+  #+end_src
+
+  Expected: =ls -a <M>= shows only =branches= and =.agentharborfs=, and
+  =echo x > <M>/rootfile= fails (=EACCES= or =EROFS=, the root being synthetic).

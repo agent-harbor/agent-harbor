@@ -1,0 +1,80 @@
+#+TITLE: A cross-agent message to a person skips the approval gate and Manager mediation and is published straight to that person
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= @ 0abed1535a29 (re-checked unchanged at 70a2eb2caeb7)
+  :area: crates/ah-rest-server/src/cross_agent_human.rs (handle_cross_agent_request, dispatch_human); specs/Cross-Agent-Messaging.md § Policy and Governance
+  :kind: divergence
+  :severity: high
+  :source: audit-ah-top-2, spec-vs-implementation audit, 2026-12-10
+  :class: security
+  :fix: owner decision first (the code comment at cross_agent_human.rs:459 says the direct delivery is deliberate); no fix task until then
+  :END:
+
+* Observed
+  =evaluate_message_policy= (=crates/ah-rest-api-contract/src/cross_agent_messaging.rs:538@0abed1535a29=)
+  returns =HoldForApproval { route: Approver, reason: HumanRecipient }= for a
+  person, and =HoldReason::Advisory= when =--advisory= is set. The live handler
+  then treats that hold as a send:
+
+  #+begin_example
+  // crates/ah-rest-server/src/cross_agent_human.rs:459@0abed1535a29
+  // Advisory / human / production hold. A human recipient IS contacted (the
+  // person is the approver of their own message); ...
+  PolicyDecision::HoldForApproval { reason, route } => match &recipient.target {
+      ResolvedTarget::Human { .. } => { dispatch_human(...).await }
+  #+end_example
+
+  =dispatch_human= (=cross_agent_human.rs:581@0abed1535a29=) publishes the
+  message through =BasicNotificationRouter= to the person's channel (and on
+  =--await= parks on =publish_and_await=). Nothing is queued for an approver,
+  nothing goes to the Manager, and no grant is required: when the sender names
+  no =--category=, the under-granted branch never applies, so a session whose
+  principal holds no grants at all reaches =role:sre= directly. =--advisory=
+  ("force the recipient-side approval gate") has no effect for a person.
+  The test =test_cross_agent_message_to_human_parks_and_resumes=
+  (=crates/ah-rest-server/tests/cross_agent_server_m3.rs:501@0abed1535a29=)
+  asserts this direct delivery as the intended behaviour.
+
+  The behaviour is deliberate in the code: the comment reads "A human
+  recipient IS contacted (the person is the approver of their own message)".
+  That reading treats the recipient as the "responsible human" of the gate,
+  but it leaves the spec's separate Manager-mediation default (below)
+  unimplemented. Either the code or the spec must change; if the reading is
+  intended, the spec should say so and drop the mediation default.
+
+  Severity: high. Any agent session can cold-contact any person bound to an org role, with no approval and no grant.
+
+* Expected
+  =specs/Cross-Agent-Messaging.md:203-212@0abed1535a29= (§ Policy and Governance):
+  "Messaging a human, or a production-owning agent, defaults to this gate: the
+  message is a /proposal/ until the responsible human (or an autonomy policy)
+  approves it." and "*Manager mediation.* By default an agent does not
+  cold-contact arbitrary humans; it routes through the Manager, which holds the
+  escalation chain and consent boundary and decides whether to deliver, ask, or
+  defer. Direct agent→human messaging is available only where policy grants
+  it." § How an Agent Sends a Message (line 255): "=--advisory= forces the
+  recipient-side approval gate".
+
+* Evidence
+  Read =handle_cross_agent_request= and =dispatch_human= end to end, and the
+  policy function; grep found no other caller that routes an outbound human
+  hold into the suggestion / approval queue (=post_agent_message='s A9 queue
+  serves only the inbound =InboundAgentMessageRequest= shape). No program run.
+
+* Related
+  - milestones/Session-Sharing.milestones.org M3 (deliverable "human /
+    production-owning recipients default to the approval gate" is checked).
+  - issues/2026-12-05-cross-agent-selectors-resolve-across-the-organization-and-send-to-the-first-of-several-matches.org
+    (the person reached is also the first of several matches, org-wide).
+  - specs/Manager-Agent.md, specs/Session-Sharing.md § Moderated Driving.
+
+* Confirmation
+  Not yet confirmed.
+
+  Test idea: in =cross_agent_server_m3.rs=, send =role:sre= with no category
+  from a principal with no grants; assert no notification reaches the =sre=
+  role inbox and the response decision is =hold= (a proposal visible to the
+  Manager / approver). Fails today: the notification is published.

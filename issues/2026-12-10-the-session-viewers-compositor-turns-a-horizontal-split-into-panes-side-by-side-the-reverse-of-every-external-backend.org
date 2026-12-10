@@ -1,0 +1,56 @@
+#+TITLE: The session viewer's compositor turns a =horizontal= split into panes side by side and =vertical= into a pane below, the reverse of every external backend
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726
+  :area: crates/ah-mux-ah/src/layout.rs (=From<ah_mux_core::SplitDirection>=), crates/ah-tui/src/compositor.rs (hosted-view layout)
+  :spec: =specs/CLI/session.md= (split modes), =specs/Clickable-Identifiers.md= § Configuration (=session-viewer.side-split-direction=)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-tmux, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  The launcher and the in-viewer compositor share one =SplitMode= mapping, which "the session
+  launcher and the in-viewer view-composition layer" both use
+  (=crates/ah-tui-multiplexer/src/view_placement.rs:45-58@6f500b6726=). It yields
+  =ah_mux_core::SplitDirection::Horizontal= for =horizontal= and =Vertical= for =vertical=.
+  - External backends read core =Horizontal= as "new pane below" (tmux =split-window -v=,
+    kitty =hsplit=, WezTerm =--bottom=, ...), as =specs/CLI/session.md= requires.
+  - The compositor converts the same value with =Into= (=crates/ah-tui/src/compositor.rs:418-422@6f500b6726=)
+    into =ah_mux_ah::layout::SplitDirection= by name (=crates/ah-mux-ah/src/layout.rs:29-38@6f500b6726=).
+    There =Horizontal= is documented as "panes side by side" (:22-23), and =split_rect= divides the
+    width for it (:311-320). Core =Vertical= becomes a top/bottom split. =Auto= becomes
+    =Horizontal=, i.e. beside.
+  So inside the viewer =horizontal= composes the view beside the session and =vertical= below it.
+
+  Impact: The same =split-mode= value places a view below the viewer under tmux but beside it inside
+  the viewer, and the reverse for =vertical=.
+
+* Expected
+  =specs/CLI/session.md:576-578@6f500b6726=: "=horizontal= puts a new pane below the current one,
+  =vertical= and =auto= beside it." =specs/Clickable-Identifiers.md:794@6f500b6726=: the side split
+  "reuses the dashboard =SplitMode= values", so a value should mean the same geometry in the
+  viewer and in an outer multiplexer.
+
+* Evidence
+  Nothing was run: the finding is inferred from reading the code and the specifications at
+  agent-harbor 6f500b6726.
+  - =sed -n 20,40p crates/ah-mux-ah/src/layout.rs=; =sed -n 305,330p crates/ah-mux-ah/src/layout.rs=
+  - =git show 6f500b6726:crates/ah-tui/src/compositor.rs | sed -n 412,425p=
+
+* Suggested direction
+  Fix the =From= impl to map core =Horizontal= to the native top/bottom variant (and =Vertical= to
+  side by side), or rename the native variants by the divider they draw.
+
+* Related
+  - =issues/2026-12-10-windows-terminal-md-swaps-split-pane-h-and-v-and-the-backend-follows-it-so-its-splits-are-the-reverse-of-every-other-backends.org=
+  - =issues/2026-12-10-wezterm-zellij-and-gnu-screen-turn-an-auto-split-into-a-pane-below-where-the-specs-place-it-beside-or-by-the-panes-shape.org=
+
+* Confirmation
+  Not yet confirmed.
+
+  Unit test of the compositor: host one view with =SplitMode::Horizontal= in an 80x24 area and
+  assert that the split rect is below the primary (same x, larger y). Today it is beside it.

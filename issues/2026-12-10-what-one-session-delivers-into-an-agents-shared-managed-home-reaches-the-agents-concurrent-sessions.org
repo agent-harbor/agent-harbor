@@ -1,0 +1,122 @@
+#+TITLE: What one session delivers into an agent's shared managed home reaches the agent's concurrent sessions: a repository's instructions, a consented language server, a looser sandbox
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: crates/ah-agents/src/agent_config/delivery.rs (=DeliveryPlanner::place=, rule 2), crates/ah-agents/src/agent_config/instructions.rs (=instruction_site=), crates/ah-agents/src/agent_config/rules.rs (=rule_sites=), crates/ah-agents/src/agent_config/lsp.rs (=GROK_LSP=, =COPILOT_LSP=, =QWEN_LSP=), crates/ah-agents/src/agent_config/agent_sandbox.rs, crates/ah-agents/src/agent_config/session_settings.rs (=managed= locations), crates/ah-agents/src/agent_config/keyed_files.rs, crates/ah-cli/src/agent/start.rs (=managed_agent_home_path=)
+  :spec: specs/Shared-Agent-Configuration/Instructions-and-Rules.md § Delivery (step 1); specs/Shared-Agent-Configuration/LSP.md § Native forms; specs/Shared-Agent-Configuration/Agent-Sandbox.md § Native forms, § Merge and trust; specs/Shared-Agent-Configuration/Permissions.md § Translation (rules travel with the launch alone); specs/Shared-Agent-Configuration/Hooks.md § Session-private registration; specs/Shared-Agent-Configuration/README.md § Delivery (rule 2)
+  :kind: contradiction
+  :severity: high
+  :class: security
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  An isolated launch runs the agent in =$AH_HOME/agents/<agent>= (=managed_agent_home_path=), one
+  home for all of that agent's sessions, and README § Delivery says so: rule 2's managed home "is
+  shared by that agent's concurrent Agent Harbor sessions". Whatever delivery writes there for one
+  session is read by every other session of the agent that starts (or reloads) while it is there.
+  Two pages of the suite draw the security consequence and one does not:
+
+  - Permissions.md: rules "are never written to an Agent Harbor-managed home (rule 2): it is shared
+    by the agent's concurrent sessions, so an =allow= written there would widen sessions that never
+    configured it".
+  - Hooks.md § Session-private registration: a hook file in the managed home is guarded by
+    =AH_AGENT_HOOK_SESSION= so that another session runs none of this one's hooks.
+  - Instructions-and-Rules.md § Delivery calls the same place "session-private": "The agent's native
+    user-level instruction file ..., at its session-private location under the delivery rules".
+
+  The other pages deliver values whose trust the suite gates into that shared home, unguarded:
+
+  - Instructions and rules (Instructions-and-Rules.md): Claude Code's =~/.claude/CLAUDE.md= and
+    =.claude/rules/=, Codex's =AGENTS.md=, Gemini's =GEMINI.md=, Copilot's
+    =copilot-instructions.md= and =instructions/=, Grok's =rules/=, Amp's and agy's files. A
+    repository layer's instructions need no consent; delivered for a session in repository A, they
+    become the user-level instructions of a concurrent session of the same agent in repository B,
+    which was never configured with them (B's own instructions find the file present and fall back to
+    the system prompt or first turn).
+  - Language servers (LSP.md): Grok's =$GROK_HOME/lsp.json=, Copilot's =lsp-config.json=, Qwen's
+    =~/.lsp.json=. A server is a command the agent runs, consented for its own repository's
+    definition; a concurrent session reads the same file and starts it in another workspace, while
+    that session's own servers are refused =location-occupied=.
+  - The agent's own sandbox (Agent-Sandbox.md): Copilot's =sandbox.*= in =~/.copilot/settings.json=,
+    Cursor's =~/.cursor/sandbox.json=, Grok's =[sandbox]= in =config.toml= and =sandbox.toml=, Qwen's
+    =settings.json=. A looser value one session's configuration (or the user's consent for its
+    repository) admitted, such as =enabled = false=, =full-access=, a writable path or
+    =auto-allow-shell = true=, is in the file every concurrent session of the agent reads, which is
+    the widening Permissions.md refuses for =allow= rules. The keyed files are merged and put back
+    per key with no per-session ownership (=keyed_files.rs=): when two sessions overlap, the first to
+    end restores the key under the second, and the second, ending, restores the first session's value,
+    which then outlives both.
+  - Commands and subagents in a managed home (Gemini's =commands/= and =agents/=, Codex's
+    =agents/=, Copilot's =skills/= and =agents/=, OpenCode's) appear in the concurrent sessions too,
+    including a command whose consented =!{…}= runs a shell command.
+
+* Expected
+
+  The suite's own rule for security-critical and consent-gated values: they reach the session whose
+  configuration and consent admitted them, and no other. Permissions.md states the reason, Hooks.md
+  builds a guard for it, and Instructions-and-Rules.md assumes it ("session-private location"). The
+  pages for instructions, rules, language servers, the agent sandbox, commands and subagents either
+  deliver into a location the session owns (rule 1, or a per-session home), guard the managed-home
+  file as hooks are, or report such values =unsupported= (=no-session-private-location=) when the
+  home is shared, as they already do for the user's own home.
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  At agents 3ea0520f, read only; nothing was run. No independent reader checked this record (the
+  audit brief forbids sub-agents).
+  - =specs/Shared-Agent-Configuration/README.md=: lines 322-328 (rule 2, the shared managed home).
+  - =specs/Shared-Agent-Configuration/Permissions.md=: lines 149-155.
+  - =specs/Shared-Agent-Configuration/Hooks.md=: lines 160-179.
+  - =specs/Shared-Agent-Configuration/Instructions-and-Rules.md=: lines 59-65, 166-172.
+  - =specs/Shared-Agent-Configuration/LSP.md=: lines 45-54; =Agent-Sandbox.md=: lines 85-93.
+  - =crates/ah-cli/src/agent/start.rs=: lines 16771-16776 (=managed_agent_home_path=: one home per
+    agent), 18315-18320 (=build_home_dir=).
+  - =crates/ah-agents/src/agent_config/delivery.rs=: lines 317-327 (rule 2: any managed home).
+  - =crates/ah-agents/src/agent_config/instructions.rs=: lines 88-110 (=instruction_site=);
+    =rules.rs=: lines 169-210 (=rule_sites=).
+  - =crates/ah-agents/src/agent_config/lsp.rs=: lines 189-208 (=GROK_LSP=, =COPILOT_LSP=,
+    =QWEN_LSP=).
+  - =crates/ah-agents/src/agent_config/session_settings.rs=: lines 800-817 and 860-894 (managed-home
+    keyed files: =CopilotSettings=, =CursorSandbox=, =GrokConfig=, =QwenSettings=);
+    =agent_sandbox.rs=: lines 803-807 (=GROK_SANDBOX_SITES=).
+  - =crates/ah-agents/src/agent_config/keyed_files.rs=: lines 1-26, 67-78 (=KeyedRestore=: per-key
+    originals recorded at delivery, no session ownership) and 364-389 (=restore= puts the recorded
+    originals back unconditionally).
+  - Only hooks set =AH_AGENT_HOOK_SESSION= (=hooks/mod.rs= =register=); no other emitter guards a
+    managed-home file.
+
+* Suggested direction
+
+  Give an isolated session its own home (or its own overlay of the agent's managed home), so
+  rule 2 is session-private as Instructions-and-Rules.md assumes; or classify each concept: values
+  that only add text and are not consent-gated may stay shared if the spec says so, while
+  security-critical and consent-gated values (language servers, looser agent-sandbox fields,
+  =!{…}= commands, and arguably a repository's instructions) refuse a shared home. Either way, fix
+  the keyed-file restore for overlapping sessions.
+
+* Related
+
+  - =issues/2026-12-10-a-repository-layer-can-switch-off-a-trusted-layers-hook-with-enabled-false-without-consent.org=
+  - =issues/2026-12-08-amp-and-qwen-share-the-managed-home-agents-unknown.org= (homes shared across
+    agents; fixed since by a home per agent).
+
+* Confirmation
+
+  Not yet confirmed. In =crates/ah-agents/tests/=, plan two launches of =AgentSoftware::Grok= with
+  the same managed home and different session directories: A with a consented repository
+  =[agent-config.lsp.servers.a]= and =[agent-config.agent-sandbox] enabled = false= (consented),
+  B with no =agent-config=. Deliver A, then build B's command and home: assert that B's Grok home
+  holds no =lsp.json= naming =a= and that its =config.toml= has no =[sandbox] profile = "off"= from
+  A. Today both are there. For instructions, deliver A for =AgentSoftware::Claude= with a repository
+  layer's =instructions.text = "MARKER"= and assert that B's managed home =.claude/CLAUDE.md= does not
+  contain =MARKER= while A runs. For the keyed restore: deliver A, deliver B, tear down A, tear down
+  B, and assert =~/.copilot/settings.json= holds neither session's =sandbox.enabled=. Negative
+  control: a host-home launch reports these values =no-session-private-location= and writes
+  nothing.

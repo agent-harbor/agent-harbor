@@ -1,0 +1,94 @@
+#+TITLE: The FUSE adapter ignores renameat2 flags, so RENAME_EXCHANGE overwrites the destination instead of swapping it and RENAME_NOREPLACE is not enforced atomically
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/agentharborfs-fuse-host/src/adapter.rs= (=rename=, =branch_rename=); =crates/agentharborfs-core/src/vfs.rs= (=rename_in_branch=); =crates/agentharborfs-core/src/types.rs= (=RenameReplace=)
+  :spec: =specs/AgentHarborFS/AgentHarborFS-FUSE-Adapter.md= (Operation Mapping, =rename(old, new, flags)=)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The FUSE =rename= callback receives the =renameat2(2)= flags and drops them
+  (=crates/agentharborfs-fuse-host/src/adapter.rs:4275-4283@3ea0520f05=, the
+  parameter is =_flags: u32= at =:4282=). It calls =branch_rename=
+  (=adapter.rs:4330=), which calls =FsCore::rename_in_branch= (=adapter.rs:918=)
+  or =FsCore::rename= (=:920=). Both are the replacing POSIX rename:
+  =rename_in_branch= is =rename_in_branch_with(..., RenameReplace::Posix)=
+  (=crates/agentharborfs-core/src/vfs.rs:18053-18060=), and =RenameReplace= has
+  only =Posix= and =Windows{...}= variants
+  (=crates/agentharborfs-core/src/types.rs:652-666=). No code path knows
+  =RENAME_NOREPLACE=, =RENAME_EXCHANGE= or =RENAME_WHITEOUT= (=rg= finds them only
+  in the interpose shim).
+
+  The hosts build =fuser= with =abi-7-40=
+  (=crates/agentharborfs-fuse-host/Cargo.toml:57=, =crates/agentharborfs-fuse/Cargo.toml:47=),
+  so the kernel sends =FUSE_RENAME2= with the caller's flags. Linux's
+  =fuse_rename2()= only answers =EINVAL= itself when the server returns =ENOSYS=
+  (it then sets =no_rename2=). This server returns success, so:
+
+  - =renameat2(A, B, RENAME_EXCHANGE)= (both names exist, the VFS checks that)
+    performs =rename(A, B)=: =A= disappears, =B= now holds =A='s data, and =B='s
+    old content is gone. The call returns 0.
+  - =renameat2(A, B, RENAME_NOREPLACE)= is refused by the VFS only when its
+    dentry for =B= is positive at lookup time. A =B= that another process creates
+    between that check and the rename is silently replaced; the server, which
+    is the only place the check can be atomic, does not make it.
+  - =RENAME_WHITEOUT= performs a plain rename with no whiteout.
+
+  Severity: silent data loss: a swap that reports success destroys the
+  destination's content. Only a caller that passes =RENAME_EXCHANGE= or
+  =RENAME_NOREPLACE= reaches it, so it is medium.
+
+* Expected
+
+  =specs/AgentHarborFS/AgentHarborFS-FUSE-Adapter.md:40-41@3ea0520f05=:
+  "=FsCore::rename(old, new, flags & RENAME_NOREPLACE == 0)=; handle
+  =RENAME_EXCHANGE= if supported or return =-ENOSYS=." A flag the adapter does
+  not implement must be refused (=ENOSYS= lets the kernel answer =EINVAL=, as on
+  a file system without =rename2=); =RENAME_NOREPLACE= must fail =EEXIST= when
+  the destination exists at the moment of the rename.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  - Simplest safe fix: return =ENOSYS= (or =EINVAL=) for any non-zero flag until
+    the core has a no-replace and an exchange rename; then map
+    =RENAME_NOREPLACE= to a core rename that fails =AlreadyExists= under the
+    same lock that resolves the destination.
+  - The interpose shim already refuses flagged renames with =EINVAL=
+    (=issues/2026-11-21-the-interpose-shim-repeats-namespace-operations-on-the-baseline-without-a-branch-view.org=,
+    "No rename flags in the protocol"); the FUSE transport has no such guard.
+  - Cross-branch renames (=branch_rename='s fall-back at =adapter.rs:920=) are
+    covered by
+    =issues/2026-12-10-a-hard-link-from-one-agentharborfs-branch-directory-into-another-links-the-target-branchs-file-of-the-same-name-instead-of-failing-exdev.org=.
+  - The code side is wrong; the spec is right.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  On a mounted branch (=<M>/branches/<id>/=), as any user:
+
+  #+begin_src sh
+  cd <M>/branches/<id>
+  echo a > A; echo b > B
+  python3 -c 'import ctypes; l=ctypes.CDLL(None, use_errno=True); print(l.renameat2(-100, b"A", -100, b"B", 2), ctypes.get_errno())'
+  cat A B   # today: "No such file" for A, B contains "a"; b is lost
+  #+end_src
+
+  (=2= is =RENAME_EXCHANGE=; coreutils >= 9.5 =mv --exchange A B= does the same.)
+  Expected: =A= holds =b= and =B= holds =a=, or the call fails =EINVAL=/=ENOSYS=
+  and nothing changes. A second test: two threads, one =renameat2(X, B,
+  RENAME_NOREPLACE)= in a loop while the other creates and unlinks =B=; no
+  iteration may replace a =B= that existed.

@@ -1,0 +1,60 @@
+#+TITLE: Tilix =open_window= drops the environment it is given, so an agent or tool started in a new Tilix tab runs without the variables Agent Harbor prepared for it
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726
+  :area: crates/ah-mux/src/tilix.rs (=open_window=)
+  :spec: =crates/ah-mux-core/src/lib.rs= =WindowOptions::env= (=specs/Terminal-Multiplexers/Tilix.md= § Capabilities Summary and § Launching Commands in Each Pane say nothing about the environment)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-tmux, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  - =open_window= builds its =--command= with no environment (=env= is =None=)
+    (=crates/ah-mux/src/tilix.rs:170-175@6f500b6726=): only the calling process's =PATH= goes into the
+    command, and =opts.env= is never read. =split_pane= in the same file passes =opts.env= (:241-243).
+  - Detection picks Tilix inside Tilix (=crates/ah-tui-multiplexer/src/task_manager_init.rs:117-120@6f500b6726=),
+    and its layouts pass the prepared environment to =open_window=
+    (=crates/ah-tui-multiplexer/src/lib.rs:328-340,391-403@6f500b6726=). The launcher fills it with
+    =prepared.env= (=crates/ah-tui-multiplexer/src/session_launcher.rs:350-358,537-541@6f500b6726=),
+    which =build_pane_env_vars= builds from =PATH=, =HOME=, the display and SSH-agent variables,
+    =GH_TOKEN=, =GITHUB_TOKEN=, =OPENAI_API_KEY=, =ANTHROPIC_API_KEY=, the proxy variables, every
+    =AH_*=, =CLAUDE_*= and =CODEX_*= variable, and =AH_DAEMON_DB_PATH=
+    (=crates/ah-core/src/local_task_manager.rs:1905-2030@6f500b6726=).
+  - The new terminal is started by the running Tilix process (=tilix --action app-new-session=,
+    :177-178). The backend does not rely on Tilix copying the caller's environment: it passes
+    =PATH= explicitly for that reason (=crates/ah-mux/src/utils.rs:85-90@6f500b6726=). Everything
+    else in =prepared.env= is lost.
+  - No test runs =open_window=: =test_open_window_options_processing= only asserts on the options
+    struct it builds (=tilix.rs:800-862=).
+
+  Impact: Inside Tilix with the default split mode =none=, the agent misses the forwarded =AH_*=,
+  =CLAUDE_*=, =CODEX_*=, API-key and proxy variables and =AH_DAEMON_DB_PATH=, unless the Tilix
+  process happens to have them.
+
+* Expected
+  - =crates/ah-mux-core/src/lib.rs:137-139@6f500b6726=: "Environment variables to inject into the new
+    window. This is particularly important for PATH to ensure agent binaries are found."
+  - The same field is honoured by this backend's =split_pane= and by tmux (=-e=).
+  - =specs/Terminal-Multiplexers/Tilix.md:17,46@6f500b6726=: commands start with =--command= and
+    =--working-directory=; the page states nothing about the environment (UNSPECIFIED there).
+
+* Evidence
+  Nothing was run: the finding is inferred from reading the code and the specifications at
+  agent-harbor 6f500b6726.
+  - =sed -n 148,199p crates/ah-mux/src/tilix.rs=
+  - =sed -n 324,345p crates/ah-tui-multiplexer/src/lib.rs=
+
+* Related
+  - =issues/2026-12-10-tilix-and-kitty-write-a-panes-environment-api-keys-included-into-the-log.org=
+
+* Confirmation
+  Not yet confirmed.
+
+  With a fake =tilix= on =PATH= that logs its argv, call =open_window= with =init_command:
+  Some("env")= and =env: Some(&[("AH_PROBE", "1")])=: today the =--command= argument holds =PATH=
+  only. Expected =AH_PROBE=1= in it as well; =split_pane= in the same file already passes its
+  =env=.

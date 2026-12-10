@@ -1,0 +1,172 @@
+#+TITLE: The Local-State reset, repair and import procedures ignore the SQLCipher key that encrypts daemon.sqlite
+
+* Issue
+  :PROPERTIES:
+  :status: provisional (awaiting decision)
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ e7c6710207
+  :area: specs/Local-State-Classes.md, specs/Local-State-Recovery.md, specs/Local-State-Messages.md, specs/CLI/db.md, crates/ah-local-db/src/daemon_db_key.rs
+  :kind: gap
+  :severity: high
+  :source: review-ah-p3, spec deep review of the planned Local-State specs, 2026-12-10
+  :class: security
+  :spec: specs/Local-State-Classes.md § Classes, § Behaviour by class; specs/Local-State-Recovery.md § Creating a store, § The move-aside procedure, § Import; specs/Local-State-Messages.md § Refusal banner; specs/CLI/db.md § ah db import; specs/Encrypted-Chat-History-Database.md § Encrypting daemon.sqlite (SDS3)
+  :END:
+
+* Observed
+
+  Found by reading; nothing was run. Lines are at e7c6710207. The
+  Local-State procedures are planned and not implemented; the openers and
+  the keying code cited below are shipped.
+
+  The four Local-State specs, Local-State-Channels.md and CLI/db.md never
+  mention a key, encryption or SQLCipher (=rg -i
+  'sqlcipher|encrypt|daemon key|keyed'= over them: no match). They were
+  written before release keying (the DBISO milestone file was last updated
+  2026-10-28). Since pin 25.3, =daemon.sqlite= is page-encrypted:
+  "since pin 25.3 both =history.sqlite= and =daemon.sqlite= are
+  page-encrypted with SQLCipher" (Encrypted-Chat-History-Database.md:70-71).
+  The fleet hub's 42 GB file was converted at its first start
+  (Encrypted-Chat-History-Database.md:88-89, 4219-4222). New files are now
+  created encrypted (:4221), and release builds key the file on Linux,
+  Windows and macOS (=RELEASE_BUILD_KEYS_DAEMON_DATABASE=,
+  daemon_db_key.rs:65).
+
+  Read with the openers as they stand, each Local-State procedure fails on
+  an encrypted file:
+
+  1. *Creation leaves a plaintext store.* Recovery § Creating a store, step
+     2: "Create the database at a temporary name beside the final one, apply
+     every embedded migration, write =ah_store_identity=" (:42-43). The
+     opener keys only a file it recognises as the daemon database: =if
+     !is_daemon_database(path) {= ... "it is not this process's daemon
+     database, so its key is not loaded" (daemon_db_key.rs:459-461). For a
+     file being created it falls back to plaintext (=if creating {= ...
+     =Ok(None)=, :443-445). A plaintext daemon database then stays
+     plaintext: "daemon.sqlite stays plaintext (SDS-AREQ14)"
+     (connection.rs:2145; Encrypted-Chat-History-Database.md:4221-4222). A
+     reset therefore replaces an encrypted store with a plaintext one for
+     good. Page encryption is the only protection of that content at rest:
+     SDS-AREQ13 dropped the blind indices because "the blind indices protect
+     nothing the page encryption does not"
+     (Encrypted-Chat-History-Database.md:72-73).
+  2. *The staging copy cannot be imported.* Recovery § The move-aside
+     procedure, step 2: "=VACUUM INTO= a staging file in the quarantine
+     directory" (:72-73). "SQLCipher writes the copy under the main
+     database's key, so an encrypted file's copy is encrypted"
+     (Encrypted-Chat-History-Database.md:3969-3970). § Import then opens
+     the copy (:198-199), and the opener refuses an encrypted file it holds
+     no key for: "Only a daemon database ever has its key loaded: an
+     encrypted file elsewhere is refused without a keystore call"
+     (daemon_db_key.rs:347-348). =ah db import= of a quarantined or
+     moved-aside encrypted file exits 1, "FILE is not a readable SQLite
+     database" (CLI/db.md:140).
+  3. *The held-source copy writes to an unkeyed destination.* A held source
+     "is copied with the online backup API from a read-only connection"
+     (Recovery:206-208). Nothing says the destination is keyed, and the
+     backup API "needs the two files' cipher settings and key material to
+     match" (Encrypted-Chat-History-Database.md:3992-3994).
+  4. *Salvage cannot read the pages.* "For =unreadable=, salvage into the
+     staging file with the SQLite recovery API" (Recovery:74-75) cannot
+     read encrypted pages without the key.
+  5. *A healthy encrypted file can be classed =unreadable=.* =unreadable= is
+     "not a SQLite database, fails =PRAGMA quick_check=, or the runner's own
+     tables are malformed" (Local-State-Classes.md:59). Its row says
+     "unavailable; nothing written; =ah db repair= salvages" (:77), and
+     the banner says "is not a readable SQLite database"
+     (Local-State-Messages.md:47). A process that cannot load the key cannot
+     tell the two apart: "A wrong key, or no key, fails with "file is not a
+     database"" (Encrypted-Chat-History-Database.md:3046); the opener
+     refuses an encrypted file and a non-database "the same way"
+     (:3487-3497). Such processes exist: "The key is never handed into an
+     agent's sandbox" (:3485), a keystore prompt a non-terminal process may
+     not show, or a lost key. The classification table has no "encrypted,
+     key not available" outcome, so such a process advises a repair whose
+     salvage recovers nothing and that moves a healthy file into
+     quarantine.
+
+  The planned tests cannot see this. Debug builds key nothing unless a test
+  sets ~AH_TEST_DAEMON_DB_KEYING=1~ (daemon_db_key.rs:102). No test of
+  milestones/2026-10-24-Local-State-Isolation.milestones.org sets it.
+
+* Expected
+
+  Not specified. Proposed: Local-State-Classes, -Recovery, -Messages and
+  CLI/db.md state how each procedure treats an encrypted store:
+  - "encrypted, key not available: <reason>" is evidence of an unavailable
+    store, never =unreadable=. Its banner says how to restore key access and
+    does not suggest =ah db repair=.
+  - A reset or repair never changes a store's encryption state. The
+    temporary store is created under the store's own key, for example
+    declared as the daemon database, as =declare_daemon_database= already
+    allows (Encrypted-Chat-History-Database.md:3966-3968).
+  - Staging copies, quarantine copies and =ah db import= sources are opened
+    under an explicit key: this host's daemon key, or a key file the operator
+    names. A held source is copied with =VACUUM INTO= on a keyed read-only
+    connection.
+  - Salvage of an encrypted file requires the key.
+  - The M4 and M9 tests have keyed variants.
+
+* Evidence
+
+  Inferred from reading specs/Local-State-*.md, specs/CLI/db.md,
+  specs/Encrypted-Chat-History-Database.md and crates/ah-local-db at
+  85225edc19. Nothing was built or run. Every quote was re-read at
+  e7c6710207, where none of these files had changed.
+
+  Checked by an independent reader (2026-12-10), which upheld the
+  finding and changed it as follows:
+  - kind =gap= (not a contradiction) and severity =high= (not critical,
+    because nothing runs the procedure yet);
+  - the "no mention" claim is limited to the files where it holds
+    (Browser-Session-Migration.md mentions cookie encryption);
+  - the backup-API point is stated as "the destination is not keyed";
+  - the =unreadable= case is limited to processes that cannot load the key;
+  - the failures are stated as what today's openers do, since
+    =declare_daemon_database= shows a keyed implementation is possible.
+
+  Severity =high=, although the procedures are planned: as written, the
+  reset cannot keep and import an encrypted original (DBISO-AREQ5's
+  condition for it) on any release build, since release builds key
+  =daemon.sqlite= on Linux, Windows and macOS, and the reset runs on every
+  host at the next flatten. Class =security=: the specified creation leaves
+  the store's content in plaintext at rest for good. Nothing is implemented,
+  so this is not a live exposure.
+
+* Related
+
+  - =issues/2026-12-10-a-store-path-emptied-by-a-failed-move-aside-classifies-absent-so-the-next-open-creates-an-empty-store.org=:
+    a failed step-4 import on an encrypted host leads straight into that
+    defect.
+  - =issues/2026-10-26-a-dev-build-of-an-unpushed-branch-migrated-a-fleet-hosts-release-database-with-a-colliding-version.org=:
+    the incident the Local-State specs answer.
+
+* Confirmation
+
+  Not yet confirmed. The Local-State procedures are not implemented, so no
+  program shows the behaviour yet. The independent reading above stands in
+  for the test until the owner accepts an expectation.
+
+  Once the lineage reset exists, a test in crates/ah-local-db runs with
+  ~AH_TEST_DAEMON_DB_KEYING=1~ on Linux and macOS (and Windows where keying
+  is gated on):
+  1. Create a keyed =daemon.sqlite= of a retired genesis, and reset it.
+     Assert the import counts are non-zero and the new file does not start
+     with the plaintext SQLite header.
+  2. Run =ah db import= on the quarantined original. Assert exit 0.
+  3. Open the keyed file from a process that cannot load the key. Assert the
+     classification is not =unreadable= and the banner does not name
+     =ah db repair=.
+  Control: the same sequence on an unkeyed store resets and imports.
+
+* Decision needed
+
+  How do the Local-State procedures handle an encrypted store, and which
+  key do =ah db import= and salvage use for a file that is not this host's
+  live daemon database? The proposal is under =* Expected=. The other
+  answer is to declare encrypted stores out of scope for reset and repair,
+  so that they are always unavailable until converted with the gated step.
+  That would leave every fleet host unable to reset at the next flatten.
+  The spec owner decides. This changes Local-State-Classes,
+  Local-State-Recovery, Local-State-Messages and CLI/db.md, the DBISO M4 and
+  M9 tests, and the openers' keying rules.

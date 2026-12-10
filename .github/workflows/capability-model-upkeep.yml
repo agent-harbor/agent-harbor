@@ -18,8 +18,11 @@
 #                real-agent question matrices, mode-entry smoke checks, the
 #                screen-facts check and the configuration-facet check
 #                (`agent_question::config_facet::config_facet_diff` over the
-#                observations `config_facet_check_plan` asks for); emit a
-#                capability-facet diff.
+#                observations `config_facet_check_plan` asks for), and the
+#                tier-coverage check (`ah_agents::agent_config::model_tiers::
+#                tier_coverage`: a release whose built-in model catalog offers
+#                none of a tier's world-data models); emit a capability-facet
+#                diff.
 #   3. propose — launch an Agent Harbor coding-agent task that drafts the
 #                capability-model edit as a reviewed PR with cited evidence
 #                (`Proposal::facet_edits` names each configuration-facet record
@@ -87,6 +90,11 @@ jobs:
             --lib agent_question::config_facet
           scripts/run-test-suite.sh cargo test -p ah-agents \
             --test agent_config_sac_m10
+          # The tier-coverage check (SAC-M14): every recorded built-in model
+          # catalog against the world data's tier models, and a synthetic
+          # release that lacks one.
+          scripts/run-test-suite.sh cargo test -p ah-agents \
+            --test agent_config_sac_m14 sac_m14_upkeep
 
   propose-and-gate:
     needs: detect-and-test

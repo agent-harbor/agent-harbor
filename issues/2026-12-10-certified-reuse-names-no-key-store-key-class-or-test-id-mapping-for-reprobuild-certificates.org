@@ -1,0 +1,128 @@
+#+TITLE: Certified reuse names no key store, key class or test-id mapping for Reprobuild certificates
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 85225edc
+  :area: specs/Remote-Test-Execution.md
+  :kind: gap
+  :severity: medium
+  :source: review-xc-rb-ah, cross-repo consistency review Reprobuild ↔ Agent Harbor, 2026-12-10
+  :class: security
+  :spec: specs/Remote-Test-Execution.md § Reuse
+  :END:
+
+* Observed
+
+  RTX reuses Reprobuild test certificates by default and per test, and
+  leaves the conditions under which a certificate is worth trusting to "the
+  backend verifies it":
+
+  - § "REST Surface" (:108 at 85225edc): ="reuse": "certified", // "certified" | "never" (see Reuse)=.
+  - § "Backend: Reprobuild" (:237-239): "Reprobuild's *per-platform test
+    certificates*, bound to the tested tree, let it answer a test as already
+    passed on a platform without running it".
+  - § "Reuse" (:280-285): "With =reuse: "certified"= (the default), a test
+    that a backend can prove passed on that platform at that tree (a
+    Reprobuild test certificate, signed and bound to its inputs as
+    =reprobuild-specs/Test-Certificates.md= defines; the backend verifies it
+    before it reports reuse) is reported =passed= with =reused: true= and the
+    certificate's reference, and is not run."
+
+  RTX names no registered-key store for that verification, no class of
+  signing key it accepts, and no mapping from a test id (=<runner>/<id>=) to
+  what a certificate covers. Reprobuild's spec makes all three decisive:
+
+  - reprobuild-pm =spec/Test-Certificates.md= § "What a certificate attests (summary)"
+    (:226-228 at 56b9e70e): "On platform =P=, the required test targets =T=
+    for project =prj= passed". =spec/CLI/test.md= (:38-40): a certificate's
+    "=targets= is =[<name>]=" of a certificate-producing node, and (:110-117)
+    the unit is a test command, "usually one test binary … not of the cases
+    inside them".
+  - =Test-Certificates.md= (:275-277): the signature makes it "unforgeable
+    without the key — for a verifier whose registered-key store the forger
+    cannot write".
+  - =Test-Certificates.md= § "Who owns the registered-key store" (:800-803):
+    "A verifier that grants trust … must read a store the CI job owns, never
+    one the candidate checkout supplies".
+  - =Test-Certificates.md= § "Key-protection posture" (:857-870): the
+    signing key is "a workspace-local key at
+    =.repro/workspace/certificates/signing-key= … a plain file readable by
+    whoever runs the observed =repro test= issuance … Do not over-trust a
+    certificate's signature as locally unforgeable under the current
+    implementation."
+  - =spec/CLI/certify.md= (:290-291): =repro certify --verify= reads
+    "=--registered-keys= … (default: the workspace's)".
+
+  RTX's own premise is that "the code under test was written by an agent"
+  (§ "Backend Contract", obligation 1). Under that premise the session's
+  workspace is the "candidate checkout": the session can read a workspace
+  signing key and can add a key to the workspace's store. A backend that
+  verifies with Reprobuild's defaults, from the session's workspace, reports
+  =passed= / =reused: true= for tests that never ran, on a signature the
+  session itself could produce. Reprobuild's own landing queue treats such
+  keys as self-attestation and samples re-certification (reprobuild-pm
+  =spec/Agents-Landing-Queue.md= N5, :2810-2826); RTX has nothing
+  equivalent.
+
+  Separately, a test id that is not under a certificate-producing node has
+  no certificate, and nothing says how a backend decides that a
+  whole-command certificate covers a given =<runner>/<id>=. Two
+  implementations would decide differently.
+
+  The cited path is also wrong: the file is =spec/Test-Certificates.md= in
+  reprobuild-pm.
+
+* Expected
+
+  Not specified. Proposed, in § Reuse:
+  - The verifier reads a registered-key store the backend owns, outside
+    every checkout and session, which never holds a session's or a
+    workspace's key.
+  - A =reused= result names the signing key's class, as Reprobuild's queue
+    does for its fast path. Until Reprobuild's protected signer exists
+    (=DEFER-TC5-PRIV-DAEMON=), either only keys outside any session count,
+    or =reuse= defaults to ="never"=.
+  - A test id is reused only when it maps to a certified target whose node
+    contains it. The mapping is stated, or delegated to a named Reprobuild
+    interface (reprobuild-pm RTR-M0 already maps ids to selectors for running).
+  - The link reads =reprobuild-pm= =spec/Test-Certificates.md=.
+
+* Evidence
+
+  Inferred from reading; nothing was run. AH has no backend code yet (RTX
+  § "Current State": "Test-run REST types, backend trait, runner declaration
+  | Not found"). Read at agent-harbor 85225edc and reprobuild-pm 56b9e70e,
+  with reprobuild-pm's =milestones/2026-11-03-Remote-Test-Runs-For-Agent-Harbor.milestones.org=
+  (RTR) and AH's =milestones/2026-11-03-Front-End-Surfaces.milestones.org=
+  (M10) checked for reconciling text. RTR-M0 adds only "a recorded run is
+  never answered from a certificate". FES-M10 repeats "answers from
+  Reprobuild test certificates without running" and names no key store.
+
+  An independent reader re-read every cited text and upheld the finding.
+  Its one correction: per-test reuse is possible, because a whole-command
+  certificate whose node contains the test proves the test passed. But no
+  document says how a test id maps to a certified node.
+
+* Related
+
+  - issues/2026-12-10-remote-test-execution-prefers-reprobuild-for-macos-and-windows-whose-default-workers-do-not-meet-backend-obligation-1.org
+    (the same backend's placement).
+  - reprobuild-pm =issues/2026-12-10-agent-harbor-would-send-agent-written-tests-to-trusted-macos-and-windows-leases-that-confine-nothing-the-worker-s-user-can-read.md=.
+
+* Confirmation
+
+  Not yet confirmed. Once the Reprobuild backend exists, an integration test
+  in its crate, run against a real =repro= on Linux:
+  1. In a session workspace, generate a key with =ssh-keygen=, register it in
+     the workspace's store, and sign a certificate with =targets = ["test"]=
+     for the tree's content id, without running the tests.
+  2. Request a run with =reuse: "certified"= for a test id under that
+     target.
+  3. Assert the run is executed (=reused= absent), or the reuse is refused
+     naming the key's class. Today's text lets the backend report =passed=,
+     =reused: true=.
+  A second assertion: a test id outside every certificate-producing node is
+  always run. A negative control: a certificate signed by a key in the
+  backend-owned store, for the same content id, is reused.
