@@ -30,6 +30,7 @@ use std::{
 
 use ah_rest_api_contract::tray_traffic::{
     TRAY_ACTIVITY_PATH, TRAY_CLIENT_HEADER, TRAY_CLIENT_VALUE, TRAY_FEEDBACK_PATH,
+    TRAY_FLEET_BALANCE_PATH, TRAY_FLEET_EVENTS_PATH,
 };
 use ah_server::pidfile::{DaemonPidFile, RestEndpoint, write_pid_file_atomic};
 
@@ -186,12 +187,20 @@ fn test_tray_marks_its_feed_and_polls_as_tray_traffic() {
             "every request the tray makes carries `{TRAY_CLIENT_HEADER}: {TRAY_CLIENT_VALUE}`; \
              this one did not:\n{head}"
         );
+        // The daemon honours the tag on four reads (Auto-Daemonization.md,
+        // Tray traffic, amended 2026-12-07): the activity stream, the
+        // feedback poll, and the fleet popup's balance snapshot and event
+        // stream, which the popup reads once STL-M14 wires it.
         let target = head.split_whitespace().nth(1).unwrap_or_default();
+        let path = target.split('?').next().unwrap_or_default();
         assert!(
             head.starts_with("GET ")
                 && (target == TRAY_ACTIVITY_PATH
-                    || target == format!("{TRAY_FEEDBACK_PATH}?channel=tray")),
-            "the tray makes only the two read-only requests the daemon honours the tag on: {head}"
+                    || target == format!("{TRAY_FEEDBACK_PATH}?channel=tray")
+                    || path == TRAY_FLEET_BALANCE_PATH
+                    || target == TRAY_FLEET_EVENTS_PATH),
+            "the tray makes only the four read-only requests the daemon honours the tag on: \
+             {head}"
         );
     }
 }

@@ -6,7 +6,7 @@
 //! agent spawned", milestone M3).
 //!
 //! A command that spawns work uses this module to reach the queue the parent
-//! agent's `ah agent monitor` is reading. The publishing contracts themselves —
+//! agent's `ah agent notifications` is reading. The publishing contracts themselves —
 //! one event per unit of work, coalescing, retraction on finish, no worker prose
 //! — live in `ah_notification_routing::agent_session_producers`; what lives here
 //! is the wiring that the CLI process needs and the crate cannot know:
@@ -18,7 +18,7 @@
 //!     is this module's one interesting decision — see its documentation, and
 //!     `specs/Agent-Notification-Channel.md` § "Whose queue a producer
 //!     publishes to".
-//!   * **which database.** The same file the recipient's `ah agent monitor`
+//!   * **which database.** The same file the recipient's `ah agent notifications`
 //!     opens. A producer writing anywhere else is a channel that is silently
 //!     empty — and "anywhere else" is not hypothetical: `ah review` gives each
 //!     reviewer a private `daemon.sqlite`, and a direct launcher scrubs
@@ -61,15 +61,15 @@ use ah_notification_routing::{
     LandedMilestone, NotificationEvent, NotificationStore, ParkedSafetyPrompt, QueueWrite,
     QueueWriteForwarder, QueueWriteReply, ResolvedSlowThreshold, Retraction, SLOW_THRESHOLD_ENV,
     SLOW_THRESHOLD_KEY, SLOW_THRESHOLD_PER_COMMAND_KEY, SlowThresholdInputs, VerifiedConfirmation,
-    VerifiedWithdrawal, register_anti_halting_producer, register_issue_confirmed_producer,
-    register_m3_producers, register_proxy_silence_producer, register_safety_prompt_producer,
-    register_workflow_milestone_producer, resolve_slow_threshold,
+    VerifiedWithdrawal, register_anti_halting_producer, register_command_returned_producer,
+    register_issue_confirmed_producer, register_m3_producers, register_proxy_silence_producer,
+    register_safety_prompt_producer, register_workflow_milestone_producer, resolve_slow_threshold,
 };
 use tracing::{debug, warn};
 
 /// Environment variable carrying the session this process runs inside — the
 /// **first choice of recipient** for every event published here. Exported by
-/// the session bootstrap, and the same variable `ah agent monitor` resolves
+/// the session bootstrap, and the same variable `ah agent notifications` resolves
 /// from.
 ///
 /// It is not the only source. A command that registers a session of its own
@@ -126,7 +126,7 @@ pub const ENV_PARENT_SESSION_ID: &str = "AH_PARENT_SESSION_ID";
 /// run's recording daemon is private, and a direct launcher's final agent
 /// process has those variables scrubbed outright
 /// (`agent::start::INTERNAL_ENV_VARS`) — so a child that resolves its database
-/// the ordinary way opens a file the supervisor's `ah agent monitor` has never
+/// the ordinary way opens a file the supervisor's `ah agent notifications` has never
 /// heard of, and an event appended there is as silent as no event at all.
 ///
 /// So the recipient and the database it lives in travel **as a pair**: both are
@@ -318,6 +318,17 @@ pub fn publisher_allowlist() -> AdmissionAllowlist {
     // way: without this line every silence incident fails closed at
     // admission and the halt stays invisible.
     register_proxy_silence_producer(&mut allowlist);
+    // HD-AREQ6 (H7 D6): the recorder's overload-resume rule gives up on a
+    // session after `max_attempts` wakes, and that halt is a class-1 line
+    // (`specs/Halt-Discovery.md` → Stop). Its own registrar, following its
+    // own detector; without it the line fails closed at admission.
+    ah_notification_routing::register_overload_resume_producer(&mut allowlist);
+    // AAH-AREQ5 (ICH1 D5): the recorder in this binary owns the session's
+    // background manager, whose hand-over observer is the detector of a
+    // command coming back from a person — class 3, `command.returned`.
+    // Without this line every return fails closed at admission and the agent
+    // waits on a person who is already done.
+    register_command_returned_producer(&mut allowlist);
     allowlist
 }
 
@@ -935,7 +946,7 @@ impl RecipientSource {
 /// [`ENV_SUPERVISOR_DAEMON_DB_PATH`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SupervisorChannel {
-    /// The session whose `ah agent monitor` is the reader.
+    /// The session whose `ah agent notifications` is the reader.
     pub session_id: String,
     /// The daemon database holding that session's queue, when the exporter
     /// carried one. `None` falls back to this machine's own daemon database,
@@ -994,7 +1005,7 @@ fn notify_session_env(session_id: &str) -> Vec<(String, String)> {
 ///
 /// When this process already carries a supervisor channel, it is passed on
 /// verbatim rather than replaced by the ambient `AH_SESSION_ID`. The reader this
-/// variable exists for is an agent with an `ah agent monitor` attached to its
+/// variable exists for is an agent with an `ah agent notifications` attached to its
 /// own queue, and the id a launcher puts in `AH_SESSION_ID` is a **recording
 /// id**. Sub-session launches now record its parentage in a `sessions` row,
 /// but that does not attach a monitor waiting on its children. Pointing
@@ -1072,7 +1083,7 @@ pub struct Recipient {
 ///
 ///   * *an agent sets [`ENV_SESSION_ID`] for the processes it launches*, so a
 ///     child reports to the agent that is waiting on it. That reader cannot
-///     poll — it has a turn to finish — and its `ah agent monitor` is attached
+///     poll — it has a turn to finish — and its `ah agent notifications` is attached
 ///     to **its own** session's queue. Nothing propagates an event up a
 ///     parentage chain, so addressing it anywhere else is silence as far as
 ///     that reader is concerned. Inverting the precedence would redirect every
@@ -1092,7 +1103,7 @@ pub struct Recipient {
 ///     for all twelve launching commands since M4 of this one — a run registers
 ///     a session row before it starts work. When nothing launched it inside a
 ///     session there is still a resolvable recipient, which is the run itself,
-///     and the events wait in a queue `ah agent monitor --session <run-id>` can
+///     and the events wait in a queue `ah agent notifications --session <run-id>` can
 ///     open because the row exists.
 ///
 /// The fallback is the whole of

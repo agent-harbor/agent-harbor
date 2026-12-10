@@ -1,0 +1,32 @@
+#+TITLE: =ah ask='s agent dispatch ignores =--timeout=, so a hung agent CLI holds the ask forever
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-07
+  :observed_in: agent-harbor =agents= at =5939945037ae= (read from source; not reproduced)
+  :area: =crates/ah-cli/src/parallel_query.rs= (=run_agent_command=); specs/CLI/ai-workflow.md § ah ask
+  :END:
+
+* Observed
+
+  =run_agent_command= (=crates/ah-cli/src/parallel_query.rs:623=) takes the timeout as
+  =_timeout_secs= and never reads it. The call site passes =config.timeout_secs= (=:535=). The
+  agent CLI runs in =spawn_blocking= until it exits, with no deadline and no kill. An agent that
+  hangs, such as OpenCode printing nothing until a 300 s timeout (=crates/ah-agents/src/one_shot.rs:39-43=),
+  holds the =ah ask= open.
+
+  Found by the VUC driver's research for specs/One-Shot-LLM-Calls.md.
+
+* Expected
+
+  specs/CLI/ai-workflow.md § ah ask: "=--timeout <SECONDS>= Per-service timeout (default: 120)".
+  An agent dispatch is one of the services, so its CLI is stopped at the timeout, and the result
+  says it timed out.
+
+* Suggested fix
+
+  Apply the timeout in =run_agent_command=. Kill the child's process group at the deadline, using
+  the child's own pid and never a pattern, and return a timeout error that the caller reports as
+  that service's failure. Add a test with an agent stand-in that sleeps past a short =--timeout=:
+  the ask returns at the timeout, and the child is gone.

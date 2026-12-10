@@ -557,7 +557,7 @@ mod tests {
         assert!(with("fork", seed).is_err_and(|error| error.contains("seed")));
         let watched = seed.replace(
             r#""handoff""#,
-            r#""watches":[{"name":"Bash","input":{"command":"ah agent monitor"}}],"handoff""#,
+            r#""watches":[{"name":"Bash","input":{"command":"ah agent notifications"}}],"handoff""#,
         );
         assert!(with("baseline", &watched).is_err_and(|error| error.contains("watches")));
         assert!(

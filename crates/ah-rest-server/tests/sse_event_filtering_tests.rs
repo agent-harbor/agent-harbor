@@ -624,6 +624,7 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         SessionEvent::SpendWarning(_) => "SpendWarning",
         SessionEvent::BudgetCircuitBreakerTripped(_) => "BudgetCircuitBreakerTripped",
         SessionEvent::BudgetOverrideApproved(_) => "BudgetOverrideApproved",
+        SessionEvent::BudgetConstraintExpired(_) => "BudgetConstraintExpired",
         SessionEvent::LlmTrafficCapReached(_) => "LlmTrafficCapReached",
         SessionEvent::ProxySilence(_) => "ProxySilence",
         SessionEvent::InvestigationVerdict(_) => "InvestigationVerdict",
@@ -646,6 +647,8 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         // The derived prevented-halts level the hub publishes (PHM-AREQ1).
         SessionEvent::PreventedHalts(_) => "PreventedHalts",
         SessionEvent::RunnerReport(_) => "RunnerReport",
+        SessionEvent::ProxyOverloadHold(_) => "ProxyOverloadHold",
+        SessionEvent::OverloadResume(_) => "OverloadResume",
         SessionEvent::SessionAccountHandoff(_) => "SessionAccountHandoff",
         SessionEvent::CommandHandedToPerson(_) => "CommandHandedToPerson",
         SessionEvent::CommandReturned(_) => "CommandReturned",

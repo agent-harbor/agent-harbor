@@ -14,6 +14,7 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@solidjs/testing-library';
+import { createSignal } from 'solid-js';
 
 import { CallsSettings } from '../CallsSettings';
 
@@ -46,8 +47,48 @@ describe('Settings → Calls (WCALL-AREQ8)', () => {
     expect(screen.queryByTestId('calls-notify-turn-on')).toBeNull();
   });
 
+  it("vcp_m1i_this_device's_name_is_shown_and_saved", async () => {
+    let saved: string | undefined;
+    const deviceName = {
+      defaultName: 'Firefox on Linux',
+      current: () => saved ?? 'Firefox on Linux',
+      save: async (name: string) => {
+        saved = name;
+      },
+    };
+    render(() => <CallsSettings notifications={fake('default')} deviceName={deviceName} />);
+    const field = screen.getByTestId('calls-device-name-input') as HTMLInputElement;
+    expect(field.value).toBe('Firefox on Linux');
+    fireEvent.input(field, { target: { value: 'Kitchen laptop' } });
+    fireEvent.click(screen.getByTestId('calls-device-name-save'));
+    await waitFor(() => expect(screen.getByTestId('calls-device-name-saved')).toBeTruthy());
+    expect(saved).toBe('Kitchen laptop');
+  });
+
   it('a browser without notifications says so', () => {
     render(() => <CallsSettings notifications={undefined} />);
     expect(screen.getByTestId('calls-notify-unsupported')).toBeTruthy();
+  });
+
+  it('turns large-screen mode on for this device (WCALL-AREQ8)', async () => {
+    const set = vi.fn(async (_on: boolean) => undefined);
+    const [enabled, setEnabled] = createSignal(false);
+    render(() => (
+      <CallsSettings
+        notifications={fake('default')}
+        largeScreen={{
+          enabled,
+          set: async on => {
+            setEnabled(on);
+            await set(on);
+          },
+        }}
+      />
+    ));
+    const toggle = screen.getByTestId('calls-large-screen-toggle') as HTMLInputElement;
+    expect(toggle.checked).toBe(false);
+    fireEvent.click(toggle);
+    await waitFor(() => expect(set).toHaveBeenCalledWith(true));
+    expect(toggle.checked).toBe(true);
   });
 });

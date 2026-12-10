@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! `workflow.milestone_landed`, end to end through the real milestone
-//! integrity gate and the real `ah agent monitor`
+//! integrity gate and the real `ah agent notifications`
 //! (`specs/Agent-Notification-Channel.md` § "2. Progress from sessions this
 //! agent spawned").
 //!
@@ -13,7 +13,7 @@
 //! environment an `ah implement` launched by a supervising agent hands its
 //! loop (`AH_SESSION_ID` naming that agent), against a real migrated daemon
 //! database; and it reads the result the way the supervising agent does, with
-//! a real `ah agent monitor` process.
+//! a real `ah agent notifications` process.
 //!
 //! @tag notifications
 //! @tag agent-notification-channel
@@ -153,7 +153,7 @@ impl Fixture {
             .await
             .expect("migrate the daemon database");
         // The supervising agent's session row, as the session bootstrap
-        // records it — `ah agent monitor` resolves the queue through it.
+        // records it — `ah agent notifications` resolves the queue through it.
         sqlx::query("INSERT INTO sessions (id, status, started_at, org_id) VALUES (?, ?, ?, ?)")
             .bind(PARENT)
             .bind("running")
@@ -230,7 +230,7 @@ impl Fixture {
         output
     }
 
-    /// The supervisor's queue, read by a real `ah agent monitor` after the
+    /// The supervisor's queue, read by a real `ah agent notifications` after the
     /// supervisor's session ended, so the stream drains and exits.
     async fn monitor_events(&mut self) -> Vec<serde_json::Value> {
         let url = format!("sqlite:{}", self.database.display());

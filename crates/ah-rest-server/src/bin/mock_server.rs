@@ -146,6 +146,7 @@ async fn serve() -> anyhow::Result<()> {
         rate_limit: RateLimitConfig {
             requests_per_minute: 100_000,
             burst_size: 10_000,
+            ..RateLimitConfig::default()
         },
         account_limits_hub: args
             .account_limits_hub_config

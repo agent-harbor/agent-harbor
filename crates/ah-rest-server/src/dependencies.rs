@@ -136,7 +136,7 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// the owner policy that also admits the tenant's coding sessions
 /// (`owner_user_id = '' OR owner_user_id = current_user_id()`,
 /// [`ah_local_db::hosted_history_owner_predicate_of`]).
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 33] = [
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 34] = [
     ("binding_budgets", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_accounts", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_backfill_cursors", "DELETE,INSERT,SELECT,UPDATE", ""),
@@ -178,6 +178,7 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 33] = [
     ("person_passkeys", "INSERT,SELECT,UPDATE", ""),
     ("policy_decision_log", "INSERT,SELECT", ""),
     ("session_prompt_snapshots", "INSERT,SELECT", ""),
+    ("voice_call_records", "INSERT,SELECT,UPDATE", ""),
 ];
 
 /// Connections of the real-hosted badge service pool
@@ -207,7 +208,9 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// the open server only (`handlers::llm_proxy`). So are the claim authority's
 /// claims of credential pool members
 /// (`20261119000300_credential_pool_claims`), which only the claim owner, a
-/// local daemon or the open server, keeps. So are the account limits
+/// local daemon or the open server, keeps, and the claim log of Claude's
+/// banked resets (`20261210160000_claude_reset_claims`), which only the host
+/// holding the account's login keeps. So are the account limits
 /// dashboard's tables (`20261021000100_account_limits`), which only the local
 /// daemon and the open server use. So are the learned prompt-cache lifetime
 /// samples (`20261024000600_cache_gap_samples`), which the cache-warmth
@@ -257,7 +260,7 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 58] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 59] = [
     "agents",
     "runtimes",
     "operations",
@@ -288,6 +291,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 58] = [
     "cloud_event_sink_checkpoints",
     "cloud_account_records",
     "cloud_launches",
+    "claude_reset_claims",
     "cache_gap_samples",
     "direct_sessions",
     "direct_session_deletions",
@@ -439,6 +443,11 @@ async fn open_notification_routing_store(
     hub_database_url: &str,
 ) -> Result<Result<ah_notification_routing::NotificationStore, ah_notification_routing::StoreError>>
 {
+    // Its pools' page-cache readings, as the hub's own pools'
+    // (`ah_local_db::db_status`); installed once, before its pools open.
+    ah_notification_routing::store::install_sqlite_pool_observer(
+        ah_local_db::db_status::observe_named_sqlite_pool,
+    );
     let opened = ah_notification_routing::NotificationStore::open_at_url(url).await;
     if !single_owner_postgres {
         return Ok(opened);
@@ -5491,7 +5500,11 @@ impl DefaultServerDependencies {
                     spawn_recordings_index_backfill(Arc::clone(&background_db), recordings_dir);
                 background_abort_handles.push(handle.abort_handle());
             } else {
-                backfill_recordings_index_from_events_ahr(&background_db, &recordings_dir).await?;
+                ah_hub_metrics::in_background(
+                    ah_hub_metrics::Job::StartupBackfill,
+                    backfill_recordings_index_from_events_ahr(&background_db, &recordings_dir),
+                )
+                .await?;
             }
         }
 
@@ -5686,7 +5699,8 @@ impl DefaultServerDependencies {
             .with_server_workspace_inspection(crate::hosted_placement::local_execution_allowed(
                 &config,
             ))
-            .with_badge_deployment_mode(config.deployment_mode);
+            .with_badge_deployment_mode(config.deployment_mode)
+            .with_owner_node(config.replica_node_id.clone());
         // The persisted per-session wait state (`crate::wait_state`) is kept
         // by a single-user server only: a multi-tenant server's logins hold
         // no authority on `session_wait_state` yet
@@ -5722,7 +5736,7 @@ impl DefaultServerDependencies {
         // Agent Notification Channel M7, class 3: a finalized feedback answer
         // or Manager correction becomes a pointer on the recipient's
         // notification queue. The queue lives in the notification store's
-        // database — the one the recipient's `ah agent monitor` reads — so the
+        // database — the one the recipient's `ah agent notifications` reads — so the
         // publisher is built over that store, and only when there is one.
         let session_store = Arc::new(match notification_routes.as_ref() {
             Some(store) => session_store.with_inbound_message_publisher(
@@ -6327,7 +6341,12 @@ impl DefaultServerDependencies {
                             &db,
                         ))),
                         Some(Arc::clone(db.account_limit_changes())),
-                    );
+                    )
+                    // An open session idle for longer than an hour is
+                    // installed cold, no history read (HF-cold-open).
+                    .session_activity(Arc::new(crate::cache_warmth::DatabaseSessionActivity::new(
+                        Arc::clone(&db),
+                    )));
             }
             // An account's auth mode: this server's own credential registry
             // first, then the limit provider its account limits name, which
@@ -6404,6 +6423,17 @@ impl DefaultServerDependencies {
                     Arc::new(crate::payment_methods::VaultPaymentMethods::from_environment(dir))
                         as crate::payment_methods::SharedPaymentMethods,
                 )
+            });
+        }
+        // The history vault the chat-history import opens bundles with (HSS6,
+        // HSS-AREQ10): the vault of the daemon's credential registry, unless
+        // the configuration names one.
+        if config.chat_history_vault.is_none() {
+            config.chat_history_vault = config.credential_registry.as_ref().and_then(|registry| {
+                let dir = registry.storage_dir().ok()?;
+                Some(Arc::new(
+                    crate::handlers::chat_history_import::ChatHistoryVault::from_environment(dir),
+                ))
             });
         }
         // The facts the credential status reads (operator decision R): the
@@ -7258,15 +7288,20 @@ fn spawn_recordings_index_backfill(
     db: Arc<Database>,
     recordings_dir: PathBuf,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        if let Err(err) = backfill_recordings_index_from_events_ahr(&db, &recordings_dir).await {
-            tracing::warn!(
-                path = %recordings_dir.display(),
-                error = %err,
-                "background recordings_index backfill failed"
-            );
-        }
-    })
+    // HHP-M6: its acquires are labelled `startup_backfill`.
+    tokio::spawn(ah_hub_metrics::in_background(
+        ah_hub_metrics::Job::StartupBackfill,
+        async move {
+            if let Err(err) = backfill_recordings_index_from_events_ahr(&db, &recordings_dir).await
+            {
+                tracing::warn!(
+                    path = %recordings_dir.display(),
+                    error = %err,
+                    "background recordings_index backfill failed"
+                );
+            }
+        },
+    ))
 }
 
 const RECORDINGS_INDEX_BACKFILL_YIELD_EVERY: usize = 32;

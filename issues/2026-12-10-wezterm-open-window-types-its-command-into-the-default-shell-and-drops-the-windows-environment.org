@@ -1,0 +1,87 @@
+#+TITLE: WezTerm =open_window= types its command into the default shell and drops the window's environment
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726
+  :area: crates/ah-mux/src/wezterm.rs (=open_tab=, =run_command=)
+  :spec: =specs/Terminal-Multiplexers/WezTerm.md= § Capabilities Summary, § Launching Commands in Each Pane
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-tmux, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  =open_tab= (=crates/ah-mux/src/wezterm.rs:522-586@6f500b6726=) runs =wezterm cli spawn= with
+  =--cwd= only (:528-534), so the new tab runs WezTerm's default program, an interactive shell.
+  It then hands =opts.init_command= to =run_command= (:569-575), which types it with
+  =send-text --no-paste= and sends a carriage return (:761-811). =opts.env= is not read anywhere
+  in =open_tab= (the only =opts.env= in the file is =split_pane='s, :704). A failed send is only
+  logged (:573), and =open_window= still returns the new id.
+
+  Consequences:
+  - The command runs with the environment of the WezTerm process that spawns the tab, not with
+    the variables the caller passed. The dashboard launcher passes the pane environment it built
+    for the agent (=PATH= with the user's bin directories first, =HOME=, provider keys,
+    =SSH_AUTH_SOCK=, ...; =build_pane_env_vars=, =crates/ah-core/src/local_task_manager.rs:1905-2031@6f500b6726=)
+    as =WindowOptions.env= for a =none= launch (=crates/ah-tui-multiplexer/src/lib.rs:548-564@6f500b6726=),
+    whose comment relies on =init_command= so that "environment variables are properly injected".
+    A =PATH= from a =nix develop= shell, or a key exported in the launching shell, does not reach
+    the agent.
+  - The command line is input to the user's shell: it is echoed in the pane, saved in that
+    shell's history (a workspace tool's =/bin/sh -c '<script>'= with its newlines, a launcher
+    script), and parsed by whatever shell the user runs (fish, nushell, ...), not by =sh=.
+  - The Enter that follows is sent as a bracketed paste, so a shell that already enabled
+    bracketed paste does not run the line (see Related).
+  - The shell stays after the command ends, so a tool that exits 0 leaves its tab open (tracked
+    separately, see Related).
+  =split_pane= in the same file does run its command as the pane's program (:725).
+
+  Callers that pass =init_command=: the layout helpers (=crates/ah-tui-multiplexer/src/lib.rs:205-217,552-564@6f500b6726=),
+  workspace tools (=crates/ah-tui-multiplexer/src/workspace_tool_placement.rs:153-158@6f500b6726=),
+  =ah session watch= (=crates/ah-cli/src/session_watch.rs:119-128@6f500b6726=)
+  and =ah editor-mux= (=crates/ah-cli/src/editor_mux.rs:209-223@6f500b6726=). (The click-opened
+  editor, =crates/ah-tui/src/agent_session_loop.rs:690-697@6f500b6726=, does not reach WezTerm: its
+  backend is an active tmux, zellij or GNU screen, else the built-in multiplexer,
+  =crates/ah-tui/src/agent_session_loop.rs:1013-1020@6f500b6726=.) No test opens a WezTerm
+  window with =init_command= or =env= set (every =open_window= in =crates/ah-mux/src/wezterm.rs='s
+  tests passes =init_command: None, env: None=).
+
+  Impact: Every WezTerm window AH opens (a task in =none= split mode, a workspace tool with the
+  default =new-window= placement, =ah session attach=, =ah session watch=, =ah editor-mux=) runs
+  its command as typed input to the user's shell, without the PATH and variables AH collected for
+  it.
+
+* Expected
+  =specs/Terminal-Multiplexers/WezTerm.md:59@6f500b6726=: "Provide command after =spawn=/=split-pane=
+  (it execs in the new PTY)", with typing only as the alternative; :179 "Inline Exec: Append the
+  command after =spawn=/=split-pane=; WezTerm runs it as the child process of that PTY. Use a login
+  shell wrapper ... to load environment including Nix dev shell and =PATH="; :180 environment
+  through wrappers. =WindowOptions.env= is "Environment variables to inject into the new window
+  ... particularly important for PATH" (=crates/ah-mux-core/src/lib.rs:135-139@6f500b6726=).
+
+* Evidence
+  Nothing was run: the finding is inferred from reading the code and the specifications at
+  agent-harbor 6f500b6726.
+  - =sed -n 522,586p crates/ah-mux/src/wezterm.rs=; =sed -n 751,816p crates/ah-mux/src/wezterm.rs=
+  - =rg -n 'opts.env' crates/ah-mux/src/wezterm.rs= (one hit, =split_pane=)
+  - =sed -n 545,565p crates/ah-tui-multiplexer/src/lib.rs=
+
+* Suggested direction
+  Run =spawn [--cwd] -- env K=V ... sh -c <init_command>=, with each part as its own argument, so
+  that no shell parses the values or the command line before =sh -c= does.
+
+* Related
+  - =issues/2026-12-10-wezterm-run-command-sends-its-enter-as-a-bracketed-paste-so-a-shell-with-bracketed-paste-on-does-not-run-the-command.org=
+  - =issues/2026-12-10-wezterm-window-ids-are-pane-ids-from-open-window-but-tab-ids-from-the-listings-so-refocusing-a-found-window-activates-the-wrong-tab.org=
+  - =issues/2026-12-10-kitty-and-wezterm-keep-a-workspace-tools-pane-open-after-the-tool-exits-with-status-0.org=
+    (the tab staying open after the tool exits 0)
+
+* Confirmation
+  Not yet confirmed.
+
+  Against the private mux server of the WezTerm tests: =open_window= with =init_command = "printf %s
+  \"$AH_T\" > <file>"= and =env = [("AH_T", "1")]=; today the file is empty (or missing, when the
+  shell had bracketed paste on), and =wezterm cli list= shows the shell, not the command, as the
+  pane's process.

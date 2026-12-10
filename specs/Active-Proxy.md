@@ -1164,7 +1164,7 @@ Audit retention, encryption, export, and redaction follow
 
 A turn the proxy answers itself has no provider-original item, and its audit
 record says so rather than leaving the field absent. The one such turn today is
-the first-response `ah agent monitor` bootstrap
+the first-response `ah agent notifications` bootstrap
 ([Agent-Notification-Channel.md](Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap)).
 It is recorded **before** delivery, in an append-only JSONL ledger, as an
 `agent-harbor.synthesized-turn.v1` record carrying:
@@ -1253,7 +1253,7 @@ warm call carries what a forwarded request would.
   or names another conversation, is forwarded as usual.
 - **How entries arrive.** The Manager host delivers each entry to the
   baseline as a user turn: as a prompt to the resumed baseline, or as an
-  `ah agent monitor` notification where the baseline runs Claude Code's
+  `ah agent notifications` notification where the baseline runs Claude Code's
   `Monitor` stream tool (2.1.140–2.1.332), started by the first-response
   monitor bootstrap
   ([Agent-Notification-Channel.md](Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap)).

@@ -372,8 +372,9 @@ pub struct WaitFold {
     legacy: Option<(ah_agent_activity::SessionState, u64)>,
     /// A budget pause (`BudgetCircuitBreakerTripped`), kept apart from
     /// [`Self::waiting`] because its release rule is its own: only a budget
-    /// approval (`BudgetOverrideApproved`), a resume, or a final status that
-    /// ends the wait releases it. The in-flight turn's tool calls and the
+    /// approval (`BudgetOverrideApproved`), a release when no cap blocks
+    /// (`BudgetConstraintExpired`), a resume, or a final status that ends the
+    /// wait releases it. The in-flight turn's tool calls and the
     /// recorder's published states that follow a trip release nothing, since
     /// the session stays paused until someone approves
     /// (`specs/Spend-Circuit-Breakers.md` § "Graceful Pause"). While it holds
@@ -541,6 +542,11 @@ impl WaitFold {
         activity.state = Some(state.as_str().to_owned());
         activity.state_source = source;
         activity.state_since = since;
+        // The wait's reason, named as its inbox item's kind (§ An expired
+        // login); only a wait has one.
+        activity.state_reason = (state == SessionState::WaitingOnOperator)
+            .then(|| waiting.map(|waiting| waiting.kind.as_str().to_owned()))
+            .flatten();
     }
 
     /// Whether `event` can change the fold (the others are not buffered).
@@ -553,6 +559,7 @@ impl WaitFold {
             | SessionEvent::ApprovalRequired(_)
             | SessionEvent::BudgetCircuitBreakerTripped(_)
             | SessionEvent::BudgetOverrideApproved(_)
+            | SessionEvent::BudgetConstraintExpired(_)
             | SessionEvent::SessionResumed(_)
             | SessionEvent::UserInput(_)
             | SessionEvent::ToolUse(_) => true,
@@ -763,6 +770,7 @@ impl WaitFold {
             SessionEvent::SessionAwaitingInputKind(wait) => {
                 let kind = match wait.kind {
                     AwaitingInputKind::QuestionPending => Kind::BlockedQuestion,
+                    AwaitingInputKind::LoginExpired => Kind::LoginExpired,
                     AwaitingInputKind::TurnEnded | AwaitingInputKind::Unknown => Kind::EndedTurn,
                 };
                 self.park(event, kind, None);
@@ -805,6 +813,11 @@ impl WaitFold {
                 });
                 self.approved_ceilings.push(ceiling);
             }
+            // No cap blocks the session any more: its hold is cleared
+            // without an approval (`specs/Spend-Circuit-Breakers.md`
+            // § "Release when no cap blocks"), and the budget pause alone is
+            // released, as by an approval.
+            SessionEvent::BudgetConstraintExpired(_) => self.budget = None,
             // The releases (module docs).
             SessionEvent::SessionResumed(_) => {
                 self.waiting = None;
@@ -976,7 +989,8 @@ impl WaitFold {
 }
 
 /// Whether a wait of `kind` outlives the agent: an open question, permission
-/// prompt or login request, which only the operator answers
+/// prompt, login request or expired login, which only the operator (or
+/// credential rotation) answers
 /// (`specs/Session-Activity-States.md` § A question outlives its agent). A
 /// turn end does not.
 fn outlives_agent(kind: ah_inbox::InboxItemKind) -> bool {
@@ -985,6 +999,7 @@ fn outlives_agent(kind: ah_inbox::InboxItemKind) -> bool {
         ah_inbox::InboxItemKind::BlockedQuestion
             | ah_inbox::InboxItemKind::PermissionGate
             | ah_inbox::InboxItemKind::LoginRequest
+            | ah_inbox::InboxItemKind::LoginExpired
             | ah_inbox::InboxItemKind::ApprovalRequest
     )
 }
@@ -1074,6 +1089,9 @@ fn specificity(kind: ah_inbox::InboxItemKind) -> u8 {
         ah_inbox::InboxItemKind::BlockedQuestion => 1,
         ah_inbox::InboxItemKind::PermissionGate => 2,
         ah_inbox::InboxItemKind::LoginRequest => 3,
+        // An expired login is what ended the turn, so it says more than the
+        // turn end's own park that may come before or after its refinement.
+        ah_inbox::InboxItemKind::LoginExpired => 3,
         ah_inbox::InboxItemKind::ApprovalRequest => 3,
         ah_inbox::InboxItemKind::BudgetApprovalRequired => 4,
         // An AREQ approval does not stop the agent: like an async feedback
@@ -1494,6 +1512,8 @@ struct ItemContext {
     last_message: Option<String>,
     /// The note of an `unreviewed_note` item.
     note: Option<ah_rest_api_contract::InboxNote>,
+    /// The call of a `call_verdict` item.
+    call: Option<ah_rest_api_contract::InboxCallVerdict>,
 }
 
 /// An item that is not a session's own wait, listed beside it on one of the
@@ -1570,12 +1590,23 @@ pub(crate) async fn caller_inbox_for(
     allow_unscoped: bool,
     notes: Option<&NoteReader>,
 ) -> anyhow::Result<InboxResponse> {
-    let notes = match notes {
-        Some(reader) => caller_notes(filters, org_id, team, reader).await,
-        None => Vec::new(),
+    let (notes, verdicts) = match notes {
+        Some(reader) => (
+            caller_notes(filters, org_id, team, reader).await,
+            caller_call_verdicts(state, filters, org_id, team),
+        ),
+        None => (Vec::new(), Vec::new()),
     };
-    let ranked =
-        ranked_inbox_with_notes(state, filters, org_id, team, allow_unscoped, notes).await?;
+    let ranked = ranked_inbox_with_notes(
+        state,
+        filters,
+        org_id,
+        team,
+        allow_unscoped,
+        notes,
+        verdicts,
+    )
+    .await?;
     let (backfill, unknown) = match ranked.completeness {
         Some(progress) => (
             (progress.done < progress.total).then_some(ah_rest_api_contract::InboxBackfill {
@@ -1716,6 +1747,7 @@ async fn ranked_inbox(
         team,
         allow_unscoped,
         Vec::new(),
+        Vec::new(),
     ))
     .await
 }
@@ -1729,6 +1761,7 @@ async fn ranked_inbox_with_notes(
     team: Option<&str>,
     allow_unscoped: bool,
     notes: Vec<crate::voice_notes::NoteRecord>,
+    verdicts: Vec<(InboxCandidate, ItemContext)>,
 ) -> anyhow::Result<RankedInbox> {
     if crate::wait_state::rows_kept(state) {
         // The completeness count counts every session, which no poll should
@@ -1748,7 +1781,7 @@ async fn ranked_inbox_with_notes(
         let mut side = security_gates(state, filters, org_id, team, allow_unscoped).await?;
         side.extend(side_items_from_rows(state, filters, org_id, team, allow_unscoped).await?);
         side.extend(areq_approvals(state, filters, org_id, team, allow_unscoped).await?);
-        let mut ranked = rank_waiting_sessions(state, waiting, side, notes).await;
+        let mut ranked = rank_waiting_sessions(state, waiting, side, notes, verdicts).await;
         ranked.completeness = progress;
         // The sessions whose cache-warmth estimate is not hydrated are
         // hydrated in the background, queued once the answer is ranked so
@@ -1766,7 +1799,7 @@ async fn ranked_inbox_with_notes(
     let mut side = security_gates(state, filters, org_id, team, allow_unscoped).await?;
     side.extend(gate_items);
     side.extend(areq_approvals(state, filters, org_id, team, allow_unscoped).await?);
-    Ok(rank_waiting_sessions(state, waiting, side, notes).await)
+    Ok(rank_waiting_sessions(state, waiting, side, notes, verdicts).await)
 }
 
 /// The item of one unreviewed rough note (`specs/Inbox-Prioritization.md`
@@ -1808,6 +1841,7 @@ fn note_item(note: crate::voice_notes::NoteRecord) -> (InboxCandidate, ItemConte
             captured_at: note.captured_at,
             surface: note.surface,
         }),
+        call: None,
     };
     (candidate, context)
 }
@@ -1839,6 +1873,9 @@ pub(crate) fn note_excerpt(transcript: &str) -> Option<String> {
 /// <its transcript's start>"; `specs/Inbox-Prioritization.md` § Inbox Items,
 /// "What it shows").
 fn sessionless_name(context: &ItemContext) -> Option<String> {
+    if let Some(call) = &context.call {
+        return Some(format!("Call verdict · {}", call.title));
+    }
     let note = context.note.as_ref()?;
     Some(match &note.excerpt {
         Some(excerpt) => format!("Note · {excerpt}"),
@@ -1897,6 +1934,71 @@ async fn caller_notes(
         }
     }
 }
+
+/// The caller's calls' verdicts that wait to be confirmed, as `call_verdict`
+/// items (`specs/Inbox-Prioritization.md` § Inbox Items; `specs/REST-Service/
+/// API.md` § Inbox): `verdict:<callId>`, or `verdict:<callId>/<n>` for an item
+/// of an inbox voice mode call; no session; `normal`; entered when the engine
+/// wrote the verdict. Listed as the caller's notes are: on a read with no
+/// project filter and no team, in the caller's organization. No agent waits
+/// on one, so it has no warmth and is never boosted; only the user acts on it.
+fn caller_call_verdicts(
+    state: &AppState,
+    filters: &FilterQuery,
+    org_id: &str,
+    team: Option<&str>,
+) -> Vec<(InboxCandidate, ItemContext)> {
+    let other_org = filters.org_id.as_deref().is_some_and(|org| org != org_id);
+    if filters.project_id.is_some() || team.is_some() || other_org {
+        return Vec::new();
+    }
+    state
+        .voice_rings
+        .engine
+        .verdicts_to_confirm(org_id)
+        .into_iter()
+        .map(|(call_id, title, verdict)| {
+            let id = if verdict.n == 1 {
+                format!("{CALL_VERDICT_ITEM_PREFIX}{call_id}")
+            } else {
+                format!("{CALL_VERDICT_ITEM_PREFIX}{call_id}/{}", verdict.n)
+            };
+            let candidate = InboxCandidate {
+                id,
+                session_id: None,
+                kind: ah_inbox::InboxItemKind::CallVerdict,
+                priority: ah_domain_types::SessionPriority::Normal,
+                entered_at: verdict.written_at,
+                warmth: None,
+            };
+            let context = ItemContext {
+                session: None,
+                question: None,
+                cache_warmth: None,
+                request_id: None,
+                status: None,
+                manager_role: None,
+                manager: None,
+                budget: None,
+                security: None,
+                areq: None,
+                command: None,
+                last_message: None,
+                note: None,
+                call: Some(ah_rest_api_contract::InboxCallVerdict {
+                    call_id,
+                    n: verdict.n,
+                    title,
+                }),
+            };
+            (candidate, context)
+        })
+        .collect()
+}
+
+/// A call verdict's item id is `verdict:` and the call's id
+/// (Inbox-Prioritization.md, "Its identity is fixed at its origin").
+pub(crate) const CALL_VERDICT_ITEM_PREFIX: &str = "verdict:";
 
 /// A gate a session's broker parked, as a `security_approval` side item.
 fn gate_item(session: Session, gate: GateWait) -> SideItem {
@@ -2454,6 +2556,7 @@ async fn rank_waiting_sessions(
     waiting: Vec<WaitingSession>,
     side: Vec<SideItem>,
     notes: Vec<crate::voice_notes::NoteRecord>,
+    verdicts: Vec<(InboxCandidate, ItemContext)>,
 ) -> RankedInbox {
     let mut candidates = Vec::new();
     let mut contexts = HashMap::new();
@@ -2520,6 +2623,7 @@ async fn rank_waiting_sessions(
                     .then_some(waiting.last_message)
                     .flatten(),
                 note: None,
+                call: None,
             },
         );
     }
@@ -2585,11 +2689,16 @@ async fn rank_waiting_sessions(
                 command: item.command,
                 last_message: None,
                 note: None,
+                call: None,
             },
         );
     }
     for note in notes {
         let (candidate, context) = note_item(note);
+        contexts.insert(candidate.id.clone(), context);
+        candidates.push(candidate);
+    }
+    for (candidate, context) in verdicts {
         contexts.insert(candidate.id.clone(), context);
         candidates.push(candidate);
     }
@@ -2674,6 +2783,7 @@ fn budget_item(
         command: None,
         last_message: None,
         note: None,
+        call: None,
         budget: Some(ah_rest_api_contract::InboxBudgetApproval {
             pause: first.pause,
             campaign_id: first.campaign,
@@ -2732,6 +2842,7 @@ pub(crate) fn wire_kind(kind: ah_inbox::InboxItemKind) -> InboxItemKind {
         ah_inbox::InboxItemKind::EndedTurn => InboxItemKind::EndedTurn,
         ah_inbox::InboxItemKind::PermissionGate => InboxItemKind::PermissionGate,
         ah_inbox::InboxItemKind::LoginRequest => InboxItemKind::LoginRequest,
+        ah_inbox::InboxItemKind::LoginExpired => InboxItemKind::LoginExpired,
         ah_inbox::InboxItemKind::ApprovalRequest => InboxItemKind::ApprovalRequest,
         ah_inbox::InboxItemKind::AsyncFeedback => InboxItemKind::AsyncFeedback,
         ah_inbox::InboxItemKind::BudgetApprovalRequired => InboxItemKind::BudgetApprovalRequired,
@@ -2845,7 +2956,7 @@ fn wire_item(item: RankedItem, context: ItemContext) -> InboxItem {
         security: context.security,
         areq: context.areq,
         command: context.command,
-        call: None,
+        call: context.call,
         note: context.note,
         last_message: context.last_message,
         manager_disposition: None,
@@ -2859,6 +2970,7 @@ pub(crate) fn inbox_kind(kind: InboxItemKind) -> ah_inbox::InboxItemKind {
         InboxItemKind::EndedTurn => ah_inbox::InboxItemKind::EndedTurn,
         InboxItemKind::PermissionGate => ah_inbox::InboxItemKind::PermissionGate,
         InboxItemKind::LoginRequest => ah_inbox::InboxItemKind::LoginRequest,
+        InboxItemKind::LoginExpired => ah_inbox::InboxItemKind::LoginExpired,
         InboxItemKind::ApprovalRequest => ah_inbox::InboxItemKind::ApprovalRequest,
         InboxItemKind::AsyncFeedback => ah_inbox::InboxItemKind::AsyncFeedback,
         InboxItemKind::BudgetApprovalRequired => ah_inbox::InboxItemKind::BudgetApprovalRequired,

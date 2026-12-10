@@ -19,6 +19,7 @@ pub mod chat_history;
 pub mod chat_history_keys;
 pub mod chat_history_lock;
 pub mod chat_install_resolvers;
+pub mod claude_reset_claims;
 pub mod cloud_launcher;
 pub mod cloud_session_watch;
 pub mod cloud_sessions;
@@ -30,10 +31,12 @@ pub mod config_fragments;
 pub mod connection;
 pub mod connector_proposals;
 pub mod conversation_dispatches;
+pub mod coordination_mode;
 pub mod crash_recovery;
 pub mod credential_pool_claims;
 pub mod daemon_db_conversion;
 pub mod daemon_db_key;
+pub mod db_status;
 pub mod db_time;
 pub mod delegated_agents;
 pub mod dialect;
@@ -95,6 +98,7 @@ pub mod session_fence;
 pub mod session_git_state;
 pub mod session_handles;
 pub mod session_obligations;
+pub mod session_owners;
 pub mod session_parentage;
 pub mod session_responsibilities;
 pub mod session_suggestions;
@@ -103,6 +107,7 @@ pub mod session_workspace_cleanups;
 pub mod shard_coordinator;
 pub mod shards;
 pub mod share_grants;
+pub mod singleton_leases;
 pub mod spend_admission_lock;
 pub mod spend_ledger;
 pub mod sqlcipher;
@@ -121,6 +126,7 @@ mod test_log;
 pub mod vault_storage;
 pub mod vcs_activity;
 pub mod vm_lifecycle;
+pub mod voice_call_records;
 pub mod webui_sessions;
 pub mod workflow_runs;
 pub mod workspace_breakers;
@@ -358,6 +364,11 @@ pub use account_standings::AccountStandingStore;
 /// which the cache-warmth estimate fits a surface's lifetime
 /// (specs/Inbox-Prioritization.md).
 pub use cache_gap_samples::{CacheGapSampleRow, CacheGapSampleStore};
+/// The claim log of Claude's banked resets (CLD-AREQ17, CLD-M11).
+pub use claude_reset_claims::{
+    NewResetClaim, ResetClaimAnswer, ResetClaimRow, ResetClaimState, ResetClaimStore,
+    ResetClaimTrigger, ResetReserveOutcome,
+};
 /// The cloud-session launcher's account records and launch log
 /// (Claude-Code-Web.md § Design: preflight, launcher and depletion policy, CLD-M3).
 pub use cloud_launcher::{
@@ -432,6 +443,7 @@ pub use approval_front_ends::{
 /// The passkeys people register to confirm themselves on a hosted deployment
 /// (APR-AREQ6).
 pub use person_passkeys::{MAX_CREDENTIAL_ID_LEN, PersonPasskey, PersonPasskeys, Registered};
+pub use voice_call_records::{CallRecordStore, MAX_CALL_RECORDS_PER_READ, StoredCallRecord};
 
 /// Scheduled Tasks persistence (Phase S.1).
 pub use scheduled_tasks::{
@@ -551,9 +563,9 @@ pub use repository_fetcher::{
     backoff_secs,
 };
 pub use session_delivery_operations::{
-    DELIVERY_EVIDENCE_BOUNDARY, DELIVERY_EVIDENCE_STRUCTURED,
-    DELIVERY_EVIDENCE_TERMINAL_UNVERIFIED, NewSessionDelivery, PromptStatus,
-    SessionDeliveryAuditEvent, SessionDeliveryClaim, SessionDeliveryCompletion,
+    DELIVERY_EVIDENCE_BOUNDARY, DELIVERY_EVIDENCE_BOUNDARY_UNCONFIRMED, DELIVERY_EVIDENCE_CHANNEL,
+    DELIVERY_EVIDENCE_STRUCTURED, DELIVERY_EVIDENCE_TERMINAL_UNVERIFIED, NewSessionDelivery,
+    PromptStatus, SessionDeliveryAuditEvent, SessionDeliveryClaim, SessionDeliveryCompletion,
     SessionDeliveryEvent, SessionDeliveryFinalization, SessionDeliveryOperation,
     SessionDeliveryProjectionEvent, SessionDeliveryState, SessionDeliveryStore,
     SessionDeliveryStoreError, SessionDeliveryStoreResult, hosted_session_delivery_worker_role,
@@ -640,9 +652,11 @@ pub use session_obligations::{
     MAX_RECOVERY_LEASE_SECONDS, NativeSessionIdentities, NewRecoveryEvidence, NewSessionObligation,
     ObligationManagementMode, PayloadPinState, PrerequisiteReadyProof, RecoveryAttempt,
     RecoveryClaim, RecoveryClaimAuthority, RecoveryLaunch, RecoveryStatusUpdate,
-    RedactedLaunchCapsule, RunnerReportRecording, RuntimePayloadClassification, SessionObligation,
-    SessionObligationLifecycleOperation, SessionObligationLifecycleProbe, SessionObligationStore,
-    StartEffects, StartPhase, StoredContinuationOperation, StoredRecoveryEvidence, TerminalCommit,
+    RedactedLaunchCapsule, ReplacementAbsenceBoundary, ReplacementExecutionAbsence,
+    ReplacementRunnerRetirement, ReplacementStopConfirmation, RunnerReportRecording,
+    RuntimePayloadClassification, SessionObligation, SessionObligationLifecycleOperation,
+    SessionObligationLifecycleProbe, SessionObligationStore, StartEffects, StartPhase,
+    StoredContinuationOperation, StoredRecoveryEvidence, TerminalCommit,
     WORKSPACE_RESERVATION_LEDGER_ENV, ambiguous_instruction_generation, redact_launch_arguments,
 };
 /// Who spawned a session, in the one encoding the ledger stores it in — shared
@@ -709,6 +723,22 @@ pub use shards::{
     SalvageWindowStore, ServerNodeStore, Shard, ShardError, ShardResult, ShardStore, SplitState,
     shard_id_for,
 };
+
+/// The explicit write-coordination mode of a deployment and one replica's
+/// identity in it (Durable-HA M14's selector, pulled forward by FHA-M8).
+pub use coordination_mode::{CoordinationMode, ReplicaIdentity, ReplicaIdentityError};
+
+/// Database leases with fencing terms for the jobs one hub replica runs at a
+/// time (FHA-M8 G5, FHA-AREQ8) and Durable-HA M17's single inventory worker
+/// per cloud account.
+pub use singleton_leases::{
+    InventoryLeaseStore, InventoryScope, LeaseTerm, PrewarmClaimStore, SingletonLeaseStore,
+};
+
+/// Which hub replica owns each session (Durable-Execution-State-and-HA § 10,
+/// FHA-M8 G1): the `session_owners` rows a replica's startup reconciliation
+/// is scoped by, and the adoption of sessions whose owner's node lease expired.
+pub use session_owners::{AdoptedSession, SessionOwnerStore};
 
 /// Team-actor shard ownership (Durable-Execution-State-and-HA M11 §4, axis 1):
 /// the *optional, off-by-default* long-lived in-memory single-writer added only

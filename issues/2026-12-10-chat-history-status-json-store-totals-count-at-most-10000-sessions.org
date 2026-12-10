@@ -1,0 +1,73 @@
+#+TITLE: =ah chat-history status --json= computes =totalSessions= and the other store totals from at most 10,000 sessions
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/chat_history_cmd.rs= (=execute_status=)
+  :spec: =specs/CLI/chat-history.md= § "ah chat-history status" → JSON
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-a, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The JSON's store-wide fields are summed over a capped listing
+  (crates/ah-cli/src/chat_history_cmd.rs:2087-2122@0abed1535a, =execute_status=):
+
+  #+begin_src rust
+  let all_sessions = store
+      .list_sessions(SessionKindFilter::All, ChatOriginFilter::All, None, 10_000)
+      .await?;
+  ...
+  "totalSessions": all_sessions.len(),
+  "totalUncompressedBytes": total_uncompressed,
+  "totalCompressedEncryptedBytes": total_compressed,
+  "byProvider": by_provider,
+  "byProfile": by_profile,
+  "byAccount": ...
+  #+end_src
+
+  =list_sessions_filtered= fetches the newest rows and truncates to the limit
+  (crates/ah-local-db/src/history/fts_sessions.rs:720-745@0abed1535a;
+  =select_listed=, crates/ah-local-db/src/chat_history.rs:3407-3427, ends
+  with =out.truncate(limit.max(1))=). In a store of more than 10,000 sessions
+  (chat plus coding sessions; =SessionKindFilter::All=), =totalSessions= is
+  10000 and =byProvider=, =byProfile=, =byAccount= and both byte totals
+  silently leave out the oldest sessions. The same report's
+  =summary.chatConversations= and =summary.codingSessions= come from count
+  queries (=chat_session_counts=, =coding_session_count=) and so disagree
+  with =totalSessions=. The listing also decompresses every one of those
+  payloads just to sum sizes.
+
+* Expected
+
+  specs/CLI/chat-history.md:414-428@0abed1535a, § "ah chat-history status" → JSON:
+  ={"totalSessions", "totalUncompressedBytes", "totalCompressedEncryptedBytes",
+  "byProvider", "byProfile", "byAccount", ...}=, "byAccount: [{...,
+  "sessions"}], per (provider, account key)" — totals of the store, with no cap
+  stated. Detail section 1 "Storage. Total sessions; uncompressed payload bytes
+  and stored (zstd + AEAD) bytes" (chat-history.md:376-378).
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading, not measured on a store that large.
+  =grep -n '10_000' crates/ah-cli/src/chat_history_cmd.rs= → line 2089 only.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Seed a store with 10,001 sessions (the existing store test helpers) and run
+  =execute_status= with =--json=: =totalSessions= is 10000 while
+  =summary.chatConversations + summary.codingSessions= is 10001. Fix by
+  computing the totals with aggregate queries (the store already has
+  =storage_totals= and count queries) instead of a capped listing.

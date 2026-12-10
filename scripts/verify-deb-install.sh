@@ -28,7 +28,6 @@
 #   - ${DISTRO} (default)
 #   - ubuntu:22.04
 #   - debian:12
-#   - debian:11
 #
 # Prerequisites:
 #   - Docker (or a compatible container runtime) must be available.
@@ -59,7 +58,6 @@ SUPPORTED_DISTROS=(
   "ubuntu:24.04"
   "ubuntu:22.04"
   "debian:12"
-  "debian:11"
 )
 
 # Color output helpers (disabled if NO_COLOR is set or not a terminal)

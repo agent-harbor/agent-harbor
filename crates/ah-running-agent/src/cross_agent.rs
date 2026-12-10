@@ -12,7 +12,7 @@
 //! - [`deliver_to_agent`] delivers a resolved cross-agent message *as* a
 //!   [`ParticipantKind::PeerAgent`] into the recipient session (resuming it if
 //!   dormant, or starting a standing service), so the recipient sees
-//!   `[from: <sender> (agent)]` (or an untrusted envelope across a trust
+//!   the agent message tag (`[agent message from … via Agent Harbor, not typed by the operator]`) (or an untrusted envelope across a trust
 //!   boundary). This realizes the `deliver_as(from: kind:"agent")` seam M2
 //!   flagged.
 //! - [`park_and_await_reply`] implements `--await`: the requester parks on the
@@ -34,7 +34,7 @@ use crate::RunningAgentResult;
 use crate::session::{Session, SessionDeliveryOutcome};
 
 /// Deliver a resolved cross-agent message into a recipient agent session, framed
-/// as coming from the requester (`[from: <sender> (agent)]`). Thin wrapper over
+/// as coming from the requester (the agent message tag (`[agent message from … via Agent Harbor, not typed by the operator]`)). Thin wrapper over
 /// [`Session::deliver_as`] that constructs the [`ParticipantKind::PeerAgent`]
 /// sender with the requester's session id recorded as `origin.peer_session_id`.
 ///

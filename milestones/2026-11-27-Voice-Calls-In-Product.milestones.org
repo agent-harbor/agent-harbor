@@ -147,7 +147,7 @@
     - [X] The first response wins; every later response gets =409= with the outcome and the surface that gave it
     - [X] The ring ends by itself after =ring_timeout_s=, with outcome =unanswered=
     - [X] The publishing routes of call requests and urgent calls (=POST /manager/call-requests=, =POST /manager/urgent-calls=), checking an urgent call's reason against the closed list only; the budget, cooldown and proposal path stay VUC-C6's
-    - [ ] The response routes accept the session cookie from a service worker's same-origin =fetch=, for the PWA's notification actions (VCP-M5)
+    - [X] The response routes accept the session cookie from a service worker's same-origin =fetch=, for the PWA's notification actions (VCP-M5): =tests/voice_rings.rs= =vcp_1a_a_notification_action_responds_with_the_webui_cookie= declines a ring with the cookie and =Sec-Fetch-Site: same-origin=; with no credential, or with the cookie cross-site, it is refused and the call keeps ringing
 
 *** Verification
     Run 2026-11-27 on a Linux build executor (=cargo nextest run -p ah-rest-server --test voice_rings=, and =--lib -E "test(voice_rings)"=).
@@ -248,7 +248,7 @@
     - [X] The product =CallPanel= in =components/calls/=, its props a superset of the labs component's. Built over the call ViewModel rather than the labs component's flat props; the labs page reaches it in VCP-M1h by feeding the same ViewModel from its conductor socket. The ViewModel carries all the labs panel shows (state, end reason, transcript, the assistant's rows, timings, decisions, brief, Hang up) except the talker's name, which the hub's call events do not carry (REST-Service/API.md); the labs page passes it from its own socket in VCP-M1h
     - [X] Storybook stories first: the call bar above the status bar and the call panel in each call state, in the TaskDetails page stories, before any app code. The panel's states and the bar are in =Calls/Call panel=; the bar in the TaskDetails page's bottom band follows with the shell's placement. =Calls/Call panel= has every Voice-Channel.md state (connecting, listening, you're speaking, thinking, speaking, interrupted, reconnecting, ended, error), the bar and click-to-talk; the TaskDetails stories have the answered panel in the right sidebar's place collapsing into the band's bar (=RingAnsweredCallPanel=) and the phone's keyboard-up bar (=PhoneKeyboardLiveCall=)
     - [X] The call bar: the call continues across in-app navigation. The shell holds the answered call (=ActiveCall=), its panel at the right and its bar, so a page change keeps it; the bar is a row of the shell's bottom band above the status bar (=AppFrame='s band). The open panel takes the place of a right sidebar the page shows, the shell's or the page's own (=RightSidebarSlot= in the shared shell, which keeps the sidebar's contents loaded), and is an overlay at the right otherwise (=app-shell-rings.test.tsx=, =right-sidebar-slot.test.tsx=)
-    - [X] The call's media on the surface that answered: the microphone up as 16 kHz PCM16 frames and the talker's 24 kHz audio down, over =GET …/media?surface==; muting; the answer's microphone released once the media has its own; the media closed when the call ends (=lib/voice/calls/media.ts=, =answered.ts=; =media.test.ts=, =answered.test.ts=, =active-call.test.tsx=)
+    - [X] The call's media on the surface that answered: the microphone up as 16 kHz PCM16 frames and the talker's 24 kHz audio down, over =GET …/media?surface==; muting; the call captures from the microphone the answer opened, so the browser opens it once per call (WCALL-AREQ3); the media closed when the call ends (=lib/voice/calls/media.ts=, =answered.ts=; =media.test.ts=, =answered.test.ts=, =active-call.test.tsx=)
     - [X] The developer view of per-turn timings, off by default (=showTimings=)
 
 *** Verification
@@ -267,13 +267,13 @@
    :END:
 
 *** Deliverables
-    - [ ] The verdict after the call, with Confirm, Edit and Discard (WCALL-AREQ5); the inbox item "A verdict to confirm"; the call history =/calls= and each call's page =/calls/{id}= (WCALL-AREQ7)
-    - [ ] The hub's confirm and discard routes, which hand a confirmed verdict to the Manager to relay
+    - [ ] The verdict after the call, with Confirm, Edit and Discard (WCALL-AREQ5); the inbox item "A verdict to confirm"; the call history =/calls= and each call's page =/calls/{id}= (WCALL-AREQ7). Done: the review in the call panel (=CallPanel.tsx= =VerdictReview=), with the confidence and the turns it cites, a low one first, and a delegated decision as "Recorded as decided"; the =call_verdict= kind in the contract, the selector, the CLI and the client types (Inbox-Prioritization.md). The hub lists a verdict to confirm as a =call_verdict= inbox item with no session (=inbox.rs= =caller_call_verdicts=; =vcp_1e_a_verdict_to_confirm_is_an_inbox_item=; the operator's decision of 2026-12-07). The call records: their store, request-signed on a hosted server (=voice_call_records=; =ah-local-db/tests/voice_call_records_store.rs=, SQLite and PostgreSQL; ah-migrate's floor and the hosted boot check; approved 2026-12-09 by ZK), and the hub's recorder and =GET /voice/call-records= (=call_records.rs=; =vcp_1e_call_records_outlive_a_restart=). Open: the WebUI's =/calls= and =/calls/{id}=, and platform's cross-tenant test of =voice_call_records=
+    - [X] The hub's confirm and discard routes, which hand a confirmed verdict to the Manager to relay: =GET=/=POST /voice/calls/{callId}/verdicts=; a call request or urgent call names its =origin=, and a confirmed verdict is posted into an origin conversation as a Manager turn (approved 2026-12-05 by ZK); the verdict keeps the engine's =confidence= and a =delegated= decision (=voice_engine.rs=, =handlers/voice_engine_calls.rs=)
 
 *** Verification
     - test_name: vcp_1e_verdict_review_tests
-      description: Confirm relays once; Edit relays the edited text; Discard relays nothing and keeps the record; a delegated decision shows as recorded; a second Confirm is a no-op
-      status: pending
+      description: Confirm relays once; Edit relays the edited text; Discard relays nothing and keeps the record; a delegated decision shows as recorded; a second Confirm is a no-op (=tests/voice_engine_bridge.rs= =vcp_1e_*=; =call.test.ts=, =call-panel.test.tsx=)
+      status: passing
 
 ** VCP-M1f: The inbox voice mode toggle
    :PROPERTIES:
@@ -331,13 +331,13 @@
    :END:
 
 *** Deliverables
-    - [ ] The surface declaration (Voice-Channel § Surface capabilities) on the ring stream's subscription and in every response; the hub keeps each surface's latest declaration
-    - [ ] =PUT /api/v1/voice/surfaces/{surfaceId}= and =GET /api/v1/voice/surfaces=; the WebUI fills in its surface from the browser, and Settings → Calls names and corrects it
+    - [X] The surface declaration (Voice-Channel § Surface capabilities) on the ring stream's subscription and in every response; the hub keeps each surface's latest declaration, field by field (=voice_surfaces.rs=; the subscription names its surface with =?surface==, REST-Service/API.md)
+    - [X] =PUT /api/v1/voice/surfaces/{surfaceId}= and =GET /api/v1/voice/surfaces=; the WebUI fills in its surface from the browser, and Settings → Calls names and corrects it: each tab declares its surface before following the ring stream (=surface-declaration.ts=, =api-services.ts=), and Settings → Calls keeps "This device's name" per browser (=device-name.ts=, =CallsSettings.tsx=). Open with the operator: the spec's surface is per device and browser, the WebUI's per tab
 
 *** Verification
     - test_name: vcp_m1i_surfaces
-      description: A surface declared on subscription and in a response is listed with its capabilities and last-seen time; a correction replaces it; a malformed declaration is refused and changes nothing
-      status: pending
+      description: A surface declared on subscription and in a response is listed with its capabilities and last-seen time; a correction replaces it; a malformed declaration is refused and changes nothing (=tests/voice_surfaces.rs=)
+      status: passing
 
 ** VCP-M1j: The verdict read-back and the inbox voice commands
    :PROPERTIES:
@@ -369,7 +369,7 @@
     - [ ] WCALL-AREQ9's large-screen layout and verdict card; =?display=large=
     - [ ] Show on…, =POST /api/v1/voice/calls/{callId}/display=, and a call shown on a surface with no microphone while another carries its audio
     - [ ] The display-only page for TV browsers too old for the WebUI's bundle: the same call and verdict components at a legacy build target, whose engine is a build setting
-    - [ ] Storybook first (ux-home, 2026-11-30): =Calls/LargeScreen= at a 1920 × 1080 viewport over =stand-ins/calls.ts=, with no network: a call in progress, the verdict card, "Done" with Undo, a companion display and a ring banner
+    - [X] Storybook first (ux-home, 2026-11-30): =Calls/LargeScreen= at a 1920 × 1080 viewport over =stand-ins/calls.ts=, with no network: a call in progress, the verdict card, "Done" with Undo, a companion display and a ring banner (=components/calls/large-screen/=, =large-screen.test.tsx=; for ux-home's review before the page uses them). ux-home's review of 2026-12-09 (not yet: 3 blocking points, 4 smaller) is addressed: text only in =--text-primary= on the page, the primary buttons an edge and an icon rather than a fill, the ring banner in the call's flow (a story's play function checks it covers nothing), the 7:1 pair and its substitutes in the theme test (=large-screen-tokens.test.ts=, =theme-contrast.test.ts=), Back out of Change, and the missing stories. Its re-review is requested
 
 *** Verification
     - test_name: vcp_m1k_large_screen_layout
@@ -390,7 +390,7 @@
    :END:
 
 *** Deliverables
-    - [ ] WCALL-AREQ10 on the ring, the call panel and bar, the verdict review and card, the inbox voice mode and the calls settings
+    - [ ] WCALL-AREQ10 on the ring, the call panel and bar, the verdict review and card, the inbox voice mode and the calls settings. Done: a key press as the ring takes the focus does not answer; Back closes the verdict editor, then collapses the panel; the arrows move the focus on the panel, the bar and the verdict review, and keep their role in text fields and composite widgets; the large verdict card starts on Confirm (=lib/voice/calls/keys.ts=, =keys.test.ts=, =ring-toast.test.tsx=, =call-panel.test.tsx=)
 
 *** Verification
     - test_name: vcp_m1l_keyboard_only

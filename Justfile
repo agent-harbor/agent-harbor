@@ -1400,17 +1400,28 @@ test-url-handler-e2e *args: clean-ci-skipped-tests
     "{{root-dir}}/scripts/xvfb-run-test.sh" "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single -E "binary(=url_handler_xdg_m9i)" '"$({{quote-args}})"
 
 # SAC-M8 (milestones/2026-12-04-Shared-Agent-Configuration.milestones.org):
-# every agent of the plan's list that is installed and logged in on this host
-# is launched through `ah <agent>` with one command, rule, subagent, hook and
-# deny rule, given `/review src/lib.rs`, and checked against the model
-# requests Agent Harbor's transparent capture recorded and the hook's file.
-# The two matrix tests are `#[ignore]`d in the ordinary suite because they
-# spend model tokens (one cheap turn per agent); `--run-ignored all` runs them
-# and the harness's own unit tests. Agents not installed or not logged in are
-# skipped by name (the skip report below lists them); with
-# AH_TEST_REQUIRE_REAL_AGENTS=1 a missing agent fails. The capture wrapper is
-# `llm-api-proxy` beside `ah`, built first.
-[doc("Run the SAC-M8 real-agent matrix: each installed, logged-in agent launched through ah with the shared configuration, checked against its captured model requests")]
+# every agent of the plan's list that is installed on this host is launched
+# through `ah <agent>` with one command, rule, subagent, hook and deny rule,
+# given `/review src/lib.rs`, and checked against the model requests Agent
+# Harbor's transparent capture recorded and the hook's file. The matrix checks
+# what the agent sends, not what a model answers: every launch has dummy
+# credentials only, and the capture routes it to a local stand-in provider
+# (`llm-api-proxy test-server` playing a scenario the harness writes) and
+# refuses every other outside connection of a process its connect shim loads
+# into (a static binary such as Grok Build's is reached through its base-URL
+# variables only; Muse's is never run). The operator's own agent logins,
+# keyring and GitHub CLI are never read. Each launch runs with private
+# HOME/TMPDIR, no XDG variables and its own session bus (dbus-run-session,
+# activating nothing, so no keyring is reachable). The three matrix tests are
+# `#[ignore]`d in the ordinary suite (they run every installed agent for
+# minutes); `--run-ignored all` runs them and the harness's own unit tests.
+#
+# Agents not installed, never run (zcode) or blocked (an agent that will not
+# run against the stand-in, with the observed reason) are reported by name
+# (the skip report below lists them); with AH_TEST_REQUIRE_REAL_AGENTS=1 a
+# missing agent fails. The capture wrapper and the stand-in are `llm-api-proxy`
+# beside `ah`, built first.
+[doc("Run the SAC-M8 real-agent matrix: each installed agent launched through ah with the shared configuration and dummy credentials, routed through the capture to a local stand-in provider, and checked against the requests it sent")]
 [positional-arguments]
 test-agent-config-e2e *args: clean-ci-skipped-tests
     {{CARGO_DEBUG_ENV}} cargo build -p llm-api-proxy --bin llm-api-proxy
@@ -4494,8 +4505,10 @@ webui-admin-build:
 # configuration, a repository's .mcp.json, the session home); a repository's
 # tracked .mcp.json is left byte-identical; a task naming a missing Extension is
 # refused. Runs a real `ah server` and `ah agent start` with the real Claude
-# Code and a scripted model (see the script's header). AH_BIN names the `ah`
-# binary; ROOT, when set, is the scratch root (never under /tmp).
+# Code and a scripted model, `llm-api-proxy test-server` playing a scenario
+# (see the script's header). AH_BIN names the `ah` binary; `llm-api-proxy` is
+# LLM_API_PROXY, else the one beside AH_BIN, else on PATH; ROOT, when set, is
+# the scratch root (never under /tmp).
 t_only_the_sessions_mcp_servers_reach_an_allow_listed_agent:
     python3 tests/extension-mcp-session-config/t_only_the_sessions_mcp_servers_reach_an_allow_listed_agent.py --ah "${AH_BIN:-}" ${ROOT:+--root "$ROOT"}
 
@@ -5154,6 +5167,12 @@ test-release-repo-package-names:
 test-release-linux-repo-packages:
     @"{{root-dir}}/tests/release-linux-repo-packages-test"
 
+# Validate that the YUM repository signs every .rpm with the release key and
+# refuses one that is unsigned or signed with another key (specs/Packaging.md,
+# "RPM package signatures"). Throwaway keys; real nFPM, rpmsign and createrepo_c.
+test-yum-repo-rpm-signing:
+    @"{{root-dir}}/tests/yum-repo-rpm-signing-test"
+
 # Validate that the release bundles only agent-harbor-fs with the Nix bundler
 # and that its 2 GiB asset guard fails instead of moving a file (BPP-M2n).
 test-nix-bundler-release-outputs:
@@ -5624,6 +5643,14 @@ test-arm64-release-parallelism-contract:
 # which has no reprobuild checkout.
 test-windows-rust-target-std-contract:
     @python3 "{{root-dir}}/tests/windows_rust_target_std_contract.py"
+
+# repro.nim names `oq` and the reprobuild-packages revision repro.lock pins
+# realizes it, at a version in range, for every platform oq ships for
+# (Windows x64 and arm64 included). Reads the sibling reprobuild-packages
+# checkout (REPROBUILD_PACKAGES_ROOT or ../reprobuild-packages) and exits
+# 2 without one; not in CI's lint job, which has no reprobuild-packages checkout.
+test-repro-dev-env-oq-contract:
+    @python3 "{{root-dir}}/tests/repro_dev_env_oq_contract.py"
 
 # The macOS app's claude-code-acp runs from the bundle with Electron as
 # Node.js (K1 (a)): the staging, the launcher, the release and fleet signing

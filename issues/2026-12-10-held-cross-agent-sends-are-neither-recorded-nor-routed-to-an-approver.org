@@ -1,0 +1,72 @@
+#+TITLE: Held outbound cross-agent sends are neither recorded nor routed to an approver or the Manager; they only answer 202
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= @ 0abed1535a29 (re-checked unchanged at 70a2eb2caeb7)
+  :area: crates/ah-rest-server/src/cross_agent_human.rs (handle_cross_agent_request); crates/ah-rest-api-contract/src/cross_agent_messaging.rs (CrossAgentAuditRecord)
+  :kind: gap
+  :severity: medium
+  :source: audit-ah-top-2, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  In =handle_cross_agent_request= the three agent-recipient hold outcomes
+  (=HoldReason::UnderGranted=, =Advisory=, =ProductionRecipient=) only build a
+  response:
+
+  #+begin_example
+  // crates/ah-rest-server/src/cross_agent_human.rs:405@0abed1535a29
+  // Under-granted category: recorded + routed to the Manager, ...
+  PolicyDecision::HoldForApproval { reason: HoldReason::UnderGranted, route }
+      => Ok((StatusCode::ACCEPTED, Json(CrossAgentResponse { ...
+            note: format!("held for approval (...); routed to {route:?}"),
+            decision: "hold".to_string() })))
+  #+end_example
+
+  The same applies at =cross_agent_human.rs:477-486@0abed1535a29= for an
+  advisory or production-owner agent. No suggestion / proposal row, no
+  notification to an approver or Manager, no event and no log line is written;
+  the request exists only in the HTTP reply. =CrossAgentAuditRecord= is used
+  only by =crates/ah-running-agent/tests/cross_agent_messaging.rs=; the server
+  writes no audit record for any send, delivery, reply or timeout.
+
+  Severity: medium. An under-granted or gated request is silently lost and nothing is audited.
+
+* Expected
+  =specs/Cross-Agent-Messaging.md:199-202@0abed1535a29=: "An agent lacking the
+  grant does not silently send — the request is *recorded and routed to an
+  approver / the Manager*"; lines 203-208: gated messages go through "the
+  moderated-driving approval queue"; lines 234-236 (Audit): "Every send,
+  approval, delivery, reply, and timeout is recorded on both sides with the
+  requester, recipient, category, and authorizing grant".
+
+* Evidence
+  Read the whole handler; =rg CrossAgentAuditRecord crates= shows no non-test
+  user outside the contract crate. The inbound shape's =post_agent_message=
+  (handlers/suggestions.rs) does queue held messages (A9), but the outbound
+  =CrossAgentRequest= branch of =post_session_message= does not reach it.
+  =milestones/Session-Sharing.milestones.org= M3 checks the deliverable
+  ("under-granted sends held + routed ...; audit records on both sides") and
+  its Outstanding Tasks hand queue routing to M9, which is =completed=; the
+  outbound path was not wired.
+
+* Related
+  - issues/2026-12-05-cross-agent-sends-never-draw-down-a-budget-so-neither-one-session-nor-a-chain-of-sessions-is-bounded.org
+    (extending a chain is also meant to be such a routed under-granted request).
+  - issues/2026-12-10-cross-agent-message-to-a-human-skips-the-approval-gate-and-manager-mediation-security.org
+  - milestones/Session-Sharing.milestones.org M3, M9.
+  - milestones/Session-Sharing.milestones.org: M3's outstanding task "Under-granted /
+    advisory approval routing to the real queue" defers this to M9; M9's checked
+    deliverable "Agent-collaborator advisor mode" covers only the inbound
+    =post_agent_message= leg, not the descriptor-addressed outbound handler above,
+    so this leg has no planned home.
+
+* Confirmation
+  Not yet confirmed.
+
+  Test idea: in =cross_agent_server_m3.rs=
+  =test_cross_agent_under_granted_category_is_held=, additionally assert a
+  pending suggestion/proposal exists for the requester's Manager/approver
+  (or a notification row) — fails today.

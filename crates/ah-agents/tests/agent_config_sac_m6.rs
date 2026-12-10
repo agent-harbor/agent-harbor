@@ -1471,3 +1471,40 @@ fn sac_m6_gemini_keeps_the_users_policy_paths() {
         strict_trusted.report.lines
     );
 }
+
+/// SAC-M8 (Copilot CLI 1.0.105, measured on arch 2026-12-08): a `read`
+/// deny of the measured shape `**/<file name>` reaches Copilot CLI as
+/// `--deny-tool read(**/<file name>)` and holds under the launcher's
+/// `--allow-all-tools`, so it is delivered exactly; a path glob of another
+/// shape, a `write` path rule and a shell pattern were not measured, so each
+/// is a weakening and is not passed.
+#[test]
+fn sac_m8_copilot_read_deny_is_a_deny_tool_argument() {
+    let mut log = TestLog::new("sac_m8_copilot_read_deny_is_a_deny_tool_argument");
+    let resolution = resolve_user(
+        "[agent-config.permissions]\ndeny = [\"read(**/secret.txt)\", \"read(notes/*.txt)\", \
+         \"read(**/a\\\\b.txt)\", \"write(**/secret.txt)\", \"shell(git push*)\"]\n",
+    );
+    let launch = Launch::new();
+    let target = TargetAgent::new(AgentSoftware::Copilot, Some("1.0.105".to_string()));
+    let planned = launch.plan(&resolution, &target);
+    log.record("Copilot", &planned.report);
+
+    let delivered = permission_line(&planned, "deny read(**/secret.txt)");
+    assert_eq!(delivered.result, ReportResult::Delivered, "{delivered:?}");
+    assert_eq!(
+        planned.launch_args(),
+        ["--deny-tool".to_string(), "read(**/secret.txt)".to_string()],
+        "only the measured rule is passed"
+    );
+    for refused in [
+        "deny read(notes/*.txt)",
+        "deny read(**/a\\b.txt)",
+        "deny write(**/secret.txt)",
+        "deny shell(git push*)",
+    ] {
+        let line = permission_line(&planned, refused);
+        assert_eq!(line.result, ReportResult::Unsupported, "{line:?}");
+        assert!(line.detail.starts_with(WEAKENING), "{line:?}");
+    }
+}

@@ -192,6 +192,12 @@ pub struct CloudLaunchConfig {
     /// Key: `cloud.launch.launch-timeout`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_timeout: Option<String>,
+    /// How long a launch follows its new session until the sandbox is
+    /// provisioned or refused (default `60s`).
+    ///
+    /// Key: `cloud.launch.provision-wait`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provision_wait: Option<String>,
     /// Where the shared clones live (default
     /// `<state dir>/cloud-clones`; a leading `~/` is the home
     /// directory).
@@ -210,6 +216,26 @@ pub struct CloudLaunchConfig {
     /// Key: `cloud.launch.session-share`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_share: Option<f64>,
+    /// An account holding a banked reset that expires within this long is
+    /// drained first (default `24h`; CLD-AREQ10, CLD-AREQ17).
+    ///
+    /// Key: `cloud.launch.drain-horizon`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_horizon: Option<String>,
+    /// The most sessions one account runs at once, so that several accounts
+    /// drain together (default 4; CLD-AREQ10).
+    ///
+    /// Key: `cloud.launch.max-running-per-account`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_running_per_account: Option<u32>,
+    /// The cloud environment a launched session runs in, for every account
+    /// that names none: an environment id (`env_…`) or the name of exactly
+    /// one of the account's environments (`ah-cloud`). Unset: Claude Code's
+    /// own choice, the account's first `anthropic_cloud` environment.
+    ///
+    /// Key: `cloud.launch.environment`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
 }
 
 /// `[cloud.accounts.<label>]`: one account the launcher may use.
@@ -239,6 +265,26 @@ pub struct CloudAccountConfig {
     /// Key: `cloud.accounts.<label>.session-share`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_share: Option<f64>,
+    /// The account's Agent Harbor browser profile, signed in to claude.ai
+    /// (`ah browser-profiles`): the web session `ah cloud resets` reads the
+    /// account's banked resets and claims them through (CLD-AREQ12,
+    /// CLD-AREQ17).
+    ///
+    /// Key: `cloud.accounts.<label>.browser-profile`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_profile: Option<String>,
+    /// This account's cap on running sessions (overrides
+    /// `cloud.launch.max-running-per-account`).
+    ///
+    /// Key: `cloud.accounts.<label>.max-running`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_running: Option<u32>,
+    /// This account's cloud environment (overrides
+    /// `cloud.launch.environment`): an id or a name.
+    ///
+    /// Key: `cloud.accounts.<label>.environment`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
 }
 
 /// `[cloud.events]`: where `ah cloud watch` delivers its events, and its

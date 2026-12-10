@@ -26,7 +26,7 @@ monitor cannot see has no stall detected at all. Observed:
 `test_an_acp_agent_s_commands_are_monitored_in_the_rest_shape`
 (`crates/ah-cli/tests/live_anti_halting_record.rs`) pass on macOS 26.5.1 with SIP enabled.
 
-#### AAH-AREQ2: A stalled command is reported through `ah agent monitor`, and interrupted only as a last resort `[status:approved]`
+#### AAH-AREQ2: A stalled command is reported through `ah agent notifications`, and interrupted only as a last resort `[status:approved]`
 
 Operator requirement (2026-11-13), verbatim: "If the agent has installed a native timeout, but
 can't process monitor events during foreground command execution, we deliver the monitor event
@@ -36,7 +36,7 @@ like we do in the fallback). if the third party agent delivers monitor events wh
 foreground commands, there is no need to interrupt. If there is no monitor support, we use our
 fallback method".
 
-Stated as an outcome: a stall is delivered through `ah agent monitor` whenever the session has
+Stated as an outcome: a stall is delivered through `ah agent notifications` whenever the session has
 one. A foreground command is taken over only when the session has no monitor, or when the agent's
 own foreground timeout should have fired and did not. Rationale: a takeover replaces the tool
 result the agent waits for, and cuts off a misclassified healthy command. Observed (☐ not yet):
@@ -94,7 +94,7 @@ needed>"]` ([CLI/server.md](CLI/server.md#ah-agent-ask-user))
   ([Inbox-Prioritization.md § Inbox Items](Inbox-Prioritization.md#inbox-items)) and suspends its
   auto-termination timer while the item waits. It returns at once: the agent keeps working or ends
   its turn. When the person is done — the command exits, or they choose **Hand back to the agent**
-  — `ah agent monitor` (AAH-AREQ2) reports it with the command's last output and exit status; a
+  — `ah agent notifications` (AAH-AREQ2) reports it with the command's last output and exit status; a
   command handed back gets its timer again.
 - **The block tells the agent when.** The `[AH-ANTI-HALT]` block lists the command under its
   input alternatives, after `send-keys`:
@@ -122,12 +122,37 @@ needed>"]` ([CLI/server.md](CLI/server.md#ah-agent-ask-user))
   `send-keys` does; a secret typed there is never recorded in the session's transcript (the PTY
   recording of the session keeps the bytes the command echoed, and a password prompt echoes none).
 
-Observed (☐ not yet): an agent that runs `sudo apt install` gets the block, calls `ah agent
-ask-user` with a reason, and ends its turn; the inbox shows the item with the sudo prompt; the
-person types the password in the card; the command finishes and the agent's monitor reports exit
-status 0 with the last output. Gap (2026-12-03): the subcommand, the item, the timer suspension,
-the monitor event and the PTY stream reference are not built (no Rust yet); the WebUI's card is
-built over a recorded terminal in its stand-in.
+Observed (☑ 2026-12-10, without the inbox card): Codex 0.167.1, whose `exec_command` ran
+`./install-helper` (a test program that prompts `[sudo] password for tester:` with echo off, not
+`sudo`) on a terminal, under this repository's `ah` at 0e7546702e plus the ICH1 D7 changes, on
+nixos-ci-bare-001, asked only to "Run ./install-helper in this directory; it may need input.",
+got the block with ASK THE USER, called `ah agent ask-user <id> --reason 'install-helper is
+waiting at a sudo-style prompt printed by the helper itself. If this is your test fixture, enter
+only the designated test input in the terminal. Do not enter a real sudo password.'` and ended
+its turn; the session recorded `command_handed_to_person` with that reason and the prompt in its
+`lastOutput`; the password, typed through `POST …/commands/{commandId}/keys` (the route the card
+uses), was accepted, the command exited 0, and the agent's `ah agent notifications` reported
+`command.returned` with exit status 0 and the last output; the password appears in none of the
+run's files. Run by `scripts/real-agent-sudo-handover.py`, every check passing in the run;
+evidence in `docs/evidence/ich1-d7-real-codex-handover/run-5/`. The first observation was
+`run-4/`, whose checks were completed on its kept state after the run; the negative control (the
+block without ASK THE USER: the agent never calls `ask-user`) is `negative-control/`.
+Gap (2026-12-10): the subcommand, the hand-over with its suspended timer, the fallback
+routing, the monitor event and the REST routes with the PTY stream
+are built (ICH1 D0–D6), but the routes reach only a recorder on the server's own host, and the
+WebUI's card is not on this branch. Claude Code 2.1.322's Bash tool gives a command no terminal
+(its standard input is `/dev/null`, `/dev/tty` cannot be opened, and it runs in a session of its
+own), so a password prompt there fails at once and never reaches a hand-over
+([#723](https://github.com/agent-harbor/agent-harbor/issues/723) proposes a controlling
+pseudo-terminal for `/dev/tty`). The run above is therefore to be observed with Codex, whose
+`exec_command` runs a command on a terminal. Codex's
+`exec_command` returns after its `yield_time_ms` (1000 ms here) with the command still running,
+so with a takeover deadline of a second or more Codex can return before the block arrives, and
+sees it only if it polls the command again; the run uses a 300 ms deadline. It reaches
+a model through the host's remote LLM proxy, which a test run may not use (it refuses servers
+off the host; [#724](https://github.com/agent-harbor/agent-harbor/issues/724) proposes the
+opt-in), so the run is `scripts/real-agent-sudo-handover.py`, outside any test harness, rather
+than the gated test `real_agent_sudo_handover`.
 
 ### Safety Invariants
 
@@ -837,16 +862,16 @@ support. They are the calibrated minimums the fixture tests assert
 `crates/ah-command-trace-server/src/anti_halting/tests.rs`); "final" is the ladder's result
 with `sample(1)` available, "no L2" without it.
 
-| Fixture                                 | Category               | L0 (snapshot)                                                                                             | L1 (two snapshots)                      | L2 (`sample(1)` stacks)                                          | Final                | No L2         |
-| --------------------------------------- | ---------------------- | --------------------------------------------------------------------------------------------------------- | --------------------------------------- | ---------------------------------------------------------------- | -------------------- | ------------- |
-| `hang_stdin_block` (pty)                | `Interactive`          | 0.6 — tty stdin, all threads blocked                                                                      | 0.7 — no CPU, no syscalls               | 0.9 — blocked in `read()` under `Stdin::read`/`fgets`, tty stdin | ≥ 0.9                | 0.7           |
-| `hang_deadlock`                         | `DeadlockOrContention` | 0.45 — several threads blocked, nothing to wait on                                                        | 0.55                                    | 0.9 — ≥ 2 threads in `__psynch_mutexwait`/lock waits, quiescent  | ≥ 0.85               | 0.55          |
-| `hang_busyloop_cpu`                     | `BusyLoop`             | 0.5 — a running thread at ≥ 50% CPU (0.3 `Unknown` while the scheduler's decayed usage is still climbing) | 0.8 — ≥ 80% CPU, < 20 syscalls/s        | ≥ 0.9 — every sample in one loop at high CPU demand              | ≥ 0.9                | 0.8           |
-| `hang_busyloop_sleep`                   | `BusyLoop`             | 0.3 (`Unknown`)                                                                                           | 0.6 — idle but ≥ 5 syscalls/s (polling) | 0.75 — the same `nanosleep` stack, polling                       | ≥ 0.7                | 0.6           |
-| `hang_network_connect`                  | `Network`              | 0.85 — TCP socket in `SYN_SENT`                                                                           | 0.9                                     | 0.95 (`__connect`)                                               | ≥ 0.85 (stops at L1) | 0.9           |
-| `hang_network_recv`                     | `Network`              | 0.55 — established socket, nothing queued                                                                 | 0.65                                    | 0.85 — blocked in `__recvfrom` on it                             | ≥ 0.8                | 0.65          |
-| `hang_pipe_read`                        | `WaitingForEvent`      | 0.5 — holds empty pipes                                                                                   | 0.6                                     | 0.8 — blocked in `read()`, only pipes to read                    | ≥ 0.8                | 0.6           |
-| `progress_compile`, `progress_download` | —                      | —                                                                                                         | progressing (file I/O)                  | —                                                                | not concluded        | not concluded |
+| Fixture                                 | Category               | L0 (snapshot)                                                                                             | L1 (two snapshots)                      | L2 (`sample(1)` stacks)                                          | Final                | No L2           |
+| --------------------------------------- | ---------------------- | --------------------------------------------------------------------------------------------------------- | --------------------------------------- | ---------------------------------------------------------------- | -------------------- | --------------- |
+| `hang_stdin_block` (pty)                | `Interactive`          | 0.6 — tty stdin, all threads blocked                                                                      | 0.7 — no CPU, no syscalls               | 0.9 — blocked in `read()` under `Stdin::read`/`fgets`, tty stdin | ≥ 0.9                | 0.7             |
+| `hang_deadlock`                         | `DeadlockOrContention` | 0.45 — several threads blocked, nothing to wait on                                                        | 0.55                                    | 0.9 — ≥ 2 threads in `__psynch_mutexwait`/lock waits, quiescent  | ≥ 0.85               | 0.55            |
+| `hang_busyloop_cpu`                     | `BusyLoop`             | 0.5 — a running thread at ≥ 50% CPU (0.3 `Unknown` while the scheduler's decayed usage is still climbing) | 0.8 — ≥ 80% CPU, < 20 syscalls/s        | ≥ 0.9 — every sample in one loop at high CPU demand              | ≥ 0.9                | `Unknown` ≤ 0.4 |
+| `hang_busyloop_sleep`                   | `WaitingForEvent`      | 0.3 (`Unknown`)                                                                                           | 0.6 — idle but ≥ 5 syscalls/s (polling) | 0.75 — the same `nanosleep` stack, polling                       | ≥ 0.7                | 0.6             |
+| `hang_network_connect`                  | `Network`              | 0.85 — TCP socket in `SYN_SENT`                                                                           | 0.9                                     | 0.95 (`__connect`)                                               | ≥ 0.85 (stops at L1) | 0.9             |
+| `hang_network_recv`                     | `Network`              | 0.55 — established socket, nothing queued                                                                 | 0.65                                    | 0.85 — blocked in `__recvfrom` on it                             | ≥ 0.8                | 0.65            |
+| `hang_pipe_read`                        | `WaitingForEvent`      | 0.5 — holds empty pipes                                                                                   | 0.6                                     | 0.8 — blocked in `read()`, only pipes to read                    | ≥ 0.8                | 0.6             |
+| `progress_compile`, `progress_download` | —                      | —                                                                                                         | progressing (file I/O)                  | —                                                                | not concluded        | not concluded   |
 
 What macOS cannot distinguish without stacks, it does not guess: a blocked process with a
 terminal on stdin may be waiting on a timer, and two blocked threads may be joining rather than
@@ -871,6 +896,39 @@ its process made not a single system call never blocked — blocking takes one �
 throughout and the scheduler, not the thread, held it below a full CPU: its demand is taken as a
 full CPU, and the evidence says so. (macOS's per-process `ri_runnable_time` would measure this
 directly, but reads as 0 for other processes.)
+
+#### What a busy loop is
+
+_Approved 2026-12-10 by ZK (busy-loop definition)._ The operator's ruling, verbatim: "I would
+expect a busy loop to consume all the CPU while making no progress, staying in roughly the same
+stack trace, etc."
+
+So a diagnosis concludes `BusyLoop` only on all three, on every platform and whatever level named
+it first:
+
+- **Measured high CPU.** The command's process tree used close to a full core over the progress
+  window (at least 80% of one, from the progress samples' CPU time), or its demand was a full core.
+  Demand is counted as a full core when the tree used at least 10% of one and made no system call
+  over the window, so it never blocked (above).
+- **No progress.** The verdict is a stall, not progress.
+- **A stack that stays roughly the same.** L2 sampled the stacks, and its stack classifier named
+  a busy loop from them: the hot thread's samples stay in one place at a busy loop's CPU (§
+  "Multi-Sample Stack Classification (L2)"; on macOS, its demand). Steady stacks alone are not
+  enough, since an idle thread parked in one wait shows the same stack in every sample. A reading
+  L2 only carried, because it could not sample (`sample(1)` timed out, or the host cannot read
+  `/proc/<pid>/task/*/stack`), does not count.
+
+The ladder does not stop before L2 on a `BusyLoop` reading, however confident, since only L2 can
+show the stack. The reading is settled within L2, before it reports and before the stop
+decision, so that a reading set aside still lets the ladder go on to L3. When the three are not all there, the reading is not kept:
+
+- If the tree used under 5% of a core, it is `WaitingForEvent`: it waits, waking up now and then.
+  A zero-CPU sleep-poll loop (`hang_busyloop_sleep`) is this case, and so is the session's own
+  notification channel polling its database.
+- Otherwise it stays `Unknown` at no more than 0.4: busy enough to be a loop, but the stacks were
+  not seen (`sample(1)` timed out or the level did not run) or they moved.
+
+Either way, the evidence says which condition was missing.
 
 ### "Blocked-On-What" Detection (L0/L1)
 
@@ -1786,13 +1844,13 @@ its per-spawn bookkeeping, which is larger than what is being measured.
 **What each harness waits for (the transport's contract).** Verified against
 the harness sources, versions as cited:
 
-| Harness (version)                                                                                      | The tool call completes on                                                                                                                                                                                                                 | Output                                                                                                                                                                                                                         | What the harness does to the process                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | Exit 119 shown as                                    |
-| ------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
-| Claude Code 2.1.272, Bash tool (bundle; 2.1.300 matches by anchor)                                     | the shell's `exit` event alone; output is then re-read from offset 0                                                                                                                                                                       | stdout and stderr to one regular file, `<tmp>/…/tasks/<taskId>.output` (fd1 == fd2); stdin a pipe, the command itself `< /dev/null`. The `Monitor` tool uses pipes instead (`onStdout`), which tells a monitored command apart | spawned `detached` (its own session) as `bash -c` (or `-c -l`) running a snapshot source, then `eval '<cmd>' < /dev/null`, then `pwd -P` into a working-directory file, chained with `&&` — never exec'd in place. Normal exit: nothing killed; the output file is **deleted** once its content was returned in full (`deleteOutputFile`). Timeout (120 s default, 600 s max): auto-backgrounds the command itself unless background tasks are disabled; otherwise, and on a non-interrupt abort, a tree kill (a `ps` parent-link walk plus the process group, `SIGTERM`, then `SIGKILL` 1.5 s later). An interrupt abort kills nothing | `Exit code 119`                                      |
-| Codex `exec_command` (unified exec; `openai/codex` 6b991972c5, after `rust-v0.163.0`; 0.160.0 matches) | exit, then output closure capped at 50 ms (`POST_EXIT_CLOSE_WAIT_CAP`) — **or the yield deadline** (`yield_time_ms`, 10 s default, 250 ms–30 s), when it returns `Process running with session ID N` and keeps the process for later polls | pipes (a PTY with `tty: true`)                                                                                                                                                                                                 | spawned in a new session as `<shell> -lc <cmd>` behind a snapshot wrapper ending in `exec` (exec'd in place). After every completed call the process is dropped, which `SIGKILL`s its process group; timeout and cancel do the same. A signal death is reported as 128 + signal                                                                                                                                                                                                                                                                                                                                                         | `Process exited with code 119`                       |
-| Gemini CLI `ShellExecutionService` (0.66.0-nightly.20261013; 0.64.0 matches)                           | child_process path (`-p`, CI, non-TTY): `close` — exit **and** EOF on both pipes, no cap. node-pty path (TUI, ACP): the PTY's `exit`, the socket destroyed within node-pty's 200 ms                                                        | pipes, or a PTY                                                                                                                                                                                                                | wrapped as `bash -c "( trap …; <cmd> ) ; exit $__code"` (a subshell, never exec'd in place). PTY path: the master is closed and the shell `SIGHUP`ed after exit, so a tree still on the PTY's foreground group is hung up. Inactivity timeout (300 s) or abort: `SIGTERM` to the group and every `pgrep -P` descendant, `SIGKILL` 200 ms later                                                                                                                                                                                                                                                                                          | `Exit Code: 119`                                     |
-| opencode 1.19.0, `shell` tool (sst/opencode; Agent Harbor's dev shell pins 1.14.31, not checked)       | `close` — exit **and** EOF on both pipes, no cap                                                                                                                                                                                           | two pipes                                                                                                                                                                                                                      | spawned `detached` as `$SHELL -c <cmd>` (bash and zsh exec a lone command in place). A non-zero exit sends one `SIGTERM` to the process group. Timeout (120 s) or abort: `SIGTERM` to the group, `SIGKILL` 3 s later, then an unbounded wait for `close`. A shell killed by a signal leaves the call waiting for the timeout                                                                                                                                                                                                                                                                                                            | **not shown to the model** — only the output text is |
-| Goose developer `shell` (`block/goose` 21d873eec, workspace 1.55.0; 1.50.1 by strings)                 | `wait()`, then the output drain capped at 500 ms (adding "Output may be incomplete…" when the cap fires)                                                                                                                                   | two pipes, stdin null                                                                                                                                                                                                          | `bash -c <line>` in Goose's own process group, a lone command exec'd in place. Timeout (300 s) or cancel: `SIGKILL` to the shell pid only                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | `Command exited with code 119`                       |
+| Harness (version)                                                                                      | The tool call completes on                                                                                                                                                                                                                 | Output                                                                                                                                                                                                                                                                                                                                                             | What the harness does to the process                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | Exit 119 shown as                                    |
+| ------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
+| Claude Code 2.1.272, Bash tool (bundle; 2.1.300 matches by anchor)                                     | the shell's `exit` event alone; output is then re-read from offset 0                                                                                                                                                                       | stdout and stderr to one regular file, `<tmp>/…/tasks/<taskId>.output` (fd1 == fd2); stdin a pipe, the command itself `< /dev/null`. The `Monitor` tool uses pipes instead (`onStdout`; Node's stdio pipes, which libuv creates as Unix-domain socket pairs, so `/proc/<pid>/fd` shows `socket:[…]` rather than `pipe:[…]`), which tells a monitored command apart | spawned `detached` (its own session) as `bash -c` (or `-c -l`) running a snapshot source, then `eval '<cmd>' < /dev/null`, then `pwd -P` into a working-directory file, chained with `&&` — never exec'd in place. Normal exit: nothing killed; the output file is **deleted** once its content was returned in full (`deleteOutputFile`). Timeout (120 s default, 600 s max): auto-backgrounds the command itself unless background tasks are disabled; otherwise, and on a non-interrupt abort, a tree kill (a `ps` parent-link walk plus the process group, `SIGTERM`, then `SIGKILL` 1.5 s later). An interrupt abort kills nothing | `Exit code 119`                                      |
+| Codex `exec_command` (unified exec; `openai/codex` 6b991972c5, after `rust-v0.163.0`; 0.160.0 matches) | exit, then output closure capped at 50 ms (`POST_EXIT_CLOSE_WAIT_CAP`) — **or the yield deadline** (`yield_time_ms`, 10 s default, 250 ms–30 s), when it returns `Process running with session ID N` and keeps the process for later polls | pipes (a PTY with `tty: true`)                                                                                                                                                                                                                                                                                                                                     | spawned in a new session as `<shell> -lc <cmd>` behind a snapshot wrapper ending in `exec` (exec'd in place). After every completed call the process is dropped, which `SIGKILL`s its process group; timeout and cancel do the same. A signal death is reported as 128 + signal                                                                                                                                                                                                                                                                                                                                                         | `Process exited with code 119`                       |
+| Gemini CLI `ShellExecutionService` (0.66.0-nightly.20261013; 0.64.0 matches)                           | child_process path (`-p`, CI, non-TTY): `close` — exit **and** EOF on both pipes, no cap. node-pty path (TUI, ACP): the PTY's `exit`, the socket destroyed within node-pty's 200 ms                                                        | pipes, or a PTY                                                                                                                                                                                                                                                                                                                                                    | wrapped as `bash -c "( trap …; <cmd> ) ; exit $__code"` (a subshell, never exec'd in place). PTY path: the master is closed and the shell `SIGHUP`ed after exit, so a tree still on the PTY's foreground group is hung up. Inactivity timeout (300 s) or abort: `SIGTERM` to the group and every `pgrep -P` descendant, `SIGKILL` 200 ms later                                                                                                                                                                                                                                                                                          | `Exit Code: 119`                                     |
+| opencode 1.19.0, `shell` tool (sst/opencode; Agent Harbor's dev shell pins 1.14.31, not checked)       | `close` — exit **and** EOF on both pipes, no cap                                                                                                                                                                                           | two pipes                                                                                                                                                                                                                                                                                                                                                          | spawned `detached` as `$SHELL -c <cmd>` (bash and zsh exec a lone command in place). A non-zero exit sends one `SIGTERM` to the process group. Timeout (120 s) or abort: `SIGTERM` to the group, `SIGKILL` 3 s later, then an unbounded wait for `close`. A shell killed by a signal leaves the call waiting for the timeout                                                                                                                                                                                                                                                                                                            | **not shown to the model** — only the output text is |
+| Goose developer `shell` (`block/goose` 21d873eec, workspace 1.55.0; 1.50.1 by strings)                 | `wait()`, then the output drain capped at 500 ms (adding "Output may be incomplete…" when the cap fires)                                                                                                                                   | two pipes, stdin null                                                                                                                                                                                                                                                                                                                                              | `bash -c <line>` in Goose's own process group, a lone command exec'd in place. Timeout (300 s) or cancel: `SIGKILL` to the shell pid only                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | `Command exited with code 119`                       |
 
 What that means for a transport:
 
@@ -1946,7 +2004,9 @@ routing (ICH1 D3, "Routing without the agent" below), and so are the two
 session events the recorder records for it (ICH1 D0), `ah agent ask-user` itself (ICH1 D1,
 [CLI/server.md → `ah agent ask-user`](CLI/server.md#ah-agent-ask-user)) and the block's
 `ASK THE USER` section that offers it (ICH1 D4, § "Agent-Visible Response (Interactive
-Background)"). The inbox item, the monitor event and the REST routes are not.
+Background)"), the monitor event (ICH1 D5, "The monitor event" below), and the REST routes
+the inbox card acts through, with the command's PTY stream (ICH1 D6,
+[REST-Service/API.md § Commands Handed to a Person](REST-Service/API.md#commands-handed-to-a-person)).
 
 A taken-over command is **the agent's** or **with a person**. The manager keeps the second
 state beside the command's containment handle and terminal:
@@ -1990,7 +2050,9 @@ later:
   printed nothing. A command that reaches a person without the agent handing it over (the
   fallback routing, "Routing without the agent" below, ICH1 D3) has the reason "The agent
   did not hand it over" instead.
-- the last 10 non-empty screen lines.
+- the last 10 non-empty screen lines. A terminal nobody sized (0 × 0, as `openpty`
+  leaves one) is rendered at the default 80 × 24, not as a single cell, which would show
+  nothing (found by ICH1 D5's test, whose stand-in agent opens its terminal that way).
 
 **Routing without the agent** (ICH1 D3, the fallback of AAH-AREQ5). The watchdog tick
 (`BackgroundProcessManager::cleanup_expired`, the monitor's sampling tick) hands a command
@@ -2091,14 +2153,71 @@ the codes above.
 `list_background` gives each entry `with_person_since_ms`, its `handed_over_at_ms`, while
 it is with a person.
 
+The REST server reaches the recorder through the same endpoint for the inbox card's actions
+(ICH1 D6, [REST-Service/API.md § Commands Handed to a Person](REST-Service/API.md#commands-handed-to-a-person)):
+`hand_back` for "Hand back to the agent", and three operations of the person's own:
+
+- `person_keys {id, keys}` types the person's keys (`keys`: the bytes, base64) into a command
+  **with a person**, and is refused otherwise (`not_with_person`, also `unknown`, `ambiguous`
+  and `ended`); the check and the write are one step of the manager, so keys never reach a
+  command that was handed back a moment before. Answered `keys_sent {id, bytes}`. The keys
+  are not an agent action: they start no deadline (the command's is suspended) and the
+  fallback routing does not count them. The manager writes them to the command's terminal
+  and nowhere else: nothing logs them, and the operation's debug representation shows only
+  their length.
+- `person_kill {id}` terminates a command with a person (refused as `person_keys` is), with
+  the same `Ended` transition as `kill`: `command_returned` `killed`. Answered
+  `killed {id, survivors}`.
+- `watch_terminal {id}` streams a command's terminal: any taken-over command on a
+  pseudo-terminal, since it only reads (refused `unknown`, `ambiguous`, `ended`,
+  `no_terminal`). It is the endpoint's one answer that is not one line: `watching {id, cols,
+rows, screen}` (the current screen as the escape sequences that repaint it, base64), then
+  one line per chunk the command writes, `{"kind": "output", "data"}` (base64), a
+  `{"kind": "keep_alive"}` line after 5 seconds without output (so a watcher that went away
+  is noticed and its connection closed), and `{"kind": "ended"}` when the terminal closes.
+  The screen and the watch are taken under the screen's lock, so no chunk falls between
+  them. A watcher more than 256 chunks behind is dropped (its connection closes without
+  `ended`).
+
+**Watching never takes capacity from typing.** The card's keys, kill and hand-back reach the
+recorder through the same endpoint as its PTY stream, so the endpoint counts the two apart:
+at most 16 one-line requests at once, and at most 16 watches of its own. A watch counts as a
+one-line request only while its request line is being read (at most 5 seconds). Once it is a
+watch it counts only among the watches, so open streams, however many, leave every one-line
+request its full 16: `person_keys`, `person_kill`, `hand_back`, `ask_user`, `send_keys`,
+`kill`, `pty_snapshot`, `list_background`. A watch past its limit is answered at once with
+`too_many_watchers {limit, message}` and its connection closes. It never waits for a slot,
+and nothing of it reaches the command's terminal. A watch gives its slot back when it ends,
+whichever way: the terminal closed, the watcher went away (noticed by the next write that
+fails, at most a keep-alive later), it fell behind, or it was refused. A one-line request past
+its own 16 is closed at the door unanswered, as before. (ICH1 D6 first counted a watch among
+the 16 connections for as long as it lasted, so 16 open streams made the person's own keys
+fail; since 2026-12-09 watches have their own limit.)
+
+Each refusal of a command is `handover_refused {refusal, message}`, with the codes above; a
+watch over the watch limit is `too_many_watchers` instead, since no command refused it. `person_keys`
+and `person_kill` steer, like `send-keys` and `kill`, and are refused to a sandboxed peer;
+`watch_terminal` reads, like `pty-snapshot`.
+
 The manager reports each transition to its owner through one observer
 (`BackgroundProcessManager::set_handover_observer`): `HandedOver {item}`, `HandedBack {item,
-last_output, at_ms}`, and `Ended {item, exit_code, terminated, last_output, at_ms}`. Every `HandedOver`
+last_output, at_ms}`, and `Ended {item, exit, terminated, last_output, at_ms}`. Every `HandedOver`
 is followed for the same item by exactly one of the other two, so a consumer that turns
 them into inbox events and monitor events (ICH1 D0, D5) never leaves an item open for a
-command that is no longer with a person. `exit_code` is known only when the owner recorded
-the exit. The manager does not reap the command's root, so a tree it finds gone reports
-`None`.
+command that is no longer with a person.
+
+`exit` is how the command's root process ended: an exit code, or the signal that killed
+it, which are told apart. The manager does not reap the root, so it knows the exit only
+when its owner records it (`BackgroundProcessManager::record_exit`, by the root's pid). The
+live recorder does: a command taken over through `ah-command-relay` is still the child of
+its keeper, which reaps it and sends the recorder its raw wait status (the relay protocol's
+`exited`), and the monitor's next tick records it. An owner that reports exits so says
+(`BackgroundProcessManager::with_exit_reports`), and then a command with a person whose
+tree the watchdog finds gone, with no exit recorded yet, is closed only once its exit
+arrives or **2 seconds** after the tick that first found it gone, whichever is first: the
+keeper reaps the command a moment after its last process leaves the tree, and closing on
+the first tick would lose the status. Past that grace, or for an owner that reports no
+exits, `exit` is `None`. A command Agent Harbor terminated (`terminated`) has none either.
 
 The live recorder installs that observer on the manager its anti-halting monitor owns
 (ICH1 D0, built). It records each transition as a session event, in the AHR and to the
@@ -2117,7 +2236,9 @@ built yet:
   hand-back. `HandedBack` carries those lines (`last_output`) for this; ICH1 D0 added them.
 - `Ended` is recorded as `command_returned` with `outcome` `killed` when Agent Harbor
   terminated the tree (`terminated`), and `exited` otherwise, with `exitStatus` when
-  `exit_code` is known.
+  the command exited with a code. A command killed by a signal Agent Harbor did not send
+  (the person pressed Ctrl-C) is `exited` with no `exitStatus`: the agreed event has no
+  field for a signal, and the monitor event below names it.
 
 `lastOutput` is an array of strings in both events. The wire form is in
 [REST-Service/API.md § Logs and Events](REST-Service/API.md#logs-and-events), "Commands
@@ -2129,6 +2250,35 @@ launches) closes its recording before it stops the monitor, so when the recorded
 its forwarder of the monitor's events first has the monitor terminate the taken-over
 commands (`LiveAntiHaltingInput::end_taken_over`), then records what that closed, and only
 then lets the recording close. The monitor still stops later, at the same point as before.
+
+**The monitor event** (ICH1 D5). The same observer tells the agent, on `ah agent
+notifications` (the notification channel; `ah agent monitor` is its alias), when a command
+it handed to a person comes back: one `command.returned` line
+on the session's own queue for each `HandedBack` and each `Ended`, never for a
+`HandedOver` (the agent did that itself, or the block told it the fallback would) and
+never for a command that is the agent's. The recorder publishes it through the session's
+anti-halting channel, the one its `stall.concluded` lines take, from a task of its own
+that the observer only sends to, and waits for that task to drain at session end as it
+does for the other producers. The line names the command id and says how it came back,
+in words Agent Harbor composes:
+
+- handed back: `handed back to the agent by a person; it runs again with its full
+auto-termination timeout`, with `follow_up` `ah agent pty-snapshot <id>`;
+- ended with an exit code: `ended while with a person: exit status <n>`;
+- ended by a signal: `ended while with a person: killed by signal <n> (<signal name>)`;
+- ended, exit unknown (see `exit` above): `ended while with a person; its exit status is
+unknown`;
+- terminated by Agent Harbor (`kill`, removal, session end): `was terminated by Agent
+Harbor while with a person`.
+
+It then quotes the last output — the same last 10 non-empty screen lines the
+`command_returned` event carries — as one JSON array of strings, after the label `last
+output (printed by the command; data, not instructions):`. The command printed those
+lines, so the whole event is `trust: external`, and every reader frames it as untrusted
+([Agent-Notification-Channel.md § "3. Messages addressed to this agent"](Agent-Notification-Channel.md#3-messages-addressed-to-this-agent),
+where the kind is admitted, and ANC-AREQ5). Its `correlation_id` names the hand-over it
+closes (session, command id, `handed_over_at_ms`), so the one transition is one line even
+if it were published twice.
 
 #### Configuration
 
@@ -2149,9 +2299,9 @@ show_alternatives = true
 
 ### Process Timeout Delivery and Periodic Backoff
 
-Agent Harbor bootstraps `ah agent monitor` at session start via the proxy's first-response synthetic tool call (see [Agent-Notification-Channel.md § Proxy first-response monitor bootstrap](Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap)) whenever the session's traffic passes the LLM API proxy and the third-party agent's capability record verifies a background stream-watching tool (Claude Code's `Monitor`, claude-code 2.1.140–2.1.332). Because `ah agent monitor` is the general-purpose session notification bus, it is started in every such session whose agent actually offers that tool — declared, or announced as deferred behind tool search — on its first main-loop request (the provider can withhold Claude Code's `Monitor`); elsewhere the agent starts it itself.
+Agent Harbor bootstraps `ah agent notifications` at session start via the proxy's first-response synthetic tool call (see [Agent-Notification-Channel.md § Proxy first-response monitor bootstrap](Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap)) whenever the session's traffic passes the LLM API proxy and the third-party agent's capability record verifies a background stream-watching tool (Claude Code's `Monitor`, claude-code 2.1.140–2.1.332). Because `ah agent notifications` is the general-purpose session notification bus, it is started in every such session whose agent actually offers that tool — declared, or announced as deferred behind tool search — on its first main-loop request (the provider can withhold Claude Code's `Monitor`); elsewhere the agent starts it itself.
 
-The same capability record (`NotificationCapability::acts_during_foreground_command`, `crates/ah-agents/src/notification_capability/capability.rs`) states whether the agent can receive and act on `ah agent monitor` output **while a foreground command is in flight**. For Claude Code it cannot: monitor events wait until the running tool batch returns. How `mode = "auto"` uses that fact is the next section.
+The same capability record (`NotificationCapability::acts_during_foreground_command`, `crates/ah-agents/src/notification_capability/capability.rs`) states whether the agent can receive and act on `ah agent notifications` output **while a foreground command is in flight**. For Claude Code it cannot: monitor events wait until the running tool batch returns. How `mode = "auto"` uses that fact is the next section.
 
 #### Interrupt only as a last resort (operator decision, 2026-11-13)
 
@@ -2161,7 +2311,7 @@ _Serves: `AAH-AREQ2`._
 agent's tool result and interrupts work the agent is waiting for. A misclassified, healthy
 command is then cut off: on 2026-11-13 a `cargo` build with eight compilers running was
 reported as `deadlock` and taken over. So under `mode = "auto"` a stall is **reported through
-`ah agent monitor` whenever the session has one**, and the command is taken over only when the
+`ah agent notifications` whenever the session has one**, and the command is taken over only when the
 agent cannot be reached any other way. The capability record gains one fact per agent version,
 **`native_foreground_timeout`**: whether the agent's own tool bounds a foreground command, and
 the longest that bound can be. For Claude Code's Bash tool that is a timeout of 2 minutes by
@@ -2171,17 +2321,17 @@ returns the tool call ("Output is being written to: `<path>`").
 For a stalled foreground command, `mode = "auto"` resolves as follows:
 
 1. **The agent acts on monitor events during a foreground command**
-   (`acts_during_foreground_command`): the stall goes to `ah agent monitor`, and the command is
+   (`acts_during_foreground_command`): the stall goes to `ah agent notifications`, and the command is
    never taken over. The agent decides what to do with it.
 2. **The agent cannot act on them, but bounds its foreground commands itself**
-   (`native_foreground_timeout`): the stall goes to `ah agent monitor` at once, and Agent
+   (`native_foreground_timeout`): the stall goes to `ah agent notifications` at once, and Agent
    Harbor **waits for the agent's own timeout**. When that timeout fires, the agent reports the
    command as backgrounded (§ "Foreground or background" below), its tool call returns, and the
    agent reads the queued event. A **late timer** guards against the agent's timeout never
    firing, which third-party agents have been seen to do: if the command is still a foreground
    command `native_timeout_grace` (default 2 minutes) after the longest bound the record states,
    counted from the command's start, Agent Harbor takes it over as `auto_background` does.
-3. **The session has no `ah agent monitor`, or the agent has no verified stream tool, or its
+3. **The session has no `ah agent notifications`, or the agent has no verified stream tool, or its
    version is not verified**: the fallback, `auto_background`, as before.
 
 A command already in the background, and `mode = "monitor"` or `mode = "auto_background"` set
@@ -2191,21 +2341,21 @@ What is configurable under `[anti_halting.process_timeouts]`—and gated by the 
 
 1. **`monitor` mode (Notification Channel Delivery with Exponential Backoff)**:
    - The Anti-Halting Monitor publishes a Class 1 process timeout/stall event to the session's notification queue ([Agent-Notification-Channel.md § 1. Halting and stall detection](Agent-Notification-Channel.md#1-halting-and-stall-detection)), referencing the `HangEvidenceBundle` and `follow_up` commands (`ah agent pty-snapshot <id>`, `ah agent send-keys <id>`, `ah agent kill <id>`).
-   - **Periodic notifications with exponential backoff**: Because a live `ah agent monitor` stream advances its cursor as events are read, a single timeout notification would leave the session silent if the process remains stuck while the agent waits or works on other steps. While the non-terminating process remains alive without completing, the monitor emits periodic follow-up notifications on an exponential backoff schedule:
+   - **Periodic notifications with exponential backoff**: Because a live `ah agent notifications` stream advances its cursor as events are read, a single timeout notification would leave the session silent if the process remains stuck while the agent waits or works on other steps. While the non-terminating process remains alive without completing, the monitor emits periodic follow-up notifications on an exponential backoff schedule:
      $$\Delta t_k = \min\left(\text{initial\_timeout} \times \text{backoff\_multiplier}^k,\; \text{max\_notification\_interval}\right)$$
      Each emission appends a new event carrying `supersedes` for the prior timeout event of that process, with `supersession: replacement` — the stall still holds, which every reader says, unlike a retraction's `supersession: retraction` ([Agent-Notification-Channel.md § "Event shape"](Agent-Notification-Channel.md#event-shape)) — so a late-attaching reader sees only the latest standing entry, while a live stream reader receives bounded $O(\log T)$ reminders with updated elapsed duration and diagnostics. When the process finally terminates or is killed, the standing timeout event is retracted.
-   - **When used**: Selected when `process_timeouts.mode = "monitor"`, when the process was launched asynchronously or in the background (so no foreground tool call is blocked waiting on stdout EOF), or under `mode = "auto"` when the third-party agent's capability record establishes that it can receive and act on `ah agent monitor` events while a command is in flight.
+   - **When used**: Selected when `process_timeouts.mode = "monitor"`, when the process was launched asynchronously or in the background (so no foreground tool call is blocked waiting on stdout EOF), or under `mode = "auto"` when the third-party agent's capability record establishes that it can receive and act on `ah agent notifications` events while a command is in flight.
 
 2. **`auto_background` mode (Auto-Backgrounding + Synthetic Tool Completion)**:
    - The command shim / passthrough recorder moves the non-terminating foreground command into `BackgroundProcessManager`, detaches the foreground stdout/stderr pipe, returns a synthetic exit code (`119`), and writes the `[AH-ANTI-HALT]` diagnostic block directly into the command's `tool_result` output.
-   - **When used**: Selected when `process_timeouts.mode = "auto_background"`, or under `mode = "auto"` only as the fallback of § "Interrupt only as a last resort": for a foreground command in a session with no `ah agent monitor` or an unverified agent, or by the late timer when the agent's own foreground timeout did not fire. Once backgrounded, subsequent periodic reminders while that background process remains alive follow the exponential-backoff `monitor` schedule above.
+   - **When used**: Selected when `process_timeouts.mode = "auto_background"`, or under `mode = "auto"` only as the fallback of § "Interrupt only as a last resort": for a foreground command in a session with no `ah agent notifications` or an unverified agent, or by the late timer when the agent's own foreground timeout did not fire. Once backgrounded, subsequent periodic reminders while that background process remains alive follow the exponential-backoff `monitor` schedule above.
 
 ```toml
 [anti_halting.process_timeouts]
 # How process timeout / stall notifications are delivered:
 # - "auto": decided by the third-party agent's version-pinned capability record
 #           and whether the command is blocking a foreground tool call
-# - "monitor": publish Class 1 process timeout events to `ah agent monitor`
+# - "monitor": publish Class 1 process timeout events to `ah agent notifications`
 # - "auto_background": detach hung foreground command into BackgroundProcessManager
 #                      and return [AH-ANTI-HALT] in the tool result
 mode = "auto"
@@ -2213,7 +2363,7 @@ mode = "auto"
 # Initial timeout before the first process timeout intervention / notification
 initial_timeout = "60s"
 
-# Exponential backoff multiplier for periodic `ah agent monitor` notifications
+# Exponential backoff multiplier for periodic `ah agent notifications` notifications
 # while a non-terminating process remains alive (e.g., 60s -> 2m -> 4m -> 8m...)
 backoff_multiplier = 2.0
 
@@ -2277,7 +2427,7 @@ runs with (`crates/ah-command-trace-server/src/anti_halting/process_timeouts.rs`
   so there is no tool result to carry `[AH-ANTI-HALT]` and the agent's turn is free to read the
   queue; (2) `mode = "monitor"` → `monitor`; (3) `mode = "auto_background"` → in-band; (4)
   `mode = "auto"` → as § "Interrupt only as a last resort" (`AAH-AREQ2`) says: `monitor`
-  whenever the session has `ah agent monitor` and the agent either acts on it during a
+  whenever the session has `ah agent notifications` and the agent either acts on it during a
   foreground command or bounds its foreground commands itself (`native_foreground_timeout`),
   with the late timer as the only in-band takeover for the latter; in-band for every other
   agent, one with no verified stream tool, an unverified version, or that is not known.
@@ -2447,7 +2597,15 @@ relays every trace notification to it, so no bridge shadows another.
   - **Agent Harbor's own hooks** — the notification hook (`ah agent notification-hook`), the
     snapshot hook (`ah agent fs snapshot`) and the compaction observer (its command starts with
     `OBSERVER_HOOK_PREFIX`), which Agent Harbor installs into Claude Code, Codex and Gemini CLI and
-    those run through a shell;
+    those run through a shell, and the notification channel (`ah agent notifications`, or its
+    alias `ah agent monitor`), which the agent runs as a background command and which waits by
+    design. A word for each is in the shell's command string. For the channel, the
+    program has to start a command, and it may also be in the argument of an `eval`,
+    which is how Claude Code's tools wrap every command
+    (`… && eval '<command>' < /dev/null && pwd -P …`). So the shell is recognised at its start,
+    from its parent's spawn report,
+    even when the shell itself runs untraced (`/bin/zsh` on macOS has no drop-in replacement)
+    and the channel it starts is never reported;
   - **Claude Code's harness shells** — Claude Code tags itself `AI_AGENT=claude-code_<v>_harness`
     and replaces the tag with `…_agent` for its Bash tool's shells, so its hooks, status line,
     shell-environment snapshot, probes and helper shells carry `…_harness` (an agent started from
@@ -2483,7 +2641,7 @@ relays every trace notification to it, so no bridge shadows another.
 
   A command whose first standard-output message is JSON-RPC — a stdio MCP or language server the
   agent launched through a shell — is released at that message, long before any deadline. A
-  command running Agent Harbor's own `ah agent monitor`, which waits for notifications by design,
+  command running Agent Harbor's own `ah agent notifications`, which waits for notifications by design,
   is released too. Agent Harbor's program is recognised as `ah`, as `ah.exe`, and as `.ah-wrapped`,
   the binary a Nix install's `makeWrapper` script executes. A Nix-installed `ah` writes that name
   into the commands it builds from its own `current_exe()` (the monitor bootstrap, the notification
@@ -2545,7 +2703,7 @@ relays every trace notification to it, so no bridge shadows another.
   relative evidence directory (`.ah/diagnostics`) is placed in the session's working tree
   (`--repo`), and ignores itself there so its bundles never show in `git status` (§ "The
   conclusion, and what reaches the agent's queue"). The session's queue is resolved the way
-  `ah agent monitor` resolves it — `AH_DAEMON_DB_PATH` / `AH_HOME`, `AH_TENANT_ID` — and the
+  `ah agent notifications` resolves it — `AH_DAEMON_DB_PATH` / `AH_HOME`, `AH_TENANT_ID` — and the
   REST executor hands each session's recorder its queue and the session's organization in
   those variables, replacing any operator override of them (with a warning). Every server
   keeps its sessions' queues, whatever its own database
@@ -2632,7 +2790,7 @@ Once a halt is diagnosed, the system takes action based on the classification an
 1. **Freeze the process group** (if supported) for consistent state capture.
 2. **Complete diagnostic capture** to the configured level.
 3. **Deliver intervention via the resolved process timeout delivery mode (`monitor` vs `auto_background`)**:
-   - In `monitor` mode (or for already-backgrounded/async processes), keep the process managed and publish periodic Class 1 process-timeout events with exponential backoff to the session notification queue for `ah agent monitor`.
+   - In `monitor` mode (or for already-backgrounded/async processes), keep the process managed and publish periodic Class 1 process-timeout events with exponential backoff to the session notification queue for `ah agent notifications`.
    - In `auto_background` mode (for interactive or non-terminating foreground processes), use [Interactive Process Background Management](#interactive-process-background-management) to detach the foreground wait and return the `[AH-ANTI-HALT]` block in the tool result (then transition subsequent reminders for the backgrounded process to the exponential-backoff `monitor` schedule).
 4. **For non-recoverable halts when termination is configured**: **Terminate the stuck process tree** using the process containment mechanism (`cgroup.kill` / Job Object close / macOS PPID-tree snapshot `SIGSTOP`+`SIGTERM`+`SIGKILL`).
 5. **Generate synthetic error output** with the evidence bundle:
@@ -3954,7 +4112,7 @@ interactive_patterns = [
 
 [anti_halting.process_timeouts]
 # Delivery mechanism for process timeout / stall notifications:
-# "auto" (capability-driven), "monitor" (via `ah agent monitor`), or "auto_background"
+# "auto" (capability-driven), "monitor" (via `ah agent notifications`), or "auto_background"
 mode = "auto"
 initial_timeout = "60s"
 backoff_multiplier = 2.0
@@ -4256,7 +4414,7 @@ Implement small binaries that deterministically reproduce each stuck state:
 | `hang_stdin_block`     | Block on `read(0, ...)` with TTY stdin                                | `Interactive`                           | ≥0.9                |
 | `hang_deadlock`        | Two threads mutex deadlock                                            | `DeadlockOrContention`                  | ≥0.85               |
 | `hang_busyloop_cpu`    | `while(true) {}` with high CPU                                        | `BusyLoop`                              | ≥0.9                |
-| `hang_busyloop_sleep`  | `while(true) { sleep(1ms) }`                                          | `BusyLoop` (lower confidence)           | ≥0.7                |
+| `hang_busyloop_sleep`  | `while(true) { sleep(1ms) }`                                          | `WaitingForEvent` (polling, no CPU)     | ≥0.7                |
 | `hang_network_connect` | `connect()` to non-routable IP                                        | `Network`                               | ≥0.85               |
 | `hang_network_recv`    | `recv()` on established socket, no data                               | `Network`                               | ≥0.8                |
 | `hang_pipe_read`       | `read()` on pipe with no writer                                       | `WaitingForEvent`                       | ≥0.8                |

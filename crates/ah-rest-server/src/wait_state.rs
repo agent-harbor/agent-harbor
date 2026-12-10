@@ -1185,6 +1185,7 @@ pub fn copy_into(activity: &mut SessionActivity, record: Option<&SessionWaitStat
         activity.awaiting_input_source = None;
         activity.state = Some(UNKNOWN_STATE.to_string());
         activity.state_source = None;
+        activity.state_reason = None;
         activity.state_since = None;
         activity.state_counts = None;
         activity.state_unobservable = None;
@@ -1200,6 +1201,12 @@ pub fn copy_into(activity: &mut SessionActivity, record: Option<&SessionWaitStat
     } else {
         activity.awaiting_input_source = None;
     }
+    // The wait's reason is its kind, as the projection names it.
+    activity.state_reason = if record.needs_input {
+        record.kind.clone()
+    } else {
+        None
+    };
     if record.state.is_some() {
         activity.state = record.state.clone();
         activity.state_source = record.state_source.clone();

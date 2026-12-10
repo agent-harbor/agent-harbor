@@ -77,6 +77,56 @@ pub(crate) fn started_as_new_build() -> bool {
     }
 }
 
+/// The refusal of [`refuse_a_replica_sharing_its_database`].
+pub(crate) const REPLICA_HAND_OVER_REFUSAL: &str =
+    "a hub replica sharing its database upgrades by rolling restart, not in-place hand-over";
+
+/// FHA-M8: the new build of an in-place hand-over refuses to start as a hub
+/// replica that shares its database with peers (`AH_COORDINATION_MODE` is
+/// `db-claimed`), so the previous build keeps serving
+/// (`specs/Durable-Execution-State-and-HA.md` § FHA-AREQ4,
+/// `specs/Daemon-Hot-Upgrades.md` § "In-place hand-over (macOS)"). A
+/// replica upgrades by rolling restart: its peer keeps the hub available, and
+/// the hand-over would defer this build's migrations, and with them the
+/// start-up reconciliation whose scope is this replica's sessions, past the
+/// point where the recording aggregator needs that scope.
+///
+/// Called before the start's first database open, lease or ownership claim.
+/// The image's start error then runs the previous build in place
+/// ([`fall_back_after_failed_start`]). Every other start is unaffected,
+/// including a fallback or restart image of the same daemon. A value of the
+/// variable that is not a mode is left to the start's own resolution of the
+/// replica identity, which refuses it.
+///
+/// # Errors
+/// This image is the new build of an in-place hand-over of a `db-claimed`
+/// replica.
+pub(crate) fn refuse_a_replica_sharing_its_database() -> anyhow::Result<()> {
+    if !started_as_new_build() {
+        return Ok(());
+    }
+    refuse_in_place_hand_over_in_mode(
+        std::env::var(ah_local_db::coordination_mode::COORDINATION_MODE_ENV)
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// The decision of [`refuse_a_replica_sharing_its_database`] for the new
+/// build of a hand-over, given the value of `AH_COORDINATION_MODE`.
+fn refuse_in_place_hand_over_in_mode(mode: Option<&str>) -> anyhow::Result<()> {
+    let shares_its_database = mode
+        .and_then(|value| value.parse::<ah_local_db::coordination_mode::CoordinationMode>().ok())
+        .is_some_and(|mode| mode.is_multi_replica());
+    if shares_its_database {
+        anyhow::bail!(
+            "{REPLICA_HAND_OVER_REFUSAL} ({}=db-claimed)",
+            ah_local_db::coordination_mode::COORDINATION_MODE_ENV
+        );
+    }
+    Ok(())
+}
+
 /// The new build commits its hand-over (`ah_server::exec_handover::commit`):
 /// from here no fallback runs the previous build.
 pub(crate) fn commit() {
@@ -313,6 +363,17 @@ pub(crate) fn register_listener(role: ListenerRole, listener: &impl std::os::fd:
     }
 }
 
+/// Close the duplicates [`register_listener`] kept, when this daemon stops
+/// without an in-place exec (`ah_server::exec_handover::release_listeners`).
+#[cfg(unix)]
+pub(crate) fn release_listeners() {
+    ah_server::exec_handover::release_listeners();
+}
+
+/// Nothing is kept for an exec off Unix.
+#[cfg(not(unix))]
+pub(crate) fn release_listeners() {}
+
 /// Test hook of the image started as the new build
 /// (`ah_server::exec_handover::test_fault_before_ready`).
 ///
@@ -427,5 +488,26 @@ pub(crate) fn exec_in_place(pid_file: &Path, plan: &ExecPlan) -> anyhow::Error {
     {
         let _ = (pid_file, plan);
         anyhow::anyhow!("the in-place hand-over exists on Unix only")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_db_claimed_replica_refuses_the_in_place_hand_over() {
+        let refused = refuse_in_place_hand_over_in_mode(Some("db-claimed"))
+            .expect_err("a db-claimed replica is not handed over in place");
+        assert!(
+            format!("{refused:#}").contains(REPLICA_HAND_OVER_REFUSAL),
+            "{refused:#}"
+        );
+        for mode in [None, Some(""), Some("single-node"), Some("not-a-mode")] {
+            assert!(
+                refuse_in_place_hand_over_in_mode(mode).is_ok(),
+                "{mode:?} is handed over as before"
+            );
+        }
     }
 }

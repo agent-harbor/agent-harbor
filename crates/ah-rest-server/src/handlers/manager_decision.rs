@@ -429,6 +429,7 @@ async fn checked_delivery(
             )
         }
         InboxItemKind::LoginRequest
+        | InboxItemKind::LoginExpired
         | InboxItemKind::ApprovalRequest
         | InboxItemKind::BudgetApprovalRequired
         | InboxItemKind::AsyncFeedback
@@ -473,13 +474,22 @@ async fn checked_delivery(
         chosen: action.clone(),
         consent: ConsentDecision::Act(action),
     };
+    // A budget pause: refused naming the cap that blocks it, or, when none
+    // does, released first (`specs/Spend-Circuit-Breakers.md` § "Release
+    // when no cap blocks").
+    let status = Box::pin(crate::budget_release::admit_continuation(
+        state,
+        &stored.session,
+    ))
+    .await?
+    .unwrap_or_else(|| stored.session.status.clone());
     crate::session_delivery::deliver_manager_decision(
         state.session_store.clone(),
         state.task_controller.clone(),
         state.db.pool().clone(),
         tenant_ctx.clone(),
         session_id,
-        stored.session.status.clone(),
+        status,
         &decision_point,
         &outcome,
     )

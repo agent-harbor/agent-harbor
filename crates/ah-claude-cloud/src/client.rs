@@ -192,6 +192,21 @@ pub struct GithubConnection {
     pub auth_source: Option<String>,
 }
 
+/// One cloud environment of an account (`GET /v1/environment_providers`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudEnvironment {
+    /// `environment_id` (`env_…`; a self-hosted runner pool has another prefix).
+    pub id: String,
+    /// `name` (`Default`, or what the account named it).
+    pub name: String,
+    /// `kind` (`anthropic_cloud`, `byoc`, `bridge`, …).
+    pub kind: String,
+}
+
+/// The pages [`CloudClient::list_environments`] reads at most (Claude Code
+/// 2.1.322's own limit, 10 pages of 100).
+const ENVIRONMENT_PAGES: usize = 10;
+
 /// The answer of [`CloudClient::repo_access`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RepoAccess {
@@ -562,6 +577,65 @@ impl CloudClient {
         self.post_user_message(id, text).await
     }
 
+    /// The account's cloud environments: `GET /v1/environment_providers?limit=100
+    /// [&after_id=<last_id>]` with `x-organization-uuid`, page by page while
+    /// `has_more` (Claude Code 2.1.322's `fetchEnvironments`, read from the
+    /// binary on 2026-12-10). An entry without an id is skipped.
+    pub async fn list_environments(&self, org: &str) -> Result<Vec<CloudEnvironment>, CloudError> {
+        if !crate::login::is_organization_uuid(org) {
+            return Err(CloudError::Api {
+                status: 0,
+                message: "the organization id is not one plain path segment".to_owned(),
+            });
+        }
+        let mut out = Vec::new();
+        let mut after: Option<String> = None;
+        for _ in 0..ENVIRONMENT_PAGES {
+            let mut url = self.base.clone();
+            url.path_segments_mut()
+                .map_err(|()| CloudError::InvalidBaseUrl {
+                    reason: "the base URL cannot take a path".to_owned(),
+                })?
+                .pop_if_empty()
+                .extend(["v1", "environment_providers"]);
+            url.query_pairs_mut().append_pair("limit", "100");
+            if let Some(after) = &after {
+                url.query_pairs_mut().append_pair("after_id", after);
+            }
+            let (status, body) = self.get_org(url, org).await?;
+            if status != 200 {
+                return Err(CloudError::Api {
+                    status,
+                    message: self.server_message(&body),
+                });
+            }
+            let value = parse_json(&body)?;
+            let Some(Value::Array(items)) = value.get("environments") else {
+                return Err(CloudError::Api {
+                    status,
+                    message: "the environments answer has no environments array".to_owned(),
+                });
+            };
+            let text = |item: &Value, key: &str| {
+                item.get(key).and_then(Value::as_str).unwrap_or_default().to_owned()
+            };
+            out.extend(items.iter().filter_map(|item| {
+                let id = text(item, "environment_id");
+                (!id.is_empty()).then(|| CloudEnvironment {
+                    id,
+                    name: text(item, "name"),
+                    kind: text(item, "kind"),
+                })
+            }));
+            let more = value.get("has_more").and_then(Value::as_bool) == Some(true);
+            after = value.get("last_id").and_then(Value::as_str).map(str::to_owned);
+            if !more || after.is_none() {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
     /// `GET /api/oauth/organizations/<org>/sync/github/auth`: whether the
     /// claude.ai account's GitHub connection is made (spec § `ah cloud
     /// preflight`, the `github` check; read from the 2.1.322 binary's
@@ -631,6 +705,143 @@ impl CloudClient {
                 message: self.server_message(&body),
             },
         })
+    }
+
+    /// `GET /api/oauth/usage[?<query>]` with `anthropic-beta:
+    /// oauth-2025-04-20` (spec § Design: banked resets; CLD-M10): the
+    /// account's usage body, whose `cedar_ember` member holds its grants.
+    /// Answers the body of a 200; a login without `user:profile` is refused
+    /// before any request, as Claude Code refuses it (`no_profile_scope`).
+    pub async fn oauth_usage(
+        &self,
+        read: crate::resets::UsageRead,
+        scopes: &[String],
+    ) -> Result<String, CloudError> {
+        if !scopes.iter().any(|scope| scope == crate::resets::PROFILE_SCOPE) {
+            return Err(CloudError::Api {
+                status: 0,
+                message: "no_profile_scope: the login lacks user:profile".to_owned(),
+            });
+        }
+        self.token.check_not_expired(now_ms())?;
+        let mut url = self.base.clone();
+        url.path_segments_mut()
+            .map_err(|()| CloudError::InvalidBaseUrl {
+                reason: "the base URL cannot take a path".to_owned(),
+            })?
+            .pop_if_empty()
+            .extend(["api", "oauth", "usage"]);
+        url.set_query(read.query());
+        let response = self
+            .http
+            .get(url)
+            .timeout(READ_TIMEOUT)
+            .bearer_auth(self.token.token.expose_secret())
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("anthropic-beta", crate::resets::OAUTH_BETA)
+            .send()
+            .await
+            .map_err(transport)?;
+        let status = response.status();
+        let text = response.text().await.map_err(transport)?;
+        if status.is_success() {
+            return Ok(text);
+        }
+        Err(self.status_error(status, &text, Call::List))
+    }
+
+    /// `POST /api/organizations/<org>/reset_rate_limits` (spec § Design:
+    /// banked resets; CLD-M11): one send of a claim. Never retried here and
+    /// never called except by the claim state machine, which persisted the
+    /// request id first. A transport failure, a timeout, a 408, 429 or 5xx,
+    /// or a 2xx that does not read is [`ClaimSend::Unknown`]: the reset may
+    /// have been spent.
+    ///
+    /// [`ClaimSend::Unknown`]: crate::resets::ClaimSend::Unknown
+    pub async fn reset_rate_limits(
+        &self,
+        request: &crate::resets::ResetClaimRequest,
+    ) -> crate::resets::ClaimSend {
+        use crate::resets::{ClaimAnswer, ClaimSend};
+        if let Err(error) = self.token.check_not_expired(now_ms()) {
+            // Not sent: nothing can have been spent.
+            return ClaimSend::Refused {
+                status: 0,
+                message: error.to_string(),
+            };
+        }
+        let mut url = self.base.clone();
+        match url.path_segments_mut() {
+            Ok(mut segments) => {
+                segments.pop_if_empty().extend([
+                    "api",
+                    "organizations",
+                    request.organization_uuid(),
+                    "reset_rate_limits",
+                ]);
+            }
+            Err(()) => {
+                return ClaimSend::Refused {
+                    status: 0,
+                    message: "the base URL cannot take a path".to_owned(),
+                };
+            }
+        }
+        let sent = self
+            .http
+            .post(url)
+            .timeout(Duration::from_millis(crate::resets::CLAIM_TIMEOUT_MS))
+            .bearer_auth(self.token.token.expose_secret())
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("anthropic-beta", crate::resets::OAUTH_BETA)
+            .body(request.body().to_string())
+            .send()
+            .await;
+        let response = match sent {
+            Ok(response) => response,
+            Err(error) => {
+                return ClaimSend::Unknown {
+                    detail: self.scrub(&transport(error).to_string()),
+                };
+            }
+        };
+        let status = response.status().as_u16();
+        let text = match response.text().await {
+            Ok(text) => text,
+            Err(error) => {
+                return ClaimSend::Unknown {
+                    detail: self.scrub(&format!(
+                        "HTTP {status}, the answer was lost: {}",
+                        transport(error)
+                    )),
+                };
+            }
+        };
+        match status {
+            200..=299 => match ClaimAnswer::parse(&text) {
+                Some(answer) => ClaimSend::Answered(answer),
+                None => ClaimSend::Unknown {
+                    detail: format!("HTTP {status}, an answer that does not read"),
+                },
+            },
+            408 | 429 | 500..=599 => ClaimSend::Unknown {
+                detail: format!("HTTP {status}: {}", self.server_message(&text)),
+            },
+            _ => ClaimSend::Refused {
+                status,
+                message: self.server_message(&text),
+            },
+        }
+    }
+
+    /// `text` with the token cut out.
+    fn scrub(&self, text: &str) -> String {
+        let secret = self.token.token.expose_secret();
+        if secret.is_empty() {
+            text.to_owned()
+        } else {
+            text.replace(secret, "[redacted]")
+        }
     }
 
     /// `<base>/api/oauth/organizations/<org>/<segment>…`.

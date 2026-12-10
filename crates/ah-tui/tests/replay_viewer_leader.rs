@@ -91,7 +91,9 @@ impl Drop for TestLog {
 /// The frame's height: the recording's 24 rows and the status row.
 const HEIGHT: u16 = 25;
 
-const CAPTION: &str = "Ctrl+6 then key";
+/// The leader caption: the `{leader}` widget and the default template's text
+/// after it (SVSB-AREQ20).
+const CAPTION: &str = "Ctrl+6 then";
 const ROW_FOLLOWERS: &str = "c Context   $ Cost   Esc Cancel";
 
 /// A replay viewer over a recording of 200 lines of output (more than the
@@ -430,12 +432,12 @@ async fn the_caption_names_the_leader_and_a_click_enters_leader_mode() {
     let mut log = TestLog::new("the_caption_names_the_leader_and_a_click_enters_leader_mode");
     let mut fx = Fixture::new(2).await;
     let row = fx.status_row(120);
-    assert!(row.starts_with(&format!("  {CAPTION}  ")), "{row:?}");
+    assert!(row.starts_with(&format!("  {CAPTION} ")), "{row:?}");
     // The narrow forms, as the row narrows.
     let mut forms = Vec::new();
     for width in (10..=120).rev() {
         let row = fx.status_row(width);
-        let form = ["Ctrl+6 then key", "Ctrl+6 \u{2026}"]
+        let form = [CAPTION, "Ctrl+6 \u{2026}"]
             .into_iter()
             .find(|form| row.trim_start().starts_with(form));
         if let Some(form) = form {
@@ -445,13 +447,10 @@ async fn the_caption_names_the_leader_and_a_click_enters_leader_mode() {
             }
         }
     }
-    assert_eq!(forms, ["Ctrl+6 then key", "Ctrl+6 \u{2026}"]);
+    assert_eq!(forms, [CAPTION, "Ctrl+6 \u{2026}"]);
     fx.viewer.set_leader_form(LeaderForm::Shifted);
     let shifted = fx.status_row(120);
-    assert!(
-        shifted.starts_with("  Ctrl+Shift+6 then key  "),
-        "{shifted:?}"
-    );
+    assert!(shifted.starts_with("  Ctrl+Shift+6 then "), "{shifted:?}");
     fx.viewer.set_leader_form(LeaderForm::Plain);
 
     // A click on the caption enters leader mode.
@@ -688,7 +687,7 @@ async fn the_tools_chips_carry_no_keys_and_a_click_opens_the_tool() {
     log.line(format!("terminal and editor: {row:?}"));
     assert!(
         row.starts_with(&format!(
-            "  {CAPTION}  ? All shortcuts \u{2022} Shell  Editor "
+            "  {CAPTION} ? All shortcuts \u{2022} Shell  Editor "
         )),
         "the chips, keyless, after the caption and All shortcuts (SVSB-AREQ14): {row:?}"
     );

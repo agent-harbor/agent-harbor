@@ -13,7 +13,9 @@
  *   its reason or situation, and announced once through an assertive live
  *   region (https://www.w3.org/TR/wai-aria-1.2/#alertdialog).
  * - Focus: a new ring moves the focus to Answer (Accept) only when no text
- *   field has it, so the ring never takes keystrokes.
+ *   field has it, so the ring never takes keystrokes. A key press that began
+ *   before the focus moved, or within 500 ms of the move, does not activate
+ *   Answer (WCALL-AREQ10; `lib/voice/calls/keys.ts`).
  * - `⌥⇧A` answers and `⌥⇧D` declines (Alt on Linux and Windows), matched by
  *   `KeyboardEvent.code` and acting only while a ring shows; otherwise the
  *   keys reach the page (on macOS, Option+Shift types "Å" and "Î").
@@ -31,7 +33,9 @@ import { motionEnabled } from '@agent-harbor/webui-shared/lib/motion';
 
 import type { LaterChoice, RingsVM, ShownRing } from '~/lib/voice/calls/rings';
 import { stillRinging } from '~/lib/voice/calls/rings';
+import { createKeyPressGuard } from '~/lib/voice/calls/keys';
 import { IncomingCall } from './IncomingCall';
+import { LargeRingBanner } from './large-screen/LargeRingBanner';
 
 export const LATER_CHOICES: { choice: LaterChoice; label: string }[] = [
   { choice: '15m', label: 'In 15 minutes' },
@@ -47,6 +51,15 @@ export interface RingToastProps {
   microphoneHelpUrl?: string | undefined;
   /** The document whose title alternates; tests pass their own. */
   document?: Document | undefined;
+  /** The clock of the key-press guard, in milliseconds; tests pass their own. */
+  now?: (() => number) | undefined;
+  /**
+   * Large-screen mode (WCALL-AREQ9): a ring is a banner across the top, never a
+   * toast, and never moves the focus.
+   */
+  largeScreen?: (() => boolean) | undefined;
+  /** In large-screen mode, the call is on the screen and shows the ring in its own flow. */
+  inCall?: (() => boolean) | undefined;
 }
 
 /** A field that takes typing: the ring never takes the focus from one. */
@@ -105,6 +118,12 @@ export function RingToast(props: RingToastProps) {
   const answerButtons = new Map<string, HTMLElement>();
   const announced = new Set<string>();
   const [announcement, setAnnouncement] = createSignal('');
+  // Keeps a key that was down as the ring took the focus from answering.
+  const guard = createKeyPressGuard(props.now ?? (() => performance.now()));
+  const answerFromHere = (id: string) => {
+    if (guard.blocksActivation()) return;
+    void props.vm.answer(id);
+  };
 
   // A new ring is announced once, and takes the focus only from no text field.
   createEffect(() => {
@@ -116,11 +135,15 @@ export function RingToast(props: RingToastProps) {
         `${item.ring.kind === 'urgent_call' ? 'Urgent call' : 'Call request'}: ${item.ring.title}`,
       );
       queueMicrotask(() => {
-        if (!isTextField(doc().activeElement)) {
-          answerButtons
+        // In large-screen mode a ring never moves the focus (WCALL-AREQ9).
+        if (!props.largeScreen?.() && !isTextField(doc().activeElement)) {
+          const answer = answerButtons
             .get(id)
-            ?.querySelector<HTMLButtonElement>('button:not([disabled])')
-            ?.focus();
+            ?.querySelector<HTMLButtonElement>('button:not([disabled])');
+          if (answer) {
+            answer.focus();
+            guard.focusMoved();
+          }
         }
       });
     }
@@ -129,6 +152,7 @@ export function RingToast(props: RingToastProps) {
   // The shortcuts act only while a ring shows; otherwise the keys reach the page.
   onMount(() => {
     const onKey = (event: KeyboardEvent) => {
+      guard.keyDown(event.code, event.repeat);
       const shortcut = ringShortcut(event);
       const first = ringingItems()[0];
       if (!shortcut || !first) return;
@@ -137,8 +161,17 @@ export function RingToast(props: RingToastProps) {
       if (shortcut === 'answer') void props.vm.answer(first.ring.ringId);
       else void props.vm.decline(first.ring.ringId);
     };
+    // Space activates a button on its release: an early press's release must
+    // not reach Answer either.
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (guard.keyUp(event.code)) event.preventDefault();
+    };
     doc().defaultView?.addEventListener('keydown', onKey, { capture: true });
-    onCleanup(() => doc().defaultView?.removeEventListener('keydown', onKey, { capture: true }));
+    doc().defaultView?.addEventListener('keyup', onKeyUp, { capture: true });
+    onCleanup(() => {
+      doc().defaultView?.removeEventListener('keydown', onKey, { capture: true });
+      doc().defaultView?.removeEventListener('keyup', onKeyUp, { capture: true });
+    });
   });
 
   // The tab title (WCALL-AREQ1, and ux-home's motion rule).
@@ -171,7 +204,7 @@ export function RingToast(props: RingToastProps) {
       <div class="sr-only" aria-live="assertive" data-testid="call-ring-announcement">
         {announcement()}
       </div>
-      <Show when={props.vm.shown().length > 0}>
+      <Show when={props.vm.shown().length > 0 && !props.largeScreen?.()}>
         <div
           class="pointer-events-none fixed right-4 z-50 flex w-[360px] max-w-[calc(100vw-2rem)] flex-col gap-2"
           style={{ top: 'calc(max(var(--window-titlebar-height, 0px), 2.75rem) + 0.5rem)' }}
@@ -222,7 +255,7 @@ export function RingToast(props: RingToastProps) {
                           microphoneHelpUrl={props.microphoneHelpUrl}
                           laterChoices={LATER_CHOICES}
                           onLaterChoice={choice => void props.vm.later(id, choice)}
-                          answer={() => void props.vm.answer(id)}
+                          answer={() => answerFromHere(id)}
                           decline={() => void props.vm.decline(id)}
                           later={() => void props.vm.later(id, '15m')}
                           textMe={() => void props.vm.textMe(id)}
@@ -235,6 +268,25 @@ export function RingToast(props: RingToastProps) {
                 </Show>
               );
             }}
+          </For>
+        </div>
+      </Show>
+      <Show when={props.largeScreen?.() && !props.inCall?.() && ringingItems().length > 0}>
+        <div
+          class="fixed inset-x-[5vw] top-[5vh] z-[70] flex flex-col gap-[1vw]"
+          data-display="large"
+          data-testid="large-ring-banners"
+        >
+          <For each={ringingItems()}>
+            {item => (
+              <LargeRingBanner
+                kind={item.ring.kind === 'urgent_call' ? 'urgent' : 'call_request'}
+                title={item.ring.title}
+                whyNow={item.ring.whyNow}
+                answer={() => answerFromHere(item.ring.ringId)}
+                decline={() => void props.vm.decline(item.ring.ringId)}
+              />
+            )}
           </For>
         </div>
       </Show>

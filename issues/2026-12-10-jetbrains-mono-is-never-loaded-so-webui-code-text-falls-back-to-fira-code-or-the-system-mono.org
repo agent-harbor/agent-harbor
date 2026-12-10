@@ -1,0 +1,53 @@
+#+TITLE: JetBrains Mono is never loaded by the WebUI, so every font-mono text falls back to Fira Code or the system monospace
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/app.css= (=--font-jetbrains-mono=, =@font-face=), =webui/app/public/fonts/=
+  :spec: =specs/Design-System/Design-System.md= (no id), § Typography → Font Families
+  :severity: medium -- the documented code face is shown only on machines that happen to have it installed; ~346 font-mono uses (code, card metadata, kbd) render in a different face elsewhere, and screenshots differ between machines
+  :END:
+
+* Observed
+
+  The token names the face, but nothing ships or loads it:
+
+  webui/app/src/app.css:1750@0abed1535a (=@theme=, =--font-jetbrains-mono=):
+  =--font-jetbrains-mono: 'JetBrains Mono', 'Fira Code', ui-monospace, monospace;=
+  webui/app/src/app.css:2282-2284@0abed1535a: =.font-mono { font-family: var(--font-jetbrains-mono); }=
+
+  The only =@font-face= is Manrope (webui/app/src/app.css:33-41@0abed1535a), whose own comment
+  says: "Without this rule nothing loaded it and the WebUI fell back to the platform's sans."
+  webui/app/public/fonts/ holds only =Manrope-VariableFont_wght.ttf=. Remote font providers are
+  forbidden (webui/app/src/__tests__/app-css-security.test.ts:11-14@0abed1535a), so JetBrains
+  Mono is used only if installed locally on the viewer's machine. The same applies to
+  =--font-headline: 'Space Grotesk'= (app.css:1749), which is also not bundled (that font's
+  presence in the spec is already raised in specs/Design-System/WebUI/spec-audit.md:726-729).
+
+* Expected
+
+  specs/Design-System/Design-System.md:209@0abed1535a (§ Typography → Font Families):
+  "- **Code/Monospace**: JetBrains Mono (400-700), fallback: Fira Code, ui-monospace"
+
+  Proposed: bundle JetBrains Mono (OFL; variable or 400/500/600/700) in webui/app/public/fonts
+  with an =@font-face= like Manrope's, or amend the spec to say the mono face is the system's.
+
+* Evidence
+
+  =ls webui/app/public/fonts= → Manrope only; =grep -n '@font-face' webui/app/src/app.css= → one
+  rule (Manrope); =grep -rln 'JetBrains' webui/app/src webui/shared/src= → only app.css and
+  comments. Inferred from code reading.
+
+* Reproduction / test idea
+
+  Vitest next to app-css-security.test.ts: for each family named first in a =--font-*= token
+  of =@theme= (Manrope, JetBrains Mono), assert an =@font-face= with that =font-family= exists
+  and its =src= file exists under public/fonts. Or in Storybook: =document.fonts.check('13px "JetBrains Mono"')=
+  after =document.fonts.ready= on a machine without the font installed.
+
+* Related
+
+  specs/Design-System/WebUI/spec-audit.md § Typography (Space Grotesk headline font);
+  WebUI-Design-Brief.md:349 (identifiers in JetBrains Mono).

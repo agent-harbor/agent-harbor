@@ -19,14 +19,20 @@ pub mod recorded_execution;
 pub mod recovery_decision;
 pub mod recovery_instruction_text;
 pub mod recovery_registry_report;
+#[cfg(target_os = "linux")]
+pub mod replacement_stop;
 pub mod requirements;
 #[cfg(target_os = "linux")]
 pub mod runner_adoption;
 pub mod runner_reports;
 pub mod runner_settings;
+#[cfg(target_os = "linux")]
+pub mod runner_stop;
 pub mod runtime;
 #[cfg(target_os = "linux")]
 pub mod session_oom;
+#[cfg(target_os = "linux")]
+pub mod session_pause;
 
 pub use canonical_launch::{
     CanonicalLaunchIntent, CanonicalLaunchPolicyInputs, WORKSPACE_BINDING_SETTING, WORKSPACE_BOUND,
@@ -58,8 +64,9 @@ pub use oom_evidence::{
     read_memory_events,
 };
 pub use production_inventory::{
-    PRODUCTION_LAUNCH_INVENTORY, ProductionLaunchClassification, ProductionLaunchInventoryEntry,
-    ProductionLaunchSurface, validate_production_launch_inventory,
+    COORDINATOR_ROUTES, PRODUCTION_LAUNCH_INVENTORY, ProductionLaunchClassification,
+    ProductionLaunchInventoryEntry, ProductionLaunchSurface, production_launch_entry, route_hops,
+    route_reaches_coordinator, validate_production_launch_inventory,
 };
 #[cfg(target_os = "linux")]
 pub use production_launch::local_process_identity;

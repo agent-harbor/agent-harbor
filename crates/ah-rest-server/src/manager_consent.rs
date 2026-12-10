@@ -107,6 +107,42 @@ pub fn consent_permits(block: Option<&ManagerRequest>, act: ActKind) -> bool {
     }
 }
 
+/// The act a Manager takes on a waiting inbox item of `kind`, whose consent
+/// its claim needs (`specs/REST-Service/API.md` § Claim an inbox item, "A
+/// Manager session's own claim"): a question is [`ActKind::AnswerQuestion`]
+/// and a permission gate [`ActKind::DecidePermission`], told apart as the
+/// evaluation scheduler tells them apart
+/// ([`crate::evaluation_scheduler::question_gate_of`]: a pending question no
+/// question text explains may be a gate). An ended turn is a prompt
+/// ([`ActKind::Prompt`]), which the scheduler also lets any consented session
+/// take. `None` for the kinds the scheduler never hands a Manager (a login,
+/// an approval, a budget, async feedback, a sudo or egress gate, an AREQ, an
+/// interactive command, a call's verdict, an unreviewed note): those are a
+/// person's to decide, and no consent covers them.
+pub fn act_for_item(kind: ah_inbox::InboxItemKind, has_question: bool) -> Option<ActKind> {
+    use ah_inbox::InboxItemKind;
+    use ah_manager_agent::decision::QuestionGate;
+    match kind {
+        InboxItemKind::BlockedQuestion | InboxItemKind::PermissionGate => {
+            match crate::evaluation_scheduler::question_gate_of(kind, has_question) {
+                QuestionGate::Question => Some(ActKind::AnswerQuestion),
+                QuestionGate::Permission => Some(ActKind::DecidePermission),
+            }
+        }
+        InboxItemKind::EndedTurn => Some(ActKind::Prompt),
+        InboxItemKind::LoginRequest
+        | InboxItemKind::LoginExpired
+        | InboxItemKind::ApprovalRequest
+        | InboxItemKind::BudgetApprovalRequired
+        | InboxItemKind::AsyncFeedback
+        | InboxItemKind::SecurityApproval
+        | InboxItemKind::AreqApproval
+        | InboxItemKind::InteractiveCommand
+        | InboxItemKind::CallVerdict
+        | InboxItemKind::UnreviewedNote => None,
+    }
+}
+
 /// Enforce the consent of `target_session_id` against a Manager caller doing
 /// `act` as `tenant`. `Ok` for a caller that is not a Manager (no claim):
 /// that is the installer's own act. See the module documentation for the
@@ -635,6 +671,12 @@ const fn allow(method: &'static str, pattern: &'static str, why: &'static str) -
 ///   raised as its own session ([`manager_feedback_session`]); answering one
 ///   stays the consent-guarded `respond` below.
 ///
+/// - `POST` and `DELETE /inbox/items/:item_id/claim` are the Manager session's
+///   own claim (approved 2026-12-06 by operator, relayed by fm-mgr): under its
+///   session id only, and a claim only on an item whose session consented to
+///   the item's act. `POST /sessions/:id/manager-decision` stays off the list:
+///   a Manager session answers through the guarded routes above.
+///
 /// FM23 step 3a's `ah inbox answer` and `ah inbox approve` (B32) add no entry:
 /// they post to `/sessions/:id/feedback/:request/respond` and
 /// `/sessions/:id/permissions/:req_id` below, which are guarded. The routes that
@@ -783,6 +825,23 @@ pub const MANAGER_TOKEN_ALLOWLIST: &[ManagerAllowed] = &[
         "POST",
         "/sessions/:id/domain-approvals/:rid/decision",
         "guarded: ActKind::DecidePermission",
+    ),
+    // The Manager session's own claim (approved 2026-12-06 by operator, relayed
+    // by fm-mgr; `specs/REST-Service/API.md` § Claim an inbox item, "A Manager
+    // session's own claim"): the handler records it under the token's Manager
+    // session id, refuses any other claimant, and a claim needs the item
+    // session's consent to the item's act ([`act_for_item`]); a release needs
+    // none.
+    allow(
+        "POST",
+        "/inbox/items/:item_id/claim",
+        "the Manager session's own claim, under its session id; guarded: the item's act \
+         (act_for_item)",
+    ),
+    allow(
+        "DELETE",
+        "/inbox/items/:item_id/claim",
+        "release the Manager session's own claim, under its session id; no consent",
     ),
     // Briefing, NOT consent-guarded (approved 2026-11-28 by operator, relayed
     // by fm-mgr): `ah agent command message`, to any session of the tenant.
@@ -988,6 +1047,8 @@ pub mod guarded {
         response::Response,
     };
     use serde_json::Value;
+    use std::future::Future;
+    use std::pin::Pin;
 
     use super::{ActKind, ManagerCaller, enforce_manager_consent, manager_feedback_session};
     use crate::ServerResult;
@@ -1019,12 +1080,19 @@ pub mod guarded {
     /// them and cancels their evaluations here, so nothing a Manager decides
     /// afterwards is delivered. It is never refused for a claim. A send that
     /// fails gives the items back (the cancelled evaluations are retried).
+    ///
+    /// `send` arrives boxed, and every guarded route boxes the handler it
+    /// wraps: inlined, that handler's state machine was held in the guarded
+    /// route's future and in this one, and their unoptimized poll frames,
+    /// stacked on the route's middleware, overflowed a 2 MiB worker stack in a
+    /// debug build (`issues/2026-12-08-the-inbox-answer-and-approve-consent-test-overflows-a-tokio-worker-stack.org`).
+    /// Boxed, each layer holds a pointer.
     async fn sent<T>(
         state: &AppState,
         headers: &HeaderMap,
         manager: Option<&ManagerCaller>,
         session_id: &str,
-        send: impl std::future::Future<Output = ServerResult<T>>,
+        send: Pin<Box<impl Future<Output = ServerResult<T>>>>,
     ) -> ServerResult<T> {
         let users = users(headers, manager);
         if users {
@@ -1038,10 +1106,14 @@ pub mod guarded {
     }
 
     /// `POST /api/v1/sessions/{id}/prompt`: [`ActKind::Prompt`].
+    // Each argument is an axum extractor the route needs; the session
+    // principal is the eighth (ANC-AREQ7, a session as the sender).
+    #[allow(clippy::too_many_arguments)]
     pub async fn prompt_session(
         Extension(tenant_ctx): Extension<TenantContext>,
         Extension(principal): Extension<RequestPrincipal>,
         manager: Option<Extension<ManagerCaller>>,
+        data_principal: Option<Extension<crate::data_auth::DataPrincipal>>,
         State(state): State<AppState>,
         Path(session_id): Path<String>,
         headers: HeaderMap,
@@ -1049,13 +1121,14 @@ pub mod guarded {
     ) -> ServerResult<Response> {
         let caller = manager.as_ref().map(|Extension(caller)| caller);
         enforce_manager_consent(&state, &tenant_ctx, caller, &session_id, ActKind::Prompt).await?;
-        let send = sessions::prompt_session(
+        let send = Box::pin(sessions::prompt_session(
             Extension(tenant_ctx),
             Extension(principal),
+            data_principal,
             State(state.clone()),
             Path(session_id.clone()),
             Json(payload),
-        );
+        ));
         sent(&state, &headers, caller, &session_id, send).await
     }
 
@@ -1071,13 +1144,13 @@ pub mod guarded {
     ) -> ServerResult<Json<running_agent::RunningAgentInputResponse>> {
         let caller = manager.as_ref().map(|Extension(caller)| caller);
         enforce_manager_consent(&state, &tenant_ctx, caller, &session_id, ActKind::Prompt).await?;
-        let send = running_agent::post_input(
+        let send = Box::pin(running_agent::post_input(
             Extension(tenant_ctx),
             Extension(principal),
             State(state.clone()),
             Path(session_id.clone()),
             Json(payload),
-        );
+        ));
         sent(&state, &headers, caller, &session_id, send).await
     }
 
@@ -1097,7 +1170,12 @@ pub mod guarded {
             ActKind::Prompt,
         )
         .await?;
-        running_agent::post_interrupt(Extension(tenant_ctx), State(state), Path(session_id)).await
+        Box::pin(running_agent::post_interrupt(
+            Extension(tenant_ctx),
+            State(state),
+            Path(session_id),
+        ))
+        .await
     }
 
     /// `POST /api/v1/sessions/{id}/permissions/{req_id}`:
@@ -1122,14 +1200,14 @@ pub mod guarded {
             ActKind::DecidePermission,
         )
         .await?;
-        let send = running_agent::post_respond_permission(
+        let send = Box::pin(running_agent::post_respond_permission(
             Extension(tenant_ctx),
             Extension(principal),
             Extension(authenticated),
             State(state.clone()),
             Path((session_id.clone(), req_id)),
             Json(payload),
-        );
+        ));
         sent(&state, &headers, caller, &session_id, send).await
     }
 
@@ -1153,12 +1231,12 @@ pub mod guarded {
             ActKind::DecidePermission,
         )
         .await?;
-        let send = crate::handlers::sudo_approvals::resolve_sudo_approval(
+        let send = Box::pin(crate::handlers::sudo_approvals::resolve_sudo_approval(
             Extension(tenant_ctx),
             State(state.clone()),
             Path((session_id.clone(), request_id)),
             Json(body),
-        );
+        ));
         sent(&state, &headers, caller, &session_id, send).await
     }
 
@@ -1181,12 +1259,12 @@ pub mod guarded {
             ActKind::DecidePermission,
         )
         .await?;
-        let send = crate::handlers::domain_approvals::resolve_domain_approval(
+        let send = Box::pin(crate::handlers::domain_approvals::resolve_domain_approval(
             Extension(tenant_ctx),
             State(state.clone()),
             Path((session_id.clone(), request_id)),
             Json(body),
-        );
+        ));
         sent(&state, &headers, caller, &session_id, send).await
     }
 
@@ -1217,14 +1295,14 @@ pub mod guarded {
             ActKind::AnswerQuestion
         };
         enforce_manager_consent(&state, &tenant_ctx, caller, &session_id, act).await?;
-        let send = session_question_answer::respond_to_session_question(
+        let send = Box::pin(session_question_answer::respond_to_session_question(
             Extension(tenant_ctx),
             Extension(principal),
             Extension(authenticated),
             State(state.clone()),
             Path((session_id.clone(), request_id)),
             Json(request),
-        );
+        ));
         sent(&state, &headers, caller, &session_id, send).await
     }
 
@@ -1278,14 +1356,14 @@ pub mod guarded {
                 }
             }
         }
-        let send = feedback::respond_to_feedback(
+        let send = Box::pin(feedback::respond_to_feedback(
             Extension(tenant_ctx),
             Extension(principal),
             Extension(authenticated),
             State(state.clone()),
             Path((task_id, feedback_id)),
             Json(request),
-        );
+        ));
         // A request that names a session is an answer to it: the user's
         // wins over a Manager composing one.
         match session_id {
@@ -1310,12 +1388,12 @@ pub mod guarded {
         {
             request.session_id = Some(session);
         }
-        feedback::create_feedback_for_task(
+        Box::pin(feedback::create_feedback_for_task(
             Extension(tenant_ctx),
             State(state),
             Path(task_id),
             Json(request),
-        )
+        ))
         .await
     }
 

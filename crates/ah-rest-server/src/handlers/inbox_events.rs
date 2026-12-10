@@ -109,7 +109,12 @@ pub async fn stream_inbox_events(
             .session_store
             .session_lifecycle()
             .map(|journal| journal.subscribe(Some(&journal.cursor(journal.head()))).live),
-        changed: state.inbox.change_signal(),
+        changed: {
+            // A call's verdict kept or answered changes the caller's
+            // `call_verdict` items: the voice engine wakes this signal too.
+            state.voice_rings.engine.attach_change_signal(state.inbox.change_signal());
+            state.inbox.change_signal()
+        },
         org_id: tenant_ctx.org_id().as_ref().to_string(),
         team: team_ctx.team().map(|team| team.as_str().to_string()),
         allow_unscoped: matches!(state.config.deployment_mode, DeploymentMode::SingleUser),

@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :last_updated: 2026-12-01
-  :current_milestone: live checks (all five code milestones are merged)
+  :last_updated: 2026-12-10
+  :current_milestone: CLD-M6 (live full login) on the critical path to the first real batch; CLD-M8, CLD-M10/M11 and CLD-M13 in parallel
   :manager: @cloud-mgr
-  :next_steps: CLD-M1..M5 are built, tested and merged into =agents= (PRs 708, 711, 712, 713, 714). Open: the live checks on an operator-cleared account (CLD-M1's refresh-token route and live login, CLD-M2's five, CLD-M3's canary push and delete in =cloud.preflight.canary-repository=, a real =claude --cloud= launch and the two GitHub calls, CLD-M4's approval answer, archive and limit follow-up, CLD-M5's multi-attach measurement), and wiring =AccountLogins= to CLD-M1's vault login. They wait for the operator's canary repository and a cleared account.
+  :next_steps: The operator cleared the accounts and the canary exists (2026-12-10): agent-harbor/ah-cloud-canary. Live onboarding of the 28 accounts runs on m1-mini (cloud-accounts@cloud-mgr, ~/ah/cloud-ops). CLD-M6 makes the full-login mint work live and moves the canary's branch deletion to the launch host; CLD-M8 reads sign-in mail from Apple Mail; CLD-M10/M11 read and claim banked resets and drain several accounts at once; CLD-M13/M14 wrap cloud and web sessions as ACP agents. CLD-M7, CLD-M9 and CLD-M12 follow. The earlier live checks of CLD-M1..M5 now run on the cleared accounts.
   :executive_summary: Agent Harbor runs, watches and lands batches of Claude Code cloud sessions on any account without the operator: a session registry with fixed states, a preflight per account, vault-held full logins, a launcher with a depletion policy, and landing from a fleet host.
   :END:
 
@@ -25,7 +25,17 @@
    | CLD-M3 preflight + launcher + depletion | nixos-ci-bare-001:cld-launch@cloud-mgr (done, PR 714) | ~/ah/fixes/cld-launch (removed) | M1 (through a login trait), M2 |
    | CLD-M4 events + waiting states | nixos-ci-bare-002:cld-events@cloud-mgr (done, PR 711) | ~/ah/fixes/cld-events | M2 |
    | CLD-M5 land + multi-repo | nixos-ci-bare-002:cld-land@cloud-mgr (done, PR 712) | ~/ah/fixes/cld-land | M2 |
-   | live checks (all five) | to launch when the operator names the canary repository and clears an account | a fleet host with the account's vault login | M1..M5 |
+   | live checks (all five) | m1-mini:cloud-accounts@cloud-mgr (the operator cleared the accounts and the canary exists, 2026-12-10) | m1-mini, which holds the browser profiles and the full logins | M1..M5, M6 |
+   | CLD-M6 live full login, canary deletion, held logins | m3:cld-live-login@cloud-mgr | ~/ah/cld-live-login | M1, M3 |
+   | CLD-M7 inventory | unassigned (after M6) | | M6 |
+   | CLD-M8 Apple Mail re-login | m3:cld-mail-login@cloud-mgr | ~/ah/cld-mail-login | M1 |
+   | CLD-M9 GitHub connection as zah | unassigned (after the preflight shows which accounts lack it) | | M6 |
+   | CLD-M10/M11 banked resets, claims, parallel draining | nixos-ci-bare-001:cld-resets@cloud-mgr | ~/ah/fixes/cld-resets | M3, M6 |
+   | CLD-M12 queue, supervisor, all-account watch | unassigned (after M6, M10/M11) | | M6, M10, M11 |
+   | CLD-M13/M14 cloud and web sessions as ACP agents | nixos-ci-bare-002:cld-acp@cloud-mgr | ~/ah/fixes/cld-acp | M2, M3 |
+   | live onboarding of the 28 accounts (operational) | m1-mini:cloud-accounts@cloud-mgr | ~/ah/cloud-ops (m1-mini) | none |
+   | CLD-M15 launching through the operator's browser | unassigned (cloud-drain@cloud-mgr runs the scripted version on m1-mini) | | M2 |
+   | CLD-M16 autonomous answers for waiting sessions | unassigned (arch:cloud-answer@cloud-mgr runs the procedure for the 2026-12-10 campaign) | | M12, M13 |
 
 * Milestones
 
@@ -243,3 +253,336 @@
     - test_name: patch_bundle_format_and_launch_plan
       description: ah-claude-cloud bundle, repo_url and multi_repo unit tests: format-patch mbox parsing with and without base-commit, bundle names with variants, URL identity across spellings, user information removed, only repository URLs fetchable, the PrimaryOnly plan and its refusals
       status: passing
+
+** CLD-M6: Live full login, canary deletion, held logins wired
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CLD-M1, CLD-M3
+   :complexity: medium
+   :END:
+
+   Serves CLD-AREQ5, CLD-AREQ6 and CLD-AREQ14 (the `<label>-cloud` full-login label). Executor: =nixos-ci-bare-003:cld-live-login@cloud-mgr=, workspace =~/ah/fixes/cld-live-login= (moved from m3 on 2026-12-10; m3 builds the macOS binary). Live steps run on m1-mini by =cloud-accounts@cloud-mgr=.
+
+   Notes (2026-12-10): landed on agents in three rounds: 7c692055a888 (the mint's consent origins, reauth-required, the early setup-token refusal, the host-side canary delete, held logins for preflight/launch/watch, the person's consent), 0abed1535a29 (also: the person's sign-in in the same window, cloud.launch.environment seeded as remote.defaultEnvironmentId, onboarding seeded and onboarding_required, capacity_refused at org_container_limit for launch and send, no five_hour window = no 5-hour cap, a repository preflighted on its first launch, --batch-size 1, 512 repositories, floor 0 documented). Design: Claude-Code-Web.md § "Design: live full login, canary and held logins (CLD-M6)". The macOS binary of 0abed1535a29 is on m1-mini at =~/ah/cloud-ops/bin/ah= (sha256 12b5d7fe874e). Live: the canary passed on zk-metacraft-labs-com-cloud with the host-side delete and ran in its ah-cloud environment; the live mint and =live_full_login_lists_sessions= are not run yet (the operator logged the accounts in with =claude auth login= and a person's Authorize click). Live facts behind the design: an imported claude.ai session always lands on =/login?reauth=1=; Authorize needs an hCaptcha attestation, so the consent click is a person's. Open: issues/2026-12-10-ah-cloud-watch-refreshes-a-held-login-only-with-an-account-and-no-config-dir.org, issues/2026-12-10-the-full-login-mints-action-needed-notice-reaches-only-stderr.org; pushes from the =repro branch= workspace fail the pre-push repro check (reprobuild-pm issue 2026-12-06-the-recipe-compile-refuses-libraries-at-the-engines-own-pins-as-another-revision-set), so this work landed from a worktree of the legacy root.
+
+*** Deliverables
+    - [X] The consent page is handed to a person in the visible window, who clicks Authorize; the mint never clicks it on claude.ai (hCaptcha attestation, not worked around).
+    - [X] The mint follows the live =claude.com/cai/oauth/authorize= → =claude.ai/oauth/authorize= hop (307): both origins the Claude Code bundle names are consent origins; a =claude.ai/login?reauth=1…= page is never consent.
+    - [X] A setup-token target account is refused before the browser opens, naming the parallel =<label>-cloud= label.
+    - [X] The canary: the session pushes =claude/canary-<account>=, the launch host deletes it (CLD-AREQ5); the preflight table's =canary= row matches.
+    - [ ] =AccountLogins= materializes the held login under the held lock before each preflight, launch and watch pass (CLD-M3's open deliverable).
+    - [X] Launches run in the account's ah-cloud environment (remote.defaultEnvironmentId), on an onboarded config dir (onboarding_required otherwise), and report the container limit as capacity_refused (launch and send).
+    - [X] Launch is usable as the main path: a repository is preflighted on its first launch, headroom is checked per launch (--batch-size 1), a preflight lists up to 512 repositories, and headroom-floor may be 0 (drain before claim).
+    - [ ] A macOS aarch64 binary handed to m1-mini (=~/ah/cloud-ops/bin/ah=); one account minted, materialized, listed and preflighted live.
+
+*** Verification
+    - test_name: full_login_consent_is_handed_to_a_person
+      description: with --consent-by person the driver recognises the consent page and does not click it; the person's approval (played through the simulated provider) completes the mint; --headless is refused with it
+      status: pending
+    - test_name: consent_follows_the_claude_com_redirect_to_claude_ai
+      description: the mock authorize endpoint answers 307 to a second origin; the consent page is reached and approved there
+      status: pending
+    - test_name: claude_ai_login_page_after_redirect_is_not_signed_in
+      description: the claude.ai reauth login page after the hop classifies as reauth-required, never as consent
+      status: pending
+    - test_name: setup_token_target_refused_before_the_browser
+      description: no browser process starts for a setup-token target account, and the error names the <label>-cloud remedy
+      status: pending
+    - test_name: canary_passes_on_push_and_the_launch_host_deletes_it
+      description: against a local bare repository, a fake session that can push but not delete passes the canary and the preflight deletes the branch; a failed delete fails the check naming the branch
+      status: pending
+    - test_name: account_logins_materialize_the_held_login
+      description: preflight, launch and watch read a login materialized from the vault under the held lock, refreshed when it expires soon
+      status: pending
+    - test_name: full_login_sign_in_is_handed_to_a_person
+      description: with --consent-by person the mint hands claude.ai's reauth page to the person in the same window, waits for the window to return to consent, then hands over the consent; it clicks neither
+      status: pending
+    - test_name: launch_runs_in_the_configured_environment
+      description: cloud.launch.environment = "ah-cloud" is resolved through the account's environment list and seeded as remote.defaultEnvironmentId before claude --cloud runs; an unknown name refuses (environment_unavailable) before any run
+      status: pending
+    - test_name: a_fresh_config_dir_is_onboarded_and_a_first_run_screen_is_named
+      description: the launcher seeds hasCompletedOnboarding and a theme; a first-run screen ends the run as onboarding_required at once, never a launch timeout
+      status: pending
+    - test_name: launch_past_the_container_limit_is_capacity_refused
+      description: a failed provision with org_container_limit (the captured event) makes the launch refuse as capacity_refused and records the session failed
+      status: pending
+    - test_name: a_repository_is_preflighted_on_its_first_launch
+      description: a launch into a repository the account's fresh, passing preflight did not check runs repo-access for it, records the preflight again with it (age kept) and launches; a repository that fails refuses as repo_access_failed
+      status: pending
+    - test_name: live_full_login_lists_sessions
+      description: on m1-mini, a full login minted for one account lists its cloud sessions with HTTP 200 and passes ah cloud preflight against agent-harbor/ah-cloud-canary (live)
+      status: pending
+
+** CLD-M7: Account inventory
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CLD-M6
+   :complexity: medium
+   :END:
+
+   Serves CLD-AREQ14 and CLD-AREQ15. Executor: unassigned until CLD-M6 lands; the live onboarding's table (=~/ah/cloud-ops/accounts.md= on m1-mini) is its first input.
+
+*** Deliverables
+    - [ ] =ah cloud accounts= (and =--json=): one row per account linking hub label, email, source browser profile, AH profile, full-login label and fingerprint, with each step's state.
+    - [ ] claude.ai's binding cookies classified by the device-bound-session detector; the inventory shows =born-here= or =imported-confirmed=.
+
+*** Verification
+    - test_name: inventory_links_browser_hub_and_ah_profiles
+      description: from a fixture Local State, AH profile metadata and the account registry, every account's links are filled or the missing one is named
+      status: pending
+    - test_name: claude_binding_cookies_are_classified
+      description: __Host-sessionBinding, __Host-sessionBindingGrace and __Host-sessionBindingMiss mark a claude.ai jar as bound, not portable
+      status: pending
+    - test_name: live_inventory_has_28_rows
+      description: on m1-mini, ah cloud accounts lists the 28 in-scope accounts with their links (live)
+      status: pending
+
+** CLD-M8: Re-login through Apple Mail
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CLD-M1
+   :complexity: medium
+   :END:
+
+   Serves CLD-AREQ6 as amended on 2026-12-10. Executor: =m3:cld-mail-login@cloud-mgr=, workspace =~/ah/cld-mail-login=. The source's design goes in Email-Login-Link-Forwarding.md.
+
+*** Deliverables
+    - [x] An Apple Mail login-mail source: Mail's Envelope Index opened read-only in place (WAL rows included, never copied) and the message's =.emlx=; a missing Full Disk Access is a named failure.
+    - [x] Every channel matches the recipient (=To:=) and extracts only the =https://claude.ai/magic-link#…= link of the real mail shape (no code fallback).
+    - [ ] =ah credentials relogin= and the mint's reauth step use it on m1-mini.
+
+*** Verification
+    - test_name: real_mail_shape_yields_only_the_magic_link
+      description: a scrubbed fixture of the real sign-in mail (first URL www.w3.org, tracking links, no code) yields exactly the magic link
+      file: crates/ah-credentials/tests/login_mail_shape_cld_m8.rs
+      status: passing
+    - test_name: mail_to_another_account_is_ignored
+      description: a sign-in mail addressed to another account, arriving in the same window, is never used
+      file: crates/ah-cli/tests/apple_mail_login_cld_m8.rs
+      status: passing
+    - test_name: envelope_index_rows_in_the_wal_are_seen
+      description: a real SQLite file in WAL mode with an uncheckpointed row is read without copying it
+      file: crates/ah-cli/tests/apple_mail_login_cld_m8.rs
+      status: passing
+    - test_name: missing_full_disk_access_is_a_named_failure
+      description: without access to Mail's store the source fails with its own error, never "no mail"
+      file: crates/ah-cli/tests/apple_mail_login_cld_m8.rs
+      status: passing
+    - test_name: live_relogin_via_apple_mail
+      description: on m1-mini, one account signs in through its magic link read from Apple Mail and its full login is re-minted (live)
+      status: pending
+    - test_name: live_mail_arrives_for_each_of_28_addresses
+      description: on m1-mini, for each account, a requested sign-in mail is found by `apple-mail-check` on the mail hosts (m1-mini, m4) without spending it, recorded per address in ~/ah/cloud-ops/accounts.md (live)
+      status: pending
+
+** CLD-M9: GitHub connection as zah
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CLD-M6
+   :complexity: medium
+   :END:
+
+   Serves CLD-AREQ16. Executor: unassigned; the live preflights first show which accounts lack the connection (the operator connected many by hand on 2026-12-10).
+
+*** Deliverables
+    - [ ] The preflight's =github= check names the connected GitHub login.
+    - [ ] A connect driver in the automation browser carries =zah='s GitHub session for the connect step only and removes it afterwards.
+
+*** Verification
+    - test_name: github_check_names_the_connected_login
+      description: the github check's answer carries the connected login, and a different login fails it
+      status: pending
+    - test_name: github_cookies_removed_after_connect
+      description: after the connect step the automation profile holds no github.com session cookies
+      status: pending
+    - test_name: live_all_connections_are_zah
+      description: on m1-mini, every in-scope account passes github with login zah (live)
+      status: pending
+
+** CLD-M10: Banked-reset readings and parallel draining
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CLD-M3, CLD-M6
+   :complexity: medium
+   :END:
+
+   Serves CLD-AREQ10 (as amended on 2026-12-10), CLD-AREQ17 and AL-AREQ17. Executor: =nixos-ci-bare-001:cld-resets@cloud-mgr=, workspace =~/ah/fixes/cld-resets=.
+
+*** Deliverables
+    - [X] Grants read with the held full login (=/api/oauth/usage?cedar_ember=1&skip_spend=1=, =at_wall= at a limit), keeping =ends_at=, =clears=, =usable_now=, =use_requires_limit= and =type= per grant, served through account-limits.
+    - [X] The depletion policy drains several accounts at once under a per-account cap, accounts with grants expiring within the drain horizon first.
+
+*** Verification
+    - test_name: cedar_ember_grants_keep_expiry_and_count
+      description: every grant of a cedar_ember body keeps its expiry, count, clears and usability
+      status: pending
+    - test_name: depletion_prefers_accounts_with_expiring_grants
+      description: an account whose grant expires within the horizon is drained before one with a sooner weekly reset
+      status: pending
+    - test_name: several_accounts_drain_at_once_under_the_per_account_cap
+      description: the policy keeps several accounts busy and never exceeds an account's cap
+      status: pending
+    - test_name: live_usage_request_variants_compared
+      description: on m1-mini, the plain, cedar_ember=1 and at_wall=1 reads compared on a limited and an unlimited account (live)
+      status: pending
+
+** CLD-M11: Claiming banked resets
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CLD-M10
+   :complexity: medium
+   :END:
+
+   Serves CLD-AREQ17. Executor: =nixos-ci-bare-001:cld-resets@cloud-mgr=. Credentials-Management.md's banked-reset section is rewritten to the operator's rule.
+
+*** Deliverables
+    - [X] The claim (=POST /api/organizations/{org}/reset_rate_limits=) sent by the login's holder under the held lock, with the request id persisted first, one open claim per account and the account frozen on an unknown outcome.
+    - [X] Triggered by =ah cloud= only under CLD-AREQ17's constraint; every attempt and answer recorded.
+
+*** Verification
+    - test_name: claim_requires_queued_work_and_the_account_at_its_limit
+      description: no claim is sent without queued work, or for an account not at the limit its grant clears
+      status: pending
+    - test_name: request_id_persisted_before_send
+      description: the request id is durable before the claim leaves the host, and a retry reuses it
+      status: pending
+    - test_name: unknown_outcome_freezes_the_account
+      description: a claim whose answer is lost freezes further claims on that account until it is resolved
+      status: pending
+    - test_name: every_claim_attempt_is_recorded
+      description: each attempt and its answer appear in the claim log with account, grant, trigger and queue depth
+      status: pending
+    - test_name: live_first_claim
+      description: on m1-mini, the first claim on a drained account answers reset, a replay answers already_used (live; reported to cloud-mgr before a second claim)
+      status: pending
+
+** CLD-M12: Queue, supervisor and all-account watch
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CLD-M6, CLD-M10, CLD-M11
+   :complexity: large
+   :END:
+
+   Serves CLD-AREQ18, CLD-AREQ19 and CLD-AREQ21. Executor: unassigned until CLD-M6 and CLD-M10/M11 land; until then the live onboarding drains a hand-made task list, and cloud-mgr runs a level-triggered check of its own (m1-mini =~/ah/cloud-ops/scripts/attention.sh=).
+
+*** Deliverables
+    - [ ] =ah cloud queue add|list|remove= over one durable queue; tasks launched at most once unless re-queued.
+    - [ ] =ah cloud run=: the supervisor (a LaunchAgent in the GUI session of the host that holds the profiles) refreshing logins, renewing preflights, launching from the queue, watching every account, following up limits, claiming under CLD-AREQ17 and landing per repository.
+    - [ ] Each account's cloud environment carries the settings the fleet's repositories need, including the one that keeps attribution trailers out of commits.
+    - [ ] =ah cloud attention= (and =--json=): every unresolved item (sessions waiting or failed or silent, unlanded branches, unlaunched queued tasks with headroom, accounts not ready, resets near expiry) with its age and awaited action, repeated at every run until resolved (CLD-AREQ21).
+
+*** Verification
+    - test_name: queued_task_launches_once
+      description: a queued task is launched once, recorded with its session, and not again unless re-queued
+      status: pending
+    - test_name: supervisor_spreads_across_accounts_under_caps
+      description: with a fake claude and several accounts, the supervisor keeps accounts busy within their caps
+      status: pending
+    - test_name: watch_all_accounts_rematerializes_each_pass
+      description: one watch over every account survives token expiry by re-materializing each pass
+      status: pending
+    - test_name: attention_repeats_unresolved_items_until_resolved
+      description: an item stays in the attention list at every run until its condition clears, and a dropped notification does not hide it from the next run
+      status: pending
+    - test_name: live_soak_72h
+      description: on m1-mini, 72 hours of launches across five-hour resets with at least one re-login and one claim and no silent stall (live)
+      status: pending
+
+** CLD-M13: Claude Code web as an ACP agent
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CLD-M2, CLD-M3
+   :complexity: large
+   :END:
+
+   Serves CLD-AREQ20. Executor: =nixos-ci-bare-002:cld-acp@cloud-mgr=, workspace =~/ah/fixes/cld-acp=. Design: Claude-Code-Web.md "Design: cloud sessions as an ACP agent (CLD-M13)", written by the executor; ACP.md cross-references it.
+
+*** Deliverables
+    - [ ] An ACP agent adapter for Claude Code web over =ah-claude-cloud=: =session/new= (account, repositories), =session/load=, =session/prompt=, =session/update= from the events, =session/request_permission= from =can_use_tool=, limit and state updates, cancel and archive.
+    - [ ] Launchable by =ah acp client= and by Agent Harbor's sessions like any agent.
+
+*** Verification
+    - test_name: acp_session_new_launches_a_cloud_session_and_streams_updates
+      description: against the fixture API server, session/new launches and the session's events arrive as session/update
+      status: pending
+    - test_name: acp_prompt_posts_one_user_event
+      description: session/prompt posts exactly one user event to the cloud session
+      status: pending
+    - test_name: acp_permission_request_round_trip
+      description: a can_use_tool request becomes session/request_permission and the answer is posted as control_response
+      status: pending
+    - test_name: acp_session_load_attaches_to_an_existing_cloud_session
+      description: session/load replays and then follows an existing session's events
+      status: pending
+    - test_name: acp_client_bridge_drives_the_cloud_agent_end_to_end
+      description: ah acp client drives the adapter through a whole session against the fixture server
+      status: pending
+
+** CLD-M14: WebUI chat providers as ACP agents
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CLD-M13
+   :complexity: large
+   :END:
+
+   Serves CLD-AREQ20 for the chat providers of =ah ask=. Executor: =nixos-ci-bare-002:cld-acp@cloud-mgr= after CLD-M13.
+
+*** Deliverables
+    - [ ] The design for =ah ask='s WebUI providers behind the same ACP agent interface.
+    - [ ] The first provider end to end.
+
+*** Verification
+    - test_name: webui_provider_acp_prompt_round_trip
+      description: an ACP client prompts the first WebUI provider through the adapter and receives its answer as session/update (recorded page fixtures)
+      status: pending
+
+** CLD-M15: Launching through the operator's own browser
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CLD-M2
+   :complexity: large
+   :END:
+
+   Serves CLD-AREQ22. Executor: unassigned. Until it lands, cloud-drain@cloud-mgr runs the scripted version on m1-mini (=~/ah/cloud-ops/scripts/chrome.py=, =drain_launch.py=, =flows/cloud-launch.md=, =flows/cloud-environment.md=).
+
+*** Deliverables
+    - [ ] A launcher that drives the operator's own browser profile through the browser's script interface: one dedicated window per account, the claude.ai/code composer (environment, repository, model, permission mode, prompt, send), the =ah-cloud= environment's creation and read-back.
+    - [ ] A focus guard: no window raised while the operator is signing in; a recent-sign-in request is handed to the operator and the write retried after.
+    - [ ] Reads of session state and events through the automation profiles' web session, feeding the registry of CLD-M2.
+
+*** Verification
+    - test_name: browser_launcher_touches_only_its_own_window
+      description: against a recorded claude.ai/code composer in a test browser, the launcher creates the session in its own window and leaves every other window and tab unchanged
+      status: pending
+    - test_name: focus_guard_holds_launches_during_a_sign_in
+      description: while the sign-in guard is set, no window is raised and no launch is sent; launches resume after it clears
+      status: pending
+    - test_name: live_launch_in_ah_cloud_environment
+      description: on m1-mini, a queued task is launched in an account's ah-cloud environment and confirmed running through the read API (live)
+      status: pending
+
+** CLD-M16: Waiting sessions are driven autonomously
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CLD-M12, CLD-M13
+   :complexity: large
+   :END:
+
+   Serves CLD-AREQ23. Executor: unassigned. For the 2026-12-10 campaign, arch:cloud-answer@cloud-mgr runs the procedure by hand (m1-mini =~/ah/cloud-ops/briefs/cloud-answer.md=, its log =answers.log=).
+
+*** Deliverables
+    - [ ] One list of waiting sessions across every account, compared across the API listing, the watcher and the web reads; a session missing from one source is reported as a detection defect.
+    - [ ] An answerer, run as an ACP-driven manager agent (CLD-M13), that reads the session's question, its task and the governing spec at a recorded revision. It answers spec-settled questions by quotation, researches the others (specs, codebase, web), and sends the answer with its reasons and sources.
+    - [ ] Product decisions are recorded as proposed for the owner; the session continues on its own branch, and the landing step holds that branch until the owner decides.
+    - [ ] An answer log: session, question, answer, kind (spec-settled, researched, proposed decision, continue, blocked) and basis.
+
+*** Verification
+    - test_name: waiting_session_answered_within_window
+      description: in a scenario with a cloud session that asks a question its governing spec settles, the answerer sends the quoted answer within the window, and the log records the spec path and revision
+      status: pending
+    - test_name: detection_sources_disagree_reported
+      description: a waiting session that the watcher lists and the API listing omits is reported as a detection defect, not dropped
+      status: pending
+    - test_name: product_decision_proposed_not_decided
+      description: a question classed as a product decision yields a proposed-decision record and a continue message, never a final decision, and the branch is held at landing
+      status: pending

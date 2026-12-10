@@ -47,8 +47,8 @@ no shared form, because their values are model names of one agent.
 **Model tiers.** A command's or a subagent's `model` that names a tier
 (`fast`, `balanced`, `strongest`) resolves through one resolver for both:
 
-1. `agent-config.model-tiers.<tier>.<agent>` (any `--agent` spelling of the
-   agent), when a configured layer sets it. It overrides the world data, and
+1. `agent-config.model-tiers.<tier>.<agent>` (the agent's
+   [configuration name](Agent-Specific.md#agent-names) or an alias of it), when a configured layer sets it. It overrides the world data, and
    the launch report says so.
 2. Otherwise the tier's models in the provider model catalog of ah-lib's
    world data
@@ -60,22 +60,42 @@ no shared form, because their values are model names of one agent.
    record, read from the harness's own catalog where it ships one (Codex
    `models.json`, Antigravity CLI's catalog). The agent's provider is the one
    its record names; OpenCode's is the provider of its configured model
-   (`<provider>/<model>`).
+   (`<provider>/<model>`: the launch's model, else
+   `agents.opencode.model`). A tier model is offered when the catalog lists
+   its world-data name, its id or one of its aliases, tried in that order;
+   the first one listed is the value, spelled as the catalog spells it.
+   OpenCode passes any model id to its provider, so its record limits
+   nothing and the value is `<provider>/<id>`. The agent version is the one
+   the launch probed; when the probe gives none, only a record that holds
+   for every version applies (Claude Code's documented aliases), so an agent
+   whose catalog changes between versions has none.
 3. Otherwise the tier is a `partial` loss with the reason (an unknown
-   provider, no catalog for it, a catalog refused for its schema version, or
-   no tier model the agent version offers), and the item runs on the
-   session's model.
+   provider, no catalog for it, a catalog refused for its schema version, no
+   catalog recorded for the agent version, or no tier model the agent
+   version offers), and the item runs on the session's model.
+
+A catalog that lists one id per thinking level (Antigravity CLI 1.5.18's
+`gemini-4-hydrogen-low` … `-xhigh`, which the world data records as aliases
+of `gemini-4-hydrogen`) offers the tier model under each; the first the
+world data lists is used, so the world data decides the level a tier carries
+(`fast` → `gemini-4-hydrogen-low`). `agent-config.effort` does not pick the
+variant: it is delivered through its own native form (`agy --effort`),
+unchanged.
 
 Which model fills each tier, and the providers' current models and prices, are
 world data
 ([AHLIB-AREQ1](../ah-lib/ah-lib-overview.md#ahlib-areq1)),
 updated without an Agent Harbor release; what an agent version can select
 stems from its code and stays in the Agent Capability Model. For example, the
-world data as of 2026-12-08 resolves Codex's tiers to `gpt-6-luna`,
-`gpt-6.1-sol` and `gpt-6-astra`, and Antigravity CLI's `fast` to `hydrogen`.
-The launch report lists every configured `model-tiers` value, and a
-world-data tier model only when an item of the launch used it, with the
-catalog's `as-of` date.
+world data as of 2026-12-09 resolves Codex 0.167.1's tiers to `gpt-6-luna`,
+`gpt-6.1-sol` and `gpt-6-astra`, and Antigravity CLI 1.5.18's `fast` to
+Gemini 4 Hydrogen (`gemini-4-hydrogen-low`); a Codex release whose catalog
+has no gpt-6 model takes the next model of the tier's list it offers
+(`gpt-5.6-luna`), or none. The launch report lists every configured
+`model-tiers` value (one an item used is named as overriding the world
+data), a world-data tier model only when an item of the launch used it, with
+the catalog copy read and the tier's `as-of` date, and every world-data copy
+the resolver refused.
 
 Fallback models (measured 2026-12-07; SAC-M11, approval: pending): Claude
 Code `fallbackModel` (an array, in order), Qwen `modelFallbacks`
@@ -90,7 +110,7 @@ Qwen `fastModel` (documentation); `partial` Grok `[models] session_summary`
 Crush's `models.small` have no launcher. A per-agent value for another agent
 is `ignored` ("for <agent> only").
 
-`<agent>` is an `--agent` spelling. Native forms, measured 2026-12-04
+`<agent>` is a [configuration name](Agent-Specific.md#agent-names). Native forms, measured 2026-12-04
 ([Session-Settings-Measurements.md](../../docs/research/Agent-Configuration-Survey-2026-12/Session-Settings-Measurements.md#reasoning-effort));
 each level maps to the same name unless noted:
 

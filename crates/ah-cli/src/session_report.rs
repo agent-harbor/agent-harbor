@@ -610,7 +610,7 @@ impl SessionReport {
     pub fn next_action(&self) -> String {
         match self.state {
             ReportState::Running => format!(
-                "next: nothing yet — this is still running; `ah agent monitor` reports the \
+                "next: nothing yet — this is still running; `ah agent notifications` reports the \
                  finish, or run `ah session report {}` again later",
                 self.subject_id
             ),
@@ -810,7 +810,7 @@ fn singular(noun: &str) -> &str {
 // ---------------------------------------------------------------------------
 
 /// Where reports are stored: beside the daemon database, which is also where
-/// `ah agent monitor` looks for the event queue.
+/// `ah agent notifications` looks for the event queue.
 ///
 /// Deliberately *not* the run directory and never a worker workspace. The run
 /// directory lives under the repository's `target/`, which a build clean

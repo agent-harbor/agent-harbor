@@ -1,0 +1,37 @@
+#+TITLE: A plan update in the feed shows every entry, not only the changed ones
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/shared/src/components/task-details/cards/render-card.tsx= (=renderCardContent= 'plan'), =webui/shared/src/components/task-details/cards/PlanCard.tsx= (=PlanCard=)
+  :spec: =specs/Design-System/WebUI/activity-feed.md= FEED-32, § 2.3 Row kinds
+  :severity: low -- repeated todo lists inflate the feed
+  :END:
+
+* Observed
+
+  The plan case of =render-card.tsx:55-80@0abed1535a= passes all =entries= and
+  =isUpdate=; =PlanCard= titles it "Plan Updated" (=PlanCard.tsx:291-293=) and
+  renders =<For each={props.entries}>= (=PlanCard.tsx:349@0abed1535a=), every
+  entry, with no comparison to the previous plan.
+
+* Expected
+
+  =activity-feed.md:310-313@0abed1535a= (FEED-32): "an update (=is_update=) says
+  "Plan updated" and shows only changed entries at Default."
+
+* Evidence
+
+  Inferred from code reading; =grep -n "changed\|previous" PlanCard.tsx= finds nothing.
+
+* Reproduction / test idea
+
+  vitest: two plan events (5 entries; then the same with one moved to
+  completed, =is_update=); at Default the second row lists one entry and
+  reads "Plan updated".
+
+* Related
+
+  —

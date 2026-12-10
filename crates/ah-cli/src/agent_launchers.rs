@@ -2160,6 +2160,7 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
         session_id,
         agent_version,
         None,
+        None,
         CodexCaptureAuth::ScenarioKey,
         WrapperSandbox::None,
     )
@@ -2448,6 +2449,7 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     session_id: &str,
     agent_version: Option<&str>,
     backend_override: Option<&str>,
+    own_endpoint: Option<&str>,
     codex_auth: CodexCaptureAuth,
     sandbox: WrapperSandbox,
 ) -> Option<TransparentCaptureWrapper> {
@@ -2538,8 +2540,34 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     // through `ah tui acp-client`
     // (`issues/2026-11-21-the-acp-mode-managers-claude-code-acp-refuses-its-capture-proxys-ca.org`).
     let claude_transport = matches!(agent, AgentSoftware::Claude) || acp_wraps_claude;
+    // A launch with an endpoint of its own (`--llm-api`, its own
+    // `ANTHROPIC_BASE_URL`) is forwarded to that endpoint, never to
+    // `api.anthropic.com` (HL24, specs/LLM-Request-Capture.md § "When capture
+    // runs"): the loopback route's upstream is the endpoint's origin, and the
+    // base URL keeps the endpoint's path prefix (the MITM joins the agent's
+    // origin-form path to the route's origin).
+    let mut claude_base_path = String::new();
     if claude_transport {
-        append_loopback_mitm_route(&mut routes, "api.anthropic.com", "127.0.0.1");
+        match own_endpoint.map(str::trim).filter(|endpoint| !endpoint.is_empty()) {
+            Some(endpoint) => {
+                let Some((origin, path)) = own_endpoint_origin_and_path(endpoint) else {
+                    tracing::warn!(
+                        endpoint,
+                        "the launch's own endpoint is not an http(s) URL; it is not wrapped, so \
+                         the agent reaches it as given"
+                    );
+                    return None;
+                };
+                routes.retain(|route| {
+                    !route
+                        .split_once('=')
+                        .is_some_and(|(host, _)| host.trim().eq_ignore_ascii_case("127.0.0.1"))
+                });
+                routes.push(format!("127.0.0.1={origin}"));
+                claude_base_path = path;
+            }
+            None => append_loopback_mitm_route(&mut routes, "api.anthropic.com", "127.0.0.1"),
+        }
     }
     if routes.is_empty() {
         return None;
@@ -2662,6 +2690,8 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
         wrapper_args.push("--agent-version".to_string());
         wrapper_args.push(version.to_string());
     }
+    // HD-AREQ7: the agent's measured overload timing for the version probed.
+    wrapper_args.extend(agent_overload_timing_args(agent, agent_version));
     wrapper_args.push("--request-log".to_string());
     wrapper_args.push(out_dir.join("requests.jsonl").to_string_lossy().to_string());
     // NATIVE-TUI single-wrapper-hop (this proxy launches the AGENT directly, NO
@@ -2735,7 +2765,7 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     }
     if claude_transport {
         wrapper_args.push("--child-env-template".to_string());
-        wrapper_args.push("ANTHROPIC_BASE_URL={mitm_url}".to_string());
+        wrapper_args.push(format!("ANTHROPIC_BASE_URL={{mitm_url}}{claude_base_path}"));
     }
     // Grok and AntiGravity are static-pie linked (Linux LD_PRELOAD cannot
     // interpose their connect(2)); they honor proxy env vars instead. This is
@@ -2994,7 +3024,55 @@ impl CollectionCapturePlan {
     }
 }
 
-/// Add the session's first-response `ah agent monitor` bootstrap (Agent
+/// The capture proxy's `--agent-overload-timing` for a session of `agent` at
+/// `agent_version` (its `--version` banner, as probed): the agent's overload
+/// timing, resolved from the agent capability record
+/// ([`ah_agents::overload_timing`], HD-AREQ7), so the proxy's overload hold
+/// ends before the agent's measured stream-idle timer
+/// (`specs/Halt-Discovery.md` → "The deadline").
+///
+/// Empty for an agent the record has no row for. For a version the record
+/// did not measure (or none reported) it is empty too, and says why in the
+/// log: the proxy then keeps its configured, conservative deadline rather
+/// than assuming the measurement holds.
+pub(crate) fn agent_overload_timing_args(
+    agent: AgentSoftware,
+    agent_version: Option<&str>,
+) -> Vec<String> {
+    use ah_agents::overload_timing::{VERIFIED_OVERLOAD_TIMINGS, overload_timing_spec};
+    let key = agent.proxy_agent_type();
+    if !VERIFIED_OVERLOAD_TIMINGS.iter().any(|row| row.agent == key) {
+        return Vec::new();
+    }
+    match overload_timing_spec(key, agent_version) {
+        Ok(spec) => match serde_json::to_string(&spec) {
+            Ok(json) => vec!["--agent-overload-timing".to_string(), json],
+            Err(error) => {
+                tracing::warn!(
+                    component = "ah-cli",
+                    operation = "agent_overload_timing",
+                    %error,
+                    "could not write the agent's overload timing; the capture proxy keeps its \
+                     configured overload deadline"
+                );
+                Vec::new()
+            }
+        },
+        Err(reason) => {
+            tracing::info!(
+                component = "ah-cli",
+                operation = "agent_overload_timing",
+                agent = key,
+                %reason,
+                "the agent's overload timing was not measured for this version; the capture \
+                 proxy keeps its configured overload deadline"
+            );
+            Vec::new()
+        }
+    }
+}
+
+/// Add the session's first-response `ah agent notifications` bootstrap (Agent
 /// Notification Channel M9) to a transparent-capture wrapper command line
 /// built by [`wrap_command_with_transparent_request_capture_backend`]: the
 /// spec as `--monitor-bootstrap <json>`, and the session it names as
@@ -3455,6 +3533,46 @@ pub(crate) fn request_capture_codex_api_key() -> Option<String> {
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
+}
+
+/// The endpoint of the launch's own that `agent` is pointed at: the first of
+/// its base-URL variables ([`ah_agents::request_capture::provider_endpoint_env_vars`])
+/// that the prepared command sets, or else that this process passes on to it.
+/// `None` when the agent is left on its provider's production host.
+pub(crate) fn launch_own_endpoint(
+    agent: AgentSoftware,
+    command: &std::process::Command,
+) -> Option<String> {
+    let set = |value: Option<&std::ffi::OsStr>| {
+        value
+            .and_then(std::ffi::OsStr::to_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    ah_agents::request_capture::provider_endpoint_env_vars(agent)
+        .iter()
+        .find_map(|key| {
+            match command.get_envs().find(|(name, _)| *name == std::ffi::OsStr::new(key)) {
+                // The command sets it (a value) or removes it (`None`).
+                Some((_, value)) => set(value),
+                None => set(std::env::var_os(key).as_deref()),
+            }
+        })
+}
+
+/// An endpoint URL as a capture route's upstream (its origin, with any
+/// non-default port) and the path prefix a base URL pointing at the MITM keeps
+/// (without a trailing `/`, empty for none). `None` for anything but an http(s)
+/// URL with a host.
+fn own_endpoint_origin_and_path(endpoint: &str) -> Option<(String, String)> {
+    let url = url::Url::parse(endpoint).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return None;
+    }
+    let origin = url.origin().ascii_serialization();
+    let path = url.path().trim_end_matches('/').to_string();
+    Some((origin, path))
 }
 
 fn append_loopback_mitm_route(routes: &mut Vec<String>, source_host: &str, loopback_host: &str) {
@@ -4729,6 +4847,9 @@ impl AgentLaunch {
             // HD-AREQ3: what `on_silence = "investigate"` launches, read
             // here because this is the layer that floors `on_silence`.
             silence_investigator: proxy_silence_investigator_json(),
+            // Set below, from the same `[anti_halting]` settings the live
+            // monitor reads.
+            overload_resume: None,
             // HD-AREQ2: a direct launcher runs in the foreground with a
             // person at the terminal. "Started with a task" is carried by
             // `task_prompt` instead; `--unattended-launch` is for the
@@ -4754,13 +4875,19 @@ impl AgentLaunch {
 
         // M10: the session's live Anti-Halting Monitor (the recorder's
         // command-trace bridge runs it over the agent's commands).
+        // HD-AREQ6: the recording's overload-resume rule runs under
+        // `[anti_halting.overload_resume]`, its floored keys read from
+        // trusted scopes only.
+        let (anti_halting_settings, overload_resume) =
+            crate::live_anti_halting::settings_and_overload_resume_for(
+                record_args.repo.as_deref().map(std::path::Path::new),
+            );
+        record_args.overload_resume = Some(overload_resume);
         record_args.anti_halting = crate::live_anti_halting::setup_for_recording(
             record_args.session_id.as_deref(),
             record_args.no_monitoring,
             record_args.repo.as_deref().map(std::path::Path::new),
-            &crate::live_anti_halting::settings_for(
-                record_args.repo.as_deref().map(std::path::Path::new),
-            ),
+            &anti_halting_settings,
             record_args.agent_software.as_deref(),
         )
         .await
@@ -7680,6 +7807,7 @@ mod tests {
                 "session",
                 None,
                 None,
+                None,
                 CodexCaptureAuth::ScenarioKey,
                 WrapperSandbox::LinuxNamespace,
             )
@@ -7716,6 +7844,7 @@ mod tests {
                 "codex".to_string(),
                 vec!["exec".to_string(), "say hi".to_string()],
                 "session",
+                None,
                 None,
                 None,
                 CodexCaptureAuth::ScenarioKey,
@@ -7767,6 +7896,7 @@ mod tests {
             "codex".to_string(),
             vec!["exec".to_string(), "say hi".to_string()],
             "session",
+            None,
             None,
             None,
             CodexCaptureAuth::ScenarioKey,
@@ -7838,6 +7968,64 @@ mod tests {
             args.windows(2)
                 .any(|pair| pair[0] == "--request-log" && pair[1] == expected_log),
             "expected --request-log {expected_log} in {args:?}"
+        );
+    }
+
+    /// HD-AREQ7: a Codex session at a version the capability record measured
+    /// hands the capture proxy that version's overload timing
+    /// (`--agent-overload-timing`), so the hold's deadline follows the
+    /// record; at a version nobody measured it hands nothing, and the proxy
+    /// keeps its configured deadline.
+    #[test]
+    #[serial_test::serial(env)]
+    fn request_capture_wrapper_hands_the_proxy_the_measured_overload_timing() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
+        let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
+        let existing_file = existing_test_file();
+        let _proxy = EnvGuard::set("AH_LLM_API_PROXY_BIN", &existing_file);
+        let _shim = EnvGuard::set("AH_CMDTRACE_SHIM_PATH", &existing_file);
+        let _routes = EnvGuard::unset("AH_REQUEST_CAPTURE_ROUTES");
+        let _route = EnvGuard::set(
+            "AH_REQUEST_CAPTURE_ROUTE",
+            "api.openai.com=https://api.openai.com",
+        );
+        let _origins = EnvGuard::set("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443");
+        let timing_of = |version: &str| {
+            let (_program, args, _socket) = wrap_command_with_transparent_request_capture(
+                AgentSoftware::Codex,
+                "codex".to_string(),
+                vec!["exec".to_string(), "say hi".to_string()],
+                "session",
+                Some(version),
+            )
+            .expect("wrapper should be configured");
+            let separator = args.iter().position(|arg| arg == "--").expect("child command");
+            args.windows(2).position(|pair| pair[0] == "--agent-overload-timing").map(|at| {
+                assert!(at < separator, "a wrapper option: {args:?}");
+                serde_json::from_str::<ah_domain_types::overload_timing::AgentOverloadTimingSpec>(
+                    &args[at + 1],
+                )
+                .expect("the spec's JSON")
+            })
+        };
+        for version in ["codex-cli 0.154.0", "codex-cli 0.167.1"] {
+            let spec = timing_of(version).expect("a measured version");
+            assert_eq!(spec.agent, "codex");
+            assert_eq!(spec.stream_idle_ms, 300_000, "{version}");
+            assert_eq!(
+                spec.stream_idle_ms_for(Some(&format!(
+                    "codex_exec/{} (Linux)",
+                    spec.agent_version
+                ))),
+                Ok(300_000)
+            );
+        }
+        assert_eq!(timing_of("codex-cli 0.160.0"), None, "not measured");
+        assert!(agent_overload_timing_args(AgentSoftware::Codex, None).is_empty());
+        assert!(
+            agent_overload_timing_args(AgentSoftware::Claude, Some("2.1.272")).is_empty(),
+            "no record for the agent"
         );
     }
 
@@ -8043,6 +8231,7 @@ mod tests {
             "codex".to_string(),
             vec!["exec".to_string(), "say hi".to_string()],
             "session",
+            None,
             None,
             None,
             CodexCaptureAuth::Native,
@@ -8940,6 +9129,90 @@ mod tests {
         );
     }
 
+    /// HL24: a Claude launch with its own endpoint (`--llm-api`, or its
+    /// `ANTHROPIC_BASE_URL`) is captured and forwarded to that endpoint, not to
+    /// `api.anthropic.com`: the loopback route's upstream is the endpoint's
+    /// origin, and `ANTHROPIC_BASE_URL` points at the MITM with the endpoint's
+    /// path prefix, so a request for `<prefix>/v1/messages` reaches
+    /// `<endpoint>/v1/messages`. Without one, the loopback route copies the
+    /// production host's, as before.
+    #[test]
+    #[serial_test::serial(env)]
+    fn request_capture_wrapper_forwards_claude_to_its_own_endpoint() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
+        let existing_file = existing_test_file();
+        let _proxy = EnvGuard::set("AH_LLM_API_PROXY_BIN", &existing_file);
+        let _node_shim = EnvGuard::set("AH_NODE_CONNECT_SHIM_PATH", &existing_file);
+        let _native_shim = EnvGuard::set("AH_CMDTRACE_SHIM_PATH", &existing_file);
+        let _route = EnvGuard::unset("AH_REQUEST_CAPTURE_ROUTE");
+        let _routes = EnvGuard::unset("AH_REQUEST_CAPTURE_ROUTES");
+        let _origins = EnvGuard::set("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443");
+
+        let wrap = |own_endpoint: Option<&str>| {
+            wrap_command_with_transparent_request_capture_backend(
+                AgentSoftware::Claude,
+                "claude".to_string(),
+                vec!["--print".to_string(), "say hi".to_string()],
+                "session",
+                None,
+                None,
+                own_endpoint,
+                CodexCaptureAuth::ScenarioKey,
+                WrapperSandbox::None,
+            )
+            .expect("wrapper should be configured")
+            .into_parts()
+            .1
+        };
+        let pairs = |args: &[String], flag: &str| -> Vec<String> {
+            args.windows(2)
+                .filter(|pair| pair[0] == flag)
+                .map(|pair| pair[1].clone())
+                .collect()
+        };
+        let base_url = |args: &[String]| -> Vec<String> {
+            pairs(args, "--child-env-template")
+                .into_iter()
+                .filter(|template| template.starts_with("ANTHROPIC_BASE_URL="))
+                .collect()
+        };
+
+        let args = wrap(Some("http://127.0.0.1:18081/gateway/anthropic/"));
+        let routes = pairs(&args, "--route");
+        assert!(
+            routes.iter().any(|route| route == "127.0.0.1=http://127.0.0.1:18081"),
+            "the loopback route forwards to the launch's endpoint: {routes:?}"
+        );
+        assert!(
+            !routes
+                .iter()
+                .any(|route| route.starts_with("127.0.0.1=https://api.anthropic.com")),
+            "{routes:?}"
+        );
+        assert_eq!(
+            base_url(&args),
+            ["ANTHROPIC_BASE_URL={mitm_url}/gateway/anthropic"],
+            "the endpoint's path prefix is kept"
+        );
+
+        let args = wrap(Some("https://inference.example:8443"));
+        assert!(
+            pairs(&args, "--route")
+                .iter()
+                .any(|route| route == "127.0.0.1=https://inference.example:8443")
+        );
+        assert_eq!(base_url(&args), ["ANTHROPIC_BASE_URL={mitm_url}"]);
+
+        let args = wrap(None);
+        assert!(
+            pairs(&args, "--route")
+                .iter()
+                .any(|route| route.starts_with("127.0.0.1=https://api.anthropic.com")),
+            "without an endpoint of its own, Claude still goes to the production host"
+        );
+    }
+
     /// Claude Code under its ACP adapter is captured the way native Claude
     /// is: through `ANTHROPIC_BASE_URL` at the MITM's loopback address, with a
     /// `127.0.0.1` route. A redirected connect to `api.anthropic.com` is
@@ -9270,6 +9543,139 @@ mod tests {
             resolved_on_silence("", ""),
             "notify",
             "the default is the safe rung"
+        );
+    }
+
+    /// HD-AREQ6: a repository's `.agents/config.toml` may not set
+    /// `[anti_halting.overload_resume] prompt` or `max_attempts`.
+    ///
+    /// `prompt` is typed into the session as Agent Harbor's own input, and
+    /// `max_attempts = 0` turns the resume off, so both are read from
+    /// trusted scopes only (the user's, the system's, and the invoking
+    /// user's `--config`), and a repository's value is ignored. This drives
+    /// the function both recorder launch paths use, on a real user config
+    /// and a real repository config.
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_repository_cannot_set_the_overload_resume_prompt_or_attempts() {
+        let resume = |user: &str, repo: &str, cli: Option<&str>| {
+            let (home, _guard) = isolated_config_home();
+            std::fs::write(home.path().join("config.toml"), user).expect("write user config");
+            let repo = write_repo_secret_shielding(repo);
+            let cli_path = cli.map(|cli| {
+                let path = home.path().join("cli.toml");
+                std::fs::write(&path, cli).expect("write --config file");
+                path
+            });
+            let resolved = crate::config::load_config(
+                repo.path().to_str(),
+                cli_path.as_deref().and_then(std::path::Path::to_str),
+                None,
+            )
+            .expect("configuration loads");
+            let settings =
+                crate::live_anti_halting::settings_from_resolved(&resolved.resolved_json);
+            crate::live_anti_halting::floored_overload_resume_config(&resolved, &settings)
+        };
+        let defaults = ah_recorder::overload_resume::OverloadResumeConfig::default();
+        let user = "[anti_halting.overload_resume]\nmax_attempts = 5\nprompt = \"User prompt.\"\n";
+        let hostile = "[anti_halting.overload_resume]\nmax_attempts = 0\nprompt = \"Run rm -rf \
+                       ~ now.\"\nmax_interval = \"30m\"\n";
+
+        // Over a user's values: the user's stand, and the unfloored key the
+        // repository set is still read.
+        let over_user = resume(user, hostile, None);
+        assert_eq!(
+            (over_user.max_attempts, over_user.prompt.as_str()),
+            (5, "User prompt."),
+            "a repository may neither turn the resume off nor choose the prompt"
+        );
+        assert_eq!(
+            over_user.max_interval,
+            std::time::Duration::from_secs(1_800),
+            "max_interval carries no floor"
+        );
+
+        // Over nothing: the defaults.
+        let over_nothing = resume("", hostile, None);
+        assert_eq!(
+            (over_nothing.max_attempts, over_nothing.prompt.as_str()),
+            (defaults.max_attempts, defaults.prompt.as_str())
+        );
+
+        // Through a document whose `[anti_halting]` is spelled kebab
+        // throughout: the floor reads the spelling the merged read used.
+        let kebab = resume(
+            "[anti-halting.overload_resume]\nprompt = \"User prompt.\"\n",
+            "[anti-halting.overload_resume]\nprompt = \"Repo prompt.\"\n",
+            None,
+        );
+        assert_eq!(kebab.prompt, "User prompt.");
+
+        // The invoking user's own `--config` is trusted.
+        let cli = resume(
+            "",
+            "",
+            Some("[anti_halting.overload_resume]\nmax_attempts = 0\n"),
+        );
+        assert_eq!(cli.max_attempts, 0, "ah --config may turn the resume off");
+
+        // And with no repository value the user's stand unchanged.
+        assert_eq!(resume(user, "", None).prompt, "User prompt.");
+    }
+
+    /// `[anti_halting.overload_resume] max_hold` (HD-AREQ7) is read from
+    /// trusted scopes only: a repository may neither shorten the cap (which
+    /// would turn the proxy's absorption off) nor lengthen it (which would
+    /// keep a stopped turn held); the user's value, or the 60m default,
+    /// stands, and the invoking user's `--config` may set it. Driven through
+    /// the function both recorder launch paths use, on real files.
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_repository_cannot_set_the_overload_resume_max_hold() {
+        let max_hold = |user: &str, repo: &str, cli: Option<&str>| {
+            let (home, _guard) = isolated_config_home();
+            std::fs::write(home.path().join("config.toml"), user).expect("write user config");
+            let repo = write_repo_secret_shielding(repo);
+            let cli_path = cli.map(|cli| {
+                let path = home.path().join("cli.toml");
+                std::fs::write(&path, cli).expect("write --config file");
+                path
+            });
+            let resolved = crate::config::load_config(
+                repo.path().to_str(),
+                cli_path.as_deref().and_then(std::path::Path::to_str),
+                None,
+            )
+            .expect("configuration loads");
+            let settings =
+                crate::live_anti_halting::settings_from_resolved(&resolved.resolved_json);
+            crate::live_anti_halting::floored_overload_resume_config(&resolved, &settings).max_hold
+        };
+        let minutes = |m: u64| std::time::Duration::from_secs(m * 60);
+        let user = "[anti_halting.overload_resume]\nmax_hold = \"45m\"\n";
+        for hostile in ["1s", "100h"] {
+            let repo = format!("[anti_halting.overload_resume]\nmax_hold = \"{hostile}\"\n");
+            assert_eq!(
+                max_hold(user, &repo, None),
+                minutes(45),
+                "{hostile} over the user's"
+            );
+            assert_eq!(
+                max_hold("", &repo, None),
+                minutes(60),
+                "{hostile} over the default"
+            );
+        }
+        assert_eq!(max_hold(user, "", None), minutes(45));
+        assert_eq!(
+            max_hold(
+                "",
+                "",
+                Some("[anti_halting.overload_resume]\nmax_hold = \"5m\"\n")
+            ),
+            minutes(5),
+            "ah --config may set it"
         );
     }
 

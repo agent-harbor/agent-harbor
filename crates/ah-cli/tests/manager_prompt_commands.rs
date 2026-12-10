@@ -142,7 +142,11 @@ fn manager_prompts_name_the_status_commands() {
         .collect::<Vec<_>>()
         .join("\n");
     let invocations = ah_invocations(&all);
-    for needle in ["ah agent status", "ah session list", "ah agent monitor"] {
+    for needle in [
+        "ah agent status",
+        "ah session list",
+        "ah agent notifications",
+    ] {
         assert!(
             invocations.iter().any(|i| i.starts_with(needle)),
             "no prompt documents `{needle}`"

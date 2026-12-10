@@ -1,0 +1,65 @@
+#+TITLE: The VM computer-use CLI has no drag verb and no region option for screenshot or ocr
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: specs/Computer-Use/VM-Powered-Computer-Use.md, crates/ah-vm-computer-use/src/main.rs
+  :spec: specs/Computer-Use/VM-Powered-Computer-Use.md § Primitive parity with =ah desktop=
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The only surface that exposes the VM-powered verbs today is the standalone =ah-vm-computer-use=
+  binary (the =ah desktop= session-backend/MCP wiring is deferred, see Related). Its dispatcher
+  (=run= in =src/main.rs=) accepts =screenshot=, =ocr=, =click=, =move=, =click-text=, =type=,
+  =key= and =wait-text=. There is no =drag= command, although the library has it
+  (=VncClient::drag=, =Screen::drag=, =input::drag_seq=). =screenshot= takes only =--out=, and
+  =ocr= takes no options: neither accepts a region, and the library has no sub-rectangle capture
+  or OCR entry point (=capture_framebuffer= returns the whole framebuffer; =FramebufferUpdateRequest=
+  is always issued for the full screen by the CLI path).
+
+* Expected
+
+  specs/Computer-Use/VM-Powered-Computer-Use.md § Primitive parity with =ah desktop=: "VM-powered
+  computer use exposes the **same visual verbs** as the =ah desktop= visual tier", with the table
+  rows =screenshot [--region]= ("Decode the current framebuffer (optionally a sub-rect)"),
+  =ocr [--region]=, and =click <x> <y>= / =move= / =drag= ("Send =PointerEvent=s at framebuffer
+  pixels"). The VM4 milestone defers only the =ah desktop= session/MCP wiring, not these verbs.
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  At agents 3ea0520f:
+  - =specs/Computer-Use/VM-Powered-Computer-Use.md=: lines 62-74.
+  - =crates/ah-vm-computer-use/src/main.rs=: lines 88-95 (dispatch), 142-176 (=cmd_screenshot=,
+    =cmd_ocr=), 325-341 (usage text).
+  - =crates/ah-vm-computer-use/src/client.rs=: line 148 (=drag=); =src/screen.rs=: line 62.
+  - =milestones/Computer-Use/VM-Powered-Computer-Use.milestones.org= § VM4 (deferred items name
+    only the session backend and MCP tools).
+
+* Suggested direction
+
+  Add =drag <x1> <y1> <x2> <y2>= over the existing library call, and either add =--region x,y,w,h=
+  (cropping the captured =Framebuffer= before encoding/OCR is enough; an incremental
+  =FramebufferUpdateRequest= is an optimisation) or drop =[--region]= from the spec table.
+
+* Related
+
+  - =milestones/Computer-Use/VM-Powered-Computer-Use.milestones.org= VM4 (the deferred
+    =ah desktop --vm= / MCP wiring, which is planned and not part of this issue).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A CLI test for the binary (no VM needed, using the crate's loopback RFB server from
+  =tests/loopback_socket.rs=): =ah-vm-computer-use --vnc-url vnc://127.0.0.1:<port> drag 10 10 50 50=
+  should produce press-move-release =PointerEvent=s at the server; today it exits non-zero with
+  an unknown-command error. Likewise =screenshot --region 0,0,8,8 --out f.ppm= should write an 8x8
+  image. Negative control: =click 10 10= against the same server succeeds.

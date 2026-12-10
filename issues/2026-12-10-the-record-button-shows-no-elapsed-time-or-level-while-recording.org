@@ -1,0 +1,41 @@
+#+TITLE: The Record button shows no elapsed time and no level meter while recording
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/pages/task-details/TaskDetailsPageView.tsx= (=composerControls=, =composer-record=)
+  :spec: =specs/Design-System/WebUI/instruction-card.md= CARD-27, § 2.5 The composer controls and Go
+  :severity: low -- the recording state is a fill and a red glyph only
+  :END:
+
+* Observed
+
+  While recording the button gets =barIconButtonClass({ on: composer.recording() })= and
+  a red mic (=text-status-error=), and its title changes (webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1082-1110@0abed1535a). The
+  composer VM exposes only =recording: Accessor<boolean>=
+  (webui/app/src/pages/task-details/composer-attachments.ts:71@0abed1535a): no start time or level.
+  The read-back panel (=VoicePanel=) is rendered only on the settings page
+  (webui/app/src/pages/settings/SettingsPageView.tsx:853), not in the card.
+
+* Expected
+
+  specs/Design-System/WebUI/instruction-card.md:263-269@0abed1535a (CARD-27): "the Record button shows the recording state by fill,
+  glyph and an elapsed time (not only red), and a level meter or pulse that stops under
+  reduced motion. The read-back ... replaces the text area's content with the corrected
+  transcript, corrections marked (underline plus colour), with OK and Cancel".
+
+* Evidence
+
+  =grep -n "elapsed\|level" composer-attachments.ts= finds nothing. The read-back part
+  depends on specs/Voice-Read-Back.md (status: Draft) and is noted, not the main point.
+
+* Reproduction / test idea
+
+  Story =pages-taskdetails--composer-recording= (missing, brief §9): press Record with a
+  stub recorder; expect an elapsed "0:03"-style label and a meter element.
+
+* Related
+
+  specs/Voice-Read-Back.md (Draft).

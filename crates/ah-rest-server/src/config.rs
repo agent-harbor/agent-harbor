@@ -581,6 +581,13 @@ pub struct ServerConfig {
     /// plain PostgreSQL `database_path` keeps its multi-tenant meaning.
     pub single_owner_postgres: bool,
 
+    /// This hub replica's node id when the hub runs as one of several
+    /// replicas on one database (`specs/Durable-Execution-State-and-HA.md`
+    /// § 10, FHA-M8): every session this server inserts is recorded as owned
+    /// by it (`ah_local_db::SessionOwnerStore`), so a peer's restart leaves
+    /// it alone. `None` on a single-node server, which owns every session.
+    pub replica_node_id: Option<String>,
+
     /// Enable CORS headers for development
     pub enable_cors: bool,
 
@@ -746,6 +753,12 @@ pub struct ServerConfig {
     /// daemon's credential registry (`credential_registry`), when it has one;
     /// without either, no payment is ever filled.
     pub payment_methods: Option<crate::payment_methods::SharedPaymentMethods>,
+    /// The history vault the hub opens the chat bundles it is sent with
+    /// (HSS6, HSS-AREQ10: the hub is a device of the vault;
+    /// [`crate::handlers::chat_history_import`]). `None` uses the vault of
+    /// the daemon's credential registry (`credential_registry`), when it has
+    /// one; without either, the chat-history import answers `503 no-vault`.
+    pub chat_history_vault: Option<crate::handlers::chat_history_import::SharedChatHistoryVault>,
     /// Where the secret-free facts of the sealed service credentials are read
     /// for `GET /api/v1/extensions/{name}/credential-status`
     /// ([`crate::service_credential_status`], operator decision R). `None`
@@ -1309,6 +1322,16 @@ pub struct ServerConfig {
     /// orphan of an operation nobody reads can run.
     pub operation_orphan_sweep_interval: std::time::Duration,
 
+    /// How often the budget-pause worker passes over the sessions paused by
+    /// budget (`specs/Spend-Circuit-Breakers.md` § "Graceful Pause, Smart
+    /// Inbox Escalation, and Resumption Flow"): each pass releases every
+    /// session no cap blocks any more (§ "Release when no cap blocks";
+    /// `crate::budget_release`) and then retires the idle agent processes
+    /// whose grace period has run out (`crate::budget_pause`). The first
+    /// pass runs when the server starts. A window that rolls over or a
+    /// policy change is acted on by the next pass.
+    pub budget_pause_poll_interval: std::time::Duration,
+
     /// The non-global hosts and networks a multi-tenant server's repository
     /// state fetcher, which the workspace feed consumes, may fetch from
     /// (`[workspace-feed] fetch-allow`, `specs/Configuration.md`;
@@ -1744,6 +1767,7 @@ impl Default for ServerConfig {
             metrics_listen: None,
             database_path,
             single_owner_postgres: false,
+            replica_node_id: None,
             enable_cors: false,
             jwt_secret: None,
             jwt_issuers: None,
@@ -1769,6 +1793,7 @@ impl Default for ServerConfig {
             endpoint_credentials: None,
             session_credentials: None,
             payment_methods: None,
+            chat_history_vault: None,
             service_credential_facts: None,
             compute_acquisition_guide: None,
             history_store_reader: None,
@@ -1873,6 +1898,7 @@ impl Default for ServerConfig {
             hosted_pg_names: None,
             operation_dispatch_lease: DEFAULT_OPERATION_DISPATCH_LEASE,
             operation_orphan_sweep_interval: DEFAULT_OPERATION_ORPHAN_SWEEP_INTERVAL,
+            budget_pause_poll_interval: crate::budget_pause::BUDGET_PAUSE_POLL_INTERVAL,
             workspace_feed_fetch_allow: crate::outbound_address::OutboundAllowList::none(),
             repository_fetcher: ah_repository_fetcher::FetcherConfig::server(),
             badge_merge_detector: Some(Default::default()),
@@ -2662,6 +2688,15 @@ pub struct RateLimitConfig {
 
     /// Burst size
     pub burst_size: u64,
+
+    /// Messages one session may send as itself per minute
+    /// (`specs/REST-Service/API.md` § Send Prompt, "A session as the
+    /// sender"); TOML `rate_limit.session_messages_per_minute`.
+    pub session_messages_per_minute: u32,
+
+    /// Messages from sessions one target session takes per minute; TOML
+    /// `rate_limit.session_messages_per_target_per_minute`.
+    pub session_messages_per_target_per_minute: u32,
 }
 
 impl Default for RateLimitConfig {
@@ -2669,6 +2704,9 @@ impl Default for RateLimitConfig {
         Self {
             requests_per_minute: 60,
             burst_size: 10,
+            session_messages_per_minute: crate::session_sender::DEFAULT_MESSAGES_PER_MINUTE,
+            session_messages_per_target_per_minute:
+                crate::session_sender::DEFAULT_MESSAGES_PER_TARGET_PER_MINUTE,
         }
     }
 }
@@ -3049,7 +3087,9 @@ impl ApiKeySources {
 /// or by root that neither its group nor others can access, but for the group
 /// read of a systemd credential ([`key_file_access_problem`]). Checked on the opened descriptor, so what is checked is
 /// what is read; opened non-blocking, so a FIFO in its place cannot hang the
-/// server's start. A key anyone else can read is not a credential.
+/// server's start. A key anyone else can read is not a credential. Each file
+/// of the named-key directory is read the same way
+/// ([`crate::auth::NamedApiKeys::load_dir`]).
 fn read_private_key_file(path: &std::path::Path) -> Result<String, String> {
     read_private_secret_file(path, "API key file")
 }
@@ -3125,16 +3165,14 @@ pub(crate) fn read_private_secret_file(
 ///   `fd_add_uid_acl_permission(uid, ACL_READ)`). The same rule as
 ///   `ah_proxy_ca_custody::systemd_credential::file_protection`.
 #[cfg(unix)]
-fn key_file_access_problem(
+pub(crate) fn key_file_access_problem(
     mode: u32,
     owner: u32,
     euid: u32,
     in_credentials_dir: bool,
 ) -> Option<String> {
-    if owner != euid && owner != 0 {
-        return Some(format!(
-            "is owned by uid {owner}, neither root nor this server's uid {euid}"
-        ));
+    if let Some(problem) = key_owner_problem(owner, euid) {
+        return Some(problem);
     }
     let mode = mode & 0o777;
     if owner == 0 && in_credentials_dir {
@@ -3157,6 +3195,37 @@ fn key_file_access_problem(
              alone{credential_hint}"
         )
     })
+}
+
+/// Why a directory of key files (`AH_API_KEYS_DIR`) with this `st_mode` and
+/// owner must not be used by `euid`.
+///
+/// The directory decides who can add, remove or replace a key and who can
+/// learn the clients' names, so it is held to the key-file rule
+/// ([`key_file_access_problem`]) without the systemd-credential exception:
+/// owned by `euid` or by root, and neither its group nor others may read,
+/// write or enter it (`mode & 0o077 == 0`).
+#[cfg(unix)]
+pub(crate) fn key_directory_access_problem(mode: u32, owner: u32, euid: u32) -> Option<String> {
+    key_owner_problem(owner, euid).or_else(|| {
+        let mode = mode & 0o777;
+        (mode & 0o077 != 0).then(|| {
+            format!(
+                "is accessible to its group or others (mode {mode:03o}); it must be its owner's \
+                 alone"
+            )
+        })
+    })
+}
+
+/// Why a key file or key directory owned by `owner` must not be used by
+/// `euid`: it must be `euid`'s or root's. Another user could rewrite it, so a
+/// root server would accept a key that user chose; root can rewrite any file
+/// anyway, so a root-owned key is no one else's choice.
+#[cfg(unix)]
+fn key_owner_problem(owner: u32, euid: u32) -> Option<String> {
+    (owner != euid && owner != 0)
+        .then(|| format!("is owned by uid {owner}, neither root nor this server's uid {euid}"))
 }
 
 /// The canonical path of the file `path` names, with the metadata of
@@ -3257,6 +3326,12 @@ pub struct TomlRateLimitConfig {
 
     /// Burst size
     pub burst_size: Option<u64>,
+
+    /// [`RateLimitConfig::session_messages_per_minute`].
+    pub session_messages_per_minute: Option<u32>,
+
+    /// [`RateLimitConfig::session_messages_per_target_per_minute`].
+    pub session_messages_per_target_per_minute: Option<u32>,
 }
 
 /// Platform section of TOML config
@@ -3744,6 +3819,14 @@ impl ServerConfig {
 
         if let Some(burst) = toml.rate_limit.burst_size {
             config.rate_limit.burst_size = burst;
+        }
+
+        if let Some(bound) = toml.rate_limit.session_messages_per_minute {
+            config.rate_limit.session_messages_per_minute = bound.max(1);
+        }
+
+        if let Some(bound) = toml.rate_limit.session_messages_per_target_per_minute {
+            config.rate_limit.session_messages_per_target_per_minute = bound.max(1);
         }
 
         // Merge platform config
@@ -4503,6 +4586,16 @@ mod toml_tests {
         let keys_dir = dir.path().join("keys");
         std::fs::create_dir(&keys_dir).unwrap();
         std::fs::write(keys_dir.join("laptop"), "key-a").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&keys_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(
+                keys_dir.join("laptop"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+        }
 
         let config = ServerConfig::default()
             .with_api_key_sources(&ApiKeySources {

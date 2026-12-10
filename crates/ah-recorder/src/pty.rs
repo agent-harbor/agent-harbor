@@ -1608,6 +1608,9 @@ pub struct RecordingSession {
     /// The session's OpenTelemetry span bridge, when attached
     /// ([`Self::attach_telemetry`]).
     telemetry: Option<crate::telemetry::RecorderTelemetry>,
+    /// The session's overload-resume rule (HD-AREQ6), which every session
+    /// event the recorder writes passes through ([`Self::overload_resume`]).
+    overload_resume: crate::overload_resume::OverloadResumeMonitor,
     /// Executor-side eager file-link scanner (M4). When present, PTY output is
     /// scanned for path tokens and resolved link spans are appended to the AHR
     /// alongside the `RecData` (as `RecAgentEvent` link-span records), so replay
@@ -1670,6 +1673,7 @@ impl RecordingSession {
             recording_terminal_state,
             fusion_buffer: None,
             telemetry: None,
+            overload_resume: crate::overload_resume::OverloadResumeMonitor::default(),
             link_scanner: None,
             link_event_idx: 0,
             input_gate: None,
@@ -1784,6 +1788,24 @@ impl RecordingSession {
     /// The session's span bridge, when attached.
     pub fn telemetry(&self) -> Option<&crate::telemetry::RecorderTelemetry> {
         self.telemetry.as_ref()
+    }
+
+    /// The session's overload-resume rule (HD-AREQ6,
+    /// [`crate::overload_resume`]): the writer of a session event runs it
+    /// through [`crate::overload_resume::OverloadResumeMonitor::observe`] and
+    /// writes the episode event it returns.
+    pub fn overload_resume(&self) -> &crate::overload_resume::OverloadResumeMonitor {
+        &self.overload_resume
+    }
+
+    /// Run `rule` as the session's overload-resume rule: the recorder
+    /// builds it under the launcher's `[anti_halting.overload_resume]` and
+    /// shares it (by cloning) with the parts that read it, the silence
+    /// policy among them. Called once, before the first session event is
+    /// written: it replaces the rule, and with it anything the default one
+    /// had observed.
+    pub fn set_overload_resume(&mut self, rule: crate::overload_resume::OverloadResumeMonitor) {
+        self.overload_resume = rule;
     }
 
     /// Feed a session event into the fusion buffer from an external source

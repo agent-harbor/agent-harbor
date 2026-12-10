@@ -26,16 +26,16 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
+use ah_config_types::agent_config::ConsentQuery;
 use ah_config_types::agent_config::validate::{TemplateFeatures, analyse_template};
-use ah_config_types::agent_config::{AgentConfigResolution, ConsentQuery};
 use ah_domain_types::AgentSoftware;
 use ah_scenario_format::agent_question::config_facet::{
-    COMMANDS, ConfigFacet, ConfigSupport, NativeForm,
+    COMMAND_HEADLESS, COMMANDS, ConfigFacet, ConfigSupport, NativeForm, shadowing_built_in_command,
 };
 pub use ah_scenario_format::agent_question::config_facet::{CommandFile, TemplateDialect};
 
 use super::delivery::{DeliveryPlanner, LaunchSite, NativeSites};
-use super::model_tiers::{ModelChoice, resolve_model, unmapped_tier_loss};
+use super::model_tiers::{ModelChoice, ModelTiers, TierUse, unresolved_tier_loss};
 use super::report::{LaunchReport, ReportLine, ReportResult};
 use super::{
     AgentConfigInputs, ConceptEmitter, ItemSource, NamedItem, TargetAgent, applies_to,
@@ -711,7 +711,7 @@ fn with_frontmatter(frontmatter: &Frontmatter<'_>, body: &str) -> String {
 
 /// Render `command` (with its template already translated) in `form`.
 /// `model` is the model the form carries, already resolved
-/// ([`super::model_tiers::resolve_model`]) and only where the facet records
+/// ([`super::model_tiers::ModelTiers::resolve`]) and only where the facet records
 /// the form's `model` feature ([`carries_model`]); `subagent` is the subagent
 /// the command runs in, only where the facet records the form's `subagent`
 /// feature.
@@ -915,8 +915,9 @@ enum Outcome {
     Render {
         native: NativeCommand,
         losses: Vec<String>,
-        /// The model tier the carried model was resolved from, if any.
-        tier: Option<String>,
+        /// The model tier the carried model was resolved from, if any (boxed to
+        /// keep the variant small).
+        tier: Option<Box<TierUse>>,
     },
     Refuse {
         result: ReportResult,
@@ -926,14 +927,14 @@ enum Outcome {
 
 /// Decide one command for `target`: read its template, check consent for a
 /// file template's shell expansion, check the feature set, resolve its model
-/// (a tier through `resolution`'s `model-tiers`) and render.
+/// (a tier through `tiers`) and render.
 pub fn decide(
     command: &CommandItem,
     target: &TargetAgent,
-    resolution: &AgentConfigResolution,
+    tiers: &ModelTiers<'_>,
     consent: &dyn ah_config_types::agent_config::ConsentLookup,
 ) -> Result<NativeCommand, (ReportResult, String)> {
-    match decide_inner(command, target, resolution, consent) {
+    match decide_inner(command, target, tiers, consent) {
         Outcome::Render { native, .. } => Ok(native),
         Outcome::Refuse { result, detail } => Err((result, detail)),
     }
@@ -942,7 +943,7 @@ pub fn decide(
 fn decide_inner(
     command: &CommandItem,
     target: &TargetAgent,
-    resolution: &AgentConfigResolution,
+    tiers: &ModelTiers<'_>,
     consent: &dyn ah_config_types::agent_config::ConsentLookup,
 ) -> Outcome {
     let refuse = |result, detail: String| Outcome::Refuse { result, detail };
@@ -1003,6 +1004,20 @@ fn decide_inner(
             "the capability model records no native command form for this agent version".into(),
         );
     };
+    // A command named like one of the agent's own slash commands would never
+    // run: typing its name runs the built-in (Copilot CLI 1.0.105's `/review`
+    // started its code-review agent, never the skill of that name).
+    let native_name = flat(&command.name);
+    if shadowing_built_in_command(target.agent, &native_name) {
+        return refuse(
+            ReportResult::Unsupported,
+            format!(
+                "`/{native_name}` is one of {}'s own commands, which runs instead of a command \
+                 of that name",
+                target.agent.display_name()
+            ),
+        );
+    }
     for (used, feature) in used_features(&analysis.features) {
         if !used {
             continue;
@@ -1035,14 +1050,19 @@ fn decide_inner(
     };
     // A per-command model the form cannot carry is dropped, not refused: the
     // command still runs, on the session's model. A tier resolves through
-    // `model-tiers` first (the resolver subagents use), and a tier with no
-    // model for the agent is the same kind of loss.
+    // `model-tiers`, else the world data (the resolver subagents use), and a
+    // tier with no model for the agent version is the same kind of loss.
     let mut model = None;
     let mut tier = None;
-    match resolve_model(command.model.as_deref(), target.agent, resolution) {
+    match tiers.resolve(command.model.as_deref()) {
         ModelChoice::Inherit => {}
-        ModelChoice::UnmappedTier(name) => {
-            losses.push(unmapped_tier_loss(&name, target.agent, "the command"));
+        ModelChoice::UnresolvedTier { tier, reason } => {
+            losses.push(unresolved_tier_loss(
+                tier,
+                target.agent,
+                &reason,
+                "the command",
+            ));
         }
         ModelChoice::Model {
             model: resolved,
@@ -1058,7 +1078,7 @@ fn decide_inner(
             }
             if carries_model(&facet) {
                 model = Some(resolved);
-                tier = resolved_from;
+                tier = resolved_from.map(Box::new);
             }
         }
     }
@@ -1087,6 +1107,19 @@ fn decide_inner(
         native: render(file, command, &translated, model.as_deref(), subagent),
         losses,
         tier,
+    }
+}
+
+/// Why a command is not delivered to a headless launch (`non_interactive`
+/// is `Some(true)`) of an agent whose facet records that a headless launch
+/// does not expand commands ([`COMMAND_HEADLESS`]); `None` otherwise.
+fn headless_refusal(target: &TargetAgent, non_interactive: Option<bool>) -> Option<String> {
+    if non_interactive != Some(true) {
+        return None;
+    }
+    match target.facet(COMMANDS).feature(COMMAND_HEADLESS) {
+        ConfigSupport::Unsupported(reason) => Some(reason.to_string()),
+        _ => None,
     }
 }
 
@@ -1119,6 +1152,7 @@ impl ConceptEmitter for Commands {
     ) {
         let commands = shadow(collect(inputs), "command", "commands", report);
         let sites = command_sites(target.agent);
+        let tiers = ModelTiers::new(inputs.resolution, target, delivery.launch());
         for command in commands {
             let mut line = ReportLine {
                 key: command.source.key("commands", &command.name),
@@ -1139,17 +1173,32 @@ impl ConceptEmitter for Commands {
                 report.push(line);
                 continue;
             }
-            match decide_inner(&command, target, inputs.resolution, inputs.consent) {
+            // A form whose agent expands commands only in its interactive
+            // session (Copilot CLI): nothing is written for a headless launch,
+            // and a launch of unknown mode carries the loss.
+            let headless = headless_refusal(target, delivery.launch().non_interactive);
+            match decide_inner(&command, target, &tiers, inputs.consent) {
                 Outcome::Refuse { result, detail } => {
                     line.result = result;
                     line.detail = detail;
                 }
+                Outcome::Render { .. } if headless.is_some() => {
+                    line.result = ReportResult::Unsupported;
+                    line.detail = headless.unwrap_or_default();
+                }
                 Outcome::Render {
                     native,
-                    losses,
+                    mut losses,
                     tier,
                 } => match delivery.place(&sites, &native.relative, native.contents.into_bytes()) {
                     Ok(placement) => {
+                        if delivery.launch().non_interactive.is_none() {
+                            if let ConfigSupport::Unsupported(reason) =
+                                target.facet(COMMANDS).feature(COMMAND_HEADLESS)
+                            {
+                                losses.push(format!("in a headless launch: {reason}"));
+                            }
+                        }
                         if let Some(tier) = tier {
                             report.use_model_tier(&tier, format!("command {}", native.native_name));
                         }
@@ -1169,6 +1218,7 @@ impl ConceptEmitter for Commands {
             }
             report.push(line);
         }
+        tiers.record_refusals(report);
     }
 }
 
@@ -1177,6 +1227,8 @@ mod tests {
     //! The translator's edge cases, on literal templates, and the per-command
     //! decision on real files in temporary directories; nothing is mocked.
     use super::*;
+    use crate::agent_config::LaunchFacts;
+    use ah_config_types::agent_config::AgentConfigResolution;
     use std::path::Path;
 
     fn t(template: &str, arguments: &[&str], dialect: TemplateDialect) -> Result<String, Missing> {
@@ -1430,16 +1482,17 @@ mod tests {
             layer("repo", ConfigScopeTier::Untrusted, &config),
         );
         let none: HashSet<ConsentQuery> = HashSet::new();
-        let no_tiers = AgentConfigResolution::default();
-        let (result, detail) =
-            decide(&repo, &target(AgentSoftware::Gemini), &no_tiers, &none).unwrap_err();
+        let no_config = AgentConfigResolution::default();
+        let gemini = target(AgentSoftware::Gemini);
+        let no_tiers = ModelTiers::new(&no_config, &gemini, &LaunchFacts::default());
+        let (result, detail) = decide(&repo, &gemini, &no_tiers, &none).unwrap_err();
         assert_eq!(result, ReportResult::Withheld, "{detail}");
         let granted = HashSet::from([ConsentQuery {
             key: "agent-config.commands.sum.prompt".into(),
             text: "Sum: !{git log -1}\n".into(),
             scope: "repo".into(),
         }]);
-        let native = decide(&repo, &target(AgentSoftware::Gemini), &no_tiers, &granted).unwrap();
+        let native = decide(&repo, &gemini, &no_tiers, &granted).unwrap();
         assert!(
             native.contents.contains("!{git log -1}"),
             "{}",
@@ -1447,18 +1500,16 @@ mod tests {
         );
         // Consent binds the text: a changed file is withheld again.
         std::fs::write(dir.path().join("sum.md"), "Sum: !{git log -2}\n").unwrap();
-        let (result, _) =
-            decide(&repo, &target(AgentSoftware::Gemini), &no_tiers, &granted).unwrap_err();
+        let (result, _) = decide(&repo, &gemini, &no_tiers, &granted).unwrap_err();
         assert_eq!(result, ReportResult::Withheld);
         let user = command(file, layer("user", ConfigScopeTier::Configured, &config));
-        assert!(decide(&user, &target(AgentSoftware::Gemini), &no_tiers, &none).is_ok());
+        assert!(decide(&user, &gemini, &no_tiers, &none).is_ok());
         // A missing file is reported, not dropped.
         let missing = command(
             TemplateSource::File("absent.md".into()),
             layer("user", ConfigScopeTier::Configured, &config),
         );
-        let (result, detail) =
-            decide(&missing, &target(AgentSoftware::Gemini), &no_tiers, &none).unwrap_err();
+        let (result, detail) = decide(&missing, &gemini, &no_tiers, &none).unwrap_err();
         assert_eq!(result, ReportResult::Unsupported);
         assert!(detail.starts_with("prompt-file:"), "{detail}");
     }
@@ -1489,24 +1540,23 @@ mod tests {
             &ah_config_types::agent_config::NoConsent,
         );
         let consent = std::collections::HashSet::<ConsentQuery>::new();
-        let decide_for = |item: &CommandItem, agent| match decide_inner(
-            item,
-            &target(agent),
-            &tiers,
-            &consent,
-        ) {
-            Outcome::Render {
-                native,
-                losses,
-                tier,
-            } => (native, losses, tier),
-            Outcome::Refuse { detail, .. } => panic!("{agent:?} hosts it: {detail}"),
+        let decide_for = |item: &CommandItem, agent| {
+            let target = target(agent);
+            let resolver = ModelTiers::new(&tiers, &target, &LaunchFacts::default());
+            match decide_inner(item, &target, &resolver, &consent) {
+                Outcome::Render {
+                    native,
+                    losses,
+                    tier,
+                } => (native, losses, tier.map(|used| used.tier)),
+                Outcome::Refuse { detail, .. } => panic!("{agent:?} hosts it: {detail}"),
+            }
         };
 
         item.model = Some("fast".into());
         let (native, losses, tier) = decide_for(&item, AgentSoftware::Claude);
         assert!(losses.is_empty(), "{losses:?}");
-        assert_eq!(tier.as_deref(), Some("fast"));
+        assert_eq!(tier, Some(ah_world_data::ModelTier::Fast));
         assert!(
             native.contents.contains("model: haiku"),
             "{}",
@@ -1587,14 +1637,11 @@ mod tests {
             (AgentSoftware::CursorCli, "git-summary.md", "/git-summary"),
             (AgentSoftware::Grok, "git-summary.md", "/git-summary"),
         ];
+        let no_config = AgentConfigResolution::default();
         for (agent, relative, native_name) in expect {
-            let native = decide(
-                &item,
-                &target(agent),
-                &AgentConfigResolution::default(),
-                &consent,
-            )
-            .unwrap();
+            let target = target(agent);
+            let tiers = ModelTiers::new(&no_config, &target, &LaunchFacts::default());
+            let native = decide(&item, &target, &tiers, &consent).unwrap();
             assert_eq!(native.relative, Path::new(relative), "{agent:?}");
             assert_eq!(native.native_name, native_name, "{agent:?}");
         }
@@ -1613,13 +1660,11 @@ mod tests {
             layer("user", ConfigScopeTier::Configured, dir.path()),
         );
         let consent = std::collections::HashSet::<ConsentQuery>::new();
+        let no_config = AgentConfigResolution::default();
         let at = |agent, version: &str| {
-            decide(
-                &item,
-                &TargetAgent::new(agent, Some(version.to_string())),
-                &AgentConfigResolution::default(),
-                &consent,
-            )
+            let target = TargetAgent::new(agent, Some(version.to_string()));
+            let tiers = ModelTiers::new(&no_config, &target, &LaunchFacts::default());
+            decide(&item, &target, &tiers, &consent)
         };
         let (result, detail) = at(AgentSoftware::Codex, "codex-cli 0.167.1").unwrap_err();
         assert_eq!(result, ReportResult::Unsupported);

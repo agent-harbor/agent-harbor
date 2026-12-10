@@ -28,6 +28,15 @@
         "--features"
         "ah-cli/vault-os-keychain"
       ];
+      # APR-AREQ14/15 (specs/Interactive-Login-Requests.md): the key-custody
+      # broker (`ah server key-custody --decision-keys`) holds approval
+      # front-ends' decision keys in the TPM through tpm2-tss
+      # (`ah-cli`'s `key-custody-tpm` feature). Linux only; tpm2-tss is a
+      # build input of the derivations that pass these flags.
+      linuxKeyCustodyTpmFeatures = pkgs.lib.optionals isLinux [
+        "--features"
+        "ah-cli/key-custody-tpm"
+      ];
       portableLinuxDynamicLinker =
         if pkgs.stdenv.hostPlatform.system == "aarch64-linux" then
           "/lib/ld-linux-aarch64.so.1"
@@ -1003,6 +1012,9 @@
         ++ pkgs.lib.optionals isLinux [
           pkgs.libseccomp
           pkgs.alsa-lib
+          # The TPM backend of the key-custody broker's decision keys
+          # (`linuxKeyCustodyTpmFeatures`).
+          pkgs.tpm2-tss
         ];
         env = {
           ORT_LIB_LOCATION = "${pkgs.onnxruntime}/lib";
@@ -1040,7 +1052,8 @@
           "ah-mcp-connector"
         ]
         # The Secret Service on Linux, as in `ah-binary` below.
-        ++ linuxSecretServiceFeatures;
+        ++ linuxSecretServiceFeatures
+        ++ linuxKeyCustodyTpmFeatures;
         doCheck = false; # Skip tests for faster builds
         meta = with pkgs.lib; {
           description = "Agent Harbor CLI (unwrapped)";
@@ -1188,6 +1201,9 @@
         ++ pkgs.lib.optionals isLinux [
           pkgs.libseccomp
           pkgs.alsa-lib
+          # The TPM backend of the key-custody broker's decision keys
+          # (`linuxKeyCustodyTpmFeatures`).
+          pkgs.tpm2-tss
         ];
         cargoBuildFlags = [
           # `--bin` alone resolves only within the workspace's default members
@@ -1235,7 +1251,8 @@
         # (specs/Remote-LLM-Proxy-Trust.md § CA trust and key custody,
         # decision Q52). The store's libdbus is vendored (built from source
         # by `libdbus-sys`), so no system library is added.
-        ++ linuxSecretServiceFeatures;
+        ++ linuxSecretServiceFeatures
+        ++ linuxKeyCustodyTpmFeatures;
         doCheck = false; # Skip tests for faster builds
         # Provide default sandbox tools dir to the binary and wrap to set env for runtime discovery
         env = {
@@ -1838,6 +1855,11 @@
               # packages in a NixOS system's environment.systemPackages.
               install -Dm0644 ${../packaging/linux/polkit/org.agentharbor.approval.policy} \
                 $out/share/polkit-1/actions/org.agentharbor.approval.policy
+              # APR-AREQ14/15: the polkit action the key-custody broker
+              # authenticates the person with before it signs an approval
+              # front-end's decision (ah_key_custody::decision).
+              install -Dm0644 ${../packaging/linux/polkit/dev.agentharbor.approvals.decide.policy} \
+                $out/share/polkit-1/actions/dev.agentharbor.approvals.decide.policy
             ''}
           '';
 
@@ -3227,7 +3249,11 @@
         sandbox-crates-musl = workspaceStaticRustPlatform.buildRustPackage {
           pname = "ah-sandbox-crates-musl-check";
           version = agentHarborVersion;
-          src = rustWorkspaceSource;
+          # Without the WebUI bundle: none of these crates embeds it, and
+          # with it every WebUI landing rebuilt the check behind a hermetic
+          # Yarn and Vite build (specs/Agents-Branch-Gates.md AGG-AREQ1;
+          # scripts/hooks/test_sandbox_musl_trigger.py SandboxMuslSourceTest).
+          src = rustWorkspaceSourceWithoutWebui;
           cargoLock = workspaceCargoLock;
           cargoBuildFlags = [
             "--package"

@@ -22,12 +22,14 @@
 //! 3. The capture wrapper is how the launch reaches its endpoint at all
 //!    (AntiGravity with `--llm-api`): capture.
 //! 4. `AH_REQUEST_CAPTURE` is `0`/`false`/`no`/`off`: no capture.
-//! 5. `AH_REQUEST_CAPTURE` is `1`/`true`/`yes`/`on`/`required`: capture.
-//! 6. Otherwise, the default: capture, unless the launch points the agent at an
-//!    endpoint of its own (`--llm-api`, `--llm-api-proxy-url`, or the agent's
-//!    base-URL variable, see [`provider_endpoint_env_vars`]). Capture routes
-//!    cover production provider hosts only, and the wrapper would move Claude
-//!    off such an endpoint by pointing `ANTHROPIC_BASE_URL` at the MITM.
+//! 5. Otherwise, the default: capture, unless the launch's endpoint is an
+//!    Agent Harbor LLM API proxy (`--llm-api-proxy-url`), which captures the
+//!    traffic itself. A launch that points the agent at an endpoint of its own
+//!    (`--llm-api`, or the agent's base-URL variable, see
+//!    [`provider_endpoint_env_vars`]) is captured like any other, and the
+//!    wrapper forwards its traffic to that endpoint (HL24, operator decision
+//!    of 2026-12-03). `AH_REQUEST_CAPTURE` set to `1`/`true`/`yes`/`on`/
+//!    `required` names this default; it changes no outcome.
 //!
 //! Nothing here adds a flag or a variable: `--no-monitoring`,
 //! `AH_REQUEST_CAPTURE` and `AH_REQUEST_CAPTURE_ACTIVE` all predate it.
@@ -94,9 +96,9 @@ pub enum RequestCaptureSetting {
     /// Unset, empty, or a value that is neither an opt-out nor a requirement:
     /// the default applies.
     Default,
-    /// `1`, `true`, `yes`, `on` or `required`: capture even a launch that has
-    /// an endpoint of its own. Hermetic tests use it to route a provider host
-    /// to a local backend.
+    /// `1`, `true`, `yes`, `on` or `required`: names the default explicitly
+    /// (specs/LLM-Request-Capture.md § "When capture runs"); it wraps exactly
+    /// the launches the default wraps.
     Required,
     /// `0`, `false`, `no` or `off`: no capture, monitoring otherwise on.
     Disabled,
@@ -138,10 +140,11 @@ pub struct CaptureLaunch {
     /// (AntiGravity with `--llm-api`, which has no base-URL override). Such a
     /// launch is wrapped whatever `AH_REQUEST_CAPTURE` says.
     pub capture_is_the_route: bool,
-    /// The launch points the agent at an endpoint of its own: `--llm-api`,
-    /// `--llm-api-proxy-url`, or the agent's base-URL variable
-    /// ([`provider_endpoint_overridden_in_env`]).
-    pub endpoint_overridden: bool,
+    /// The launch's endpoint is an Agent Harbor LLM API proxy
+    /// (`--llm-api-proxy-url`), which captures the traffic itself, so the
+    /// launch is not wrapped. An endpoint of the launch's own (`--llm-api`,
+    /// a base-URL variable) is not this: such a launch is captured.
+    pub endpoint_is_agent_harbor_proxy: bool,
 }
 
 /// The one predicate deciding whether a launch is wrapped with transparent
@@ -160,8 +163,9 @@ pub fn transparent_request_capture_enabled(
     }
     match RequestCaptureSetting::from_env(&env) {
         RequestCaptureSetting::Disabled => false,
-        RequestCaptureSetting::Required => true,
-        RequestCaptureSetting::Default => !launch.endpoint_overridden,
+        RequestCaptureSetting::Required | RequestCaptureSetting::Default => {
+            !launch.endpoint_is_agent_harbor_proxy
+        }
     }
 }
 
@@ -272,7 +276,7 @@ mod tests {
     const MONITORED: CaptureLaunch = CaptureLaunch {
         monitoring_enabled: true,
         capture_is_the_route: false,
-        endpoint_overridden: false,
+        endpoint_is_agent_harbor_proxy: false,
     };
 
     #[test]
@@ -330,7 +334,6 @@ mod tests {
 
         let route = CaptureLaunch {
             capture_is_the_route: true,
-            endpoint_overridden: true,
             ..MONITORED
         };
         assert!(transparent_request_capture_enabled(
@@ -343,22 +346,57 @@ mod tests {
             env_of(&[(REQUEST_CAPTURE_ENV, "off")])
         ));
 
-        let own_endpoint = CaptureLaunch {
-            endpoint_overridden: true,
-            ..MONITORED
-        };
-        assert!(!transparent_request_capture_enabled(
-            own_endpoint,
-            env_of(&[])
-        ));
+        // `required` names the default; it changes no outcome.
         assert!(transparent_request_capture_enabled(
-            own_endpoint,
+            MONITORED,
             env_of(&[(REQUEST_CAPTURE_ENV, "required")])
         ));
         // A stale marker value other than `1` is not a nesting marker.
         assert!(transparent_request_capture_enabled(
             MONITORED,
             env_of(&[(REQUEST_CAPTURE_ACTIVE_ENV, "0")])
+        ));
+    }
+
+    /// HL24 (specs/LLM-Request-Capture.md § "When capture runs": "A launch
+    /// with its own endpoint is captured"): a monitored launch is wrapped by
+    /// default whether or not it points the agent at an endpoint of its own;
+    /// only one given an Agent Harbor LLM API proxy (`--llm-api-proxy-url`)
+    /// is not, since that proxy captures the traffic itself, and `required`
+    /// does not change that. `--no-monitoring`, `AH_REQUEST_CAPTURE=0` and
+    /// the nesting marker still turn capture off.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_launch_with_its_own_endpoint_is_captured_by_default() {
+        // An own endpoint (`--llm-api`, a base-URL variable) is not an input
+        // of the decision at all: the monitored default is captured.
+        assert!(transparent_request_capture_enabled(MONITORED, env_of(&[])));
+        let agent_harbor_proxy = CaptureLaunch {
+            endpoint_is_agent_harbor_proxy: true,
+            ..MONITORED
+        };
+        assert!(!transparent_request_capture_enabled(
+            agent_harbor_proxy,
+            env_of(&[])
+        ));
+        assert!(!transparent_request_capture_enabled(
+            agent_harbor_proxy,
+            env_of(&[(REQUEST_CAPTURE_ENV, "required")])
+        ));
+        assert!(!transparent_request_capture_enabled(
+            CaptureLaunch {
+                monitoring_enabled: false,
+                ..MONITORED
+            },
+            env_of(&[])
+        ));
+        assert!(!transparent_request_capture_enabled(
+            MONITORED,
+            env_of(&[(REQUEST_CAPTURE_ENV, "0")])
+        ));
+        assert!(!transparent_request_capture_enabled(
+            MONITORED,
+            env_of(&[(REQUEST_CAPTURE_ACTIVE_ENV, "1")])
         ));
     }
 

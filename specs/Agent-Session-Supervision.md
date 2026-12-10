@@ -511,6 +511,38 @@ so no adapter invents its own:
    incomplete installation (a loaded runtime root and no activation store, or an
    activation store with no usable runtime) launches nothing.
 
+### SS-17: A native launch fixes and records its native session id before the spawn
+
+_Operator decision 2026-12-09 (milestone M5a, Q2); this text approved by the
+operator on 2026-12-09._ When a supervised session runs a native CLI whose
+selected capability entry declares a launch option that fixes the native
+session id (`DiscoveryMethod::FixedAtLaunch`, section 6), the daemon chooses
+that id itself and records it before anything starts. Rationale: §3 requires
+the obligation to hold the native session identity, and SS-4 requires
+recovery to reuse a proven one; an id that only the lost process knew cannot
+be resumed, and one AH chose and recorded first can. Satisfaction is observed
+in the obligation of a supervised native launch, which names the native
+session id before its launch fence is consumed, and in the argv the agent
+was started with, which passes that same id.
+
+- **Chosen by the daemon.** The daemon generates a fresh random UUID for the
+  launch, in the format the entry's identity accepts.
+- **Recorded before the spawn.** The id is committed as the obligation's
+  native session id (`native_session_id`) before the one-shot launch fence is
+  consumed (§3.1 rule 4, SS-1), so a crash at any later point leaves the id
+  with the recoverable intent.
+- **Passed with the entry's option.** The launch passes the recorded id with
+  the option the entry declares (`claude --session-id <uuid>` for Claude
+  Code). The capsule's arguments are the arguments actually passed, so they
+  name the same id.
+- **Write-once.** A recorded native session id is never replaced. Recording
+  the same value again changes nothing; recording a different value is
+  refused, and the recorded value stays.
+- **No fixed-id option, no recorded-id resume.** An entry that declares no
+  such option is not recoverable by resuming a recorded native id. Learning
+  the id after the launch (from a hook, the native store or an output
+  stream) is not specified here.
+
 ### 3.2 The daemon launches supervised sessions
 
 _Operator decision 2026-11-25._ The operator's words: "It is fine if we rely on
@@ -804,9 +836,23 @@ The details below were settled in implementing these requirements (M4 P3,
   larger than the cap is still kept, alone, so the cap never costs the latest
   report. A runner that starts finds its session's spool and replays its
   latest report first. A spool whose last report was delivered is gone when
-  the runner exits; one whose last report never reached a daemon stays, for
-  the session's next runner. _Amendments (M4 P3 review, 2026-11-25): the
+  the runner exits; one whose last report never reached a daemon stays, as
+  evidence only (next paragraph). _Amendments (M4 P3 review, 2026-11-25): the
   encoded name, the single-report case and the undelivered spool._
+  **What the spool is for.** _Operator decision 2026-12-09; this text is
+  pending the operator's review of this edit._ The spool covers only the
+  daemon's absences while the runner is alive: a runner that is still running
+  when a daemon comes back delivers its kept report through Replay. It is not
+  the path by which the end record of a runner that has exited reaches the
+  daemon: a later runner runs under a later epoch and stores nothing of an
+  earlier one. The end record of a gone runner is the `ExecutionEndRecord` the
+  runner writes in its manifest (§3.4), which recovery (milestone M5) reads
+  from there. An undelivered spool that outlives its runner is evidence only,
+  removed by the spool cleanup below. Rationale: the manifest already holds
+  that record, and a second store of it would have to agree with the first.
+  Observation: an agent that ends while no daemon runs leaves its end record
+  in the manifest, and a daemon that returns while the runner is still alive
+  stores the runner's kept report.
 - **Spool cleanup.** _Manager decision 2026-11-26, not yet seen by the
   operator._ Rehydration removes the spool of a session whose obligation is
   terminal when the file holds no report or its latest report was delivered
@@ -898,6 +944,29 @@ sequence:
     session identity and current epoch, persist the new execution identity, and
     only then report the session as live.
 
+**When the supervisor runs.** _Operator decision 2026-12-09 (milestone M5a,
+Q6); this text approved by the operator on 2026-12-09._ Besides its pass at
+startup, the daemon runs a supervisor pass whenever it stores an `ended`
+runner report (§3.3), and a periodic pass every `supervision.reconcile-interval`
+([Configuration.md § `[supervision]` Section](Configuration.md#supervision-section);
+default 30 s, from 5 s to 10 min). The triggers of §10 that start an
+immediate eligible reconciliation are additional to these.
+
+**No snapshot restore after a confirmed local loss.** _Operator decision
+2026-12-09 (milestone M5a, Q4); this text approved by the operator on
+2026-12-09._ Step 8's restore of the last fenced branch snapshot is not
+required when step 6 confirmed the old execution gone through the
+session-cgroup tier (§3.4 rule 3) and the session's workspace is a local
+working copy on the host where that confirmation was made. Recovery then
+resumes on the workspace as it is, with the durable session history.
+Rationale: after that confirmation no process of the old execution exists to
+write to the workspace, so there is no stale write after the fence to
+discard. Any other confirmation tier, and any workspace that is not such a
+local working copy (on another host or inside a VM, for example), still
+restores as step 8 states. Satisfaction is
+observed in a recovery after a session-cgroup confirmation, whose relaunch
+runs on the unchanged workspace with no snapshot selected or restored.
+
 A surviving current-epoch runner may be adopted without launching a process or
 rerunning a prerequisite command. Its readiness is reconciled independently;
 any later replacement remains gated on a current ready proof.
@@ -966,9 +1035,109 @@ connection is still served: fencing it is the reconciliation's decision
 identity the obligation published, so a daemon that restarted after a
 hand-over refuses it until the hand-over publishes its successor's identity.
 
+**Pausing and resuming a daemon-launched session.** _Operator decisions
+2026-12-08 (the first, which refused a session without a session cgroup, was
+changed the same day: pause must work on every operating system, also where
+cgroups cannot be used); this text approved by the operator on 2026-12-08,
+the per-thread reading marked below by the manager._ This is an authoritative
+requirement for every supervised session the daemon launched or adopted, on
+every platform:
+
+- **Outcome.** A pause stops every process of the session's containment, the
+  agent and the builds and helpers it started, and a resume lets all of them
+  continue. The session's containment controller (§9) performs both, behind
+  the same `ProcessContainer` pause contract on every platform, with the first
+  mechanism below that it can use for this session:
+  - **Linux, session cgroup.** The controller freezes the session cgroup of
+    §3.4 through the cgroup v2 `cgroup.freeze` interface, and thaws it on
+    resume. This is the preferred mechanism.
+  - **Linux, process tree.** Where the session cgroup cannot be used (no
+    cgroup v2, no delegated cgroup, a cgroup this user cannot write, or a
+    runner started without the containment of §3.4), the controller stops
+    the exact process tree with signals: `SIGSTOP` to the execution's
+    recorded process group and to every descendant of the recorded root,
+    found through pidfd or `/proc` and each checked against its birth
+    identity, repeated until a pass finds no member left running so that a
+    process forked during the pass is stopped too. A resume sends `SIGCONT`
+    to the same members. A member that has left both the process group and
+    the root's descendants cannot be found, the same limit as the
+    process-group tier of §3.4 rule 2.
+  - **macOS.** The macOS controller stops the same process tree the same way,
+    through its process-group and birth-identity containment (milestone M4m).
+  - **Windows.** The controller suspends every process of the session's Job
+    Object and resumes them on resume (milestone M4w).
+- **Answered only once verified.** A pause is answered as paused only after
+  the controller has observed every process of the containment stopped: the
+  kernel reports the cgroup frozen (`frozen 1` in its `cgroup.events`), every
+  thread of every member found reads as stopped (state `T` in
+  `/proc/<pid>/task/<tid>/stat` on Linux; _amendment (M4 review, 2026-12-08),
+  approved by the manager on the operator's decision of 2026-12-08, checked
+  against the diff: every thread, not only the main thread_,
+  where a thread stopped by its tracer (`t`) or exited (`Z`) cannot run
+  either; a process's own `/proc/<pid>/stat` shows only its main thread,
+  which can read `T` while another thread has not stopped; the equivalent
+  state on macOS), or every thread of every process
+  of the Job Object is suspended. A resume is answered as running only after
+  the controller has observed the same processes running again. The answer,
+  and the paused state the daemon records, name the mechanism used
+  (`cgroup-freeze`, `signal-stop` or `job-suspend`), and a resume, also one
+  after a daemon restart, undoes the mechanism the pause used.
+- **Refused only when nothing works.** Where no mechanism can stop the
+  containment, for example every signal is refused, or the processes are not
+  all observed stopped within the bound, the controller undoes what it did
+  (thaws the cgroup, sends `SIGCONT` to the members it stopped, resumes the
+  threads it suspended) and the pause is refused with an error that says why;
+  the session's recorded state is not changed. The daemon never answers that
+  a session is paused while any of its processes keeps running.
+- **Only the session's containment.** A pause touches nothing outside the
+  session's containment: not the runner's own unit or process, not the
+  daemon, not a process outside the recorded tree (a PID reused by another
+  process fails its birth-identity check and is not signalled), and not a
+  shared service prepared outside the session's containment (§9.1).
+- **Rationale.** A session's work is every process in its containment, so
+  signalling only the agent lets its builds and helpers run on, and a pause
+  that reports success while the work goes on misleads the operator. A pause
+  that works only where a cgroup can be written would leave sessions on
+  macOS, Windows and restricted Linux hosts without one.
+- **Observation.** Satisfaction is observed in a paused session whose whole
+  process tree, a child the agent started included, makes no progress while
+  it is paused and continues after the resume, once through the session
+  cgroup and once on Linux with the session cgroup made unusable (the
+  process-tree mechanism), each answer naming its mechanism; and in a pause
+  that no mechanism can perform, which is refused while the session keeps
+  running and its recorded state is unchanged.
+
 No replacement may run while a previous execution can still mutate shared
 state or produce authoritative output. This is the same epoch fencing plus
 STONITH rule defined by [Task & Branch Resource Management](Task-Resource-Management.md#8-actor-liveness-fencing-and-split-brain-safe-restart).
+
+### SS-18: A relaunched execution is verified as the expected session before it is live
+
+_Operator decision 2026-12-09 (milestone M5a, Q3); this text approved by the
+operator on 2026-12-09._ Step 12's "the recovered actor represents the
+expected session identity and current epoch" is established, for a native
+CLI execution that resumed a recorded native session id (SS-17), by all of
+the following:
+
+- the runner's verified process identity (§3.1 rule 5) is reported at the new
+  execution epoch the recovery claim advanced to;
+- the argv rendered for the relaunch, from the entry recovery selected (SS-8),
+  names the recorded native session id in the entry's resume operation; and
+- where the capability entry declares a hook that reports the agent's own
+  session id, that report, received from the relaunched execution, names the
+  recorded id. Whether an entry declares such a hook is recorded per entry in
+  the capability registry (section 6). Where it declares none, the first two
+  suffice.
+
+Until all that apply hold, the execution identity is not persisted as the
+obligation's and the session is not reported live; a check that fails is a
+failed recovery attempt (SS-19). Rationale: a process at the right epoch
+running the right argv may still have started a fresh native session (for
+example when the native store of the id was missing), and only the agent's
+own report can show that; an entry without such a report gives no stronger
+evidence than its argv. Satisfaction is observed in a relaunch whose hook
+report names another id, which is refused and never reported live, and in
+one whose checks all hold, which is.
 
 ## 5. Recovery classification and continuation input
 
@@ -996,6 +1165,14 @@ reboot, maintenance) resumes with the binaries
 selects: the recorded agent executable under `new-sessions`, the current one
 under `eager`. A planned daemon upgrade with a surviving execution changes no
 binary in the runner.
+
+**The OOM row's resource policy is the backoff.** _Operator decision
+2026-12-09 (milestone M5a, Q9); this text approved by the operator on
+2026-12-09._ "Apply resource/backoff policy" in the OOM row means the
+recovery backoff of SS-19 and nothing else: the relaunch keeps the launch
+capsule as recorded, its resource settings included. Giving a relaunch other
+resources (a memory limit, for example) changes the capsule, and needs a
+requirement of its own before any recovery does it.
 
 OOM-specific wording is forbidden without authoritative OOM evidence. A host
 boot change is durable evidence of restart, not of OOM. Planned-maintenance
@@ -1174,6 +1351,14 @@ safe-checkpoint definition are specified once, for upgrades and recoveries
 alike, in
 [Live-Upgrades.md § Session Activity, Checkpoints and Restart Capture](Live-Upgrades.md#session-activity-checkpoints-and-restart-capture)
 (LU-AREQ8, LU-AREQ9).
+
+**Known gap: no restart capture yet.** _Operator decision 2026-12-09
+(milestone M5a, Q8); this text approved by the operator on 2026-12-09._ No
+producer of the capture exists until Live-Upgrades' capture (LU-AREQ8) is
+implemented. Until then recovery passes no restart capture to the recovery
+decision (`decide_recovery`), so no capture forces an instruction or adds a
+summary to one. The requirement above is unchanged: it is unmet until the
+capture exists, and every recovery then passes it.
 
 ### SS-10: A recovery instruction is a typed, versioned, system-attributed record
 
@@ -1439,6 +1624,8 @@ Resume support is a property of the exact agent integration and version, not a
 timeless Boolean on an agent enum. A versioned `RecoveryCapability` defines:
 
 - durable identity kind and discovery method;
+- whether a hook of the agent reports its own session id, which recovery
+  verification checks (SS-18);
 - native-state export/import or provider-query method;
 - resume, attach, and request-status operations;
 - `WakeBehavior`: `AttachOnly`, `NativeAutoContinue`,
@@ -2228,6 +2415,20 @@ attempt and operation rows after a race.
   instruction, and a second fence with another id is refused. Stopping the
   fenced replacement physically is the runner's (milestone M4) and precedes
   the release of resources (§12.2).
+  _Amendment (M4, 2026-12-07), approved by the operator on 2026-12-08:_ it also
+  precedes the terminal commit that names the fence, as milestone M4's
+  deliverable states. The commit is refused until each launched replacement
+  of the current epoch carrying that fence is recorded stopped: the stop acts
+  only on the recorded fence, finds the replacement's runner from its
+  manifest, which must name the session and the attempt's epoch (a manifest
+  of another epoch is not the replacement's, and nothing is signalled through
+  it), retires the runner by its PID and start time (its unit's stop, or a
+  pidfd), fences the agent's recorded execution through the containment
+  controller, and records the confirmation with the boundary that proved
+  absence (§3.4 rule 3) on the attempt. A tree that is not confirmed gone
+  records nothing, and the commit stays refused (§4 step 6: an unreachable
+  execution is not assumed dead). A replacement of an earlier epoch needs its
+  fence only.
 - **Stale completion.** A proof for another execution epoch loses the swap.
   While an open in-place operation has fenced its source generation, the
   terminal commit is refused: a completion of that generation is stale, and
@@ -2235,9 +2436,14 @@ attempt and operation rows after a race.
   rollback (§7.8). A fork child records its own identities, so its source's
   proof names none of them and is refused.
 
-A refusal changes nothing. The store's implementation is `commit_terminal`
-and `fence_recovery_replacement` in
-`crates/ah-local-db/src/session_obligations.rs`.
+A refusal changes nothing. The store's implementation is `commit_terminal`,
+`fence_recovery_replacement` and `record_replacement_stop` in
+`crates/ah-local-db/src/session_obligations.rs` (migration
+`20261208130000_session_recovery_replacement_stop`); the physical stop is
+`stop_fenced_replacement` in
+`crates/ah-session-supervision/src/replacement_stop.rs`, through the kill
+path it shares with an adopted runner's owner
+(`crates/ah-session-supervision/src/runner_stop.rs`).
 
 **Implementation.** The capability's decision is
 `RecoveryCapability::evaluate_completion` and `judge_execution_end` in
@@ -2522,6 +2728,42 @@ AH exposes, without secrets:
 - current attempt, next retry, blocking reason, and message disposition; and
 - an append-only timeline of claim, fence, stop, restore, attach/launch,
   instruction, adoption, completion, and terminal actions.
+
+### SS-19: Automatic recovery attempts are limited per session and backed off
+
+_Operator decision 2026-12-09 (milestone M5a, Q5); this text approved by the
+operator on 2026-12-09._ The bounded exponential backoff with jitter above
+has these numbers, each a `host` configuration key of
+[Configuration.md § `[supervision]` Section](Configuration.md#supervision-section):
+
+- **Attempt limit.** A session makes at most
+  `supervision.recovery-max-attempts` automatic recovery attempts in a row
+  (default 3).
+- **Delay.** After the n-th failed attempt in a row, the next attempt is
+  scheduled no earlier than a delay drawn uniformly from zero to
+  min(`supervision.recovery-backoff-max`,
+  `supervision.recovery-backoff-initial` × 2^(n−1)): doubling from the
+  initial delay (default 5 s), capped at the maximum (default 5 min), with
+  full jitter
+  ([Exponential Backoff And Jitter](https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/)).
+  The scheduled time is the decision's `backoff_not_before_ms`.
+- **Failed attempt.** An attempt fails when its launch fails, when its
+  relaunched execution is not verified as the expected session (SS-18), or
+  when that execution is lost again before the count resets.
+- **Reset.** The count returns to zero once a recovered execution has stayed
+  live for `supervision.recovery-backoff-max`. It counts attempts for the
+  backoff only: the recovery generation (SS-12) never resets.
+- **Exhaustion.** When an attempt fails and no attempt remains, the
+  supervisor records `recovery_blocked` with the cause of the failure and
+  `automatic_attempts_exhausted` set, and schedules no further automatic
+  attempt. The obligation stays open and non-terminal (SS-3).
+
+Rationale: a session whose recovery keeps failing, for example one that
+exhausts its memory again on every resume, must not relaunch in a tight
+loop, and it must not close either: SS-3 makes an exhausted budget a visible
+block, not an end. Satisfaction is observed in the scheduled times of
+successive failed attempts, which stay within the bounds above, and in the
+block recorded after the last attempt with the obligation still open.
 
 ### 10.1 Canonical product events
 

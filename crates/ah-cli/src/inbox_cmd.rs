@@ -612,6 +612,7 @@ fn kind_label(kind: InboxItemKind) -> &'static str {
         InboxItemKind::EndedTurn => "turn ended",
         InboxItemKind::PermissionGate => "permission",
         InboxItemKind::LoginRequest => "login",
+        InboxItemKind::LoginExpired => "login expired",
         InboxItemKind::ApprovalRequest => "approval",
         InboxItemKind::AsyncFeedback => "feedback",
         InboxItemKind::BudgetApprovalRequired => "budget approval",

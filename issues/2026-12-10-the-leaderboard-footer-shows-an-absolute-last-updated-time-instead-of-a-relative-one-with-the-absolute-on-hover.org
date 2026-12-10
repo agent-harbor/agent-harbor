@@ -1,0 +1,34 @@
+#+TITLE: The leaderboard footer shows an absolute "Last updated: <time>" at the far right instead of "N total battles · Last updated 3 m ago" with the absolute time on hover
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/pages/leaderboard/LeaderboardPageView.tsx= (=LeaderboardPageView=)
+  :spec: =specs/Design-System/WebUI/arena-leaderboard.md= ARENA-27, § 2.2
+  :severity: low -- copy/format
+  :END:
+
+* Observed
+
+  webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:182-187@0abed1535a: =justify-between= with
+  "{totalBattles} total battles" and "Last updated: {props.lastUpdated}"; =lastUpdated= is the string the service
+  returns verbatim (the stand-in's ='2026-04-16 10:30 UTC'=, webui/app/src/stand-ins/arena.ts:244), with no
+  relative formatting and no =title=/=<time>=.
+
+* Expected
+
+  arena-leaderboard.md:146-147@0abed1535a (ARENA-27): ""N total battles · Last updated 3 m ago" (12–13 px `--text-secondary`), relative time with the absolute on hover."
+
+* Evidence
+
+  Read of LeaderboardPageView.tsx. Inferred from code reading.
+
+* Reproduction / test idea
+
+  vitest with a fixed clock: =lastUpdated= 3 minutes ago renders "Last updated 3 m ago" inside a =<time datetime title>= carrying the absolute time.
+
+* Related
+
+  ARENA-29 stale-rows "Last updated" (milestones/2026-11-30-WebUI-Brief-Gaps.milestones.org:209).
