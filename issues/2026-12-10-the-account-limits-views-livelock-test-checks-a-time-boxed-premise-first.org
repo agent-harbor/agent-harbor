@@ -1,0 +1,44 @@
+#+TITLE: The account-limits view's livelock test checks a time-boxed premise first, so its revert check fails on the premise under load
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: roster/al-view-c2 (HF-al-view2 merge-back onto agents d94048ff21c8), nixos-ci-bare-002 under load, the gate's revert check of =a_stream_of_writes_livelocks_no_view_read=
+  :area: =crates/ah-rest-server/src/handlers/account_limits.rs= (the test =a_stream_of_writes_livelocks_no_view_read=)
+  :END:
+
+* Observed
+
+  The revert check restores the reader-driven rebuild (=view.rs= as before
+  HF-al-view2), which livelocks reads under a stream of writes. The test
+  failed, but on its premise, not on the livelock:
+
+  #+begin_example
+  FAIL [  15.585s] (2/2) ah-rest-server handlers::account_limits::tests::a_stream_of_writes_livelocks_no_view_read
+  the premise: 48 reads answered
+  #+end_example
+
+  The test runs its readers and writers for a fixed window (40 s timeout),
+  then asserts =outcome.len() >= 50= ("the premise: N reads answered")
+  before it asserts the bound on the slowest read. On a loaded host, the
+  reverted code answers fewer reads in the window, so the premise trips
+  first, and the defect's own signal ("the readers livelock (each rebuilds
+  again while writes keep coming)" or "the slowest read took ...") is never
+  reached. 48 against 50 depends on the host's load, not on the defect, so
+  the revert check can't count it as proof.
+
+* Expected
+
+  The revert check fails on a signal specific to the livelock, on any host
+  load. Either the premise counts something the window does not bound (run
+  until 50 reads are answered or the timeout, then assert the livelock), or
+  the livelock gets its own deterministic signal: for example a count of
+  rebuilds restarted by a newer write, asserted at or below a fixed number.
+
+* Notes
+
+  The HF-al-view2 merge-back (C2) records this test's revert as NOT
+  PROVEN. Its falsification rests on
+  =a_saturated_main_pool_and_a_dropped_reader_stall_no_view_read=, whose
+  revert check fails on "the view took the write while MAIN was saturated"
+  or "the readers hang (the reader-driven rebuild waits on MAIN)".
