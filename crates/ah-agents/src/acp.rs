@@ -49,12 +49,15 @@ impl AcpAgent {
     /// The credential name (`crate::llm_credentials`) of the agent an ACP
     /// launch runs: it decides which of the launching process's credentials
     /// the cleared environment keeps (`crate::launch_env::clear_inherited_env`).
-    /// Read from the binary's file name first (`claude-code-acp`, `codex-acp`,
-    /// `gemini`, `copilot`, `cursor-agent`, `agy`, …), then from the rest of
-    /// the command line, for an agent started through a package runner
-    /// (`npx @zed-industries/claude-code-acp`). An agent it does not recognise
-    /// keeps none.
-    fn credential_agent(binary_name: &str, command_line: &str) -> &'static str {
+    /// Read from the program's file name (`claude-code-acp`, `codex-acp`,
+    /// `gemini`, `copilot`, `cursor-agent`, `agy`, …) or, for a package
+    /// runner (`npx`, `bunx`, `pnpm dlx`, `uvx`, …), from the name of the
+    /// package it runs (`@zed-industries/claude-code-acp@latest`), never from
+    /// another argument or a directory: an agent whose model, flags or
+    /// install path merely mention another agent (`my-agent --model
+    /// claude-sonnet`, `/opt/claude-tools/my-agent`) is not that agent. An
+    /// agent it does not recognise keeps none.
+    fn credential_agent(program: &str, args: &[String]) -> &'static str {
         const AGENTS: &[(&str, &str)] = &[
             ("claude", "claude"),
             ("codex", "codex"),
@@ -67,18 +70,52 @@ impl AcpAgent {
             ("cursor", "cursor-cli"),
             ("antigravity", "antigravity"),
         ];
-        let find = |text: &str| {
-            let text = text.to_ascii_lowercase();
-            AGENTS.iter().find(|(needle, _)| text.contains(needle)).map(|(_, agent)| *agent)
+        // The program's file name, without a directory or an extension
+        // (`agy.exe`), in either path spelling.
+        let file = program.rsplit(['/', '\\']).next().unwrap_or(program);
+        let stem = Path::new(file).file_stem().and_then(|stem| stem.to_str()).unwrap_or(file);
+        let stem = stem.to_ascii_lowercase();
+        let name = match Self::package_runner_package(&stem, args) {
+            Some(package) => package,
+            None => stem,
         };
-        let stem = Path::new(binary_name)
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or(binary_name);
-        if stem.eq_ignore_ascii_case("agy") {
+        if name == "agy" {
             return "antigravity";
         }
-        find(binary_name).or_else(|| find(command_line)).unwrap_or("acp")
+        AGENTS
+            .iter()
+            .find(|(needle, _)| name.contains(needle))
+            .map_or("acp", |(_, agent)| *agent)
+    }
+
+    /// The bare name of the package (or installed command) a package runner
+    /// runs (`npx -y @zed-industries/claude-code-acp@latest` →
+    /// `claude-code-acp`): the first argument that is not an option, after
+    /// the runner's own subcommand (`pnpm dlx`, `yarn exec`, `npm exec`,
+    /// `pipx run`), without its scope and version. `None` when `runner` is
+    /// not a package runner, or it names no package.
+    fn package_runner_package(runner: &str, args: &[String]) -> Option<String> {
+        let subcommands: &[&str] = match runner {
+            "npx" | "bunx" | "pnpx" | "uvx" => &[],
+            "pnpm" | "yarn" => &["dlx", "exec"],
+            "npm" => &["exec", "x"],
+            "pipx" => &["run"],
+            _ => return None,
+        };
+        let mut rest = args.iter().map(String::as_str).filter(|arg| !arg.starts_with('-'));
+        if !subcommands.is_empty() && !rest.next().is_some_and(|first| subcommands.contains(&first))
+        {
+            return None;
+        }
+        let package = rest.next()?;
+        // `@scope/name@version` → `name`; `name@version` → `name`;
+        // `name==version` (pipx, uvx) → `name`.
+        let unscoped = match package.strip_prefix('@') {
+            Some(scoped) => scoped.split_once('/').map_or(scoped, |(_, name)| name),
+            None => package,
+        };
+        let name = unscoped.split(['@', '=']).next().unwrap_or(unscoped);
+        (!name.is_empty()).then(|| name.to_ascii_lowercase())
     }
 
     /// Create a new ACP agent executor using the best-effort binary resolution
@@ -457,7 +494,7 @@ impl AgentExecutor for AcpAgent {
         Self::prepare_grok_acp_launch(&mut launch, &config, &mut cmd).await?;
 
         let acp_command_line = launch.to_command_string();
-        let credential_agent = Self::credential_agent(&binary_name, &acp_command_line);
+        let credential_agent = Self::credential_agent(&binary_name, &launch.args);
         cmd.arg("--acp-agent-cmd").arg(&acp_command_line);
 
         // codex-acp: Set up CODEX_HOME
@@ -971,31 +1008,55 @@ mod tests {
     }
 
     /// The agent an ACP launch runs keeps its own credentials through the
-    /// cleared environment, whether its binary names it, a package runner's
-    /// argument does (the Manager's `npx @zed-industries/claude-code-acp`), or
-    /// it is one of the agents whose binaries do not say "acp" (Copilot,
-    /// Cursor's agent, Antigravity's `agy`, a Manager ACP kind).
+    /// cleared environment, whether its program names it, the package a
+    /// package runner runs does (the Manager's `npx
+    /// @zed-industries/claude-code-acp`), or it is one of the agents whose
+    /// binaries do not say "acp" (Copilot, Cursor's agent, Antigravity's
+    /// `agy`, a Manager ACP kind). Only the program's file name and the
+    /// runner's package count: an argument or a directory that mentions
+    /// another agent hands it no credentials (fleet-review-1 finding 6).
     #[test]
-    fn the_credential_agent_follows_the_acp_command_line() {
-        for (binary, command_line, expected) in [
-            ("claude-code-acp", "claude-code-acp", "claude"),
+    fn the_credential_agent_follows_the_acp_program() {
+        for (program, args, expected) in [
+            ("claude-code-acp", &[][..], "claude"),
             (
                 "npx",
-                "npx -y @zed-industries/claude-code-acp@latest",
+                &["-y", "@zed-industries/claude-code-acp@latest"][..],
                 "claude",
             ),
-            ("codex-acp", "codex-acp", "codex"),
-            ("gemini", "gemini --experimental-acp", "gemini"),
-            ("copilot", "copilot --acp", "copilot"),
-            ("cursor-agent", "cursor-agent acp", "cursor-cli"),
-            ("agy", "agy --acp", "antigravity"),
-            ("agy.exe", "agy.exe --acp", "antigravity"),
-            ("my-acp-agent", "my-acp-agent --stdio", "acp"),
+            ("bunx", &["codex-acp@1.2.0"][..], "codex"),
+            (
+                "pnpm",
+                &["dlx", "@zed-industries/claude-code-acp"][..],
+                "claude",
+            ),
+            ("uvx", &["goose-acp==1.0"][..], "goose"),
+            ("codex-acp", &[][..], "codex"),
+            ("gemini", &["--experimental-acp"][..], "gemini"),
+            ("copilot", &["--acp"][..], "copilot"),
+            ("cursor-agent", &["acp"][..], "cursor-cli"),
+            ("agy", &["--acp"][..], "antigravity"),
+            ("agy.exe", &["--acp"][..], "antigravity"),
+            ("/opt/agents/bin/Claude-Code-ACP", &[][..], "claude"),
+            ("my-acp-agent", &["--stdio"][..], "acp"),
+            // What only an argument or a directory says is not the agent.
+            ("my-agent", &["--model", "claude-sonnet"][..], "acp"),
+            ("/opt/claude-tools/my-agent", &[][..], "acp"),
+            (
+                "npx",
+                &["-y", "my-agent", "--model", "claude-sonnet"][..],
+                "acp",
+            ),
+            ("pnpm", &["exec", "claude-code-acp"][..], "claude"),
+            ("npm", &["exec", "--", "@google/gemini-cli"][..], "gemini"),
+            ("pnpm", &["install", "claude-code-acp"][..], "acp"),
+            ("npx", &[][..], "acp"),
         ] {
+            let args: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
             assert_eq!(
-                AcpAgent::credential_agent(binary, command_line),
+                AcpAgent::credential_agent(program, &args),
                 expected,
-                "{command_line}"
+                "{program} {args:?}"
             );
         }
     }

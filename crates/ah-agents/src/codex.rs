@@ -2083,10 +2083,12 @@ impl AgentExecutor for CodexAgent {
         // former `shell_environment_policy.inherit=all`,
         // which handed a command everything Codex had. A configured
         // `tool-environment` setting comes later on the command line and
-        // still applies.
-        cmd.args(crate::launch_env::codex_tool_env_policy_args(&[
-            HTTP_PROVIDER_TOKEN_ENV,
-        ]));
+        // can narrow the policy, never widen it (the launcher writes its
+        // policy again after it: see `agent_config_args` below).
+        cmd.args(crate::launch_env::codex_tool_env_policy_args(
+            &[HTTP_PROVIDER_TOKEN_ENV],
+            &[],
+        ));
 
         // EP16: the compaction observer hooks, with the trust state Codex
         // requires before running them, and the compaction instructions as
@@ -2384,7 +2386,25 @@ impl AgentExecutor for CodexAgent {
                 "dropped agent-config overrides outside the launch-environment allowlist"
             );
         }
-        cmd.args(agent_config_args);
+        cmd.args(&agent_config_args);
+        // A configured `tool-environment` setting (`exclude`, `inherit`) or a
+        // consented native `shell_environment_policy` override writes the
+        // tool policy after the launcher did (above), and on Codex's command
+        // line a later write of a key replaces it, and a write of the whole
+        // table replaces the table. Whenever they write it, the launcher
+        // writes its `include_only` again, and an `exclude` that is its own
+        // extended by the configured one: configuration narrows what a
+        // command the model runs receives and never hands it the provider's
+        // bearer token or a name outside the base allowlist
+        // (`crate::launch_env::configured_codex_tool_exclude`).
+        if let Some(configured) =
+            crate::launch_env::configured_codex_tool_exclude(&agent_config_args)
+        {
+            cmd.args(crate::launch_env::codex_tool_env_policy_args(
+                &[HTTP_PROVIDER_TOKEN_ENV],
+                &configured,
+            ));
+        }
         crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
 
         let mut prompt_file = None;
@@ -4887,7 +4907,8 @@ Options:
             "wrapped Codex argv should preserve exec mode; {}",
             log.failure_hint()
         );
-        let tool_policy = crate::launch_env::codex_tool_env_policy_args(&[HTTP_PROVIDER_TOKEN_ENV]);
+        let tool_policy =
+            crate::launch_env::codex_tool_env_policy_args(&[HTTP_PROVIDER_TOKEN_ENV], &[]);
         assert!(
             args.windows(tool_policy.len()).any(|window| window == tool_policy)
                 && !args.iter().any(|arg| arg.starts_with("shell_environment_policy.inherit")),

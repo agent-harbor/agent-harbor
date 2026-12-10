@@ -15,7 +15,10 @@
 //! `inherit = "all"`). Each test here exports those variables in the parent,
 //! launches a stub agent binary that records the environment it received, and
 //! checks that they did not arrive while `PATH`, `HOME`, `TERM`, `LANG` and the
-//! agent's own credential still do.
+//! agent's own credential still do. The parent's preload names, besides a
+//! foreign library, a file with the command-trace shim's own name in a
+//! directory Agent Harbor never resolves, and the parent sets the loader's
+//! and GTK's module paths: none of them may reach the agent either.
 
 use ah_agents::fake_agent_cli::{FakeAgentCli, FakeAppendLog, FakeLogValue};
 use ah_agents::{AgentExecutor, AgentLaunchConfig, claude::ClaudeAgent, codex::CodexAgent};
@@ -26,16 +29,17 @@ use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 /// Variables the parent exports for its own purposes that no agent may
-/// inherit: a forge token, a cloud secret, an SSH agent socket and a loader
-/// preload that is not Agent Harbor's own.
-const LEAKS: [(&str, &str); 4] = [
+/// inherit: a forge token, a cloud secret, an SSH agent socket, a loader
+/// preload that is not Agent Harbor's own (its value is set per test by
+/// [`ParentEnvironment`], to files it creates), and the search paths that
+/// make a program load a library or a GTK module.
+const LEAKS: [(&str, &str); 6] = [
     ("GH_TOKEN", "ghp_launch_env_leak_probe"),
     ("AWS_SECRET_ACCESS_KEY", "aws-launch-env-leak-probe"),
     ("SSH_AUTH_SOCK", "/tmp/ah-launch-env-leak-probe/agent.sock"),
-    (
-        "LD_PRELOAD",
-        "/nonexistent/ah-launch-env-leak-probe/libprobe.so",
-    ),
+    ("LD_PRELOAD", "set by ParentEnvironment"),
+    ("LD_LIBRARY_PATH", "/tmp/ah-launch-env-leak-probe/lib"),
+    ("GTK_MODULES", "ah-launch-env-leak-probe"),
 ];
 
 /// The controls: what every agent still receives from the parent.
@@ -88,12 +92,36 @@ impl Drop for EnvVarGuard {
 /// that have fixed values, and `home` as the home directory.
 struct ParentEnvironment {
     _guards: Vec<EnvVarGuard>,
+    /// A library with the command-trace shim's file name, in a directory of
+    /// its own that Agent Harbor never resolves a shim in: the parent's
+    /// preload names it (with a foreign library), and it must not reach the
+    /// agent although its name is the shim's.
+    impostor: PathBuf,
+    _preload_dir: TempDir,
 }
 
 impl ParentEnvironment {
     fn new(home: &Path, own_credentials: &[(&'static str, &'static str)]) -> Self {
-        let mut guards: Vec<EnvVarGuard> =
-            LEAKS.iter().map(|(name, value)| EnvVarGuard::set(name, value)).collect();
+        let preload_dir = TempDir::new().expect("create preload probe directory");
+        let foreign = preload_dir.path().join("libprobe.so");
+        let impostor = preload_dir.path().join(format!(
+            "lib{}.so",
+            ah_command_trace_proto::shim_artifact::SHIM_LIB_NAME
+        ));
+        for library in [&foreign, &impostor] {
+            std::fs::write(library, b"").expect("create preload probe library");
+        }
+        let preload = format!("{}:{}", foreign.display(), impostor.display());
+        let mut guards: Vec<EnvVarGuard> = LEAKS
+            .iter()
+            .map(|(name, value)| {
+                if *name == "LD_PRELOAD" {
+                    EnvVarGuard::set(name, &preload)
+                } else {
+                    EnvVarGuard::set(name, value)
+                }
+            })
+            .collect();
         guards.extend(KEPT.iter().map(|(name, value)| EnvVarGuard::set(name, value)));
         guards.push(EnvVarGuard::set("TERM", TERM_VALUE));
         guards.push(EnvVarGuard::set("LANG", LANG_VALUE));
@@ -117,7 +145,11 @@ impl ParentEnvironment {
         for (name, value) in own_credentials {
             guards.push(EnvVarGuard::set(name, value));
         }
-        Self { _guards: guards }
+        Self {
+            _guards: guards,
+            impostor,
+            _preload_dir: preload_dir,
+        }
     }
 }
 
@@ -218,18 +250,22 @@ fn is_command_trace_shim(entry: &str) -> bool {
 /// What every launch must deliver and withhold, whatever the agent.
 fn assert_cleared_environment(
     received: &BTreeMap<String, String>,
+    parent: &ParentEnvironment,
     home: &Path,
     parent_path: &str,
     own_credential: (&str, &str),
 ) {
+    let impostor = parent.impostor.to_string_lossy();
     for (name, value) in LEAKS {
         let got = received.get(name).map(String::as_str).unwrap_or_default();
         // A preload may come back as Agent Harbor's own command-trace shim
         // when the test runs under it (the shim re-injects itself into the
-        // programs it sees started); nothing else may.
+        // programs it sees started); nothing else may, least of all the
+        // parent's library that only borrows the shim's name.
         let foreign = if name == "LD_PRELOAD" {
-            got.split(|c: char| c == ':' || c.is_whitespace())
-                .any(|entry| !entry.is_empty() && !is_command_trace_shim(entry))
+            got.split(|c: char| c == ':' || c.is_whitespace()).any(|entry| {
+                !entry.is_empty() && (entry == impostor || !is_command_trace_shim(entry))
+            })
         } else {
             !got.is_empty()
         };
@@ -300,7 +336,7 @@ async fn claude_starts_from_a_cleared_environment() {
     );
 
     let parent_path = std::env::var("PATH").unwrap_or_default();
-    let _parent = ParentEnvironment::new(home.path(), &[own]);
+    let parent = ParentEnvironment::new(home.path(), &[own]);
     let _binary = EnvVarGuard::set("AH_CLAUDE_BINARY", &binary);
 
     let config = AgentLaunchConfig::new(home.path())
@@ -314,7 +350,7 @@ async fn claude_starts_from_a_cleared_environment() {
     log.record("child_stderr", String::from_utf8_lossy(&output.stderr));
 
     let received = log.last_invocation();
-    assert_cleared_environment(&received, home.path(), &parent_path, own);
+    assert_cleared_environment(&received, &parent, home.path(), &parent_path, own);
     assert!(
         output.status.success(),
         "stub Claude must exit successfully"
@@ -334,7 +370,7 @@ async fn codex_starts_from_a_cleared_environment() {
     let binary = install_stub(binary_dir.path(), "codex", &recorded_variables(own.0), &log);
 
     let parent_path = std::env::var("PATH").unwrap_or_default();
-    let _parent = ParentEnvironment::new(home.path(), &[own]);
+    let parent = ParentEnvironment::new(home.path(), &[own]);
     let _binary = EnvVarGuard::set("AH_CODEX_BINARY", &binary);
 
     let config = AgentLaunchConfig::new(home.path())
@@ -348,7 +384,7 @@ async fn codex_starts_from_a_cleared_environment() {
     log.record("child_stderr", String::from_utf8_lossy(&output.stderr));
 
     let received = log.last_invocation();
-    assert_cleared_environment(&received, home.path(), &parent_path, own);
+    assert_cleared_environment(&received, &parent, home.path(), &parent_path, own);
     assert!(output.status.success(), "stub Codex must exit successfully");
 }
 
@@ -387,17 +423,26 @@ fn string_list(value: &toml::Value) -> Vec<String> {
 impl ToolPolicy {
     /// Apply every `-c`/`--config` override of `args` that writes the policy,
     /// in order, as Codex does: the value is TOML, or a bare string when it
-    /// does not parse.
+    /// does not parse. A later write of a key replaces an earlier one
+    /// (`codex-rs/common/src/config_override.rs`, `apply_toml_override`).
     fn from_args(args: &[String]) -> Self {
         let mut policy = Self::default();
         let mut index = 0;
-        while index + 1 < args.len() {
-            if matches!(args[index].as_str(), "-c" | "--config") {
-                policy.apply_override(&args[index + 1]);
+        while index < args.len() {
+            let arg = args[index].as_str();
+            if matches!(arg, "-c" | "--config") {
+                if let Some(value) = args.get(index + 1) {
+                    policy.apply_override(value);
+                }
                 index += 2;
-            } else {
-                index += 1;
+                continue;
             }
+            if let Some(value) = arg.strip_prefix("--config=") {
+                policy.apply_override(value);
+            } else if let Some(value) = arg.strip_prefix("-c").filter(|value| !value.is_empty()) {
+                policy.apply_override(value);
+            }
+            index += 1;
         }
         policy
     }
@@ -416,7 +461,10 @@ impl ToolPolicy {
             .and_then(|mut table| table.remove("value"))
             .unwrap_or_else(|| toml::Value::String(raw.trim().to_string()));
         match &path[1..] {
+            // A write of the whole table replaces it: every key it does not
+            // name is back at Codex's default.
             [] => {
+                *self = Self::default();
                 if let Some(table) = value.as_table() {
                     for (key, inner) in table {
                         self.apply_key(key, inner);
@@ -443,12 +491,17 @@ impl ToolPolicy {
             "exclude" => self.exclude = string_list(value),
             "include_only" => self.include_only = string_list(value),
             "set" => {
-                if let Some(table) = value.as_table() {
-                    for (name, inner) in table {
-                        self.set
-                            .insert(name.clone(), inner.as_str().unwrap_or_default().to_string());
-                    }
-                }
+                self.set = value
+                    .as_table()
+                    .map(|table| {
+                        table
+                            .iter()
+                            .map(|(name, inner)| {
+                                (name.clone(), inner.as_str().unwrap_or_default().to_string())
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
             }
             _ => {}
         }
@@ -554,92 +607,150 @@ async fn codex_tool_commands_do_not_inherit_everything() {
     );
     let _binary = EnvVarGuard::set("AH_CODEX_BINARY", "true");
 
-    for interactive in [false, true] {
-        let config = AgentLaunchConfig::new(home.path())
-            .working_dir(work.path())
-            .prompt("launch environment probe")
-            .copy_credentials(false)
-            .interactive(interactive);
-        let command = CodexAgent::new().prepare_launch(config).await.expect("prepare Codex");
-        let args: Vec<String> = command
-            .as_std()
-            .get_args()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
-        let policy = ToolPolicy::from_args(&args);
-        log.record(&format!("interactive={interactive} args"), &args);
-        log.record(&format!("interactive={interactive} policy"), &policy);
+    // What Shared Agent Configuration may add after the launcher's own
+    // policy: none; a configured `tool-environment.exclude`, which must
+    // extend the launcher's `exclude` and not replace it (fleet-review-1
+    // finding 2); and consented native overrides that would replace the
+    // whole table or widen `include_only`.
+    const CONFIGURED_EXCLUDED: &str = "AH_LAUNCH_ENV_EXCLUDED_BY_CONFIG";
+    let configurations: [(&str, Vec<String>); 4] = [
+        ("no configuration", Vec::new()),
+        (
+            "a configured exclude",
+            vec![
+                "-c".to_string(),
+                format!("shell_environment_policy.exclude=[\"{CONFIGURED_EXCLUDED}\"]"),
+            ],
+        ),
+        (
+            "a whole-table override",
+            vec![
+                "-c".to_string(),
+                "shell_environment_policy={inherit=\"all\"}".to_string(),
+            ],
+        ),
+        (
+            "a native include_only",
+            vec![
+                "-c".to_string(),
+                "shell_environment_policy.include_only=[\"*\"]".to_string(),
+            ],
+        ),
+    ];
 
-        assert!(
-            !(policy.inherit == "all" && policy.include_only.is_empty()),
-            "interactive={interactive}: Codex's tool commands inherit Codex's whole \
-             environment: {policy:?}"
-        );
+    for (label, agent_config_args) in &configurations {
+        for interactive in [false, true] {
+            let case = format!("{label}, interactive={interactive}");
+            let mut config = AgentLaunchConfig::new(home.path())
+                .working_dir(work.path())
+                .prompt("launch environment probe")
+                .copy_credentials(false)
+                .interactive(interactive);
+            config.agent_config_args = agent_config_args.clone();
+            let command = CodexAgent::new().prepare_launch(config).await.expect("prepare Codex");
+            let args: Vec<String> = command
+                .as_std()
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            let policy = ToolPolicy::from_args(&args);
+            log.record(&format!("{case} args"), &args);
+            log.record(&format!("{case} policy"), &policy);
 
-        // What Codex itself receives from this launch, and the parent's own
-        // environment (what an unfiltered Codex would hold): from neither may
-        // a tool command get the secrets or Codex's key. A launch that selects
-        // Codex's HTTP-only ChatGPT provider also hands Codex that provider's
-        // bearer token in an `AH_` variable, which no tool command may get.
-        let mut agent_env = effective_environment(&command);
-        agent_env.insert(
-            "AH_CODEX_OPENAI_ACCESS_TOKEN".to_string(),
-            "launch-env-chatgpt-token".to_string(),
-        );
-        let parent_env: BTreeMap<String, String> = std::env::vars().collect();
-        for (source, vars) in [("agent", &agent_env), ("parent", &parent_env)] {
-            let tools = policy.tool_environment(vars);
-            log.record(
-                &format!("interactive={interactive} {source} tool env"),
-                &tools,
+            assert!(
+                !(policy.inherit == "all" && policy.include_only.is_empty()),
+                "{case}: Codex's tool commands inherit Codex's whole environment: {policy:?}"
             );
-            for (name, _) in LEAKS {
-                // A preload the launch kept is Agent Harbor's own injection
-                // library, which every tool command must keep loading; the
-                // parent's foreign one never gets that far (see above).
-                if name == "LD_PRELOAD" && source == "parent" {
-                    continue;
+
+            // What Codex itself receives from this launch, and the parent's
+            // own environment (what an unfiltered Codex would hold): from
+            // neither may a tool command get the secrets or Codex's key. A
+            // launch that selects Codex's HTTP-only ChatGPT provider also
+            // hands Codex that provider's bearer token in an `AH_` variable,
+            // which no tool command may get. The `AH_` name the configured
+            // exclude lists would otherwise pass `AH_*`.
+            let mut agent_env = effective_environment(&command);
+            let mut parent_env: BTreeMap<String, String> = std::env::vars().collect();
+            for vars in [&mut agent_env, &mut parent_env] {
+                vars.insert(
+                    "AH_CODEX_OPENAI_ACCESS_TOKEN".to_string(),
+                    "launch-env-chatgpt-token".to_string(),
+                );
+                vars.insert(CONFIGURED_EXCLUDED.to_string(), "configured".to_string());
+            }
+            for (source, vars) in [("agent", &agent_env), ("parent", &parent_env)] {
+                let tools = policy.tool_environment(vars);
+                log.record(&format!("{case} {source} tool env"), &tools);
+                for (name, _) in LEAKS {
+                    // A preload the launch kept is Agent Harbor's own
+                    // injection library, which every tool command must keep
+                    // loading; the parent's foreign one never gets that far
+                    // (see above).
+                    if name == "LD_PRELOAD" && source == "parent" {
+                        continue;
+                    }
+                    assert!(
+                        !tools.contains_key(name),
+                        "{case}: {name} reaches Codex's tool commands from the {source} \
+                         environment"
+                    );
                 }
-                assert!(
-                    !tools.contains_key(name),
-                    "interactive={interactive}: {name} reaches Codex's tool commands from \
-                     the {source} environment"
-                );
-            }
-            for name in [
-                "OPENAI_API_KEY",
-                "CODEX_API_KEY",
-                "AH_CODEX_OPENAI_ACCESS_TOKEN",
-            ] {
-                assert!(
-                    !tools.contains_key(name),
-                    "interactive={interactive}: Codex's own {name} reaches its tool commands \
-                     from the {source} environment"
-                );
-            }
-            for name in [
-                "PATH",
-                "HOME",
-                "TERM",
-                "LANG",
-                "AH_JWT",
-                "AGENTHARBORFS_BRANCH_ID",
-            ] {
-                assert_eq!(
-                    tools.get(name),
-                    vars.get(name),
-                    "interactive={interactive}: {name} in Codex's tool commands ({source})"
-                );
+                for name in [
+                    "OPENAI_API_KEY",
+                    "CODEX_API_KEY",
+                    "AH_CODEX_OPENAI_ACCESS_TOKEN",
+                ] {
+                    assert!(
+                        !tools.contains_key(name),
+                        "{case}: Codex's own {name} reaches its tool commands from the \
+                         {source} environment"
+                    );
+                }
+                for name in [
+                    "PATH",
+                    "HOME",
+                    "TERM",
+                    "LANG",
+                    "AH_JWT",
+                    "AGENTHARBORFS_BRANCH_ID",
+                ] {
+                    assert_eq!(
+                        tools.get(name),
+                        vars.get(name),
+                        "{case}: {name} in Codex's tool commands ({source})"
+                    );
+                }
+                // The configured exclude still applies; without one the name
+                // passes, so its absence above is the exclude's doing.
+                let configured_reaches = tools.contains_key(CONFIGURED_EXCLUDED);
+                if *label == "a configured exclude" {
+                    assert!(
+                        !configured_reaches,
+                        "{case}: the configured exclude no longer applies ({source})"
+                    );
+                } else if *label == "no configuration" {
+                    assert!(
+                        configured_reaches,
+                        "{case}: {CONFIGURED_EXCLUDED} is not an `AH_*` name the policy keeps"
+                    );
+                }
             }
         }
     }
 }
 
 /// Every launcher `ah_agents::agent_by_name` builds from a local executable
-/// (the roster of `agent_config_sac_m6.rs`) returns a command that removes the
-/// parent's leaks, in both of `ah <agent>`'s launches: Claude Code and Codex
-/// are spawned above, and this pins the clear in each other launcher's
-/// `prepare_launch`. Copilot keeps `GH_TOKEN`: it is its own credential.
+/// (the roster of `agent_config_sac_m6.rs`, and the ACP launcher, which names
+/// its agent's credentials from the ACP command) returns a command that
+/// removes the parent's leaks, in both of `ah <agent>`'s launches: Claude
+/// Code and Codex are spawned above, and this pins the clear in each other
+/// launcher's `prepare_launch`. Copilot keeps `GH_TOKEN`: it is its own
+/// credential. The two graphical launchers are not here: `cursor-gui`
+/// refuses to prepare a launch without an installed Cursor application
+/// (`CursorGuiAgent::locate_app`), and `antigravity` without a discovered
+/// Antigravity installation of a tested version and a resolved project
+/// (`AntigravityGuiAgent`); their clear is the same call with a desktop
+/// session added, which `launch_env`'s unit tests pin.
 #[cfg(unix)]
 #[tokio::test]
 #[serial_test::serial(env)]
@@ -679,6 +790,12 @@ async fn every_launcher_removes_the_parents_leaks() {
         ("zcode", "AH_ZCODE_BINARY", "zcode", "0.18.0"),
         ("minimax-code", "AH_MCODE_BINARY", "mcode", "0.7.6"),
         ("agy", "AH_ANTIGRAVITY_BINARY", "agy", "1.5.5"),
+        (
+            "acp",
+            "AH_ACP_AGENT_CMD",
+            "my-acp-agent",
+            "my-acp-agent 1.0.0",
+        ),
     ];
 
     let log = TestLog::new("every-launcher-removes-the-parents-leaks");
@@ -799,4 +916,22 @@ fn assert_the_policy_evaluator_follows_codex() {
         "shell_environment_policy={inherit=\"core\", set={BAR=\"b\"}}".into(),
     ]);
     assert_eq!(names(&core), ["BAR", "HOME", "PATH"]);
+
+    // A later write of a key replaces the earlier one, and a write of the
+    // whole table replaces the table, `include_only` included.
+    let replaced = ToolPolicy::from_args(&[
+        "-c".into(),
+        "shell_environment_policy.exclude=[\"FOO\"]".into(),
+        "--config=shell_environment_policy.exclude=[\"GH_TOKEN\"]".into(),
+    ]);
+    assert_eq!(names(&replaced), ["FOO", "HOME", "OPENAI_API_KEY", "PATH"]);
+    let table = ToolPolicy::from_args(&[
+        "-c".into(),
+        "shell_environment_policy.include_only=[\"PATH\"]".into(),
+        "-cshell_environment_policy={inherit=\"all\"}".into(),
+    ]);
+    assert_eq!(
+        names(&table),
+        ["FOO", "GH_TOKEN", "HOME", "OPENAI_API_KEY", "PATH"]
+    );
 }

@@ -291,7 +291,7 @@ The base allowlist is one list with the launch-environment allowlist:
   | Locale and zone data            | `LOCALE_ARCHIVE`, `LOCALE_ARCHIVE_2_27`, `TZDIR`                                                                                                                                                                                                                                                                                                                                                                         |
   | XDG directories, display        | `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_DATA_DIRS`, `XDG_CONFIG_DIRS`, `XDG_RUNTIME_DIR`, `DISPLAY`, `WAYLAND_DISPLAY`                                                                                                                                                                                                                                                              |
   | System TLS trust                | `NIX_SSL_CERT_FILE`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `SYSTEM_CERTIFICATE_PATH`                                                                                                                                                                                                                                                                                                                                          |
-  | Nix and tool runtime data       | `NIX_PROFILES`, `__NIXOS_SET_ENVIRONMENT_DONE`, `LD_LIBRARY_PATH`, `LIBEXEC_PATH`, `FONTCONFIG_FILE`, `FONTCONFIG_PATH`, `GIO_EXTRA_MODULES`, `GI_TYPELIB_PATH`, `GTK_PATH`, `GSETTINGS_SCHEMAS_PATH`, `GDK_PIXBUF_MODULE_FILE`, `QT_PLUGIN_PATH`, `QML2_IMPORT_PATH`, `XCURSOR_PATH`                                                                                                                                    |
+  | Nix and tool runtime data       | `NIX_PROFILES`, `__NIXOS_SET_ENVIRONMENT_DONE`, `LIBEXEC_PATH`, `FONTCONFIG_FILE`, `FONTCONFIG_PATH`, `GSETTINGS_SCHEMAS_PATH`, `XCURSOR_PATH`                                                                                                                                                                                                                                                                           |
   | Tool caches, build output       | `CARGO_HOME`, `RUSTUP_HOME`, `GOPATH`, `CARGO_TARGET_DIR`                                                                                                                                                                                                                                                                                                                                                                |
   | The session's own credentials   | `AH_SESSION_TOKEN`, and `AH_JWT`, a Manager session's server credential (`specs/Manager-Agent.md` § How the credential reaches the session)                                                                                                                                                                                                                                                                              |
   | Network proxy                   | `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, and their lowercase forms                                                                                                                                                                                                                                                                                                                                          |
@@ -318,12 +318,30 @@ The base allowlist is one list with the launch-environment allowlist:
 The list is the environment the Linux sandbox of `ah agent start` has always
 started agents with (`SANDBOX_RUNTIME_PARENT_ENV_VARS` in `ah-cli`), plus what
 a launch outside it needs and the sandbox provides by itself: the temporary
-directory, the network proxy and the Windows system variables. A loader
-preload (`LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`) is kept only as far as it
-names Agent Harbor's own injection libraries (the command-trace shim, the
-AgentHarborFS and sandbox interpose shims), so recording and branch
-isolation keep working; any other entry is dropped. Each list is split as its
-loader splits it: `LD_PRELOAD` at colons and white space,
+directory, the network proxy and the Windows system variables. It leaves out
+the sandbox's variables that make a program load a library or a module from a
+directory they name (`launch_env::CODE_LOADING_PATH_ENV`: `LD_LIBRARY_PATH`,
+`DYLD_LIBRARY_PATH`, `DYLD_FALLBACK_LIBRARY_PATH`, `DYLD_FRAMEWORK_PATH`,
+`GIO_EXTRA_MODULES`, `GI_TYPELIB_PATH`, `GTK_PATH`, `GTK_MODULES`,
+`GDK_PIXBUF_MODULE_FILE`, `QT_PLUGIN_PATH`, `QML2_IMPORT_PATH`): no agent
+inherits one, whatever list names it, since each would let the launching
+process run its own code inside the agent. A launcher that needs one sets it.
+
+A loader preload (`LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`) is kept only as far
+as its entries name, by path, one of Agent Harbor's own injection libraries
+(the command-trace shim, the AgentHarborFS and sandbox interpose shims) that
+Agent Harbor resolves itself (`launch_env::trusted_injection_libraries`): one
+already loaded into the launching process (it runs under a session's shim),
+one installed beside the running `ah` (`<bin>/`, `<bin>/../`,
+`<bin>/../lib/`, `<bin>/../deps/`, the packaged layouts), or one in
+`/usr/local/lib` or `/run/current-system/sw/lib`. Entries are compared by
+the file they name, through any symlink, so recording and branch isolation
+keep working. Any other entry is dropped: a foreign library, a library that
+only carries a shim's file name in another directory, a bare name the loader
+would search for, and a relative path. The variables that name a shim
+explicitly (`AH_CMDTRACE_SHIM_PATH`, `AH_SANDBOX_TOOLS_DIR`) come from the
+same environment as the preload and vouch for nothing. Each list is split as
+its loader splits it: `LD_PRELOAD` at colons and white space,
 `DYLD_INSERT_LIBRARIES` at colons only, so a macOS path with a space in it
 stays one entry.
 
@@ -348,14 +366,56 @@ off, as Codex ships them: they would also take the session's
 the session). It no longer
 passes `inherit = "all"`; `inherit` keeps Codex's default because Codex adds
 its own `apply_patch` directory to its `PATH` when it starts, which a `set`
-snapshot under `inherit = "none"` would hide from the commands it runs. A
-configured `tool-environment` setting comes later on the command line and
-still applies.
+snapshot under `inherit = "none"` would hide from the commands it runs.
+
+Configuration can narrow that policy, never widen it. Shared Agent
+Configuration's arguments come after the launcher's on Codex's command line,
+where a later write of a key replaces an earlier one and a write of the whole
+`shell_environment_policy` table replaces the table. Whenever they write the
+policy (a configured `tool-environment.exclude` or `inherit`, or a consented
+native override of any of its keys or of the whole table), the launcher
+writes its `include_only` again after them, and an `exclude` that is its own
+extended by the configured one (`launch_env::configured_codex_tool_exclude`):
+a configured `exclude` adds names and never drops
+`AH_CODEX_OPENAI_ACCESS_TOKEN`, a configured `include_only` is replaced by the
+launcher's, and `inherit` and `ignore_default_excludes` still apply. The
+operator's own arguments after `--` are passed as they are.
 
 An agent that needs a variable outside the base allowlist gets it the way
 configuration gives any variable: `agent-config.env` for a name on the
 launch-environment allowlist, and an Extension `[[credentials]]` entry
 (`inject_as = { env = … }`) for a secret.
+
+What a launch no longer passes on includes, for Nix users, the variables of a
+development shell and of a channel-based setup: `NIX_PATH` (which `nix-shell
+-p` needs on such a setup), `NIX_LD` and `NIX_LD_LIBRARY_PATH` (`nix-ld`),
+and the build variables `nix develop` exports, such as `CC`, `CXX`,
+`NIX_CFLAGS_COMPILE`, `NIX_LDFLAGS`, `PKG_CONFIG_PATH`,
+`PKG_CONFIG_PATH_FOR_TARGET`, `LIBCLANG_PATH`, `BINDGEN_EXTRA_CLANG_ARGS`,
+`RUSTFLAGS`, `RUSTC_WRAPPER` and `CARGO_BUILD_JOBS`. `__NIXOS_SET_ENVIRONMENT_DONE`
+is kept, so the agent's shell does not re-source the system environment
+either. An unsandboxed agent started from `nix develop` therefore builds
+without the development shell unless it enters one itself (`nix develop -c
+…`), as an agent in the Linux sandbox already did.
+
+#### Not applied today
+
+- **`AH_JWT` reaches every agent**, and every command Codex runs, whenever the
+  launching environment holds it: it is on the base allowlist for the Manager
+  session, which has its server credential only by inheritance. Whether it
+  should reach only a Manager launch, set explicitly by the executor, is an
+  open operator decision.
+- **A preload the launch sets itself is not reduced.** The clear leaves alone
+  every name the launcher already set, and `ah agent start` seeds the
+  command-trace path's preload from its own inherited `LD_PRELOAD` (and
+  `--agent-flags KEY=VALUE` sets names directly), so a foreign entry there
+  still reaches the agent. That path belongs to `ah-cli`.
+- **The removals are computed when the launch is prepared.** A variable the
+  launching process adds to its own environment afterwards still reaches the
+  agent; a literal `env_clear` at the final spawn would close this.
+- **Launches that bypass `prepare_launch`** (an in-VM agent launch, and the
+  fork and PTY spawn paths that take their caller's removals) are not
+  cleared by it.
 
 ## Context exclusion
 
