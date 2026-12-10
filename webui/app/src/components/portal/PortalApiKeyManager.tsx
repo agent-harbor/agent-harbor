@@ -29,6 +29,13 @@ import { usePortalApi } from '~/services/portal/context';
 export const KEY_MAY_HAVE_BEEN_CREATED =
   'The key may have been created. Check the list and revoke any key you did not get.';
 
+/**
+ * The same banner when the reload after that create failed too: the table
+ * still shows the keys from before the create, so it cannot be checked yet.
+ */
+export const KEY_MAY_HAVE_BEEN_CREATED_LIST_STALE =
+  'The key may have been created, and the list could not be reloaded. Reload the page and revoke any key you did not get.';
+
 export interface PortalApiKeyManagerProps {
   /** Initial API keys data (for SSR) */
   initialData?: PortalApiKeyListResponse;
@@ -56,17 +63,22 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
 
   /**
    * Fetch API keys from the API.
+   *
+   * @returns whether the list was read; on a failure the banner holds the
+   *   error and the table keeps the keys it showed.
    */
-  async function fetchKeys() {
+  async function fetchKeys(): Promise<boolean> {
     setLoading(true);
     setError(null);
 
     try {
       const response = await api.listApiKeys();
       setKeys(response.keys);
+      return true;
     } catch (err) {
       console.error('Failed to fetch API keys:', err);
       setError(err instanceof Error ? err.message : 'Failed to load API keys');
+      return false;
     } finally {
       setLoading(false);
     }
@@ -115,19 +127,21 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
       setShowCreateForm(false);
     } catch (err) {
       console.error('Failed to create API key:', err);
-      if (err instanceof PortalApiError) {
+      if (err instanceof PortalApiError && err.status < 500) {
         // The server answered and refused: no key was made; the form stays.
         setError(err.message);
       } else {
-        // No answer from the server (a network error, a timeout, an answer
-        // that could not be read): the key may exist (PORT-14). Close the
-        // modal and reload the list, which shows it if it does; the banner
-        // is set after the reload, which clears earlier errors.
+        // No answer from the server (a network error, an answer that could
+        // not be read) or a 5xx (a gateway's timeout, a failure after the
+        // key was stored): the key may exist (PORT-14). Close the modal and
+        // reload the list, which shows it if it does; the banner is set after
+        // the reload, which clears earlier errors, and says so when the
+        // reload failed too.
         setDescription('');
         setExpiresAt('');
         setShowCreateForm(false);
-        await fetchKeys();
-        setError(KEY_MAY_HAVE_BEEN_CREATED);
+        const reloaded = await fetchKeys();
+        setError(reloaded ? KEY_MAY_HAVE_BEEN_CREATED : KEY_MAY_HAVE_BEEN_CREATED_LIST_STALE);
       }
     } finally {
       setCreating(false);
