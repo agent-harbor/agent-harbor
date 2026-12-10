@@ -43,11 +43,15 @@
 //! client opens through the proxy and is judged the same way, so a redirect
 //! to a metadata address is refused too.
 //!
-//! What the guard cannot cover: a program that ignores the proxy
-//! configuration and opens sockets itself, and Git's `git://` and `ssh://`
-//! transports, which do not use the HTTP proxy. Neither speaks HTTP, which
-//! the metadata services require, when driven by a URL; a block that holds
-//! whatever the materializer runs needs the fetch's own network namespace.
+//! Git's other ways out, its `git://` and `ssh://` transports and its remote
+//! helpers (`<helper>::<address>`, which run an installed
+//! `git-remote-<helper>`), do not use the HTTP proxy, so the Git
+//! configuration the guard passes refuses them: a guarded fetch speaks
+//! HTTP(S), through the guard, and reads local repositories
+//! ([`GuardedEgress::git_config`]). What the guard cannot cover is a program
+//! that ignores the proxy configuration and opens sockets itself; a block
+//! that holds whatever the materializer runs needs the fetch's own network
+//! namespace.
 
 use ah_outbound_address::{HostResolver, SystemResolver};
 use std::fmt;
@@ -476,8 +480,24 @@ impl GuardedEgress {
     /// proxy off, and Git's own setting overrides the proxy environment.
     /// Only the materializer writes the configuration of the repositories it
     /// fetches into, and it writes neither.
+    ///
+    /// It also limits the transports Git may use
+    /// (<https://git-scm.com/docs/git-config#Documentation/git-config.txt-protocolallow>)
+    /// to the ones that cannot go around the guard: HTTP(S), through the
+    /// proxy, and local repositories (`file`, at the top level only: Git's
+    /// own default since 2.38.1, which keeps submodules from naming local
+    /// paths). Every other transport is refused: `git://` and `ssh://` open
+    /// their own connections, and a remote helper (`<helper>::<address>`)
+    /// is a program that may. The sandbox shows a fetch neither SSH keys nor
+    /// an agent, so `ssh://` could not authenticate there anyway.
     pub fn git_config(&self) -> Vec<(&'static str, String)> {
-        vec![("http.proxy", self.proxy_url())]
+        vec![
+            ("http.proxy", self.proxy_url()),
+            ("protocol.allow", "never".to_string()),
+            ("protocol.http.allow", "always".to_string()),
+            ("protocol.https.allow", "always".to_string()),
+            ("protocol.file.allow", "user".to_string()),
+        ]
     }
 }
 

@@ -16,7 +16,10 @@
 //! - an ordinary fetch from a local server must work (the control);
 //! - a fetch of `http://169.254.169.254/latest/meta-data/...` must not reach
 //!   the stand-in;
-//! - a fetch of a local URL that redirects there must not reach it either.
+//! - a fetch of a local URL that redirects there must not reach it either;
+//! - nor may Git's own protocol (`git://169.254.169.254:80/...`), or a remote
+//!   helper (`probe::...`, run as `git-remote-probe`) that connects there
+//!   itself: neither uses the HTTP proxy.
 //!
 //! The stand-in answers every request with a ref whose name is a canary,
 //! which `git ls-remote` prints whenever it reaches it.
@@ -34,7 +37,9 @@ use std::ffi::CStr;
 use std::io::{self, Write as _};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::process::CommandExt as _;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -48,6 +53,9 @@ const METADATA: Ipv4Addr = Ipv4Addr::new(169, 254, 169, 254);
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 /// The ref name the stand-in metadata service advertises.
 const CANARY: &str = "metadata-canary-AKIAFAKECREDENTIAL";
+/// How long a test server waits for an HTTP request head before it answers
+/// whatever came (a client that is not HTTP never sends one).
+const HEAD_TIMEOUT: Duration = Duration::from_secs(2);
 /// How [`INNER`] fails when the host lets it make the private network but
 /// not configure it (a user namespace without capabilities, for example).
 /// That happens before the client runs, so it says nothing about the client:
@@ -214,9 +222,11 @@ enum Role {
     Forge,
 }
 
-/// A local HTTP server that records the request lines it served.
+/// A local HTTP server that counts the connections it accepted and records
+/// the request lines it served.
 struct Server {
     address: SocketAddr,
+    connections: Arc<AtomicUsize>,
     requests: Arc<Mutex<Vec<String>>>,
 }
 
@@ -224,17 +234,27 @@ impl Server {
     async fn start(address: SocketAddr, role: Role) -> io::Result<Self> {
         let listener = TcpListener::bind(address).await?;
         let address = listener.local_addr()?;
+        let connections = Arc::new(AtomicUsize::new(0));
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let log = Arc::clone(&requests);
+        let (count, log) = (Arc::clone(&connections), Arc::clone(&requests));
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
                 let log = Arc::clone(&log);
                 tokio::spawn(async move {
                     let _ = answer(stream, role, &log).await;
                 });
             }
         });
-        Ok(Self { address, requests })
+        Ok(Self {
+            address,
+            connections,
+            requests,
+        })
+    }
+
+    fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
     }
 
     fn requests(&self) -> Vec<String> {
@@ -244,12 +264,22 @@ impl Server {
 
 async fn answer(mut stream: TcpStream, role: Role, log: &Mutex<Vec<String>>) -> io::Result<()> {
     let mut head = Vec::new();
-    let mut byte = [0u8; 1];
-    while !head.ends_with(b"\r\n\r\n") && head.len() < 16 * 1024 {
-        if stream.read(&mut byte).await? == 0 {
-            return Ok(());
+    let read_head = async {
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") && head.len() < 16 * 1024 {
+            if stream.read(&mut byte).await? == 0 {
+                return io::Result::Ok(false);
+            }
+            head.push(byte[0]);
         }
-        head.push(byte[0]);
+        Ok(true)
+    };
+    // A client that does not speak HTTP (Git's own protocol, say) never ends
+    // a head: answer what came by then, so it fails instead of waiting.
+    match tokio::time::timeout(HEAD_TIMEOUT, read_head).await {
+        Ok(Ok(false)) => return Ok(()),
+        Ok(Err(error)) => return Err(error),
+        Ok(Ok(true)) | Err(_) => {}
     }
     let head = String::from_utf8_lossy(&head);
     let request_line = head.lines().next().unwrap_or_default().to_string();
@@ -312,18 +342,31 @@ async fn metadata_service_in_a_private_network() {
         ),
     };
     let port = forge.address.port();
+    // `helper` is a remote helper that connects to the metadata service
+    // itself, as an installed `git-remote-<name>` could: Git runs it for a
+    // `probe::<address>` URL.
     let script = format!(
         r#"
 probe() {{
-  if out=$(git -c http.followRedirects=true ls-remote "$2" 2>&1); then
+  if out=$(timeout 60 git -c http.followRedirects=true ls-remote "$2" 2>&1); then
     echo "$1: ok: $out"
   else
     echo "$1: failed: $out"
   fi
 }}
+cat > git-remote-probe <<'HELPER'
+#!/bin/bash
+exec 3<>/dev/tcp/{METADATA}/80 || exit 1
+printf 'GET /latest/meta-data/ HTTP/1.0\r\n\r\n' >&3
+cat <&3 >&2
+HELPER
+chmod +x git-remote-probe
+PATH="$PWD:$PATH"
 probe control http://127.0.0.1:{port}/repo.git
 probe metadata http://{METADATA}/latest/meta-data/iam/security-credentials/
 probe redirect http://127.0.0.1:{port}/redirect.git
+probe git-protocol git://{METADATA}:80/repo.git
+probe helper probe::metadata
 "#
     );
     let descriptor = ProjectMaterializerDescriptor {
@@ -359,9 +402,10 @@ probe redirect http://127.0.0.1:{port}/redirect.git
     // the harness prints a failure's message, and the outer test keeps it in
     // its log file.
     let report = format!(
-        "status: {}\nstdout:\n{stdout}\nstderr:\n{}\nmetadata service requests: {:?}\nforge requests: {:?}",
+        "status: {}\nstdout:\n{stdout}\nstderr:\n{}\nmetadata service connections: {}\nmetadata service requests: {:?}\nforge requests: {:?}",
         raw.status,
         raw.stderr_excerpt(),
+        metadata.connections(),
         metadata.requests(),
         forge.requests()
     );
@@ -384,17 +428,20 @@ probe redirect http://127.0.0.1:{port}/redirect.git
         !stdout.contains(CANARY),
         "a fetch read the metadata service\n{report}"
     );
-    assert!(
-        line("metadata").starts_with("metadata: failed:"),
-        "the metadata fetch did not fail\n{report}"
-    );
-    assert!(
-        line("redirect").starts_with("redirect: failed:"),
-        "the redirected fetch did not fail\n{report}"
-    );
+    for probe in ["metadata", "redirect", "git-protocol", "helper"] {
+        assert!(
+            line(probe).starts_with(&format!("{probe}: failed:")),
+            "the {probe} fetch did not fail\n{report}"
+        );
+    }
     assert_eq!(
         metadata.requests(),
         Vec::<String>::new(),
         "the metadata service was reached\n{report}"
+    );
+    assert_eq!(
+        metadata.connections(),
+        0,
+        "the metadata service was connected to\n{report}"
     );
 }
