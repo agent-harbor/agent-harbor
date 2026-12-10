@@ -66,8 +66,14 @@ export interface FeedAuthor {
   role: AuthorRole;
   /** "You", "Alice Moreau", "Agent", "Explore", "System". */
   name: string;
-  /** The identity the colour index hashes (account id, else display name); humans and sub-agents. */
+  /** The shown identity: a human's account id, a sub-agent's spawn call. */
   id?: string;
+  /**
+   * The identity rows group and colour by, when it is not `id`: a human with
+   * no account id by their name, the Unknown author by a key no name takes.
+   * Never shown; read it through `authorIdentity`.
+   */
+  key?: string;
   /** `operator` only: 0..7, the `--author-operator-N` token (FST-4). */
   operatorIndex?: number;
   /** One or two letters for the person mark (FST-10); a role letter for the others. */
@@ -1077,6 +1083,11 @@ const UNKNOWN_OPERATOR_KEY = ':unknown';
  * it is an `operator` named by its user name, or "Unknown" (initials `?`)
  * when it carries none. A display name never makes a row `self`.
  */
+/** Who an author is for grouping, lanes and colour: its key, else its id, else its name. */
+export function authorIdentity(author: FeedAuthor): string {
+  return author.key ?? author.id ?? author.name;
+}
+
 function humanAuthor(event: AnyEvent, ctx: Context): FeedAuthor {
   const userId = str(event['user_id']).trim();
   const userName = str(event['user_name']).trim();
@@ -1089,11 +1100,22 @@ function humanAuthor(event: AnyEvent, ctx: Context): FeedAuthor {
     return {
       role: 'operator',
       name: 'Unknown',
+      key: UNKNOWN_OPERATOR_KEY,
       operatorIndex: operatorIndexOf(UNKNOWN_OPERATOR_KEY, ctx),
       initials: '?',
     };
   }
-  return operatorAuthor(userId || name, name || userId, ctx);
+  if (!userId) {
+    // Named only: the name is the identity, and is not shown twice.
+    return {
+      role: 'operator',
+      name,
+      key: name,
+      operatorIndex: operatorIndexOf(name, ctx),
+      initials: initialsOf(name),
+    };
+  }
+  return operatorAuthor(userId, name || userId, ctx);
 }
 
 function operatorAuthor(id: string, name: string, ctx: Context): FeedAuthor {
@@ -1394,7 +1416,7 @@ export function pipelineKindOf(pipeline: FeedPipeline): 'pipeline' | 'chain' {
 }
 
 /** The key of a run (FST-9): who and on which model. */
-const authorKey = (item: FeedItem) => `${item.author.role}:${item.author.id ?? item.author.name}`;
+const authorKey = (item: FeedItem) => `${item.author.role}:${authorIdentity(item.author)}`;
 const modelKey = (item: FeedItem) => item.model?.id ?? '';
 
 /**

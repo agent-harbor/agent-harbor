@@ -14,6 +14,7 @@ import { describe, expect, it } from 'vitest';
 
 import { DEFAULT_VERBOSITY } from '@agent-harbor/webui-shared/lib/activity-presentation';
 import {
+  authorIdentity,
   toFeedItems,
   walkItems,
   type FeedItem,
@@ -169,6 +170,70 @@ describe('the edges of authorship (FST-1)', () => {
     expect(rows).toHaveLength(1);
     expect(rows[0]!.author.id).toBeUndefined();
     expect(rows[0]!.author.operatorIndex).toBeTypeOf('number');
+    // What the inspector shows: the name and the role, no key.
+    expect(rows[0]!.facts.find(fact => fact.label === 'Author')?.value).toBe('Unknown (operator)');
+  });
+
+  it('keeps the Unknown author apart from an operator named "Unknown"', () => {
+    const rows = humanRows([
+      userInput(0, 'Use the staging database', ALICE),
+      userInput(5, 'Skip the slow suite'),
+      userInput(10, 'And the lint', { user_name: 'Unknown' }),
+    ]);
+    const [, unknown, named] = rows.map(row => row.author);
+    expect([unknown!.name, named!.name]).toEqual(['Unknown', 'Unknown']);
+    // Two people: two identities and two colours, so their rows never merge.
+    expect(authorIdentity(unknown!)).not.toBe(authorIdentity(named!));
+    expect(unknown!.operatorIndex).not.toBe(named!.operatorIndex);
+  });
+
+  it('shows a named operator with no account id by the name once', () => {
+    const [, jordan] = humanRows([
+      userInput(0, 'Use the staging database', ALICE),
+      userInput(5, 'Skip the slow suite', { user_name: 'Jordan Lee' }),
+    ]);
+    expect(jordan!.author).toMatchObject({ role: 'operator', name: 'Jordan Lee', initials: 'JL' });
+    expect(jordan!.author.id).toBeUndefined();
+    expect(authorIdentity(jordan!.author)).toBe('Jordan Lee');
+    expect(jordan!.facts.find(fact => fact.label === 'Author')?.value).toBe(
+      'Jordan Lee (operator)',
+    );
+    // Control: an account id is shown beside the name.
+    const [alice] = humanRows([userInput(0, 'Use the staging database', ALICE)]);
+    expect(alice!.facts.find(fact => fact.label === 'Author')?.value).toBe(
+      `Alice Moreau · ${ALICE.user_id} (operator)`,
+    );
+  });
+
+  it("reads a resume's participant id with its surrounding spaces trimmed", () => {
+    const answerer = (participant: string) => {
+      const found: FeedItem[] = [];
+      walkItems(
+        toFeedItems(
+          [
+            {
+              type: 'agent_question',
+              request: 'q1',
+              kind: 'single_choice',
+              prompt: 'Which database?',
+              options: [{ id: 'a', label: 'Staging' }],
+              timestamp: T0,
+            },
+            { type: 'session_resumed', participant_id: participant, timestamp: T0 + 1000 },
+          ],
+          DEFAULT_VERBOSITY,
+          { self: SELF },
+        ),
+        item => {
+          if (item.question) found.push(item);
+        },
+      );
+      expect(found).toHaveLength(1);
+      return found[0]!.question!.answeredBy;
+    };
+    expect(answerer(` ${SELF.id} `)?.role).toBe('self');
+    // Control: another account's resume is an operator's answer.
+    expect(answerer(` ${ALICE.user_id} `)).toMatchObject({ role: 'operator', id: ALICE.user_id });
   });
 });
 

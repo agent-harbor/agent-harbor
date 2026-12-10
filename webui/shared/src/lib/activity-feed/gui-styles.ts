@@ -24,7 +24,7 @@
  * came from (`exchangeIdOf`, FST-B-12).
  */
 
-import { walkItems, type FeedItem } from './feed-items.js';
+import { authorIdentity, walkItems, type FeedItem } from './feed-items.js';
 
 export type GuiStyle = 'executive' | 'compact' | 'detailed' | 'full';
 
@@ -107,7 +107,7 @@ function callsOf(item: FeedItem): FeedItem[] | undefined {
   return calls.length > 0 && calls.every(c => workKindOf(c)) ? calls : undefined;
 }
 
-const authorKey = (item: FeedItem) => `${item.author.role}:${item.author.id ?? item.author.name}`;
+const authorKey = (item: FeedItem) => `${item.author.role}:${authorIdentity(item.author)}`;
 
 const baseName = (path: string) => path.split('/').pop() || path;
 

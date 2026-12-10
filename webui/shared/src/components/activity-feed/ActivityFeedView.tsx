@@ -73,7 +73,12 @@ import {
   type TitleSegment,
 } from '../../lib/activity-feed/group-title.js';
 import { AuthorMark, PersonMark, authorColor } from './marks.js';
-import { newestItemId, walkItems, type FeedItem } from '../../lib/activity-feed/feed-items.js';
+import {
+  authorIdentity,
+  newestItemId,
+  walkItems,
+  type FeedItem,
+} from '../../lib/activity-feed/feed-items.js';
 import {
   PipelinePanel,
   createPipelinePanel,
@@ -162,7 +167,7 @@ const isStrip = (item: FeedItem) =>
 /** Who speaks: humans by identity; the agent and its sub-agents are one turn. */
 function lane(item: FeedItem): string {
   if (isDivider(item)) return 'system';
-  if (item.kind === 'user') return `human:${item.author.id ?? item.author.name}`;
+  if (item.kind === 'user') return `human:${authorIdentity(item.author)}`;
   return 'agent';
 }
 
