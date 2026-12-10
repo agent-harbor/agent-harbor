@@ -1,0 +1,60 @@
+#+TITLE: The camelCase projectId, devcontainerPath and displayName that API.md names are snake_case on the wire, so a spec-following request is silently dropped
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test; waits on an owner decision (spec or wire)
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (code reading; not run); unchanged at agents 644311274d
+  :area: crates/ah-rest-api-contract/src/types.rs (=CreateTaskRequest.project_id=, =RuntimeConfig.devcontainer_path=, =FilterQuery.project_id=), crates/ah-domain-types/src/agent.rs (=display_name=)
+  :spec: specs/REST-Service/API.md § API Conventions, § Create Task / Session, § List Sessions
+  :kind: differs
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p3
+  :END:
+
+* Expected
+
+  - § API Conventions, =specs/REST-Service/API.md:834@e6e2e741a2=: "*Filtering*: Standard filters
+    via query params (e.g., =status=, =agent=, =projectId=)."
+  - § List Sessions, =API.md:1683@e6e2e741a2=:
+    "=GET /api/v1/sessions?status=running&projectId=storefront&page=1&perPage=20=".
+  - § Create Task / Session request example, =API.md:999-1000@e6e2e741a2= (="projectId":
+    "storefront"=) and =API.md:1010= (="devcontainerPath": ".devcontainer/devcontainer.json"=).
+  - =API.md:1157@e6e2e741a2=: an =agents= entry's "=displayName= (optional): Display name for UI
+    purposes".
+  - The contract's own route declaration names the query parameter =projectId=
+    (=crates/ah-rest-api-contract/src/routes.rs:44@e6e2e741a2=).
+
+* Observed
+
+  - =CreateTaskRequest.project_id= (=crates/ah-rest-api-contract/src/types.rs:2507-2508@e6e2e741a2=),
+    =RuntimeConfig.devcontainer_path= (=types.rs:1771-1772=) and =FilterQuery.project_id=
+    (=types.rs:11755-11756=) carry no =rename= and no =alias=; the agent entry's =display_name=
+    (=crates/ah-domain-types/src/agent.rs:2248@e6e2e741a2=) neither. None of these types denies
+    unknown fields, so the camelCase keys are ignored without an error.
+  - The server writes =project_id= into its own =nextPage= links
+    (=session_list_next_page=, =crates/ah-rest-server/src/handlers/sessions.rs:5776-5778=); the
+    tests and the JS client use =project_id= (=crates/ah-rest-server/tests/rest_sessions_legacy_metadata.rs:353=,
+    =js-libs/rest-client/src/client.ts:1165-1169=).
+
+  =GET /api/v1/sessions?projectId=A= answers the unfiltered list (tenant and team scoping still
+  apply). A task created with ="projectId"= records no project, and =launch_layer4_project=
+  (=crates/ah-rest-server/src/executor.rs:13978@e6e2e741a2=) falls back to the repository URL. A
+  ="devcontainerPath"= or ="displayName"= is dropped.
+
+* Reproduction
+
+  - Repository: agent-harbor. Test home:
+    =crates/ah-rest-server/tests/rest_sessions_legacy_metadata.rs=. Platform: Linux.
+  - Create sessions in projects =A= and =B= (with =project_id=), then
+    =GET /api/v1/sessions?projectId=A&perPage=50=.
+  - Expected (API.md): only project A's sessions. Observed: both projects' sessions.
+  - POST a task with ="projectId": "p1"=; expected its session's =project_id= is =p1=; observed
+    absent.
+
+* Owner decision
+
+  Fix the spec to the snake_case wire (the clients already use it), or accept the camelCase names
+  (=alias=) so a request written from the spec is not silently dropped. The spec contradicts itself
+  too: the Inbox section names "=org_id= and =project_id= query filters" (=API.md:3130-3131@e6e2e741a2=, outside
+  this audit's chunk).

@@ -1,0 +1,58 @@
+#+TITLE: The account picker answers any organization member for another user's session, which the account switch it serves refuses
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (code reading; not run); unchanged at agents 644311274d
+  :area: crates/ah-rest-server/src/handlers/account_picker.rs (=get_account_picker=)
+  :spec: specs/REST-Service/API.md § Account Picker Items
+  :kind: differs
+  :security: yes (information disclosure inside one organization)
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p3
+  :END:
+
+* Expected
+
+  § Account Picker Items, =specs/REST-Service/API.md:2236-2239@e6e2e741a2=: "=sessionId=
+  (optional) is the session being switched: the repository LLM policy that applies is the
+  session's, =current= marks its account and =pinned= says whether it was launched with a named
+  account. The caller needs what =POST .../account-switch= needs for that session."
+
+  =API.md:2310@e6e2e741a2=: "Errors: =401= without credentials; =404= for a session the caller may
+  not see or that does not exist".
+
+* Observed
+
+  - =get_account_picker= (=crates/ah-rest-server/src/handlers/account_picker.rs:412-445@e6e2e741a2=)
+    checks the session with =require_tenant_session= (=handlers/sessions.rs:2597-2609@e6e2e741a2=,
+    =get_session_for_tenant=, organization only), then reads the session's =settings.account=
+    (=pinned=) and =account_affinity(session_id)= (=current=).
+  - The route is =/account-picker= (=crates/ah-rest-server/src/server.rs:5890@e6e2e741a2=), not a
+    =/sessions/:id/…= route, so =session_team_scope_middleware= (=sessions.rs:688=) does not run
+    for it.
+  - =POST /sessions/{id}/account-switch= runs that middleware and then =proxy_session_access=
+    (=crates/ah-rest-server/src/handlers/context_breakdown.rs:233-259@e6e2e741a2=), which admits only
+    the session's launcher on record (=Some(Some(launcher)) => Some(launcher.as_str()) == user_id=).
+  - =crates/ah-rest-server/tests/account_picker_items.rs= covers another organization and a
+    nonexistent id only.
+
+  A member of another team, or a teammate who did not launch the session, gets =200= with that
+  session's current account (=current: true=), its =pinned= flag and the policy refusals that apply
+  to it; the same caller gets =404= from the account switch the picker serves.
+
+* Reproduction
+
+  - Repository: agent-harbor. Test home: =crates/ah-rest-server/tests/account_picker_items.rs=.
+    Platform: Linux.
+  - A multi-user server; user A launches a Claude session with a named account. User B (same
+    organization, not the launcher) calls
+    =GET /api/v1/account-picker?agent=claude&sessionId=<A's session>=.
+  - Expected =404= (as =POST /api/v1/sessions/{id}/account-switch= answers B). Observed =200= with
+    =current: true= on A's account.
+
+* Related
+
+  - =issues/2026-11-12-the-account-picker-reports-pinned-only-for-a-launch-that-named-its-account-through-agents-settings.org=
+    (a different defect of the same route).

@@ -1,0 +1,56 @@
+#+TITLE: The local server's executor CA is ephemeral by default, although API.md says it is generated once and persisted under $XDG_CONFIG_HOME
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test; waits on an owner decision (spec or code)
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (code reading; not run); unchanged at agents 644311274d
+  :area: crates/ah-cli/src/agent/access_point.rs (=build_shared_svid_issuer=, =--server-identity= default)
+  :spec: specs/REST-Service/API.md § Single-topology architecture: persistent executor + server
+  :kind: differs (and contradicts specs/CLI/server.md and specs/Self-Hosted-Fleet.md)
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p3
+  :END:
+
+* Expected
+
+  § Single-topology architecture, =specs/REST-Service/API.md:510-516@e6e2e741a2=: "Identity
+  infrastructure for the local case is the *file-based IdentityProvider*: the local server
+  generates its own CA keypair the first time it runs, persists it under
+  =$XDG_CONFIG_HOME/agent-harbor/server-identity.{crt,key}=, and issues short-lived leaf certs to
+  every VM it enrolls and to the local executor. The QUIC peer policy on the executor side is
+  =SanAllowlist= pinned to the local server's CA."
+
+* Observed
+
+  - =--server-identity= defaults to =dev= (=FleetServerIdentityMode::Dev=,
+    =crates/ah-cli/src/agent/access_point.rs:2068@e6e2e741a2=).
+  - =build_shared_svid_issuer= (=access_point.rs:3906-3950@e6e2e741a2=): without
+    =--server-ca-cert= / =--server-ca-key= it logs "--server-ca-cert/--server-ca-key not provided;
+    using an ephemeral executor CA, so enrollments do not survive a restart" and calls
+    =SvidIssuer::new_self_signed_ca("AH Server Start Shared CA")=.
+  - Nothing reads or writes =server-identity.crt= / =.key= (=rg 'server-identity\.(crt|key)'=
+    outside =specs/=: no hits). The auto-spawned daemon passes no CA flags.
+
+  So the local server's CA is regenerated on every start, every enrollment it issued is lost on a
+  restart, and no file under =$XDG_CONFIG_HOME/agent-harbor/= is written.
+
+  Other specs agree with the code, so the specs contradict each other:
+  - =specs/CLI/server.md:449-451@e6e2e741a2=: "=--server-identity <MODE>= ... Values: =dev=
+    (self-signed + ephemeral CA — default), =files=, =spiffe=."
+  - =specs/Self-Hosted-Fleet.md:48-51@e6e2e741a2= ("The OSS hub's identity is ephemeral") and §3.3
+    (=:667-677=), where persistence comes only with =--server-ca-cert= / =--server-ca-key= paths.
+
+* Reproduction
+
+  - Repository: agent-harbor. Test home: =crates/ah-cli/tests/oss_hub_durable_identity_m3.rs=.
+    Platform: Linux.
+  - Run =ah server start= with =XDG_CONFIG_HOME= set to a temporary directory and no CA flags,
+    enroll a stub executor, restart the server, re-dial with the same SVID.
+  - Expected (API.md): =$XDG_CONFIG_HOME/agent-harbor/server-identity.{crt,key}= exist and the
+    reconnect is accepted. Observed: no files; the reconnect is refused (a new CA).
+
+* Owner decision
+
+  Either amend API.md § Single-topology to the flag-driven persistence of Self-Hosted-Fleet §3.3
+  and CLI/server.md, or make the local server persist a default CA as API.md says.

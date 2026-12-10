@@ -1,0 +1,39 @@
+#+TITLE: GET /api/v1/platform/capabilities reports auth false on a local-mode server that enforces authentication
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (code reading; not run); unchanged at agents 644311274d
+  :area: crates/ah-rest-server/src/handlers/platform.rs (=get_capabilities=)
+  :spec: specs/REST-Service/API.md § Platform Capabilities
+  :kind: differs
+  :severity: low
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p3
+  :END:
+
+* Expected
+
+  § Platform Capabilities, =specs/REST-Service/API.md:952@e6e2e741a2= (field semantics): "=auth=:
+  =true= if the server enforces authentication." The route "Returns the deployment's runtime
+  configuration so clients can show or hide features at startup" (=API.md:934=).
+
+* Observed
+
+  - =get_capabilities= (=crates/ah-rest-server/src/handlers/platform.rs:87-99@e6e2e741a2=) returns a
+    fixed =auth: false= whenever =!config.platform.enabled=.
+  - Such a server can still enforce authentication: =AuthConfig::requires_auth=
+    (=crates/ah-rest-server/src/auth.rs:234-245@e6e2e741a2=) is true with an API key, per-user or
+    named keys, a bootstrap state or a JWT secret, as on an =ah server start= hub with
+    =AH_API_KEY_FILE=. =get_capabilities= does not read it.
+  - The WebUI decides sign-in by a separate gate, so it is not misled today; a client that follows
+    the spec is (=webui/app/src/__tests__/single-user-sign-in-gate.test.tsx:80= stubs
+    ={mode:'local', auth:false}=).
+
+* Reproduction
+
+  - Repository: agent-harbor. Test home:
+    =crates/ah-rest-server/tests/platform_capabilities_test.rs=. Platform: Linux.
+  - Start the test server with the platform disabled and an =api_key= configured;
+    =GET /api/v1/platform/capabilities= (unauthenticated; the route is exempt).
+  - Expected =auth: true=. Observed =auth: false=.

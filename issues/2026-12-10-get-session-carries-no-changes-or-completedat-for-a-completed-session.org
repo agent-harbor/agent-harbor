@@ -1,0 +1,52 @@
+#+TITLE: GET /api/v1/sessions/{id} carries no changes statistics and no completedAt for a completed session
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (code reading; not run); unchanged at agents 644311274d
+  :area: crates/ah-rest-api-contract/src/types.rs (=Session=, =SessionView=), crates/ah-rest-server/src/handlers/sessions.rs (=get_session=)
+  :spec: specs/REST-Service/API.md § Get Session
+  :kind: missing
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p3
+  :END:
+
+* Expected
+
+  § Get Session, =specs/REST-Service/API.md:2066@e6e2e741a2=: "=GET /api/v1/sessions/{id}= →
+  session details including current status, workspace summary, recent events, and change
+  statistics."
+
+  =API.md:2090-2111@e6e2e741a2=: "*Response includes change statistics for completed sessions:*"
+  with ="completedAt": "2025-01-01T12:15:00Z"= and
+  ="changes": { "files_changed": 3, "lines_added": 42, "lines_removed": 18 }=; "*Purpose:* The
+  =changes= field provides aggregated file change statistics for TUI completed/merged task cards
+  to display VS Code-style summaries like "3 files changed (+42 -18)". Only included for completed
+  sessions."
+
+* Observed
+
+  - =get_session= (=crates/ah-rest-server/src/handlers/sessions.rs:6566@e6e2e741a2=) answers a
+    =SessionView= (=crates/ah-rest-api-contract/src/types.rs:4396@e6e2e741a2=): the =Session=
+    (=types.rs:3286@e6e2e741a2=, flattened) plus =liveness=, =account_affinity=, =origin=,
+    =terminalStatusPersisted=, =responsibilities= and =handleHistory=.
+  - Neither struct has a =changes= or a =completed_at= / =completedAt= field, and no handler adds
+    one: =rg '"lines_added"|"files_changed"|"completedAt"' crates/ah-rest-server/src= finds only an
+    ACP-bridge meta read and test fixtures. The only =files_changed= in the contract is
+    =TaskDiffResponse= (=types.rs:16683=), the separate task diff route.
+  - No client reads such a field from the session detail (ah-rest-client, ah-tui, webui).
+
+* Reproduction
+
+  - Repository: agent-harbor. Test home: =crates/ah-rest-server/tests/= (a completed-session
+    fixture such as =complete_rest_m2_task_lifecycle.rs=). Platform: Linux.
+  - Complete a session that changed files, then =GET /api/v1/sessions/{id}=.
+  - Expected: =body["changes"]["files_changed"]= is a number and =body["completedAt"]= is set.
+    Observed: both keys absent.
+
+* Notes
+
+  The same section's example also shows top-level =prompt= and =repo=, which the wire carries as
+  =task.prompt= and =vcs= (recorded in this audit's ledger as a separate, low-severity DIFFERS of
+  the Session object description).

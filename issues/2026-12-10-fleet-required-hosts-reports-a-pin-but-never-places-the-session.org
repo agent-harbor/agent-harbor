@@ -1,0 +1,65 @@
+#+TITLE: fleet.requiredHosts reports a single-host pin but never places the session there, and the spec also names a second pinning label
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (code reading; not run); unchanged at agents 644311274d
+  :area: crates/ah-rest-server/src/handlers/tasks.rs (=create_task_from_body= fleet assignment, =requested_hosted_executor_id=), crates/ah-rest-server/src/hosted_placement.rs (=single_user_places_on_enrolled_executor=)
+  :spec: specs/REST-Service/API.md § Create Task / Session
+  :kind: differs (and contradicts)
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p3
+  :END:
+
+* Expected
+
+  § Create Task / Session, =specs/REST-Service/API.md:1095@e6e2e741a2=: "*Pinning a task to a
+  specific executor* is done through the =fleet= block by declaring a single-host fleet"
+  (=fleet: { mode: "single", requiredHosts: ["executor-a"] }=).
+
+  =API.md:1104@e6e2e741a2=: the legacy field "has been removed in favor of the unified
+  =fleet.requiredHosts= mechanism so there is exactly one way to express host preference."
+
+  =API.md:1113@e6e2e741a2=: "Executor host pinning is configured through =fleet.requiredHosts=."
+
+  The same section contradicts this at =API.md:1084@e6e2e741a2= (hosted deployments):
+  "=labels["agentHarbor.executorId"]= pins one executor."
+
+* Observed
+
+  - =request.fleet= is read only to compute a =FleetAssignment= against the in-memory host registry
+    (=crates/ah-rest-server/src/handlers/tasks.rs:2016-2070@e6e2e741a2=). The assignment is stored on
+    the session and returned in the response (=tasks.rs:2968-2976=, =:3020=); no placement code
+    reads it (=rg fleet_assignment crates/= outside tests: only these sites and the model field).
+  - Placement on an enrolled executor reads only the label: =requested_hosted_executor_id=
+    (=tasks.rs:160-167@e6e2e741a2=, keys =agentHarbor.executorId= / =agentHarborExecutorId=), used
+    at =tasks.rs:1654= and =:1990=, and =single_user_places_on_enrolled_executor=
+    (=crates/ah-rest-server/src/hosted_placement.rs:382-392@e6e2e741a2=), which needs
+    =names_executor= (the label) or =requires=.
+  - Clients follow both: =ah task --executor= sends =fleet.required_hosts=
+    (=crates/ah-cli/src/task.rs:1314@e6e2e741a2=), =ah agent start --executor= the label
+    (=crates/ah-cli/src/executor/discovery.rs:51=).
+  - The test =e2e_complete_rest_m3_single_host_fleet_pin=
+    (=crates/ah-rest-server/tests/complete_rest_m3_workspace_config.rs:161@e6e2e741a2=) asserts
+    only the response's =fleet.leader.name=, not where the session ran.
+
+  A task with ={"mode":"single","requiredHosts":["executor-a"]}= answers a fleet whose leader is
+  executor-a, and its session runs on the server (or wherever placement picks).
+
+* Reproduction
+
+  - Repository: agent-harbor. Test home: =crates/ah-rest-server/tests/=. Platform: Linux.
+  - A single-user server with =platform.byo_executor_enabled= and an enrolled executor X that is
+    also registered as a fleet host. POST a native task with
+    =fleet: {mode: "single", requiredHosts: ["X"]}= and no executor label.
+  - Expected: the session is placed on X (its executor assignment names X). Observed: no executor
+    placement; the session runs on the server, and only the response's =fleet.leader= names X.
+
+* Notes
+
+  - Status-line correction for the owner: =milestones/Complete-REST-API.milestones.org:245-248=
+    marks M3's "runs only on the requested executor" as passing on the response-only test above.
+  - Related, not the same defect:
+    =issues/2026-11-17-a-single-user-hub-lists-the-owners-own-self-enrolled-executor-as-owned-by-another-principal.org=
+    (registry membership making =fleet.required_hosts= fail).

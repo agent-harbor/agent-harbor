@@ -1,0 +1,73 @@
+#+TITLE: The task sub-routes skip the team scope, so a member of another team can read and stop a team-owned task's sessions
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (code reading; not run); the cited files are unchanged at agents 644311274d
+  :area: crates/ah-rest-server/src/handlers/tasks.rs (=get_task_sessions=, =task_sessions_for_task_events=, =task_lifecycle_fanout=, =pause_task=, =resume_task=, =stop_task=, =cancel_task=)
+  :spec: specs/REST-Service/API.md § Get Task Sessions (DAG), § Stream Task Events, § Get Session, § Task-level Pause / Resume / Stop
+  :kind: differs
+  :security: yes (cross-team read and control inside one organization)
+  :severity: high
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p3
+  :END:
+
+* Expected
+
+  - § Task-level Pause / Resume / Stop, =specs/REST-Service/API.md:2992@e6e2e741a2=:
+    "Task-level lifecycle control fans out to every active session belonging to the task. The
+    server iterates =GET /api/v1/tasks/{id}/sessions=, filters to sessions whose status is
+    actionable, and calls the corresponding per-session endpoint on each one".
+  - § Task-level Pause / Resume / Stop, =API.md:3045@e6e2e741a2=: "Response =404 Not Found= when
+    the task does not exist."
+  - § Get Session, =API.md:2078@e6e2e741a2=: "Tenant-scoped like the other session routes, and a
+    candidate outside the caller's selected team is left out as the ={id}= routes would refuse it."
+  - § Session Usage Summary, =API.md:2715-2717@e6e2e741a2=: a session's data is read by "A caller
+    the session's row rules admit (a member of the owning team; ...)".
+
+  So the per-session routes, which the task-level control is specified to call, refuse a session
+  outside the caller's selected team, and a task the caller cannot see is =404=. (The team rule
+  itself is =specs/Organizations-and-Teams.md= § Resource Ownership.)
+
+* Observed
+
+  - =GET /api/v1/tasks/{id}= and =GET /api/v1/tasks= are team-scoped: =get_task= and =list_tasks=
+    build =TaskStore::for_database(...).with_team(team_ctx.team().cloned())=
+    (=crates/ah-rest-server/src/handlers/tasks.rs:3073@e6e2e741a2=, =:3220=).
+  - The other task routes take no =TeamContext= and build the store without =.with_team=:
+    - =get_task_sessions= (=tasks.rs:5060-5106@e6e2e741a2=), =GET /tasks/{id}/sessions=;
+    - =task_sessions_for_task_events= (=tasks.rs:3354-3382@e6e2e741a2=), feeding
+      =GET /tasks/{id}/events=;
+    - =task_lifecycle_fanout= (=tasks.rs:4699-4712@e6e2e741a2=), behind =pause_task=,
+      =resume_task=, =stop_task= and =cancel_task= (=tasks.rs:4852-4893=), routed at
+      =crates/ah-rest-server/src/server.rs:1931-1937@e6e2e741a2=.
+  - =TaskStore::get_on= adds the team clause only when a team was set
+    (=crates/ah-local-db/src/models.rs:234-259@e6e2e741a2=), and the sessions are then listed with
+    =list_sessions_for_tenant(&filters, org, false)=, whose =FilterQuery= has no team field.
+  - The fan-out calls =call_lifecycle_controller= directly (=tasks.rs:4652-4667@e6e2e741a2=), not
+    the per-session routes, so =session_team_scope_middleware= (=handlers/sessions.rs:688@e6e2e741a2=, applied
+    only to =/api/v1/sessions/:id…= routes by =is_ordinary_session_route=, =sessions.rs:105=, layered at
+    =server.rs:1342-1362@e6e2e741a2=) never runs.
+  - =crates/ah-rest-server/tests/tenant_isolation.rs= covers another organization only.
+
+  With team B selected, a member gets =404= from =GET /tasks/{A}= for team A's task, but =200=
+  from =GET /tasks/{A}/sessions= (each session's id, status and prompt), a live
+  =GET /tasks/{A}/events= stream, and =POST /tasks/{A}/stop= / =DELETE /tasks/{A}= stop or cancel
+  every session of it. The same caller is refused by =POST /sessions/{id}/stop= on each of them.
+
+* Reproduction
+
+  - Repository: agent-harbor. Test home: =crates/ah-rest-server/tests/= (the =x-ah-team= header
+    pattern of =sdk_budget.rs=, or =hosted_boot_pg.rs= for PG). Platforms: Linux, SQLite and PG.
+  - One organization with teams A and B. Create a task with =x-ah-team: A=.
+  - As a member of team B (=x-ah-team: B=): =GET /api/v1/tasks/{id}= → =404= (control);
+    =GET /api/v1/tasks/{id}/sessions= → expected =404=, observed =200= with the sessions;
+    =POST /api/v1/tasks/{id}/stop= → expected =404= and nothing changed, observed =200= with
+    =affectedSessions= listing team A's sessions as stopped.
+
+* Related
+
+  - =issues/2026-11-29-scheduled-task-endpoints-check-only-the-tenant-so-any-member-of-an-organization-can-change-trigger-or-delete-another-teams-schedules.org=: the same shape on
+    another route family.
+  - =issues/2026-11-16-an-sdk-token-cannot-reach-the-team-owned-sub-sessions-of-its-own-task.org=.

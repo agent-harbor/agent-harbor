@@ -1,0 +1,55 @@
+#+TITLE: The daemon answers the context breakdown of a local session whose capture wrapper ended 503 holder_unreachable, not 410 session_ended
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (code reading; not run); unchanged at agents 644311274d
+  :area: crates/ah-rest-server/src/handlers/context_breakdown.rs (=local_ask=, =failure=), crates/llm-api-proxy/src/main.rs (=ContextChannelGuard=)
+  :spec: specs/REST-Service/API.md § Context Breakdown
+  :kind: differs
+  :severity: low
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p3
+  :END:
+
+* Expected
+
+  § Context Breakdown, "Where it runs", =specs/REST-Service/API.md:2373-2376@e6e2e741a2=: "On the
+  daemon, for a local-MITM session: the daemon asks the capture wrapper (...), over a channel only
+  the session's own user can open. A wrapper that has ended answers =body_unavailable=
+  (=session_ended=)."
+
+  =API.md:2529-2531@e6e2e741a2=: "A session that ended, or whose holder dropped the body, answers
+  =410= for ever after; the breakdown is available only while the capture session lives."
+
+  The error table (=API.md:2522=) gives =410 body_unavailable= with =reason: session_ended=, and
+  =503 holder_unreachable= for "no proxy is polling for this session, or the session is local-MITM
+  and the caller reached the hub" (=API.md:2526=).
+
+* Observed
+
+  - =local_ask= (=crates/ah-rest-server/src/handlers/context_breakdown.rs:263-292@e6e2e741a2=)
+    returns =AskFailure::Unreachable= when the channel socket does not exist
+    (=if !path.exists()=), and maps =LocalAskError::Unreachable(_)= (a stale socket,
+    =ECONNREFUSED=) to the same. =failure()= (=context_breakdown.rs:63-70@e6e2e741a2=) turns that
+    into =HolderUnreachable= (=503=).
+  - The wrapper removes its socket when it exits: the channel is held by a =ContextChannelGuard=
+    for the launch, "its socket file goes with it"
+    (=crates/llm-api-proxy/src/main.rs:4455-4463@e6e2e741a2=).
+  - =410 session_ended= is produced only while the wrapper still serves the channel and the holder
+    ended the session; that is the case
+    =context_breakdown_local_the_daemon_asks_the_capture_process_over_its_channel=
+    (=crates/ah-rest-server/tests/context_breakdown_hub.rs:809@e6e2e741a2=) covers. No
+    terminal-status check of the session precedes the ask.
+
+  Once a local-MITM session's wrapper has exited, the daemon answers =503= (retryable) for ever,
+  never the specified permanent =410=.
+
+* Reproduction
+
+  - Repository: agent-harbor. Test home: =crates/ah-rest-server/tests/context_breakdown_hub.rs=.
+    Platforms: Linux, macOS.
+  - In the test above, after the =200=, stop the channel task and remove the socket (the wrapper's
+    exit), then ask again.
+  - Expected =410= with =code: body_unavailable=, =reason: session_ended=. Observed =503= with
+    =code: holder_unreachable=.

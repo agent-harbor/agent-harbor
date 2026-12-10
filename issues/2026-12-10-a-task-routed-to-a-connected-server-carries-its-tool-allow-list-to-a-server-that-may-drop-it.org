@@ -1,0 +1,56 @@
+#+TITLE: A task routed to a connected server carries its tool allow-list there unchecked, although the spec refuses to delegate a listed session to a server that may drop it
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (code reading; not run); unchanged at agents 644311274d
+  :area: crates/ah-rest-server/src/handlers/tasks.rs (=create_task_from_body=, =create_task_on_connected_server=), crates/ah-server/src/fleet_tasks.rs (=create_fleet_task=)
+  :spec: specs/REST-Service/API.md § Per-task tool allow-list
+  :kind: differs
+  :security: yes (a caller-declared tool bound can be silently unenforced)
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p3
+  :END:
+
+* Expected
+
+  § Per-task tool allow-list, =specs/REST-Service/API.md:1434-1437@e6e2e741a2=: a task whose list
+  cannot be honoured "is refused with =400= before any row exists: a list that was accepted and
+  then ignored would run the agent with every tool while the caller believed it bounded."
+
+  =API.md:1443-1444@e6e2e741a2=: "A session under a list is not delegated to a remote REST executor
+  (a target that predates the field would drop it)".
+
+* Observed
+
+  - =create_task_from_body= returns early through =create_task_on_connected_server= when the
+    request's labels name a connected server (=crate::fleet_upstream::requested_server=,
+    =crates/ah-rest-server/src/fleet_upstream.rs:446@e6e2e741a2=), at
+    =crates/ah-rest-server/src/handlers/tasks.rs:1519-1525@e6e2e741a2=, before
+    =validate_allowed_tools= (=tasks.rs:1812=) and every other local check.
+  - =create_task_on_connected_server= (=tasks.rs:1395@e6e2e741a2=) forwards the whole
+    =CreateTaskRequest=, =allowedTools= included, through =create_fleet_task=
+    (=crates/ah-server/src/fleet_tasks.rs:142-157@e6e2e741a2=), with no check of what the target
+    supports.
+  - The executor's own remote-REST hand-off refuses exactly this, for the spec's reason:
+    =crates/ah-rest-server/src/executor.rs:776-786@e6e2e741a2= ("a target server that predates the
+    field drops it without an error (=CreateTaskRequest= denies no unknown field) and would run the
+    agent with every tool").
+
+  A connected server older than the field accepts the task and runs the agent with every tool,
+  while the caller got a success for a bounded task.
+
+* Reproduction
+
+  - Repository: agent-harbor. Test home: =crates/ah-rest-server/tests/=, with a =FleetUpstream=
+    mock like =tests/fleet_manager_substrate_rest.rs= (=OneServer=). Platform: Linux.
+  - POST =/api/v1/tasks= with the connected-server label and ="allowedTools": ["Read"]=.
+  - Expected: =400= (or a refusal naming the delegation), as =executor.rs:776-786= does. Observed:
+    the mock records the forwarded request with =allowedTools= and the caller gets the created task.
+
+* Notes
+
+  The spec's sentence names "a remote REST executor"; the connected-server route is the same
+  hand-off to another REST server, and the stated reason applies to it unchanged. If the owner
+  means the connected server to be trusted to enforce the field, the spec should say so.

@@ -1,0 +1,63 @@
+#+TITLE: A dropped executor connection or a stopped VM answers a generic 503 without the executor_unreachable body the spec promises
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (code reading; not run); unchanged at agents 644311274d
+  :area: crates/ah-rest-server/src/executor_routing.rs (=resolve_executor_dispatch=), crates/ah-rest-server/src/handlers/sessions.rs (=map_pull_error=, =executor_unreachable_response=)
+  :spec: specs/REST-Service/API.md § Where session data lives — and how the server reaches it
+  :kind: differs
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p3
+  :END:
+
+* Expected
+
+  § Where session data lives, =specs/REST-Service/API.md:112-119@e6e2e741a2=: "If the executor is
+  unreachable before a terminal inspection bundle was captured (enrollment connection broken, VM
+  stopped, executor crashed), the server responds with =503 Service Unavailable= and a
+  machine-readable ={ "code": "executor_unreachable", "executor": ... }= body so clients can
+  distinguish a "not yet captured" from a "cannot reach the live data" condition."
+  This applies "(at minimum)" to =/sessions/{id}/diff=, =/diff/{path}=, =/files/...= and the other
+  routes listed at =API.md:121-125=.
+
+* Observed
+
+  - =resolve_executor_dispatch= (=crates/ah-rest-server/src/executor_routing.rs:1339-1367@e6e2e741a2=)
+    returns =DispatchDecision::Unreachable= only when presence is =Lost= or =Reaped=; for
+    =Available=, =Degraded= or no presence row it dispatches, and the code comment says "The actual
+    transport will surface a transport error if the executor is unreachable mid-flight."
+  - That transport error is mapped by =map_pull_error=
+    (=crates/ah-rest-server/src/handlers/sessions.rs:9146-9158@e6e2e741a2=) to
+    =ServerError::ServiceUnavailable(...)=, a generic Problem+JSON 503 with no =code= and no
+    =executor=. Only =executor_unreachable_response= (=sessions.rs:9133-9140@e6e2e741a2=), called
+    for the =Unreachable= decision, writes the specified body.
+  - A VM workspace with no live executor route gets the same generic 503.
+  - The tests pin the generic body: =session_diff_returns_503_when_executor_transport_drops= and
+    =session_diff_returns_503_for_unrouted_vm_workspace=
+    (=crates/ah-rest-server/tests/session_diff_executor_routing.rs:848@e6e2e741a2=, =:906=) assert
+    only =title: "Service Unavailable"=.
+  - The protocol crate's own doc says a closed stream "signals a peer disconnect that the caller
+    treats as =executor_unreachable=" (=crates/ah-executor-control-proto/src/lib.rs:18-23@e6e2e741a2=).
+
+  A crashed executor or a broken enrollment connection is therefore indistinguishable by machine
+  from any other 503 until presence turns =Lost= (=lost_after=, 30 s in production), and a stopped
+  VM with no route never is.
+
+* Reproduction
+
+  - Repository: agent-harbor. Test home:
+    =crates/ah-rest-server/tests/session_diff_executor_routing.rs=. Platform: Linux.
+  - In the two tests above, also assert =body["code"] == "executor_unreachable"= and
+    =body["executor"] == <executor id>=. Expected: both hold. Observed: both keys are absent.
+
+* Notes
+
+  - =milestones/Executor-Enrollment.plan.org:2503-2505= scoped the M15 body to =Lost= / =Reaped=;
+    the spec sentence is broader and is not marked as planned.
+  - Related, separate: the terminal attach's =503 executor_unreachable= is specified to name "the
+    machine and its last-seen time" (=API.md:1918-1919=); =executor_unreachable_response= sends only
+    ={code, executor, presence}= (recorded in this audit's ledger, not filed).
+  - Not the same as =issues/2026-10-20-the-session-logs-route-answers-executor-unreachable-for-a-hosted-session.org=
+    (the opposite case).

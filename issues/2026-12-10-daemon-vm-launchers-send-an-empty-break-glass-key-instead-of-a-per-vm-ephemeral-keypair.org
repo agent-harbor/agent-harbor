@@ -1,0 +1,54 @@
+#+TITLE: The daemon's VM launchers send an empty creator (break-glass) SSH key instead of a per-VM ephemeral keypair
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (code reading; not run); unchanged at agents 644311274d
+  :area: crates/ah-cli/src/agent/vm_provisioning.rs, vm_session_launcher.rs, cloud_vm_session_launcher.rs, devcontainer_session_launcher.rs, prewarm.rs, operations_worker.rs (=CreatorCredential=)
+  :spec: specs/REST-Service/API.md § Credential bootstrap for cloud VM images
+  :kind: missing
+  :severity: low
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p3
+  :END:
+
+* Expected
+
+  § Credential bootstrap for cloud VM images, =specs/REST-Service/API.md:595-604@e6e2e741a2=:
+  "*Creator-to-VM credential* (administrative back door for the provisioner). The daemon — /not/
+  the human user — generates a fresh ephemeral SSH keypair per VM, holds the private half in memory
+  or in =$XDG_RUNTIME_DIR= with =0600=, and emits the public half into the VM's =user-data= so
+  cloud-init writes it to =~admin/.ssh/authorized_keys=. The keypair is discarded when the VM is
+  destroyed. This credential exists ONLY for break-glass administrative actions (debugging stuck
+  enrollment, force-killing the in-VM =ah=, post-mortem capture)."
+
+* Observed
+
+  Every daemon launch path builds the bootstrap payload's =CreatorCredential= with
+  =ssh_authorized_key: String::new()=:
+  - =crates/ah-cli/src/agent/vm_provisioning.rs:562-571@e6e2e741a2=, with the comment "LR2 ships a
+    placeholder; LR3 will plumb in the daemon's real ephemeral keypair" and
+    =purpose: "break-glass (LR2 placeholder)"=;
+  - =vm_session_launcher.rs:380=, =cloud_vm_session_launcher.rs:628=,
+    =devcontainer_session_launcher.rs:110=, =prewarm.rs:209=, =operations_worker.rs:1294=
+    (all =crates/ah-cli/src/agent/=, =@e6e2e741a2=).
+  Only the self-hosted hub launcher passes a real key
+  (=crates/ah-cloud-bootstrap/src/launcher.rs:535@e6e2e741a2=, =self.ssh_public_key=). No keypair is
+  generated per VM, held in memory or =$XDG_RUNTIME_DIR=, or discarded with the VM; the QEMU and
+  Hyper-V backends' own =ssh-keygen= keys in the VM directory are a different credential.
+
+  The LR plan's LR3 is completed (=milestones/Legacy-Retirement-Integration.plan.org:7=, "LR1 + LR2 + LR3 + LR4 landed") and no plan
+  lists this step as open.
+
+* Reproduction
+
+  - Repository: agent-harbor. Test home: a unit test of =stage_for_vm= (=vm_provisioning.rs:517=) in
+    =crates/ah-cli/src/agent/vm_provisioning.rs=. Platforms: any.
+  - Stage two VM ids and read the staged bootstrap payloads.
+  - Expected: each =creator.ssh_authorized_key= is an =ssh-ed25519 …= public key, and the two
+    differ. Observed: both are =""=.
+
+* Notes
+
+  The same requirement is in =specs/Cloud-VM-Bootstrap-Wire.md= (owned by another audit group); this
+  issue rests on the API.md statement above.
