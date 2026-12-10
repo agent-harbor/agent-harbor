@@ -48,6 +48,9 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 # Tracing for the reaper.
 tracing = { workspace = true }
+# Compatibility decomposition (NFKD) for reading the `untrusted_input`
+# delimiter lookalikes (`delimiter_lookalikes`).
+unicode-normalization = { workspace = true }
 # Sandbox handle ids.
 uuid = { workspace = true }
 
