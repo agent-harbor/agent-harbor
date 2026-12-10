@@ -39,9 +39,7 @@ use serde_json::{Value, json};
 use tempfile::tempdir;
 use tokio::{net::TcpListener, task::JoinHandle};
 
-use ah_vault_sync_client::{
-    SyncDirection, SyncError, VaultSyncClient, VaultSyncTransport, accept_relay_loss,
-};
+use ah_vault_sync_client::{SyncDirection, SyncError, VaultSyncClient, VaultSyncTransport};
 
 const PASS_A: &str = "refresher-vault-passphrase";
 const PASS_B: &str = "member-vault-passphrase";
@@ -516,8 +514,9 @@ async fn test_an_unchanged_object_is_not_pushed_again() {
         "a caller that fails closed gets the alert as an error: {refused:?}"
     );
     assert_eq!(mock.puts(), 2, "nothing is uploaded over the alert");
-    let accepted =
-        accept_relay_loss(&vault, std::slice::from_ref(&id)).expect("accept the relay loss");
+    let accepted = client
+        .accept_relay_loss(&vault, std::slice::from_ref(&id))
+        .expect("accept the relay loss");
     assert_eq!(accepted, vec![id.clone()]);
     client
         .sync_once(&mut vault, SyncDirection::Both)

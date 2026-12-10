@@ -8,10 +8,9 @@
 //! controls it (a compromised hub, a captured server API key, a hub restored
 //! from an old backup) can serve an object at an older version, or drop it,
 //! and both look like ordinary relay answers. The client answers with what it
-//! already records: the sync-state ledger's
-//! [`synced_version`](ah_vault::ObjectState::synced_version), the version the
-//! relay last **acknowledged** for each object (a push it stored, or a copy a
-//! pull installed). A relay version only grows (a write must present
+//! already knows: the version each relay last **acknowledged** for each object
+//! (a push it stored, or a copy a pull installed), kept per relay vault in
+//! [`crate::floors`]. A relay version only grows (a write must present
 //! `stored + 1`, and the relay has no route that deletes an object), so an
 //! acknowledged version is a floor:
 //!
@@ -21,30 +20,47 @@
 //! - a write the relay **stores** over a base below the floor (an unchanged
 //!   object put again, which a relay still holding the acknowledged version
 //!   refuses as stale) shows that the relay had dropped or rolled back the
-//!   object; the write restored the copy, and the loss is still reported.
+//!   object; the write restored the copy, and the loss is still reported;
+//! - a write the relay acknowledges at **another version** than the one it was
+//!   asked to store contradicts the write rule itself.
 //!
 //! Each is refused **per object**, the way a shared object whose provenance
 //! fails is ([`SyncReport::rejected`](crate::SyncReport::rejected)): nothing
-//! from the contradicting answer is installed, no upload papers over it, and
-//! the local copy and its ledger entry stay as they are (in the last case the
-//! only write was this device's own put of that same copy). The refusal is
-//! recorded as a typed alert, [`RelayIntegrityViolation`], in
+//! from the contradicting answer is installed or recorded, no upload papers
+//! over it, and the local copy, its ledger entry and its floor stay as they
+//! are (in the third case the only write was this device's own put of that
+//! same copy). The refusal is recorded as a typed alert,
+//! [`RelayIntegrityViolation`], in
 //! [`SyncReport::relay_integrity`](crate::SyncReport::relay_integrity), and
 //! logged as a `tracing` error under [`ALERT_TARGET`]; the pass goes on with
 //! the other objects. A caller that fails closed turns the alerts into
 //! [`SyncError::RelayIntegrity`] with
-//! [`SyncReport::ensure_relay_integrity`](crate::SyncReport::ensure_relay_integrity).
-//! The client never lowers a floor on the relay's word: every version it
-//! records passes the same check, and a write acknowledgement below the floor
-//! fails the pass with that error.
+//! [`SyncReport::ensure_relay_integrity`](crate::SyncReport::ensure_relay_integrity)
+//! (`ah credentials sync` then exits non-zero).
+//!
+//! ## Floors and concurrent passes
 //!
 //! Each answer is judged against the floor as it was when the relay was asked
 //! (read before the request), so a floor that another pass of the same vault
-//! records meanwhile is not mistaken for the relay's contradiction.
+//! records meanwhile is not mistaken for the relay's contradiction. Every
+//! acknowledgement is then recorded under the floor store's lock, and only if
+//! it is not below the floor as it is **at that moment**: an older answer that
+//! lands after another pass recorded a newer one is dropped as stale (nothing
+//! is written), so a floor never drops on a sync write; it drops only by the
+//! explicit user action below.
 //!
-//! An object the ledger never saw acknowledged (`synced_version` absent: never
-//! synced, or a ledger written before the field existed) has no floor, and is
-//! synced as before.
+//! An object without a floor at the relay vault the client talks to (never
+//! acknowledged there, a relay the client has just switched to, or one the
+//! ledger no longer holds) is synced as before.
+//!
+//! ## What floors cannot see yet
+//!
+//! **Versions are not authenticated.** A sealed object does not bind its id
+//! and relay version into its AEAD, so a relay can still **relabel**: serve
+//! an old ciphertext of an object under a version at or above its floor. No
+//! floor detects that, until the AEAD binding task
+//! (`1-ahsec-vault-aead-bind-id-version`) binds the object id and version into
+//! the sealed object.
 //!
 //! ## How a legitimate deletion is acknowledged
 //!
@@ -58,25 +74,29 @@
 //! so an acknowledged object that vanishes is never a legitimate deletion.
 //!
 //! A relay that really lost data (reset, replaced, or restored from a backup)
-//! is accepted only by **explicit user action**: [`accept_relay_loss`] drops
-//! the floors of the objects the user names (the ids of the alert). The next
-//! push then uploads or reconciles those objects, and the versions the relay
-//! acknowledges for them become their new floors.
+//! is accepted only by **explicit user action**:
+//! [`VaultSyncClient::accept_relay_loss`](crate::VaultSyncClient::accept_relay_loss)
+//! drops, at the relay the client talks to, the floors of the objects the user
+//! names (the ids of the alert). The next push then uploads or reconciles
+//! those objects, and the versions the relay acknowledges for them become
+//! their new floors.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use ah_vault::{SyncState, Vault, validate_object_id};
+use ah_vault::{Vault, validate_object_id};
 
 use crate::client::SyncReport;
 use crate::error::{Result, SyncError};
+use crate::floors::{self, RelayIdentity};
 use crate::wire::ObjectSummary;
 
 /// The `tracing` target every relay-integrity alert is logged under, so a
 /// daemon or an audit sink can route them apart from ordinary sync noise.
 pub const ALERT_TARGET: &str = "ah_vault_sync_client::relay_integrity";
 
-/// One contradiction between the relay and a version it acknowledged earlier.
+/// One contradiction between the relay and a version it acknowledged earlier,
+/// or the version it was asked to store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RelayIntegrityViolation {
@@ -98,22 +118,38 @@ pub enum RelayIntegrityViolation {
         /// The version the relay acknowledged earlier: the floor.
         acknowledged: u64,
     },
+    /// The relay acknowledged a write of the object at another version than
+    /// the one it was asked to store (a write must land at exactly `stored +
+    /// 1`). The version it answered is not recorded.
+    Misacknowledged {
+        /// The object id.
+        object_id: String,
+        /// The version the write asked the relay to store.
+        requested: i64,
+        /// The version the relay answered it stored.
+        answered: i64,
+    },
 }
 
 impl RelayIntegrityViolation {
     /// The id of the object the relay contradicted.
     pub fn object_id(&self) -> &str {
         match self {
-            Self::Rollback { object_id, .. } | Self::Missing { object_id, .. } => object_id,
+            Self::Rollback { object_id, .. }
+            | Self::Missing { object_id, .. }
+            | Self::Misacknowledged { object_id, .. } => object_id,
         }
     }
 
-    /// The version the relay acknowledged for the object (its floor).
-    pub fn acknowledged(&self) -> u64 {
+    /// The floor the relay contradicted: the version it acknowledged for the
+    /// object earlier. `None` for a misacknowledged write, which contradicts
+    /// the version it was asked to store instead.
+    pub fn floor(&self) -> Option<u64> {
         match self {
             Self::Rollback { acknowledged, .. } | Self::Missing { acknowledged, .. } => {
-                *acknowledged
+                Some(*acknowledged)
             }
+            Self::Misacknowledged { .. } => None,
         }
     }
 }
@@ -138,6 +174,15 @@ impl fmt::Display for RelayIntegrityViolation {
                 "object {object_id}: the relay no longer holds it, although it acknowledged \
                  version {acknowledged} (deletion)"
             ),
+            Self::Misacknowledged {
+                object_id,
+                requested,
+                answered,
+            } => write!(
+                f,
+                "object {object_id}: the relay acknowledged the write as version {answered}, \
+                 not the version {requested} it was asked to store (misacknowledged write)"
+            ),
         }
     }
 }
@@ -146,15 +191,6 @@ impl fmt::Display for RelayIntegrityViolation {
 /// message).
 pub(crate) fn describe(violations: &[RelayIntegrityViolation]) -> String {
     violations.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")
-}
-
-/// The floor of `object_id` in `state`: the version the relay acknowledged, or
-/// `None` when it never acknowledged one (no floor, nothing to enforce).
-pub(crate) fn floor_of(state: &SyncState, object_id: &str) -> Option<u64> {
-    state
-        .get(object_id)
-        .and_then(|object| object.synced_version)
-        .filter(|version| *version >= 1)
 }
 
 /// The **version-floor check**: the relay presenting an object it
@@ -184,6 +220,20 @@ fn missing_check(
     (!held).then(|| RelayIntegrityViolation::Missing {
         object_id: object_id.to_string(),
         acknowledged,
+    })
+}
+
+/// The **acknowledged-version check**: a write the relay says it stored at
+/// `answered` when it was asked to store `requested`.
+pub(crate) fn misacknowledged_check(
+    object_id: &str,
+    requested: i64,
+    answered: i64,
+) -> Option<RelayIntegrityViolation> {
+    (answered != requested).then(|| RelayIntegrityViolation::Misacknowledged {
+        object_id: object_id.to_string(),
+        requested,
+        answered,
     })
 }
 
@@ -221,10 +271,11 @@ pub(crate) fn stored_over_violation(
     }
 }
 
-/// Every contradiction between a relay listing and the floors of `state`: an
-/// entry listed below its floor, and an acknowledged object not listed at all.
+/// Every contradiction between a relay listing and `floors` (the relay's
+/// floors, by object id): an entry listed below its floor, and an
+/// acknowledged object not listed at all.
 pub(crate) fn listing_violations(
-    state: &SyncState,
+    floors: &BTreeMap<String, u64>,
     listing: &[ObjectSummary],
 ) -> Vec<RelayIntegrityViolation> {
     let mut violations = Vec::new();
@@ -233,20 +284,15 @@ pub(crate) fn listing_violations(
         listed.insert(entry.object_id.as_str());
         violations.extend(presented_violation(
             &entry.object_id,
-            floor_of(state, &entry.object_id),
+            floors.get(&entry.object_id).copied(),
             Some(entry.version),
         ));
     }
-    let floors: BTreeMap<&str, u64> = state
-        .objects
-        .keys()
-        .filter_map(|id| floor_of(state, id).map(|floor| (id.as_str(), floor)))
-        .collect();
     for (object_id, acknowledged) in floors {
         violations.extend(missing_check(
             object_id,
-            acknowledged,
-            listed.contains(object_id),
+            *acknowledged,
+            listed.contains(object_id.as_str()),
         ));
     }
     violations
@@ -257,7 +303,7 @@ fn alert(violation: &RelayIntegrityViolation) {
     tracing::error!(
         target: ALERT_TARGET,
         object_id = violation.object_id(),
-        acknowledged = violation.acknowledged(),
+        floor = ?violation.floor(),
         "vault relay integrity alert: {violation}"
     );
 }
@@ -283,16 +329,15 @@ pub(crate) fn record(
     any
 }
 
-/// Record every contradiction between a relay `listing` and the floors of
-/// `state` (read before the listing was asked for), and return the ids of the
-/// objects to refuse: those listed below their floor, and those the listing
-/// left out.
+/// Record every contradiction between a relay `listing` and `floors` (read
+/// before the listing was asked for), and return the ids of the objects to
+/// refuse: those listed below their floor, and those the listing left out.
 pub(crate) fn record_listing(
     report: &mut SyncReport,
-    state: &SyncState,
+    floors: &BTreeMap<String, u64>,
     listing: &[ObjectSummary],
 ) -> BTreeSet<String> {
-    let violations = listing_violations(state, listing);
+    let violations = listing_violations(floors, listing);
     let refused = violations.iter().map(|violation| violation.object_id().to_string()).collect();
     record(report, violations);
     refused
@@ -311,37 +356,37 @@ pub(crate) fn refuse(mut violations: Vec<RelayIntegrityViolation>) -> Result<()>
     Err(SyncError::RelayIntegrity { violations })
 }
 
-/// Explicit user action: accept that the relay lost the acknowledged versions
-/// of `object_ids` (it was reset, replaced, or restored from a backup), by
-/// dropping their floors from the local ledger. Nothing else changes: the
-/// local copies stay, and the next push uploads them again (or reconciles
-/// them with what the relay holds), recording new floors.
+/// Explicit user action: accept that the relay vault `relay` lost the
+/// acknowledged versions of `object_ids` (it was reset, replaced, or restored
+/// from a backup), by dropping their floors there. Nothing else changes: the
+/// local copies stay, the floors of other relays stay, and the next push
+/// uploads the copies again (or reconciles them with what the relay holds),
+/// recording new floors. Most callers want
+/// [`VaultSyncClient::accept_relay_loss`](crate::VaultSyncClient::accept_relay_loss),
+/// which names the relay it talks to.
 ///
 /// Call it only on the user's word, with the ids of the alert they confirmed
 /// ([`RelayIntegrityViolation::object_id`]); a sync pass never calls it. It
-/// returns the ids whose floor it dropped; an id the ledger holds no floor for
-/// is ignored. Run it while no sync pass of the same vault is running: it
-/// rewrites the ledger as it read it.
-pub fn accept_relay_loss(vault: &Vault, object_ids: &[String]) -> Result<Vec<String>> {
+/// runs under the floor store's lock, so it neither loses nor is lost to a
+/// concurrent pass's floor write. It returns the ids whose floor it dropped;
+/// an id without a floor at `relay` is ignored.
+pub fn accept_relay_loss(
+    vault: &Vault,
+    relay: &RelayIdentity,
+    object_ids: &[String],
+) -> Result<Vec<String>> {
     for object_id in object_ids {
         validate_object_id(object_id).map_err(|e| {
             SyncError::Malformed(format!("object id {object_id:?} is invalid: {e}"))
         })?;
     }
-    let mut state = vault.read_sync_state()?;
-    let mut dropped = Vec::new();
-    for object_id in object_ids {
-        let Some(object) = state.objects.get_mut(object_id) else {
-            continue;
-        };
-        if object.synced_version.take().is_some() {
-            dropped.push(object_id.clone());
-        }
-    }
+    let mut store = floors::lock(vault, relay)?;
+    let dropped = store.drop_floors(object_ids);
+    store.save()?;
     if !dropped.is_empty() {
-        vault.write_sync_state_public(&state)?;
         tracing::warn!(
             target: ALERT_TARGET,
+            relay = %relay,
             objects = ?dropped,
             "vault relay loss accepted by the user: acknowledgement floors dropped"
         );
@@ -353,21 +398,8 @@ pub fn accept_relay_loss(vault: &Vault, object_ids: &[String]) -> Result<Vec<Str
 mod tests {
     use super::*;
 
-    use ah_vault::ObjectState;
-
-    fn ledger(entries: &[(&str, u64, Option<u64>)]) -> SyncState {
-        let mut state = SyncState::default();
-        for (id, version, synced_version) in entries {
-            state.objects.insert(
-                (*id).to_string(),
-                ObjectState {
-                    version: *version,
-                    epoch: 1,
-                    synced_version: *synced_version,
-                },
-            );
-        }
-        state
+    fn floors(entries: &[(&str, u64)]) -> BTreeMap<String, u64> {
+        entries.iter().map(|(id, floor)| ((*id).to_string(), *floor)).collect()
     }
 
     fn listed(entries: &[(&str, i64)]) -> Vec<ObjectSummary> {
@@ -385,31 +417,25 @@ mod tests {
     /// may be missing or at any version.
     #[test]
     fn a_listing_at_or_above_the_floors_passes() {
-        let state = ledger(&[
-            ("at_floor", 3, Some(3)),
-            ("above_floor", 2, Some(2)),
-            ("pending_change", 5, Some(4)),
-            ("never_synced", 1, None),
-            ("zero_floor", 1, Some(0)),
-        ]);
+        let floors = floors(&[("at_floor", 3), ("above_floor", 2), ("pending_change", 4)]);
         let listing = listed(&[
             ("at_floor", 3),
             ("above_floor", 7),
             ("pending_change", 4),
             ("unknown_here", 1),
         ]);
-        assert_eq!(listing_violations(&state, &listing), Vec::new());
-        assert_eq!(refuse(listing_violations(&state, &listing)).ok(), Some(()));
+        assert_eq!(listing_violations(&floors, &listing), Vec::new());
+        assert_eq!(refuse(listing_violations(&floors, &listing)).ok(), Some(()));
     }
 
     /// Below the floor is a rollback; an acknowledged object that is not
     /// listed is a deletion. Both are reported together, ordered by id.
     #[test]
     fn a_rollback_and_a_deletion_are_both_reported() {
-        let state = ledger(&[("b_rolled", 4, Some(4)), ("a_gone", 2, Some(2))]);
+        let floors = floors(&[("b_rolled", 4), ("a_gone", 2)]);
         let listing = listed(&[("b_rolled", 3)]);
         let Err(SyncError::RelayIntegrity { violations }) =
-            refuse(listing_violations(&state, &listing))
+            refuse(listing_violations(&floors, &listing))
         else {
             panic!("the listing must be refused");
         };
@@ -431,12 +457,10 @@ mod tests {
 
     /// A served version is checked like a listed one; a 404 for an
     /// acknowledged object is a deletion; a version no relay can hold is
-    /// below every floor.
+    /// below every floor; an object without a floor is never refused.
     #[test]
     fn a_served_version_is_checked_against_the_floor() {
-        let state = ledger(&[("acked", 3, Some(3)), ("fresh", 1, None)]);
-        let acked = floor_of(&state, "acked");
-        assert_eq!(acked, Some(3));
+        let acked = Some(3);
         assert_eq!(presented_violation("acked", acked, Some(3)), None);
         assert_eq!(presented_violation("acked", acked, Some(9)), None);
         assert_eq!(
@@ -458,63 +482,8 @@ mod tests {
                 acknowledged: 3,
             })
         );
-        for unfloored in ["fresh", "absent"] {
-            let floor = floor_of(&state, unfloored);
-            assert_eq!(floor, None);
-            assert_eq!(presented_violation(unfloored, floor, None), None);
-            assert_eq!(presented_violation(unfloored, floor, Some(1)), None);
-        }
-    }
-
-    /// Recording keeps each distinct alert once, ordered by object id, and
-    /// tells the caller to refuse the object even when the alert was already
-    /// recorded; a listing's alerts name the objects to refuse.
-    #[test]
-    fn alerts_are_recorded_once_per_violation_and_name_the_refused_objects() {
-        let state = ledger(&[
-            ("b_rolled", 4, Some(4)),
-            ("a_gone", 2, Some(2)),
-            ("c_ok", 1, Some(1)),
-        ]);
-        let mut report = SyncReport::default();
-        let refused = record_listing(
-            &mut report,
-            &state,
-            &listed(&[("b_rolled", 3), ("c_ok", 1)]),
-        );
-        assert_eq!(
-            refused,
-            BTreeSet::from(["a_gone".to_string(), "b_rolled".to_string()])
-        );
-        let first = vec![
-            RelayIntegrityViolation::Missing {
-                object_id: "a_gone".into(),
-                acknowledged: 2,
-            },
-            RelayIntegrityViolation::Rollback {
-                object_id: "b_rolled".into(),
-                acknowledged: 4,
-                presented: 3,
-            },
-        ];
-        assert_eq!(report.relay_integrity, first);
-        assert!(record(
-            &mut report,
-            presented_violation("a_gone", floor_of(&state, "a_gone"), None)
-        ));
-        assert_eq!(
-            report.relay_integrity, first,
-            "an alert already recorded is not repeated"
-        );
-        assert!(!record(
-            &mut report,
-            presented_violation("c_ok", Some(1), Some(1))
-        ));
-        let Err(SyncError::RelayIntegrity { violations }) = report.ensure_relay_integrity() else {
-            panic!("a report with alerts must fail closed on request");
-        };
-        assert_eq!(violations, first);
-        assert!(SyncReport::default().ensure_relay_integrity().is_ok());
+        assert_eq!(presented_violation("fresh", None, None), None);
+        assert_eq!(presented_violation("fresh", None, Some(1)), None);
     }
 
     /// A write the relay stored over a base below the floor shows a lost
@@ -541,6 +510,71 @@ mod tests {
         assert_eq!(stored_over_violation("obj", None, 0), None);
     }
 
+    /// A write acknowledged at the version it asked for passes; at any other,
+    /// above or below, it is misacknowledged.
+    #[test]
+    fn a_write_must_be_acknowledged_at_the_version_it_asked_for() {
+        assert_eq!(misacknowledged_check("obj", 3, 3), None);
+        for answered in [1, 2, 4, 7, -1] {
+            assert_eq!(
+                misacknowledged_check("obj", 3, answered),
+                Some(RelayIntegrityViolation::Misacknowledged {
+                    object_id: "obj".into(),
+                    requested: 3,
+                    answered,
+                }),
+                "answered {answered}"
+            );
+        }
+    }
+
+    /// Recording keeps each distinct alert once, ordered by object id, and
+    /// tells the caller to refuse the object even when the alert was already
+    /// recorded; a listing's alerts name the objects to refuse.
+    #[test]
+    fn alerts_are_recorded_once_per_violation_and_name_the_refused_objects() {
+        let floors = floors(&[("b_rolled", 4), ("a_gone", 2), ("c_ok", 1)]);
+        let mut report = SyncReport::default();
+        let refused = record_listing(
+            &mut report,
+            &floors,
+            &listed(&[("b_rolled", 3), ("c_ok", 1)]),
+        );
+        assert_eq!(
+            refused,
+            BTreeSet::from(["a_gone".to_string(), "b_rolled".to_string()])
+        );
+        let first = vec![
+            RelayIntegrityViolation::Missing {
+                object_id: "a_gone".into(),
+                acknowledged: 2,
+            },
+            RelayIntegrityViolation::Rollback {
+                object_id: "b_rolled".into(),
+                acknowledged: 4,
+                presented: 3,
+            },
+        ];
+        assert_eq!(report.relay_integrity, first);
+        assert!(record(
+            &mut report,
+            presented_violation("a_gone", floors.get("a_gone").copied(), None)
+        ));
+        assert_eq!(
+            report.relay_integrity, first,
+            "an alert already recorded is not repeated"
+        );
+        assert!(!record(
+            &mut report,
+            presented_violation("c_ok", Some(1), Some(1))
+        ));
+        let Err(SyncError::RelayIntegrity { violations }) = report.ensure_relay_integrity() else {
+            panic!("a report with alerts must fail closed on request");
+        };
+        assert_eq!(violations, first);
+        assert!(SyncReport::default().ensure_relay_integrity().is_ok());
+    }
+
     /// The alert names each object, both versions and the kind.
     #[test]
     fn the_alert_message_names_the_object_and_versions() {
@@ -555,6 +589,11 @@ mod tests {
                     object_id: "obj_b".into(),
                     acknowledged: 1,
                 },
+                RelayIntegrityViolation::Misacknowledged {
+                    object_id: "obj_c".into(),
+                    requested: 4,
+                    answered: 9,
+                },
             ],
         }
         .to_string();
@@ -565,6 +604,10 @@ mod tests {
             "rollback",
             "obj_b",
             "deletion",
+            "obj_c",
+            "version 9",
+            "version 4",
+            "misacknowledged",
         ] {
             assert!(
                 message.contains(needle),

@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Relay integrity through the **real** [`VaultSyncClient`]
-//! (`specs/Credential-Threat-Model.md` control 8, threat T6): the version the
-//! relay acknowledged for an object (the ledger's `synced_version`) is a floor.
+//! (`specs/Credential-Threat-Model.md` control 8, threat T6): the version a
+//! relay acknowledged for an object is a floor of that relay.
 //!
 //! - A pull the relay answers with an acknowledged object **below** its floor
 //!   (listed lower, or listed higher and served lower) refuses that object
@@ -17,10 +17,17 @@
 //!   dropped object over with an upload at version 1 nor lets a rolled-back
 //!   copy set the next version: both are the same refusal. A put the relay
 //!   stores only because it lost the acknowledged version is reported too,
-//!   and a put the relay acknowledges below the floor never lowers it.
+//!   and a put the relay acknowledges at another version than it was asked to
+//!   store is not recorded.
+//! - Floors are kept per relay vault: a switch to another server starts fresh
+//!   floors there, the first server's floors still apply on the way back, and
+//!   the acknowledged versions of a vault synced before floors were kept per
+//!   relay become floors of the relay it syncs with.
+//! - Two overlapping passes of one vault never lower a floor: an answer that
+//!   arrives after the other pass recorded a newer version is dropped.
 //! - A forward pull is applied as before (the control).
 //! - A relay that really lost data is synced again only after the explicit
-//!   user action [`accept_relay_loss`].
+//!   user action [`VaultSyncClient::accept_relay_loss`].
 //!
 //! # Mocks
 //!
@@ -42,7 +49,7 @@ use std::sync::{Arc, Mutex};
 use ah_vault::Vault;
 use ah_vault_sync_client::{
     RelayIntegrityViolation, SyncDirection, SyncError, SyncReport, VaultSyncClient,
-    VaultSyncTransport, accept_relay_loss,
+    VaultSyncTransport,
 };
 use axum::{
     Json, Router,
@@ -53,6 +60,7 @@ use axum::{
 };
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 
 const PASSPHRASE: &str = "relay-integrity-passphrase";
 
@@ -62,6 +70,9 @@ const PASSPHRASE: &str = "relay-integrity-passphrase";
 
 /// A stored copy: (version, ciphertext hex).
 type StoredCopy = (i64, String);
+
+/// A held fetch: notified when the fetch arrives, and released by the test.
+type Hold = (Arc<Notify>, Arc<Notify>);
 
 #[derive(Clone, Default)]
 struct Relay {
@@ -73,6 +84,10 @@ struct Relay {
     /// The version a stored put is acknowledged as, instead of the version it
     /// was stored at (a relay lying about its own write).
     acknowledged_as: Arc<Mutex<Option<i64>>>,
+    /// Object id -> the next fetch of it, held: it answers what the relay
+    /// held when the fetch arrived, but only once the test releases it (a
+    /// slow relay answer).
+    holds: Arc<Mutex<BTreeMap<String, Hold>>>,
     /// Every `PUT` received, stored or refused.
     puts: Arc<Mutex<usize>>,
 }
@@ -106,6 +121,11 @@ async fn get_object(State(relay): State<Relay>, Path(id): Path<String>) -> Respo
         Some(copy) => copy,
         None => relay.objects.lock().expect("lock").get(&id).cloned(),
     };
+    let hold = relay.holds.lock().expect("lock").remove(&id);
+    if let Some((arrived, release)) = hold {
+        arrived.notify_one();
+        release.notified().await;
+    }
     match copy {
         Some((version, ciphertext)) => {
             Json(json!({"objectId": id, "version": version, "ciphertext": ciphertext}))
@@ -166,9 +186,18 @@ impl Relay {
         );
     }
 
-    /// Acknowledge every stored put as `version`, whatever it was stored at.
-    fn acknowledge_puts_as(&self, version: i64) {
-        *self.acknowledged_as.lock().expect("lock") = Some(version);
+    /// Acknowledge every stored put as `version`, whatever it was stored at
+    /// (`None`: at the version it was stored at, as an honest relay does).
+    fn acknowledge_puts_as(&self, version: Option<i64>) {
+        *self.acknowledged_as.lock().expect("lock") = version;
+    }
+
+    /// Hold the next fetch of `id` (see [`Relay::holds`]): returns the
+    /// notification of its arrival and its release.
+    fn hold_next_get(&self, id: &str) -> Hold {
+        let hold = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        self.holds.lock().expect("lock").insert(id.to_string(), hold.clone());
+        hold
     }
 
     fn puts(&self) -> usize {
@@ -227,6 +256,23 @@ impl Device {
             vault,
             client: client(url),
         }
+    }
+
+    /// A second handle on this device's vault with its own client: another
+    /// pass of the same vault, as the daemon and `ah credentials sync` are.
+    fn second_handle(&self, url: &str) -> (Vault, VaultSyncClient) {
+        let mut vault = Vault::open(self.dir.path().join("credentials"));
+        vault.unlock(PASSPHRASE).expect("unlock a second handle");
+        (vault, client(url))
+    }
+
+    /// The floor this device's client holds for `id` at its relay.
+    fn floor(&self, id: &str) -> Option<u64> {
+        self.client
+            .acknowledged_floors(&self.vault)
+            .expect("the floors")
+            .get(id)
+            .copied()
     }
 
     fn seal(&mut self, id: &str, token: &str) {
@@ -323,6 +369,14 @@ fn missing(acknowledged: u64) -> RelayIntegrityViolation {
     RelayIntegrityViolation::Missing {
         object_id: object(),
         acknowledged,
+    }
+}
+
+fn misacknowledged(requested: i64, answered: i64) -> RelayIntegrityViolation {
+    RelayIntegrityViolation::Misacknowledged {
+        object_id: object(),
+        requested,
+        answered,
     }
 }
 
@@ -627,30 +681,197 @@ async fn a_put_the_relay_stores_over_a_rolled_back_object_still_alerts() {
     assert_eq!(report.relay_integrity, vec![rollback(2, 1)]);
 }
 
-/// A put the relay acknowledges at a version below the floor (a relay lying
-/// about its own write) never lowers the floor: the version is not recorded,
-/// and the contradiction is an alert.
+/// A put the relay acknowledges at another version than the one it was asked
+/// to store (a relay lying about its own write) is not recorded: a higher
+/// version would become a floor the relay never stored, and a lower one would
+/// hide a rollback. The contradiction is an alert, the local change stays
+/// unsynced, and once the relay acknowledges honestly the next pass records
+/// the version it stored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_put_acknowledged_below_the_floor_is_not_recorded() {
-    let log = TestLog::new("a_put_acknowledged_below_the_floor_is_not_recorded");
-    let (url, relay) = start_relay().await;
-    let (mut device, _) = acknowledged_at_two(&url, &relay).await;
-    device.seal(&object(), "local-change");
-    relay.acknowledge_puts_as(1);
+async fn a_put_acknowledged_at_another_version_is_not_recorded() {
+    let log = TestLog::new("a_put_acknowledged_at_another_version_is_not_recorded");
+    for answered in [7, 1] {
+        let (url, relay) = start_relay().await;
+        let (mut device, _) = acknowledged_at_two(&url, &relay).await;
+        device.seal(&object(), "local-change");
+        relay.acknowledge_puts_as(Some(answered));
 
-    let mut report = SyncReport::default();
-    let outcome = device.client.push_objects(&mut device.vault, &[object()], &mut report).await;
+        let mut report = SyncReport::default();
+        let outcome = device.client.push_objects(&mut device.vault, &[object()], &mut report).await;
+        log.line(format!(
+            "put acknowledged as {answered}: {outcome:?} {report:?}"
+        ));
+        assert_eq!(
+            device.local(&object()),
+            ("local-change".to_string(), 3, Some(2)),
+            "the version the relay claims ({answered}) is not recorded"
+        );
+        assert_eq!(
+            device.floor(&object()),
+            Some(2),
+            "nor does it move the floor ({answered})"
+        );
+        let report = alerted(outcome.map(|()| report));
+        assert_eq!(report.relay_integrity, vec![misacknowledged(3, answered)]);
+        assert!(report.pushed.is_empty(), "{report:?}");
+
+        relay.acknowledge_puts_as(None);
+        let honest = device.sync(SyncDirection::Both).await;
+        log.line(format!("pass with honest acknowledgements: {honest:?}"));
+        let honest = honest.expect("a pass with honest acknowledgements");
+        assert!(honest.relay_integrity.is_empty(), "{honest:?}");
+        assert_eq!(
+            device.local(&object()),
+            ("local-change".to_string(), 3, Some(3)),
+            "the version the relay stored is recorded ({answered})"
+        );
+        assert_eq!(device.floor(&object()), Some(3));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Floors per relay
+// ---------------------------------------------------------------------------
+
+/// Floors belong to the relay vault that acknowledged them. A switch to
+/// another server starts fresh floors there: the new server holds none of the
+/// objects the first one acknowledged, which is no relay loss, and the vault
+/// syncs with it as usual. Back on the first server, its floors still apply:
+/// a rollback there is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_switch_starts_fresh_floors_and_the_first_servers_still_apply() {
+    let log = TestLog::new("a_server_switch_starts_fresh_floors_and_the_first_servers_still_apply");
+    let (url_a, relay_a) = start_relay().await;
+    let (url_b, relay_b) = start_relay().await;
+    let (mut device, first) = acknowledged_at_two(&url_a, &relay_a).await;
+
+    device.client = client(&url_b);
+    let switched = device.sync(SyncDirection::Both).await;
+    log.line(format!("pass against the new server: {switched:?}"));
+    let switched = switched.expect("a pass against a new server");
+    assert!(
+        switched.relay_integrity.is_empty(),
+        "a new server is not a relay that lost the vault's objects: {switched:?}"
+    );
+    assert!(
+        relay_b.get(&object()).is_some(),
+        "the vault's object is pushed to the new server"
+    );
+
+    device.client = client(&url_a);
+    let back = device.sync(SyncDirection::Both).await;
+    log.line(format!("pass back on the first server: {back:?}"));
+    let back = back.expect("a pass back on the first server");
+    assert!(back.relay_integrity.is_empty(), "{back:?}");
+    assert_eq!(device.floor(&object()), Some(2));
+
+    relay_a.set(&object(), 1, &first);
+    let outcome = device.sync(SyncDirection::Pull).await;
     log.line(format!(
-        "put acknowledged below the floor: {outcome:?} {report:?}"
+        "pull over a rollback on the first server: {outcome:?}"
+    ));
+    assert_eq!(
+        alerted(outcome).relay_integrity,
+        vec![rollback(2, 1)],
+        "the first server's floors still apply"
+    );
+}
+
+/// A vault synced before floors were kept per relay holds its acknowledged
+/// versions only in the ledger. Its next pass makes them floors of the relay
+/// it syncs with, so a rollback there is still refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acknowledged_versions_in_the_ledger_become_floors_of_the_current_relay() {
+    let log =
+        TestLog::new("acknowledged_versions_in_the_ledger_become_floors_of_the_current_relay");
+    let (url, relay) = start_relay().await;
+    let (mut device, first) = acknowledged_at_two(&url, &relay).await;
+    let store = device.vault.paths().vault_dir().join(ah_vault_sync_client::floors::FLOORS_FILE);
+    assert!(
+        store.is_file(),
+        "the passes so far kept their floors in the store"
+    );
+    std::fs::remove_file(&store).expect("remove the store, as before floors were kept per relay");
+
+    relay.set(&object(), 1, &first);
+    let outcome = device.sync(SyncDirection::Pull).await;
+    log.line(format!(
+        "pull over a rollback, floors from the ledger: {outcome:?}"
     ));
     assert_eq!(
         device.local(&object()),
-        ("local-change".to_string(), 3, Some(2)),
-        "the floor is not lowered to the version the relay claims"
+        ("second".to_string(), 2, Some(2)),
+        "the local copy stays"
     );
-    let report = alerted(outcome.map(|()| report));
-    assert_eq!(report.relay_integrity, vec![rollback(2, 1)]);
-    assert!(report.pushed.is_empty(), "{report:?}");
+    assert_eq!(
+        alerted(outcome).relay_integrity,
+        vec![rollback(2, 1)],
+        "the ledger's acknowledged version is a floor of the current relay"
+    );
+    assert!(store.is_file(), "the store is created from the ledger");
+}
+
+// ---------------------------------------------------------------------------
+// Overlapping passes of one vault
+// ---------------------------------------------------------------------------
+
+/// Two passes of one vault overlap (the daemon and `ah credentials sync`). The
+/// relay answers one pass's fetch late, after the other pass installed and
+/// recorded a newer version of the object: the late, older copy must neither
+/// replace the local copy nor lower the floor. Neither is it an alert: the
+/// relay served it before it acknowledged the newer version.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_answer_to_an_overlapping_pass_never_lowers_the_floor() {
+    let log = TestLog::new("a_late_answer_to_an_overlapping_pass_never_lowers_the_floor");
+    let (url, relay) = start_relay().await;
+    let mut device = Device::new(&url);
+    device.seal(&object(), "first");
+    device.sync(SyncDirection::Push).await.expect("push version 1");
+    let mut other_host = device.copy(&url);
+    other_host.seal(&object(), "second");
+    other_host
+        .sync(SyncDirection::Push)
+        .await
+        .expect("the other host pushes version 2");
+
+    // The first pass fetches version 2, and the relay answers it only once
+    // the overlapping pass has installed version 3.
+    let (arrived, release) = relay.hold_next_get(&object());
+    let (mut second_vault, second_client) = device.second_handle(&url);
+    let late_pass = device.client.sync_once(&mut device.vault, SyncDirection::Pull);
+    let overlapping_pass = async {
+        arrived.notified().await;
+        other_host.seal(&object(), "third");
+        other_host
+            .sync(SyncDirection::Push)
+            .await
+            .expect("the other host pushes version 3");
+        let report = second_client.sync_once(&mut second_vault, SyncDirection::Pull).await;
+        release.notify_one();
+        report
+    };
+    let (late, overlapping) = tokio::join!(late_pass, overlapping_pass);
+    log.line(format!("overlapping pass: {overlapping:?}"));
+    log.line(format!("late pass: {late:?}"));
+    let overlapping = overlapping.expect("the overlapping pass");
+    assert_eq!(overlapping.pulled, vec![object()], "{overlapping:?}");
+    let late = late.expect("the late pass");
+    assert!(late.relay_integrity.is_empty(), "{late:?}");
+    assert!(
+        late.pulled.is_empty(),
+        "the late copy is not installed: {late:?}"
+    );
+
+    assert_eq!(
+        device.local(&object()),
+        ("third".to_string(), 3, Some(3)),
+        "the newer copy and its acknowledged version stay"
+    );
+    assert_eq!(
+        device.floor(&object()),
+        Some(3),
+        "the floor stays at the newer acknowledgement"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -681,7 +902,10 @@ async fn an_accepted_relay_loss_is_uploaded_again() {
     );
     assert_eq!(relay.puts(), puts, "still no put over the alert");
 
-    let accepted = accept_relay_loss(&device.vault, &[object(), other_object()]).expect("accept");
+    let accepted = device
+        .client
+        .accept_relay_loss(&device.vault, &[object(), other_object()])
+        .expect("accept");
     assert_eq!(
         accepted,
         vec![object()],
@@ -719,7 +943,7 @@ async fn an_accepted_rollback_is_reconciled() {
     assert_eq!(alerted(refused).relay_integrity, vec![rollback(2, 1)]);
     assert_eq!(relay.puts(), puts, "no put over the alert");
 
-    accept_relay_loss(&device.vault, &[object()]).expect("accept");
+    device.client.accept_relay_loss(&device.vault, &[object()]).expect("accept");
     let report = device.sync(SyncDirection::Both).await;
     log.line(format!("pass after the accepted rollback: {report:?}"));
     let report = report.expect("the accepted rollback is reconciled");
