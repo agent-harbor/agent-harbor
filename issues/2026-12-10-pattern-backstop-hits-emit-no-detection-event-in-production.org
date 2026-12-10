@@ -1,0 +1,31 @@
+#+TITLE: Pattern-backstop hits emit no detection event in production, so an undeclared secret cannot be promoted
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: medium
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run)
+  :area: =crates/llm-api-proxy/src/main.rs:4419-4420= (=shield_event_tx: None, pattern_event_tx: None=), =crates/llm-api-proxy/src/mitm.rs:8770-8775=, =crates/llm-api-proxy/src/remote/server.rs:502=, =crates/llm-api-proxy/src/metrics/mod.rs:1021=
+  :spec: =specs/Outbound-Secret-Shielding.md:162-164=
+  :class: MISSING
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  The backstop "records the pair … and emits a detection event so the user can
+  promote the value to the manifest" (spec :162-164). Backstop hits are sent
+  only on =pattern_event_tx= (mitm.rs:8770-8775), and every production
+  constructor sets it to =None= (raw-tls-mitm-launch main.rs:4419-4420,
+  remote/server.rs:502, metrics/mod.rs:1021). Tokenization still happens, but
+  no event reaches the notification socket or the AHR.
+
+* Expected
+
+  Backstop hits reach the recorder as detection events.
+
+* Reproduction / test idea
+
+  Run with =--shield-patterns on= and an AWS-key-shaped value in a prompt: the
+  =.ahr= has a detection event for it. Today it has none.
