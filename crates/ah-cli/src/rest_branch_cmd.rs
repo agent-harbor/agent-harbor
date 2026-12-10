@@ -674,10 +674,27 @@ fn workspace_line(workspace: &BranchWorkspace) -> String {
         Some(name) => format!(" name={name}"),
         None => String::new(),
     };
+    let gone = if workspace_is_gone(workspace) {
+        "\n      ! its workspace is gone: destroyed outside `ah branch rm` (for example by \
+         `ah gc zfs-snapshots`); `ah branch rm` removes this record"
+    } else {
+        ""
+    };
     format!(
-        "      workspace: {} [{}, {}]{name}",
+        "      workspace: {} [{}, {}]{name}{gone}",
         workspace.exec_path, workspace.provider, workspace.working_copy
     )
+}
+
+/// Whether a branch's recorded workspace is gone although its record is not
+/// (`specs/Task-Resource-Management.md`, "Leases alone never destroy a
+/// branch"): its ZFS clone was destroyed by something other than
+/// `ah branch rm`, and the record must say so rather than list the branch as
+/// if nothing had happened. Only a ZFS clone is judged: its mount point is in
+/// the host's mount table, where a view another provider keeps inside its own
+/// mount namespace is not.
+fn workspace_is_gone(workspace: &BranchWorkspace) -> bool {
+    workspace.provider == "zfs" && !Path::new(&workspace.exec_path).exists()
 }
 
 /// The recorded-locator fields of a branch's JSON row, `null` when this host
@@ -704,6 +721,10 @@ fn workspace_json_fields(
         (
             "working_copy",
             workspace.map_or(serde_json::Value::Null, |w| w.working_copy.clone().into()),
+        ),
+        (
+            "workspace_gone",
+            workspace.map_or(serde_json::Value::Null, |w| workspace_is_gone(w).into()),
         ),
     ]
 }
@@ -4784,6 +4805,39 @@ mod tests {
             interpose_endpoint: None,
             interpose_branch_id: None,
         }
+    }
+
+    /// A record whose ZFS workspace is gone says so (the 2026-12-10 reaper
+    /// destroyed live branches' clones and `ah branch list` went on listing
+    /// them as if nothing had happened); one whose workspace exists, and one
+    /// of another provider, say nothing more.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_branch_whose_zfs_workspace_is_gone_says_so() {
+        let present = tempfile::tempdir().unwrap();
+        let mut kept = workspace("branch-kept", None);
+        kept.exec_path = present.path().display().to_string();
+        assert!(!workspace_is_gone(&kept));
+        assert!(!workspace_line(&kept).contains("is gone"));
+
+        let destroyed = workspace("branch-destroyed", None);
+        assert!(!Path::new(&destroyed.exec_path).exists());
+        assert!(workspace_is_gone(&destroyed));
+        assert!(
+            workspace_line(&destroyed).contains("its workspace is gone"),
+            "{}",
+            workspace_line(&destroyed)
+        );
+        let json: serde_json::Map<String, serde_json::Value> =
+            workspace_json_fields(Some(&destroyed))
+                .into_iter()
+                .map(|(k, v)| (k.into(), v))
+                .collect();
+        assert_eq!(json["workspace_gone"], serde_json::Value::Bool(true));
+
+        let mut other = workspace("branch-git", None);
+        other.provider = "git".to_string();
+        assert!(!workspace_is_gone(&other), "only a ZFS clone is judged");
     }
 
     /// Resolving a name: exactly one live row is the answer, several is an
