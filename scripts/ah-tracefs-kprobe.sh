@@ -82,6 +82,7 @@ validate_definition() {
     echo "       Got: $symbol" >&2
     exit 64
   fi
+  # shellcheck disable=SC2016 # the patterns match the literal text `$comm`, `$retval`.
   for fetch in "${words[@]:2}"; do
     count=$((count + 1))
     if [[ $count -gt 8 ]]; then
