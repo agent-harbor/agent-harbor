@@ -31,10 +31,10 @@ use std::sync::{Arc, Mutex};
 
 use ah_domain_types::SessionLiveness;
 use ah_rest_api_contract::{
-    ContextInjectionTag, MULTI_PARTICIPANT_PREAMBLE, Participant, ParticipantTransition,
-    SessionAgentQuestionKind, SessionAgentQuestionOption, SessionDeliverer, SessionEndOutcome,
-    SessionEvent, SessionStatus, attribution_framing_marker, render_attributed_message,
-    render_join_announcement, render_leave_announcement,
+    ContextInjectionTag, MULTI_PARTICIPANT_PREAMBLE, PARTICIPANT_BLOCK_RULE_NOTE, Participant,
+    ParticipantTransition, SessionAgentQuestionKind, SessionAgentQuestionOption, SessionDeliverer,
+    SessionEndOutcome, SessionEvent, SessionStatus, attribution_framing_marker,
+    render_attributed_message, render_join_announcement, render_leave_announcement,
 };
 use async_trait::async_trait;
 use tokio::sync::Mutex as AsyncMutex;
@@ -220,6 +220,13 @@ pub struct Session {
     /// (Multi-Participant M1, static-framing-first per
     /// `specs/Prompt-Engineering.md`).
     preamble_injected: bool,
+    /// `true` once this [`Session`] value has itself delivered the rule that
+    /// bounds an untrusted participant's block: in the preamble, or in
+    /// [`PARTICIPANT_BLOCK_RULE_NOTE`]. Unlike `preamble_injected`,
+    /// [`Session::restore_participant_context`] never sets it: a preamble
+    /// restored from the durable history may predate the per-call nonce and
+    /// so not state the rule, and the history does not say which.
+    block_rule_stated: bool,
 }
 
 impl Session {
@@ -238,6 +245,7 @@ impl Session {
             awaiting_kind: ah_rest_api_contract::AwaitingInputKind::Unknown,
             roster_seen: std::collections::HashSet::new(),
             preamble_injected: false,
+            block_rule_stated: false,
         }
     }
 
@@ -254,6 +262,7 @@ impl Session {
             awaiting_kind: ah_rest_api_contract::AwaitingInputKind::Unknown,
             roster_seen: std::collections::HashSet::new(),
             preamble_injected: false,
+            block_rule_stated: false,
         }
     }
 
@@ -395,6 +404,11 @@ impl Session {
     /// the multi-participant preamble from being injected again after resume.
     /// Callers must derive both values from trusted recorded events, never from
     /// sender-controlled request fields.
+    ///
+    /// A restored preamble may predate the per-call nonce and so not state the
+    /// rule that bounds an untrusted participant's block, so the first untrusted
+    /// message this value delivers is still preceded by
+    /// [`PARTICIPANT_BLOCK_RULE_NOTE`] (see `deliver_as`).
     pub fn restore_participant_context<I>(&mut self, participant_ids: I, preamble_injected: bool)
     where
         I: IntoIterator<Item = String>,
@@ -806,18 +820,36 @@ impl Session {
         // first such block, even when that sender is the session's first (a
         // session bound to a chat) or was seen before the preamble existed. A solo
         // owner session (roster empty until this first sender) never pays for it.
+        //
+        // A preamble restored from the durable history
+        // (`restore_participant_context`, which the REST path calls on every
+        // request) may be one injected before the nonce existed, which never
+        // stated the rule. So, until this `Session` value has stated the rule
+        // itself, an untrusted envelope is preceded by the short rule note
+        // instead.
         let mut prefix = String::new();
         let untrusted = from.trust == ah_rest_api_contract::ParticipantTrust::Untrusted;
         if !self.preamble_injected
             && ((is_first_appearance && !self.roster_seen.is_empty()) || untrusted)
         {
             self.preamble_injected = true;
+            self.block_rule_stated = true;
             prefix.push_str(MULTI_PARTICIPANT_PREAMBLE);
             prefix.push_str("\n\n");
             self.emit(SessionEvent::context_injection(
                 ContextInjectionTag::Preamble,
                 None,
                 MULTI_PARTICIPANT_PREAMBLE,
+                now,
+            ));
+        } else if untrusted && !self.block_rule_stated {
+            self.block_rule_stated = true;
+            prefix.push_str(PARTICIPANT_BLOCK_RULE_NOTE);
+            prefix.push_str("\n\n");
+            self.emit(SessionEvent::context_injection(
+                ContextInjectionTag::Preamble,
+                None,
+                PARTICIPANT_BLOCK_RULE_NOTE,
                 now,
             ));
         }

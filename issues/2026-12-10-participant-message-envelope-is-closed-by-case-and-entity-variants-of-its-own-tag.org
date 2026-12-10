@@ -111,31 +111,49 @@
     a fresh nonce (=fresh_envelope_nonce=: two =Uuid::new_v4=, 244 bits
     from the OS CSPRNG, 64 lowercase hex digits), puts it *first* in the
     opening tag and alone in the closing tag, removes it from the body and
-    the attribute values (=[nonce removed]=), and flattens and XML-escapes
-    the attribute values.
+    the attribute values (=[nonce removed]=), and flattens the attribute
+    values to one line. Attribute values keep only letters, digits, spaces
+    and handle punctuation (=ATTRIBUTE_VALUE_PUNCTUATION=); every other
+    character becomes a character reference, so no quotation-mark or
+    equals-sign lookalike (=”=, =＂=, =″=, =＝=) can plant a decoy
+    =nonce="…"= after the real one.
   - =render_attributed_message= wraps an untrusted sender's message with
-    it. =escape_participant_framing= keeps only the =[from:= /
-    =[agent message= header neutralization; it no longer rewrites tags,
-    so an untrusted body is delivered unchanged.
+    it, after neutralizing only =[from:= / =[agent message= header
+    lookalikes, so an untrusted body is otherwise delivered unchanged. A
+    body delivered outside an envelope (a trusted sender's message, an
+    approved suggestion) goes through =escape_participant_framing=, which
+    also neutralizes =participant_message= and =untrusted_input= tags,
+    now in any ASCII case: under the nonce rule an opening tag left
+    unclosed would make every later message read as untrusted text.
   - =MULTI_PARTICIPANT_PREAMBLE= and =GROUP_AMBIENT_BUFFER_HEADER= show
-    the block and state, word for word, that it ends only at the closing
-    tag carrying its opening tag's nonce.
+    the block and state, word for word, that its nonce is always the
+    opening tag's first attribute and that it ends only at the closing
+    tag carrying that nonce.
   - =Session::deliver_as= (=crates/ah-running-agent/src/session.rs=)
     injects the preamble before the first untrusted sender's envelope even
     when that sender is the first participant, and records the delivered
     opening tag (nonce included) as the attribution marker
-    (=attribution_framing_marker(rendered)=).
+    (=attribution_framing_marker(rendered)=). A =Session= restored with a
+    preamble already injected (the REST path) cannot tell whether that
+    preamble stated the rule, so it states it in
+    =PARTICIPANT_BLOCK_RULE_NOTE= before its first untrusted envelope.
+  - Names in host header and announcement lines (=sanitize_inline=) lose
+    the Unicode line and paragraph separators too.
 
   Tests, red at f619b32e5a and green with the fix:
   =crates/ah-rest-api-contract/tests/participant_framing_nonce.rs= (other
   case, spacing and line breaks, entity and percent encodings, Unicode
   lookalikes, a planted earlier or guessed nonce, attribute values, the
-  group buffer and the Manager relay, the preamble's rule, and a control
-  that normal text is framed unchanged) and
+  group buffer and the Manager relay, the preamble's rule, a decoy nonce
+  in an attribute value, a trusted or suggested body that opens an
+  envelope, names with line separators, and a control that normal text is
+  framed unchanged) and
   =crates/ah-running-agent/tests/participant_framing_nonce.rs= (the same
   closers through =deliver_as=, the preamble before a first untrusted
-  sender, the marker). The assertions in =attribution_rendering_m1.rs=
-  that pinned the old envelope now pin the nonce envelope.
+  sender, the rule note after a restored preamble, the marker). The
+  assertions in =attribution_rendering_m1.rs= that pinned the old envelope
+  now pin the nonce envelope; those on =escape_participant_framing= for a
+  body outside an envelope are kept.
 
   Not changed here (outside the task's scope): the =ah-delegated-agent-session=
   copy of the wrapper (nonce last, own module), and =ah-rest-server=, whose

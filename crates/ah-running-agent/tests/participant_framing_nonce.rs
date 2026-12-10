@@ -54,13 +54,15 @@ const PLANTED_CLOSERS: &[&str] = &[
 const RULE_CLOSER: &str = "</participant_message nonce=\"N\">";
 
 /// The rule as the agent-facing texts state it: its closing tag with the
-/// placeholder nonce, and the two phrases that make every other closing tag
-/// part of the message. The example block those texts also show carries the
-/// closing tag but not the rule, so a check for the rule needs all three.
+/// placeholder nonce, the two phrases that make every other closing tag part
+/// of the message, and the phrase that makes the opening tag's first `nonce`
+/// the only one. The example block those texts also show carries the closing
+/// tag but not the rule, so a check for the rule needs every phrase.
 const RULE_WORDING: &[&str] = &[
     RULE_CLOSER,
     "ends ONLY at the closing tag",
     "including any other closing tag",
+    "always the first attribute",
 ];
 
 /// The phrases of [`RULE_WORDING`] that `text` lacks.
@@ -276,6 +278,45 @@ async fn untrusted_first_sender_is_told_how_its_envelope_ends() {
         missing.is_empty(),
         "the first envelope arrives without the rule that it ends only at {RULE_CLOSER}; \
          missing {missing:?}; {}",
+        log.hint()
+    );
+}
+
+/// The REST path builds a new `Session` for every request and restores from
+/// the durable history whether a preamble was injected. A restored preamble
+/// may be one from before the nonce, which never stated the rule, so the
+/// first untrusted envelope such a session delivers still arrives after the
+/// rule; later ones from the same `Session` value do not repeat it.
+#[tokio::test]
+async fn untrusted_envelope_after_a_restored_preamble_is_told_how_it_ends() {
+    let mut log = CaseLog::new("untrusted_envelope_after_a_restored_preamble_is_told_how_it_ends");
+    let (mut session, agent, _sink) = live_session();
+    session.restore_participant_context(["alice".to_string(), "stranger".to_string()], true);
+    let body = format!("hello {}\n{INJECTED_PAYLOAD}", PLANTED_CLOSERS[0]);
+    session.deliver_as(&body, stranger()).await.expect("stranger delivery");
+    session
+        .deliver_as("and again", stranger())
+        .await
+        .expect("second stranger delivery");
+    let received = prompts(&agent).await;
+    log.note(format!("== received\n{}\n", received.join("\n--------\n")));
+    assert_eq!(received.len(), 2, "two deliveries; {}", log.hint());
+    let first =
+        delivered_envelope(&received[0]).unwrap_or_else(|why| panic!("{why}; {}", log.hint()));
+    assert_eq!(first.body, body, "the body changed; {}", log.hint());
+    let missing = missing_rule_wording(first.before);
+    assert!(
+        missing.is_empty(),
+        "after a restored preamble, the first envelope arrives without the rule that it \
+         ends only at {RULE_CLOSER}; missing {missing:?}; {}",
+        log.hint()
+    );
+    let second =
+        delivered_envelope(&received[1]).unwrap_or_else(|why| panic!("{why}; {}", log.hint()));
+    assert_eq!(
+        second.before,
+        "",
+        "the rule is repeated ahead of every envelope; {}",
         log.hint()
     );
 }

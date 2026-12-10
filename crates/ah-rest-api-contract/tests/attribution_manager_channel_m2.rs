@@ -99,7 +99,10 @@ fn group_ambient_buffer_renders_per_sender_lines() {
     assert!(rendered.contains("[from: alice (channel)]"));
     assert!(rendered.contains("[from: carol (channel)]"));
     assert!(rendered.contains("bob")); // bob is untrusted → wrapped with from="bob"
-    assert!(rendered.contains("<participant_message"));
+    // The header shows an example block; bob's real envelope follows it.
+    let messages = &rendered[GROUP_AMBIENT_BUFFER_HEADER.len()..];
+    assert!(messages.contains("<participant_message nonce=\""));
+    assert!(messages.contains("from=\"bob\""));
     // All three bodies present, in order.
     let a = rendered.find("let's go with Postgres").expect("alice body");
     let b = rendered.find("agreed, Postgres").expect("bob body");
