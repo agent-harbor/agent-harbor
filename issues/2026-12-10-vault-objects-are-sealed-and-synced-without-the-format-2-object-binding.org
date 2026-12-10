@@ -1,11 +1,12 @@
 #+TITLE: Vault objects are sealed and synced without the format-2 object binding
+# cspell:words ahsec
 
 * Issue
   :PROPERTIES:
   :status: open
   :recorded: 2026-12-10
   :observed_in: agents f358c1fb7f, reading the code (while adding the format-2 object binding to =ah-vault-crypto=)
-  :area: =crates/ah-vault/src/object.rs= (=SealedObject=), =crates/ah-vault/src/team.rs= (=SharedObject=), =crates/ah-vault/src/vault.rs=, =crates/ah-vault-sync-client/src/client.rs=
+  :area: =crates/ah-vault/src/object.rs= (=SealedObject=), =crates/ah-vault/src/team.rs= (=SharedObject=), =crates/ah-vault/src/vault.rs=, =crates/ah-vault-sync-client/src/client.rs=, =crates/ah-cli/src/credentials/vault_accounts.rs= (=overlay_relay=), =crates/ah-cli/src/chat_history_staleness.rs= (=fetch_vault_copy=)
   :severity: high (security: a relay can bring a deleted secret back, replay a tombstone over a recreated account, and move a ciphertext to another object id)
   :related: [[file:../specs/Platform-Login-and-Credential-Sync.md][Platform-Login-and-Credential-Sync.md]] § "Object binding"; [[file:../specs/Credential-Threat-Model.md][Credential-Threat-Model.md]] T6, control 8
   :END:
@@ -26,19 +27,29 @@
   - move a ciphertext to another object id (the JSON =id= the client compares
     with the URL is not authenticated).
 
-  =ah-vault-crypto= has the format-2 primitives that close this
-  (=binding::ObjectBinding=, =envelope::{seal_object, open_object,
-  rebind_object_dek, migrate_object}=, the wire =FORMAT= byte =0x02=). No
-  caller uses them yet.
+  =ah-vault-crypto= has the format-2 primitives that close this:
+  =binding::{ObjectBinding, payload_digest}=, =envelope::{seal_object,
+  open_object, rebind_object_dek, migrate_object, adopt_object}=, the format
+  marker =vault_format::{seal_format_marker, read_format_marker}= and the wire
+  =FORMAT= byte =0x02=. No caller uses them yet.
 
 * Expected
 
   What the spec section "Object binding" describes:
 
-  - =SealedObject= and =SharedObject= in format 2 (=version: 2=), sealed with
-    =envelope::seal_object= and bound to (vault id, object id, version,
-    tombstone flag). The version is the one the object is written at, so it is
-    worked out before sealing. Today =seal_personal_object= seals first and
+  - The format markers, in =ah-vault=: =vault/format-markers.json=, one
+    =vault_format::seal_format_marker= blob per vault id, sealed under the UMK,
+    never synced, re-sealed whenever the UMK changes. On unlock the vault
+    reads each with =vault_format::read_format_marker=, passing whether any
+    object of that vault at rest is in format 2. Its
+    =MarkerVerdict::vault_format()= decides what the device writes and
+    accepts, and the fail-closed verdicts (=Missing=, =Invalid=,
+    =MarkerVerdict::is_alert=) are reported to the user.
+  - =SealedObject= and =SharedObject= written in format 2 (=version: 2=) on a
+    vault the device migrated, with =envelope::seal_object= bound to (vault id,
+    object id, version, tombstone flag), and in format 1 on a vault it has not
+    migrated. The version is the one the object is written at, so it is worked
+    out before sealing. Today =seal_personal_object= seals first and
     =SyncState::record_write= assigns the version afterwards.
   - The object file records the version its blobs are bound to, and is written
     whole before =sync-state.toml=. After a crash between the two the vault
@@ -48,72 +59,118 @@
   - The vault id =personal:= followed by the vault fingerprint in hex
     (=Vault::vault_fingerprint=), or =team:= followed by the team id for a
     shared object.
-  - Opening with =envelope::open_object= under the binding the reader expects
-    (the relay's label, or the version the file records for an object at
-    rest; live first, then tombstone), and refusing a payload whose
-    =tombstone= field differs from the flag it opened under.
-  - =envelope::rebind_object_dek= wherever the version or the KEK changes
-    without new content: =SharedObject::rewrap_dek= and the sync client's
-    =409= retries, which today push the same ciphertext again at
+  - Opening with =envelope::open_object= under the binding the reader expects,
+    built from values it holds: the object id it asked for (the request path,
+    or the listing entry), never the =id= field of the served object, which
+    is refused when it differs; for a pull, the version the listing names,
+    which is the version checked against the floor and recorded in the
+    ledger, refusing a fetch that serves another version and a version 0 (or
+    a negative =i64=); for an object at rest, the version its file records;
+    live first, then tombstone; refusing a payload whose =tombstone= field
+    differs from the flag it opened under.
+  - On a migrated vault, a format-1 object, at rest or from the relay, is
+    refused as a format downgrade and alerted. It is not opened, re-sealed,
+    installed, overwritten or pushed, and its floor is not raised.
+  - =envelope::rebind_object_dek=, which now takes the payload blob whose
+    digest the DEK wrap binds, wherever the version or the KEK changes without
+    new content: =SharedObject::rewrap_dek= and the sync client's =409=
+    retries, which today push the same ciphertext again at
     =remote.version + 1=.
   - The revocation path. =Vault::rewrap_all_objects= re-wraps every DEK and
     =revoke_device_with_passphrase= keeps the identity keypairs, where the
     spec's revocation re-encrypts every personal object under a fresh DEK and
     replaces the identity keypairs, and with them the vault id. In format 2 it
     seals each object afresh (=seal_object=, the new vault id, the next
-    version); =rebind_object_dek= refuses a change of vault id. The objects
-    the revoking device does not re-encrypt (objects bound at version 0 that
-    another device holds, handover objects addressed to another device) are
-    sealed again by the device that holds or sent them.
+    version) and writes the marker of the new vault id; =rebind_object_dek=
+    refuses a change of vault id. The objects the revoking device does not
+    re-encrypt (objects bound at version 0 that another device holds,
+    handover objects addressed to another device) are sealed again by the
+    device that holds or sent them.
   - The sync client installs a pulled object only once it opened under the
     relay's labels (a locked vault installs nothing), records only the version
-    it bound, and refuses a format-1 object from the relay, pulled or returned
-    with a =409=, without installing, overwriting or raising its floor.
-  - The migration pass on unlock (=envelope::migrate_object=) over
-    =vault/objects/=. Its =binding_for= closure checks that the payload names
-    this object (account and agent for an =ah-registry-credential/v1= payload)
-    and returns an error otherwise. It binds a ledger object at the ledger
-    version + 1 and records the write, binds an object the ledger does not
-    hold (session credential, payment method) at version 0 and leaves it out
-    of the ledger, and leaves format-1 handover objects to the device that
-    sent them.
-  - Adoption of a format-1 object that only the relay holds, on the user's
-    explicit confirmation, at the relay's version + 1, never below the floor.
+    it bound, and on a migrated vault refuses a format-1 object from the
+    relay, pulled or returned with a =409=, without installing, overwriting or
+    raising its floor.
+  - The migration step: an explicit command per vault, offered once the user
+    confirms that every device of the vault runs format 2, never run on
+    unlock. It names the format-1 objects at rest before it starts, re-seals
+    each with =envelope::migrate_object= (passing the marker verdict; on a
+    migrated vault it refuses with =CryptoError::FormatDowngrade= without
+    opening the object), and writes the marker last. Its =binding_for= closure
+    checks that the payload names this object (account and agent for an
+    =ah-registry-credential/v1= payload) and returns an error otherwise. It
+    binds a ledger object at the ledger version + 1 and records the write,
+    binds an object the ledger does not hold (session credential, payment
+    method) at version 0 and leaves it out of the ledger, and leaves format-1
+    handover objects to the device that sent them.
+  - Adoption of a format-1 object that only the relay holds
+    (=envelope::adopt_object=), on the user's explicit confirmation, at the
+    relay's version + 1, never below the floor.
   - Handover objects: the inner object, sealed under the UMK, carries the
     binding; the outer layer to one device's X25519 key stays generic.
     Projection envelopes bind their inner object at version 0.
+  - The two readers of relay objects in =ah-cli=, which belong to the
+    ahsec-config task. Both open through a =Vault= method that the =ah-vault=
+    change adds on =envelope::open_object= (for example
+    =Vault::open_bound_object(object, object_id, version)=, trying live and
+    then tombstone and checking the payload's flag), with the vault id
+    =personal:= followed by =Vault::vault_fingerprint= in hex:
+    - =overlay_relay= (=crates/ah-cli/src/credentials/vault_accounts.rs:143-198=)
+      fetches each listed object above the ledger version and opens it with
+      =Vault::open_sealed_object=, comparing the served =id= with the listed
+      one, and skips silently what fails. It must bind the listed
+      =summary.object_id= and the listed =summary.version= (at least 1), refuse
+      a =get_object= answer whose =object_id= or =version= differs from the
+      listing, and report a refusal as a relay integrity alert.
+    - =fetch_vault_copy= and =open_relay_object=
+      (=crates/ah-cli/src/chat_history_staleness.rs:457-505=) fetch one
+      browser-profile object without a listing. They must bind the requested
+      =browser_profile_object_id(profile_name)= and the version of the
+      =get_object= answer, refusing an answer whose =object_id= differs, a
+      version below 1, and a version below the ledger's =synced_version= for
+      the object.
+
+* Dependencies
+
+  - On #130, =ahsec-vault-sync-rollback-deletion-floor= (branch
+    =claude/vault-sync-rollback-detection-82g3ne=, not on =agents= when this
+    was updated), and its follow-up =3a225bfb0c=, which keys the relay floors
+    by the configured server origin and vault only, never by token claims or
+    headers. The binding makes a relay's version labels authentic but not
+    fresh: the relay can still serve an older version under its own number,
+    and only the floors bound how far back that reaches. A relay that could
+    reset the floors through its identity would undo that bound, so the
+    binding is complete only once that follow-up lands. The floor reset is
+    #130's to fix, not this issue's.
+  - The other way: #130's floors compare the relay's version labels, which
+    only format 2 authenticates. Until the call sites above use format 2, a
+    relay can present an old ciphertext at or above the floor, and #130's
+    threat-model text ("Versions are not authenticated", task
+    =1-ahsec-vault-aead-bind-id-version=) stays true. When both have landed,
+    that open limit becomes "until format 2 is wired into =ah-vault=".
 
 * Open decisions
 
   For the operator; the spec describes the first option of each.
 
-  1. When a device with format 2 starts writing format 2 to a vault: at once
-     (devices without it lose the objects it migrates and pushes, so every
-     device of a vault is upgraded together), only once its user confirms that
-     every device of the vault runs format 2, or once the device roster
-     reports it (which the relay could use to hold a vault in format 1).
-  2. Whether the DEK wrap also binds a digest of the sealed payload. As
-     specified, a party that knows a DEK (a member removed from a team before
-     its objects are re-encrypted) can seal another payload under it, and the
-     payload opens under the object's current DEK wrap. A digest closes that
-     and changes the encoding and its known-answer vectors, which is cheap only
-     until format 2 is deployed.
-  3. Whether payloads are padded, so that a tombstone cannot be told from a
+  1. Whether payloads are padded, so that a tombstone cannot be told from a
      credential by its length.
-  4. Whether the personal vault id stays the identity-key fingerprint, which a
+  2. Whether the personal vault id stays the identity-key fingerprint, which a
      revocation changes, or becomes an identifier fixed at vault creation.
-  5. Whether the tombstone flag stays hidden inside the ciphertext (a reader
+  3. Whether the tombstone flag stays hidden inside the ciphertext (a reader
      tries live, then tombstone) or travels in clear and is only
      authenticated.
 
-* Notes
+  Decided by the landing review (fleet-review-1, 2026-12-10): a device starts
+  writing format 2 only after an explicit per-vault migration step and records
+  it in a format marker sealed under the UMK, failing closed when the marker
+  is missing or does not open; and the DEK wrap binds the SHA-256 of the
+  payload blob, so a party that knows a DEK cannot make another payload open
+  under the object's wrap.
 
-  The relay-integrity floors of the sync client (branch
-  =claude/vault-sync-rollback-detection-82g3ne=, not on =agents= when this was
-  recorded) compare the relay's version label with the ledger. With the
-  binding in place, the label they compare is one the relay cannot change
-  without the object failing to open.
+* Notes
 
   Changing =SealedObject::seal= and =open= touches every caller that reaches
   them through =Vault= (=ah-cli=, =ah-rest-server=, =ah-cloud-vm=), so the
-  adoption is one change across those crates.
+  adoption is one change across those crates. That change cannot be built in
+  the session that added the primitives, and goes to the fleet.
