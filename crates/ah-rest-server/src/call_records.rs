@@ -107,6 +107,8 @@ pub fn spawn_recorder(
                         origin_json: origin.as_ref().map(|origin| origin_json(origin).to_string()),
                         decisions_json: "[]".to_string(),
                         verdicts_json: "[]".to_string(),
+                        details_json: details_json(&ring).to_string(),
+                        urgent_mark: None,
                         rang_at_ms: now,
                         answered_at_ms: None,
                         ended_at_ms: None,
@@ -259,6 +261,23 @@ fn outcome_name(outcome: RingOutcome) -> &'static str {
     }
 }
 
+/// The ring's details the history shows: its situation, and an urgent call's
+/// reason, urgency and Why now; absent ones are left out.
+fn details_json(ring: &crate::voice_rings::Ring) -> Value {
+    let mut details = serde_json::Map::new();
+    details.insert("situation".into(), json!(ring.situation));
+    for (key, value) in [
+        ("reason", &ring.reason),
+        ("urgency", &ring.urgency),
+        ("whyNow", &ring.why_now),
+    ] {
+        if let Some(value) = value {
+            details.insert(key.into(), json!(value));
+        }
+    }
+    Value::Object(details)
+}
+
 /// An origin as API.md's `origin` names it.
 fn origin_json(origin: &CallOrigin) -> Value {
     match origin {
@@ -276,6 +295,7 @@ pub fn record_json(record: &StoredCallRecord) -> Value {
     let parsed = |text: &Option<String>| {
         text.as_deref().and_then(|text| serde_json::from_str::<Value>(text).ok())
     };
+    let details = serde_json::from_str::<Value>(&record.details_json).unwrap_or_else(|_| json!({}));
     json!({
         "recordId": record.record_id,
         "kind": record.kind,
@@ -290,5 +310,10 @@ pub fn record_json(record: &StoredCallRecord) -> Value {
         "rangAt": time(record.rang_at_ms),
         "answeredAt": record.answered_at_ms.and_then(time),
         "endedAt": record.ended_at_ms.and_then(time),
+        "situation": details.get("situation"),
+        "reason": details.get("reason"),
+        "urgency": details.get("urgency"),
+        "whyNow": details.get("whyNow"),
+        "urgentMark": record.urgent_mark,
     })
 }
