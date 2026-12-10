@@ -1,0 +1,60 @@
+#+TITLE: The five-hour-limit derivation over an account's latest rows is copied in three crates
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ cc4da9c68 (branch =claude/al48-subscription-window-five-hour-marker=, on =agents= 77812d49b)
+  :area: crates/ah-account-limits/src/five_hour_limit.rs (the missing shared helper); its three callers: crates/ah-local-db/src/account_limits.rs (=five_hour_limit_of=), crates/ah-credentials/src/account_limits/snapshot.rs (=five_hour_limit=, =is_account_wide_five_hour=), crates/ah-rest-server/src/handlers/account_limits.rs (=five_hour_limit=, =five_hour_marker=, =five_hour_window=)
+  :kind: design
+  :severity: low
+  :source: the fix of the issue recorded 2026-12-05, "The spend breaker's primary window reads the superseded five-hour row of an account with no five-hour limit" (commit c863753ae, which removed that record); deferred by the campaign manager, 2026-12-10, because other agents own =ah-account-limits=
+  :END:
+
+* Observed
+
+  =ah_account_limits::five_hour_limit_state= takes the account's latest
+  =api= marker, its latest =page= marker and a =FiveHourReading= of its
+  account-wide =rolling_5h= row. Every consumer has to pick those three out of
+  the account's latest rows itself, and three crates now do it with their own
+  copy of the same code:
+
+  1. =ah-rest-server= =handlers/account_limits.rs=: =five_hour_marker= (latest
+     marker of a signal, via =FiveHourMarker::of_row=), =five_hour_window=
+     (served or superseded row) and =five_hour_limit=, for the served view.
+  2. =ah-credentials= =account_limits/snapshot.rs=: =five_hour_limit= with an
+     inline marker closure and =is_account_wide_five_hour=, for account
+     selection (AL52).
+  3. =ah-local-db= =account_limits.rs=: =five_hour_limit_of=, added for the
+     spend breaker's primary window
+     (=AccountLimitStore::subscription_window_used_percent=).
+
+  The copies agree today; the doc comments of (2) and (3) each point at (1) as
+  the one to follow. A change to how the inputs are chosen, such as which
+  =rolling_5h= row counts or a new marker signal, has to be made three times,
+  and a copy that is missed makes one consumer read a superseded row that the
+  others skip: the defect class the spend-breaker issue named under =:source:= and
+  [[file:2026-11-03-account-selection-reads-a-verified-ultra-accounts-superseded-five-hour-window.org]]
+  both were.
+
+* Expected
+
+  [[file:../specs/Account-Limits-Dashboard.md][Account-Limits-Dashboard.md]]
+  § "Accounts with no 5-hour limit" (AL48): the account-wide =rolling_5h= row
+  of an account whose limit is =absent= is superseded, "nothing serves it or
+  reads it". One derivation, used by every reader, is the way to keep that
+  true.
+
+* Options
+
+  - A public helper in =ah-account-limits= over one account's latest rows,
+    for example =five_hour_limit_of_windows(windows: &[WindowValues]) ->
+    FiveHourLimit=, plus =is_account_wide_five_hour(kind, scope)=; the three
+    callers switch to it. The REST handler keeps its superseded row in a
+    separate field, so it either passes that row in as well or the helper takes
+    an iterator of =&WindowValues=.
+  - Tests: the helper's own unit tests in =ah-account-limits= (present,
+    absent, no marker, a newer page marker, a header reading that cannot flip
+    back); each caller's existing tests stay as they are, including
+    =test_account_limits_subscription_window_skips_a_superseded_five_hour_row_on_both_backends=
+    in =crates/ah-local-db/tests/account_limits_store.rs=.
