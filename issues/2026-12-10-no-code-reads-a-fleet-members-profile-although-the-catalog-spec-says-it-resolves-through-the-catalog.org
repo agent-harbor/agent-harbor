@@ -1,0 +1,52 @@
+#+TITLE: No code reads a fleet member's profile, although the catalog spec says it resolves through the catalog
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-config-types/src/server.rs (=FleetMember::profile=)
+  :spec: specs/Sandboxing/Sandbox-Profile-Catalog.md § Profile fields (Legacy form paragraph)
+  :kind: gap
+  :severity: low
+  :source: audit-ah-sandboxing, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =FleetMember= (=[[fleet]] member=) has =type= and =profile= ("For
+  sandbox members: the sandbox profile name"). Outside the type's
+  definition and its mirror in =crates/config-core/build.rs=, nothing in
+  =crates/= reads =member=, =FleetMember= or its =profile=, and nothing
+  passes a member's profile to =SandboxProfileCatalog= or
+  =resolve_sandbox_spec=. A misspelled or undefined profile name in a
+  fleet member is never reported.
+
+* Expected
+
+  Sandbox-Profile-Catalog.md:89-90: "Fleet members' =profile = "<name>"=
+  resolves through this catalog." Either a fleet consumer resolves it
+  (refusing an unknown name like any other selection), or the sentence
+  says this is planned and where.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - specs/Sandboxing/Sandbox-Profile-Catalog.md:89-90.
+  - crates/ah-config-types/src/server.rs:425-440 (=Fleet::member=, =FleetMember=).
+  - =git grep -n -E 'FleetMember|\.member\b' HEAD -- crates= finds only the type definitions.
+
+* Related
+
+  - issues/2026-11-27-the-fleet-balance-and-fleet-capacity-config-keys-cannot-be-written-under-the-fleet-array.org (other =[[fleet]]= gaps).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Add =[[fleet]] name = "f"= with =[[fleet.member]] type = "sandbox",
+  profile = "no-such-profile"= to a user config and run =ah config
+  validate= and a fleet launch. Expect an unknown-profile error listing
+  the names that resolve; today nothing reports it.

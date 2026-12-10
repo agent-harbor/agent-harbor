@@ -1,0 +1,57 @@
+#+TITLE: The sudo broker runs sudo -v on the launching terminal at start instead of on the first approval
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-sudo-broker/src/server.rs (=Broker::bind_with=, =BrokerContext::armed=); crates/ah-sudo-broker/src/arming.rs (=validate_sudo=)
+  :spec: specs/Sandboxing/Sudo-Broker.md § Credential / arming model, POSIX backend 2
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-sandboxing, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =Broker::bind_with= calls =arming::validate_sudo()= before it binds
+  the socket whenever the sudo vertical is armed. =validate_sudo= runs
+  =<real sudo> -v= with the launcher's inherited stdin and terminal, so
+  sudo prompts for the password on the terminal =ah agent start= was run
+  from, at launch, even if the agent never asks for a privileged command.
+  If the person does not type it (an unattended or remote launch) the
+  launch fails. The approval request has no password field, and
+  =SudoApprovalRequest.armed= is always =true= (=BrokerContext::new= and
+  =with_audit= hard-code =armed: true=), whatever the credential's state.
+  This happens even when the daemon backend is selected, which needs no
+  password.
+
+* Expected
+
+  Sudo-Broker.md:303-308: "No privileged daemon (fallback): ... On first
+  approval the user enters their password into the approval dialog; the
+  broker runs =sudo -v= to validate and cache the timestamp". With the
+  daemon available "No user password is needed".
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - specs/Sandboxing/Sudo-Broker.md:296-312.
+  - crates/ah-sudo-broker/src/server.rs:263-268 (=validate_sudo= at bind), :149 and :187 (=armed: true=), :583 (=armed: ctx.armed=).
+  - crates/ah-sudo-broker/src/arming.rs (=validate_sudo=: =Command::new(sudo).arg("-v").status()=).
+
+* Related
+
+  - A security record held until its fix lands.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Launch =ah agent start --allowed-sudo-commands 'id *'= with
+  =AH_SUDO_REAL_SUDO= pointing at a fake sudo that appends its argv to a
+  log, and have the agent run nothing privileged. Expect no =-v= line
+  in the log; today the log has =-v= at launch. Negative control: the
+  same launch without the sudo flags logs nothing.

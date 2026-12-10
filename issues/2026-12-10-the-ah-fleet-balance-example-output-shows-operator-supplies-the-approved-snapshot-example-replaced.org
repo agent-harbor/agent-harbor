@@ -1,0 +1,53 @@
+#+TITLE: The ah fleet balance example output shows operator supplies that the approved snapshot example replaced
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: specs only (=ah fleet balance= is not built; FBAL-M4)
+  :spec: specs/CLI/fleet.md § ah fleet balance (default output); specs/Fleet-Balance/Balance-Model.md § Interfaces (snapshot example), § Snapshot additions (=operator=)
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-fb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  CLI/fleet.md's default output for =ah fleet balance= (lines 53-55) renders
+  the Balance-Model example fleet (inference 22 and 18, compute 14 and 2,
+  backlog 6 and 5, deficits 8 and 3) with an =OPERATOR= column of 16 for =any=
+  and 8 for =macos-arm64=. The approved snapshot example has 14 and 11.67
+  (lines 539, 552), the fleet-wide =A_H / a = 30.8 / 1.2 = 25.67= split 6 to 5
+  by running and ready work (lines 726-728). That split was one of the two
+  fixes the operator approved with the file on 2026-11-26 (lines 8-11). 16 + 8
+  = 24 is neither =O= nor a split by the pools' work.
+
+* Expected
+
+  The CLI example prints the snapshot the model example defines: =OPERATOR=
+  14 and 12, the sessions "rounded to whole numbers" (CLI/fleet.md line 62).
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - =specs/CLI/fleet.md=: lines 53-55 (example table), line 62 (whole numbers)
+  - =specs/Fleet-Balance/Balance-Model.md=: lines 8-11 (approved fix), lines 539, 552, 564 (operator supplies), lines 726-728 (the split)
+  - =fixtures/fleet-balance/snapshots/backlog-binding.json= (the same example, operator 14 and 11.67)
+
+* Related
+
+  None found (searched issues/ for ah fleet balance, CLI/fleet.md).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A documentation check now: the example's =OPERATOR= column equals the
+  rounded =operator= of =fixtures/fleet-balance/snapshots/backlog-binding.json=
+  (14 and 12). When FBAL-M4 builds =ah fleet balance=, a test renders that
+  fixture through the table formatter and compares it with CLI/fleet.md's
+  example block. Negative control: the =INFERENCE=, =COMPUTE=, =BACKLOG=,
+  =THROUGHPUT= and =DEFICIT= columns already match.

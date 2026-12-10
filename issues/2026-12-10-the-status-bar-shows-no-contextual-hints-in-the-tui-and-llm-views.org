@@ -1,0 +1,39 @@
+#+TITLE: The status bar shows no contextual hints while the TUI or LLM view is shown, and All shortcuts omits the terminal chords
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/components/layout/Footer.tsx= (=FooterContext=, =contextHints=)
+  :spec: =specs/Design-System/WebUI/center-views.md= VIEW-54, VIEW-55, § 6 Interaction states
+  :severity: medium -- the hints are the only place the TUI says which keys the page keeps
+  :END:
+
+* Observed
+
+  The footer's contexts are =type FooterContext = 'draft-task' | 'task-feed' | 'composer' |
+  'default';= (Footer.tsx:71@0abed1535a); there is none for the terminal or the LLM list.
+  All shortcuts lists the LLM keys (=title: 'LLM view', rows: TRAFFIC_KEYS...=,
+  Footer.tsx:404-408) but no terminal chord: =grep -rn "Ctrl+Shift+L"
+  webui/app/src/components/layout= finds nothing.
+
+* Expected
+
+  specs/Design-System/WebUI/center-views.md:294-297@0abed1535a (VIEW-54): "...listed in All shortcuts and as contextual hints in the
+  status bar while the view is shown (TDP-AREQ21)". specs/Design-System/WebUI/center-views.md:300-302@0abed1535a (VIEW-55): "the status
+  bar's contextual hints in TUI say so ("Keys go to the agent · Ctrl+Shift+L Links")."
+
+* Evidence
+
+  =grep -rn "go to the agent" webui/app/src webui/shared/src= finds only a code comment
+  (TerminalPanel.tsx:1364). Code reading.
+
+* Reproduction / test idea
+
+  Page test: switch to TUI, focus the terminal, expect the footer to show "Keys go to the
+  agent" and "Ctrl+Shift+L"; switch to LLM, expect j/k, Enter, / hints.
+
+* Related
+
+  TDP-AREQ21.

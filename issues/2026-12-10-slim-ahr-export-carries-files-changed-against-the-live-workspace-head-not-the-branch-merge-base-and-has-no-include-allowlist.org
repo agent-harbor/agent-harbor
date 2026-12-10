@@ -1,0 +1,78 @@
+#+TITLE: Slim AHR export (=--include-snapshot=slim=) selects files changed against the live workspace's =HEAD=, not the branch's merge-base, has no =record.snapshot.include= allowlist, never carries =.gitignore= files, and its exclusions cannot be overridden
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/ah-cli/src/record_snapshot_cmd.rs= (=vcs_delta_paths=, =git_changed_paths=, =is_default_snapshot_excluded=)
+  :spec: =specs/AgentHarborFS/Cross-Machine-Branch-Sharing.md= (§Two carrying modes, Slim — =vcs-delta=)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =vcs_delta_paths= (=crates/ah-cli/src/record_snapshot_cmd.rs:261-277@3ea0520f05=)
+  carries the intersection of the manifest's files with =git_changed_paths= minus
+  ignored and default-excluded paths. =git_changed_paths= (=279-319=) runs in the
+  branch record's =workspace_path=, at export time:
+  - =git diff --name-only -z HEAD --=
+  - =git diff --cached --name-only -z --=
+  - =git status --porcelain=v2 -z --untracked-files=no=
+
+  So:
+  - Files the agent committed on the branch (=HEAD= moved past the merge-base) are
+    not carried. Only uncommitted changes against the current =HEAD= are.
+  - The set describes the live working tree when the command runs, not the snapshot
+    the manifest describes. The workspace may have changed since. With a
+    =--remote-server= target the path is the server's, so local =git -C= reads a
+    different directory or fails.
+  - No allowlist exists. Nothing reads =record.snapshot.include=: a search at the tip
+    finds no such key in =crates/= or =specs/Configuration.md=.
+  - =is_default_snapshot_excluded= always drops =.gitignore= files (=379-381=).
+    =target/= and =node_modules/= are dropped only when =Cargo.toml= or
+    =package.json=/lockfiles sit at the root. Five cache names are global (=383-401=).
+    There is no override.
+
+  Severity: a slim AHR silently omits work the agent committed on its branch and
+  any file a user asks to include. On a recipient without network access to the
+  source, those files read as "not carried", so the replay is not the agent's
+  state.
+
+* Expected
+
+  =specs/AgentHarborFS/Cross-Machine-Branch-Sharing.md:269-275@3ea0520f05=: slim
+  "Only carries blobs for files that are:
+  - VCS-tracked on the branch and differ from the branch's merge-base, OR
+  - Currently dirty in the working tree ..., OR
+  - Listed in a configurable allowlist (=record.snapshot.include= in Configuration).
+  Excludes everything covered by =.gitignore= plus a default exclusion list
+  (=node_modules/=, =target/=, =.cache/=, =__pycache__/=, etc., overridable)."
+  A =.gitignore= file is not itself covered by =.gitignore=.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  - The per-language exclusion follows Open Question 6, which the M32 milestone
+    settled ("detected per-language from manifest top-level files").
+  - The M32 test asserts that a dirty =.gitignore= is omitted
+    (=Editor-Support.milestones.org= M32 =e2e_ahr_slim_round_trip=), so the
+    =.gitignore= rule is tested behaviour that contradicts the spec's wording.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  1. In a session workspace on a branch forked at commit B, commit a change to
+     =src/a.rs= and leave =src/b.rs= modified.
+  2. Run =ah agent record export <sid> --include-snapshot=slim --out s.ahr=.
+  3. Import on a daemon without access to the source. Today =src/b.rs= reads, and
+     =src/a.rs= fails with =fetch-needed-offline=. Expected: both read.
+  4. Add =src/c.rs= to =record.snapshot.include=. Expected: it is carried.

@@ -1,0 +1,51 @@
+#+TITLE: FST-B-1 and FST-B-3 keep values that contradict the same spec's later rules (bubble tint 10 % vs ≤ 8 %, a violet sub-agent guide vs the neutral guide, 22 px vs 24 px work lines)
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =specs/Design-System/WebUI/activity-feed-gui.md= (§ 2 The rows)
+  :spec: =specs/Design-System/WebUI/activity-feed-gui.md= FST-B-1, FST-B-3 vs FST-3, FST-30, FST-B-52, § 4
+  :severity: low -- the code follows the later rules; the stale numbers in § 2 mislead a reader or a conformance test
+  :END:
+
+* Observed
+
+  The code (webui/shared/src/components/activity-feed/activity-feed.css@0abed1535a):
+  - =.af-bubble= (lines 558-568): =background: color-mix(in oklch, var(--af-author) 8%, transparent)=,
+    =border: 1px solid color-mix(in oklch, var(--af-author) 32%, transparent)=;
+  - =.af-strip= (lines 677-684): a 2 px =--af-guide= (=--text-secondary= at 28 %) for agent and
+    sub-agent strips alike (=.af-strip[data-sub]= changes only the margin);
+  - =.af-line= (lines 694-702): =height: 24px; font-size: 13px=.
+
+* Expected
+
+  The spec disagrees with itself:
+  - FST-B-1 (line 183): "Bubbles with a 10 % author tint and a 1 px
+    author-colour edge at 30 %" — but § 4 (line 1095) lists "Author tints
+    above 8 %" as an anti-pattern and FST-30 (line 1291) says "humans'
+    surfaces are tints ≤ 8 %". The code uses 8 % and 32 %.
+  - FST-B-3 (lines 192-196): "a 2 px guide in the author colour (agent
+    neutral, sub-agent violet): 22 px header lines at 13 px" — but FST-3
+    (lines 61-64) says the sub-agent sits "under the neutral guide (no
+    coloured rail (Design-System.md, "Borders", rule 7))", and FST-B-52
+    (line 918) says "work lines inside one strip stay flush (24 px lines)".
+  The round-4 note (§ 2, "FST-B-11..26 [...] supersede the parts of
+  FST-B-1, FST-B-9 and FST-B-10 they contradict") does not cover these
+  values. Proposed: restate FST-B-1 as 8 % tint / 32 % edge and FST-B-3 as a
+  neutral 2 px guide for both, 24 px header lines.
+
+* Evidence
+
+  Read of the spec lines above and the CSS rules cited. Inferred from code reading.
+
+* Reproduction / test idea
+
+  Spec edit; then a computed-style assertion in a feed story: a self
+  bubble's background alpha 8 %, a sub-agent strip's =border-left-color=
+  equals the agent strip's, =.af-line= height 24 px.
+
+* Related
+
+  FEED-8 (≤ 8 % tints, activity-feed.md); Design-System.md "Borders" rule 7.

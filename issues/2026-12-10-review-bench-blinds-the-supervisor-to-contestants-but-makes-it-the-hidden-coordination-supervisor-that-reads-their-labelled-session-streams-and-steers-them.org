@@ -1,0 +1,64 @@
+#+TITLE: Review-bench blinds the supervisor to contestants, but makes it the hidden-coordination supervisor that reads their labelled session streams and steers them
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: specs only
+  :spec: specs/Review-Bench/Adjudication.md § The judge is the review supervisor; specs/Review-Bench/Supervisor-Checks.md § 1; specs/Code-Review-Agents/Reviewer-Coordination.md § Hidden coordination; RVB-AREQ3
+  :kind: contradiction
+  :severity: medium
+  :source: audit-ah-rb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Adjudication.md:63-65: the adjudicating supervisor "is the same session that
+  hidden coordination uses, when both are on". In hidden coordination,
+  Reviewer-Coordination.md:133-141 gives that session a condensed view of each
+  reviewer's event stream: one line per tool call with commands and paths,
+  edits, test runs and truncated thoughts. Each line carries a source marker
+  "=[<reviewer-role> <session>]=". At :149-152 it then redirects reviewers
+  through =manager.corrected= messages.
+
+* Expected
+
+  Supervisor-Checks.md § 1 (:28-33) and RVB-AREQ3 (Requirements.md:63-64): "the
+  supervisor does not see which contestant produced a finding". Branch names,
+  commit authors and model or vendor strings are neutralized. The condensed view
+  is not covered by those rules:
+  - session IDs resolve to agent and model;
+  - the tool-call shapes and thought style of the agent software (part of
+    contestant identity) show in it;
+  - the supervisor then judges findings and grades fixes it steered.
+  This applies to mixed-model runs, the case Reviewer-Coordination.md:80-81 says
+  production adversarial review wants. Either the condensed view is blinded too
+  (neutral labels, no session IDs, masked agent-specific output), with the
+  steering recorded as a confound, or hidden-coordination runs are marked as
+  unblinded in the snapshot.
+
+* Evidence
+
+  Found by reading the specifications at 3ea0520f05; nothing was run.
+  Review-bench is planned and not implemented.
+
+  At agents 3ea0520f05:
+  - specs/Review-Bench/Adjudication.md:58-66.
+  - specs/Code-Review-Agents/Reviewer-Coordination.md:133-152.
+  - specs/Review-Bench/Supervisor-Checks.md:28-36.
+  - specs/Review-Bench/Requirements.md:63-64.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Once implemented: apply Supervisor-Checks § 1's masking test (seeded model
+  and vendor names) to the condensed view the hidden-coordination supervisor
+  receives. No session ID or agent-identifying string reaches it. Spec check
+  today: Supervisor-Checks § 1 names the condensed view among the blinded
+  inputs.

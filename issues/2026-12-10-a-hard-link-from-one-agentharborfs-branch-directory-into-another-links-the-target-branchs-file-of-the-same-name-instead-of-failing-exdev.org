@@ -1,0 +1,94 @@
+#+TITLE: A hard link from one AgentHarborFS branch directory into another links the target branch's file of the same name instead of failing with EXDEV
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/agentharborfs-fuse-host/src/adapter.rs= (=link=, =branch_link=); =crates/agentharborfs-core/src/vfs.rs= (=link_in_branch=)
+  :spec: =specs/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md= (Sandbox Escape Vectors: Hardlinks); =specs/AgentHarborFS/Branch-Directory-Architecture.md= (Cross-Branch Symlinks; Why This Works: branches are different paths with no cross-branch pollution)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =link(ino, newparent, newname)= (=crates/agentharborfs-fuse-host/src/adapter.rs:4424-4466@3ea0520f05=)
+  turns both inodes into mount paths and calls =branch_link= (=adapter.rs:936-945=).
+  =branch_link= takes the *new* path's branch, but it strips the *old* path's
+  branch prefix and keeps only its relative part:
+
+  #+begin_src rust
+  if let Some((branch_id, ref branch_path)) = Self::resolve_branch_context(new_path) {
+      let old_branch_path = Self::resolve_branch_context(old_path)
+          .map(|(_, p)| p)              // the source's branch id is dropped
+          .unwrap_or_else(|| old_path.to_path_buf());
+      self.core.link_in_branch(branch_id, pid, &old_branch_path, branch_path)
+  #+end_src
+
+  =FsCore::link_in_branch= (=crates/agentharborfs-core/src/vfs.rs:18615-18640=)
+  copies up and resolves =old= *in the new path's branch*. So
+  =ln <M>/branches/B/x <M>/branches/A/y= does one of two things. If A has its
+  own =x=, it links A's =x= as =y=, and the call succeeds. If not, it fails
+  with =ENOENT=. It never links B's =x=, and it never returns =EXDEV=.
+
+  On success the adapter answers the kernel with the *source* inode
+  (=self.record_hardlink_path(new_path, ino)=; =attr_to_fuse(&attr, ino)=,
+  =adapter.rs:4471-4472=). =ino= is B's =x=, and the adapter's
+  =inodes[ino]= still names =/branches/B/x=. The kernel therefore treats
+  =A/y= as another name of B's file. As long as the kernel keeps that entry
+  (until its entry TTL expires and a fresh lookup gives =A/y= its own
+  branch-derived inode), opens through =A/y= resolve back to =/branches/B/x=,
+  and a descriptor opened in that window keeps writing to B's file. The
+  core, meanwhile, recorded =A/y= as a link to A's =x=.
+
+  =branch_rename= (=adapter.rs:911-921=) also accepts a cross-branch pair. It
+  falls back to the process-branch =rename= on the literal mount paths, which
+  most likely fails =ENOENT=, not =EXDEV=.
+
+  Severity: the call succeeds and silently links a different file. The kernel
+  then binds the new name to the source branch's inode, so I/O through the new
+  name can reach the other branch's file.
+
+* Expected
+
+  =specs/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md:287@3ea0520f05=
+  (Sandbox Escape Vectors): "Hardlinks | Medium | Prevent hardlinks across
+  branch boundaries". The spec does not name an errno.
+  =Branch-Directory-Architecture.md:245-251@3ea0520f05=
+  makes cross-branch *symlinks* "explicitly not supported ... This prevents
+  accidental isolation escapes". =:52-57= says branches are separate path trees
+  with "No cross-branch cache pollution".
+
+  Proposed: =link= and =rename= between two different branch directories (or
+  between a branch and the mount root) fail with =EXDEV=, as between two
+  filesystems. Within one branch they behave as today.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  A process confined to one branch (the sandbox makes the branch its root)
+  cannot name another branch. The direct trigger is therefore an unconfined
+  process on the mount, such as a tool or a test harness. See also
+  =issues/2026-12-10-ah-agent-fs-branch-enter-does-not-confine-the-command-to-the-branch-and-on-macos-runs-it-unsandboxed.org=,
+  which concerns that confinement.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  On a FUSE mount with two branches A and B made from one snapshot that has
+  =x=: =echo b > <M>/branches/B/x; ln <M>/branches/B/x <M>/branches/A/y=. The
+  link succeeds. =cat <M>/branches/A/x= and =<M>/branches/A/y= disagree on
+  whether they are one file. =echo a >> <M>/branches/A/y=, run right
+  after the link, is expected to change =<M>/branches/B/x= (to be confirmed
+  by the test).
+
+  Test: assert =EXDEV= for cross-branch =link= and =rename=, and assert that
+  B's =x= is unchanged afterwards.

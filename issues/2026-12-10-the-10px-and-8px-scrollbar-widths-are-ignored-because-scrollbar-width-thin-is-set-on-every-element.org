@@ -1,0 +1,64 @@
+#+TITLE: The 10 px / 8 px scrollbar widths are ignored in Chromium and Firefox because =scrollbar-width: thin= is set on every element
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/app.css= (Global Scrollbar Styles: =*=, =*::-webkit-scrollbar=, =.code-scroll=)
+  :spec: =specs/Design-System/Design-System.md= (no id), § Component Patterns → Scrollbars
+  :severity: low -- cosmetic; the bars are the browser's "thin" width and the code-block bar is not narrower than the standard one
+  :END:
+
+* Observed
+
+  webui/app/src/app.css:1929-1937@0abed1535a:
+  #+begin_src css
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-thumb) transparent;
+  }
+  *::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  #+end_src
+  and app.css:1996-1999 =.code-scroll::-webkit-scrollbar { width: 8px; height: 8px; }=.
+
+  Since Chrome/Chromium 121 (and so Electron builds on it), an element whose computed
+  =scrollbar-width= or =scrollbar-color= is not =auto= ignores its =::-webkit-scrollbar*=
+  rules; Firefox never reads them. Because =*= sets both on every element (=.code-scroll=
+  included), the 10 px / 8 px widths, the 5 px thumb radius, the 2 px inset and the
+  =--scrollbar-thumb-hover= / =--scrollbar-thumb-active= / =--scrollbar-track= colours
+  apply only in browsers without standard-property support (older WebKit). Elsewhere every
+  bar, the code block's included, is the UA's "thin" bar with the thumb colour only.
+
+* Expected
+
+  specs/Design-System/Design-System.md:302-305@0abed1535a (§ Scrollbars):
+  "- Width: 10px standard, 8px for code blocks
+   - Colors: use scrollbar semantic tokens"
+  and § Scrollbar tokens (Design-System.md:195-202): =--scrollbar-thumb-hover= "Scrollbar thumb
+  on hover", =--scrollbar-thumb-active= "while dragging", =--scrollbar-track= "track background".
+
+  Proposed: either restrict the standard properties to browsers lacking =::-webkit-scrollbar=
+  (=@supports not selector(::-webkit-scrollbar)=) so the 10/8 px rules apply in Chromium, or
+  amend the spec to "the browser's thin scrollbar, thumb in =--scrollbar-thumb=, transparent
+  track" and drop the hover/active/track tokens' stated purposes.
+
+* Evidence
+
+  Read of app.css 1920-2015. Chromium behaviour: Chrome 121 release notes, "scrollbar-width
+  and scrollbar-color" (standard properties disable ::-webkit-scrollbar styling). Inferred from
+  code reading; not measured.
+
+* Reproduction / test idea
+
+  Playwright (Chromium) on a Storybook story with an overflowing =.code-scroll= block and a
+  plain overflowing panel: compare =el.offsetWidth - el.clientWidth= for both; spec expects 8
+  and 10. Today both report the UA's thin width.
+
+* Related
+
+  The autohide scrollbars (=.scrollbars-autohide=, app.css:1964) and the transparent track are
+  not in Design-System.md (UNSPECIFIED in this audit).

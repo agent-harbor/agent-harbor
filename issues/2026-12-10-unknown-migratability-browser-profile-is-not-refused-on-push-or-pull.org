@@ -1,0 +1,66 @@
+#+TITLE: A browser profile whose jar is Unknown (no cookies) is not refused on push or pull, contrary to the sync-policy table
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a29
+  :area: crates/ah-cli/src/credentials/sync_policy.rs; crates/ah-cli/src/credentials/vault_bridge.rs (browser-profile reconcile / materialize)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-2, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =device_bound_refusal= (=crates/ah-cli/src/credentials/sync_policy.rs:209-245@0abed1535a29=) runs
+  =detect_migratability= and returns an empty list unless the verdict is =DeviceBound=:
+  #+begin_src rust
+  if verdict != Migratability::DeviceBound {
+      return Vec::new();
+  }
+  #+end_src
+  =detect_migratability= returns =Migratability::Unknown= for an empty jar
+  (=crates/browser-credentials-migration/src/session.rs:322-331@0abed1535a29=), so the refusal is
+  empty. The unit test asserts this: =assert!(device_bound_refusal(Vec::new()).is_empty())=
+  (=sync_policy.rs:581=).
+  - Push: =reconcile_one_browser_profile= (=vault_bridge.rs:1909-1912@0abed1535a29=) returns
+    =NothingToPush= on =NoCookies=, not =Refused= with a DroppedItem.
+  - Pull: =materialize_browser_profile_in_dir= (=vault_bridge.rs:2005-2012@0abed1535a29=) refuses only
+    when =profile_device_bound_refusal= is non-empty, so a delivered payload with no cookies is written
+    out as a profile (metadata, Chromium dirs) and reported as materialized.
+
+  Severity: no secret exposure; an empty-jar profile can be materialized on
+  another device and no DroppedItem is reported.
+
+* Expected
+
+  =specs/Credential-Minting-and-Sync.md:801@0abed1535a29= (§ Sync Policy by Credential Tier):
+  "`BrowserSession` (`SessionBundle`, `Unknown`) | Soft | **Structurally excluded (refused)** | Nothing
+  shows the session is portable (no session cookie was captured); refused on `push` and `pull` with a
+  recorded `DroppedItem`, like `DeviceBound`." Same rule in
+  =specs/Browser-Session-Migration.md:130-132=: "Only a `Migratable` jar is synced: a `DeviceBound` or
+  `Unknown` jar is refused on `push` and on `pull`, with its `DroppedItem`s recorded".
+
+* Evidence
+
+  Found by reading code at 0abed1535a29; nothing was run. Re-checked unchanged
+  at 3ea0520f0533.
+
+  Read the three functions above.
+
+* Related
+
+  specs/Browser-Session-Migration.md § sealing; milestones/Credential-Automation.milestones.org M21.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: in =sync_policy.rs= tests, materialize a
+  =BrowserProfileVaultPayload= with =cookies: vec![]= via =materialize_browser_profile_in_dir=; assert
+  the report has one =Refused= outcome with a =session/cookies= dropped item and that no profile
+  directory was created. Fails today (profile written). Whether an empty-cookie envelope can be
+  produced by a current push is inferred unlikely (push stops at =NoCookies=); an older device or a
+  hand-built profile could seal one. Alternatively, the spec could be relaxed to "not pushed" if
+  materializing an empty profile is intended.

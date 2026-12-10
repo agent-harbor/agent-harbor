@@ -1,0 +1,90 @@
+#+TITLE: The TUI wizard never tells a user who signs in during onboarding that the machine joined the fleet, or that policy refused it
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f0
+  :area: crates/ah-cli/src/onboard/wizard.rs (=settle_connect=, =render_complete=), crates/ah-cli/src/onboard/backend.rs (=summarize_enrollments=)
+  :spec: specs/User-Onboarding.md § Step 1 "Connect to Agent Harbor & Sync Account Data", Behavior (success panel, policy refusal)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  When the connect step's sign-in and vault pull finish, the event loop calls
+  =settle_connect= (=crates/ah-cli/src/onboard/wizard.rs:1779-1832@3ea0520f0=).
+  It sets =signed_in=, =account= and =vault_sync= on =state.connection=
+  (=:1800-1802=), refreshes the agents, browser profiles and modes, recomputes
+  the plan and calls =state.advance()= at once. No panel is drawn between the
+  "Syncing…" lines and the next step, and no notice is left for the next step
+  to show.
+
+  =state.connection.enrollment= is not touched. It is the value
+  =detect_platform_connection= returned before the wizard opened, when the
+  machine was signed out: =EnrollmentSummary::none()=. So after an in-wizard
+  sign-in, =fleet_summary()= returns =None= (=EnrollmentState::None=,
+  =crates/ah-core/src/onboard/connection.rs:184=) and the completion screen has
+  no fleet line either (=render_complete=, =wizard.rs:2320-2328=). The daemon
+  was poked to enroll (=crate::login::sign_in= →
+  =poke_daemon_reconcile_best_effort=), but the wizard never reads what it did.
+  A policy refusal (=executor.self_enroll= withheld) is therefore never
+  reported for a sign-in made in the wizard; =test_onboard_reports_denied_enrollment_without_failing=
+  (=wizard.rs:3459=) only covers a machine that was already signed in when
+  =ah onboard= started.
+
+  The machine count of the panel has no source anywhere:
+  =summarize_enrollments= always sets =fleet_size: None=
+  (=crates/ah-cli/src/onboard/backend.rs:464-469@3ea0520f0=), so neither wizard
+  can say "N machines connected".
+
+* Expected
+
+  =specs/User-Onboarding.md:782-800@3ea0520f0=: "On success the wizard shows what
+  the user just gained, including synced credentials:
+
+  #+begin_example
+  ✓ Signed in as alice@example.com
+  ✓ This machine (alice-mbp) joined your fleet — 4 machines connected
+  ✓ Synced 2 agent credentials (Claude Code, Codex) and 1 browser profile from your vault
+  #+end_example
+
+  If enrollment is refused by tenant policy (=executor.self_enroll= not granted),
+  the wizard says so plainly and continues — sign-in and vault sync still
+  succeeded ...: =⚠ Your organization does not allow personal machines in the
+  fleet. You can still view and attach to sessions on shared executors.="
+
+  The GUI wizard does show a confirmation panel after its sign-in
+  (=electron-app/src/renderer/onboarding/connect-account-screen.tsx:218-235=,
+  re-reading the connection through =sign-in/status=), so the two front ends
+  differ (=specs/User-Onboarding.md:2812-2814=, Consistency).
+
+* Evidence
+
+  Found by reading code at 3ea0520f0; nothing was run.
+
+  - Code read: =settle_connect=, =spawn_sign_in= (=wizard.rs:1612-1686=, which
+    computes only =account=, =vault_sync= and the refreshed detection),
+    =render_complete=, =summarize_enrollments=, =fleet_summary=;
+    =rg -n fleet_size crates/ah-cli/src= finds only the =None= above.
+  - Inferred from code, not measured.
+
+* Related
+
+  - issues/2026-11-08-the-onboarding-completion-screen-omits-this-computer-and-the-fleet-next-step.org
+  - issues/2026-11-07-onboarding-status-examples-show-an-executor-id-the-body-must-not-carry.org (the =fleetSize= field of the examples)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Reproduction: =ah onboard= on a signed-out machine against a server whose
+  policy withholds =executor.self_enroll=; sign in on the connect step: the
+  wizard moves straight to the run-modes step and the completion screen shows
+  the account and vault lines but no fleet line and no refusal.
+
+  Test idea: in =a_completed_sign_in_advances_and_records_the_account=, give
+  the backend a denied enrollment after the sign-in and assert the wizard
+  shows the refusal (on the connect step or the completion screen).

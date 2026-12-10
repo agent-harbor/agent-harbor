@@ -1,0 +1,38 @@
+#+TITLE: The Arena panes grow with their answers and scroll with the page; they are not height-capped with sticky headers, and the vote row is not sticky
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/pages/arena/ArenaPageView.tsx= (=ArenaPageView=, =AnswerPane=)
+  :spec: =specs/Design-System/WebUI/arena-leaderboard.md= ARENA-4, ARENA-53, § 2.1 and § 3
+  :severity: medium -- with long answers the vote row scrolls out of view (a §8 anti-pattern)
+  :END:
+
+* Observed
+
+  The content column is =flex-1 overflow-y-auto= (ArenaPageView.tsx:160@0abed1535a); the panes are a plain grid
+  (=mt-6 grid grid-cols-1 gap-4 md:grid-cols-2=, line 235) of =AnswerPane= sections (86-131) with no max height,
+  no own overflow, no sticky header. The vote row (254-268) follows the grid in normal flow, so with long answers
+  it is below the fold.
+
+* Expected
+
+  arena-leaderboard.md:82-84@0abed1535a (ARENA-4): "Panes are equal height within the viewport and scroll
+  independently when long (max height = viewport − header − controls − vote row), with a sticky pane header."
+  arena-leaderboard.md:204-205 (ARENA-53): "The vote row stays visible without scrolling the page (sticky at the
+  bottom of the content area while the panes scroll)." §8 (line 262): "A vote row that scrolls out of view while
+  the answers are read."
+
+* Evidence
+
+  Read of ArenaPageView.tsx; =grep -n "sticky\|max-h\|overflow" webui/app/src/pages/arena/ArenaPageView.tsx= finds only line 160. Inferred from code reading.
+
+* Reproduction / test idea
+
+  Story =pages-arena--long-answers= at 1280×1000: assert the vote row's bounding box is inside the viewport and each pane has its own scrollTop.
+
+* Related
+
+  ARENA-5/52 width (separate draft); baseline-review.md states-arena-leaderboard item 1.

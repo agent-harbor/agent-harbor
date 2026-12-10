@@ -1,0 +1,75 @@
+#+TITLE: The tray popup shows no other pool in deficit, and the specs disagree on whether it should
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-background/src/fleet_popup/view_model.rs (=verdict_rows=, =capacity_rows=); specs/Fleet-Balance/Fleet-Popup.md, specs/Fleet-Balance/Fleet-Summary.md, fixtures/fleet-balance/
+  :spec: specs/Fleet-Balance/Fleet-Popup.md § Balance (Other pools); specs/Fleet-Balance/Fleet-Summary.md § Balance, § Tray presentation
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-fb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The tray view model reads only the pool =any=
+  (=derive::pool_any= in =verdict_rows= and =capacity_rows=). A requirement
+  class in deficit, such as sessions that need macOS while machines bind
+  there, never appears in the popup. The WebUI dialog shows such pools
+  under Capacity now (=OtherPools=: "Sessions that need macOS: the
+  bottleneck is machines; 2 can run, 5 could without it.").
+
+  The specs disagree on whether the popup should show them. For:
+  - Fleet-Popup.md § Balance keeps "Other pools. One line per other pool in
+    deficit, worst first, up to two, each linking to the WebUI capacity
+    panel filtered to that pool". It is not among the passages the
+    2026-11-25 amendment supersedes (the headline, bars and square).
+  - Fleet-Summary.md § Balance lists "Other pools in deficit, worst first,
+    up to two" in the balance "as Fleet-Popup.md → Balance defines it and
+    every presentation draws it".
+  - =fixtures/fleet-balance/= names the popup's screenshot tests as a
+    consumer, and covers "an other pool in deficit (macOS in
+    =backlog-binding=)", described as "the other-pools line".
+  Against:
+  - Fleet-Summary.md § Tray presentation and its design status list the
+    tray's content (header, indicators, verdict, two remedies, four
+    capacity rows, the first waste line, footer) without other pools.
+
+* Expected
+
+  One answer. Either the tray presentation lists the other-pools line, up
+  to two, linking into the dialog's Capacity and waste node, and the popup
+  draws it. Or Fleet-Popup.md § Balance and Fleet-Summary.md § Balance
+  mark it as the dialog's only, and =backlog-binding='s description drops
+  "the other-pools line" for the popup.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - =specs/Fleet-Balance/Fleet-Popup.md=: lines 231-237 (what the amendment supersedes), 277-278 (Other pools)
+  - =specs/Fleet-Balance/Fleet-Summary.md=: lines 47 (design status), 720-722 and 755 (§ Balance), 1074-1122 (Tray presentation, no other pools), 1691-1694 (the dialog's line)
+  - =fixtures/fleet-balance/README.md=: lines 7-21 (consumers include the tray popup's screenshot tests), 55-61 (scenarios cover an other pool in deficit); =fixtures/fleet-balance/scenarios.json=: line 5 (=backlog-binding=: "the other-pools line")
+  - =crates/ah-background/src/fleet_popup/view_model.rs=: lines 944-945 and 1072 (=pool_any= only)
+  - =webui/app/src/components/fleet-pulse/FleetDialog.tsx=: lines 2027-2055 (=OtherPools=)
+
+* Related
+
+  None found (searched issues/ for "other pool", "macOS pool"; audit-claim
+  check on =view_model.rs=). The fixture-set disagreement is
+  =2026-12-10-the-popup-screenshot-tests-render-a-different-fixture-set-than-fleet-popup-md-names.org=
+  (same audit).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  If the popup is to show it: a =fleet_popup= view-model test on
+  =fixtures/fleet-balance/snapshots/backlog-binding.json= asserting a row
+  "Sessions that need macOS: the bottleneck is machines; 2 can run, 5
+  could without it.". It fails today. Negative control: =balanced.json=
+  has no such row. If not, the spec edit removes the requirement and the
+  fixture's wording.

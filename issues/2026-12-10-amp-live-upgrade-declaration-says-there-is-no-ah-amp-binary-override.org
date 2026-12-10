@@ -1,0 +1,35 @@
+#+TITLE: Amp.md's live-upgrade declaration says there is no =AH_AMP_BINARY= override; =AmpAgent::new= honours it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading in a spec-vs-implementation audit; not measured)
+  :area: crates/ah-agents/src/binary_resolver.rs (=resolve_agent_binary=); crates/ah-agents/src/amp.rs (=AmpAgent::new=)
+  :spec: specs/3rd-Party-Agents/Amp.md § Live-upgrade declaration, =quirks=
+  :severity: low -- stale declaration; misleads the LU-M5 version matrix setup
+  :END:
+
+* Observed
+
+  =resolve_agent_binary= maps Amp to its override
+  (crates/ah-agents/src/binary_resolver.rs:635@0abed1535a):
+  =AgentSoftware::Amp => preferred("amp", "AH_AMP_BINARY"),=.
+  =AmpAgent::new= uses it first (crates/ah-agents/src/amp.rs:175-189@0abed1535a: "Honor the
+  AH_AMP_BINARY override first (the multi-version test matrix pins a specific installed build
+  this way"). Tests set it (crates/ah-cli/src/agent/start_tests.rs:3989@0abed1535a,
+  crates/ah-cli/tests/remote_agent_matrix.rs:6392@0abed1535a).
+
+* Expected
+
+  specs/3rd-Party-Agents/Amp.md:634@0abed1535a, =quirks=: "no =AH_AMP_BINARY= override."
+  The declaration should state that the override exists.
+
+* Evidence
+
+  Code reading. Check: =AH_AMP_BINARY=/path/to/amp ah agent start --agent amp ...= runs that
+  binary; correct the =quirks= row.
+
+* Related
+
+  specs/Live-Upgrades.md § Per-agent declarations.
