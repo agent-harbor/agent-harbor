@@ -1382,7 +1382,7 @@ async fn vcp_1e_call_records_outlive_a_restart() {
     let settled = |records: &[Value]| {
         records.len() == 2
             && records[0]["endReason"] == "user_requested"
-            && records[0]["verdicts"] == json!([{ "n": 1, "state": "confirmed" }])
+            && records[0]["verdicts"][0]["state"] == "confirmed"
     };
     let before = call_records_until(&hub, settled).await;
     log.line(format!("before: {}", Value::Array(before.clone())));
@@ -1396,6 +1396,20 @@ async fn vcp_1e_call_records_outlive_a_restart() {
     assert_eq!(urgent["outcome"], "answered");
     assert_eq!(urgent["callId"], call.as_str());
     assert_eq!(urgent["answeredOn"], "phone");
+    // What its page shows after the call: the transcript, the brief, the verdict.
+    assert_eq!(
+        urgent["verdicts"],
+        json!([{ "n": 1, "state": "confirmed", "text": "# Verdict\n\nHold the branch.\n" }])
+    );
+    assert_eq!(urgent["brief"], "# Call brief: A force-push to dev\n");
+    assert!(
+        urgent["transcript"].as_array().is_some_and(|turns| turns
+            .iter()
+            .any(|turn| turn["role"] == "assistant"
+                && turn["turn"] == 0
+                && turn["text"] == "This is Harbor.")),
+        "the opening is in the transcript: {urgent}"
+    );
     for at in ["rangAt", "answeredAt", "endedAt"] {
         assert!(
             urgent[at].is_string(),
