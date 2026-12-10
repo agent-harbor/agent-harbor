@@ -82,14 +82,21 @@ export function createInviteAcceptPageVM(
   const invite = () => encodeURIComponent(token());
   const signInHref = () => `/auth/login?invite=${invite()}`;
 
-  // Read the details for each token the route shows; an answer for a token
-  // the page has since left is dropped.
+  // Each token the route shows starts afresh: its details are read again and
+  // the acceptance and the switch of the previous token are forgotten. An
+  // answer for a token the page has since left (details, an acceptance, a
+  // sign-out) is dropped.
   let generation = 0;
   createEffect(
     on(token, current => {
       const mine = ++generation;
       setRead({ kind: 'loading' });
       setSignedInEmail(null);
+      setState('idle');
+      setMessage('');
+      setNeedsAccount(false);
+      setSwitching(false);
+      setSwitchError('');
       if (!current) return;
       void Promise.all([
         services.readInvitation(current).then(
@@ -159,9 +166,11 @@ export function createInviteAcceptPageVM(
     signUpHref: () => `/auth/signup?invite=${invite()}`,
     switchAccount: async () => {
       if (switching()) return;
+      const mine = generation;
       setSwitching(true);
       setSwitchError('');
       const signedOut = await services.signOut();
+      if (mine !== generation) return;
       setSwitching(false);
       if (!signedOut) {
         // Still signed in: the sign-in page would carry on as the same account.
@@ -172,10 +181,12 @@ export function createInviteAcceptPageVM(
     },
     accept: async () => {
       if (state() === 'submitting') return;
+      const mine = generation;
       setState('submitting');
       setMessage('');
       setNeedsAccount(false);
       const next = await services.acceptInvitation(token());
+      if (mine !== generation) return;
       setState(next.status);
       if (next.status === 'success') {
         setMessage(next.result?.message || 'Invitation accepted. Welcome to the team!');

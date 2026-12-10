@@ -9,7 +9,8 @@
  *
  * States covered: ValidInvitation (the details and Accept), LoadingDetails
  * (the details' skeleton), Loading (the acceptance in flight),
- * ExpiredInvitation (the server refuses it), InvalidLink (no token: an error
+ * ExpiredInvitation (the server refuses it), ExpiredDetails (the details say
+ * it expired), InvalidLink (no token: an error
  * and no Accept), NoLongerValid (a token the server does not know),
  * AlreadyUsed (an accepted invitation: "Sign in"), AnotherAccount (signed in
  * as another email than the invited one).
@@ -58,7 +59,12 @@ async function pressAccept({ canvasElement }: { canvasElement: HTMLElement }) {
 }
 
 /** A valid invitation: who invited you, to which organization, as what; ready to accept. */
-export const ValidInvitation: Story = { render: () => page('invite-abc-123') };
+export const ValidInvitation: Story = {
+  render: () => page('invite-abc-123'),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    await within(canvasElement).findByTestId('invite-details');
+  },
+};
 
 /** The invitation's details while they load: a skeleton of their lines, no Accept. */
 export const LoadingDetails: Story = {
@@ -94,6 +100,15 @@ export const NoLongerValid: Story = {
   render: () => page('invite-revoked', { invitation: 'not-found' }),
   play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
     await within(canvasElement).findByText(/no longer valid/i);
+  },
+};
+
+/** An invitation whose details say it expired: no Accept to press. */
+export const ExpiredDetails: Story = {
+  render: () =>
+    page('invite-expired-details', { invitation: { ...STAND_IN_INVITATION, status: 'expired' } }),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    await within(canvasElement).findByText(/has expired/i);
   },
 };
 

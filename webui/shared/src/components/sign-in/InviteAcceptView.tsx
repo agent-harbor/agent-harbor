@@ -70,17 +70,24 @@ export interface InviteAcceptViewProps {
   switching?: boolean;
   /** Why the sign-out of `onSwitchAccount` failed, when it did. */
   switchError?: string;
+  /** The sign-in page carrying this invitation's token (the accept flow's sign-in). */
   signInHref: string;
   signUpHref: string;
   homeHref?: string;
+  /** The plain sign-in page, for an invitation already used (AUTH-47); `/auth/login` by default. */
+  loginHref?: string;
 }
 
-/** The lines of the details while they load (AUTH-41): no blank card, no Accept. */
+/**
+ * The lines of the details while they load (AUTH-41): no blank card, no
+ * Accept. Static: nothing infinite moves on these pages but an in-flight
+ * spinner (AUTH-113).
+ */
 function DetailsSkeleton(): JSX.Element {
   return (
     <div class="space-y-2" aria-hidden="true" data-skeleton="">
-      <div class="h-4 w-3/4 animate-pulse rounded bg-surface-skeleton" />
-      <div class="h-4 w-1/2 animate-pulse rounded bg-surface-skeleton" />
+      <div class="h-4 w-3/4 rounded bg-surface-skeleton" />
+      <div class="h-4 w-1/2 rounded bg-surface-skeleton" />
     </div>
   );
 }
@@ -113,6 +120,9 @@ export function InviteAcceptView(props: InviteAcceptViewProps): JSX.Element {
   // The footer's way to another account: the states that offer their own hide it.
   const footerLink = () =>
     props.state !== 'success' && link() !== 'another-account' && link() !== 'accepted';
+  // AUTH-3: the heading names the organization once the details say which.
+  const heading = () =>
+    props.details ? `Join ${props.details.organization}` : 'Join an organization';
   const backHome = () => (
     <a href={props.homeHref ?? '/'} class="btn btn-secondary h-10 w-full">
       Back to dashboard
@@ -120,7 +130,7 @@ export function InviteAcceptView(props: InviteAcceptViewProps): JSX.Element {
   );
   return (
     <SignInShell
-      heading="Join an organization"
+      heading={heading()}
       {...(open() ? { context: "You've been invited to Agent Harbor." } : {})}
       testId="invite-accept"
       footer={
@@ -168,11 +178,12 @@ export function InviteAcceptView(props: InviteAcceptViewProps): JSX.Element {
               </>
             }
           >
+            {/* One status region for the whole read, so its end is announced too. */}
+            <p class="sr-only" role="status">
+              {link() === 'loading' ? 'Loading the invitation…' : ''}
+            </p>
             <Switch>
               <Match when={link() === 'loading'}>
-                <p class="sr-only" role="status">
-                  Loading the invitation…
-                </p>
                 <DetailsSkeleton />
               </Match>
               <Match when={link() === 'invalid'}>
@@ -189,12 +200,29 @@ export function InviteAcceptView(props: InviteAcceptViewProps): JSX.Element {
                 {backHome()}
               </Match>
               <Match when={link() === 'accepted'}>
-                <SignInMessage tone="info" title="This invitation has already been used.">
-                  Sign in to reach the organization.
+                <SignInMessage
+                  tone="info"
+                  role="status"
+                  title="This invitation has already been used."
+                >
+                  {props.signedInEmail
+                    ? 'Its organization is on your dashboard.'
+                    : 'Sign in to reach the organization.'}
                 </SignInMessage>
-                <a href={props.signInHref} class="btn btn-primary h-10 w-full">
-                  Sign in
-                </a>
+                {/* Signed in already, the way on is the dashboard; otherwise the
+                    plain sign-in, since the invitation's own would lead back here. */}
+                <Show
+                  when={props.signedInEmail}
+                  fallback={
+                    <a href={props.loginHref ?? '/auth/login'} class="btn btn-primary h-10 w-full">
+                      Sign in
+                    </a>
+                  }
+                >
+                  <a href={props.homeHref ?? '/'} class="btn btn-primary h-10 w-full">
+                    Go to dashboard
+                  </a>
+                </Show>
               </Match>
               <Match when={link() === 'another-account'}>
                 <Show when={props.details}>{details => <Details details={details()} />}</Show>
@@ -203,9 +231,17 @@ export function InviteAcceptView(props: InviteAcceptViewProps): JSX.Element {
                   {props.signedInEmail}.
                 </SignInMessage>
                 <Show when={props.switchError}>
-                  <SignInMessage tone="error" role="alert">
-                    {props.switchError}
-                  </SignInMessage>
+                  {/* After an error, focus moves to the message (AUTH-111). */}
+                  <div
+                    tabIndex={-1}
+                    class="focus-ring rounded-lg"
+                    data-testid="invite-switch-error"
+                    ref={element => queueMicrotask(() => element.isConnected && element.focus())}
+                  >
+                    <SignInMessage tone="error" role="alert">
+                      {props.switchError}
+                    </SignInMessage>
+                  </div>
                 </Show>
                 <SignInButton
                   type="button"

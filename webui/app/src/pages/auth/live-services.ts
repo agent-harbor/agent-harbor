@@ -22,6 +22,9 @@ import type { AuthPageServices, InvitationDetails } from './services';
 
 const STATUSES: readonly InvitationDetails['status'][] = ['pending', 'accepted', 'expired'];
 
+/** How long a read waits before the page gives up on it and carries on without it. */
+const READ_TIMEOUT_MS = 15_000;
+
 const text = (value: unknown): string | undefined =>
   typeof value === 'string' && value !== '' ? value : undefined;
 
@@ -29,12 +32,14 @@ const text = (value: unknown): string | undefined =>
  * `GET /api/v1/auth/invite/:token` (the platform's `InvitationDetailsResponse`,
  * camelCase): `orgName`, `email`, `role`, `expiresAt`, `status`, and the
  * inviter's display name as `inviterName` when the server sends one. A 404 is
- * a token the server does not know; any other failure rejects.
+ * a token the server does not know; any other failure, and no answer within
+ * {@link READ_TIMEOUT_MS}, rejects.
  */
 async function readInvitation(token: string): Promise<InvitationDetails | 'not-found'> {
   const response = await fetch(`/api/v1/auth/invite/${encodeURIComponent(token)}`, {
     credentials: 'same-origin',
     headers: { Accept: 'application/json' },
+    signal: AbortSignal.timeout(READ_TIMEOUT_MS),
   });
   if (response.status === 404) return 'not-found';
   if (!response.ok) throw new Error(`The invitation could not be read (${response.status}).`);
@@ -57,12 +62,16 @@ async function readInvitation(token: string): Promise<InvitationDetails | 'not-f
   };
 }
 
-/** `GET /api/v1/user/me`'s email; `null` when nobody is signed in or it cannot be read. */
+/**
+ * `GET /api/v1/user/me`'s email; `null` when nobody is signed in or it cannot
+ * be read within {@link READ_TIMEOUT_MS}.
+ */
 async function signedInEmail(): Promise<string | null> {
   try {
     const response = await fetch('/api/v1/user/me', {
       credentials: 'same-origin',
       headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(READ_TIMEOUT_MS),
     });
     if (!response.ok) return null;
     const body = (await response.json()) as Record<string, unknown>;

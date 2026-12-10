@@ -158,8 +158,7 @@ and role".
 
 - **AUTH-40** The card names the organization, the inviter and the role
   ("Jane Smith invited you to join **Acme Corp** as Member") and the invited
-  email. Today the page ignores the invitation details and shows generic
-  copy: fails the spec and the review.
+  email.
 - **AUTH-41** Loading: a skeleton of the details lines (not a blank card).
 - **AUTH-42** Primary "Accept invitation" (busy "Accepting…"); secondary
   links "Sign in to accept" and, when the server asks, "Create an account to
@@ -352,6 +351,11 @@ the `phone-width` story); themes dark and light.
 | `pages-auth-inviteaccept--loading`            | 1280            |                         |
 | `pages-auth-inviteaccept--expired-invitation` | 1280            | needs play (below)      |
 | `pages-auth-inviteaccept--invalid-link`       | 1280            |                         |
+| `pages-auth-inviteaccept--loading-details`    | 1280            |                         |
+| `pages-auth-inviteaccept--expired-details`    | 1280            | needs play (below)      |
+| `pages-auth-inviteaccept--no-longer-valid`    | 1280            | needs play (below)      |
+| `pages-auth-inviteaccept--already-used`       | 1280            | needs play (below)      |
+| `pages-auth-inviteaccept--another-account`    | 900, 1280       | needs play (below)      |
 | `pages-auth-verifyemail--loading`             | 1280            |                         |
 | `pages-auth-verifyemail--success`             | 1280            |                         |
 | `pages-auth-verifyemail--error`               | 1280            |                         |
@@ -370,8 +374,9 @@ Story defects to fix before the baseline (the capture-tooling agent):
 - `pages-auth-deviceverification--*`: add `--denied`
   (play clicks Deny), `--submitting` (a never-resolving response),
   `--error-retryable` (500) and `--no-device-details` (no `device_name`).
-- `pages-auth-inviteaccept--*`: `--valid-invitation`'s details are never
-  fetched by the page; add `--needs-account` and `--success`.
+- `pages-auth-inviteaccept--*`: add `--needs-account` and `--success`. The
+  details stories wait in their play functions for the details or the state
+  they name (`--valid-invitation` for the details lines).
 - Missing: `pages-auth-hostedunavailable--default` (HostedRouteUnavailable)
   and `pages-auth-forbidden--default` (needs a page first, AUTH-64).
 
