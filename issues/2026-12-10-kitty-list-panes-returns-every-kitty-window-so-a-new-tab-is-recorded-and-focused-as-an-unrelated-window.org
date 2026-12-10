@@ -1,0 +1,59 @@
+#+TITLE: kitty =list_panes= returns every kitty window whatever window it is asked about, so a new tab's pane is recorded, and focused, as an unrelated window
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726
+  :area: crates/ah-mux/src/kitty.rs (=list_panes=; =current_pane= / =current_window=)
+  :spec: =specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md= § Low-Level Trait (=list_panes=); =specs/CLI/tui.md= § Multiplexer window references
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-tmux, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  - =list_panes(window)= ignores =window= and returns =list_windows(None)=: every window of every
+    tab and OS window, in =kitty @ ls= order (=crates/ah-mux/src/kitty.rs:938-944@6f500b6726=, "For now,
+    return all windows").
+  - Callers take the first entry as the only pane of a window they have just opened:
+    - the =none= placement of the launcher and of =ah session attach=
+      (=crates/ah-tui-multiplexer/src/lib.rs:576-583@6f500b6726=): that pane is registered as the
+      session's pane (=crates/ah-tui-multiplexer/src/session_launcher.rs:565-586@6f500b6726=) and,
+      when the launch asks for focus, focused (=lib.rs:633-639=);
+    - a =new-window= workspace tool (=crates/ah-tui-multiplexer/src/workspace_tool_placement.rs:159-166@6f500b6726=).
+    Under kitty that entry is the first window of the first tab of the first OS window, not the new
+    tab's window, so the focus jumps there and the recorded reference names that window.
+  - Nearby: =current_pane= and =current_window= answer the focused window of the focused tab, and
+    use =KITTY_WINDOW_ID= only when no window has the focus (:876-908); the trait asks for the pane
+    "this process is running in" (=crates/ah-mux-core/src/lib.rs:394-411@6f500b6726=). The two agree
+    while the user types in the window that runs Agent Harbor.
+
+  Impact: A session launched in a new kitty tab is registered with the first window of the first
+  kitty tab, which runs something else, and that window is focused when the launch asks for focus;
+  it matters fully once kitty's =open_window= runs the agent.
+
+* Expected
+  - =specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md:84-85@6f500b6726= and
+    =crates/ah-mux-core/src/lib.rs:293-294@6f500b6726=: "Discover panes within a window".
+  - =specs/CLI/tui.md:36-47@6f500b6726=: a session's pane reference is "used for its whole lifetime —
+    to attach to it, to send it input, and to tear it down"; "A reference that silently re-points
+    sends one session's input to another session's pane and tears down the wrong window on cleanup".
+
+* Evidence
+  Nothing was run: the finding is inferred from reading the code and the specifications at
+  agent-harbor 6f500b6726.
+  - =sed -n 936,944p crates/ah-mux/src/kitty.rs=
+  - =sed -n 570,584p crates/ah-tui-multiplexer/src/lib.rs=; =sed -n 159,166p crates/ah-tui-multiplexer/src/workspace_tool_placement.rs=
+
+* Related
+  - =issues/2026-12-10-kitty-open-window-runs-no-init-command-and-drops-env-and-focus-false-so-a-new-kitty-tab-gets-only-a-shell.org=
+  - =issues/2026-12-10-kitty-split-pane-matches-the-target-panes-window-id-against-kitty-tab-ids-so-splits-land-in-another-tab-or-fail.org=
+
+* Confirmation
+  Not yet confirmed.
+
+  In the test kitty (tab 1 holds window 1), =open_window= gives window 2 in tab 2;
+  =list_panes(&"2".into())= returns =["1", "2"]= today. Expected =["2"]=: the windows of the tab
+  that holds window 2, read from =kitty @ ls=. Prefer =KITTY_WINDOW_ID= in =current_pane= when it is
+  set.

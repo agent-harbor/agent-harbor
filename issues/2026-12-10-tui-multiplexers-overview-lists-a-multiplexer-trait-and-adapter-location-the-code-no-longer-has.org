@@ -1,0 +1,68 @@
+#+TITLE: TUI-Multiplexers-Overview lists a =Multiplexer= trait and an adapter location that the code no longer has
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726
+  :area: crates/ah-mux-core/src/lib.rs (=Multiplexer=, =WindowOptions=, =SplitDirection=, =MuxError=), crates/ah-tui-multiplexer/src/lib.rs (=AwMultiplexer=)
+  :spec: =specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md= § Low-Level Trait (AH-agnostic), § High-Level AH Adapter
+  :kind: stale
+  :severity: low
+  :source: audit-ah-tmux, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  =crates/ah-mux-core/src/lib.rs@6f500b6726=:
+  - =split_pane(&self, window: Option<&WindowId>, ...)= (:233-241); =None= splits the current window;
+  - =SplitDirection= has a third variant =Auto= (:122-126);
+  - =WindowOptions= also has =init_command= and =env= (:131-140);
+  - =MuxError= also has =ConfigurationError(String)= (:207-208);
+  - the trait also has =version= (:223), =list_windows_titled= (:288), =balance_panes= (:302),
+    =tag_pane= (:329), =pane_markers_replace_window_titles= (:339), =find_tagged_panes= (:349),
+    =split_pane_splits_the_focused_pane= (:373), =can_split_a_chosen_pane= (:390),
+    =current_pane= (:401), =current_window= (:408) and =start_session= (:434).
+  The AH adapter (=AwMultiplexer=, =LayoutHandle=, =PaneRole=) is in the crate
+  =ah-tui-multiplexer= (=crates/ah-tui-multiplexer/src/lib.rs:45-51,105@6f500b6726=), not in =ah-mux=.
+  GNU screen is a default-feature backend (=crates/ah-mux/Cargo.toml:14-25=, =crates/ah-mux/src/screen.rs=).
+
+  Impact: The page is the contract every backend page and new backend is written against; a backend
+  written from it would not compile and would lack the marker methods other specs require.
+
+* Expected
+  =specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md@6f500b6726=:
+  - :20 =pub enum SplitDirection { Horizontal, Vertical }=
+  - :23-28 =WindowOptions= with =title=, =cwd=, =profile=, =focus= only
+  - :36-43 =MuxError= without =ConfigurationError=
+  - :56-64 =split_pane(&self, window: &WindowId, ...)=
+  - :45-86 no marker, current-pane, version or =start_session= methods, though
+    =specs/Clickable-Identifiers.md= § Split routine and =TUI-PRD.md= TWT-AREQ2 rely on =tag_pane= /
+    =find_tagged_panes=
+  - :297 "High-Level AH Adapter (in =ah-mux= monolith)" and :306 "the AH adapter and all backend
+    implementations live in the =ah-mux= monolith crate"
+  - :314 "GNU screen (TBD)"
+
+* Evidence
+  Nothing was run: the finding is inferred from reading the code and the specifications at
+  agent-harbor 6f500b6726. It was first read at 3ea0520f05; none of the files it cites changed
+  between the two commits, so its line numbers hold at 6f500b6726.
+  - =sed -n 14,86p specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md=
+  - =rg -n 'pub (enum|struct|trait)|^    fn ' crates/ah-mux-core/src/lib.rs=
+  - =rg -n 'pub struct AwMultiplexer' crates/=
+
+* Suggested direction
+  Regenerate the trait block from =ah-mux-core= (or link to it and list only the contract per
+  method, including the marker methods and their fallbacks), and name =ah-tui-multiplexer= as the
+  adapter's crate.
+
+* Related
+  - =specs/Terminal-Multiplexers/Multiplexer-Description-Template.md=
+
+* Confirmation
+  Not yet confirmed.
+
+  No program behaviour is wrong; the page is. A program can detect it: a doc test or lint that
+  extracts the trait block of § Low-Level Trait and compares its items with
+  =crates/ah-mux-core/src/lib.rs= (or compiles the block against =ah-mux-core=) fails today on each
+  difference listed under * Observed and passes once the block is regenerated. It stays as a lint,
+  so the two are kept aligned.
