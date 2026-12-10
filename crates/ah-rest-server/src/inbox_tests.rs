@@ -3208,3 +3208,106 @@ fn a_notes_excerpt_is_its_transcripts_start_at_most_120_characters() {
     let wide = "ж".repeat(200);
     assert_eq!(note_excerpt(&wide).expect("excerpt").chars().count(), 120);
 }
+
+/// NI-AREQ3 (approved 2026-12-10): a turn that ends on an expired login is a
+/// wait of its own kind, `login_expired`. The recorder parks it with the
+/// `SessionAwaitingInputKind` refinement and publishes `waiting_on_operator`
+/// with `reason: "login_expired"`. Like a question it outlives the agent
+/// (only `cancelled` and `reclaimed` dismiss it) and is released by a resume
+/// or by a published state other than `waiting_on_operator` and `ended`. The
+/// session view names it as `state_reason`.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Session-Activity-States.md#an-expired-login
+#[test]
+fn test_ni_areq3_an_expired_login_is_its_own_wait_and_outlives_the_agent() {
+    let published = |offset: u64, state: &str, reason: Option<&str>| {
+        let reason = reason.map(|r| format!(r#","reason":"{r}""#)).unwrap_or_default();
+        SessionEvent::session_activity_observation(
+            ah_agent_activity::STATE_EVENT,
+            format!(
+                r#"{{"state":"{state}","source":"claude-task-ledger","since":{}{reason}}}"#,
+                at(offset)
+            ),
+            at(offset),
+        )
+    };
+    let mut expired = vec![published(10, "waiting_on_operator", Some("login_expired"))];
+    expired.extend(SessionEvent::awaiting_input_pair(
+        "claude-stop-hook",
+        AwaitingInputKind::LoginExpired,
+        at(10),
+    ));
+
+    let fold = WaitFold::of(&expired);
+    let waiting = fold.waiting().expect("an expired login waits on the operator");
+    assert_eq!(waiting.kind, Kind::LoginExpired);
+    assert_eq!(waiting.since, time(10));
+
+    // The session view names the wait's reason; an ended turn names its own.
+    let mut activity = ah_rest_api_contract::SessionActivity::default();
+    fold.project(&mut activity, Some(&SessionStatus::Running));
+    assert_eq!(activity.state.as_deref(), Some("waiting_on_operator"));
+    assert_eq!(activity.state_reason.as_deref(), Some("login_expired"));
+    assert!(activity.awaiting_input);
+    let mut activity = ah_rest_api_contract::SessionActivity::default();
+    WaitFold::of([&parked(10)]).project(&mut activity, Some(&SessionStatus::Running));
+    assert_eq!(activity.state_reason.as_deref(), Some("ended_turn"));
+    let mut activity = ah_rest_api_contract::SessionActivity::default();
+    WaitFold::of([&parked(10), &published(11, "working", None)])
+        .project(&mut activity, Some(&SessionStatus::Running));
+    assert_eq!(activity.state_reason, None, "no wait, no reason");
+
+    // It outlives the agent's exit and the statuses that only say so, as a
+    // question does; a turn end would end on `completed`.
+    for exit in [
+        SessionStatus::Stopped,
+        SessionStatus::Interrupted,
+        SessionStatus::Completed,
+        SessionStatus::Failed,
+        SessionStatus::Finished,
+    ] {
+        let mut events = expired.clone();
+        events.push(published(20, "ended", None));
+        events.push(status(21, exit.clone()));
+        let fold = WaitFold::of(&events);
+        assert_eq!(
+            fold.waiting().map(|w| w.kind),
+            Some(Kind::LoginExpired),
+            "an expired login then {exit:?}"
+        );
+        assert!(fold.waiting_in(Some(&exit)).is_some(), "in {exit:?}");
+    }
+    for dismissal in [SessionStatus::Cancelled, SessionStatus::Reclaimed] {
+        let mut events = expired.clone();
+        events.push(status(21, dismissal.clone()));
+        assert!(WaitFold::of(&events).waiting().is_none(), "{dismissal:?}");
+    }
+
+    // Credential rotation resumes the session: the resume, or the restored
+    // agent's own state, releases the wait.
+    let mut resumed = expired.clone();
+    resumed.push(SessionEvent::session_resumed(
+        SessionDeliverer::System,
+        at(30),
+    ));
+    assert!(WaitFold::of(&resumed).waiting().is_none());
+    let mut working = expired.clone();
+    working.push(published(30, "working", None));
+    assert!(WaitFold::of(&working).waiting().is_none());
+
+    // A refinement that names an expired login after a plain turn end's park
+    // is the more specific wait, and the kind survives a later plain park.
+    let mut refined = vec![parked(10)];
+    refined.extend(SessionEvent::awaiting_input_pair(
+        "claude-stop-hook",
+        AwaitingInputKind::LoginExpired,
+        at(11),
+    ));
+    refined.push(parked(12));
+    assert_eq!(
+        WaitFold::of(&refined).waiting().map(|w| w.kind),
+        Some(Kind::LoginExpired)
+    );
+}
