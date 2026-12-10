@@ -160,11 +160,8 @@ describe('M0.6: InstructionsCard Component Tests', () => {
 
     // instruction-card.md CARD-23, CARD-33: while the agent works, a typed
     // instruction is sent (queued) by the primary button, and Stop is a
-    // separate button beside it. it.fails: today the one button calls onStop
-    // whenever isProcessing (WBG-M13 in
-    // milestones/2026-11-30-WebUI-Brief-Gaps.milestones.org); the fix flips it
-    // to it.
-    it.fails('sends a typed instruction while processing, with Stop beside it', async () => {
+    // separate button beside it.
+    it('sends a typed instruction while processing, with Stop beside it', async () => {
       const onSubmit = vi.fn();
       const onStop = vi.fn();
       render(() => (
@@ -181,6 +178,64 @@ describe('M0.6: InstructionsCard Component Tests', () => {
       expect(onSubmit).toHaveBeenCalledTimes(1);
       await fireEvent.click(screen.getByRole('button', { name: 'Stop agent' }));
       expect(onStop).toHaveBeenCalledTimes(1);
+    });
+
+    it('while processing, typing brings Go back with a secondary Stop beside it; clearing restores Stop in its place', async () => {
+      render(() => <InstructionsCard onSubmit={() => {}} isProcessing={true} />);
+
+      const submitButton = screen.getByTestId('submit-button') as HTMLButtonElement;
+      expect(screen.queryByTestId('stop-button')).toBeNull();
+      expect(submitButton.disabled).toBe(false);
+
+      const input = screen.getByTestId('instructions-input');
+      await fireEvent.input(input, { target: { value: 'Also run the linter' } });
+      expect(submitButton.textContent).toContain('Go');
+      expect(submitButton.classList.contains('btn-primary')).toBe(true);
+      expect(submitButton.classList.contains('btn-danger')).toBe(false);
+      expect(submitButton.getAttribute('aria-label')).toBe('Submit instructions');
+      const stopButton = screen.getByTestId('stop-button');
+      // Stop beside Go is secondary: neither the brand primary nor the danger fill.
+      expect(stopButton.classList.contains('btn-secondary')).toBe(true);
+      expect(stopButton.classList.contains('btn-primary')).toBe(false);
+      expect(stopButton.textContent).toContain('Stop');
+
+      // Whitespace alone cannot be sent: Stop takes Go's place again.
+      await fireEvent.input(input, { target: { value: '   ' } });
+      expect(screen.queryByTestId('stop-button')).toBeNull();
+      expect(submitButton.textContent).toContain('Stop');
+      expect(submitButton.classList.contains('btn-danger')).toBe(true);
+    });
+
+    it('Enter while processing sends the typed instruction (queued), not Stop', async () => {
+      const onSubmit = vi.fn();
+      const onStop = vi.fn();
+      render(() => <InstructionsCard onSubmit={onSubmit} onStop={onStop} isProcessing={true} />);
+
+      const input = screen.getByTestId('instructions-input');
+      await fireEvent.input(input, { target: { value: '  Then commit  ' } });
+      await fireEvent.keyDown(input, { key: 'Enter' });
+
+      expect(onSubmit).toHaveBeenCalledWith('Then commit');
+      expect(onStop).not.toHaveBeenCalled();
+    });
+
+    it('says in the placeholder that what is sent while the agent works is queued', () => {
+      render(() => <InstructionsCard onSubmit={() => {}} isProcessing={true} />);
+
+      const input = screen.getByTestId('instructions-input');
+      expect(input.getAttribute('placeholder')).toContain('queued');
+      cleanup();
+      // A page's own placeholder is kept.
+      render(() => (
+        <InstructionsCard
+          onSubmit={() => {}}
+          isProcessing={true}
+          placeholder="Message the Manager"
+        />
+      ));
+      expect(screen.getByTestId('instructions-input').getAttribute('placeholder')).toBe(
+        'Message the Manager',
+      );
     });
 
     it('is the primary button, disabled without text', async () => {

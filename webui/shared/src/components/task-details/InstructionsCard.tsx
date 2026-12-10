@@ -56,9 +56,13 @@ export interface InstructionsCardProps {
    * Absent: no completion.
    */
   autocomplete?: AutocompleteVM;
-  /** Callback when stop button is clicked */
+  /** Stop the agent: the Stop button's click (CARD-23). */
   onStop?: () => void;
-  /** Whether an agent is currently processing */
+  /**
+   * The agent works (CARD-33): Stop takes Go's place while the text area is
+   * empty and stands beside Go once text is typed; what is sent meanwhile is
+   * queued for the agent's next turn.
+   */
   isProcessing?: boolean;
   /** Current submission state */
   submissionState?: SubmissionState;
@@ -226,6 +230,15 @@ function ContextIndicator(props: { percent: number }): JSX.Element {
 // Component
 // =============================================================================
 
+/** The stop glyph of both Stop buttons (CARD-23): a filled square. */
+function StopGlyph(): JSX.Element {
+  return (
+    <svg class="h-3 w-3 flex-none" fill="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+      <rect x="6" y="6" width="12" height="12" rx="1" />
+    </svg>
+  );
+}
+
 export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
   // Each slot's content is built once (a slot read twice, by its `Show` and
   // its body, would build its JSX twice).
@@ -257,13 +270,22 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
     props.submissionState === 'submitting' || props.submissionState === 'unconfirmed';
 
   /**
+   * CARD-23: while the agent works and nothing is typed, Stop takes Go's
+   * place; once the operator types, Go returns (it queues the instruction,
+   * CARD-33) and Stop stands beside it, so the pointer reaches both actions.
+   * Whitespace alone cannot be sent, so it counts as empty.
+   */
+  const stopInGosPlace = () => Boolean(props.isProcessing) && text().trim().length === 0;
+  const stopBesideGo = () => Boolean(props.isProcessing) && !stopInGosPlace();
+
+  /**
    * Go is the shared primary button (CARD-23); empty, it is the one disabled
    * primary (CARD-24: a neutral fill with the muted label, the look of every
    * disabled dialog primary); sending, the brand fill faded with a spinner;
-   * while the agent works it is Stop in the danger style. One fixed width,
-   * so the swap and the sending spinner never move the row.
+   * in Stop's turn (`stopInGosPlace`) it is Stop in the danger style. One
+   * fixed width, so the swap and the sending spinner never move the button.
    */
-  const submitButtonClass = () => (props.isProcessing ? 'btn-danger' : 'btn-primary');
+  const submitButtonClass = () => (stopInGosPlace() ? 'btn-danger' : 'btn-primary');
 
   const hasValidationErrors = () => (props.validationErrors?.length ?? 0) > 0;
   const validationId = `instructions-validation-${createUniqueId()}`;
@@ -313,9 +335,11 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
   );
 
   const submitButtonTitle = () => {
-    if (props.isProcessing) return 'Stop the agent';
+    if (stopInGosPlace()) return 'Stop the agent';
     if (isSending()) return 'Sending…';
     if (!canSubmit()) return props.disabled ? 'The input is disabled' : 'Type an instruction first';
+    // CARD-33: sent while the agent works, the instruction waits for its turn.
+    if (props.isProcessing) return 'Queue for when the agent finishes its turn (Enter)';
     return props.onSubmitAndStay
       ? 'Send and open (Enter) · Send and stay here (Ctrl+Enter / ⌘+Enter)'
       : 'Send (Enter)';
@@ -453,7 +477,12 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
               autocomplete={props.autocomplete}
               onKeyDown={handlePromptKeyDown}
               onFocus={props.onPromptFocus}
-              placeholder={props.placeholder ?? 'Enter your instructions...'}
+              placeholder={
+                props.placeholder ??
+                (props.isProcessing
+                  ? 'The agent is working: what you send now is queued'
+                  : 'Enter your instructions...')
+              }
               disabled={isDisabled()}
               rows={2}
               class={`
@@ -694,36 +723,47 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
                   />
                 </svg>
               </button>
+              {/* Stop beside Go (CARD-23): a secondary button while the agent
+                  works and an instruction is typed; Go stays the primary. */}
+              <Show when={stopBesideGo()}>
+                <button
+                  type="button"
+                  onClick={e => {
+                    e.stopPropagation();
+                    props.onStop?.();
+                  }}
+                  class="btn btn-sm btn-secondary h-7 px-2"
+                  title="Stop the agent"
+                  aria-label="Stop agent"
+                  data-testid="stop-button"
+                >
+                  <StopGlyph />
+                  <span>Stop</span>
+                </button>
+              </Show>
               <button
                 type="button"
                 onClick={e => {
                   e.stopPropagation();
-                  if (props.isProcessing) {
+                  if (stopInGosPlace()) {
                     props.onStop?.();
                   } else {
                     handleSubmit(false);
                   }
                 }}
-                disabled={!props.isProcessing && !canSubmit()}
+                disabled={!stopInGosPlace() && !canSubmit()}
                 class={`btn btn-sm h-7 w-16 px-2 ${submitButtonClass()}`}
                 title={submitButtonTitle()}
-                aria-label={props.isProcessing ? 'Stop agent' : 'Submit instructions'}
+                aria-label={stopInGosPlace() ? 'Stop agent' : 'Submit instructions'}
                 aria-busy={isSending() ? 'true' : undefined}
                 data-testid="submit-button"
               >
-                <Show when={props.isProcessing}>
-                  <svg
-                    class="h-3 w-3 flex-none"
-                    fill="currentColor"
-                    viewBox="0 0 24 24"
-                    aria-hidden="true"
-                  >
-                    <rect x="6" y="6" width="12" height="12" rx="1" />
-                  </svg>
+                <Show when={stopInGosPlace()}>
+                  <StopGlyph />
                 </Show>
                 {/* While sending, the shared busy primary (.btn-primary[aria-busy])
                     draws its spinner before the label. */}
-                <span>{props.isProcessing ? 'Stop' : 'Go'}</span>
+                <span>{stopInGosPlace() ? 'Stop' : 'Go'}</span>
               </button>
               {/* Remove this draft (draft cards): a 28 px icon button at the
                   row's end, visible at rest (CARD-39). */}
