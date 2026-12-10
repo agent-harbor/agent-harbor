@@ -76,9 +76,7 @@ Where each finding is live is held with the records. <!-- 4b: neutralised -->
   - Today the only live caller is the project materializer, which runs trusted programs under a timeout. The delegated-session runtime is `None` (`ah-rest-server/src/dependencies.rs:6700-6707`).
   - Output is also buffered without limit (`process/supervised.rs:35-36`).
 - **D-5.** A deferred item held until its fix lands. <!-- 4b: neutralised -->
-- **D-6. `slirp4netns` runs on the host without `--enable-sandbox` / `--enable-seccomp`.** Low/medium; not independently confirmed.
-  - See `crates/sandbox-core/src/process/mod.rs:4468-4471`.
-  - Any libslirp memory-safety bug becomes host code execution from packets the workload sends.
+- **D-6.** The user-mode network helper: HELD, fix pending. <!-- 4b: neutralised -->
 - **D-7. The third-party Landlock profile would be escapable if it were ever wired.** Latent; not independently confirmed.
   - `sandbox-landlock/src/lib.rs:651-666` and `sandbox-third-party-profile`:
     - Landlock (ABI ≤6) does not govern `connect()` to pathname sockets, so `$XDG_RUNTIME_DIR/bus` (and through it `systemd-run --user`) is reachable;
@@ -90,8 +88,7 @@ Where each finding is live is held with the records. <!-- 4b: neutralised -->
   - `deny_risky_filter.rs:107-155` lacks `fspick`, `mount_setattr` and `open_tree_attr`, although spec `:527` says the filter covers the whole "mount family". It also lacks `syslog`, `pidfd_getfd` and `kcmp`.
   - Neutralized today: the workload has no capabilities and cannot create a user namespace.
 - **D-9.** A deferred item held until its fix lands. <!-- 4b: neutralised -->
-- **D-10. llm-api-proxy collection-mode Landlock is port-only.** Low; not independently confirmed.
-  - `llm-api-proxy/src/collection_mode.rs:226-230`, whereas the comment at `:176-178` says "anything else is refused by the kernel".
+- **D-10.** The API proxy's collection-mode confinement: HELD, fix pending. <!-- 4b: neutralised -->
 - **Unconfirmed leads, for a follow-up reader:** held with the security records. <!-- 4b: neutralised -->
 
 ## New evidence for issues already filed or claimed (not refiled)
