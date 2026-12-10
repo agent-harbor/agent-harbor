@@ -69,7 +69,8 @@ const filtersKey = (filters: LeaderboardFilters) =>
   [filters.category, filters.language, filters.taskType, filters.timeRange].join('\u0000');
 
 const messageOf = (error: unknown) =>
-  error instanceof Error ? error.message : typeof error === 'string' ? error : 'unavailable';
+  (error instanceof Error ? error.message : typeof error === 'string' ? error : '') ||
+  'unavailable';
 
 export function createLeaderboardPageVM(
   services: LeaderboardServices,
@@ -94,26 +95,42 @@ export function createLeaderboardPageVM(
 
   // The last successful read of each filter, so a failed later read keeps its rows.
   const [reads, setReads] = createSignal<ReadonlyMap<string, LeaderboardData>>(new Map());
-  const [error, setError] = createSignal<string>();
+  // The newest failure, with the filter it was for. It stays while a retry
+  // runs, so the banner, its focused Retry and the stale marking stay until
+  // the retry answers (ARENA-29); it belongs to its filter only.
+  const [failure, setFailure] = createSignal<{ key: string; message: string }>();
+  // The filter whose read is running, if any.
+  const [running, setRunning] = createSignal<string>();
   // Only the newest read may answer: a filter changed or a retry supersedes the rest.
   let generation = 0;
   const read = (wanted: LeaderboardFilters) => {
     const mine = ++generation;
-    setError(undefined);
+    const key = filtersKey(wanted);
+    setRunning(key);
     services.readLeaderboard(wanted).then(
-      data => {
-        if (mine !== generation) return;
-        setReads(previous => new Map(previous).set(filtersKey(wanted), data));
-      },
-      (failure: unknown) => {
-        if (mine !== generation) return;
-        setError(messageOf(failure));
-      },
+      data =>
+        mine === generation &&
+        batch(() => {
+          setReads(previous => new Map(previous).set(key, data));
+          setFailure(undefined);
+          setRunning(undefined);
+        }),
+      (reason: unknown) =>
+        mine === generation &&
+        batch(() => {
+          setFailure({ key, message: messageOf(reason) });
+          setRunning(undefined);
+        }),
     );
   };
   createEffect(on(filters, read));
 
-  const earlier = () => reads().get(filtersKey(filters()));
+  const key = () => filtersKey(filters());
+  const error = () => {
+    const current = failure();
+    return current?.key === key() ? current.message : undefined;
+  };
+  const earlier = () => reads().get(key());
   const status = (): LeaderboardStatus => {
     if (error() !== undefined) return 'error';
     const data = earlier();
@@ -121,10 +138,11 @@ export function createLeaderboardPageVM(
     return data.ratings.length === 0 ? 'empty' : 'ready';
   };
 
-  /** Each model's rank: its place in the read, which is ELO order (ARENA-22). */
-  const ranks = createMemo(
-    () => new Map((earlier()?.ratings ?? []).map((rating, index) => [rating, index + 1])),
-  );
+  /** Each model's rank: its place by ELO, highest first; equal ELOs keep the read's order (ARENA-22). */
+  const ranks = createMemo(() => {
+    const byElo = [...(earlier()?.ratings ?? [])].sort((a, b) => b.elo - a.elo);
+    return new Map(byElo.map((rating, index) => [rating, index + 1]));
+  });
   const rankOf = (rating: ModelRating) => ranks().get(rating) ?? 0;
   const sorted = createMemo(() => {
     const { column, direction } = sort();
@@ -161,7 +179,10 @@ export function createLeaderboardPageVM(
       return error();
     },
     get stale() {
-      return error() !== undefined && earlier() !== undefined;
+      return error() !== undefined && (earlier()?.ratings.length ?? 0) > 0;
+    },
+    get retrying() {
+      return error() !== undefined && running() === key();
     },
     get ratings() {
       return sorted();
@@ -194,6 +215,8 @@ export function createLeaderboardPageVM(
             }
           : { column, direction: FIRST_DIRECTION[column] },
       ),
-    onRetry: () => read(filters()),
+    onRetry: () => {
+      if (running() !== key()) read(filters());
+    },
   };
 }

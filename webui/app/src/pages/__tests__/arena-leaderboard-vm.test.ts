@@ -8,6 +8,10 @@
  * category's ratings, a new category resetting the language.
  */
 
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { randomUUID } from 'node:crypto';
+
 import { createRoot } from 'solid-js';
 import { describe, expect, it } from 'vitest';
 
@@ -23,7 +27,16 @@ import {
   createStandInLeaderboardServices,
 } from '../../stand-ins/arena';
 
-const settle = () => new Promise(resolve => setTimeout(resolve, 0));
+const settle = () => new Promise(done => setTimeout(done, 0));
+
+/** A unique log file for one test; its path goes in the assertion messages. */
+function writeTestLog(name: string, lines: string[]): string {
+  const logDir = resolve(process.cwd(), '../../target/test-logs/webui');
+  mkdirSync(logDir, { recursive: true });
+  const path = resolve(logDir, `leaderboard-vm-${name}-${Date.now()}-${randomUUID()}.log`);
+  writeFileSync(path, `${lines.join('\n')}\n`);
+  return `log: ${path}`;
+}
 
 describe('createArenaPageVM', () => {
   it('runs a battle through the services: streaming, voting, revealed', async () => {
@@ -85,6 +98,10 @@ describe('createLeaderboardPageVM', () => {
   });
 
   it('a_failed_leaderboard_read_is_an_error_not_an_empty_board', async () => {
+    const log = writeTestLog('failed-read', [
+      'services=the first read rejects; a retry resolves; a later retry rejects; then a stale read of an empty board',
+      'expected=error with Retry, never empty; the banner stays while a retry runs; earlier rows stay, marked stale',
+    ]);
     await createRoot(async dispose => {
       let fail = true;
       let reads = 0;
@@ -98,45 +115,74 @@ describe('createLeaderboardPageVM', () => {
         },
         { category: 'coding' },
       );
-      expect(vm.status).toBe('loading');
+      expect(vm.status, log).toBe('loading');
       await settle();
       // The first read failed: the error with Retry, never the empty board.
-      expect(vm.status).toBe('error');
-      expect(vm.error).toBe('The arena is unavailable');
-      expect(vm.ratings).toEqual([]);
-      expect(vm.stale).toBe(false);
+      expect(vm.status, log).toBe('error');
+      expect(vm.error, log).toBe('The arena is unavailable');
+      expect(vm.ratings, log).toEqual([]);
+      expect(vm.stale, log).toBe(false);
 
       fail = false;
       vm.onRetry();
-      expect(reads).toBe(2);
-      expect(vm.status).toBe('loading');
-      await settle();
-      expect(vm.status).toBe('ready');
-      expect(vm.ratings).toEqual(CODING_RATINGS);
-
-      // A later read that fails keeps the earlier rows, marked stale.
-      fail = true;
+      expect(reads, log).toBe(2);
+      // The banner stays, its Retry busy, until the retry answers.
+      expect(vm.status, log).toBe('error');
+      expect(vm.retrying, log).toBe(true);
+      // A second click while it runs reads nothing more.
       vm.onRetry();
-      // While it runs, the earlier rows stay (skeletons only for a filter's first read).
-      expect(vm.status).toBe('ready');
+      expect(reads, log).toBe(2);
       await settle();
-      expect(vm.status).toBe('error');
-      expect(vm.ratings).toEqual(CODING_RATINGS);
-      expect(vm.stale).toBe(true);
-      expect(vm.lastUpdated).toBe(STAND_IN_LEADERBOARDS.coding!.lastUpdated);
+      expect(vm.status, log).toBe('ready');
+      expect(vm.retrying, log).toBe(false);
+      expect(vm.ratings, log).toEqual(CODING_RATINGS);
+
+      // A later read that fails keeps the earlier rows, marked stale, also while it retries.
+      fail = true;
+      vm.onTimeRangeChange('30d');
+      await settle();
+      vm.onTimeRangeChange('all');
+      await settle();
+      expect(vm.status, log).toBe('error');
+      expect(vm.ratings, log).toEqual(CODING_RATINGS);
+      expect(vm.stale, log).toBe(true);
+      expect(vm.lastUpdated, log).toBe(STAND_IN_LEADERBOARDS.coding!.lastUpdated);
+      vm.onRetry();
+      expect([vm.status, vm.stale, vm.retrying], log).toEqual(['error', true, true]);
+      await settle();
+      expect([vm.status, vm.stale, vm.retrying], log).toEqual(['error', true, false]);
       dispose();
     });
     // Control: a read that resolves with no ratings is the empty board.
     await createRoot(async dispose => {
       const vm = createLeaderboardPageVM(createStandInLeaderboardServices({ empty: true }));
       await settle();
-      expect(vm.status).toBe('empty');
-      expect(vm.error).toBeUndefined();
+      expect(vm.status, log).toBe('empty');
+      expect(vm.error, log).toBeUndefined();
+      dispose();
+    });
+    // An empty earlier read is not stale rows: no rows are promised under the banner.
+    await createRoot(async dispose => {
+      let fail = false;
+      const vm = createLeaderboardPageVM({
+        readLeaderboard: async () => {
+          if (fail) throw new Error('');
+          return { ratings: [], totalBattles: 0, lastUpdated: '' };
+        },
+      });
+      await settle();
+      fail = true;
+      vm.onRetry();
+      await settle();
+      expect([vm.status, vm.stale, vm.error], log).toEqual(['error', false, 'unavailable']);
       dispose();
     });
   });
 
   it('sorts by ELO descending by default, by a chosen column, ties in rank order (ARENA-22)', async () => {
+    const log = writeTestLog('sort', [
+      'stand-in coding ratings; Win rate, Model; tied battles; a read out of ELO order',
+    ]);
     await createRoot(async dispose => {
       const vm = createLeaderboardPageVM(createStandInLeaderboardServices(), {
         category: 'coding',
@@ -176,14 +222,38 @@ describe('createLeaderboardPageVM', () => {
       );
       await settle();
       vm.onSort('battles');
-      expect(vm.ratings.map(r => vm.rankOf(r))).toEqual([1, 2, 3]);
+      expect(
+        vm.ratings.map(r => vm.rankOf(r)),
+        log,
+      ).toEqual([1, 2, 3]);
       vm.onSort('battles');
-      expect(vm.ratings.map(r => vm.rankOf(r))).toEqual([1, 2, 3]);
+      expect(
+        vm.ratings.map(r => vm.rankOf(r)),
+        log,
+      ).toEqual([1, 2, 3]);
+      dispose();
+    });
+    // A read out of ELO order: the rank is still the ELO place.
+    await createRoot(async dispose => {
+      const shuffled = [CODING_RATINGS[2]!, CODING_RATINGS[0]!, CODING_RATINGS[1]!];
+      const vm = createLeaderboardPageVM({
+        readLeaderboard: async () => ({ ratings: shuffled, totalBattles: 0, lastUpdated: '' }),
+      });
+      await settle();
+      expect(
+        vm.ratings.map(r => r.modelId),
+        log,
+      ).toEqual(CODING_RATINGS.slice(0, 3).map(r => r.modelId));
+      expect(
+        shuffled.map(r => vm.rankOf(r)),
+        log,
+      ).toEqual([3, 1, 2]);
       dispose();
     });
   });
 
   it('filters coding by task type, which a new category resets (ARENA-21)', async () => {
+    writeTestLog('task-type', ["services recording each read's category/taskType"]);
     await createRoot(async dispose => {
       const seen: string[] = [];
       const vm = createLeaderboardPageVM(

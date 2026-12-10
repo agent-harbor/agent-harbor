@@ -12,7 +12,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/testing-library';
+import { cleanup, fireEvent, render, screen, within } from '@solidjs/testing-library';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import {
@@ -77,9 +77,17 @@ describe('LeaderboardPageView', () => {
     expect(screen.queryByTestId('leaderboard-table')).toBeNull();
 
     fail = false;
-    fireEvent.click(within(banner).getByRole('button', { name: 'Retry' }));
-    await waitFor(() => expect(screen.queryByTestId('leaderboard-error')).toBeNull());
-    expect(screen.getAllByRole('row')).toHaveLength(CODING_RATINGS.length + 1);
+    const retry = within(banner).getByRole('button', { name: 'Retry' });
+    retry.focus();
+    fireEvent.click(retry);
+    // The banner and its focused button stay while the retry runs.
+    expect(retry.isConnected, log).toBe(true);
+    expect(retry.textContent, log).toBe('Retrying…');
+    expect(retry.getAttribute('aria-busy'), log).toBe('true');
+    expect(document.activeElement, log).toBe(retry);
+    await screen.findByText(CODING_RATINGS[0]!.modelName);
+    expect(screen.queryByTestId('leaderboard-error'), log).toBeNull();
+    expect(screen.getAllByRole('row'), log).toHaveLength(CODING_RATINGS.length + 1);
 
     // A failed later read keeps the rows under the banner, marked stale with their time.
     fail = true;
@@ -89,6 +97,14 @@ describe('LeaderboardPageView', () => {
     const stale = await screen.findByTestId('leaderboard-error');
     expect(stale.textContent, log).toContain(STAND_IN_LEADERBOARDS.coding!.lastUpdated);
     expect(screen.getByTestId('leaderboard-table').hasAttribute('data-stale'), log).toBe(true);
+    expect(screen.getByTestId('leaderboard-stale').textContent, log).toContain(
+      STAND_IN_LEADERBOARDS.coding!.lastUpdated,
+    );
+    // The stale rows keep their contrast: no opacity on the table or its rows.
+    const table = screen.getByTestId('leaderboard-table');
+    for (const element of [table, ...table.querySelectorAll('tbody, tr')]) {
+      expect(element.className, log).not.toMatch(/(^|\s)opacity-/);
+    }
     expect(screen.queryByText('No battles yet'), log).toBeNull();
   });
 
@@ -110,10 +126,11 @@ describe('LeaderboardPageView', () => {
   });
 
   it('sorts by a clicked header, which names its direction in aria-sort', async () => {
-    writeTestLog('sort', ['stand-in coding ratings; click Win rate twice']);
+    const log = writeTestLog('sort', ['stand-in coding ratings; click Win rate twice']);
     renderPage({ category: 'coding' });
     await screen.findByText(CODING_RATINGS[0]!.modelName);
-    expect(headerOf('ELO').getAttribute('aria-sort')).toBe('descending');
+    expect(headerOf('ELO').getAttribute('aria-sort'), log).toBe('descending');
+    expect(headerOf('ELO').getAttribute('scope'), log).toBe('col');
     expect(headerOf('Win rate').hasAttribute('aria-sort')).toBe(false);
 
     fireEvent.click(within(headerOf('Win rate')).getByRole('button'));
@@ -132,17 +149,16 @@ describe('LeaderboardPageView', () => {
   });
 
   it('filters coding by task type; Research has its own ratings and no coding filters', async () => {
-    writeTestLog('filters', ['stand-in ratings; the coding filters, then the Research tab']);
+    const log = writeTestLog('filters', [
+      'stand-in ratings; the coding filters, then the Research tab',
+    ]);
     renderPage({ category: 'coding' });
     await screen.findByText(CODING_RATINGS[0]!.modelName);
     const taskType = screen.getByLabelText('Task type') as HTMLSelectElement;
-    expect([...taskType.options].map(o => o.value)).toEqual([
-      'all',
-      'bug-fix',
-      'feature',
-      'refactor',
-      'test-writing',
-    ]);
+    expect(
+      [...taskType.options].map(o => o.value),
+      log,
+    ).toEqual(['all', 'bug-fix', 'feature', 'refactor', 'test-writing']);
 
     fireEvent.click(screen.getByRole('tab', { name: 'Research' }));
     expect(await screen.findByText(RESEARCH_RATINGS[0]!.modelName)).toBeTruthy();

@@ -62,6 +62,8 @@ export interface LeaderboardPageViewProps {
   error: string | undefined;
   /** The rows are an earlier read's, shown under the error banner. */
   stale: boolean;
+  /** A retry of the failed read is running; the banner stays until it answers. */
+  retrying: boolean;
   /** The rows in the table's sort order. */
   ratings: ModelRating[];
   /** A row's rank: its place in ELO order, whatever the sort. */
@@ -134,7 +136,6 @@ function Rank(props: { rank: number }): JSX.Element {
 /** A column header's button: the label and, on the sorted column, its direction's arrow. */
 function SortButton(props: {
   label: string;
-  align: 'center' | 'left' | 'right';
   direction: LeaderboardSort['direction'] | undefined;
   onClick: () => void;
 }): JSX.Element {
@@ -142,7 +143,6 @@ function SortButton(props: {
     <button
       type="button"
       onClick={() => props.onClick()}
-      data-align={props.align}
       class="inline-flex items-center gap-1 uppercase tracking-wider hover:text-primary focus-visible:text-primary"
       classList={{ 'text-primary': props.direction !== undefined }}
     >
@@ -190,7 +190,7 @@ function SkeletonRows(): JSX.Element {
   return (
     <For each={Array.from({ length: SKELETON_ROWS })}>
       {() => (
-        <tr class="border-b border-bdr last:border-0" data-skeleton="">
+        <tr class="border-b border-bdr last:border-0" aria-hidden="true" data-skeleton="">
           <For each={COLUMNS}>
             {() => (
               <td class="px-3 py-3">
@@ -283,13 +283,16 @@ export function LeaderboardPageView(props: LeaderboardPageViewProps): JSX.Elemen
                   : ''}
                 The request failed: {props.error}
               </p>
+              {/* Busy, not disabled, while the retry runs: it keeps the focus. */}
               <button
                 type="button"
                 class="btn btn-secondary mt-2"
+                aria-disabled={props.retrying ? 'true' : undefined}
+                aria-busy={props.retrying ? 'true' : undefined}
                 onClick={() => props.onRetry()}
                 data-testid="leaderboard-retry"
               >
-                Retry
+                {props.retrying ? 'Retrying…' : 'Retry'}
               </button>
             </SignInMessage>
           </div>
@@ -314,11 +317,22 @@ export function LeaderboardPageView(props: LeaderboardPageViewProps): JSX.Elemen
               data-stale={props.stale ? '' : undefined}
               data-testid="leaderboard-table"
             >
+              {/* Stale rows stay at full contrast; the caption says whose they are. */}
+              <Show when={props.stale}>
+                <caption
+                  class="pb-2 text-left text-xs text-secondary"
+                  data-testid="leaderboard-stale"
+                >
+                  Stale: these rows are from the last read
+                  {props.lastUpdated ? `, ${props.lastUpdated}` : ''}.
+                </caption>
+              </Show>
               <thead class="sticky top-0 bg-surface-page">
                 <tr class="border-b border-bdr text-xs font-medium uppercase tracking-wider text-secondary">
                   <For each={COLUMNS}>
                     {column => (
                       <th
+                        scope="col"
                         class={HEADER_CLASS[column.align]}
                         aria-sort={
                           props.sort.column === column.column ? props.sort.direction : undefined
@@ -326,7 +340,6 @@ export function LeaderboardPageView(props: LeaderboardPageViewProps): JSX.Elemen
                       >
                         <SortButton
                           label={column.label}
-                          align={column.align}
                           direction={
                             props.sort.column === column.column ? props.sort.direction : undefined
                           }
@@ -337,8 +350,7 @@ export function LeaderboardPageView(props: LeaderboardPageViewProps): JSX.Elemen
                   </For>
                 </tr>
               </thead>
-              {/* Stale rows (an earlier read's, under the error banner) are faded. */}
-              <tbody class={props.stale ? 'opacity-60' : undefined}>
+              <tbody>
                 <Show when={props.status !== 'loading'} fallback={<SkeletonRows />}>
                   <For each={props.ratings}>
                     {rating => <RatingRow {...props} rating={rating} />}
