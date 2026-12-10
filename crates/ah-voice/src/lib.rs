@@ -48,8 +48,8 @@ pub mod whisper_local;
 pub use ambient_commit::{
     AMBIENT_COMMIT_TTL, AMBIENT_PRESENCE_WINDOW, AmbientCommitGate, AmbientCommitRefusal,
     AmbientConfirmation, AmbientConfirmationKind, AmbientDeviceId, AmbientProposeError,
-    ConfirmedAmbientCommit, PendingAmbientCommit, ReadBackNonce, ReadBackPlaybackError,
-    is_confirm_utterance,
+    ConfirmedAmbientCommit, OnDeviceAction, OnDeviceConfirmControl, PendingAmbientCommit,
+    READ_BACK_TAIL_GUARD, ReadBackNonce, ReadBackPlaybackError, is_confirm_utterance,
 };
 pub use artifacts::{VoiceArtifactKind, VoiceArtifactRecord, VoiceArtifactStore};
 pub use backend::{

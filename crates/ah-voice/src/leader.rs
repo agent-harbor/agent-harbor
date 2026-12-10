@@ -7,8 +7,8 @@
 //! utterance was addressed to Agent Harbor; it never implies a commit. What an
 //! always-on listener hears is ambient input, which a call, a visitor, a video
 //! or a recording can produce as well as the user, so the command text it
-//! yields commits nothing until it has been read back and confirmed through
-//! [`crate::ambient_commit`].
+//! yields must not be committed until it has been read back and confirmed
+//! through [`crate::ambient_commit`].
 
 /// Configures the spoken prefix accepted by the voice command path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,9 +104,11 @@ const MAX_FILLER_WORDS: usize = 2;
 ///
 /// The command it returns is what the speaker asked for, never permission to
 /// do it: this function never implies a commit. A command heard by an
-/// always-on listener goes to [`crate::ambient_commit::AmbientCommitGate::propose`],
-/// and only the [`crate::ambient_commit::ConfirmedAmbientCommit`] that a
-/// confirmation of its read-back yields may create a task.
+/// always-on listener must go to
+/// [`crate::ambient_commit::AmbientCommitGate::propose`], and a task may be
+/// created from it only through the
+/// [`crate::ambient_commit::ConfirmedAmbientCommit`] that a confirmation of
+/// its read-back yields.
 pub fn strip_leader_phrase(input: &str, config: &LeaderPhraseConfig) -> LeaderPhraseResult {
     let leader: Vec<&str> = words_of(&config.leader).collect();
     let suffix: Vec<&str> = words_of(&config.suffix).collect();

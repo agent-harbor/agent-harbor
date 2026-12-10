@@ -9,35 +9,42 @@
 //! the room, a recording or a television can produce it. A leader phrase at
 //! the start of an utterance ([`crate::strip_leader_phrase`]) only says that
 //! the speech was addressed to Agent Harbor, never that the user wants it
-//! done, and voice input is committed only after the user confirms its
-//! read-back (`specs/Voice-Read-Back.md`). For ambient input this module is the
-//! only way from an utterance to a value that a task-creation path may accept:
+//! done. For ambient input this module is the only way from an utterance to a
+//! value that a task-creation path may accept:
 //!
 //! 1. [`AmbientCommitGate::propose`] turns the command text into a
-//!    [`PendingAmbientCommit`]: the exact read-back text, a fresh random
-//!    [`ReadBackNonce`] and an expiry ([`AMBIENT_COMMIT_TTL`]). It commits
-//!    nothing.
-//! 2. The caller presents the read-back on the device that heard the wake: it
-//!    shows [`PendingAmbientCommit::read_back_text`], verbatim and in full,
-//!    beside an on-device Confirm control. To offer the spoken path too, it
-//!    speaks the read-back and reports the end of playback with
+//!    [`PendingAmbientCommit`] and its [`OnDeviceConfirmControl`]: the exact
+//!    read-back text, a fresh random [`ReadBackNonce`] and an expiry
+//!    ([`AMBIENT_COMMIT_TTL`]). It commits nothing. Whether the operator was
+//!    at the device when the wake was heard decides how the read-back may be
+//!    answered (`specs/Voice-Apps.md` § The desktop's always-on Manager
+//!    wake): present, by a tap or by a spoken OK; otherwise by a tap only, as
+//!    a proposal card.
+//! 2. The listener keeps the pending item and hands the control to the
+//!    confirm surface of the same device, which shows
+//!    [`OnDeviceConfirmControl::read_back_text`] verbatim and in full beside a
+//!    Confirm control. Where a spoken OK may answer, the listener speaks the
+//!    read-back and reports the end of its playback with
 //!    [`PendingAmbientCommit::read_back_played`].
 //! 3. [`AmbientCommitGate::confirm`] checks one [`AmbientConfirmation`]
 //!    against the pending item. It returns a [`ConfirmedAmbientCommit`] or an
-//!    [`AmbientCommitRefusal`]. Two kinds of confirmation can succeed:
-//!    - [`AmbientConfirmation::OnDevice`]: a deliberate UI or physical action
-//!      on that device, carrying the pending item's nonce, before expiry;
+//!    [`AmbientCommitRefusal`]. Two kinds of confirmation can succeed, both
+//!    before expiry:
+//!    - [`AmbientConfirmation::OnDevice`]: the user's action on that device's
+//!      confirm surface, which only [`OnDeviceConfirmControl::user_confirmed`]
+//!      makes;
 //!    - [`AmbientConfirmation::SpokenOk`]: an utterance of confirm words only,
-//!      heard on that device after the read-back finished playing, carrying
-//!      the pending item's nonce, before expiry, while the operator is present
-//!      at the device. A spoken OK never stands in for presence
-//!      (`specs/Voice-Apps.md` § The desktop's always-on Manager wake).
+//!      heard on that device after its read-back finished playing, carrying
+//!      the pending item's nonce, with the operator present at the device both
+//!      when the wake was heard and when the OK was. A spoken OK never stands
+//!      in for presence.
 //!
-//! Each pending item confirms at most once. There is deliberately no
-//! `auto_submit` and no go-ahead-now path here: both skip the OK, and an
-//! ambient utterance never commits without one. To change the text, propose
-//! the changed text: a confirmation commits exactly the text that was read
-//! back with it.
+//! Each read-back confirms at most once, and only the newest read-back of a
+//! gate confirms: a newer proposal supersedes the older one, so one heard OK
+//! never commits two. There is deliberately no `auto_submit` and no
+//! go-ahead-now path here: both skip the OK, and an ambient utterance never
+//! commits without one. To change the text, propose the changed text: a
+//! confirmation commits exactly the text that was read back with it.
 //!
 //! [`ConfirmedAmbientCommit`] has private fields, no public constructor, and
 //! no `Clone`, `Default` or deserialisation. A task-creation path that takes
@@ -45,23 +52,47 @@
 //! [`AmbientCommitGate::confirm`], once per read-back. Nothing else in this
 //! crate builds one.
 //!
+//! # What the gate relies on
+//!
+//! The gate checks what it is told; it cannot hear or see. It relies on its
+//! callers for three things:
+//!
+//! - [`OnDeviceConfirmControl::user_confirmed`] is called only in the handler
+//!   of the user's own action on the device's confirm surface;
+//! - an [`AmbientConfirmation::SpokenOk`] reports speech that the device's
+//!   microphone heard, tagged with the nonce of the read-back that was pending
+//!   when it was heard, and when its speech started. The nonce binds an
+//!   answer to one read-back; it does not prove that the answer is live. A
+//!   recording heard during a read-back is tagged like the user's voice: the
+//!   ordering, presence and tap-only checks are what refuse it;
+//! - every time, and the operator's last input, is on one monotonic clock
+//!   ([`Instant`]), with the presence as Notification Routing's presence
+//!   tracker reports it (`specs/Notification-Routing.md` § Whereabouts).
+//!
 //! The gate is pure, apart from drawing each nonce from the operating
-//! system's random number generator. Every time is passed in: `now`, and the
-//! timestamps a confirmation carries, all on one monotonic clock
-//! ([`Instant`]). Tests drive it with a fake clock.
+//! system's random number generator: every time is passed in, so tests drive
+//! it with a fake clock.
 //!
 //! ```
 //! use std::time::{Duration, Instant};
-//! use ah_voice::ambient_commit::{AmbientCommitGate, AmbientConfirmation, AmbientDeviceId};
+//! use ah_voice::ambient_commit::{AmbientCommitGate, AmbientDeviceId};
 //!
 //! let desk = AmbientDeviceId::new("desk").expect("a device name");
-//! let gate = AmbientCommitGate::new(desk.clone());
+//! let mut gate = AmbientCommitGate::new(desk);
 //! let t0 = Instant::now();
-//! let mut pending = gate.propose("fix the login test", t0).expect("a pending read-back");
 //!
-//! // The confirm surface shows `pending.read_back_text()`; a click on its
-//! // Confirm control carries the nonce it was shown with.
-//! let click = AmbientConfirmation::OnDevice { nonce: pending.nonce().clone(), device: desk };
+//! // Nobody had used the desk within the last minute when the wake was heard,
+//! // so only a tap can confirm this read-back.
+//! let operator_last_input_at = None;
+//! let (mut pending, control) = gate
+//!     .propose("fix the login test", operator_last_input_at, t0)
+//!     .expect("a pending read-back");
+//! assert!(!pending.accepts_spoken_ok());
+//!
+//! // The confirm surface shows the read-back text. Only the handler of its
+//! // Confirm control turns the user's click into a confirmation.
+//! assert_eq!(control.read_back_text(), "fix the login test");
+//! let click = control.user_confirmed();
 //! let confirmed = gate
 //!     .confirm(&mut pending, &click, t0 + Duration::from_secs(4))
 //!     .expect("a confirmed commit");
@@ -94,10 +125,27 @@ use std::time::{Duration, Instant};
 /// read-back belong to the same minute.
 pub const AMBIENT_COMMIT_TTL: Duration = Duration::from_secs(30);
 
-/// How recent the operator's input on the device must be for a spoken OK to
-/// count: the 60 s input window of `specs/Voice-Apps.md` § The desktop's
-/// always-on Manager wake ("for this decision the input window is 60 s").
+/// How recent the operator's input on the device must be for the operator to
+/// count as present: the 60 s input window of `specs/Voice-Apps.md` § The
+/// desktop's always-on Manager wake ("for this decision the input window is
+/// 60 s"). An input exactly this old still counts.
 pub const AMBIENT_PRESENCE_WINDOW: Duration = Duration::from_secs(60);
+
+/// How long after the reported end of a read-back's playback its sound may
+/// still be heard in the room. A spoken OK must start at least this long
+/// after the end.
+///
+/// The end of playback is reported when the output has taken the last
+/// sample, but the output still has to play it: a sound card's buffer adds
+/// tens of milliseconds, a Bluetooth headset or speaker typically 100-300 ms.
+/// An OK that starts within that tail may be the device hearing the end of
+/// its own read-back, for a read-back that ends in a confirm word. 500 ms
+/// covers the usual tail with a margin. Such an OK is refused with
+/// [`AmbientCommitRefusal::TooSoonAfterReadBack`], which leaves the read-back
+/// pending, so a user who answers that quickly is asked again rather than
+/// turned away. For an output with a longer latency, the caller reports the
+/// end of playback when the output says that its last sample played.
+pub const READ_BACK_TAIL_GUARD: Duration = Duration::from_millis(500);
 
 /// The size of a [`ReadBackNonce`]: 32 bytes (256 bits) from the operating
 /// system's random number generator. The gate needs at least 128 bits.
@@ -114,6 +162,12 @@ pub const CONFIRM_WORDS: &[&str] = &["ok", "yes", "correct", "go ahead"];
 /// The polite fillers an OK may carry ("yes, please", "OK, thanks"):
 /// `specs/Voice-Read-Back.md` § Answering a Read-Back.
 const POLITE_FILLERS: &[&str] = &["please", "thanks", "thank you"];
+
+/// The question marks a speech recogniser writes for a rising "OK?": the
+/// ASCII one, the full-width one and the inverted one. A question is doubt,
+/// and doubt never commits (`specs/Voice-Read-Back.md` § Answering a
+/// Read-Back).
+const QUESTION_MARKS: [char; 3] = ['?', '\u{FF1F}', '\u{BF}'];
 
 /// Names the device whose microphone heard the wake and which presents the
 /// read-back: the desktop that runs the always-on listener, for example.
@@ -140,14 +194,16 @@ impl AmbientDeviceId {
 /// The secret that binds a confirmation to one read-back.
 ///
 /// Every [`AmbientCommitGate::propose`] draws a fresh one: 256 bits from the
-/// operating system's random number generator. A recording, or a
-/// confirmation captured for an earlier read-back, cannot carry the nonce of
-/// a live one. The confirm surface and the listener copy it from
-/// [`PendingAmbientCommit::nonce`] into the confirmations they report.
+/// operating system's random number generator. A confirmation made for an
+/// earlier read-back, or captured with one, carries another nonce and is
+/// refused. The nonce does not prove that a spoken answer is live: the
+/// listener tags what it hears with the nonce of the read-back pending at the
+/// time, and would tag a recording heard then as well (see the [module
+/// documentation](crate::ambient_commit)).
 ///
 /// It is not meant to leave the process that holds the pending item: it has
-/// no serialised form, and its `Debug` output is redacted. Equality is
-/// checked in constant time.
+/// no public constructor and no serialised form, and its `Debug` output is
+/// redacted. Equality is checked in constant time.
 #[derive(Clone)]
 pub struct ReadBackNonce([u8; READ_BACK_NONCE_BYTES]);
 
@@ -176,29 +232,99 @@ impl fmt::Debug for ReadBackNonce {
     }
 }
 
+/// The Confirm control of one read-back, for the confirm surface of the
+/// device that heard the wake. It is the only maker of an
+/// [`AmbientConfirmation::OnDevice`].
+///
+/// [`AmbientCommitGate::propose`] returns it beside the pending item. Hand it
+/// to the confirm surface (the launcher's card, the tray menu, a hardware
+/// key's handler) and keep the pending item with the listener: the listener
+/// can then report what it hears, but it holds nothing that confirms in the
+/// user's place. The control is not `Clone`, and the one confirmation it
+/// makes uses it up:
+///
+/// ```compile_fail,E0599
+/// # use std::time::Instant;
+/// # use ah_voice::ambient_commit::{AmbientCommitGate, AmbientDeviceId};
+/// let mut gate = AmbientCommitGate::new(AmbientDeviceId::new("desk").unwrap());
+/// let (_pending, control) = gate.propose("fix the login test", None, Instant::now()).unwrap();
+/// let copy = control.clone();
+/// ```
+#[derive(Debug)]
+pub struct OnDeviceConfirmControl {
+    read_back_text: String,
+    nonce: ReadBackNonce,
+    device: AmbientDeviceId,
+}
+
+impl OnDeviceConfirmControl {
+    /// The read-back text to show beside the control, verbatim and in full:
+    /// the text a confirmation commits. Framing such as "New task draft:"
+    /// may surround it; nothing may replace or shorten it.
+    pub fn read_back_text(&self) -> &str {
+        &self.read_back_text
+    }
+
+    /// The device whose confirm surface must show the control: the one that
+    /// heard the wake.
+    pub fn device(&self) -> &AmbientDeviceId {
+        &self.device
+    }
+
+    /// The user confirmed the read-back on this device.
+    ///
+    /// Call it only in the handler of the user's own action on the device's
+    /// confirm surface: a click or tap on the Confirm control shown with the
+    /// read-back text, the tray menu's Confirm item, a hardware key. Never
+    /// call it for anything heard, timed or received from another device: the
+    /// gate cannot tell, and a confirmation made anywhere else confirms
+    /// without the user.
+    pub fn user_confirmed(self) -> AmbientConfirmation {
+        AmbientConfirmation::OnDevice(OnDeviceAction {
+            nonce: self.nonce,
+            device: self.device,
+        })
+    }
+}
+
+/// The user's action on the device's confirm surface, as
+/// [`OnDeviceConfirmControl::user_confirmed`] reports it.
+///
+/// It has no public constructor, so nothing else makes one:
+///
+/// ```compile_fail,E0451
+/// use std::time::Instant;
+/// use ah_voice::ambient_commit::{AmbientCommitGate, AmbientDeviceId, OnDeviceAction};
+/// let desk = AmbientDeviceId::new("desk").unwrap();
+/// let mut gate = AmbientCommitGate::new(desk.clone());
+/// let (pending, _control) = gate.propose("fix the login test", None, Instant::now()).unwrap();
+/// let forged = OnDeviceAction { nonce: pending.nonce().clone(), device: desk };
+/// ```
+#[derive(Debug, Clone)]
+pub struct OnDeviceAction {
+    nonce: ReadBackNonce,
+    device: AmbientDeviceId,
+}
+
 /// An answer to a pending read-back, as the confirm surface or the listener
 /// reports it to [`AmbientCommitGate::confirm`].
 #[derive(Debug, Clone)]
 pub enum AmbientConfirmation {
-    /// A deliberate UI or physical action on the device that presented the
-    /// read-back: the Confirm control shown beside the read-back text, a tray
-    /// menu item, a hardware key. Nothing heard is one.
-    ///
-    /// Build one only in the handler of that action. The gate cannot see
-    /// where a confirmation came from: one built anywhere else confirms
-    /// without the user.
-    OnDevice {
-        /// The nonce of the read-back that the control was shown with.
-        nonce: ReadBackNonce,
-        /// The device the action was taken on.
-        device: AmbientDeviceId,
-    },
+    /// The user's action on the confirm surface of the device that presented
+    /// the read-back. Only [`OnDeviceConfirmControl::user_confirmed`] makes
+    /// one. Nothing heard is one.
+    OnDevice(OnDeviceAction),
     /// A spoken answer to the read-back, as the always-on listener heard it.
     ///
-    /// Build one only from speech the listener captured while this read-back
-    /// was pending, and only for a read-back that was spoken and whose
-    /// playback was reported with [`PendingAmbientCommit::read_back_played`]:
-    /// an OK that started before that is refused and closes the read-back.
+    /// Build one only from speech the device's microphone captured while a
+    /// read-back was pending, tagged with that read-back's nonce. It counts
+    /// only for a read-back that accepts a spoken OK
+    /// ([`PendingAmbientCommit::accepts_spoken_ok`]) and that was spoken in
+    /// full, its playback reported with
+    /// [`PendingAmbientCommit::read_back_played`]. Where a read-back is only
+    /// shown and not spoken (`spoken = "auto"` of `specs/Voice-Read-Back.md`
+    /// with a screen present), report no playback, and route no spoken
+    /// answer to it: only a tap confirms it.
     SpokenOk {
         /// The nonce of the read-back that was pending when the answer was
         /// heard.
@@ -210,11 +336,10 @@ pub enum AmbientConfirmation {
         transcript: String,
         /// When the answer's speech started, on the gate's clock.
         speech_started_at: Instant,
-        /// The operator's last keyboard or pointer input on this device, as
-        /// the presence tracker reports it (`specs/Notification-Routing.md`
-        /// § Whereabouts). `None` when the OS session is locked, when the
-        /// tracker shows the operator at the screen on another device, or
-        /// when no tracker is available.
+        /// The operator's last keyboard or pointer input on this device when
+        /// the answer was heard, as the presence tracker reports it. `None`
+        /// when the OS session is locked, when the tracker shows the operator
+        /// at the screen on another device, or when no tracker is available.
         operator_last_input_at: Option<Instant>,
     },
 }
@@ -222,13 +347,15 @@ pub enum AmbientConfirmation {
 impl AmbientConfirmation {
     fn nonce(&self) -> &ReadBackNonce {
         match self {
-            Self::OnDevice { nonce, .. } | Self::SpokenOk { nonce, .. } => nonce,
+            Self::OnDevice(action) => &action.nonce,
+            Self::SpokenOk { nonce, .. } => nonce,
         }
     }
 
     fn device(&self) -> &AmbientDeviceId {
         match self {
-            Self::OnDevice { device, .. } | Self::SpokenOk { device, .. } => device,
+            Self::OnDevice(action) => &action.device,
+            Self::SpokenOk { device, .. } => device,
         }
     }
 }
@@ -274,47 +401,67 @@ pub enum ReadBackPlaybackError {
 
 /// Why [`AmbientCommitGate::confirm`] committed nothing.
 ///
-/// [`Expired`](Self::Expired) and [`PrecedesReadBack`](Self::PrecedesReadBack)
-/// also close the read-back; the other refusals leave it pending.
+/// [`Expired`](Self::Expired), [`Superseded`](Self::Superseded) and
+/// [`PrecedesReadBack`](Self::PrecedesReadBack) also close the read-back; the
+/// other refusals leave it pending.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum AmbientCommitRefusal {
-    /// The read-back already confirmed once, expired, or was closed by an OK
-    /// heard before it finished playing. It never confirms again.
+    /// The read-back already confirmed once, or was closed: it expired, a
+    /// newer read-back superseded it, or an OK was heard before it finished
+    /// playing. It never confirms again.
     #[error("the read-back is no longer pending; nothing was committed")]
     NoLongerPending,
     /// The read-back's window ([`AMBIENT_COMMIT_TTL`]) has passed. Closes the
     /// read-back.
     #[error("the read-back expired before it was confirmed")]
     Expired,
+    /// The gate has proposed a newer read-back since this one. Only the
+    /// newest read-back confirms, so one heard OK never commits two. Closes
+    /// the read-back.
+    #[error("a newer read-back superseded this one")]
+    Superseded,
     /// The confirmation carries another read-back's nonce: it was made for a
-    /// different read-back, or recorded with one.
+    /// different read-back.
     #[error("the confirmation is not for this read-back")]
     WrongNonce,
-    /// The confirmation came from a device other than the one that heard the
-    /// wake and presented the read-back.
+    /// The confirmation, the read-back and the gate do not all belong to the
+    /// device that heard the wake.
     #[error("the confirmation came from another device than the read-back's")]
     OtherDevice,
-    /// The spoken answer has words other than confirm words and polite
-    /// fillers ("OK, and add a test", "yeah"). It may be a correction or a
-    /// cancel; it is never an OK.
+    /// The operator was not present at the device when the wake was heard,
+    /// so the read-back is a proposal card that only a tap confirms
+    /// (`specs/Voice-Apps.md` § Authority levels and escalation).
+    #[error("only a tap on the device confirms this read-back")]
+    TapOnly,
+    /// The spoken answer is not an OK: it has words other than confirm words
+    /// and polite fillers ("OK, and add a test", "yeah"), or it is a question
+    /// ("OK?"). It may be a correction or a cancel; it is never an OK.
     #[error("the spoken answer is not an OK")]
     NotAnOk,
     /// The spoken OK started before the read-back finished playing, or no
-    /// read-back playback was reported. An OK already in the air before the
-    /// read-back ended is how a recording answers, so this closes the
-    /// read-back.
+    /// playback of the read-back was reported. An OK already in the air
+    /// before the read-back ended is how a recording answers, so this closes
+    /// the read-back.
     #[error("the OK was heard before the read-back finished playing")]
     PrecedesReadBack,
-    /// The OK's start time is later than `now`: the caller mixed clocks.
-    #[error("the OK's start time is later than the gate's clock")]
-    InconsistentClock,
-    /// The operator has not used this device within
-    /// [`AMBIENT_PRESENCE_WINDOW`]. A spoken OK never stands in for presence;
-    /// a confirmation on the device still can confirm.
+    /// The spoken OK started less than [`READ_BACK_TAIL_GUARD`] after the
+    /// read-back's playback ended, while the read-back may still have been
+    /// heard: it may be the device hearing itself. The read-back stays
+    /// pending; ask for the OK again.
+    #[error("the OK started while the end of the read-back could still be heard")]
+    TooSoonAfterReadBack,
+    /// The operator had not used this device within
+    /// [`AMBIENT_PRESENCE_WINDOW`] when the spoken OK was heard. A spoken OK
+    /// never stands in for presence; a tap on the device still confirms.
     #[error(
         "the operator is not present at the device, and a spoken OK never stands in for presence"
     )]
     OperatorNotPresent,
+    /// A time does not fit the gate's clock: `now` is before the proposal, or
+    /// the OK's start or the operator's last input is after `now`. The
+    /// caller mixed clocks.
+    #[error("a time in the confirmation does not fit the gate's clock")]
+    InconsistentClock,
 }
 
 /// The state of a pending item: open until it confirms once or closes.
@@ -326,7 +473,7 @@ enum PendingState {
 }
 
 /// A proposed ambient commit, waiting for its confirmation: the read-back
-/// text, its nonce and its expiry.
+/// text, its nonce, its expiry and how it may be answered.
 ///
 /// It is not `Clone`, so its single use cannot be sidestepped by confirming
 /// a copy:
@@ -334,8 +481,8 @@ enum PendingState {
 /// ```compile_fail,E0599
 /// # use std::time::Instant;
 /// # use ah_voice::ambient_commit::{AmbientCommitGate, AmbientDeviceId};
-/// let gate = AmbientCommitGate::new(AmbientDeviceId::new("desk").unwrap());
-/// let pending = gate.propose("fix the login test", Instant::now()).unwrap();
+/// let mut gate = AmbientCommitGate::new(AmbientDeviceId::new("desk").unwrap());
+/// let (pending, _control) = gate.propose("fix the login test", None, Instant::now()).unwrap();
 /// let copy = pending.clone();
 /// ```
 #[derive(Debug)]
@@ -345,20 +492,20 @@ pub struct PendingAmbientCommit {
     device: AmbientDeviceId,
     proposed_at: Instant,
     expires_at: Instant,
+    accepts_spoken_ok: bool,
     read_back_finished_at: Option<Instant>,
     state: PendingState,
 }
 
 impl PendingAmbientCommit {
-    /// The exact text to read back: shown verbatim and in full beside the
-    /// confirm control, and spoken for the spoken path. A confirmation
-    /// commits exactly this text. Framing such as "New task draft:" may
-    /// surround it; nothing may replace or shorten it.
+    /// The exact text to read back: the text a confirmation commits. It is
+    /// also [`OnDeviceConfirmControl::read_back_text`].
     pub fn read_back_text(&self) -> &str {
         &self.read_back_text
     }
 
-    /// The nonce a confirmation of this read-back must carry.
+    /// The nonce that the listener tags a spoken answer to this read-back
+    /// with, while it is pending.
     pub fn nonce(&self) -> &ReadBackNonce {
         &self.nonce
     }
@@ -379,20 +526,28 @@ impl PendingAmbientCommit {
         self.expires_at
     }
 
+    /// Whether a spoken OK may answer this read-back: the operator was
+    /// present at the device when the wake was heard. Otherwise the
+    /// read-back is a proposal card, and only a tap confirms it.
+    pub fn accepts_spoken_ok(&self) -> bool {
+        self.accepts_spoken_ok
+    }
+
     /// When the read-back finished playing, once reported.
     pub fn read_back_finished_at(&self) -> Option<Instant> {
         self.read_back_finished_at
     }
 
-    /// Whether a confirmation at `now` could still be accepted: the
-    /// read-back has neither confirmed nor closed, and has not expired.
+    /// Whether a confirmation at `now` could still be accepted, as far as
+    /// this item knows: it has neither confirmed nor closed, and has not
+    /// expired. A newer proposal on its gate supersedes it all the same.
     pub fn is_pending(&self, now: Instant) -> bool {
         self.state == PendingState::Open && now < self.expires_at
     }
 
     /// Record that the spoken read-back finished playing at `finished_at`, on
-    /// the gate's clock. A spoken OK counts only if its speech started at or
-    /// after this instant.
+    /// the gate's clock. A spoken OK counts only if its speech started at
+    /// least [`READ_BACK_TAIL_GUARD`] after this instant.
     ///
     /// Report the end of a complete playback only; an interrupted one has
     /// not finished. A read-back plays once: to play it again, propose the
@@ -435,13 +590,11 @@ impl PendingAmbientCommit {
 ///
 /// ```compile_fail,E0599
 /// # use std::time::Instant;
-/// # use ah_voice::ambient_commit::{AmbientCommitGate, AmbientConfirmation, AmbientDeviceId};
-/// let desk = AmbientDeviceId::new("desk").unwrap();
-/// let gate = AmbientCommitGate::new(desk.clone());
+/// # use ah_voice::ambient_commit::{AmbientCommitGate, AmbientDeviceId};
+/// let mut gate = AmbientCommitGate::new(AmbientDeviceId::new("desk").unwrap());
 /// let now = Instant::now();
-/// let mut pending = gate.propose("fix the login test", now).unwrap();
-/// let click = AmbientConfirmation::OnDevice { nonce: pending.nonce().clone(), device: desk };
-/// let confirmed = gate.confirm(&mut pending, &click, now).unwrap();
+/// let (mut pending, control) = gate.propose("fix the login test", None, now).unwrap();
+/// let confirmed = gate.confirm(&mut pending, &control.user_confirmed(), now).unwrap();
 /// let copy = confirmed.clone();
 /// ```
 #[derive(Debug)]
@@ -483,16 +636,25 @@ impl ConfirmedAmbientCommit {
 
 /// The commit gate for the ambient voice input of one device.
 ///
-/// See the [module documentation](crate::ambient_commit) for the flow.
-#[derive(Debug, Clone)]
+/// Keep one gate per device for as long as its listener runs: a read-back
+/// confirms only through the gate that proposed it, and only while it is
+/// that gate's newest. The gate is not `Clone` for that reason. See the
+/// [module documentation](crate::ambient_commit) for the flow.
+#[derive(Debug)]
 pub struct AmbientCommitGate {
     device: AmbientDeviceId,
+    /// The nonce of the newest read-back this gate proposed: the only one
+    /// that may still confirm.
+    newest: Option<ReadBackNonce>,
 }
 
 impl AmbientCommitGate {
     /// A gate for the ambient input heard by `device`.
     pub fn new(device: AmbientDeviceId) -> Self {
-        Self { device }
+        Self {
+            device,
+            newest: None,
+        }
     }
 
     /// The device whose ambient input this gate confirms.
@@ -501,30 +663,54 @@ impl AmbientCommitGate {
     }
 
     /// Propose `command_text`, the command an ambient utterance asked for
-    /// (after its leader phrase), at `now`.
+    /// (after its leader phrase), heard at `now`.
     ///
-    /// Returns the pending read-back: the exact text to read back, a fresh
-    /// nonce and an expiry. Commits nothing.
+    /// `operator_last_input_at` is the operator's last keyboard or pointer
+    /// input on this device when the wake was heard, as the presence tracker
+    /// reports it: `None` when the OS session is locked, when the tracker
+    /// shows the operator at the screen on another device, or when no
+    /// tracker is available. With an input within [`AMBIENT_PRESENCE_WINDOW`]
+    /// the read-back may be answered by a spoken OK as well as by a tap;
+    /// otherwise only by a tap. An input time later than `now` counts as
+    /// absence.
+    ///
+    /// Returns the pending read-back, for the listener, and its Confirm
+    /// control, for the device's confirm surface. The read-back supersedes
+    /// any earlier one of this gate. Commits nothing.
     pub fn propose(
-        &self,
+        &mut self,
         command_text: &str,
+        operator_last_input_at: Option<Instant>,
         now: Instant,
-    ) -> Result<PendingAmbientCommit, AmbientProposeError> {
+    ) -> Result<(PendingAmbientCommit, OnDeviceConfirmControl), AmbientProposeError> {
         if command_text.trim().is_empty() {
             return Err(AmbientProposeError::EmptyCommand);
         }
         let expires_at =
             now.checked_add(AMBIENT_COMMIT_TTL).ok_or(AmbientProposeError::ClockOverflow)?;
         let nonce = ReadBackNonce::generate().map_err(AmbientProposeError::Entropy)?;
-        Ok(PendingAmbientCommit {
+
+        // Presence at the wake decides how the read-back may be answered
+        // (Voice-Apps.md § The desktop's always-on Manager wake).
+        let accepts_spoken_ok = operator_at_device(operator_last_input_at, now);
+
+        self.newest = Some(nonce.clone());
+        let control = OnDeviceConfirmControl {
+            read_back_text: command_text.to_owned(),
+            nonce: nonce.clone(),
+            device: self.device.clone(),
+        };
+        let pending = PendingAmbientCommit {
             read_back_text: command_text.to_owned(),
             nonce,
             device: self.device.clone(),
             proposed_at: now,
             expires_at,
+            accepts_spoken_ok,
             read_back_finished_at: None,
             state: PendingState::Open,
-        })
+        };
+        Ok((pending, control))
     }
 
     /// Check `confirmation` against `pending` at `now`.
@@ -544,6 +730,11 @@ impl AmbientCommitGate {
             return Err(AmbientCommitRefusal::NoLongerPending);
         }
 
+        // Nothing confirms a read-back before it was proposed.
+        if now < pending.proposed_at {
+            return Err(AmbientCommitRefusal::InconsistentClock);
+        }
+
         // Expiry: nothing confirms a read-back once its window has passed,
         // and the window does not reopen.
         if now >= pending.expires_at {
@@ -551,53 +742,72 @@ impl AmbientCommitGate {
             return Err(AmbientCommitRefusal::Expired);
         }
 
+        // The device that heard the wake: this gate's.
+        if pending.device != self.device {
+            return Err(AmbientCommitRefusal::OtherDevice);
+        }
+
+        // Newest only: one heard OK never commits two read-backs.
+        if self.newest.as_ref() != Some(&pending.nonce) {
+            pending.state = PendingState::Closed;
+            return Err(AmbientCommitRefusal::Superseded);
+        }
+
         // Binding: the confirmation must carry this read-back's nonce. A
-        // confirmation for another read-back, or one recorded with an earlier
-        // read-back, carries another.
+        // confirmation made for another read-back carries another.
         if *confirmation.nonce() != pending.nonce {
             return Err(AmbientCommitRefusal::WrongNonce);
         }
 
-        // Same device: the one that heard the wake and presented the
-        // read-back, this gate's.
-        if pending.device != self.device || *confirmation.device() != pending.device {
+        // Same device: the confirmation too comes from the device that heard
+        // the wake.
+        if *confirmation.device() != pending.device {
             return Err(AmbientCommitRefusal::OtherDevice);
         }
 
         let confirmed_by = match confirmation {
-            AmbientConfirmation::OnDevice { .. } => AmbientConfirmationKind::OnDevice,
+            AmbientConfirmation::OnDevice(_) => AmbientConfirmationKind::OnDevice,
             AmbientConfirmation::SpokenOk {
                 transcript,
                 speech_started_at,
                 operator_last_input_at,
                 ..
             } => {
+                // A wake heard without the operator at the device became a
+                // proposal card: only a tap escalates it.
+                if !pending.accepts_spoken_ok {
+                    return Err(AmbientCommitRefusal::TapOnly);
+                }
+
                 // Only confirm words and polite fillers make an OK.
                 if !is_confirm_utterance(transcript) {
                     return Err(AmbientCommitRefusal::NotAnOk);
                 }
-                if *speech_started_at > now {
+
+                if *speech_started_at > now
+                    || operator_last_input_at.is_some_and(|input_at| input_at > now)
+                {
                     return Err(AmbientCommitRefusal::InconsistentClock);
                 }
 
                 // Ordering: the OK must start after the read-back finished
-                // playing. A recording's OK, and the device hearing its own
-                // read-back, start earlier.
-                let Some(read_back_finished_at) = pending.read_back_finished_at else {
+                // playing, and once its tail can no longer be heard. A
+                // recording's OK, and the device hearing its own read-back,
+                // start earlier.
+                let heard_after = pending
+                    .read_back_finished_at
+                    .and_then(|finished_at| speech_started_at.checked_duration_since(finished_at));
+                let Some(heard_after) = heard_after else {
                     pending.state = PendingState::Closed;
                     return Err(AmbientCommitRefusal::PrecedesReadBack);
                 };
-                if *speech_started_at < read_back_finished_at {
-                    pending.state = PendingState::Closed;
-                    return Err(AmbientCommitRefusal::PrecedesReadBack);
+                if heard_after < READ_BACK_TAIL_GUARD {
+                    return Err(AmbientCommitRefusal::TooSoonAfterReadBack);
                 }
 
-                // Presence: a spoken OK never stands in for the operator at
-                // the device.
-                let present = operator_last_input_at
-                    .and_then(|input_at| now.checked_duration_since(input_at))
-                    .is_some_and(|idle| idle <= AMBIENT_PRESENCE_WINDOW);
-                if !present {
+                // Presence when the OK was heard: a spoken OK never stands
+                // in for the operator at the device.
+                if !operator_at_device(*operator_last_input_at, now) {
                     return Err(AmbientCommitRefusal::OperatorNotPresent);
                 }
 
@@ -616,6 +826,15 @@ impl AmbientCommitGate {
     }
 }
 
+/// Whether the operator counts as present at the device at `now`: their last
+/// input on it is at most [`AMBIENT_PRESENCE_WINDOW`] old. No input, or an
+/// input time later than `now`, is not presence.
+fn operator_at_device(operator_last_input_at: Option<Instant>, now: Instant) -> bool {
+    operator_last_input_at
+        .and_then(|input_at| now.checked_duration_since(input_at))
+        .is_some_and(|idle| idle <= AMBIENT_PRESENCE_WINDOW)
+}
+
 /// Whether `transcript` is an OK: one or more confirm words
 /// ([`CONFIRM_WORDS`]) and nothing else but polite fillers ("please",
 /// "thanks", "thank you"), as `specs/Voice-Read-Back.md` § Answering a
@@ -624,8 +843,12 @@ impl AmbientCommitGate {
 /// Words compare case-insensitively with punctuation ignored, and "okay" is
 /// read as "ok", the spelling speech recognisers usually write. Anything else
 /// makes the utterance something other than an OK: "OK, and add a test" (an
-/// addition), "yeah" (not a confirm word), "thanks" (no confirm word).
+/// addition), "yeah" (not a confirm word), "thanks" (no confirm word). A
+/// question ("OK?") is doubt, and doubt never commits.
 pub fn is_confirm_utterance(transcript: &str) -> bool {
+    if transcript.chars().any(|ch| QUESTION_MARKS.contains(&ch)) {
+        return false;
+    }
     let words: Vec<String> = transcript
         .split(|ch: char| !(ch.is_alphanumeric() || ch == '\''))
         .filter(|word| !word.is_empty())
@@ -661,4 +884,55 @@ fn leading_phrase_len(words: &[String], phrases: &[&str]) -> Option<usize> {
             matches.then_some(phrase_words.len())
         })
         .max()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{File, create_dir_all};
+    use std::io::Write;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn test_log(test_name: &str) -> (std::path::PathBuf, File) {
+        let dir = std::env::temp_dir().join("agent-harbor-test-logs/ah-voice-ambient-commit");
+        create_dir_all(&dir).expect("create test log directory");
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time after epoch")
+            .as_nanos();
+        let path = dir.join(format!("{test_name}-{timestamp}.log"));
+        let mut file = File::create(&path).expect("create test log");
+        writeln!(file, "test={test_name}").expect("write test log header");
+        (path, file)
+    }
+
+    /// A nonce must be unguessable, not merely unique: a counter or a clock
+    /// would pass a uniqueness check. Two independent uniform nonces share a
+    /// byte position with probability 1/256 each, so eight shared positions
+    /// out of 32 (or eight zero bytes in one nonce) come up with probability
+    /// below 1e-12 per check.
+    #[test]
+    fn ambient_commit_nonces_differ_in_almost_every_byte() {
+        let (path, mut log) = test_log("ambient_commit_nonces_differ_in_almost_every_byte");
+        let nonces: Vec<ReadBackNonce> =
+            (0..16).map(|_| ReadBackNonce::generate().expect("entropy")).collect();
+        for (index, pair) in nonces.windows(2).enumerate() {
+            let shared = pair[0].0.iter().zip(pair[1].0.iter()).filter(|(a, b)| a == b).count();
+            writeln!(log, "pair {index}: {shared} shared byte positions").expect("write test log");
+            assert!(
+                shared < 8,
+                "consecutive nonces share {shared} of {READ_BACK_NONCE_BYTES} byte positions; log={}",
+                path.display()
+            );
+        }
+        for (index, nonce) in nonces.iter().enumerate() {
+            let zeros = nonce.0.iter().filter(|byte| **byte == 0).count();
+            writeln!(log, "nonce {index}: {zeros} zero bytes").expect("write test log");
+            assert!(
+                zeros < 8,
+                "nonce {index} has {zeros} zero bytes of {READ_BACK_NONCE_BYTES}; log={}",
+                path.display()
+            );
+        }
+    }
 }

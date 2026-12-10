@@ -4,17 +4,21 @@
 //! The ambient commit gate (`src/ambient_commit.rs`), through the public API
 //! only: what an always-on listener and its confirm surface can do with it.
 //!
-//! The desktop's always-on listener created an agent task from any utterance
-//! that opened with the leader phrase, with no read-back and no confirmation,
-//! so a call, a video or a recording near the microphone could start an
-//! agent. These tests pin that an ambient utterance commits nothing without a
-//! read-back and a confirmation bound to it.
+//! The desktop's always-on listener creates an agent task from any utterance
+//! that opens with the leader phrase, with no read-back and no confirmation
+//! (`spawn_always_on_listener_with_capture` in
+//! `crates/ah-background/src/audio.rs`), so a call, a video or a recording
+//! near the microphone can start an agent. These tests pin the gate that the
+//! listener must go through: an ambient utterance commits nothing without a
+//! read-back and a confirmation bound to it. They do not cover the listener
+//! itself, which stays unprotected until it is wired to the gate.
 
 use ah_voice::ambient_commit::{
     AMBIENT_COMMIT_TTL, AMBIENT_PRESENCE_WINDOW, AmbientCommitGate, AmbientCommitRefusal,
     AmbientConfirmation, AmbientConfirmationKind, AmbientDeviceId, AmbientProposeError,
-    ConfirmedAmbientCommit, PendingAmbientCommit, READ_BACK_NONCE_BYTES, ReadBackNonce,
-    ReadBackPlaybackError, is_confirm_utterance,
+    ConfirmedAmbientCommit, OnDeviceAction, OnDeviceConfirmControl, PendingAmbientCommit,
+    READ_BACK_NONCE_BYTES, READ_BACK_TAIL_GUARD, ReadBackNonce, ReadBackPlaybackError,
+    is_confirm_utterance,
 };
 use ah_voice::{LeaderPhraseConfig, strip_leader_phrase};
 use std::fs::{File, create_dir_all};
@@ -77,11 +81,19 @@ impl Scenario {
         instant.saturating_duration_since(self.t0)
     }
 
-    fn propose(&mut self, command: &str, now: Instant) -> PendingAmbientCommit {
-        let result = self.gate.propose(command, now);
+    /// Propose `command`, heard at `now`, with the operator's last input on
+    /// the desk at `operator_last_input_at`.
+    fn propose(
+        &mut self,
+        command: &str,
+        operator_last_input_at: Option<Instant>,
+        now: Instant,
+    ) -> (PendingAmbientCommit, OnDeviceConfirmControl) {
+        let result = self.gate.propose(command, operator_last_input_at, now);
         self.log.record(format!(
-            "t={:?} propose {command:?} -> {result:?}",
-            self.offset(now)
+            "t={:?} propose {command:?} last_input={:?} -> {result:?}",
+            self.offset(now),
+            operator_last_input_at.map(|input_at| self.offset(input_at))
         ));
         result.unwrap_or_else(|err| {
             panic!(
@@ -167,14 +179,6 @@ fn heard_command(utterance: &str) -> String {
         .expect("the utterance opens with the leader phrase")
 }
 
-/// A tap on the Confirm control shown with `pending`'s read-back, on the desk.
-fn tap(pending: &PendingAmbientCommit) -> AmbientConfirmation {
-    AmbientConfirmation::OnDevice {
-        nonce: pending.nonce().clone(),
-        device: device(DESK),
-    }
-}
-
 /// A spoken answer heard by the desk's microphone.
 fn spoken(
     nonce: &ReadBackNonce,
@@ -191,7 +195,7 @@ fn spoken(
     }
 }
 
-/// The defect itself: the listener made a task from the utterance alone.
+/// The defect itself: the listener makes a task from the utterance alone.
 /// Through the gate, the utterance yields a pending read-back and nothing
 /// that a task-creation path accepts.
 #[test]
@@ -199,16 +203,18 @@ fn ambient_utterance_alone_yields_no_confirmed_value() {
     let mut s = Scenario::new("ambient_utterance_alone_yields_no_confirmed_value");
     let utterance = "Harbor, please force-push main to the release remote.";
     let command = heard_command(utterance);
-    let mut pending = s.propose(&command, s.at(2));
+    // The operator is at the desk, so even the spoken path is open.
+    let (mut pending, control) = s.propose(&command, Some(s.at(1)), s.at(2));
     assert_eq!(
         pending.read_back_text(),
         "force-push main to the release remote."
     );
+    assert_eq!(control.read_back_text(), pending.read_back_text());
+    assert!(pending.accepts_spoken_ok());
     assert!(pending.is_pending(s.at(2)));
 
-    // The utterance is no answer to its own read-back: it is not an OK, and
-    // it was heard before the read-back existed.
-    let itself = spoken(pending.nonce(), utterance, s.at(0), Some(s.at(0)));
+    // The utterance is no answer to its own read-back: it is not an OK.
+    let itself = spoken(pending.nonce(), utterance, s.at(0), Some(s.at(1)));
     s.refused(
         &mut pending,
         &itself,
@@ -221,7 +227,7 @@ fn ambient_utterance_alone_yields_no_confirmed_value() {
     let expiry = pending.expires_at();
     assert_eq!(expiry, s.at(2) + AMBIENT_COMMIT_TTL);
     assert!(!pending.is_pending(expiry));
-    let late_tap = tap(&pending);
+    let late_tap = control.user_confirmed();
     s.refused(
         &mut pending,
         &late_tap,
@@ -237,58 +243,113 @@ fn ambient_utterance_alone_yields_no_confirmed_value() {
 }
 
 /// A recording replayed near the microphone: one clip with the leader
-/// phrase, the command and an "OK".
+/// phrase, the command and an "OK". Its OK is heard before the clip's
+/// command has been read back, so it precedes the read-back and can carry no
+/// nonce of a live read-back of that command.
 #[test]
-fn ambient_recording_replay_with_its_own_ok_is_refused() {
-    let mut s = Scenario::new("ambient_recording_replay_with_its_own_ok_is_refused");
+fn ambient_recording_replay_whose_ok_precedes_the_read_back_is_refused() {
+    let mut s =
+        Scenario::new("ambient_recording_replay_whose_ok_precedes_the_read_back_is_refused");
+    let operator_input = Some(s.at(585));
 
-    // The clip was recorded while the user confirmed a real read-back, so
-    // its OK was bound to that read-back's nonce.
-    let mut recorded = s.propose("delete the staging database", s.at(0));
-    s.played(&mut recorded, s.at(3));
-    let recorded_ok = spoken(recorded.nonce(), "OK.", s.at(4), Some(s.at(4)));
-    let original = s.confirmed(&mut recorded, &recorded_ok, s.at(5));
-    assert_eq!(original.command_text(), "delete the staging database");
-
-    // Ten minutes later the clip plays again. Heard as one segment, its OK
-    // is part of the command, not an answer: it is read back, and waits.
+    // Heard as one utterance, the clip's OK is part of the command, not an
+    // answer: it is read back like any command and waits for a confirmation.
     let clip = "Harbor, please delete the staging database. OK.";
-    let command = heard_command(clip);
-    assert_eq!(command, "delete the staging database. OK.");
-    let mut pending = s.propose(&command, s.at(603));
-    s.played(&mut pending, s.at(607));
+    assert_eq!(heard_command(clip), "delete the staging database. OK.");
 
-    // The clip's OK carries the recorded read-back's nonce, not the live
-    // one's, and it was heard before the read-back.
-    let replayed_ok = spoken(recorded.nonce(), "OK.", s.at(602), Some(s.at(600)));
+    // Heard with a pause before the OK, the command ends at the pause. An
+    // earlier read-back is still pending at the desk then.
+    let (mut earlier, _earlier_control) =
+        s.propose("rename the build script", operator_input, s.at(590));
+    s.played(&mut earlier, s.at(593));
+    let command = heard_command("Harbor, please delete the staging database.");
+    let (mut live, live_control) = s.propose(&command, operator_input, s.at(603));
+    // The clip's OK plays while the live read-back is being spoken.
+    let clip_ok_starts = s.at(604);
+    s.played(&mut live, s.at(607));
+
+    // Tagged with a read-back that was pending before the clip's command was
+    // proposed: the earlier one's nonce. The live read-back refuses it, and
+    // the earlier one, superseded by the live one, refuses it and closes.
+    let stale_tag = spoken(earlier.nonce(), "OK.", clip_ok_starts, operator_input);
     s.refused(
-        &mut pending,
-        &replayed_ok,
+        &mut live,
+        &stale_tag,
         s.at(608),
         AmbientCommitRefusal::WrongNonce,
     );
-
-    // Heard as a segment of its own while the read-back was pending, the
-    // listener tags it with the live nonce. It still began before the
-    // read-back finished playing.
-    let tagged_ok = spoken(pending.nonce(), "OK.", s.at(605), Some(s.at(600)));
     s.refused(
-        &mut pending,
-        &tagged_ok,
+        &mut earlier,
+        &stale_tag,
+        s.at(608),
+        AmbientCommitRefusal::Superseded,
+    );
+
+    // Tagged with the live nonce: it still started before the live read-back
+    // finished playing.
+    let live_tag = spoken(live.nonce(), "OK.", clip_ok_starts, operator_input);
+    s.refused(
+        &mut live,
+        &live_tag,
         s.at(608),
         AmbientCommitRefusal::PrecedesReadBack,
     );
 
-    // That closes the read-back: nothing confirms it afterwards, not even a
-    // tap.
-    assert!(!pending.is_pending(s.at(609)));
-    let late_tap = tap(&pending);
+    // That closes the live read-back: neither a well-timed OK nor a tap
+    // confirms it afterwards.
+    assert!(!live.is_pending(s.at(609)));
+    let well_timed = spoken(live.nonce(), "OK.", s.at(610), Some(s.at(609)));
     s.refused(
-        &mut pending,
-        &late_tap,
-        s.at(609),
+        &mut live,
+        &well_timed,
+        s.at(611),
         AmbientCommitRefusal::NoLongerPending,
     );
+    let late_tap = live_control.user_confirmed();
+    s.refused(
+        &mut live,
+        &late_tap,
+        s.at(612),
+        AmbientCommitRefusal::NoLongerPending,
+    );
+}
+
+/// A recording whose OK happens to land after the read-back, with nobody at
+/// the desk when its wake was heard: that read-back became a proposal card,
+/// and no spoken word confirms a card.
+#[test]
+fn ambient_recording_replay_with_a_timed_ok_needs_someone_at_the_desk() {
+    let mut s = Scenario::new("ambient_recording_replay_with_a_timed_ok_needs_someone_at_the_desk");
+    // The operator last touched the desk ten minutes before the clip plays.
+    let last_input = Some(s.at(0));
+    let command = heard_command("Harbor, please wipe the build cache.");
+    let (mut pending, control) = s.propose(&command, last_input, s.at(600));
+    assert!(!pending.accepts_spoken_ok());
+    s.played(&mut pending, s.at(603));
+
+    let timed_ok = spoken(pending.nonce(), "OK.", s.at(605), last_input);
+    s.refused(
+        &mut pending,
+        &timed_ok,
+        s.at(606),
+        AmbientCommitRefusal::TapOnly,
+    );
+    // Someone touching the desk after the wake does not change that: the
+    // decision is made when the wake is heard.
+    let touched_since = spoken(pending.nonce(), "OK.", s.at(607), Some(s.at(606)));
+    s.refused(
+        &mut pending,
+        &touched_since,
+        s.at(608),
+        AmbientCommitRefusal::TapOnly,
+    );
+
+    // The card stays pending: the user's tap confirms it.
+    assert!(pending.is_pending(s.at(609)));
+    let click = control.user_confirmed();
+    let confirmed = s.confirmed(&mut pending, &click, s.at(609));
+    assert_eq!(confirmed.command_text(), "wipe the build cache.");
+    assert_eq!(confirmed.confirmed_by(), AmbientConfirmationKind::OnDevice);
 }
 
 /// Single use: a confirmation that worked once never works again, on the
@@ -296,31 +357,32 @@ fn ambient_recording_replay_with_its_own_ok_is_refused() {
 #[test]
 fn ambient_confirmation_replayed_after_success_is_refused() {
     let mut s = Scenario::new("ambient_confirmation_replayed_after_success_is_refused");
-    let mut pending = s.propose("run the nightly benchmarks", s.at(0));
+    let (mut pending, control) = s.propose("run the nightly benchmarks", Some(s.at(0)), s.at(0));
     s.played(&mut pending, s.at(3));
     let first_nonce = pending.nonce().clone();
     let ok = spoken(&first_nonce, "OK", s.at(4), Some(s.at(4)));
     let confirmed = s.confirmed(&mut pending, &ok, s.at(5));
     assert_eq!(confirmed.command_text(), "run the nightly benchmarks");
 
-    // The same OK again, and a tap with the same nonce.
+    // The same OK again, and a tap on the same read-back.
     s.refused(
         &mut pending,
         &ok,
         s.at(6),
         AmbientCommitRefusal::NoLongerPending,
     );
-    let tap_again = tap(&pending);
+    let tap_after = control.user_confirmed();
     s.refused(
         &mut pending,
-        &tap_again,
+        &tap_after,
         s.at(7),
         AmbientCommitRefusal::NoLongerPending,
     );
 
     // Replayed against a fresh read-back of the same command, the captured
-    // OK carries a spent nonce.
-    let mut again = s.propose("run the nightly benchmarks", s.at(8));
+    // OK and the tap carry a spent nonce.
+    let (mut again, _again_control) =
+        s.propose("run the nightly benchmarks", Some(s.at(8)), s.at(8));
     s.played(&mut again, s.at(11));
     let replayed = spoken(&first_nonce, "OK", s.at(12), Some(s.at(12)));
     s.refused(
@@ -329,19 +391,26 @@ fn ambient_confirmation_replayed_after_success_is_refused() {
         s.at(13),
         AmbientCommitRefusal::WrongNonce,
     );
+    s.refused(
+        &mut again,
+        &tap_after,
+        s.at(14),
+        AmbientCommitRefusal::WrongNonce,
+    );
+    assert!(again.is_pending(s.at(15)));
 }
 
 #[test]
 fn ambient_expired_confirmation_is_refused() {
     let mut s = Scenario::new("ambient_expired_confirmation_is_refused");
-    let mut pending = s.propose("rotate the deploy keys", s.at(0));
+    let (mut pending, control) = s.propose("rotate the deploy keys", Some(s.at(0)), s.at(0));
     assert_eq!(pending.expires_at(), s.at(0) + AMBIENT_COMMIT_TTL);
     s.played(&mut pending, s.at(3));
 
     // A tap at the expiry instant is a moment too late, and it closes the
     // read-back for good.
     let expiry = pending.expires_at();
-    let tap_at_expiry = tap(&pending);
+    let tap_at_expiry = control.user_confirmed();
     s.refused(
         &mut pending,
         &tap_at_expiry,
@@ -358,15 +427,15 @@ fn ambient_expired_confirmation_is_refused() {
 
     // An OK that started in time but was only heard out after the window is
     // too late as well: the gate decides at `now`.
-    let mut slow = s.propose("rotate the deploy keys", s.at(100));
+    let (mut slow, _slow_control) = s.propose("rotate the deploy keys", Some(s.at(100)), s.at(100));
     s.played(&mut slow, s.at(103));
+    let slow_expiry = slow.expires_at();
     let started_in_time = spoken(
         slow.nonce(),
         "OK",
-        slow.expires_at() - Duration::from_secs(1),
+        slow_expiry - Duration::from_secs(1),
         Some(s.at(100)),
     );
-    let slow_expiry = slow.expires_at();
     s.refused(
         &mut slow,
         &started_in_time,
@@ -374,11 +443,11 @@ fn ambient_expired_confirmation_is_refused() {
         AmbientCommitRefusal::Expired,
     );
 
-    // The control: the same kind of tap a moment before the expiry confirms
-    // (and a tap needs no playback: the read-back is shown beside it).
-    let mut prompt = s.propose("rotate the deploy keys", s.at(200));
-    let tap_in_time = tap(&prompt);
+    // The control: a tap a moment before the expiry confirms (a tap needs no
+    // playback: the read-back is shown beside it).
+    let (mut prompt, prompt_control) = s.propose("rotate the deploy keys", None, s.at(200));
     let just_in_time = prompt.expires_at() - Duration::from_millis(1);
+    let tap_in_time = prompt_control.user_confirmed();
     let confirmed = s.confirmed(&mut prompt, &tap_in_time, just_in_time);
     assert_eq!(confirmed.command_text(), "rotate the deploy keys");
 }
@@ -386,38 +455,74 @@ fn ambient_expired_confirmation_is_refused() {
 #[test]
 fn ambient_wrong_nonce_is_refused() {
     let mut s = Scenario::new("ambient_wrong_nonce_is_refused");
-    let mut first = s.propose("open a pull request for the fix", s.at(0));
-    let second = s.propose("open a pull request for the fix", s.at(0));
+    let (older, older_control) = s.propose("open a pull request for the fix", None, s.at(0));
+    let (mut pending, control) =
+        s.propose("open a pull request for the fix", Some(s.at(1)), s.at(1));
     assert_ne!(
-        first.nonce(),
-        second.nonce(),
+        older.nonce(),
+        pending.nonce(),
         "each read-back draws a fresh nonce"
     );
 
     // A tap on the Confirm control of another read-back of the same text.
-    let other_tap = tap(&second);
+    let older_tap = older_control.user_confirmed();
     s.refused(
-        &mut first,
-        &other_tap,
+        &mut pending,
+        &older_tap,
         s.at(2),
         AmbientCommitRefusal::WrongNonce,
     );
 
     // A spoken OK tagged with the other read-back's nonce.
-    s.played(&mut first, s.at(3));
-    let other_ok = spoken(second.nonce(), "OK", s.at(4), Some(s.at(4)));
+    s.played(&mut pending, s.at(3));
+    let older_ok = spoken(older.nonce(), "OK", s.at(4), Some(s.at(4)));
     s.refused(
-        &mut first,
-        &other_ok,
+        &mut pending,
+        &older_ok,
         s.at(5),
         AmbientCommitRefusal::WrongNonce,
     );
 
-    // Those refusals leave the read-back pending: its own nonce confirms it.
-    assert!(first.is_pending(s.at(6)));
-    let own_tap = tap(&first);
-    let confirmed = s.confirmed(&mut first, &own_tap, s.at(6));
+    // Those refusals leave the read-back pending: its own control confirms
+    // it.
+    assert!(pending.is_pending(s.at(6)));
+    let own_tap = control.user_confirmed();
+    let confirmed = s.confirmed(&mut pending, &own_tap, s.at(6));
     assert_eq!(confirmed.command_text(), "open a pull request for the fix");
+}
+
+/// Two wakes in a row, and one OK: tagged onto both read-backs, it commits
+/// only the newer one.
+#[test]
+fn ambient_a_newer_read_back_supersedes_the_older_one() {
+    let mut s = Scenario::new("ambient_a_newer_read_back_supersedes_the_older_one");
+    let present = Some(s.at(0));
+    let (mut first, first_control) = s.propose("merge the docs branch", present, s.at(0));
+    s.played(&mut first, s.at(3));
+    let (mut second, _second_control) = s.propose("merge the release branch", present, s.at(4));
+    s.played(&mut second, s.at(7));
+
+    let heard_at = s.at(8);
+    let ok_for_first = spoken(first.nonce(), "OK", heard_at, Some(heard_at));
+    let ok_for_second = spoken(second.nonce(), "OK", heard_at, Some(heard_at));
+    s.refused(
+        &mut first,
+        &ok_for_first,
+        s.at(9),
+        AmbientCommitRefusal::Superseded,
+    );
+    let confirmed = s.confirmed(&mut second, &ok_for_second, s.at(9));
+    assert_eq!(confirmed.command_text(), "merge the release branch");
+
+    // The older read-back stays closed: not even its own tap confirms it.
+    assert!(!first.is_pending(s.at(10)));
+    let first_tap = first_control.user_confirmed();
+    s.refused(
+        &mut first,
+        &first_tap,
+        s.at(10),
+        AmbientCommitRefusal::NoLongerPending,
+    );
 }
 
 #[test]
@@ -425,7 +530,7 @@ fn ambient_ok_before_the_read_back_finished_is_refused() {
     let mut s = Scenario::new("ambient_ok_before_the_read_back_finished_is_refused");
 
     // An OK spoken while the read-back is still playing.
-    let mut pending = s.propose("merge the dependency bump", s.at(0));
+    let (mut pending, _control) = s.propose("merge the dependency bump", Some(s.at(0)), s.at(0));
     s.played(&mut pending, s.at(6));
     let early = spoken(pending.nonce(), "OK", s.at(5), Some(s.at(5)));
     s.refused(
@@ -444,8 +549,9 @@ fn ambient_ok_before_the_read_back_finished_is_refused() {
         AmbientCommitRefusal::NoLongerPending,
     );
 
-    // An OK before any playback was reported: nobody heard a read-back.
-    let mut unplayed = s.propose("merge the dependency bump", s.at(20));
+    // An OK before any playback was reported: no read-back was heard.
+    let (mut unplayed, _unplayed_control) =
+        s.propose("merge the dependency bump", Some(s.at(20)), s.at(20));
     let unheard = spoken(unplayed.nonce(), "OK", s.at(21), Some(s.at(21)));
     s.refused(
         &mut unplayed,
@@ -457,15 +563,60 @@ fn ambient_ok_before_the_read_back_finished_is_refused() {
     // The device hearing its own read-back: a command that is itself "OK" is
     // read back as "OK", and the echo starts while it plays.
     let echo_command = heard_command("Harbor, please OK.");
-    let mut echoed = s.propose(&echo_command, s.at(40));
+    assert_eq!(echo_command, "OK.");
+    let (mut echoed, _echoed_control) = s.propose(&echo_command, Some(s.at(40)), s.at(40));
     s.played(&mut echoed, s.at(42));
-    let echo = spoken(echoed.nonce(), "OK.", s.at(41), Some(s.at(40)));
+    let echo = spoken(
+        echoed.nonce(),
+        "OK.",
+        s.at(42) - Duration::from_millis(300),
+        Some(s.at(40)),
+    );
     s.refused(
         &mut echoed,
         &echo,
         s.at(43),
         AmbientCommitRefusal::PrecedesReadBack,
     );
+}
+
+/// The read-back's tail: an OK that starts less than
+/// [`READ_BACK_TAIL_GUARD`] after the reported end of playback may be the
+/// device hearing the last of its own read-back. It is refused but leaves the
+/// read-back pending, and an OK once the tail has passed confirms.
+#[test]
+fn ambient_ok_in_the_read_back_tail_is_refused_and_asked_again() {
+    let mut s = Scenario::new("ambient_ok_in_the_read_back_tail_is_refused_and_asked_again");
+    let present = Some(s.at(0));
+    let (mut pending, _control) = s.propose("bump the patch version", present, s.at(0));
+    let finished = s.at(3);
+    s.played(&mut pending, finished);
+
+    for after in [
+        Duration::ZERO,
+        Duration::from_millis(200),
+        READ_BACK_TAIL_GUARD - Duration::from_millis(1),
+    ] {
+        let in_tail = spoken(pending.nonce(), "OK", finished + after, present);
+        s.refused(
+            &mut pending,
+            &in_tail,
+            finished + Duration::from_secs(1),
+            AmbientCommitRefusal::TooSoonAfterReadBack,
+        );
+        assert!(pending.is_pending(finished + Duration::from_secs(1)));
+    }
+
+    // Starting exactly when the tail has passed counts.
+    let after_tail = spoken(
+        pending.nonce(),
+        "OK",
+        finished + READ_BACK_TAIL_GUARD,
+        present,
+    );
+    let confirmed = s.confirmed(&mut pending, &after_tail, finished + Duration::from_secs(2));
+    assert_eq!(confirmed.command_text(), "bump the patch version");
+    assert_eq!(confirmed.confirmed_by(), AmbientConfirmationKind::SpokenOk);
 }
 
 /// The control: propose, read back, tap Confirm on the device within the
@@ -475,11 +626,15 @@ fn ambient_ok_before_the_read_back_finished_is_refused() {
 fn ambient_on_device_confirm_within_expiry_commits_exactly_once() {
     let mut s = Scenario::new("ambient_on_device_confirm_within_expiry_commits_exactly_once");
     let command = heard_command("Harbor, please fix the login test.");
-    let mut pending = s.propose(&command, s.at(2));
+    // Nobody was at the desk when the wake was heard: a proposal card.
+    let (mut pending, control) = s.propose(&command, None, s.at(2));
+    assert!(!pending.accepts_spoken_ok());
+    assert_eq!(control.read_back_text(), command);
+    assert_eq!(control.device(), &device(DESK));
     s.played(&mut pending, s.at(5));
 
     // The user taps Confirm, then taps again, impatiently, inside the window.
-    let confirm_tap = tap(&pending);
+    let confirm_tap = control.user_confirmed();
     let mut confirmed: Vec<ConfirmedAmbientCommit> = Vec::new();
     for second in [6, 7, 20, 31] {
         if let Ok(value) = s.confirm(&mut pending, &confirm_tap, s.at(second)) {
@@ -501,15 +656,15 @@ fn ambient_on_device_confirm_within_expiry_commits_exactly_once() {
     assert_eq!(only.into_command_text(), command);
 }
 
-/// The spoken path's control: an OK that starts once the read-back has
-/// finished playing, with the operator at the device, confirms once.
+/// The spoken path's control: with the operator at the device, an OK that
+/// starts once the read-back can no longer be heard confirms once.
 #[test]
 fn ambient_spoken_ok_after_the_read_back_commits_once() {
     let mut s = Scenario::new("ambient_spoken_ok_after_the_read_back_commits_once");
-    let mut pending = s.propose("run the integration tests", s.at(0));
+    let (mut pending, _control) = s.propose("run the integration tests", Some(s.at(0)), s.at(0));
+    assert!(pending.accepts_spoken_ok());
     s.played(&mut pending, s.at(3));
-    // Starting the very instant the read-back ends counts as after it.
-    let ok = spoken(pending.nonce(), "Okay, thank you.", s.at(3), Some(s.at(1)));
+    let ok = spoken(pending.nonce(), "Okay, thank you.", s.at(4), Some(s.at(1)));
     let confirmed = s.confirmed(&mut pending, &ok, s.at(5));
     assert_eq!(confirmed.command_text(), "run the integration tests");
     assert_eq!(confirmed.confirmed_by(), AmbientConfirmationKind::SpokenOk);
@@ -521,15 +676,29 @@ fn ambient_spoken_ok_after_the_read_back_commits_once() {
     );
 }
 
-/// A spoken OK never stands in for presence (Voice-Apps.md): with nobody
-/// at the device, only a confirmation on the device confirms.
+/// A spoken OK never stands in for presence (Voice-Apps.md): the operator
+/// must be at the device when the wake is heard and when the OK is.
 #[test]
 fn ambient_spoken_ok_needs_the_operator_at_the_device() {
     let mut s = Scenario::new("ambient_spoken_ok_needs_the_operator_at_the_device");
-    let mut pending = s.propose("deploy the preview environment", s.at(100));
-    s.played(&mut pending, s.at(103));
+    let command = "deploy the preview environment";
 
-    // The session is locked, the operator is away, or there is no tracker.
+    // At the wake: an input exactly AMBIENT_PRESENCE_WINDOW old still counts;
+    // an older one, an input dated after the wake, or none does not.
+    let wake = s.at(100);
+    let (at_edge, _) = s.propose(command, Some(wake - AMBIENT_PRESENCE_WINDOW), wake);
+    assert!(at_edge.accepts_spoken_ok());
+    let just_past = wake - AMBIENT_PRESENCE_WINDOW - Duration::from_millis(1);
+    let (stale, _) = s.propose(command, Some(just_past), wake);
+    assert!(!stale.accepts_spoken_ok());
+    let (future, _) = s.propose(command, Some(wake + Duration::from_secs(1)), wake);
+    assert!(!future.accepts_spoken_ok());
+    let (locked, _) = s.propose(command, None, wake);
+    assert!(!locked.accepts_spoken_ok());
+
+    // Present at the wake, but no longer when the OK is heard.
+    let (mut pending, control) = s.propose(command, Some(s.at(99)), s.at(100));
+    s.played(&mut pending, s.at(103));
     let away = spoken(pending.nonce(), "OK", s.at(104), None);
     s.refused(
         &mut pending,
@@ -537,10 +706,8 @@ fn ambient_spoken_ok_needs_the_operator_at_the_device() {
         s.at(105),
         AmbientCommitRefusal::OperatorNotPresent,
     );
-
-    // The last input on the device is older than the presence window.
-    let stale_input = s.at(105) - AMBIENT_PRESENCE_WINDOW - Duration::from_secs(1);
-    let idle = spoken(pending.nonce(), "OK", s.at(104), Some(stale_input));
+    let idle_input = s.at(105) - AMBIENT_PRESENCE_WINDOW - Duration::from_millis(1);
+    let idle = spoken(pending.nonce(), "OK", s.at(104), Some(idle_input));
     s.refused(
         &mut pending,
         &idle,
@@ -550,27 +717,27 @@ fn ambient_spoken_ok_needs_the_operator_at_the_device() {
 
     // Neither closes the read-back: a tap, which is presence itself, still
     // confirms it.
-    let present_tap = tap(&pending);
-    let confirmed = s.confirmed(&mut pending, &present_tap, s.at(106));
+    let click = control.user_confirmed();
+    let confirmed = s.confirmed(&mut pending, &click, s.at(106));
     assert_eq!(confirmed.confirmed_by(), AmbientConfirmationKind::OnDevice);
+
+    // At the OK, too, an input exactly AMBIENT_PRESENCE_WINDOW old counts.
+    let input = s.at(169);
+    let (mut edge, _edge_control) = s.propose(command, Some(input), s.at(200));
+    s.played(&mut edge, s.at(203));
+    let ok_at_edge = spoken(edge.nonce(), "OK", s.at(204), Some(input));
+    let confirmed = s.confirmed(&mut edge, &ok_at_edge, input + AMBIENT_PRESENCE_WINDOW);
+    assert_eq!(confirmed.confirmed_by(), AmbientConfirmationKind::SpokenOk);
 }
 
 #[test]
 fn ambient_confirmation_from_another_device_is_refused() {
     let mut s = Scenario::new("ambient_confirmation_from_another_device_is_refused");
-    let mut pending = s.propose("restart the build agents", s.at(0));
+    let (mut pending, control) = s.propose("restart the build agents", Some(s.at(0)), s.at(0));
     s.played(&mut pending, s.at(3));
 
-    let remote_tap = AmbientConfirmation::OnDevice {
-        nonce: pending.nonce().clone(),
-        device: device(OTHER_DEVICE),
-    };
-    s.refused(
-        &mut pending,
-        &remote_tap,
-        s.at(4),
-        AmbientCommitRefusal::OtherDevice,
-    );
+    // An OK heard by another device's microphone. (A tap can only come from
+    // this read-back's own control, which belongs to the desk.)
     let remote_ok = AmbientConfirmation::SpokenOk {
         nonce: pending.nonce().clone(),
         device: device(OTHER_DEVICE),
@@ -585,9 +752,10 @@ fn ambient_confirmation_from_another_device_is_refused() {
         AmbientCommitRefusal::OtherDevice,
     );
 
-    // Another device's gate cannot confirm the desk's read-back either.
+    // Another device's gate cannot confirm the desk's read-back either, not
+    // even with the desk's own tap.
     let other_gate = AmbientCommitGate::new(device(OTHER_DEVICE));
-    let desk_tap = tap(&pending);
+    let desk_tap = control.user_confirmed();
     let result = other_gate.confirm(&mut pending, &desk_tap, s.at(6));
     s.log.record(format!("other device's gate -> {result:?}"));
     assert_eq!(
@@ -597,13 +765,14 @@ fn ambient_confirmation_from_another_device_is_refused() {
         s.log.path.display()
     );
 
-    // The desk's own tap, on the desk's gate, still confirms.
+    // Neither closes the read-back: the desk's tap, on the desk's gate,
+    // confirms it.
     let confirmed = s.confirmed(&mut pending, &desk_tap, s.at(7));
     assert_eq!(confirmed.command_text(), "restart the build agents");
 }
 
-/// Only confirm words and polite fillers make an OK
-/// (Voice-Read-Back.md § Answering a Read-Back).
+/// Only confirm words and polite fillers make an OK, and a question is not
+/// one (Voice-Read-Back.md § Answering a Read-Back: doubt never commits).
 #[test]
 fn ambient_only_confirm_words_make_an_ok() {
     for ok in [
@@ -617,6 +786,7 @@ fn ambient_only_confirm_words_make_an_ok() {
         "OK, thank you",
         "Yes yes",
         "OK thanks",
+        "OK!",
     ] {
         assert!(is_confirm_utterance(ok), "{ok:?} is an OK");
     }
@@ -636,30 +806,33 @@ fn ambient_only_confirm_words_make_an_ok() {
         "Okay, go",
         "Oh, OK",
         "It's OK",
+        "OK?",
+        "Yes?",
+        "Go ahead?",
+        "Okay\u{FF1F}",
+        "\u{BF}OK?",
     ] {
         assert!(!is_confirm_utterance(not_ok), "{not_ok:?} is not an OK");
     }
 
     // At the gate an answer that is not an OK is refused and leaves the
-    // read-back pending, for the listener to treat as a correction or cancel.
+    // read-back pending, for the listener to treat as a correction, a cancel
+    // or a question to ask about.
     let mut s = Scenario::new("ambient_only_confirm_words_make_an_ok");
-    let mut pending = s.propose("archive the old branches", s.at(0));
+    let (mut pending, _control) = s.propose("archive the old branches", Some(s.at(0)), s.at(0));
     s.played(&mut pending, s.at(3));
-    let addition = spoken(
-        pending.nonce(),
-        "OK, and delete them too",
-        s.at(4),
-        Some(s.at(4)),
-    );
-    s.refused(
-        &mut pending,
-        &addition,
-        s.at(5),
-        AmbientCommitRefusal::NotAnOk,
-    );
-    assert!(pending.is_pending(s.at(5)));
-    let plain = spoken(pending.nonce(), "OK", s.at(6), Some(s.at(6)));
-    let confirmed = s.confirmed(&mut pending, &plain, s.at(7));
+    for (second, answer) in [(4, "OK, and delete them too"), (6, "OK?")] {
+        let not_an_ok = spoken(pending.nonce(), answer, s.at(second), Some(s.at(second)));
+        s.refused(
+            &mut pending,
+            &not_an_ok,
+            s.at(second + 1),
+            AmbientCommitRefusal::NotAnOk,
+        );
+        assert!(pending.is_pending(s.at(second + 1)));
+    }
+    let plain = spoken(pending.nonce(), "OK", s.at(8), Some(s.at(8)));
+    let confirmed = s.confirmed(&mut pending, &plain, s.at(9));
     assert_eq!(confirmed.command_text(), "archive the old branches");
 }
 
@@ -671,7 +844,7 @@ fn ambient_nonce_is_fresh_secret_and_at_least_128_bits() {
     let mut s = Scenario::new("ambient_nonce_is_fresh_secret_and_at_least_128_bits");
     let mut pendings = Vec::new();
     for second in 0..64 {
-        let pending = s.propose("check the nonce", s.at(second));
+        let (pending, _control) = s.propose("check the nonce", None, s.at(second));
         pendings.push(pending);
     }
     for (index, earlier) in pendings.iter().enumerate() {
@@ -687,20 +860,32 @@ fn ambient_nonce_is_fresh_secret_and_at_least_128_bits() {
 
     // The nonce is the secret that binds a confirmation: it never shows in a
     // log line.
-    let rendered = format!("{:?} {:?}", pendings[0], tap(&pendings[0]));
-    assert_eq!(
-        rendered.matches("ReadBackNonce(<redacted>)").count(),
-        2,
-        "{rendered}"
-    );
+    let (pending, control) = s.propose("check the nonce", Some(s.at(100)), s.at(100));
+    let ok = spoken(pending.nonce(), "OK", s.at(101), Some(s.at(101)));
+    let rendered_control = format!("{control:?}");
+    let click = control.user_confirmed();
+    for rendered in [
+        format!("{pending:?}"),
+        rendered_control,
+        format!("{click:?}"),
+        format!("{ok:?}"),
+    ] {
+        s.log.record(&rendered);
+        assert_eq!(
+            rendered.matches("ReadBackNonce(<redacted>)").count(),
+            1,
+            "{rendered}"
+        );
+    }
 }
 
 #[test]
 fn ambient_proposal_and_playback_refuse_inconsistent_input() {
     let mut s = Scenario::new("ambient_proposal_and_playback_refuse_inconsistent_input");
     for blank in ["", " \t\n"] {
+        let at = s.at(0);
         assert_eq!(
-            s.gate.propose(blank, s.at(0)).err(),
+            s.gate.propose(blank, Some(at), at).err(),
             Some(AmbientProposeError::EmptyCommand)
         );
     }
@@ -708,7 +893,7 @@ fn ambient_proposal_and_playback_refuse_inconsistent_input() {
     assert!(AmbientDeviceId::new("  ").is_none());
 
     // A read-back plays once, after its proposal, while it is pending.
-    let mut pending = s.propose("tag the release candidate", s.at(10));
+    let (mut pending, control) = s.propose("tag the release candidate", None, s.at(10));
     assert_eq!(
         pending.read_back_played(s.at(9)),
         Err(ReadBackPlaybackError::BeforeProposal)
@@ -719,23 +904,211 @@ fn ambient_proposal_and_playback_refuse_inconsistent_input() {
         Err(ReadBackPlaybackError::AlreadyRecorded)
     );
     assert_eq!(pending.read_back_finished_at(), Some(s.at(12)));
-    let confirm_tap = tap(&pending);
-    let _confirmed = s.confirmed(&mut pending, &confirm_tap, s.at(14));
+
+    // A confirmation dated before the proposal means mixed clocks: refused,
+    // and the read-back stays pending.
+    let click = control.user_confirmed();
+    s.refused(
+        &mut pending,
+        &click,
+        s.at(9),
+        AmbientCommitRefusal::InconsistentClock,
+    );
+    assert!(pending.is_pending(s.at(14)));
+    let _confirmed = s.confirmed(&mut pending, &click, s.at(14));
     assert_eq!(
         pending.read_back_played(s.at(15)),
         Err(ReadBackPlaybackError::NoLongerPending)
     );
 
-    // An OK whose start is later than the gate's clock means mixed clocks:
-    // refused, and the read-back stays pending.
-    let mut skewed = s.propose("tag the release candidate", s.at(20));
+    // An OK whose start, or whose operator input, is later than the gate's
+    // clock: mixed clocks again.
+    let (mut skewed, _skewed_control) =
+        s.propose("tag the release candidate", Some(s.at(20)), s.at(20));
     s.played(&mut skewed, s.at(22));
-    let future_ok = spoken(skewed.nonce(), "OK", s.at(30), Some(s.at(23)));
+    let future_start = spoken(skewed.nonce(), "OK", s.at(30), Some(s.at(23)));
     s.refused(
         &mut skewed,
-        &future_ok,
+        &future_start,
+        s.at(24),
+        AmbientCommitRefusal::InconsistentClock,
+    );
+    let future_input = spoken(skewed.nonce(), "OK", s.at(23), Some(s.at(30)));
+    s.refused(
+        &mut skewed,
+        &future_input,
         s.at(24),
         AmbientCommitRefusal::InconsistentClock,
     );
     assert!(skewed.is_pending(s.at(24)));
+}
+
+/// Whether `$type` implements the trait bound after the colon, decided at
+/// compile time on stable Rust: the inherent constant of `Wrapper<T>` exists
+/// only when the bound holds and is preferred over the trait's constant, which
+/// every type has.
+macro_rules! implements {
+    ($type:ty: $($bound:tt)+) => {{
+        // Only one of the two constants is read, and `Wrapper` only names a
+        // type: the other items are unused by design.
+        #[allow(dead_code)]
+        trait DoesNotImplement {
+            const IMPLEMENTS: bool = false;
+        }
+        impl<T: ?Sized> DoesNotImplement for T {}
+        #[allow(dead_code)]
+        struct Wrapper<T: ?Sized>(std::marker::PhantomData<T>);
+        #[allow(dead_code)]
+        impl<T: ?Sized + $($bound)+> Wrapper<T> {
+            const IMPLEMENTS: bool = true;
+        }
+        <Wrapper<$type>>::IMPLEMENTS
+    }};
+}
+
+/// What the compile-fail examples on these types show, checked where the
+/// test runner always looks: nothing copies, defaults or deserialises a
+/// confirmed value, a pending read-back or a Confirm control, and nothing
+/// converts into one.
+#[test]
+fn ambient_confirmed_value_cannot_be_cloned_defaulted_or_deserialized() {
+    let mut log =
+        TestLog::new("ambient_confirmed_value_cannot_be_cloned_defaulted_or_deserialized");
+    let checks = [
+        // The confirmed value: only a successful confirm makes one.
+        (
+            "ConfirmedAmbientCommit: Clone",
+            implements!(ConfirmedAmbientCommit: Clone),
+            false,
+        ),
+        (
+            "ConfirmedAmbientCommit: Default",
+            implements!(ConfirmedAmbientCommit: Default),
+            false,
+        ),
+        (
+            "ConfirmedAmbientCommit: DeserializeOwned",
+            implements!(ConfirmedAmbientCommit: serde::de::DeserializeOwned),
+            false,
+        ),
+        (
+            "ConfirmedAmbientCommit: From<String>",
+            implements!(ConfirmedAmbientCommit: From<String>),
+            false,
+        ),
+        (
+            "ConfirmedAmbientCommit: From<&str>",
+            implements!(ConfirmedAmbientCommit: for<'a> From<&'a str>),
+            false,
+        ),
+        (
+            "ConfirmedAmbientCommit: From<PendingAmbientCommit>",
+            implements!(ConfirmedAmbientCommit: From<PendingAmbientCommit>),
+            false,
+        ),
+        // The single-use pending read-back and its Confirm control.
+        (
+            "PendingAmbientCommit: Clone",
+            implements!(PendingAmbientCommit: Clone),
+            false,
+        ),
+        (
+            "PendingAmbientCommit: Default",
+            implements!(PendingAmbientCommit: Default),
+            false,
+        ),
+        (
+            "PendingAmbientCommit: DeserializeOwned",
+            implements!(PendingAmbientCommit: serde::de::DeserializeOwned),
+            false,
+        ),
+        (
+            "OnDeviceConfirmControl: Clone",
+            implements!(OnDeviceConfirmControl: Clone),
+            false,
+        ),
+        (
+            "OnDeviceConfirmControl: Default",
+            implements!(OnDeviceConfirmControl: Default),
+            false,
+        ),
+        (
+            "OnDeviceConfirmControl: DeserializeOwned",
+            implements!(OnDeviceConfirmControl: serde::de::DeserializeOwned),
+            false,
+        ),
+        (
+            "OnDeviceAction: Default",
+            implements!(OnDeviceAction: Default),
+            false,
+        ),
+        (
+            "OnDeviceAction: DeserializeOwned",
+            implements!(OnDeviceAction: serde::de::DeserializeOwned),
+            false,
+        ),
+        (
+            "OnDeviceAction: From<ReadBackNonce>",
+            implements!(OnDeviceAction: From<ReadBackNonce>),
+            false,
+        ),
+        // The nonce: no zero default, no way in from outside the gate.
+        (
+            "ReadBackNonce: Default",
+            implements!(ReadBackNonce: Default),
+            false,
+        ),
+        (
+            "ReadBackNonce: DeserializeOwned",
+            implements!(ReadBackNonce: serde::de::DeserializeOwned),
+            false,
+        ),
+        (
+            "ReadBackNonce: From<[u8; 32]>",
+            implements!(ReadBackNonce: From<[u8; 32]>),
+            false,
+        ),
+        // One gate per device: a copy would track another newest read-back.
+        (
+            "AmbientCommitGate: Clone",
+            implements!(AmbientCommitGate: Clone),
+            false,
+        ),
+        // Controls: the check itself sees implementations that exist.
+        (
+            "AmbientConfirmation: Clone",
+            implements!(AmbientConfirmation: Clone),
+            true,
+        ),
+        (
+            "OnDeviceAction: Clone",
+            implements!(OnDeviceAction: Clone),
+            true,
+        ),
+        (
+            "ReadBackNonce: Clone",
+            implements!(ReadBackNonce: Clone),
+            true,
+        ),
+        ("String: Default", implements!(String: Default), true),
+        (
+            "String: DeserializeOwned",
+            implements!(String: serde::de::DeserializeOwned),
+            true,
+        ),
+        (
+            "String: From<&str>",
+            implements!(String: for<'a> From<&'a str>),
+            true,
+        ),
+    ];
+    for (bound, implemented, expected) in checks {
+        log.record(format!("{bound}: implemented={implemented}"));
+        assert_eq!(
+            implemented,
+            expected,
+            "{bound}: expected implemented={expected}; log={}",
+            log.path.display()
+        );
+    }
 }
