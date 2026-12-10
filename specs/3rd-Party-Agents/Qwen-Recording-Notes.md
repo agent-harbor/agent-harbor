@@ -1,7 +1,7 @@
 ---
 title: Qwen Code — Remote-Session Integration
 status: Draft
-last_updated: 2026-07-09
+last_updated: 2026-12-10
 ---
 
 # Qwen Code
@@ -33,20 +33,44 @@ deltas** (`choices[].delta.tool_calls[].function.arguments` fragments keyed by
 
 ## Remote Sessions (SSH)
 
-**Status: GREEN on both the native-TUI path and the ACP path.**
+**Status: ACP green on Linux and gated off on macOS. Native TUI not verified since qwen-code 0.14.5 and gated off on every OS since 2026-11-08.**
+
+The status is what the real-agent cells of `crates/ah-cli/tests/remote_agent_matrix.rs`
+measure. A cell starts its agent only where `real_agent_launch_is_hermetic` lists that
+agent, launch shape and OS as shown hermetic; everywhere else it records a tracked skip
+that names the issue under [Known Limitations](#known-limitations). For Qwen the list
+holds the ACP launch on Linux only, as `only_launches_shown_hermetic_run_real_agents`
+asserts.
 
 - **Native TUI (proxy-driven allowlist):** like `gemini-cli`, `qwen-code` relaunches
   its Node runtime and forks local probe helpers at launch. The proxy extracts the
   declared shell command from the streaming tool-call deltas and inserts it into
   the server-owned allowlist before the response reaches the agent; the
   command-trace shim routes only that command to the remote command-exec daemon,
-  and the launch-internal execs run locally.
+  and the launch-internal execs run locally. The green that
+  `remote_agent_matrix_qwen_native_tui_lands_on_real_remote_fs` records in its doc
+  comment was measured with qwen-code 0.14.5.
 - **ACP (per-command allowlist):** Qwen runs as an ACP server and its declared
   terminal command is added to the allowlist so the shim routes it (milestone R2).
+  On Linux (`nixos-ci-bare-001`) `remote_agent_matrix_qwen_real_agent_over_ssh`
+  passed three runs out of three inside a network namespace with only loopback and
+  three out of three outside it (2026-11-25), and `e2e_qwen_question_round_trip`
+  passed three out of three inside the namespace (2026-11-27), with every DashScope
+  connect redirected to the capture.
 
 ## Known Limitations
 
-**None.** Qwen clears every layer on both paths — native (runtime, shim injection,
-provider MITM, command routing & allowlist, remote execution, recording) and ACP
-(session/auth, command routing, remote execution). It is the only agent green on
-both the native-TUI and ACP paths.
+Both are tracked in the open issue
+[remote_agent_matrix real-agent cells fail on macOS](../../issues/2026-11-03-remote-agent-matrix-real-agent-cells-fail-on-macos-each-for-a-missing-agent-credential-or-provider-setting.org),
+which records why the real-agent cells are gated and the evidence for each agent.
+
+- **macOS: neither path runs.** The ACP launch is listed as hermetic on Linux only.
+  On macOS (2026-11-08) the marker cell, under a sandbox profile that denied every
+  non-loopback connect, saw qwen's `node` connect to non-loopback `*:443` hosts, and
+  that run has not been repeated since the capture began redirecting every address
+  a routed host resolves to. No native-TUI launch is listed on any OS.
+- **Native TUI: not verified with the dev shell's qwen-code 0.23.4** (`qwen-default`
+  in `nix/agent-versions.nix`). A record of 2026-10-23, which the issue links, has
+  the cell exiting 1 intermittently in full `ah-cli` runs on Linux, and since
+  2026-11-08 it has been a tracked skip on every OS: no native-TUI launch has been
+  shown hermetic.

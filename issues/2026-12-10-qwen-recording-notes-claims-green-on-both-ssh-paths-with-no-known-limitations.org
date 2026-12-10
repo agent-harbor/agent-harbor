@@ -1,7 +1,7 @@
 #+TITLE: Qwen-Recording-Notes claims GREEN on both SSH paths and no known limitations, while the native-TUI cell never runs and a skip is recorded
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved -- Qwen-Recording-Notes.md states ACP green on Linux and gated off on macOS, the native TUI not verified since qwen-code 0.14.5 and gated off everywhere, and lists both gaps as known limitations linking the 2026-11-03 issue
   :recorded: 2026-12-10
   :observed_in: agent-harbor agents 0abed1535a29 (read, not run)
   :area: =specs/3rd-Party-Agents/Qwen-Recording-Notes.md= (§ Remote Sessions (SSH), § Known Limitations); =crates/ah-cli/tests/remote_agent_matrix.rs=; =specs/SSH-Remote-Sessions.md=
@@ -39,6 +39,34 @@
   - =grep -n -A18 'fn only_launches_shown_hermetic_run_real_agents' crates/ah-cli/tests/remote_agent_matrix.rs=
 
   Severity: medium (a status claim others rely on is wrong).
+
+* Fix
+
+  =Qwen-Recording-Notes.md= (=last_updated: 2026-12-10=) states each path's
+  status as the gate in =remote_agent_matrix.rs= has it at 6f500b672: ACP
+  green on Linux (the passes =real_agent_launch_is_hermetic='s doc comment
+  records) and gated off on macOS; the native TUI not verified since
+  qwen-code 0.14.5 and a tracked skip on every OS since 2026-11-08. Known
+  Limitations lists the macOS gap and the native TUI and links the open
+  2026-11-03 issue.
+
+  Two parts of Expected did not hold at 6f500b672 and are not written:
+
+  - The question-round-trip skip. =54dc03a4e0= (2026-11-27, "fix(ah-cli):
+    label qwen's matrix launch on its CLI version line") labels qwen with
+    its bare release, so the registry's =From("0.23.4")= entry admits its
+    =ask_user_question=; =e2e_qwen_question_round_trip= then passed three
+    runs out of three in the Linux sandbox with no tracked skip, and the
+    issue that tracked the skip was resolved and deleted. The 2026-11-25
+    skip is still described in =specs/SSH-Remote-Sessions.md= (SRS-AREQ1)
+    and at the end of the 2026-11-03 issue's qwen row.
+  - "Not re-measured since 0.14.5". The cell did run with 0.23.4, the dev
+    shell's pin since =9169ca4360= (2026-09-15), before the gate: the
+    2026-10-23 record, in this repository until =3ba0ab6189= moved it to
+    agent-harbor-pm, has it failing once in a full =just test-rust-package
+    ah-cli= run on Linux at =51ca10de5e= and passing alone right after. Its
+    only verified green is the 0.14.5 one, so the spec says "not verified
+    since qwen-code 0.14.5".
 
 * Related
 
