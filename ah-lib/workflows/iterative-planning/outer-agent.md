@@ -129,7 +129,7 @@ on the first one, and do not carry on as if it had not happened.
   phase, what failed, how many times you retried, and how you continued.
 - Never count a review round with a failed reviewer as a clean round. A
   reviewer that did not report has not agreed that the file is clean, so
-  such a round cannot stop the loop in `auto` mode and cannot confirm the
+  such a round cannot end the loop as a clean round and cannot confirm the
   file in Phase E, even when the surviving reviewer found nothing. In
   `auto` mode, if a reviewer keeps failing, stop under principle 6's last
   bullet (further iteration would not improve the artifact) and record in
@@ -254,8 +254,9 @@ A final review with a failed reviewer has not confirmed the file
 (principle 7), whatever the surviving reviewer reported: record that in
 the "Known issues" section, then continue as below.
 
-If the final review reports no findings from both reviewers, output the
-file and stop.
+If the final review reports no findings, output the file and stop. With a
+failed reviewer, that output carries the Known-issues note above; it is not
+a confirmed file.
 
 If the final review reports findings, apply them as one last fix batch but
 do NOT re-review — the loop must terminate. Append any remaining issues to
