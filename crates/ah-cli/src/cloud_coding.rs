@@ -4762,15 +4762,15 @@ pub fn run_cli_wrapper_in<T: for<'de> Deserialize<'de>>(
     let mut cmd_args = vec![script_path.to_string_lossy().to_string()];
     cmd_args.extend(args.iter().cloned());
 
-    // Execute npx tsx
-    // On Windows, bare "npx" resolves to a bash shim that Rust's
-    // Command (CreateProcessW) cannot execute directly. Use "npx.cmd" instead.
-    let npx = if cfg!(windows) { "npx.cmd" } else { "npx" };
-    let output = Command::new(npx)
-        .arg("tsx")
+    // Run the workspace's installed tsx (a pinned root devDependency, see
+    // IMPLEMENTATION_SUMMARY.md § External Dependencies), never `npx tsx`:
+    // with the dependencies missing, `npx` would download whatever tsx the
+    // registry serves at run time instead of the pinned one.
+    let tsx = installed_tsx(workspace_root)?;
+    let output = Command::new(&tsx)
         .args(&cmd_args)
         .reliable_output()
-        .context("Failed to execute npx tsx. Is Node.js installed?")?;
+        .with_context(|| format!("Failed to execute {}. Is Node.js installed?", tsx.display()))?;
 
     // Parse stdout as JSON
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -4813,6 +4813,26 @@ pub fn run_cli_wrapper_in<T: for<'de> Deserialize<'de>>(
     response
         .data
         .ok_or_else(|| anyhow!("CLI wrapper returned success=true but no data"))
+}
+
+/// The workspace's installed tsx executable, `node_modules/.bin/tsx`
+/// (`tsx.cmd` on Windows, where the extensionless `.bin` entry is a shell
+/// shim that `CreateProcessW` cannot start).
+///
+/// Errors with a hint to install the workspace's dependencies when it is
+/// missing, because the wrapper must not fall back to fetching tsx.
+fn installed_tsx(workspace_root: &std::path::Path) -> Result<std::path::PathBuf> {
+    let name = if cfg!(windows) { "tsx.cmd" } else { "tsx" };
+    let tsx = workspace_root.join("node_modules").join(".bin").join(name);
+    if !tsx.is_file() {
+        anyhow::bail!(
+            "tsx is not installed in this workspace ({} is missing). \
+             Run `yarn install` in {} to install the workspace's dependencies.",
+            tsx.display(),
+            workspace_root.display()
+        );
+    }
+    Ok(tsx)
 }
 
 /// Find the workspace root directory

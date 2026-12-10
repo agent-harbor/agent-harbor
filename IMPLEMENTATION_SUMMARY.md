@@ -53,7 +53,8 @@ All types match TypeScript interfaces for seamless JSON serialization:
 
 - `validate_agent_name()` - Validates agent name (jules-cloud, cursor-cloud)
 - `validate_repo_name()` - Validates repo format (owner/repo)
-- `execute_cli_wrapper()` - Executes TypeScript wrapper via npx tsx
+- `execute_cli_wrapper()` - Executes TypeScript wrapper with the workspace's installed tsx
+  (`node_modules/.bin/tsx`); fails with a `yarn install` hint when it is missing
 - `find_workspace_root()` - Locates workspace root directory
 
 **Location:** `/home/zahary/blocksense/agent-harbor/cloud-automation/crates/ah-cli/src/cloud_coding.rs`
@@ -152,7 +153,7 @@ cloud_coding.rs (validation, formatting)
     ↓
 execute_cli_wrapper() (invokes Node.js)
     ↓
-npx tsx cli-wrapper.ts (command routing)
+node_modules/.bin/tsx cli-wrapper.ts (command routing)
     ↓
 JulesCloudAdapter / CursorCloudAdapter (TypeScript)
     ↓
@@ -384,8 +385,8 @@ All required dependencies already present in `Cargo.toml`:
 
 - **Node.js** (v18+) - Required for TypeScript execution
 - **npx** - Node package runner (bundled with npm)
-- **tsx** - TypeScript executor (a root devDependency, pinned in `yarn.lock`;
-  `npx` resolves the installed copy)
+- **tsx** - TypeScript executor (a root devDependency, pinned in `yarn.lock`);
+  the CLI runs the installed `node_modules/.bin/tsx` and never fetches it
 
 ### Cloud Service Dependencies
 
