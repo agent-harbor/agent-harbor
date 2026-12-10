@@ -639,14 +639,15 @@ changed evidence recorded.
 
 ### Caller adapters
 
-| Caller                        | Owns outside the execution profile                                                                      |
-| ----------------------------- | ------------------------------------------------------------------------------------------------------- |
-| Manual task/workflow          | Explicit invocation input and user-selected per-run overrides.                                          |
-| Scheduled task                | Calendar, timezone, misfire and occurrence identity; includes practice-owned schedules.                 |
-| Delegated agent               | Template, owner, monthly cost budget and session concurrency.                                           |
-| Messaging/email/issue handler | Install, sender identity binding, attention rules, thread context, reply destination and session reuse. |
-| Webhook/event binding         | Connection, source authentication, filter/mapping, delivery identity and backlog.                       |
-| Persistent agent              | Feed, consumption checkpoint, ownership lease, aliases, fork mode and retirement.                       |
+| Caller                        | Owns outside the execution profile                                                                                               |
+| ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| Manual task/workflow          | Explicit invocation input and user-selected per-run overrides.                                                                   |
+| Scheduled task                | Calendar, timezone, misfire and occurrence identity; includes practice-owned schedules.                                          |
+| Delegated agent               | Template, owner, monthly cost budget and session concurrency.                                                                    |
+| Messaging/email/issue handler | Install, sender identity binding, attention rules, thread context, reply destination and session reuse.                          |
+| Webhook/event binding         | Connection, source authentication, filter/mapping, delivery identity and backlog.                                                |
+| Persistent agent              | Feed, consumption checkpoint, ownership lease, aliases, fork mode and retirement.                                                |
+| Voice app trigger             | Endpoints and room binding, trigger words, the verifier, the speaker gate and the authority level ([Voice Apps](Voice-Apps.md)). |
 
 The first four exist today and are adapted first (WA5), together with the session
 operations of [Graph Workflows](Graph-Workflows.md) GW1, which already admit
