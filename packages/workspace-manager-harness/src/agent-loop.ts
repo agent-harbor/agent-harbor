@@ -51,6 +51,14 @@ export interface ManagerAgentLoopConfig {
   maxTurns?: number | undefined;
   /** Hard timeout per code snippet (ms). */
   snippetTimeoutMs?: number | undefined;
+  /**
+   * When true, the harness global `m` carries the shared file APIs
+   * (`m.read()` with AGENTS.md enrichment, `m.write()`, `m.ls()`) and the
+   * system prompt declares them. Off by default: the manager works through
+   * sessions, status and memory files, and the host opts in to direct
+   * workspace access.
+   */
+  includeFileApis?: boolean | undefined;
 
   /**
    * Function to send a prompt to the cloud LLM and get a response.
@@ -164,6 +172,7 @@ export async function runManagerAgentLoop(
     task: config.task,
     workspaceRoot: config.workspaceRoot,
     extraContext: config.extraContext,
+    includeFileApis: config.includeFileApis,
   });
   messages.push({ role: 'system', content: systemPrompt });
 
@@ -210,6 +219,7 @@ export async function runManagerAgentLoop(
       writeMemoryFile: config.writeMemoryFile,
       onSay: config.onSay ?? defaultSay,
       onAsk: config.onAsk ?? defaultAsk,
+      includeFileApis: config.includeFileApis,
     });
 
     // 3. Execute the code with `m` as the global
