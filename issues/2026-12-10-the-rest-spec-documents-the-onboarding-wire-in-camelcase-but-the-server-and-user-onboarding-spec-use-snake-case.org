@@ -1,0 +1,61 @@
+#+TITLE: The REST spec documents the onboarding wire in camelCase, but the server and User-Onboarding.md use snake_case
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test; waits on an owner decision (which spelling is the contract)
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a (spec-vs-implementation audit, code reading; not run)
+  :area: =crates/ah-rest-server/src/handlers/onboard.rs= (=OnboardStatusResponse= and the request/response structs of =/api/onboard/*=)
+  :spec: =specs/REST-Service/API.md= § Onboarding Workflow; =specs/User-Onboarding.md= (the other side)
+  :kind: differs, contradicts
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p6
+  :END:
+
+* Expected
+
+  =specs/REST-Service/API.md@e6e2e741a=, § Onboarding Workflow (lines 9550-9721):
+  every request and response example is camelCase, e.g. line 9560
+  ="onboardingCompleted": false=, line 9568 ="cliSymlink": {=, line 9632
+  ={ "agent": "claude", "accountName": "user@example.com" }=, line 9671
+  ="profilePaths": [...]=, line 9699 ="onboardingCompletedAt": …=.
+
+  =specs/User-Onboarding.md:405@e6e2e741a= shows the same status response as
+  ="onboarding_completed": false=, so the two specs disagree.
+
+* Observed
+
+  The structs in =crates/ah-rest-server/src/handlers/onboard.rs:18-298@e6e2e741a=
+  carry no =rename_all=, so they serialize and deserialize snake_case
+  (=onboarding_completed=, =cli_symlink=, =account_name=, =profile_paths=, …).
+  Only the Fleet-Connect M6 blocks (=platformConnection=, =modes=) are
+  camelCase, and the comment at =:24-27= says the older keys stay snake_case
+  because "Renaming the older keys would break existing callers". The
+  Electron wizard reads and sends snake_case
+  (=electron-app/src/main/onboarding-wizard/wizard-api-client.ts=,
+  =profile_paths=).
+
+  A client written from API.md finds none of the status keys, and its
+  =import-credentials= / =migrate-cookies= bodies (=accountName=,
+  =profilePaths=) fail deserialization (axum =422=, missing field).
+
+* Reproduction / test idea
+
+  - Repository: agent-harbor; test home =crates/ah-rest-server/tests/= (the
+    onboarding handler tests with =MockServerDependencies=); any platform.
+  - =GET /api/onboard/status=: assert the body has =onboardingCompleted=
+    (API.md); today it has =onboarding_completed=.
+  - =POST /api/onboard/migrate-cookies {"profilePaths": [...]}=: expected
+    =200=; today =422=.
+
+* Questions for the owner
+
+  Correct API.md to snake_case (matching the shipped GUI and User-Onboarding.md),
+  or migrate the wire to camelCase with snake_case aliases?
+
+* Notes
+
+  De-dup: searched =issues/= at agents 5f2166e60 and =origin/audit/*= for
+  =onboarding_completed=, =profilePaths=, =profile_paths=, onboarding casing.
+  =issues/2026-11-07-onboarding-status-examples-show-an-executor-id-the-body-must-not-carry.org=
+  covers only the M6 blocks' =executorId=.

@@ -1,0 +1,71 @@
+#+TITLE: The Marketplace browse route reads any server directory a caller names, and never the configured registry or offered set
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a (spec-vs-implementation audit, code reading; not run)
+  :area: =crates/ah-rest-server/src/handlers/extensions.rs= (=browse_marketplace=), =crates/ah-extensions/src/market.rs= (=Registry::list_published=)
+  :spec: =specs/REST-Service/API.md= § Marketplace
+  :kind: differs
+  :severity: medium (security on multi-tenant servers)
+  :security: yes
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p6
+  :END:
+
+* Expected
+
+  =specs/REST-Service/API.md:10339-10341@e6e2e741a=, § Marketplace:
+  "=GET /api/v1/marketplace/extensions= → browse the offered Marketplace
+  catalog (signed registry + admin-managed offered set), each entry surfacing
+  its declared capabilities and credential scopes (the audit surface)."
+
+  And § Config Reload (=:10405-10407@e6e2e741a=): the reload "re-scans the
+  signed filesystem registry (=--marketplace <DIR>= /
+  =AH_EXTENSIONS_MARKETPLACE=) and re-reads the offered set" — the same
+  catalog browse is meant to show.
+
+* Observed
+
+  =browse_marketplace= (=crates/ah-rest-server/src/handlers/extensions.rs:180-215@e6e2e741a=):
+
+  - takes =?registry=<path>= from the caller and opens it as the registry
+    root (=Some(root) => std::path::PathBuf::from(root)=), with no role check
+    and no confinement;
+  - otherwise uses =<server cwd>/.ah/org/extensions=. It never reads the
+    directory the config reload scans (=marketplace_registry_dir=,
+    =crates/ah-rest-server/src/handlers/config_reload.rs:76-83@e6e2e741a=,
+    =AH_EXTRAS_MARKETPLACE=) and never filters by the offered set
+    (=MarketplaceCatalogState::offered_for=).
+
+  =Registry::list_published= (=crates/ah-extensions/src/market.rs:702-717@e6e2e741a=)
+  answers an empty list for a missing path and an error naming the path for
+  any other failure, which the handler returns as =400= with the error text.
+  An authenticated caller of any role, on any tenant, can therefore probe
+  which server paths exist and are readable, and read the manifests of any
+  registry-shaped directory on the host. Browse and reload can also show two
+  different catalogs.
+
+  The tests (=crates/ah-rest-server/tests/extensions_marketplace_browse.rs=)
+  drive only =?registry== against temporary directories.
+
+* Reproduction / test idea
+
+  - Repository: agent-harbor; test home
+    =crates/ah-rest-server/tests/extensions_marketplace_browse.rs=; Linux.
+  - Set =AH_EXTRAS_MARKETPLACE= to a registry that publishes Extension =X=,
+    start the server from another directory, and call
+    =GET /api/v1/marketplace/extensions= with no query: expected =X= listed;
+    today it is absent while =POST /api/v1/config/reload= lists it.
+  - As a non-admin member, call =?registry=/root= and =?registry=/nonexistent=:
+    expected the same refusal (or the parameter ignored) for both; today
+    =400= with a permission-denied message versus =200 []=.
+
+* Notes
+
+  De-dup: searched =issues/= at agents 5f2166e60 and =origin/audit/*= for
+  =browse_marketplace=, =marketplace/extensions=, =registry==. The only hit,
+  =issues/2026-11-28-drop-the-marketplace-extras-alias-once-the-website-calls-the-extensions-route.org=,
+  is about the route alias. The env-var name and the missing offered-set
+  writer are filed separately
+  (=issues/2026-12-10-config-reload-scans-ah-extras-marketplace-not-the-specified-ah-extensions-marketplace-and-nothing-writes-the-offered-set.org=).

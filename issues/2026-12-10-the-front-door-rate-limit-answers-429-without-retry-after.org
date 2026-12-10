@@ -1,0 +1,51 @@
+#+TITLE: The front-door rate limit answers =429= without =Retry-After=
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a (spec-vs-implementation audit, code reading; not run)
+  :area: =crates/ah-rest-server/src/middleware/rate_limit.rs= (=rate_limit_middleware=, =check_rate_limit_with=, =SlidingWindowLimiter::check=)
+  :spec: =specs/REST-Service/API.md= § Rate Limiting and Quotas
+  :kind: differs
+  :severity: low-medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p6
+  :END:
+
+* Expected
+
+  =specs/REST-Service/API.md:11196@e6e2e741a=, § Rate Limiting and Quotas:
+  "Configurable per tenant/project/user; =429= responses include =Retry-After=."
+
+  (Per-tenant/project/user configuration is listed as not done in
+  =milestones/REST-Service/REST-Service.status.md:672@e6e2e741a= and is not
+  part of this issue.)
+
+* Observed
+
+  =rate_limit_middleware= (=crates/ah-rest-server/src/middleware/rate_limit.rs:437-445@e6e2e741a=)
+  ends in =Err(StatusCode::TOO_MANY_REQUESTS)=: a bare status with no headers.
+  =check_rate_limit_with= (=:356=) returns a =bool= and drops the wait that
+  =SlidingWindowLimiter::check= computes for this purpose (doc at =:141=).
+  No test asserts the header, while
+  =milestones/REST-Service/REST-Service.status.md:318@e6e2e741a= ticks "Rate
+  limiting returns 429 with Retry-After header". Some other 429 sites do set
+  it (=handlers/watch.rs:60=, =session_import_rate_limit.rs:353=); the
+  front-door limiter, which every =/api/v1= route passes, does not.
+
+* Reproduction / test idea
+
+  - Repository: agent-harbor; test home the unit tests of
+    =crates/ah-rest-server/src/middleware/rate_limit.rs= (or
+    =crates/ah-rest-server/tests/=); any platform.
+  - Configure =requests_per_minute = 1=, send two requests from the same key
+    (with =X-Forwarded-For: 10.0.0.1= behind a loopback peer, see the related
+    issue). Expected: the second answers =429= with =Retry-After: <seconds>=
+    ≥ 1. Today: =429= with no =Retry-After=.
+
+* Notes
+
+  Related, different defect:
+  =issues/2026-10-16-the-front-door-rate-limit-trusts-a-client-supplied-x-forwarded-for.org=.
+  De-dup: searched =issues/= at agents 5f2166e60 and =origin/audit/*= for
+  =Retry-After= with =rate_limit=, =TOO_MANY_REQUESTS=; no record of this.

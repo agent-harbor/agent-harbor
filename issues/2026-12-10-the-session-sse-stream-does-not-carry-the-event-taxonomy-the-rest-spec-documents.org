@@ -1,0 +1,76 @@
+#+TITLE: The session SSE stream does not carry the event taxonomy the REST spec documents
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test; waits on an owner decision (rewrite the spec block, or project the wire to it)
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a (spec-vs-implementation audit, code reading; not run)
+  :area: =crates/ah-rest-api-contract/src/types.rs= (=SessionEvent=, =SessionWorkspaceEvent=, =SessionFleetFenceEvent=, =SessionFleetHostEvent=, unused =EventType=), =crates/ah-rest-server/src/handlers/sessions.rs= (=public_session_event_json=)
+  :spec: =specs/REST-Service/API.md= § Alignment with CLI.md (current), "SSE event taxonomy for sessions"
+  :kind: differs
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p6
+  :END:
+
+* Expected
+
+  =specs/REST-Service/API.md:11994-12008@e6e2e741a=, § Alignment with CLI.md
+  (current): "SSE event taxonomy for sessions:" followed by
+
+  #+begin_example
+  { "type": "workspace", "status": "provisioning|ready|error", "mountPath": "...", "workingCopyMode": "...", "provider": "...", "error": "...", "ts": "..." }
+  { "type": "moment",  "snapshotId": "snap-01H...", "note": "post-fence", "ts": "..." }
+  { "type": "delivery", "mode": "pr", "url": "https://github.com/.../pull/123", "ts": "..." }
+  { "type": "fenceStarted",  "snapshotId": "snap-01H...", "ts": "..." }
+  { "type": "fenceResult",   "snapshotId": "snap-01H...", "hosts": {...}, "ts": "..." }
+  { "type": "hostStarted",   "host": "...", "ts": "..." }
+  { "type": "hostLog",       "host": "...", "stream": "stdout", "message": "...", "ts": "..." }
+  { "type": "hostExited",    "host": "...", "code": 0, "ts": "..." }
+  { "type": "summary",       "passed": ["..."], "failed": ["..."], "ts": "..." }
+  #+end_example
+
+  (abridged; the block also lists =status= and =log=).
+
+* Observed
+
+  - The stream serializes =SessionEvent= (=crates/ah-rest-api-contract/src/types.rs:8835-8900@e6e2e741a=,
+    =#[serde(tag = "type", rename_all = "snake_case")]=). It has no =moment=,
+    =delivery= or =summary= variant; fleet progress is =FleetFence= /
+    =FleetHost=, sent as ="type": "fleet_fence"= / ="fleet_host"= with a
+    =kind= field (=SessionFleetFenceEvent=, =SessionFleetHostEvent=,
+    =types.rs:6668,6719@e6e2e741a=).
+  - =public_session_event_json= (=crates/ah-rest-server/src/handlers/sessions.rs:17606-17615@e6e2e741a=)
+    adds ="timestamp": <ms>=; no event carries =ts=.
+  - =SessionWorkspaceEvent= (=types.rs:5197-5215@e6e2e741a=) has no camelCase
+    rename, so its keys go out as =mount_path= and =working_copy_mode= (byte
+    vectors), not =mountPath= / =workingCopyMode=.
+  - A camelCase =EventType= enum with the spec's names exists
+    (=types.rs:1732@e6e2e741a=) but nothing produces events from it; no
+    ="fenceStarted"= string occurs in any crate's production code.
+
+  A client written from this block matches no fleet, moment, delivery or
+  summary event and finds no =ts=.
+
+* Reproduction / test idea
+
+  - Repository: agent-harbor; test home
+    =crates/ah-rest-server/tests/sse_event_filtering_tests.rs=; Linux.
+  - Add a =SessionEvent::FleetFence= (fence started) and a workspace-ready
+    event to a session, subscribe to =GET /api/v1/sessions/{id}/events=, and
+    assert the frames carry ="type": "fenceStarted"= and ="type": "workspace"=
+    with =mountPath= and =ts=. Today: ="type": "fleet_fence"=, =mount_path=,
+    =timestamp=.
+
+* Questions for the owner
+
+  Rewrite the block to the snake_case wire (=SessionEvent= names, =timestamp=
+  in ms), or build the public camelCase projection the unused =EventType=
+  suggests was intended? API.md lines 8760-8780 (leader event ingestion,
+  outside this audit's chunk) use the same camelCase names.
+
+* Notes
+
+  De-dup: searched =issues/= at agents 5f2166e60 and =origin/audit/*= for
+  =fenceStarted=, =fleet_fence=, =FleetFence=, "SSE event taxonomy".
+  =issues/2026-11-29-the-session-events-schema-closes-both-halves-of-every-event-so-no-event-validates.org=
+  is about the JSON schema's =additionalProperties=, a different defect.

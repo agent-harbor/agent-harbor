@@ -1,0 +1,70 @@
+#+TITLE: =GET /api/v1/extensions/{name}= returns no options schema, and =PUT /api/v1/extensions/{name}/options= does not exist
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a (spec-vs-implementation audit, code reading; not run)
+  :area: =crates/ah-rest-server/src/handlers/extensions.rs= (=get_extra=), =crates/ah-rest-api-contract/src/types.rs= (=ExtensionInfo=), =crates/ah-rest-server/src/server.rs= (Extension routes), =js-libs/rest-client/src/client.ts=
+  :spec: =specs/REST-Service/API.md= § Extensions
+  :kind: differs, missing
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p6
+  :END:
+
+* Expected
+
+  =specs/REST-Service/API.md@e6e2e741a=, § Extensions:
+
+  - lines 10047-10053: "=GET /api/v1/extensions/{name}= → the Extension's
+    full manifest projection: =title=, =readme=, =skills=, =mcpServers=,
+    =plugins=, =uiPlugins=, required =credentials= (with scopes), the
+    =[[options]]= schema, declared capabilities, =affectsSessions=,
+    =supersededBy=, and — when disabled — =remediation= / =remediationFile=.
+    This is the schema the settings/launch *options dialogs* render as the
+    product's first schema-driven form."
+  - lines 10059-10062: "=PUT /api/v1/extensions/{name}/options?scope=<…>= →
+    set the per-extension option values at a scope, writing the
+    =extensions.{name}.options.<key>= keys into the =extensions= fragment at
+    that scope."
+
+* Observed
+
+  - =get_extra= (=crates/ah-rest-server/src/handlers/extensions.rs:227@e6e2e741a=)
+    returns =ExtensionInfo= (=crates/ah-rest-api-contract/src/types.rs:12333-12373@e6e2e741a=):
+    =name=, =version=, =description=, =privileged=, =contentAddress=,
+    =skills=, =mcpServers=, =credentials=, =plugins=, =uiPlugins=,
+    =activeProxyPlugins=, =affectsSessions=. It has no =title=, =readme=,
+    =options= schema, capabilities, =supersededBy=, =remediation= or
+    =remediationFile=, so a dialog cannot render the options form from it.
+  - No =/extensions/:name/options= route is registered
+    (=crates/ah-rest-server/src/server.rs:1652-1715@e6e2e741a= registers
+    =/extensions/:name=, =/credential-status=, =/grants=, =/grants/revoke=
+    only), and =git log -S':name/options'= finds none ever. A =PUT= falls
+    through to =404=.
+  - The TypeScript client calls both (=js-libs/rest-client/src/client.ts:6628-6648@e6e2e741a=,
+    "Backed by =GET /api/v1/extensions/{name}/options=" / "=PUT …/options="),
+    which 404 against the server.
+  - =milestones/Extras.milestones.org= EX13 ("Options Model + Schema-Driven
+    Dialogs", =:2607@e6e2e741a=) is marked =completed=.
+
+  Option overrides can still be written through =PUT /api/v1/extensions/defaults=
+  (=extensions_defaults.rs=), which is a different route with a different body.
+
+* Reproduction / test idea
+
+  - Repository: agent-harbor; test home =crates/ah-rest-server/tests/=
+    (an Extension fixture with an =[[options]]= table); any platform.
+  - =GET /api/v1/extensions/<fixture>=: expect an =options= array with the
+    fixture's keys; today the field is absent.
+  - =PUT /api/v1/extensions/<fixture>/options?scope=team {"options": {"k": "v"}}=
+    as an admin: expect =200= and =extensions.<fixture>.options.k= in the team
+    fragment; today =404=.
+
+* Notes
+
+  The scope token (=tenant= in API.md, =org= in the code) is filed separately
+  (=issues/2026-12-10-the-extension-scope-token-is-tenant-in-the-rest-spec-and-the-listing-but-the-scope-parameter-accepts-only-org.org=).
+  De-dup: searched =issues/= at agents 5f2166e60 and =origin/audit/*= for
+  =extensions/{name}/options=, =name}/options=, =supersededBy=, =ExtensionInfo=;
+  nothing records this.

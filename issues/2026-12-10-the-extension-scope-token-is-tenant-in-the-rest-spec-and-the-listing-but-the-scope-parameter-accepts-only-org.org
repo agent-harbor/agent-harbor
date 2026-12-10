@@ -1,0 +1,57 @@
+#+TITLE: The Extension scope token is =tenant= in the REST spec and the listing, but the =scope= parameter accepts only =org=
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a (spec-vs-implementation audit, code reading; not run)
+  :area: =crates/ah-rest-api-contract/src/types.rs= (=ExtensionOptionsScope::parse=), =crates/ah-rest-server/src/handlers/extensions_defaults.rs= (scope parsing, =extension_listing=)
+  :spec: =specs/REST-Service/API.md= § Extensions; =specs/Extensions.md= (the other side)
+  :kind: differs, contradicts
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p6
+  :END:
+
+* Expected
+
+  =specs/REST-Service/API.md@e6e2e741a=, § Extensions:
+
+  - lines 10070-10073: "=GET /api/v1/extensions/defaults?scope=<tenant|team|workspace|repo>[&workspaceId=…|&repoId=…]=
+    and =PUT /api/v1/extensions/defaults= → read and edit the per-scope enabled set."
+  - line 10059: "=PUT /api/v1/extensions/{name}/options?scope=<tenant|team|workspace|repo>=".
+  - lines 9727-9729: "the =extensions.<name>.enabled= and
+    =extensions.<name>.options.<key>= keys of the =extensions= config fragment
+    across the =tenant= | =team= | =workspace= | =repo= scopes".
+
+  =specs/Extensions.md@e6e2e741a= (outside this audit's scope) names the
+  first scope =org= (e.g. lines 895, 970, 1139), so the two specs disagree.
+
+* Observed
+
+  - =ExtensionOptionsScope::parse= (=crates/ah-rest-api-contract/src/types.rs:12913-12921@e6e2e741a=)
+    accepts only =org=, =team=, =workspace=, =repo=. The defaults handler
+    refuses anything else: =ServerError::BadRequest("unknown extras-defaults scope '{token}'")=
+    (=crates/ah-rest-server/src/handlers/extensions_defaults.rs:65-66@e6e2e741a=),
+    so =?scope=tenant= answers =400=.
+  - The same surface's listing reports the organization scope as ="tenant"=
+    in each entry's =scopes= (=extensions_defaults.rs:497@e6e2e741a=), so a
+    client that echoes a listed scope back to =/extensions/defaults= is
+    refused.
+
+* Reproduction / test idea
+
+  - Repository: agent-harbor; test home =crates/ah-rest-server/tests/= (the
+    extensions-defaults tests); any platform.
+  - =GET /api/v1/extensions/defaults?scope=tenant= as an org member: expected
+    =200= with the organization-scope set (API.md); today =400= "unknown
+    extras-defaults scope 'tenant'". Control: =?scope=org= answers =200=.
+  - =GET /api/v1/extensions= and take a =scopes= value of an organization
+    default; it reads ="tenant"=.
+
+* Notes
+
+  Extensions.md and the parser agree on =org=, so the likely correction is
+  API.md plus the listing's =scopes= value (or accepting both tokens); left to
+  the owner. De-dup: searched =issues/= at agents 5f2166e60 and
+  =origin/audit/*= for =ExtensionOptionsScope=, =scope=tenant=,
+  =extras-defaults scope=; nothing records this.

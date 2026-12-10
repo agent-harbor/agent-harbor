@@ -1,0 +1,69 @@
+#+TITLE: Config reload scans =AH_EXTRAS_MARKETPLACE=, not the specified =AH_EXTENSIONS_MARKETPLACE=, and nothing writes the offered set
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test; waits on an owner decision (variable name, and whether the offered set stays)
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a (spec-vs-implementation audit, code reading; not run)
+  :area: =crates/ah-rest-server/src/handlers/config_reload.rs= (=marketplace_registry_dir=, the =marketplace= subsystem), =crates/ah-rest-server/src/state.rs= (=MarketplaceCatalogState::offer=, =unoffer=, =offered_for=)
+  :spec: =specs/REST-Service/API.md= § Config Reload
+  :kind: differs
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p6
+  :END:
+
+* Expected
+
+  =specs/REST-Service/API.md:10405-10408@e6e2e741a=, § Config Reload:
+  "The *=marketplace= subsystem's contribution* re-scans the signed
+  filesystem registry (=--marketplace <DIR>= / =AH_EXTENSIONS_MARKETPLACE=)
+  and re-reads the offered set, returning the offered-catalog =added= /
+  =removed= diff versus the previous snapshot."
+
+  =specs/Extensions.md:2029@e6e2e741a= and =specs/CLI/config.md:133@e6e2e741a=
+  (both outside this audit's scope) name the same variable.
+
+* Observed
+
+  - =marketplace_registry_dir= (=crates/ah-rest-server/src/handlers/config_reload.rs:76-83@e6e2e741a=)
+    reads =std::env::var_os("AH_EXTRAS_MARKETPLACE")= and otherwise falls back
+    to =<server cwd>/.ah/org/extensions=. =AH_EXTENSIONS_MARKETPLACE= is never
+    read, and the server has no =--marketplace= flag (the flag exists only on
+    =ah extensions= subcommands, which also read =AH_EXTRAS_MARKETPLACE=). An
+    operator who sets the specified variable gets the default directory, so
+    the catalog silently misses the registry, and a later reload can report
+    every Extension of that registry as =removed=.
+  - The offered set has no writer. =MarketplaceCatalogState::offer= and
+    =unoffer= (=crates/ah-rest-server/src/state.rs:2218-2232@e6e2e741a=) are in
+    memory and have no caller anywhere in the tree, tests included, so
+    =offered_for= (read at =config_reload.rs:294@e6e2e741a=) is always empty
+    and no API, CLI or configuration edits it.
+    =milestones/Extras.milestones.org:2747-2756@e6e2e741a= (EX15, completed)
+    names "edit the offered set" as a deliverable.
+  - The test pins the code's name: =crates/ah-rest-server/tests/config_reload.rs:82-89@e6e2e741a=
+    (=EnvGuard= over =AH_EXTRAS_MARKETPLACE=).
+
+* Reproduction / test idea
+
+  - Repository: agent-harbor; test home =crates/ah-rest-server/tests/config_reload.rs=; Linux.
+  - Set =AH_EXTENSIONS_MARKETPLACE= (and not =AH_EXTRAS_MARKETPLACE=) to a
+    temporary registry that publishes =X=; run the server from another
+    directory; =POST /api/v1/config/reload {"subsystems":["marketplace"]}= as
+    an admin. Expected: =X= in =catalog= and =diff.added=. Today: the catalog
+    is the cwd default and lacks =X=.
+  - Offered set: there is no entry point to provoke; a test that offers =X=
+    through whatever surface the owner chooses and expects it in the catalog
+    after a reload.
+
+* Questions for the owner
+
+  - Which name is canonical? Renaming in the code with the old name kept as
+    an alias, or correcting the three specs, both fit.
+  - Is the admin-managed offered set still wanted? If so, where is it stored
+    and what edits it; if not, API.md § Marketplace and § Config Reload drop it.
+
+* Notes
+
+  De-dup: searched =issues/= at agents 5f2166e60 and =origin/audit/*= for
+  =AH_EXTRAS_MARKETPLACE=, =AH_EXTENSIONS_MARKETPLACE=, =offered set=,
+  =offered_for=, =config/reload=; nothing records this.

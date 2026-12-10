@@ -1,0 +1,70 @@
+#+TITLE: REST Extension publish checks =publication.approve= against a requester named in the request body
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a (spec-vs-implementation audit, code reading; not run)
+  :area: =crates/ah-rest-server/src/handlers/extensions.rs= (=publish_extra=), =crates/ah-extensions/src/manage.rs= (=publish_extra=), =crates/ah-rest-api-contract/src/types.rs= (=PublishExtensionRequest=)
+  :spec: =specs/REST-Service/API.md= § Extensions (=POST /api/v1/extensions/publish=)
+  :kind: differs
+  :severity: medium (security)
+  :security: yes
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p6
+  :END:
+
+* Expected
+
+  =specs/REST-Service/API.md:10160-10163@e6e2e741a=, § Extensions:
+  "=POST /api/v1/extensions= (add-from-file) and =POST
+  /api/v1/extensions/publish= (gated by =publication.approve=) — add an
+  unsigned local Extension to a scope's default set and publish one outward,
+  as specified in EX5/EX6."
+
+  A gate on a REST route is a gate on the authenticated caller.
+
+* Observed
+
+  - =publish_extra= (=crates/ah-rest-server/src/handlers/extensions.rs:340-403@e6e2e741a=)
+    extracts the authenticated principal but uses it only for site-pack
+    Extensions (=:351-361=). For every other Extension it passes
+    =requester: &req.requester= (=:391=), a string from the request body
+    (=PublishExtensionRequest.requester=,
+    =crates/ah-rest-api-contract/src/types.rs:12459-12472@e6e2e741a=, "The
+    requesting person id, resolved against =.ah/org/org.toml= for the
+    =publication.approve= gate").
+  - =manage::publish_extra= (=crates/ah-extensions/src/manage.rs:862-863@e6e2e741a=)
+    checks =req.org.has_grant(req.requester, PUBLICATION_GRANT)= and never sees
+    the principal. Its own comment (=:842-848=) says the outward check "trusts
+    the requester's own claim".
+  - The handler applies no role check, and the body's =marketplace= is any
+    server-local directory (=:376-381=), into which the artifact is written
+    (=PublishExtensionResponse.artifact_dir=). With =orgInternal: true= the
+    publish writes =.ah/org/extensions= with no gate at all.
+
+  So any authenticated caller who names a person holding
+  =publication.approve= in =.ah/org/org.toml= publishes outward, into a
+  directory of their choosing on the server host. =specs/Extensions.md:1648-1651@e6e2e741a=
+  (outside this audit's scope) acknowledges the claim-trusting check for the
+  CLI's =--as=; API.md's REST form states a gate the code does not apply.
+
+* Reproduction / test idea
+
+  - Repository: agent-harbor; test home =crates/ah-rest-server/tests/= (an
+    extensions publish test with a temporary workspace holding
+    =.ah/org/org.toml= that grants =publication.approve= to =alice=); Linux.
+  - As an authenticated principal =bob= with no grant and a non-admin role,
+    =POST /api/v1/extensions/publish=
+    ={"path": "<fixture extension>", "requester": "alice", "marketplace": "<tmpdir>"}=.
+  - Expected: =403= and no files under =<tmpdir>=. Today: =200= with
+    =target: "outward"= and =artifactDir= under =<tmpdir>=.
+  - Negative control: =alice= authenticated still gets =200=.
+
+* Notes
+
+  Owner choice of mechanism (take the requester from the principal, refuse a
+  body =requester= that differs from it, and confine =marketplace= to the
+  configured registry). De-dup: searched =issues/= at agents 5f2166e60 and
+  =origin/audit/*= for =publish_extra=, =publication.approve=,
+  =extensions/publish=; the only hit (=issues/2026-11-13-connector-proposals…=)
+  is about approval substrates, not this gate.

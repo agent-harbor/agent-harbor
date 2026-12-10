@@ -1,0 +1,76 @@
+#+TITLE: Fleet-scope tray metrics never produce a fleet frame for the tray
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a (spec-vs-implementation audit, code reading; not run); platform @ 863cec96 and 10a869de5 (no =tray_metrics= wiring)
+  :area: =crates/ah-rest-server/src/tray_metrics.rs= (=TokenRateAggregator::attribute_session=, =fleet_snapshot=), =crates/ah-rest-server/src/handlers/metrics.rs= (=build_stream=), =crates/ah-background/src/activity_feed.rs=, =electron-app/src/main/tray-metrics-feed.ts=
+  :spec: =specs/REST-Service/API.md= § Observability (=GET /api/v1/metrics/tokens=)
+  :kind: missing
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p6
+  :END:
+
+* Expected
+
+  =specs/REST-Service/API.md@e6e2e741a=, § Observability:
+
+  - lines 11205-11208: "A server that holds a fleet (the hosted control plane,
+    or any =ah server= with enrolled executors) also accepts =scope=fleet=,
+    which rolls up *every session the authenticated principal is running
+    across every executor in their fleet*."
+  - lines 11220-11225: "The *per-user daemon* is both a consumer and a
+    producer of this endpoint: when a platform session exists it subscribes
+    upstream with =scope=fleet= and re-publishes the frames on its own local
+    =/api/v1/metrics/tokens=, falling back to local aggregation with
+    =degraded: true= if the upstream drops. The Electron tray therefore
+    subscribes to exactly one stream — the local one — in every configuration."
+
+* Observed
+
+  - Server rollup: =TokenRateAggregator::fleet_snapshot=
+    (=crates/ah-rest-server/src/tray_metrics.rs:196@e6e2e741a=) returns =None=
+    unless a session carries a =device_name=. The only setter,
+    =attribute_session= (=:177@e6e2e741a=), has no caller outside tests
+    (=crates/ah-rest-server/tests/fleet_token_metrics_m7.rs=); nothing on the
+    executor-enrollment path calls it. So =scope=fleet= on an =ah server= with
+    enrolled executors answers =fleetless_frame= (=scope: "local"=,
+    =handlers/metrics.rs:93-98@e6e2e741a=). The rollup it would compute is
+    keyed by organization, not by principal (=tray_metrics.rs:209=); the
+    principal-scoped =roll_up_fleet= (=:751=) is used only by tests. The
+    hosted platform never sets =tray_metrics= (no reference at platform
+    863cec96 or 10a869de5), so it answers =501=.
+  - Daemon re-publish: the local endpoint merges connected servers' frames only
+    when the request itself carries =scope=fleet= (=handlers/metrics.rs:59,88-100@e6e2e741a=).
+    Neither tray sends it: =crates/ah-background/src/activity_feed.rs:46,220@e6e2e741a=
+    (=TRAY_ACTIVITY_PATH= = =/api/v1/metrics/tokens=,
+    =crates/ah-rest-api-contract/src/tray_traffic.rs:23=) and
+    =electron-app/src/main/tray-metrics-feed.ts:149@e6e2e741a=. The tray
+    therefore always shows local numbers.
+  - The verification tests Fleet-Connect M7 lists as passing
+    (=e2e_tray_feed_reports_fleet_scope_across_two_executors=,
+    =e2e_tray_feed_degrades_to_local_without_dropping_stream=) do not exist in
+    the tree.
+
+* Reproduction / test idea
+
+  - Repository: agent-harbor; Linux.
+  - Server: a REST harness test in =crates/ah-rest-server/tests/= with
+    =tray_metrics= configured and an enrolled executor that places a session
+    producing tokens; =GET /api/v1/metrics/tokens?scope=fleet= as the session's
+    principal. Expected a frame with =scope: "fleet"= and an =executors= entry
+    for the executor's device; today =scope: "local"=.
+  - Daemon: extend =crates/ah-cli/tests/m13c_tray_feed.rs= with one
+    =[servers.x]= entry streaming fleet frames, read the tray URL without
+    =scope=, and expect =scope: "fleet"=; today =local=.
+
+* Notes
+
+  Wiring the existing org-keyed rollup as is would show other members'
+  sessions; the spec says the principal's. =milestones/Fleet-Connect.milestones.org=
+  M7 is marked completed. A related contradiction (the daemon sums frames
+  although § Observability says clients MUST NOT aggregate) is listed in the
+  audit ledger, not here. De-dup: searched =issues/= at agents 5f2166e60 and
+  =origin/audit/*= for =metrics/tokens=, =attribute_session=, =fleet_snapshot=,
+  =scope=fleet=, =TrayActivity=; nothing records this.

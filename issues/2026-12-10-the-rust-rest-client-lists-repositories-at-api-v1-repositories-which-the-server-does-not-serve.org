@@ -1,0 +1,49 @@
+#+TITLE: The Rust REST client lists repositories at =/api/v1/repositories=, which the server does not serve
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a (spec-vs-implementation audit, code reading; not run)
+  :area: =crates/ah-rest-client/src/client.rs= (=RestClient::list_repositories=), =crates/ah-core/src/remote_repositories_enumerator.rs=
+  :spec: =specs/REST-Service/API.md= § Draft Task Management (helper endpoints)
+  :kind: differs
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p6
+  :END:
+
+* Expected
+
+  =specs/REST-Service/API.md:9523@e6e2e741a=, § Draft Task Management:
+  "=GET /api/v1/repos?tenantId=<id>&projectId=<id>= → Returns repositories the
+  service has indexed (from historical tasks or explicit imports)."
+
+* Observed
+
+  - The server mounts =/repos= only (=crates/ah-rest-server/src/server.rs:3194@e6e2e741a=,
+    =handlers::projects::list_repositories=); there is no =GET /api/v1/repositories=.
+  - =RestClient::list_repositories= (=crates/ah-rest-client/src/client.rs:3519-3524@e6e2e741a=)
+    builds ="/api/v1/repositories"= (with =tenantId= / =projectId= query
+    parameters), so every call gets =404=.
+  - The TUI's remote mode uses it through =RemoteRepositoriesEnumerator=
+    (=crates/ah-core/src/remote_repositories_enumerator.rs:33-34@e6e2e741a=),
+    which logs the error and returns an empty list: the remote repository
+    picker is always empty.
+  - The TypeScript client had the same bug and was fixed
+    (=js-libs/rest-client/src/client.ts:2354-2362@e6e2e741a=: "This previously
+    requested =/repositories=, which no server route serves").
+
+* Reproduction / test idea
+
+  - Repository: agent-harbor; test home =crates/ah-rest-client/tests/= (spawn
+    the server with =MockServerDependencies=); any platform.
+  - Call =RestClient::list_repositories(None, None)=. Expected =Ok= with the
+    server's repositories; today =Err= carrying HTTP 404.
+
+* Notes
+
+  The server ignoring =tenantId= / =projectId= and returning no =lastUsedAt=
+  is milestone M12 work still open
+  (=milestones/REST-Service/REST-Service.status.md:632,638@e6e2e741a=: "Implement GET /api/v1/repos", "Repository catalog management" unchecked), not this
+  issue. De-dup: searched =issues/= at agents 5f2166e60 and =origin/audit/*=
+  for =list_repositories=, =/api/v1/repositories=; nothing records this.
