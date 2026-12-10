@@ -928,9 +928,12 @@ fetched again by a switch.
 Decided (operator, 2026-11-18: "The UI I imagine is mostly a chat window with
 the sidebar being cleverly managed by the system"). The page of a Manager
 conversation is this page in the **GUI** view, as a chat: the
-conversation's turns, oldest first, whichever session served each (the
-conversation's own session during a back-and-forth, a fresh fork after it went
-quiet; [Manager-Agent.md → FM-AREQ47](Manager-Agent.md#fm-areq47-a-continued-conversation-starts-from-the-fresh-journal-and-is-told-where-its-history-is)),
+conversation's fused stream, which this page reads as it reads any session's
+events (_☐ Proposed 2026-12-10, approval pending_;
+[Manager-Agent.md → A conversation is a session](Manager-Agent.md#a-conversation-is-a-session)).
+The stream holds whichever session served each turn: the conversation's own
+session during a back-and-forth, or a fresh fork after it went quiet
+([Manager-Agent.md → FM-AREQ47](Manager-Agent.md#fm-areq47-a-continued-conversation-starts-from-the-fresh-journal-and-is-told-where-its-history-is)).
 with the Instructions Card at the bottom and no model or repository selector
 ([WebUI-PRD.md → WHOME-AREQ4](WebUI-PRD.md#whome-areq4-the-input-names-no-model-or-repository-settings-open-the-advanced-launch-task-dialog)).
 The left sidebar is the home tree (WHOME-AREQ2) and the right sidebar is the

@@ -1025,9 +1025,20 @@ conversation with `ah agent conversation reply`
   subjects, the Manager may move one into a conversation of its own, which
   names the conversation it split from, and say so in both.
 
-The new conversation opens with the Manager's message and appears at the top of
-the conversations group, marked unread. Starting a conversation is an ordinary
-action of the Manager, recorded in a journal entry; it needs no approval.
+The new conversation opens with the Manager's message and appears in the
+sidebar, at the top of the conversations group, marked unread. It gets no inbox
+item for being started. A conversation is a session (§ Manager Conversations),
+so when its Manager turn ends waiting for the operator, it enters the inbox by
+the ordinary ended-turn rule
+([Fleet-Monitoring.md → Attention](Fleet-Monitoring.md#attention), "An ended
+turn is an inbox item"), like any session waiting for input. The conversation
+carries no `manager` consent block, so the Manager never drafts or answers in
+its own conversation. Starting a conversation is an ordinary action of the
+Manager, recorded in a journal entry, and needs no approval. It is announced in
+the [main conversation](#the-main-conversation) with a message that links it. _☐ Proposed
+2026-12-10 (operator ruling relayed by fm-mgr: "they show up in the sidebar …
+when one waits for the user's input, it appears in the inbox naturally"),
+approval pending._
 
 ### FM-AREQ46: Conversations can be settled, and settled ones sink and hide
 
@@ -3016,6 +3027,108 @@ section owns the conversations' behaviour; the REST surface is owned by
 The server keeps the registry (`GET /api/v1/manager/conversations`),
 and the WebUI and TUI list the active conversations at the top of the left tree
 ([WebUI-PRD.md → Home](WebUI-PRD.md#home-the-conversation-page)).
+
+<a id="a-conversation-is-a-session"></a>
+
+**A conversation is a session.** _☐ Proposed 2026-12-10 (operator ruling relayed
+by fm-mgr, adopting the Manager ACP facade direction), approval pending._
+
+- **Identity.** Each conversation has a session id (`sessionId` on its summary).
+  Every surface shows it as one session with one event stream: the session list,
+  the inbox, the WebUI and TUI chat, and ACP
+  ([ACP.md → The Manager's conversations as ACP sessions](ACP.md#the-managers-conversations-as-acp-sessions)).
+- **The stream.** Its event stream is the conversation's **fused stream**, made of:
+  - each operator turn, as the session's user message;
+  - every event of each session that served a Manager turn, in the order it was
+    recorded, except the prompts the server gave that session (the seed and the
+    FM-AREQ47 kick-off);
+  - each FM-AREQ28 distillation session started by one of its operator turns, as
+    a child.
+
+  Each served session appears as a **lineage** frame before its first event. The
+  frame names the session and the turn it serves, like a sub-agent's lineage in
+  [AHR-Event-Fusion.md](AHR-Event-Fusion.md#native-session-ownership-invariant).
+
+- **The client does not choose.** Mechanically, the turn router below forks on
+  incoming messages. The client never chooses a fork and never sees the choice,
+  except as lineage in the stream (the operator, 2026-12-10: "even though the
+  manager appears as a regular conversation, the underlying mechanism still
+  perform fork on incoming messages. It automatically decides when to start a
+  new session").
+- **Resuming.** A frame's id resumes the stream after it. A reconnect gets every
+  frame not yet delivered, and none twice.
+
+<a id="the-main-conversation"></a>
+
+**The main conversation.** _☐ Proposed 2026-12-10 (operator, relayed by fm-mgr: "There is one
+main conversation though. It's the one being hit when I talk to the manager over any external
+communication channel and the one sitting at top of the sidebar"), approval pending._
+
+- **One per Manager.** Each Manager has exactly one main conversation. It is made with the
+  Manager, titled with the Manager's name, and pinned at the top of the sidebar, above the
+  conversations group.
+- **It is never settled or hidden.** Settling it is refused.
+- **External channels reach it.** An external channel binding that names no conversation
+  delivers there:
+  - a chat-network binding;
+  - the Manager's voice app
+    ([Voice-Apps.md → Managers are voice apps](Voice-Apps.md#managers-are-voice-apps));
+  - mail to the Manager's mailbox.
+- **It announces new conversations.** A conversation the Manager starts (FM-AREQ45) is announced
+  there with a message that links it.
+- **The operator's own conversations are separate.** A conversation the operator starts, from the
+  WebUI, the TUI or an ACP client's `session/new`, is a separate conversation (the operator:
+  "And I can still start a new conversation myself. This is expressed as a separate ACP
+  conversation").
+- **Routing still applies.** The main conversation's turns go through the turn router like any
+  conversation's.
+
+<a id="the-conversation-model-is-a-context-management-strategy"></a>
+
+**The conversation model is a context-management strategy, not the Manager.** _☐ Proposed
+2026-12-10, approval pending._
+
+- **What the strategy is.** The way the Manager is operated is a context-management strategy that
+  any agent session can be operated by, not a role (operator's ruling of 2026-11-27;
+  [Voice-Apps.md → Operating modes](Voice-Apps.md#operating-modes), `journal`;
+  [Persistent-Agents.md → Two Ways to Hold Context](Persistent-Agents.md#two-ways-to-hold-context),
+  "Three-Group Rolling"). It is made of:
+  - a seed with a journal;
+  - a fork to answer each input;
+  - a sticky session for a live back-and-forth.
+- **What it carries.** Conversations as sessions, the fused stream, the turn router, the main
+  conversation and the ACP facade
+  ([ACP.md → Journal-mode agents as ACP sessions](ACP.md#the-managers-conversations-as-acp-sessions))
+  belong to that strategy. Every agent operated in `journal` mode has them, each with its own main
+  conversation and its own channel bindings. The operator: "the underlying journal-based, fork to
+  answer, sticky conversation model is just a context management strategy that is now
+  expressible as an ACP agent and bindable to external communication sources. I can define
+  additional managers/voice apps using the same strategy".
+- **What stays Manager-only.** The Manager is one configuration of the strategy. Only the Manager
+  has:
+  - the Manager claim and token (FM-AREQ52);
+  - the consent-guarded acts on other sessions;
+  - the evaluation scheduler.
+
+  An app in `journal` mode has none of them, as Voice-Apps.md says.
+
+<a id="the-turn-router"></a>
+
+**The turn router.** _☐ Proposed 2026-12-10, approval pending._ One function of
+the server decides where every operator turn goes. Every entry point calls it:
+the REST turn route, the ACP facade and the TUI.
+
+- **Within the window.** Inside `conversation-stickiness-secs` of the
+  conversation's last Manager turn, a turn goes to the session that served that
+  turn, provided it is still alive and the journal has not moved on since its
+  seed (FM-AREQ27).
+- **Otherwise.** The turn goes to a fresh fork from the latest journal seed,
+  whose kick-off prompt names the conversation (FM-AREQ47).
+- **Distillation.** Every operator turn also starts the FM-AREQ28 distillation
+  session.
+- **What it records.** The router records each decision on the turn: the serving
+  session, and whether that session is new or reused. The fused stream shows
+  those records as lineage.
 
 The operator's words: "we shoudl grant the manager the ability to start new
 conversations. The manager can do this reacting to an external event of some

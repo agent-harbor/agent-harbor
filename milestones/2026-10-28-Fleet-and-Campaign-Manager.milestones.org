@@ -4348,3 +4348,68 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       status: pending
       allowed_mocks: LLM API Proxy scenario mock for the LLM only
       negative_control: `@claude` in the middle of a message does not force web chat.
+
+** FM27: A Manager Conversation Is a Session: the Fused Stream, the Turn Router and the ACP Facade
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FM17 FM21
+   :complexity: high
+   :END:
+
+   Operator ruling of 2026-12-10, relayed by fm-mgr, adopting the design study =manager-acp-facade-study.md=. The operator: "even though the manager appears as a regular conversation, the underlying mechanism still perform fork on incoming messages. It automatically decides when to start a new session". The fused stream and the ACP facade are presentation only. The turn router is the single place that decides where a turn goes. Each slice lands on its own, test-first.
+
+*** Spec Changes
+    - spec: specs/Manager-Agent.md
+      sections: FM-AREQ45; Manager Conversations (A conversation is a session; The main conversation; The conversation model is a context-management strategy; The turn router)
+      summary: A conversation is a session whose event stream fuses its operator turns with the events of the sessions that served it, joined by lineage. Each Manager has one main conversation, which is pinned, never settled and reached by external channels. The model is the journal context-management strategy, and the Manager is one configuration of it. One turn router decides between the sticky session and a fresh fork, and starts the distillation session. A Manager-started conversation shows in the sidebar and reaches the inbox only by the ordinary ended-turn rule.
+      commits:
+      approval: pending
+    - spec: specs/REST-Service/API.md
+      sections: Manager Conversations (ConversationSummary.sessionId; GET /manager/conversations/{id}/events; POST /manager/conversations/{id}/turns)
+      summary: The fused stream's SSE route, with its turn, lineage and session frames and a resumable id. The same stream is served at the conversation's sessionId. The poll contract is replaced by the stream.
+      commits:
+      approval: pending
+    - spec: specs/ACP.md
+      sections: The Manager's conversations as ACP sessions
+      summary: The conversations of every journal-mode agent, the Manager among them, are top-level ACP v2 sessions on the daemon's host. The main conversation announces a Manager-started conversation as a subagent child and with a resource_link. Distillation sessions are subagent children.
+      commits:
+      approval: pending
+    - spec: specs/ACP.extensions.md
+      sections: Manager conversation replies
+      summary: Replies go through the main conversation's /reply command or _meta conversationId.
+      commits:
+      approval: pending
+    - spec: specs/CLI/manager.md
+      sections: ah manager tui
+      summary: The command opens conversations as chats through the turn router. The operator's fork goes away.
+      commits:
+      approval: pending
+    - spec: specs/WebUI-Task-Details-Page.md
+      sections: TDP-AREQ17
+      summary: The conversation page reads the fused stream as any session's events.
+      commits:
+      approval: pending
+
+*** Deliverables
+    - [ ] Slice 0: a read-only probe of what Zed shows for an ACP v2 =subagent_update=, a =resource_link= and an available command. Also how far our ACP 0.4 fork is from v2.
+    - [ ] Slice 1: the fused stream (=GET /manager/conversations/{id}/events=). It covers turns, lineage frames and each serving session's events without the server's prompts, and is resumable by frame id.
+    - [ ] Slice 2: the turn router. One function decides sticky or fresh fork and starts the distillation session. The REST turn route calls it. The sticky path is built.
+    - [ ] Slice 3: the WebUI conversation page and the TUI chat read the fused stream (FM18, FM19). The conversation gets its sessionId, served at =/sessions/{id}/events=.
+    - [ ] Slice 4: the ACP facade on the daemon's ACP host, on the pinned v2 schema (list, load, resume, prompt, cancel, permissions, close, set_title).
+    - [ ] Slice 5: the main conversation (one per Manager, pinned and never settled, the default target of external channel bindings). It announces conversations (=subagent_update=, =resource_link=) and accepts =/reply= and =_meta= conversationId.
+    - [ ] Slice 6: =ah manager tui= without the operator's fork (FM21). Its remaining mentions in Manager-Agent.md § The seed script are amended then.
+    - [ ] Slice 7: re-assess the subagent-prompt RFD on v2 and report it to fm-mgr. It is not filed upstream (operator, 2026-12-10).
+
+*** Verification
+    - test_name: a_conversation_stream_fuses_two_forks_into_one_conversation
+      file: crates/ah-rest-server/tests/manager_conversation_stream.rs
+      description: Slice 1. Two operator turns answered by two different sessions stream as one conversation. The stream holds both turns and a lineage frame before each session's first event. It holds each session's events without the server's prompts. A reconnect with Last-Event-ID gets the rest and nothing twice.
+      status: pending
+      allowed_mocks: an in-memory session store with recorded fork events (no agent process)
+      negative_control: an event of a session that served another conversation never appears in this one's stream
+    - test_name: a_turn_after_the_stickiness_window_lands_in_a_new_fork
+      file: crates/ah-rest-server/tests/manager_turn_router.rs
+      description: Slice 2. A turn within conversation-stickiness-secs reaches the live serving session (reused). A turn after the window reaches a fresh fork whose kick-off names the conversation. Every operator turn starts one distillation session. The client's fused stream stays one continuous conversation, and only its lineage frames differ.
+      status: pending
+      allowed_mocks: ScriptedManagerLlm; a manual clock
+      negative_control: a turn inside the window after the journal moved on also gets a fresh fork

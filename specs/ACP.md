@@ -624,6 +624,64 @@ and `recorded_acp_launch_takes_the_daemons_own_socket_only_while_a_daemon_serves
 
 ---
 
+<a id="the-managers-conversations-as-acp-sessions"></a>
+
+## The Manager's conversations as ACP sessions
+
+_☐ Proposed 2026-12-10 (operator ruling relayed by fm-mgr, adopting the Manager
+ACP facade), approval pending._ The daemon's ACP host serves the conversations
+of every agent operated in the `journal` context-management strategy as ACP
+sessions, so any ACP client can talk to such an agent
+([Manager-Agent.md → A conversation is a session](Manager-Agent.md#a-conversation-is-a-session),
+[the strategy](Manager-Agent.md#the-conversation-model-is-a-context-management-strategy)).
+The Manager is one of these agents. A voice app in `journal` mode is another.
+Each is offered as its own agent and selected by its name, as any downstream
+agent is (§ Session Creation & Workspace Preparation). Below, "the Manager"
+stands for any of them. The host speaks
+ACP v2 (Preview), with the schema version pinned in the workspace's
+`Cargo.toml` and tested against
+([v2 schema](https://agentclientprotocol.com/protocol/v2/schema); the operator
+accepted the Preview status, 2026-12-10).
+
+| ACP                                                | The Manager's conversation                                                                                                                                                                                                                                                                                   |
+| -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `session/new`                                      | Starts a conversation of operator origin. `cwd` is the Manager's workspace.                                                                                                                                                                                                                                  |
+| `session/list`, `session_info_update`              | The Manager's conversations that are active, or settled and not yet hidden. Each has its title and last activity.                                                                                                                                                                                            |
+| `session/load`                                     | Replays the conversation's fused stream.                                                                                                                                                                                                                                                                     |
+| `session/resume`                                   | Attaches to the live conversation without replaying it.                                                                                                                                                                                                                                                      |
+| `session/prompt`                                   | An operator turn, routed by the [turn router](Manager-Agent.md#the-turn-router). The serving session's events stream back as the conversation's `session/update`, and the turn ends with `end_turn` when that session's reply ends. The client never chooses or sees the fork, except as lineage in `_meta`. |
+| `session/cancel`                                   | Cancels the serving session's current reply. The conversation stays open.                                                                                                                                                                                                                                    |
+| `session/request_permission`, `elicitation/create` | A serving session's request, sent with the conversation's `sessionId`. A distillation session's request carries its child id.                                                                                                                                                                                |
+| `session/close`                                    | Settles the conversation (FM-AREQ46). It is refused, naming them, while a proposed AREQ or an open feedback request belongs to it.                                                                                                                                                                           |
+| `session/set_title`                                | Renames the conversation.                                                                                                                                                                                                                                                                                    |
+| Models                                             | `manager.model` is the only model offered, and `session/set_model` is refused. A conversation runs on the Manager's launch configuration and account (FM-AREQ51, FM-AREQ52).                                                                                                                                 |
+
+**Distillation.** The FM-AREQ28 distillation session of each operator turn is a
+`subagent_update` child of the conversation. It offers `cancel` and nothing else.
+
+**The main conversation.** The Manager's
+[main conversation](Manager-Agent.md#the-main-conversation) is listed first and
+is never closed. It is the client's "Manager" thread, the same one the external
+channels reach. When the Manager starts a conversation (FM-AREQ45), the main
+conversation announces it in two ways:
+
+- as a `subagent_update` child: `title`, `description` (the Manager's reason),
+  `state`, and `_meta["agent.harbor"].conversationId`;
+- as an `agent_message_chunk` holding a `resource_link` to the conversation.
+
+The conversation is also an ordinary top-level session in `session/list`. ACP
+forbids `session/prompt` to a child, so the operator replies in one of two ways:
+
+- in the main conversation, with the available command `/reply <conversation>`, or
+  with `_meta["agent.harbor"].conversationId` on `session/prompt`
+  ([ACP.extensions.md](ACP.extensions.md#manager-conversation-replies));
+- by opening the conversation as its own session.
+
+Either way the turn goes through the turn router and the reply streams in the
+conversation.
+
+---
+
 ## Open Items / Future Work
 
 - Formalize policy mapping (allow-network/containers/KVM) from Harbor config into ACP capability advertisement.

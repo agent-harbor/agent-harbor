@@ -507,6 +507,21 @@ These notifications are emitted by the TypeScript harness types when they operat
 
 These events are translated to typed `SessionEvent::SubAgent`, `SessionEvent::Delegation`, and `SessionEvent::Orchestration` variants by the ACP bridge, then flow through the standard SSE pipeline to the WebUI. The WebUI renders them as activity cards with distinct icons and colors.
 
+<a id="manager-conversation-replies"></a>
+
+### Manager conversation replies
+
+_☐ Proposed 2026-12-10, approval pending._ The main conversation
+([ACP.md → The Manager's conversations as ACP sessions](ACP.md#the-managers-conversations-as-acp-sessions))
+advertises the available command `/reply`, whose `input` hint is the
+conversation's title or id. A `session/prompt` to the main conversation that starts
+with `/reply <conversation>` is an operator turn in that conversation. So is a
+prompt that carries `_meta["agent.harbor"].conversationId`. The turn router
+routes it ([Manager-Agent.md → The turn router](Manager-Agent.md#the-turn-router)),
+and the reply streams in the conversation's child, not in the main conversation. A
+`conversationId` of another tenant, or one that names no conversation, is
+answered as an unknown session is (`resource_not_found`).
+
 ---
 
 ## Multi-Agent Launch Semantics
