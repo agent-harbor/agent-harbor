@@ -9,7 +9,7 @@
     "license": {
       "name": "Apache-2.0"
     },
-    "version": "0.6.19"
+    "version": "0.6.26"
   },
   "servers": [
     {
@@ -21085,6 +21085,13 @@
               "null"
             ],
             "description": "Bound channel platform (e.g. `slack`, `matrix`, `email`), if any."
+          },
+          "peer_host": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The host the server records for the peer session, for a `PeerAgent`\nsender the server authenticated as a session (ANC-AREQ7); named in its\ntag line. `None` when the server records none."
           },
           "peer_session_id": {
             "type": [
