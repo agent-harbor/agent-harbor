@@ -177,6 +177,144 @@ impl SnapshotVerifier for ProviderSnapshotVerifier {
     }
 }
 
+/// Whether the hub's sessions use a starting point, on a hub whose state is in
+/// PostgreSQL, where the claims stay in the file and the sessions do not
+/// (`specs/Auto-Daemonization.md` § "Work that runs once per host", the
+/// starting-point bullet). Asked of the hub's daemon; any doubt (no daemon, a
+/// refusal, an answer that does not decode) is "in use" (fails closed).
+#[derive(Clone)]
+pub struct HubStartingPointUse {
+    database: std::path::PathBuf,
+    route: crate::session_write::SessionWriteRoute,
+    /// Tests only: run between the first check and the re-check.
+    #[cfg(test)]
+    between_checks: Option<BetweenChecks>,
+}
+
+/// Tests only: what runs between a hub claim's first check and its re-check.
+#[cfg(test)]
+pub(crate) type BetweenChecks = std::sync::Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
+
+impl std::fmt::Debug for HubStartingPointUse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HubStartingPointUse")
+            .field("database", &self.database)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HubStartingPointUse {
+    /// The hub's daemon, when the daemon database at `database` holds no
+    /// registry (a hub whose state is in PostgreSQL, or a marker that cannot
+    /// be used: [`crate::run_sessions::hub_reason`]); `None` on a SQLite host.
+    pub fn for_host(database: &std::path::Path) -> Option<Self> {
+        crate::run_sessions::hub_reason(database)?;
+        Some(Self::through(
+            database,
+            crate::session_write::SessionWriteRoute::for_database(database),
+        ))
+    }
+
+    /// The hub's daemon by `route`.
+    pub(crate) fn through(
+        database: &std::path::Path,
+        route: crate::session_write::SessionWriteRoute,
+    ) -> Self {
+        Self {
+            database: database.to_path_buf(),
+            route,
+            #[cfg(test)]
+            between_checks: None,
+        }
+    }
+
+    /// Tests only: run `hook` between the first check and the re-check.
+    #[cfg(test)]
+    pub(crate) fn with_between_checks(mut self, hook: BetweenChecks) -> Self {
+        self.between_checks = Some(hook);
+        self
+    }
+
+    /// Whether a live or resumable session on the hub uses the starting
+    /// point `id`, or its image artifact. Fails closed.
+    pub async fn in_use(&self, id: &str, artifact_identity: Option<&str>) -> bool {
+        use crate::run_sessions::{RegistryAnswer, RunSessions};
+        use crate::session_write::RegistryOp;
+        let Some(hub) = RunSessions::registry_handle_with(
+            &self.database,
+            "starting-point-gc",
+            self.route.clone(),
+        ) else {
+            // The marker no longer says hub: do not decide here.
+            return true;
+        };
+        let mut ops = vec![RegistryOp::StartingPointInUse {
+            starting_point_id: id.to_string(),
+        }];
+        if let Some(artifact_identity) = artifact_identity {
+            ops.push(RegistryOp::StartingPointArtifactInUse {
+                artifact_identity: artifact_identity.to_string(),
+            });
+        }
+        for op in ops {
+            match hub.registry(op).await {
+                RegistryAnswer::Value(serde_json::Value::Bool(false)) => {}
+                RegistryAnswer::Value(serde_json::Value::Bool(true)) => return true,
+                doubt => {
+                    warn!(
+                        starting_point_id = %id,
+                        "cannot tell whether the hub's sessions use the starting point; treating \
+                         it as in use: {doubt:?}"
+                    );
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Claim a starting point for garbage collection on a hub: check with the
+/// hub, claim locally, and check again before anything is deleted. Any doubt
+/// gives the claim back. `None`: not claimed (in use, a doubt, or the local
+/// claim refused it).
+pub(crate) async fn claim_on_hub(
+    store: &StartingPointStore,
+    id: &str,
+    artifact_identity: Option<&str>,
+    hub: &HubStartingPointUse,
+) -> Result<Option<String>> {
+    if hub.in_use(id, artifact_identity).await {
+        return Ok(None);
+    }
+    let Some(claim) = store
+        .claim_for_gc_if_not_in_use(id, artifact_identity)
+        .await
+        .with_context(|| format!("Failed to claim starting point '{id}' for garbage collection"))?
+    else {
+        return Ok(None);
+    };
+    #[cfg(test)]
+    if let Some(hook) = &hub.between_checks {
+        hook().await;
+    }
+    if hub.in_use(id, artifact_identity).await {
+        let restored = store.restore_gc_claim(id, &claim).await.with_context(|| {
+            format!("Failed to give back the garbage-collection claim of starting point '{id}'")
+        })?;
+        if !restored {
+            bail!(
+                "the garbage-collection claim of starting point '{id}' changed before it could be \
+                 given back"
+            );
+        }
+        return Ok(None);
+    }
+    Ok(Some(claim))
+}
+
 /// Trait for checking whether a starting point is currently in use by an
 /// active session.
 ///
@@ -192,6 +330,12 @@ pub trait InUseChecker: Send + Sync {
     /// resumable session and must not be removed.
     async fn is_artifact_in_use(&self, _artifact_identity: &str) -> bool {
         false
+    }
+
+    /// The hub's daemon, when this host's sessions are a PostgreSQL hub's: a
+    /// claim is then checked, made and checked again ([`claim_on_hub`]).
+    fn hub(&self) -> Option<&HubStartingPointUse> {
+        None
     }
 }
 
@@ -248,24 +392,64 @@ impl<C: InUseChecker> InUseChecker for SandboxJobsInUseChecker<C> {
     async fn is_artifact_in_use(&self, artifact_identity: &str) -> bool {
         self.inner.is_artifact_in_use(artifact_identity).await
     }
+
+    fn hub(&self) -> Option<&HubStartingPointUse> {
+        self.inner.hub()
+    }
 }
 
-/// Production in-use checker backed by the local session store.
+/// Production in-use checker backed by the local session store, or on a hub
+/// whose state is in PostgreSQL by the hub's sessions ([`HubStartingPointUse`]).
 pub struct SessionStoreInUseChecker {
     sessions: SessionStore,
+    hub: Option<HubStartingPointUse>,
 }
 
 impl SessionStoreInUseChecker {
     pub fn new(db: &Database, tenant: &TenantContext) -> Self {
         Self {
             sessions: SessionStore::new(db.pool(), tenant),
+            hub: None,
+        }
+    }
+
+    /// [`Self::new`], asking the hub instead where the daemon database at
+    /// `daemon_database` holds no registry.
+    pub fn for_host(
+        db: &Database,
+        tenant: &TenantContext,
+        daemon_database: Option<&std::path::Path>,
+    ) -> Self {
+        Self {
+            hub: daemon_database.and_then(HubStartingPointUse::for_host),
+            ..Self::new(db, tenant)
+        }
+    }
+
+    /// [`Self::new`] asking `hub` (tests).
+    #[cfg(test)]
+    pub(crate) fn with_hub(
+        db: &Database,
+        tenant: &TenantContext,
+        hub: HubStartingPointUse,
+    ) -> Self {
+        Self {
+            hub: Some(hub),
+            ..Self::new(db, tenant)
         }
     }
 }
 
 #[async_trait::async_trait]
 impl InUseChecker for SessionStoreInUseChecker {
+    fn hub(&self) -> Option<&HubStartingPointUse> {
+        self.hub.as_ref()
+    }
+
     async fn is_in_use(&self, id: &str) -> bool {
+        if let Some(hub) = &self.hub {
+            return hub.in_use(id, None).await;
+        }
         self.sessions.starting_point_in_use(id).await.unwrap_or_else(|err| {
             warn!(
                 error = %err,
@@ -277,6 +461,9 @@ impl InUseChecker for SessionStoreInUseChecker {
     }
 
     async fn is_artifact_in_use(&self, artifact_identity: &str) -> bool {
+        if let Some(hub) = &self.hub {
+            return hub.in_use("", Some(artifact_identity)).await;
+        }
         self.sessions
             .starting_point_artifact_in_use(artifact_identity)
             .await
@@ -1719,7 +1906,11 @@ impl GcStartingPointsArgs {
         let verifier = ProviderSnapshotVerifier;
         let tenant = TenantContext::default();
         let checker = SandboxJobsInUseChecker::new(
-            SessionStoreInUseChecker::new(db, &tenant),
+            SessionStoreInUseChecker::for_host(
+                db,
+                &tenant,
+                ah_local_db::Database::default_daemon_path().ok().as_deref(),
+            ),
             &crate::sandbox_jobs::daemon_sandbox_ledger_dir(),
         );
         let image_backend =
@@ -3365,7 +3556,9 @@ async fn reconciliation_sweep(
             };
 
             if !config.dry_run {
-                let Some(claim) = claim_starting_point_for_gc(store, record, result).await? else {
+                let Some(claim) =
+                    claim_starting_point_for_gc(store, record, checker, result).await?
+                else {
                     continue;
                 };
 
@@ -3537,6 +3730,7 @@ async fn remove_orphaned(
                 record,
                 "orphaned",
                 config,
+                checker,
                 image_backend,
                 result,
             )
@@ -3598,8 +3792,16 @@ async fn remove_stale(
                 reason: format!("stale: older than {} days", config.max_age_days),
             };
 
-            if !delete_starting_point_for_gc(store, record, "stale", config, image_backend, result)
-                .await?
+            if !delete_starting_point_for_gc(
+                store,
+                record,
+                "stale",
+                config,
+                checker,
+                image_backend,
+                result,
+            )
+            .await?
             {
                 continue;
             }
@@ -3663,6 +3865,7 @@ async fn remove_corrupted(
                 record,
                 "corrupted",
                 config,
+                checker,
                 image_backend,
                 result,
             )
@@ -3804,17 +4007,25 @@ async fn should_skip_for_in_use(record: &StartingPointRecord, checker: &dyn InUs
 async fn claim_starting_point_for_gc(
     store: &StartingPointStore,
     record: &StartingPointRecord,
+    checker: &dyn InUseChecker,
     result: &mut GcResult,
 ) -> Result<Option<String>> {
-    let claim = store
-        .claim_for_gc_if_not_in_use(&record.id, record.artifact_identity.as_deref())
-        .await
-        .with_context(|| {
-            format!(
-                "Failed to atomically claim starting point '{}' for garbage collection",
-                record.id
-            )
-        })?;
+    let claim = match checker.hub() {
+        // A hub: the claim is in the file and the sessions are not, so it is
+        // checked, made and checked again.
+        Some(hub) => {
+            claim_on_hub(store, &record.id, record.artifact_identity.as_deref(), hub).await?
+        }
+        None => store
+            .claim_for_gc_if_not_in_use(&record.id, record.artifact_identity.as_deref())
+            .await
+            .with_context(|| {
+                format!(
+                    "Failed to atomically claim starting point '{}' for garbage collection",
+                    record.id
+                )
+            })?,
+    };
     if claim.is_none() {
         debug!(
             "Starting point {} became in use or unavailable before garbage-collection claim",
@@ -3830,6 +4041,7 @@ async fn delete_starting_point_for_gc(
     record: &StartingPointRecord,
     reason: &str,
     config: &GcConfig,
+    checker: &dyn InUseChecker,
     image_backend: &dyn ImageGcBackend,
     result: &mut GcResult,
 ) -> Result<bool> {
@@ -3838,7 +4050,7 @@ async fn delete_starting_point_for_gc(
         return Ok(true);
     }
 
-    let Some(claim) = claim_starting_point_for_gc(store, record, result).await? else {
+    let Some(claim) = claim_starting_point_for_gc(store, record, checker, result).await? else {
         return Ok(false);
     };
     if let Err(delete_error) =
@@ -4088,6 +4300,7 @@ async fn lru_eviction(
             record,
             "lru-eviction",
             config,
+            checker,
             image_backend,
             result,
         )
@@ -4193,6 +4406,7 @@ async fn per_repo_quota_eviction(
                 record,
                 "per-repo-quota",
                 config,
+                checker,
                 image_backend,
                 result,
             )
@@ -6418,5 +6632,180 @@ mod sandbox_job_in_use_tests {
         let file = dir.path().join("sbj_live.json");
         let closed = SandboxJobsInUseChecker::new(DefaultInUseChecker, &file);
         assert!(closed.is_in_use("anything").await);
+    }
+
+    /// R6 on a real PostgreSQL hub: a local starting-point store, the hub's
+    /// sessions, and the hub's daemon (its writer in this process) answering
+    /// the collector's in-use questions.
+    mod on_a_postgres_hub {
+        use super::*;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const SP: &str = "sp-hub";
+
+        /// The hub with `session` (not yet using the starting point), the
+        /// marker beside a `daemon.sqlite` path nothing creates, the route to
+        /// the hub's daemon (with its absence switch), and a local store
+        /// holding the starting point.
+        async fn fixture(
+            session: &str,
+        ) -> (
+            tempfile::TempDir,
+            Database,
+            crate::session_write::SessionWriteRoute,
+            Arc<AtomicBool>,
+            Database,
+        ) {
+            let url = crate::daemon::queue_writer::test_support::postgres_hub_with_session(
+                session, "running",
+            )
+            .await;
+            let hub =
+                Database::open_single_owner_postgres(&url, &ah_local_db::PoolConfig::default())
+                    .await
+                    .expect("the hub's database");
+            let dir = tempfile::tempdir().expect("state directory");
+            let daemon_db = dir.path().join("daemon.sqlite");
+            ah_notification_routing::queue_location::write_postgres(&daemon_db, "hub-test")
+                .expect("the hub's marker");
+            let writer = crate::daemon::session_writer::DaemonSessionWriter::for_hub(
+                &daemon_db,
+                hub.clone(),
+            );
+            let absent = Arc::new(AtomicBool::new(false));
+            let route = crate::session_write::SessionWriteRoute::in_process(&daemon_db, writer)
+                .with_absence(Arc::clone(&absent));
+            let local = Database::open_in_memory().await.expect("the local database");
+            StartingPointStore::new(local.pool(), &TenantContext::default())
+                .insert(&ah_local_db::CreateStartingPointParams {
+                    id: Some(SP.to_string()),
+                    kind: "clean-clone".to_string(),
+                    repo_url: "https://example.invalid/repo.git".to_string(),
+                    base_commit: "abc".to_string(),
+                    working_copy_patch: None,
+                    storage_json: serde_json::json!({
+                        "type": "fs-snapshot",
+                        "snapshot_id": "snap-hub",
+                        "provider_kind": "btrfs",
+                        "snapshot_meta": {}
+                    })
+                    .to_string(),
+                    disk_usage_bytes: 1024,
+                    creation_duration_ms: 1,
+                    artifact: None,
+                })
+                .await
+                .expect("the starting point");
+            (dir, hub, route, absent, local)
+        }
+
+        /// The hub's session `session` starts using the starting point.
+        async fn use_it(hub: &Database, session: &str) {
+            sqlx::query("UPDATE sessions SET base_snapshot_id = $1 WHERE id = $2")
+                .bind(SP)
+                .bind(session)
+                .execute(hub.pool())
+                .await
+                .expect("the hub's session uses the starting point");
+        }
+
+        /// The collector's claim, through a checker asking `hub_use`.
+        async fn claim(local: &Database, hub_use: HubStartingPointUse) -> Option<String> {
+            let tenant = TenantContext::default();
+            let store = StartingPointStore::new(local.pool(), &tenant);
+            let record = store.get(SP).await.expect("read").expect("the starting point");
+            let checker = SessionStoreInUseChecker::with_hub(local, &tenant, hub_use);
+            let mut result = GcResult::default();
+            claim_starting_point_for_gc(&store, &record, &checker, &mut result)
+                .await
+                .expect("the claim runs")
+        }
+
+        /// Whether the starting point is claimable afterwards, so it holds
+        /// no claim: a claim given back leaves it so.
+        async fn unclaimed(local: &Database) -> bool {
+            StartingPointStore::new(local.pool(), &TenantContext::default())
+                .claim_for_gc_if_not_in_use(SP, None)
+                .await
+                .expect("claim")
+                .is_some()
+        }
+
+        fn hub_use(
+            route: &crate::session_write::SessionWriteRoute,
+            dir: &tempfile::TempDir,
+        ) -> HubStartingPointUse {
+            HubStartingPointUse::through(&dir.path().join("daemon.sqlite"), route.clone())
+        }
+
+        /// A starting point no hub session uses is claimed (the positive
+        /// control for (i)-(iv)).
+        #[tokio::test]
+        #[serial_test::parallel(env)]
+        async fn an_unused_starting_point_is_claimed() {
+            let (dir, _hub, route, _absent, local) = fixture("ses-r6-free").await;
+            assert!(claim(&local, hub_use(&route, &dir)).await.is_some());
+            assert!(!dir.path().join("daemon.sqlite").exists());
+        }
+
+        /// (i) A hub session uses the starting point: it is not claimed.
+        #[tokio::test]
+        #[serial_test::parallel(env)]
+        async fn i_a_starting_point_a_hub_session_uses_is_not_claimed() {
+            let (dir, hub, route, _absent, local) = fixture("ses-r6-i").await;
+            use_it(&hub, "ses-r6-i").await;
+            assert_eq!(claim(&local, hub_use(&route, &dir)).await, None);
+            assert!(unclaimed(&local).await, "no claim is left behind");
+        }
+
+        /// (ii) A hub session starts using it between the first check and
+        /// the re-check: the claim is given back and nothing is deleted.
+        #[tokio::test]
+        #[serial_test::parallel(env)]
+        async fn ii_a_use_that_appears_before_the_recheck_gives_the_claim_back() {
+            let (dir, hub, route, _absent, local) = fixture("ses-r6-ii").await;
+            let between = {
+                let hub = hub.clone();
+                Arc::new(move || {
+                    let hub = hub.clone();
+                    Box::pin(async move { use_it(&hub, "ses-r6-ii").await })
+                        as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+                }) as BetweenChecks
+            };
+            let hub_use = hub_use(&route, &dir).with_between_checks(between);
+            assert_eq!(claim(&local, hub_use).await, None);
+            assert!(unclaimed(&local).await, "the claim was given back");
+        }
+
+        /// (iii) No daemon answers on the hub: nothing is claimed.
+        #[tokio::test]
+        #[serial_test::parallel(env)]
+        async fn iii_with_no_daemon_on_the_hub_nothing_is_claimed() {
+            let (dir, _hub, route, absent, local) = fixture("ses-r6-iii").await;
+            absent.store(true, Ordering::SeqCst);
+            assert_eq!(claim(&local, hub_use(&route, &dir)).await, None);
+            assert!(unclaimed(&local).await, "no claim is left behind");
+        }
+
+        /// (iv) The first check says unused and the claim is made, then the
+        /// re-check cannot be made (the daemon stops answering): the claim is
+        /// given back and nothing is deleted.
+        #[tokio::test]
+        #[serial_test::parallel(env)]
+        async fn iv_a_recheck_that_cannot_be_made_gives_the_claim_back() {
+            let (dir, _hub, route, absent, local) = fixture("ses-r6-iv").await;
+            let between = {
+                let absent = Arc::clone(&absent);
+                Arc::new(move || {
+                    absent.store(true, Ordering::SeqCst);
+                    Box::pin(async {})
+                        as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+                }) as BetweenChecks
+            };
+            let hub_use = hub_use(&route, &dir).with_between_checks(between);
+            assert_eq!(claim(&local, hub_use).await, None);
+            assert!(unclaimed(&local).await, "the claim was given back");
+        }
     }
 }

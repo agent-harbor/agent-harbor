@@ -90,6 +90,10 @@ trait VmGcArtifactRegistry {
 struct PersistentVmGcArtifactRegistry {
     database: Database,
     tenant: TenantContext,
+    /// On a hub whose state is in PostgreSQL, the hub's daemon: the in-use
+    /// check asks it, and a claim is checked, made and checked again
+    /// (`crate::gc::claim_on_hub`).
+    hub: Option<crate::gc::HubStartingPointUse>,
 }
 
 impl PersistentVmGcArtifactRegistry {
@@ -102,6 +106,10 @@ impl PersistentVmGcArtifactRegistry {
         Ok(Self {
             database,
             tenant: TenantContext::default(),
+            hub: ah_local_db::Database::default_daemon_path()
+                .ok()
+                .as_deref()
+                .and_then(crate::gc::HubStartingPointUse::for_host),
         })
     }
 
@@ -110,7 +118,25 @@ impl PersistentVmGcArtifactRegistry {
     // `prepare_starting_point_git_bundles` above.
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     fn new(database: Database, tenant: TenantContext) -> Self {
-        Self { database, tenant }
+        Self {
+            database,
+            tenant,
+            hub: None,
+        }
+    }
+
+    /// [`Self::new`] on a hub, asking `hub` (tests).
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    fn on_hub(
+        database: Database,
+        tenant: TenantContext,
+        hub: crate::gc::HubStartingPointUse,
+    ) -> Self {
+        Self {
+            database,
+            tenant,
+            hub: Some(hub),
+        }
     }
 
     fn run<T, F, Fut>(&self, name: &str, operation: F) -> Result<T>
@@ -173,6 +199,11 @@ impl VmGcArtifactRegistry for PersistentVmGcArtifactRegistry {
     fn is_in_use(&self, record_id: &str, artifact_identity: &str) -> Result<bool> {
         let record_id = record_id.to_string();
         let artifact_identity = artifact_identity.to_string();
+        if let Some(hub) = self.hub.clone() {
+            return self.run("ah-vm-gc-check-artifact-use-on-hub", move |_, _| async move {
+                Ok(hub.in_use(&record_id, Some(&artifact_identity)).await)
+            });
+        }
         self.run(
             "ah-vm-gc-check-artifact-use",
             move |database, tenant| async move {
@@ -199,6 +230,21 @@ impl VmGcArtifactRegistry for PersistentVmGcArtifactRegistry {
     ) -> Result<Option<String>> {
         let record_id = record_id.to_string();
         let artifact_identity = artifact_identity.to_string();
+        if let Some(hub) = self.hub.clone() {
+            return self.run(
+                "ah-vm-gc-claim-artifact-on-hub",
+                move |database, tenant| async move {
+                    crate::gc::claim_on_hub(
+                        &StartingPointStore::new(database.pool(), &tenant),
+                        &record_id,
+                        Some(&artifact_identity),
+                        &hub,
+                    )
+                    .await
+                    .with_context(|| format!("claim image-artifact record {record_id} for VM GC"))
+                },
+            );
+        }
         self.run(
             "ah-vm-gc-claim-artifact",
             move |database, tenant| async move {
@@ -13814,6 +13860,72 @@ mod tests { fn actual_test() {} }
             dry_run,
             prune_stopped_executors: false,
         }
+    }
+
+    /// R6 in the VM-artifact collector, on a hub: its claim goes through
+    /// `crate::gc::claim_on_hub`. The hub's answer (a stub daemon here; the
+    /// shared claim has real-PostgreSQL tests in `crate::gc`) decides: in use
+    /// means no claim, no daemon means no claim, unused means the claim.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn on_a_hub_the_vm_collector_claims_only_what_the_hub_says_is_unused() {
+        use crate::session_write::{
+            SessionOp, SessionWriteReply, SessionWriteRoute, StubRoute, Unavailable,
+        };
+        let (temp, database, tenant, _local_registry) = vm_gc_registry_fixture().await;
+        let record = seed_vm_gc_artifact(
+            &database,
+            &tenant,
+            "qemu",
+            "ah-hub-qemu",
+            StartingPointArtifactKind::LocalVmImage,
+            StartingPointExecutionEnvironmentKind::LocalVm,
+            "qemu",
+        )
+        .await;
+        let identity = record.artifact_identity.clone().expect("an image artifact");
+        let daemon_db = temp.path().join("daemon.sqlite");
+        ah_notification_routing::queue_location::write_postgres(&daemon_db, "hub-test")
+            .expect("the hub's marker");
+        let on_hub = |answer: Option<bool>| {
+            let route = SessionWriteRoute::stubbed(
+                &daemon_db,
+                StubRoute(std::sync::Arc::new(move |op: &SessionOp| {
+                    match (op, answer) {
+                        (_, None) => Err(Unavailable("no daemon in this test".to_string())),
+                        (SessionOp::Registry(_), Some(used)) => Ok(SessionWriteReply::Registry {
+                            value: serde_json::Value::Bool(used),
+                        }),
+                        _ => Ok(SessionWriteReply::Done),
+                    }
+                })),
+            );
+            PersistentVmGcArtifactRegistry::on_hub(
+                database.clone(),
+                tenant.clone(),
+                crate::gc::HubStartingPointUse::through(&daemon_db, route),
+            )
+        };
+        // (i) A hub session uses it: no claim.
+        assert_eq!(
+            on_hub(Some(true)).claim_if_not_in_use(&record.id, &identity).expect("claim"),
+            None
+        );
+        assert!(on_hub(Some(true)).is_in_use(&record.id, &identity).expect("check"));
+        // (iii) No daemon: no claim, and it counts as in use.
+        assert_eq!(
+            on_hub(None).claim_if_not_in_use(&record.id, &identity).expect("claim"),
+            None
+        );
+        assert!(on_hub(None).is_in_use(&record.id, &identity).expect("check"));
+        // Unused on the hub: claimed.
+        assert!(
+            on_hub(Some(false))
+                .claim_if_not_in_use(&record.id, &identity)
+                .expect("claim")
+                .is_some()
+        );
+        assert!(!daemon_db.exists());
     }
 
     #[tokio::test]

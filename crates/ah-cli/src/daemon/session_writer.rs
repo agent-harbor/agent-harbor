@@ -507,6 +507,12 @@ pub(crate) async fn execute_registry(
             RegistryOp::RecordWorkspaceFacts { session_id, facts } => {
                 serde_json::to_value(store.record_workspace_facts(&session_id, &facts).await?)?
             }
+            RegistryOp::StartingPointInUse { starting_point_id } => {
+                serde_json::to_value(store.starting_point_in_use(&starting_point_id).await?)?
+            }
+            RegistryOp::StartingPointArtifactInUse { artifact_identity } => serde_json::to_value(
+                store.starting_point_artifact_in_use(&artifact_identity).await?,
+            )?,
             RegistryOp::RecordAccountNotice {
                 session_id,
                 payload,

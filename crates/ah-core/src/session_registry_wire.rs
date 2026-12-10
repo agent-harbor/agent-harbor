@@ -57,6 +57,10 @@ pub enum RegistryOp {
     /// Append a `log` event to the session's events (a launch's account
     /// notice): nothing.
     RecordAccountNotice { session_id: String, payload: String },
+    /// Whether a live or resumable session uses the starting point: `bool`.
+    StartingPointInUse { starting_point_id: String },
+    /// Whether a live or resumable session uses the image artifact: `bool`.
+    StartingPointArtifactInUse { artifact_identity: String },
 }
 
 impl RegistryOp {

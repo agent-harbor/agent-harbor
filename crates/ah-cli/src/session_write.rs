@@ -369,6 +369,9 @@ pub struct SessionWriteRoute {
     /// request exactly as the control socket would carry it.
     #[cfg(test)]
     in_process: Option<std::sync::Arc<crate::daemon::session_writer::DaemonSessionWriter>>,
+    /// Tests only: while set, no daemon answers this route.
+    #[cfg(test)]
+    absent: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// Tests only: how a [`StubRoute`] answers one request.
@@ -407,6 +410,8 @@ impl SessionWriteRoute {
             stub: None,
             #[cfg(test)]
             in_process: None,
+            #[cfg(test)]
+            absent: None,
         }
     }
 
@@ -417,6 +422,16 @@ impl SessionWriteRoute {
             stub: Some(stub),
             ..Self::new(database, PathBuf::from("/nonexistent/stubbed.pid"))
         }
+    }
+
+    /// Tests only: this route, answered by no daemon while `absent` is set.
+    #[cfg(test)]
+    pub(crate) fn with_absence(
+        mut self,
+        absent: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        self.absent = Some(absent);
+        self
     }
 
     /// Tests only: a route to `writer` in this process, which performs each
@@ -505,6 +520,14 @@ impl SessionWriteRoute {
         launch_baseline_wait_ms: Option<u64>,
         op: SessionOp,
     ) -> Result<SessionWriteReply, Unavailable> {
+        #[cfg(test)]
+        if self
+            .absent
+            .as_ref()
+            .is_some_and(|absent| absent.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            return Err(Unavailable("no daemon answers (test)".to_string()));
+        }
         #[cfg(test)]
         if let Some(stub) = &self.stub {
             return (stub.0)(&op);
