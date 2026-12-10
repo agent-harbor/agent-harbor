@@ -1,9 +1,11 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Runs the command [`AgentExecutor::get_agent_command_with_options`] builds,
-//! with the environment [`AgentExecutor::agent_command_env`] gives it, against
-//! a stub `ah`, rather than only inspecting its argv.
+//! Runs the launch the executor prepares against a stub `ah`, exactly as
+//! prepared, rather than only inspecting its argv: the argv and environment
+//! `GenericLocalTaskManager::prepare_session` returns (`PreparedSession`),
+//! which the multiplexer driver spawns, its argv built by
+//! `AgentExecutor::get_agent_command_with_options`.
 //!
 //! The stub models the parse contract that matters here: a direct launcher
 //! (`ah codex …`, `CommonAgentFlags`) has no `--agent-flags` option and clap
@@ -14,10 +16,16 @@
 //! process's environment, never through argv (HL2; an argv value would also
 //! show a credential in a process listing).
 //!
-//! Each run writes the generated argv, the command's stderr and the stub's
-//! report to its own log file under the system temporary directory
-//! (`ah-core-test-logs/<test>.log`), which outlives the test's scratch
-//! directory; a failing assertion prints its path.
+//! The command runs with the prepared environment and nothing else
+//! (`env_clear`), so a task variable the stub reports was passed by the
+//! executor, not by this test or the environment it runs in. (A multiplexer
+//! pane gets `PreparedSession::env` on top of its server's environment, which
+//! does not carry the task's variables either.)
+//!
+//! Each run writes the generated argv, the names of the prepared variables,
+//! the command's stderr and the stub's report to its own log file under the
+//! system temporary directory (`ah-core-test-logs/<test>.log`), which outlives
+//! the test's scratch directory; a failing assertion prints its path.
 
 #![cfg(unix)]
 
@@ -25,9 +33,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use ah_core::WorkingCopyMode;
-use ah_core::agent_executor::{AgentCommandContext, AgentExecutionConfig, AgentExecutor};
-use ah_core::task_manager::{StartingPoint, TaskLaunchParams};
+use ah_core::agent_executor::AgentExecutionConfig;
+use ah_core::task_manager::{StartingPoint, TaskLaunchParams, TaskManager};
+use ah_core::{LocalTaskManager, WorkingCopyMode};
 use ah_domain_types::{
     AcpLaunchCommand, AgentChoice, AgentOutputConfig, AgentSoftware, AgentSoftwareBuild,
     AgentUiStyle,
@@ -198,10 +206,11 @@ impl Run {
     }
 }
 
-/// Build the command for a task with [`task_env`] on `route`, run it against
-/// the stub with the executor's launch environment, and return the stub's
-/// report.
-fn run_generated_command(test_name: &str, route: Route, record: bool) -> Run {
+/// Prepare the launch of a task with [`task_env`] on `route` through the real
+/// executor path (`prepare_session` of a local task manager with its own
+/// database and `AH_HOME` in the scratch directory), run exactly what it
+/// prepared against the stub, and return the stub's report.
+async fn run_prepared_launch(test_name: &str, route: Route, record: bool) -> Run {
     let scratch = tempfile::TempDir::new().expect("tempdir");
     let temp = scratch.path();
     let report = temp.join("stub-report.txt");
@@ -210,6 +219,9 @@ fn run_generated_command(test_name: &str, route: Route, record: bool) -> Run {
     let log = log_dir.join(format!("{test_name}.log"));
     let ah = write_stub_ah(temp, &report);
     let _ah_bin = RestoreEnv::set("AH_BIN", &ah);
+    let ah_home = temp.join("ah-home");
+    std::fs::create_dir_all(&ah_home).expect("create AH_HOME");
+    let _ah_home = RestoreEnv::set("AH_HOME", &ah_home);
 
     let model = route.choice();
     let params = TaskLaunchParams::builder()
@@ -219,7 +231,7 @@ fn run_generated_command(test_name: &str, route: Route, record: bool) -> Run {
         })
         .working_copy_mode(WorkingCopyMode::InPlace)
         .description("stub launch".to_string())
-        .agents(vec![model.clone()])
+        .agents(vec![model])
         .task_id(format!("task-{test_name}"))
         .record(record)
         .record_output(false)
@@ -229,36 +241,43 @@ fn run_generated_command(test_name: &str, route: Route, record: bool) -> Run {
         .build()
         .expect("task launch params");
 
-    let executor = AgentExecutor::new(AgentExecutionConfig {
-        config_file: None,
-        mcp_config_path: None,
-        recording_disabled: false,
-    });
-    let argv = executor
-        .get_agent_command_with_options(
-            &params,
-            &model,
-            AgentCommandContext {
-                session_id: &format!("sess-{test_name}"),
-                cwd: Some(temp),
-                snapshot_id: None,
-                task_manager_socket_path: record.then_some("/tmp/stub-task-manager.sock"),
-                session_socket_path: None,
-            },
-        )
-        .expect("command args");
+    let manager = LocalTaskManager::new_with_db_path(
+        AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        },
+        None,
+        &format!("sqlite:{}", temp.join("task-manager.sqlite").display()),
+    )
+    .await
+    .expect("create the local task manager");
+    let prepared = manager
+        .prepare_session(params)
+        .await
+        .unwrap_or_else(|error| panic!("prepare_session must succeed: {error}"));
+    let argv: Vec<String> = prepared
+        .agent_argv
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
 
-    let output = Command::new(&argv[0])
-        .args(&argv[1..])
-        .envs(AgentExecutor::agent_command_env(&params))
-        .current_dir(temp)
+    // Exactly the prepared launch: its argv, in its working directory, with
+    // its environment and nothing else.
+    let output = Command::new(&prepared.agent_argv[0])
+        .args(&prepared.agent_argv[1..])
+        .env_clear()
+        .envs(prepared.env.iter().map(|(key, value)| (key.as_str(), value.as_str())))
+        .current_dir(&prepared.working_dir)
         .reliable_output()
-        .expect("run generated command against the stub");
+        .expect("run the prepared launch against the stub");
     let report_text = std::fs::read_to_string(&report).unwrap_or_default();
+    let env_names: Vec<&str> = prepared.env.iter().map(|(key, _)| key.as_str()).collect();
     std::fs::write(
         &log,
         format!(
-            "argv: {argv:?}\nstatus: {}\n--- stderr ---\n{}\n--- stub report ---\n{report_text}",
+            "argv: {argv:?}\nprepared env names: {env_names:?}\nstatus: {}\n\
+             --- stderr ---\n{}\n--- stub report ---\n{report_text}",
             output.status,
             String::from_utf8_lossy(&output.stderr),
         ),
@@ -266,7 +285,7 @@ fn run_generated_command(test_name: &str, route: Route, record: bool) -> Run {
     .expect("write test log");
     assert!(
         output.status.success(),
-        "the generated command must parse and run; status {}, log {} ({} bytes)",
+        "the prepared command must parse and run; status {}, log {} ({} bytes)",
         output.status,
         log.display(),
         std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0),
@@ -310,11 +329,11 @@ fn assert_task_env_reached_the_launcher(run: &Run, route: Route) {
     }
 }
 
-#[test]
+#[tokio::test]
 #[serial_test::serial(env)]
-fn agent_executor_unrecorded_launcher_gets_task_env_through_child_environment() {
+async fn agent_executor_unrecorded_launcher_gets_task_env_through_child_environment() {
     let route = Route::DirectLauncher;
-    let run = run_generated_command("unrecorded_launcher_task_env", route, false);
+    let run = run_prepared_launch("unrecorded_launcher_task_env", route, false).await;
     assert_eq!(
         run.lines("recorder=").count(),
         0,
@@ -324,11 +343,11 @@ fn agent_executor_unrecorded_launcher_gets_task_env_through_child_environment() 
     assert_task_env_reached_the_launcher(&run, route);
 }
 
-#[test]
+#[tokio::test]
 #[serial_test::serial(env)]
-fn agent_executor_recorded_launcher_gets_task_env_through_child_environment() {
+async fn agent_executor_recorded_launcher_gets_task_env_through_child_environment() {
     let route = Route::DirectLauncher;
-    let run = run_generated_command("recorded_launcher_task_env", route, true);
+    let run = run_prepared_launch("recorded_launcher_task_env", route, true).await;
     assert_eq!(
         run.lines("recorder=").count(),
         1,
@@ -341,16 +360,17 @@ fn agent_executor_recorded_launcher_gets_task_env_through_child_environment() {
 /// An agent with no direct launcher starts as `ah agent start`, which does
 /// define `--agent-flags` but splits it on whitespace and accepts it once:
 /// the environment is its channel too.
-#[test]
+#[tokio::test]
 #[serial_test::serial(env)]
-fn agent_executor_agent_start_gets_task_env_through_child_environment() {
+async fn agent_executor_agent_start_gets_task_env_through_child_environment() {
     for record in [false, true] {
         let route = Route::AgentStart;
-        let run = run_generated_command(
+        let run = run_prepared_launch(
             &format!("agent_start_task_env_record_{record}"),
             route,
             record,
-        );
+        )
+        .await;
         assert_eq!(
             run.lines("recorder=").count(),
             usize::from(record),
@@ -362,16 +382,17 @@ fn agent_executor_agent_start_gets_task_env_through_child_environment() {
 }
 
 /// An ACP agent under the Agent Harbor UI starts as `ah acp client`.
-#[test]
+#[tokio::test]
 #[serial_test::serial(env)]
-fn agent_executor_acp_client_gets_task_env_through_child_environment() {
+async fn agent_executor_acp_client_gets_task_env_through_child_environment() {
     for record in [false, true] {
         let route = Route::AcpClient;
-        let run = run_generated_command(
+        let run = run_prepared_launch(
             &format!("acp_client_task_env_record_{record}"),
             route,
             record,
-        );
+        )
+        .await;
         assert_eq!(
             run.lines("recorder=").count(),
             usize::from(record),
