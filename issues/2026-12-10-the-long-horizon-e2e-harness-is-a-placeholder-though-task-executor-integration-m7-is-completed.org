@@ -1,0 +1,68 @@
+#+TITLE: The long-horizon E2E harness is a placeholder, though Task-Executor-Integration M7 is marked completed
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: tests/e2e-tests/task-executor-integration
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =LongHorizonTestOrchestrator::setup_with_config=
+  (=tests/e2e-tests/task-executor-integration/src/orchestrator.rs:180-186@3f2dea326c=)
+  has =start_proxy= and =start_server= commented out as "placeholder";
+  =run_task= (:238-261) returns a random task id and no events ("For now,
+  return a placeholder result"); the three end-to-end tests in
+  =tests/strategy_selection.rs:284-320= are =#[ignore]= and only log. No
+  =ah llm-proxy= subcommand or =--mode coordinated= exists. Even wired up,
+  the wrapper template (=agent-wrappers/claude-code-acp.template:26-31=,
+  =src/wrapper.rs:103=, both under the same test crate) exports only
+  =ANTHROPIC_API_URL= (not =ANTHROPIC_BASE_URL=, which =ah-recorder='s
+  =passthrough_recorder.rs:621= sets), exports =AH_E2E_ROLE= as an env var
+  that nothing turns into the =X-AH-E2E-Role= header the proxy reads
+  (=crates/llm-api-proxy/src/scenario/mod.rs:2985=), and uses key
+  =test-key= not =test-key-<role>=; the =CoordinatedScenario= YAML shape
+  is not the format =llm-api-proxy= loads.
+
+  Severity: medium. A done milestone with no working test.
+
+* Expected
+
+  =specs/E2E-Long-Horizon-Testing-Design.md= § Test Orchestrator
+  (:273-343@3f2dea326c): start the mock server in coordinated mode and the
+  REST server, and =run_task= collects SSE events; :259
+  =ah llm-proxy start --mode coordinated ...=.
+  =milestones/Task-Executor-Integration.plan.org:307-319= (M7,
+  =:status: completed=) ticks "Coordinated scenario execution
+  infrastructure" and "Test harness for long-horizon loop verification".
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only. Audit item E2E-1 in
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  - =issues/2026-12-10-the-long-horizon-testing-design-lists-a-session-id-to-role-map-the-proxy-does-not-have.org=
+    (the same design's role-identification list).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test: un-ignore =test_one_off_strategy_selection= in
+  =tests/e2e-tests/task-executor-integration/tests/strategy_selection.rs=
+  and assert that =run_task= returns at least one event and a
+  =strategy_selected= event. It fails today (no proxy or server is
+  started and =run_task= returns no events). A second assertion: a
+  request sent by the installed =claude-code-acp= wrapper reaches the
+  mock proxy under its role (the header or a =test-key-<role>= key), not
+  the default. Control: =test_scenario_parsing= in the same file, which
+  passes today.

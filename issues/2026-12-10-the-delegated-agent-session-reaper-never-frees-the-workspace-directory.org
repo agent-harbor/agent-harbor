@@ -1,0 +1,44 @@
+#+TITLE: The delegated-agent session reaper never frees the workspace directory, and =ephemeral_dirs= are never wiped
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: crates/ah-delegated-agent-session/src/manager.rs, crates/ah-delegated-agent-workspace
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =terminate= (=crates/ah-delegated-agent-session/src/manager.rs:720@3f2dea326c=)
+  tears down the sandbox only; no =remove_dir_all= in the session or
+  workspace crates.
+
+* Expected
+
+  =specs/Delegated-Agent-Layer.md= :391-392 "On session expiry, the
+  directory is wiped"; :517 "terminate sandbox, free workspace"; point 3.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only.
+
+* Related
+
+  - =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, finding DAL-11.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A test in
+  =crates/ah-delegated-agent-session/tests/session_expiry_integration.rs=:
+  create a session, write a file into its workspace and into an
+  =ephemeral_dirs= entry, let it pass =expires_at= and run the reaper.
+  Expected: =workspace_path= no longer exists. Today: it still exists.
+  Control: a session that has not expired keeps its directory.

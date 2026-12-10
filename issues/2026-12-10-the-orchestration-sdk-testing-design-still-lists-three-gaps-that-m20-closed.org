@@ -1,0 +1,49 @@
+#+TITLE: E2E-Orchestration-SDK-Testing-Design still lists three "gaps that must close" that M20 closed
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: specs/E2E-Orchestration-SDK-Testing-Design.md
+  :kind: stale
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =specs/E2E-Orchestration-SDK-Testing-Design.md:144-183, :206@3f2dea326c=
+  says the proxy's =usage= blocks are "hardcoded literals" so budget tests
+  "can[not] be written today", that transitive composition is
+  "unverified", that sibling sets are static, and that M17 is "Blocked on
+  gap 1". =crates/ah-scenario-format/src/model.rs:1673-1684= has
+  =ResponseElement::Usage { usage: TokenUsage }=, roles without a content
+  predicate are refused at load, and
+  =milestones/ah-workflow-commands.milestones.org:4030-4036= (M20) ticks
+  all three gaps.
+
+* Expected
+
+  The section points at M20's two remaining items (the scripted-usage ->
+  =GET /budget= end-to-end test; a =placement:= assertion element).
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only. Audit item E2E-3 in
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate this: it is documentation text the code
+  has moved past. It is confirmed by an independent reader re-checking the
+  quotes in * Observed against the cited code at the current tip, and
+  closed by the edit to the document.
