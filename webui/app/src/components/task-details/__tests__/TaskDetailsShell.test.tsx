@@ -695,7 +695,7 @@ describe('TaskDetailsShell', () => {
         };
       }
 
-      it.fails('the_task_page_opens_with_the_right_sidebar_collapsed_at_900', () => {
+      it('the_task_page_opens_with_the_right_sidebar_collapsed_at_900', () => {
         const { columns, toggle, sidebars, rightWant } = renderPage(900);
         // Opens collapsed, its toggle visible and not pressed; the user's
         // choice (open) is kept for a wider window.
@@ -722,39 +722,33 @@ describe('TaskDetailsShell', () => {
         expect(Math.abs(centre - right)).toBeLessThanOrEqual(1);
       });
 
-      it.fails(
-        'opened where the centre leaves it under 220 px, the right sidebar overlays the centre',
-        () => {
-          // 840: the centre beside the left sidebar (288) and two handles keeps
-          // 360 and leaves 840 - 288 - 8 - 360 = 184 < 220 for the right one.
-          const { columns, toggle } = renderPage(840);
-          expect(screen.queryByTestId('task-details-files-panel')).toBeNull();
-          fireEvent.click(toggle());
-          const open = columns();
-          expect(open.overCentre).toBe(true);
-          expect(open.right).toBe(220);
-          // The left sidebar keeps its width and the centre its room under the
-          // right one; the right one has no resize handle of its own.
-          expect(open.left).toBe(288);
-          expect(open.centre).toBeGreaterThanOrEqual(360);
-          expect(screen.queryByTestId('task-details-right-resize-handle')).toBeNull();
-          expect(screen.getByTestId('task-details-files-panel').getAttribute('role')).toBeNull();
-        },
-      );
+      it('opened where the centre leaves it under 220 px, the right sidebar overlays the centre', () => {
+        // 840: the centre beside the left sidebar (288) and two handles keeps
+        // 360 and leaves 840 - 288 - 8 - 360 = 184 < 220 for the right one.
+        const { columns, toggle } = renderPage(840);
+        expect(screen.queryByTestId('task-details-files-panel')).toBeNull();
+        fireEvent.click(toggle());
+        const open = columns();
+        expect(open.overCentre).toBe(true);
+        expect(open.right).toBe(220);
+        // The left sidebar keeps its width and the centre its room under the
+        // right one; the right one has no resize handle of its own.
+        expect(open.left).toBe(288);
+        expect(open.centre).toBeGreaterThanOrEqual(360);
+        expect(screen.queryByTestId('task-details-right-resize-handle')).toBeNull();
+        expect(screen.getByTestId('task-details-files-panel').getAttribute('role')).toBeNull();
+      });
 
-      it.fails(
-        'widening the window to where the even split fits shows the right sidebar the width hid',
-        () => {
-          const { columns, toggle, resize } = renderPage(900);
-          expect(screen.queryByTestId('task-details-files-panel')).toBeNull();
-          resize(1280);
-          expect(toggle().getAttribute('aria-pressed')).toBe('true');
-          const { right, centre } = columns();
-          expect(Math.abs(centre - right)).toBeLessThanOrEqual(1);
-        },
-      );
+      it('widening the window to where the even split fits shows the right sidebar the width hid', () => {
+        const { columns, toggle, resize } = renderPage(900);
+        expect(screen.queryByTestId('task-details-files-panel')).toBeNull();
+        resize(1280);
+        expect(toggle().getAttribute('aria-pressed')).toBe('true');
+        const { right, centre } = columns();
+        expect(Math.abs(centre - right)).toBeLessThanOrEqual(1);
+      });
 
-      it.fails('a right sidebar the user closed stays closed when the window widens', () => {
+      it('a right sidebar the user closed stays closed when the window widens', () => {
         const { toggle, resize, sidebars, rightWant } = renderPage(900);
         fireEvent.click(toggle());
         fireEvent.click(toggle());
@@ -806,7 +800,7 @@ describe('TaskDetailsShell', () => {
           leftVisible: true,
           rightVisible: true,
         }),
-      ).toEqual({ left: 288, right: 384 });
+      ).toEqual({ left: 288, right: 384, rightOverCentre: false });
       // A 980 px canvas (a 1280 window with Storybook's sidebar): the right gives
       // 60 px, so the centre keeps 360 px beside the two 4 px handles.
       expect(
@@ -817,8 +811,10 @@ describe('TaskDetailsShell', () => {
           leftVisible: true,
           rightVisible: true,
         }),
-      ).toEqual({ left: 288, right: 324 });
-      // Narrower still: both stop at 220.
+      ).toEqual({ left: 288, right: 324, rightOverCentre: false });
+      // Narrower still: the centre leaves the right one 700 - 288 - 8 - 360 = 44
+      // px, under its 220 px minimum, so it stops at 220 over the centre and
+      // the left one keeps its width (task-details.md § 3.1, TDP-18).
       expect(
         fitSidebarWidths({
           width: 700,
@@ -827,7 +823,18 @@ describe('TaskDetailsShell', () => {
           leftVisible: true,
           rightVisible: true,
         }),
-      ).toEqual({ left: 220, right: 220 });
+      ).toEqual({ left: 288, right: 220, rightOverCentre: true });
+      // Narrower again: the centre beside the left one alone and its handle
+      // needs 600 - 4 - 360 = 236, so the left one gives the rest.
+      expect(
+        fitSidebarWidths({
+          width: 600,
+          left: 288,
+          right: 384,
+          leftVisible: true,
+          rightVisible: true,
+        }),
+      ).toEqual({ left: 236, right: 220, rightOverCentre: true });
       // A hidden sidebar takes nothing.
       expect(
         fitSidebarWidths({
@@ -837,7 +844,7 @@ describe('TaskDetailsShell', () => {
           leftVisible: false,
           rightVisible: true,
         }),
-      ).toEqual({ left: 0, right: 384 });
+      ).toEqual({ left: 0, right: 384, rightOverCentre: false });
     });
 
     it('widens the sidebar to the full width when a drag goes on past its widest', () => {

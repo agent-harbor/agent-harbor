@@ -334,14 +334,56 @@ function OverlayBar(props: { label: string; onClose: () => void; side: 'left' | 
 }
 
 /**
+ * The room the centre and the right sidebar share in a shell `width` px wide:
+ * the shell less the left sidebar, when it shows, and the two columns' resize
+ * handles.
+ */
+function sharedWithCentre(input: { width: number; left: number; leftVisible: boolean }): number {
+  return input.width - (input.leftVisible ? input.left + HANDLE_PX : 0) - HANDLE_PX;
+}
+
+/**
+ * The right sidebar's default width, until the viewer drags it: half of the
+ * room it shares with the centre, so the two are equal within 1 px
+ * (RS-AREQ19, RSB-44), and never under {@link MIN_SIDEBAR}.
+ */
+function evenSplitRight(shared: number): number {
+  return Math.max(MIN_SIDEBAR, Math.floor(shared / 2));
+}
+
+/**
+ * Whether a page opening in a shell `width` px wide, with no width the viewer
+ * dragged, starts with its right sidebar collapsed to its toggle
+ * (task-details.md § 3.1, TDP-18): the even split would leave the centre
+ * under its {@link MIN_CENTER} px minimum beside the right sidebar. With the
+ * left sidebar at 288 px that is below 1016 px, so at 900 the page opens with
+ * the centre beside the left sidebar alone; at 1280 the two split evenly.
+ */
+export function rightSidebarStartsCollapsed(input: {
+  width: number;
+  left: number;
+  leftVisible: boolean;
+}): boolean {
+  const shared = sharedWithCentre(input);
+  return shared - evenSplitRight(shared) < MIN_CENTER;
+}
+
+/**
  * The widths the two sidebars get in a shell `width` px wide: what the viewer
- * dragged them to, narrowed (the right one first, then the left, never below
- * {@link MIN_SIDEBAR}) so that the centre keeps {@link MIN_CENTER} px beside
- * them and their resize handles (LSB-40, WUI-SH-5: at 900 the centre is 360). A
- * sidebar the viewer turned on therefore always shows, whatever the window's
- * breakpoint (the operator, 2026-11-18: "The button for toggling the right
- * sidebar also still doesn't work" — below the `xl` breakpoint it used to be
- * hidden by CSS whatever the toggle said).
+ * dragged them to, narrowed so that the centre keeps {@link MIN_CENTER} px
+ * beside them and their resize handles (LSB-40, WUI-SH-5). A sidebar the
+ * viewer turned on therefore always shows, whatever the window's breakpoint
+ * (the operator, 2026-11-18: "The button for toggling the right sidebar also
+ * still doesn't work" — below the `xl` breakpoint it used to be hidden by CSS
+ * whatever the toggle said).
+ *
+ * The right sidebar gives first: it takes what the centre leaves above its
+ * minimum, down to {@link MIN_SIDEBAR}. Where that is less, it overlays the
+ * centre at its minimum instead (`rightOverCentre`: it and its handle then
+ * take no room beside the centre), and the left sidebar keeps its width
+ * (task-details.md § 3.1, TDP-18: at 900 the right sidebar is ≈ 244 px beside
+ * a 360 px centre). The left one gives last, only what the centre needs beside
+ * it alone, never below {@link MIN_SIDEBAR}.
  */
 export function fitSidebarWidths(input: {
   width: number;
@@ -349,22 +391,29 @@ export function fitSidebarWidths(input: {
   right: number;
   leftVisible: boolean;
   rightVisible: boolean;
-}): { left: number; right: number } {
+}): { left: number; right: number; rightOverCentre: boolean } {
   let left = input.leftVisible ? input.left : 0;
   let right = input.rightVisible ? input.right : 0;
   // Each visible sidebar's resize handle takes its width too.
   const handles = HANDLE_PX * (Number(input.leftVisible) + Number(input.rightVisible));
   let excess = left + right + handles + MIN_CENTER - input.width;
+  let rightOverCentre = false;
   if (excess > 0 && input.rightVisible) {
     const give = Math.min(excess, Math.max(0, right - MIN_SIDEBAR));
     right -= give;
     excess -= give;
+    if (excess > 0) {
+      // Not even its minimum fits beside the centre: over it, the right
+      // sidebar and its handle give the centre back their room.
+      rightOverCentre = true;
+      excess -= right + HANDLE_PX;
+    }
   }
   if (excess > 0 && input.leftVisible) {
     const give = Math.min(excess, Math.max(0, left - MIN_SIDEBAR));
     left -= give;
   }
-  return { left, right };
+  return { left, right, rightOverCentre };
 }
 
 /** How far past the centre's minimum a drag must go to widen a sidebar to the full width. */
@@ -487,17 +536,55 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
     width() -
     (props.layout.isTaskListVisible ? left() + HANDLE_PX : 0) -
     (props.layout.isFilesVisible ? HANDLE_PX : 0);
-  const right = () => rightDragged() ?? Math.max(MIN_SIDEBAR, Math.floor(shared() / 2));
+  const right = () => rightDragged() ?? evenSplitRight(shared());
+  // Whether the right sidebar is collapsed because the page opened too narrow
+  // for the even split (task-details.md § 3.1): the width, not the user, hid
+  // it, and it shows again once the window is wide enough.
+  const [rightCollapsedForWidth, setRightCollapsedForWidth] = createSignal(false);
+  const evenSplitTooNarrow = () =>
+    rightSidebarStartsCollapsed({
+      width: width(),
+      left: left(),
+      leftVisible: props.layout.isTaskListVisible,
+    });
   onMount(() => {
     if (!root) return;
     // A dragged quiet scrollbar stays shown when the pointer leaves its area.
     onCleanup(trackScrollbarActivity(root));
     setRootWidth(root.clientWidth || 1440);
+    // The page opens with no width the viewer dragged (`rightDragged` is
+    // null): too narrow for the even split, the right sidebar starts collapsed
+    // to its toggle, the user's saved choice kept (`onSidebarHide`'s
+    // 'layout'). Narrower than both sidebars beside the centre, the
+    // one-at-a-time and overlay rules (WUI-SH-12) decide instead.
+    if (
+      props.layout.isFilesVisible &&
+      rightDragged() === null &&
+      sidebarPresentation(width()) === 'side-by-side' &&
+      evenSplitTooNarrow()
+    ) {
+      setRightCollapsedForWidth(true);
+      props.onSidebarHide?.('right', 'layout');
+    }
     if (typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(() => setRootWidth(root?.clientWidth || 1440));
     observer.observe(root);
     onCleanup(() => observer.disconnect());
   });
+  // Once the user shows it, the collapse is over; once the window widens to
+  // where the even split fits, the right sidebar shows again. Only the width
+  // brings it back: hiding the left sidebar leaves it to its toggle.
+  createEffect(
+    on([width, () => props.layout.isFilesVisible], ([, filesVisible]) => {
+      if (!untrack(rightCollapsedForWidth)) return;
+      if (filesVisible) {
+        setRightCollapsedForWidth(false);
+      } else if (!untrack(evenSplitTooNarrow)) {
+        setRightCollapsedForWidth(false);
+        props.onSidebarsFit?.();
+      }
+    }),
+  );
   const fitted = () =>
     fitSidebarWidths({
       width: width(),
@@ -506,16 +593,28 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
       leftVisible: props.layout.isTaskListVisible,
       rightVisible: props.layout.isFilesVisible,
     });
+  // How the sidebars sit at this width (shell-layout.ts, WUI-SH-12): beside
+  // the centre, one at a time, or one as a full-screen overlay.
+  const presentation = () => sidebarPresentation(width());
+  const overlayMode = () => presentation() === 'overlay';
+  // The right sidebar over the centre, at its minimum, where the centre
+  // leaves it less beside it (fitSidebarWidths; TDP-18). A maximized sidebar
+  // and the full-screen overlay take the place of this.
+  const rightOverCentre = () => !overlayMode() && !props.expanded && fitted().rightOverCentre;
   // The centre's minimum with the resize handles beside it (as fitSidebarWidths).
   const centreFloor = () =>
     MIN_CENTER +
-    HANDLE_PX * (Number(props.layout.isTaskListVisible) + Number(props.layout.isFilesVisible));
+    HANDLE_PX *
+      (Number(props.layout.isTaskListVisible) +
+        Number(props.layout.isFilesVisible && !rightOverCentre()));
   const clamp = (w: number, other: number) =>
     Math.max(MIN_SIDEBAR, Math.min(w, width() - other - centreFloor()));
   // The other sidebar's width as drawn (fitted to the shell), not as dragged:
   // below the widths that fit both, the drawn one is narrower, and measuring
-  // against the dragged one would stop (and widen) a sidebar too early.
-  const otherWidth = (side: 'left' | 'right') => fitted()[side === 'left' ? 'right' : 'left'];
+  // against the dragged one would stop (and widen) a sidebar too early. Over
+  // the centre, the right one takes none of its room.
+  const otherWidth = (side: 'left' | 'right') =>
+    side === 'left' ? (rightOverCentre() ? 0 : fitted().right) : fitted().left;
   const toggleFull = (side: 'left' | 'right') =>
     props.onExpandedChange?.(props.expanded === side ? null : side);
   // Where the pointer would have put the edge, unclamped, since the drag began:
@@ -547,10 +646,6 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
     raw = undefined;
     setDragging(false);
   };
-  // How the sidebars sit at this width (shell-layout.ts, WUI-SH-12): beside
-  // the centre, one at a time, or one as a full-screen overlay.
-  const presentation = () => sidebarPresentation(width());
-  const overlayMode = () => presentation() === 'overlay';
   // The sidebar shown last, the one that stays where only one fits.
   const [lastShown, setLastShown] = createSignal<'left' | 'right'>('right');
   createEffect(
@@ -670,6 +765,9 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
   const asideClass = (side: 'left' | 'right') => {
     if (overlaySide() === side) return 'absolute inset-0 z-30 flex';
     if (overlayMode()) return 'hidden';
+    // Over the centre's right edge, below the full-screen overlay's layer.
+    if (side === 'right' && rightOverCentre())
+      return 'absolute inset-y-0 right-0 z-20 flex border-l border-bdr shadow-lg';
     return 'flex flex-none';
   };
   // Shown as the overlay, the sidebar is a modal dialog named after it.
@@ -733,7 +831,7 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
       </section>
 
       <Show when={props.layout.isFilesVisible}>
-        <Show when={handles()}>
+        <Show when={handles() && !rightOverCentre()}>
           <ResizeHandle
             side="right"
             value={right()}
@@ -754,6 +852,7 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
           aria-modal={isOverlay('right') ? 'true' : undefined}
           aria-label={isOverlay('right') ? overlayLabel('right') : undefined}
           data-overlay={isOverlay('right') ? '' : undefined}
+          data-over-centre={rightOverCentre() ? '' : undefined}
         >
           <Show when={overlaySide() === 'right'}>
             <OverlayBar
