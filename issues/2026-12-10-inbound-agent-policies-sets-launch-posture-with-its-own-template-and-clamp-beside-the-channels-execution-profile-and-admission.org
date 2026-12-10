@@ -1,0 +1,147 @@
+#+TITLE: Inbound-Agent-Policies sets launch posture with its own template and clamp beside the channel's execution profile and admission
+
+* Issue
+  :PROPERTIES:
+  :status: provisional (awaiting decision)
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 85225edc19 (spec deep review, spec and code reading; not run)
+  :area: specs/Inbound-Agent-Policies.md § Summary, § Policy Model, § Data Model, § Enforcement Wiring
+  :spec: specs/Inbound-Agent-Policies.md; specs/External-Conversation-Routing.md § Conversation dispatch; specs/Execution-Profiles.md § Overview, § Admission; specs/Voice-Apps.md; specs/Organizations-and-Teams.md § Resolved decisions
+  :kind: contradiction
+  :severity: medium
+  :source: review-ah-p3, spec deep review of Inbound-Agent-Policies.md, 2026-12-10
+  :END:
+
+* Observed
+
+  Found by reading; nothing was run. Lines are at agents 85225edc19.
+  Inbound-Agent-Policies.md is =status: Draft= (last updated 2026-07-10). Its
+  milestones M0 to M4 are all planned.
+
+  *Two sources of launch posture.* The spec says nothing sets the launch
+  posture of inbound sessions: "Today the /launch parameters/ of those
+  sessions are implicit: nothing lets an operator say ..."
+  (Inbound-Agent-Policies.md:15-16). It defines a "session template" with
+  its own JSON schema (:178-179). The template covers "workspace, filesystem
+  starting point, sandbox profile (up to full VM isolation), egress policy,
+  credential scope, autonomy/consent boundary, runtime and budget caps, and
+  delivery rights" (:23-26). It has its own enforcement point: "The REST
+  layer *clamps* every launch parameter to the template" (:194-195). The
+  file never mentions execution profiles or admission (=rg -i
+  'execution.profile|admission' specs/Inbound-Agent-Policies.md=: no match),
+  and no milestone of milestones/Inbound-Agent-Policies.milestones.org does
+  either.
+
+  The shipped inbound path is built on execution profiles. External-Conversation-Routing
+  § Conversation dispatch (✓, WA5): "An inbound chat message that the
+  dispatcher routes to an agent becomes an ordinary *task created through
+  admission*" (External-Conversation-Routing.md:1360-1362), and "*Settings
+  come only from authenticated configuration.* A channel registration ...
+  carries the launch settings: =execution_profile=" (:1371-1374). The code
+  says the same: "*The launch settings come only from the channel
+  registration*" (crates/ah-rest-server/src/conversation_dispatch.rs:25-27).
+  Execution-Profiles.md:12-13: "Webhooks, schedules, persistent agents, and
+  incoming conversations reference the same profile schema." That schema
+  already has the template's fields under other names and value sets
+  (=sandbox-profile=, =auto-answer=, =credential-refs=, =network=, =budget=,
+  =max-runtime=, =delivery=; Execution-Profiles.md:54-72).
+
+  One neighbouring spec already assumes a rule this spec does not state:
+  "launched under the app's execution profile, narrowed by the voice inbound
+  policy that matched the trigger" (Voice-Apps.md:83-84).
+
+  *Value sets differ.* The template's sandbox list is "=vm=, =container=,
+  =local=" (Inbound-Agent-Policies.md:88). =container= is gone:
+  "(=devcontainer= in place of =container=; =firejail= removed) (SBP-M2)"
+  (Sandbox-Profiles.md:428-429).
+
+  *Unbound senders have no tenant or Manager.* The built-in =quarantine=
+  policy is the "global default for =unbound= senders", with "=workspace:
+  none=" and "=manager_involvement: triage=" (Inbound-Agent-Policies.md:99-104).
+  But:
+  - a policy is "a tenant-scoped rule" (:68). Organizations-and-Teams.md:541
+    records "=Inbound-Agent-Policies.md= — "tenant-scoped rule" →
+    *team-scoped rule*" under § Resolved decisions, and this spec was never
+    changed to match;
+  - an unbound sender to the shared platform bot belongs to no tenant. The
+    shipped code says "the platform bot has no tenant scope of its own ... No
+    session for unbound users" (crates/ah-rest-server/src/channel_inbound.rs:1132-1137);
+  - "Each workspace on a server has exactly one Manager Agent"
+    (Workspaces.md:251), so nothing names the Manager that triages a
+    =workspace: none= session.
+
+* Expected
+
+  One rule for an inbound session's launch posture. Not specified which.
+  Proposed:
+  - The Policy Model and Enforcement Wiring are rewritten on top of
+    execution profiles. By provenance, a policy selects an execution
+    profile, or narrows the channel registration's profile with the profile
+    merge rules.
+  - The conversation dispatcher applies the policy before admission, so
+    admission stays the only clamp.
+  - The template schema becomes a profile reference or a profile overlay.
+  - The sandbox values follow Sandbox-Profiles.md.
+  - The spec states which tenant's (or team's) policy applies to an unbound
+    sender on a shared platform bot, and which Manager triages a session
+    with no workspace.
+
+* Evidence
+
+  Inferred from reading specs/Inbound-Agent-Policies.md,
+  specs/External-Conversation-Routing.md, specs/Execution-Profiles.md,
+  specs/Sandbox-Profiles.md, specs/Voice-Apps.md,
+  specs/Organizations-and-Teams.md, specs/Workspaces.md and
+  crates/ah-rest-server at agents 85225edc19. Nothing was run. None of the
+  cited text or code had changed at agents e7c6710207.
+
+  Checked by an independent reader (Opus, 2026-12-10), which upheld the
+  finding and changed it as follows:
+  - severity lowered from high to medium: the spec is a Draft and nothing in
+    use depends on it;
+  - the unbound-sender part is restated as unspecified tenant and Manager
+    attribution. The spec claims that case (:38-39) and extends the
+    dispatcher's resolution flow (:188-189), so replacing the onboarding
+    hint is a planned change, not a contradiction;
+  - the External-Conversation-Routing room-path quotes were replaced by the
+    shipped platform-bot code;
+  - Voice-Apps.md:83-84 was added;
+  - "drifted" became "differ".
+
+  Not filed here: whether unbound mail may start a session at all.
+  Communication-Channels.md:810-812 and EML-AREQ1 (:827-828) drop unbound
+  mail, and :246 defers session-starting mail to this spec. That is a
+  question for the developer.
+
+* Related
+
+  None found in =issues/=.
+
+* Confirmation
+
+  Not yet confirmed. Inbound policies are not implemented. The independent
+  reading above stands in for the test until the owner decides.
+
+  Once M1/M2 exist, an integration test in crates/ah-rest-server:
+  1. Register a channel with an execution profile that grants
+     =credential-refs=.
+  2. Add an inbound policy with an empty =credential_scope= that matches the
+     sender.
+  3. Deliver a message.
+  4. Assert that the created task's admitted contract carries no credential
+     refs.
+  Control: without the policy, the task carries the profile's refs.
+
+* Decision needed
+
+  Is an inbound policy an execution-profile selector or narrowing, applied
+  before admission, or a separate template clamped at the REST layer? And
+  whose policy governs an unbound platform-bot sender?
+  - Profile-based (the proposal): supported by
+    External-Conversation-Routing.md:1360-1374 (shipped),
+    Execution-Profiles.md:12-13 and Voice-Apps.md:83-84.
+  - Separate template: supported only by this Draft.
+  The tenant-versus-team scope (Organizations-and-Teams.md:541) records no
+  approver. The owner of Inbound-Agent-Policies decides before M0. The
+  answer changes the § Policy Model, § Data Model and § Enforcement Wiring
+  of this spec, the template schema, and milestones M0 to M2.
