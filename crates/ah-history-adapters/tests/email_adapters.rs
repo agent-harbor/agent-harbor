@@ -386,15 +386,38 @@ async fn imap_pages_by_uid_and_survives_a_uidvalidity_change() {
     );
 }
 
+/// What the scripted loopback IMAP server received and sent.
+#[derive(Debug, Default)]
+struct ImapLog {
+    /// Each command line after `LOGIN` (which carries the password).
+    commands: Vec<String>,
+    /// The size of each message literal it sent, in order.
+    literals: Vec<usize>,
+}
+
 /// A scripted loopback IMAP server: the greeting, `LOGIN` (accepting one
 /// password), `EXAMINE`, `UID SEARCH`, `UID FETCH` and `LOGOUT`, in the
 /// response forms of RFC 9051 §§ 7.1, 7.3.1, 7.4.2, 7.5.2.
 async fn fake_imap(password: &'static str, messages: Vec<(u32, String)>) -> u16 {
+    scripted_imap(password, messages).await.0
+}
+
+/// [`fake_imap`], also answering `RFC822.SIZE` and the partial fetch
+/// `BODY.PEEK[]<0.N>` (RFC 9051 § 6.4.5: the first `N` octets, returned as
+/// `BODY[]<0>`), and recording what it received and sent.
+async fn scripted_imap(
+    password: &'static str,
+    messages: Vec<(u32, String)>,
+) -> (u16, Arc<std::sync::Mutex<ImapLog>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = listener.local_addr().expect("addr").port();
+    let log = Arc::new(std::sync::Mutex::new(ImapLog::default()));
+    let messages = Arc::new(messages);
+    let server_log = Arc::clone(&log);
     tokio::spawn(async move {
         while let Ok((socket, _)) = listener.accept().await {
-            let messages = messages.clone();
+            let messages = Arc::clone(&messages);
+            let log = Arc::clone(&server_log);
             tokio::spawn(async move {
                 let (read, mut write) = socket.into_split();
                 let mut lines = BufReader::new(read).lines();
@@ -404,6 +427,9 @@ async fn fake_imap(password: &'static str, messages: Vec<(u32, String)>) -> u16 
                     let tag = parts.next().unwrap_or("*").to_string();
                     let command = parts.next().unwrap_or("").to_ascii_uppercase();
                     let rest = parts.next().unwrap_or("").to_string();
+                    if command != "LOGIN" {
+                        log.lock().expect("log").commands.push(format!("{command} {rest}"));
+                    }
                     let reply = match command.as_str() {
                         "LOGIN" if rest.contains(password) => {
                             format!("{tag} OK LOGIN completed\r\n")
@@ -424,17 +450,46 @@ async fn fake_imap(password: &'static str, messages: Vec<(u32, String)>) -> u16 
                             )
                         }
                         "UID" if rest.to_ascii_uppercase().starts_with("FETCH") => {
+                            let items = rest.to_ascii_uppercase();
                             let set = rest.split_whitespace().nth(1).unwrap_or("");
                             let wanted: Vec<u32> =
                                 set.split(',').filter_map(|u| u.parse().ok()).collect();
+                            // `BODY.PEEK[]<0.N>`: the first N octets.
+                            let partial: Option<usize> = items
+                                .split_once("BODY.PEEK[]<0.")
+                                .and_then(|(_, tail)| tail.split_once('>'))
+                                .and_then(|(n, _)| n.parse().ok());
                             let mut out = String::new();
                             for (seq, (uid, raw)) in messages.iter().enumerate() {
-                                if wanted.contains(uid) {
-                                    out.push_str(&format!(
-                                        "* {} FETCH (UID {uid} BODY[] {{{}}}\r\n{raw})\r\n",
-                                        seq + 1,
-                                        raw.len()
-                                    ));
+                                if !wanted.contains(uid) {
+                                    continue;
+                                }
+                                let mut attributes = format!("UID {uid}");
+                                if items.contains("RFC822.SIZE") {
+                                    attributes.push_str(&format!(" RFC822.SIZE {}", raw.len()));
+                                }
+                                let literal = if let Some(n) = partial {
+                                    attributes.push_str(" BODY[]<0>");
+                                    Some(&raw[..n.min(raw.len())])
+                                } else if items.contains("BODY.PEEK[]") {
+                                    attributes.push_str(" BODY[]");
+                                    Some(raw.as_str())
+                                } else {
+                                    None
+                                };
+                                match literal {
+                                    Some(literal) => {
+                                        log.lock().expect("log").literals.push(literal.len());
+                                        out.push_str(&format!(
+                                            "* {} FETCH ({attributes} {{{}}}\r\n{literal})\r\n",
+                                            seq + 1,
+                                            literal.len()
+                                        ));
+                                    }
+                                    None => out.push_str(&format!(
+                                        "* {} FETCH ({attributes})\r\n",
+                                        seq + 1
+                                    )),
                                 }
                             }
                             out.push_str(&format!("{tag} OK FETCH completed\r\n"));
@@ -450,7 +505,7 @@ async fn fake_imap(password: &'static str, messages: Vec<(u32, String)>) -> u16 
             });
         }
     });
-    port
+    (port, log)
 }
 
 /// The real IMAP client against a loopback server: it logs in, examines,
@@ -480,6 +535,95 @@ async fn the_real_imap_client_reads_a_mailbox() {
     let error = adapter.page(None).await.expect_err("refused");
     assert!(matches!(error, AdapterError::Auth { .. }), "{error}");
     assert!(!error.to_string().contains("not-the-password"));
+}
+
+/// The real IMAP client never asks for a message whole before it knows its
+/// size: it fetches `RFC822.SIZE` first, then each message in a command of
+/// its own, a message within the bound whole (`BODY.PEEK[]`) and one above
+/// it only up to the bound (`BODY.PEEK[]<0.N>`), so a server holding a
+/// message larger than `MAX_MESSAGE_BYTES` never sends more than the bound
+/// for it, and the message is still threaded by its headers.
+#[tokio::test]
+async fn the_real_imap_client_never_fetches_a_message_above_the_bound_whole() {
+    use ah_history_adapters::email::MAX_MESSAGE_BYTES;
+    // An oversized literal: its headers, then a body that takes it past the
+    // bound.
+    let mut oversized = mail(
+        "huge@mail.example",
+        None,
+        "Fixture Ada <ada@mail.example>",
+        "Tue, 20 Oct 2026 11:00:00 +0000",
+        "The heron survey scans.",
+    );
+    let line = format!("{}\r\n", "x".repeat(76));
+    oversized.push_str(&line.repeat(MAX_MESSAGE_BYTES / line.len() + 1024));
+    assert!(oversized.len() > MAX_MESSAGE_BYTES);
+    let (port, log) = scripted_imap(
+        "fixture-imap-password",
+        vec![(4, root_mail()), (5, oversized)],
+    )
+    .await;
+    let server = ImapAccount {
+        port,
+        mailboxes: vec!["INBOX".to_string()],
+        ..imap_server()
+    };
+    let api = RealImapApi::new(server.clone(), Secret::new("fixture-imap-password"));
+    let adapter = ImapAdapter::new(api, &server, None).expect("adapter");
+    let page = adapter.page(None).await.expect("page");
+    assert!(page.complete);
+
+    let log = log.lock().expect("log");
+    let fetches: Vec<&String> =
+        log.commands.iter().filter(|c| c.to_ascii_uppercase().starts_with("UID FETCH")).collect();
+    for fetch in fetches.iter().filter(|c| c.contains("BODY")) {
+        let set = fetch.split_whitespace().nth(2).unwrap_or("");
+        assert!(
+            set.parse::<u32>().is_ok(),
+            "each body is fetched in a command of its own: {fetch}"
+        );
+    }
+    let position = |needle: &str| fetches.iter().position(|c| c.contains(needle));
+    let sized = position("RFC822.SIZE").expect("RFC822.SIZE fetched");
+    let whole = |uid: u32| {
+        fetches.iter().position(|c| {
+            c.starts_with(&format!("UID FETCH {uid} ")) && c.contains("BODY.PEEK[])")
+        })
+    };
+    let partial = |uid: u32| {
+        fetches.iter().position(|c| {
+            c.starts_with(&format!("UID FETCH {uid} "))
+                && c.contains(&format!("BODY.PEEK[]<0.{MAX_MESSAGE_BYTES}>"))
+        })
+    };
+    assert!(
+        whole(4).is_some_and(|body| body > sized),
+        "the message within the bound is fetched whole, after its size: {fetches:?}"
+    );
+    assert_eq!(
+        whole(5),
+        None,
+        "the message above the bound is never fetched whole: {fetches:?}"
+    );
+    assert!(
+        partial(5).is_some_and(|body| body > sized),
+        "the message above the bound is fetched up to the bound: {fetches:?}"
+    );
+    assert!(
+        log.literals.iter().all(|sent| *sent <= MAX_MESSAGE_BYTES),
+        "no literal above the bound was sent: {:?}",
+        log.literals
+    );
+
+    let titles: Vec<&str> =
+        page.conversations.iter().map(|c| c.conversation.title.as_str()).collect();
+    assert_eq!(page.conversations.len(), 2, "both threads: {titles:?}");
+    let huge = page
+        .conversations
+        .iter()
+        .find(|c| c.messages[0].message.body.contains("heron survey"))
+        .expect("the oversized message is threaded by its headers");
+    assert_eq!(huge.conversation.title, "Heron budget");
 }
 
 fn at(seconds: i64) -> chrono::DateTime<chrono::Utc> {
