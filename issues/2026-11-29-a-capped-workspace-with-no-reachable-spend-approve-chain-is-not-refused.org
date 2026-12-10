@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (hand-off to the Workspace Templates campaign)
+  :status: resolved
+  :resolved: 2026-12-09
   :recorded: 2026-11-29
   :observed_in: agent-harbor spend-otel @ 514e4e0ed0f
   :area: crates/ah-org-context/src/lib.rs (OrgContext::with_governance_from_config), specs/Workspace-Templates.md
@@ -103,3 +104,46 @@
     Outstanding Tasks entry is blocked on this issue).
   - milestones/2026-10-22-Workspace-Templates-and-Org-Chart.milestones.org,
     which owns =OrgContext::with_governance_from_config= (M4).
+
+* Resolution (2026-12-09, Spend Circuit-Breakers round O)
+
+  Commit: (to be filled by the reviewer). Taken up by the Spend
+  Circuit-Breakers coordinator on the operator's decision M7-2 (a), in the
+  Workspace Templates code and spec it belongs to.
+
+  =OrgContext::with_governance_from_config= refuses, whatever the autonomy
+  mode, a workspace whose =CircuitBreakerPolicy= has a ceiling (either
+  option, or the =[org.spend]= envelope standing in for the monthly one) and
+  whose =spend.approve= (else =default=) chain has nobody reachable, with
+  =OrgContextError::Governance { key: "org.escalation.spend.approve", .. }=
+  naming the case: no chain, the chain's roles held by nobody, or nobody
+  holding them bound to an account. The org-chart then answers =422= and
+  every dispatch into the workspace =500= (Spend item 2); the trip page's
+  "nobody is paged" branch is not reached by a workspace whose configuration
+  resolves.
+
+  "Reachable" is the definition the question itself gave ("no chain (or
+  nobody in its chain bound to an account)"), which is also the trip page's:
+  =OrgContext::circuit_breaker_first_reachable= (the first person of the
+  chain, in chain order, with a =paging_account=, the first of their
+  =ah-user-ids=), which =TripEscalation::of= also reads. A template declares
+  roles and no people, so every shipped template with a ceiling
+  (=solo-full-company=, =finance-and-legal=, =engineering-department=,
+  =zero-human-company=, =zero-human-maintainer=) is refused when applied
+  until a person bound to an account holds a role of its chain. Whether
+  init or apply seats or asks for that person, and how existing workspaces
+  that now fail are told or migrated, are not decided: they are a pending
+  entry in Workspace Templates M4 Spec Changes, with the implementer's
+  error-key and message choices, and an Outstanding Task of Spend
+  Circuit-Breakers M7.
+
+  Specs: Workspace-Templates.md § "How the Zero-Human Keys Are Consumed";
+  Spend-Circuit-Breakers.md § "Workspace-Template Circuit Breaker", item 10,
+  "Nobody to page"; CLI/workspace.md § "ah workspace org-chart". Tests:
+  =a_capped_workspace_with_nobody_reachable_on_its_spend_approve_chain_is_refused=
+  (=crates/ah-org-context/src/lib.rs=),
+  =test_get_workspace_org_chart_empty_missing_and_invalid_workspaces=
+  (=crates/ah-rest-server/tests/workspace_org_chart.rs=, the =422=) and
+  =test_workspace_breaker_trip_pages_the_spend_approve_chain_once_per_window=
+  (=crates/ah-rest-server/tests/sdk_budget.rs=, the =422= and =500= of a
+  =department-owner= workspace whose chain is bound to no account).
