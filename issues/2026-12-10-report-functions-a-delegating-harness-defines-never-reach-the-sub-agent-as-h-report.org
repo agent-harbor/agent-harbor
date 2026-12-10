@@ -1,0 +1,74 @@
+#+TITLE: Report functions a delegating harness defines never reach the sub-agent as =h.report.<name>()=
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 8928ea2630 (spec-vs-implementation audit, code reading; not run)
+  :area: =packages/coding-agent-harness/src/harness-impl.ts= (=HarnessImpl=), =packages/coding-agent-harness/src/system-prompt.ts= (=buildSystemPrompt=), =packages/delegating-agent-harness/src/harness-impl.ts= (=spawnAgent=, =handleAgentEvent= =report=)
+  :spec: specs/Agent-Harnesses/Delegating-Agent-Harness.md § Report Function Injection
+  :kind: missing
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-harness
+  :END:
+
+* Observed
+
+  =SubAgentConfig.reportFunctions= is accepted and handed, untouched, to the
+  host's =createSession= callback (delegating harness-impl.ts:174-175). On
+  the parent side the harness collects =report= events into
+  =agent.reports= (lines 466-476). Nothing produces those events:
+  - =HarnessImpl= (the sub-agent's coding harness) has no =report= member
+    and no option to take report-function definitions
+    (coding harness-impl.ts:60-99); =rg report packages/coding-agent-harness/src=
+    finds nothing;
+  - =buildSystemPrompt= of the coding harness takes no report functions
+    and its =Harness= declaration has no =report= (system-prompt.ts:107-125,
+    131-144), so no description is "injected into the sub-agent's system
+    prompt";
+  - no package or crate in the tree implements a =createSession= host for
+    the delegating harness (=rg runDelegatingAgentLoop= finds only the
+    package itself), so no host fills the gap.
+
+  A sub-agent calling =h.report.findings({...})= gets
+  =TypeError: Cannot read properties of undefined=, and
+  =SubAgentResult.reports= is always ={}=.
+
+  milestones/Harness-Types.milestones.org:109 marks "Implement report
+  function injection into sub-agent system prompts" as done (=[x]=, M2
+  =:status: completed=); its verification
+  =test_delegating_harness_report_function_injection= is "pending".
+
+* Expected
+
+  specs/Agent-Harnesses/Delegating-Agent-Harness.md:104-110@8928ea2630, § Report Function Injection:
+  "The parent LLM can define custom reporting functions via
+  =reportFunctions= in =SubAgentConfig=. Each =ReportFunctionDef=
+  specifies: - =name=: The function name, exposed as =h.report.<name>()=
+  in the sub-agent's harness. - =schema=: A JSON Schema describing the
+  expected arguments. - =description=: Documentation injected into the
+  sub-agent's system prompt. Reports are collected by the delegating
+  harness and available in =SubAgentResult.reports= ..."
+
+* Evidence
+
+  At agents 8928ea2630:
+  - =packages/delegating-agent-harness/src/harness-types.ts=: lines 42-53
+    (=reportFunctions=, =ReportFunctionDef=).
+  - =packages/delegating-agent-harness/src/harness-impl.ts=: lines 174-175,
+    466-476.
+  - =packages/coding-agent-harness/src/harness-impl.ts=: lines 60-99 (no
+    =report=); =packages/coding-agent-harness/src/harness-types.ts=:
+    lines 123-146 (=Harness= without =report=).
+  - =packages/coding-agent-harness/src/system-prompt.ts=: lines 131-190.
+
+* Confirmation
+
+  A vitest case in =packages/coding-agent-harness/src/__tests__/= (any
+  platform): build the sub-agent harness and prompt for one report function
+  ={ name: 'finding', schema: {type:'object'}, description: 'Report one finding' }=.
+  Check: the prompt contains =h.report.finding= and "Report one finding";
+  a snippet =await h.report.finding({ file: 'a.ts' })= runs and delivers
+  ={ type: 'report', name: 'finding', data: { file: 'a.ts' } }= to the
+  harness's event sink. Today neither API exists, so the test cannot even
+  be written against a public option; the red step is the missing member.

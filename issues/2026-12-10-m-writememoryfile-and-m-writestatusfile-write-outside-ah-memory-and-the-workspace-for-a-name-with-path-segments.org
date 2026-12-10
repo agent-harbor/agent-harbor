@@ -1,0 +1,58 @@
+#+TITLE: =m.writeMemoryFile= and =m.writeStatusFile= write outside =.ah/memory/= and the workspace for a name with path segments
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 8928ea2630 (spec-vs-implementation audit, code reading; not run)
+  :area: =packages/workspace-manager-harness/src/harness-impl.ts= (=writeMemoryFile=, =writeStatusFile=, =readStatusFile=)
+  :spec: specs/Agent-Harnesses/Workspace-Manager-Harness.md § Semantic Search and Memory, § Status and Milestone File Operations; specs/Agent-Harnesses/Agent-Harbor-Harnesses.md § Shared File APIs
+  :kind: differs
+  :severity: low
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-harness
+  :END:
+
+* Observed
+
+  Without a =writeMemoryFile= callback (the shipped CLI passes none,
+  =cli.ts:230-237=), =writeMemoryFile(name, content)= writes
+  =path.join(<root>/.ah/memory, name)= with no check
+  (harness-impl.ts:472-480): =name = '../../src/main.rs'= overwrites a
+  workspace source file, and =name = '../../../../home/u/.bashrc'= a file
+  outside the workspace. =writeStatusFile(content, path)= and
+  =readStatusFile(path)= resolve =path= against the root and use it as is
+  (lines 397-422). The harness's own allowed-roots check (=_resolvePath=,
+  lines 498-509) guards only the optional =read=/=write=/=ls=.
+
+  The manager feeds sub-session output (events, summaries) back into its
+  next prompt, so a path chosen this way need not come from the model's
+  own plan.
+
+* Expected
+
+  specs/Agent-Harnesses/Workspace-Manager-Harness.md:173@8928ea2630, § Semantic Search and Memory:
+  "=m.writeMemoryFile(name, content)= -- Writes a memory file to
+  =.ah/memory/=. Falls back to direct filesystem access if no callback is
+  provided."
+
+  specs/Agent-Harnesses/Agent-Harbor-Harnesses.md:57@8928ea2630, § Shared
+  File APIs: "All file operations enforce path restrictions (confined to
+  allowed roots, typically the workspace directory)."
+
+* Evidence
+
+  At agents 8928ea2630:
+  - =packages/workspace-manager-harness/src/harness-impl.ts=: lines
+    101-104 (=DEFAULT_STATUS_FILE=, =MEMORY_DIR=), 397-422, 472-480,
+    498-509.
+
+* Confirmation
+
+  A vitest case in =packages/workspace-manager-harness/src/__tests__/=
+  (Linux and macOS): a =ManagerHarnessImpl= on a temporary root with no
+  callbacks; call =writeMemoryFile('../escape.md', 'x')= and
+  =writeStatusFile('x', '../../outside.org')=. Expected: both throw
+  (path outside =.ah/memory/= or outside the allowed roots) and no file
+  appears outside the target directory. Today =<root>/.ah/escape.md= and
+  =<root>/../outside.org= are created. Negative control:
+  =writeMemoryFile('notes.md', 'x')= still writes =<root>/.ah/memory/notes.md=.

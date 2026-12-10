@@ -1,0 +1,76 @@
+#+TITLE: The delegating harness forgets every sub-agent when the turn that spawned it ends
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 8928ea2630 (spec-vs-implementation audit, code reading; not run)
+  :area: =packages/delegating-agent-harness/src/agent-loop.ts= (=runDelegatingAgentLoop=), =packages/delegating-agent-harness/src/harness-impl.ts= (=DelegatingHarnessImpl._agents=, =cleanup=, =waitForAgent=)
+  :spec: specs/Agent-Harnesses/Delegating-Agent-Harness.md § Spawning, § Waiting, § Sub-Agent Event Propagation
+  :kind: differs
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-harness
+  :END:
+
+* Observed
+
+  =runDelegatingAgentLoop= builds a new =DelegatingHarnessImpl= for every
+  turn (agent-loop.ts:181-191) and calls =harness.cleanup()= after each
+  snippet (line 206), which unsubscribes from every sub-agent's events
+  (harness-impl.ts:527-532). The sub-agents live only in that instance's
+  private =_agents= map (line 117); only =state= is carried to the next
+  turn. So:
+  - =d.waitForAgent(id)=, =d.getAgentStatus(id)= and =d.cancelAgent(id)=
+    with an id spawned in an earlier turn throw =Unknown sub-agent: <id>=
+    (harness-impl.ts:210-213, 284-287, 307-310), although the prompt tells
+    the model to keep such data in =d.state=;
+  - events a sub-agent sends after its spawning turn ended (its =report=,
+    =done= and =error= events) reach no handler, so its reports are lost.
+
+  A wait cannot simply stay inside one turn either: the snippet's hard
+  timeout defaults to 5 minutes (code-executor.ts:59), shorter than
+  =waitForAgent='s own 10-minute default (harness-impl.ts:96). A
+  sub-agent that runs longer than one snippet can never be collected.
+
+* Expected
+
+  specs/Agent-Harnesses/Delegating-Agent-Harness.md:89@8928ea2630, § Spawning:
+  "The returned =SubAgentHandle= contains the session ID used for all
+  subsequent operations."
+
+  The same file, line 93 (§ Waiting): "=d.waitForAgent(id)= -- Blocks until
+  the specified sub-agent reaches a terminal state ... Returns immediately
+  if already terminal. Default timeout: 10 minutes, maximum: 30 minutes.";
+  line 64: "=state: Record<string, Json>; // Persistent state across
+  delegation turns="; lines 116-120 (§ Sub-Agent Event Propagation:
+  =report= events accumulate in the agent's =reports= map, =done= marks it
+  =completed=).
+
+* Evidence
+
+  At agents 8928ea2630:
+  - =packages/delegating-agent-harness/src/agent-loop.ts=: lines 181-191
+    (fresh harness per turn, "state persists, harness is fresh"), 203-206
+    (state copied, =cleanup()=).
+  - =packages/delegating-agent-harness/src/harness-impl.ts=: line 96
+    (=DEFAULT_WAIT_TIMEOUT_MS = 600_000=), 117 (=_agents=), 209-213
+    (=waitForAgent= unknown id), 444-498 (=handleAgentEvent=), 527-532
+    (=cleanup=).
+  - =packages/coding-agent-harness/src/code-executor.ts=: line 59
+    (=DEFAULT_HARD_TIMEOUT_MS = 300_000=).
+
+* Confirmation
+
+  A vitest case in =packages/delegating-agent-harness/src/__tests__/=
+  (any platform; it needs the =d= global fixed first, see the related
+  issue, or a direct =DelegatingHarnessImpl= test). Script two turns:
+  turn 1 =const a = await d.spawnAgent({ task: 'x' }); d.state.id = a.id; d.done({ status: 'continue', summary: '' });=;
+  turn 2 =const r = await d.waitForAgent(d.state.id); d.done({ status: 'solved', summary: String(r.ok) });=.
+  The fake =subscribeToSession= keeps the handler and emits
+  ={ type: 'done', result: {...} }= between the turns. Expected:
+  =finalResult.summary= is =true=. Today turn 2 fails with
+  =Unknown sub-agent: sub-1=, and the =done= event finds no subscriber.
+
+* Related
+
+  - =issues/2026-12-10-the-delegating-harness-runs-every-snippet-with-the-harness-bound-to-h-while-its-prompt-programs-against-d.org=

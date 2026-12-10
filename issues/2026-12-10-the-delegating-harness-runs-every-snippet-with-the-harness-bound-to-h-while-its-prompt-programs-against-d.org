@@ -1,0 +1,70 @@
+#+TITLE: The delegating harness runs every snippet with the harness bound to =h= while its prompt programs against =d=
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 8928ea2630 (spec-vs-implementation audit, code reading; not run)
+  :area: =packages/delegating-agent-harness/src/agent-loop.ts= (=runDelegatingAgentLoop=), =packages/coding-agent-harness/src/code-executor.ts= (=executeCode=, =ExecutorOptions.harnessGlobal=)
+  :spec: specs/Agent-Harnesses/Delegating-Agent-Harness.md § Overview, § Behavioral Rules, § Integration
+  :kind: differs
+  :severity: high
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-harness
+  :END:
+
+* Observed
+
+  =executeCode= binds the harness under =opts.harnessGlobal ?? 'h'=
+  (code-executor.ts:143-145). =runDelegatingAgentLoop= calls it with only
+  =hardTimeoutMs= (agent-loop.ts:196-198), so the delegating harness is
+  bound as =h=. Its system prompt teaches =d= ("End every turn by calling
+  d.done(...)", "Do not rely on globals other than d", =declare const d:
+  DelegatingHarness=; system-prompt.ts:170-171 and 119). A snippet written
+  by the prompt (=await d.spawnAgent({...}); d.done({...})=) throws
+  =ReferenceError: d is not defined= before it spawns anything; the loop
+  reports the error, the model retries the same contract, and the run ends
+  at =maxTurns= without a result.
+
+  The manager harness had the same defect and was fixed in f1d1b9a05a
+  ("executeCode takes the harness global's name, and the manager loop
+  binds =m="), with the regression test
+  =packages/workspace-manager-harness/src/__tests__/agent-loop-global.test.ts=.
+  The delegating loop was not changed, and the package has no tests.
+
+* Expected
+
+  specs/Agent-Harnesses/Delegating-Agent-Harness.md:177@8928ea2630, § Integration:
+  "Code execution reuses =executeCode= from the coding agent harness
+  package, with the =d= harness instance passed as the execution context
+  global."
+
+  The same file, line 8 ("Global variable: =d="), line 152 (§ Behavioral
+  Rules: "Do not rely on globals other than =d=."), and
+  specs/Agent-Harnesses/Agent-Harbor-Harnesses.md:28 ("Global: =d=
+  (instance of =DelegatingHarness=)").
+
+* Evidence
+
+  At agents 8928ea2630:
+  - =packages/delegating-agent-harness/src/agent-loop.ts=: lines 193-198
+    (comment "Execute the code with =d= as the global", call without
+    =harnessGlobal=).
+  - =packages/coding-agent-harness/src/code-executor.ts=: lines 50-55
+    (=harnessGlobal=, default =h=), 143-145.
+  - =packages/delegating-agent-harness/src/system-prompt.ts=: lines 119,
+    170-171.
+  - =packages/workspace-manager-harness/src/agent-loop.ts=: lines 218-224
+    (the manager's fix, =harnessGlobal: 'm'=).
+  - No =src/__tests__= directory in =packages/delegating-agent-harness/=.
+
+* Confirmation
+
+  A vitest case =packages/delegating-agent-harness/src/__tests__/agent-loop-global.test.ts=
+  (any platform), the twin of the manager's: =runDelegatingAgentLoop= with
+  =maxTurns: 1=, =sendToLlm= returning
+  =const a = await d.spawnAgent({ task: 'x' }); d.done({ status: 'solved', summary: a.id });=,
+  a =createSession= that records its config and returns ={ sessionId: 'sub-1' }=,
+  and no-op =subscribeToSession= / =cancelSession=. Expected: one recorded
+  config and =finalResult= ={ status: 'solved', summary: 'sub-1' }=. Today:
+  no config recorded, =finalResult= is =null=, and the =code_result= event
+  carries =d is not defined=.

@@ -1,0 +1,83 @@
+#+TITLE: The shipped manager-harness host wires only =createSession=, so every other REST-mapped method throws
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test; needs an owner decision
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 8928ea2630 (spec-vs-implementation audit, code reading; not run)
+  :area: =packages/workspace-manager-harness/src/cli.ts= (=main=), =packages/workspace-manager-harness/src/rest-callbacks.ts= (=createRestApiCallbacks=), =crates/ah-core/src/task_executor.rs= (=ManagerHarnessExecutor=)
+  :spec: specs/Agent-Harnesses/Workspace-Manager-Harness.md § REST API Surface Mapping, § Workspace Operations, § Behavioral Rules, § Integration
+  :kind: differs
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-harness
+  :END:
+
+* Observed
+
+  The manager-harness engine runs =packages/workspace-manager-harness/dist/cli.js=
+  (task_executor.rs:1095, 1137-1170). Its =main= builds the callbacks with
+  =createRestApiCallbacks=, which returns ={ createSession }= only
+  (rest-callbacks.ts:179-182), and passes only =createSession= to
+  =runManagerAgentLoop= (cli.ts:222-237). So in every run the product
+  makes:
+  - =m.subscribeToSession=, =m.getSession=, =m.listSessions=,
+    =m.sendPrompt=, =m.cancelSession= and =m.createTask= throw "<name>
+    callback not provided" (harness-impl.ts:200-356);
+  - =m.createSnapshot= returns a synthetic id, and =m.createBranch= sends
+    =workingCopyMode: "snapshot"= that both =createSession= paths drop
+    (rest-callbacks.ts:97-111, 136-156), so the "branch" is a plain new
+    session from no snapshot.
+
+  The system prompt, meanwhile, tells the model to "Monitor sessions via
+  subscribeToSession() and react to events", "Use listSessions() and
+  getSession() to monitor in-flight work", and to use =cancelSession= and
+  =sendPrompt= (system-prompt.ts:178-193). The manager can start sessions
+  but cannot learn whether any of them finished, which every strategy the
+  prompt teaches (ONE_OFF: "Wait for completion, report result") needs.
+
+* Expected
+
+  specs/Agent-Harnesses/Workspace-Manager-Harness.md:138-150@8928ea2630, § REST API Surface Mapping:
+  "The manager harness methods map to Agent Harbor's REST API: ...
+  =subscribeToSession(id)= | =GET /sessions/{id}/events= (SSE) ...
+  =sendPrompt(id, text)= | =POST /sessions/{id}/prompt= ... =listSessions=
+  ... =getSession(id)= | =GET /sessions/{id}= ... =cancelSession(id)= |
+  =DELETE /sessions/{id}= ... The actual REST calls are made by
+  host-provided callbacks, keeping the harness backend-agnostic."
+
+  The same file, line 233 (§ Behavioral Rules): "Monitor sessions via
+  =subscribeToSession()= and react to events."; line 160 (§ createBranch:
+  "Internally it calls =createSession= with =workingCopyMode: "snapshot"=
+  and a =fromSnapshot= label").
+
+  Line 275 (§ Integration) allows "degraded mode (e.g., without search or
+  without snapshot support)" with every callback optional. Whether the
+  product's own host may run degraded for session monitoring, or must wire
+  the table, is the owner's decision; the prompt and the host cannot both
+  stand.
+
+* Evidence
+
+  At agents 8928ea2630:
+  - =packages/workspace-manager-harness/src/rest-callbacks.ts=: lines
+    79-183 (only =createSession=).
+  - =packages/workspace-manager-harness/src/cli.ts=: lines 217-237.
+  - =packages/workspace-manager-harness/src/harness-impl.ts=: lines
+    200-216, 222-225, 318-356, 362-391.
+  - =packages/workspace-manager-harness/src/system-prompt.ts=: lines
+    178-193, 199-225.
+  - =crates/ah-core/src/task_executor.rs=: lines 1095, 1137-1170,
+    1257-1349.
+  - =packages/workspace-manager-harness/src/__tests__/rest-callbacks.test.ts=
+    tests =createSession= only.
+
+* Confirmation
+
+  A vitest case in =packages/workspace-manager-harness/src/__tests__/rest-callbacks.test.ts=
+  (any platform): assert that =createRestApiCallbacks(...)= returns
+  =subscribeToSession=, =getSession=, =listSessions=, =sendPrompt= and
+  =cancelSession=, and that =getSession('s1')= issues =GET {api}/sessions/s1=
+  (with =AhSdkToken= when SDK credentials are present) against an injected
+  =fetchFn=. Today the returned object has only =createSession=. If the
+  owner rules degraded mode acceptable, the test instead asserts that the
+  system prompt built for the CLI host omits the unwired methods.

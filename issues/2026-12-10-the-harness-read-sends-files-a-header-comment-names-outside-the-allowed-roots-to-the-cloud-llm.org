@@ -1,0 +1,80 @@
+#+TITLE: The harness =read()= sends files that a header comment names outside the allowed roots to the cloud LLM
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 8928ea2630 (spec-vs-implementation audit, code reading; not run)
+  :area: =packages/coding-agent-harness/src/file-apis.ts= (=enrichedRead=), =packages/coding-agent-harness/src/agents-md.ts= (=extractGuideReferences=); reached by =h.read=, and by =d.read= / =m.read= when file APIs are on
+  :spec: specs/Agent-Harnesses/Agent-Harbor-Harnesses.md § Shared File APIs; specs/Agent-Harnesses/Coding-Agent-Harness.md § Security Model
+  :kind: differs
+  :severity: medium
+  :security: yes (repository content directs the harness to read a file outside its roots and send it to a cloud LLM)
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-harness
+  :END:
+
+* Observed
+
+  =enrichedRead= checks the requested path against the allowed roots
+  (=resolvePath=, file-apis.ts:52 and 123-131), then parses the requested
+  file's first comment block for =@dev-guide= and =@spec= references
+  (=extractGuideReferences=, agents-md.ts:56-155) and reads each one with
+  =path.resolve(config.workspaceRoot, ref)= and =fs.readFile=
+  (file-apis.ts:79-110). The resolved guide path is never checked against
+  =allowedRoots=, so an absolute path (=/home/dev/.ssh/id_ed25519=) or a
+  =../..= path is read and returned inside a =<file-contents>= block as
+  "Development guide for ..." or "Specification for ...". The harness then
+  hands that text to the snippet, whose console output and results go to
+  the cloud LLM in the next prompt.
+
+  The reference comes from the file being read, not from the model: a
+  source file in a checked-out repository, written by anyone who can land
+  a file there, chooses what leaves the machine. The model asked only for
+  =src/a.ts=.
+
+* Expected
+
+  specs/Agent-Harnesses/Agent-Harbor-Harnesses.md:57@8928ea2630, § Shared File APIs:
+  "All file operations enforce path restrictions (confined to allowed
+  roots, typically the workspace directory). Paths are resolved relative to
+  the workspace root."
+
+  specs/Agent-Harnesses/Agent-Harbor-Harnesses.md:53@8928ea2630:
+  "=read(path)= -- Read file contents with path restriction enforcement."
+
+  specs/Agent-Harnesses/Coding-Agent-Harness.md:198@8928ea2630, § Security Model:
+  "*Path restrictions*: File operations are confined to allowed roots
+  (default: workspace root). Paths outside allowed roots throw an error."
+
+  The same section (line 201) says the restrictions are not a sandbox
+  against the model's own code; here the path comes from repository
+  content, which that sentence does not cover.
+
+* Evidence
+
+  At agents 8928ea2630:
+  - =packages/coding-agent-harness/src/file-apis.ts=: lines 51-52
+    (=enrichedRead= checks only the requested path), 79-93 (=@dev-guide=
+    read with =path.resolve(config.workspaceRoot, guideRef)= at line 81),
+    95-109 (=@spec= the same, line 97), 123-131 (=resolvePath=, used for
+    the requested file only).
+  - =packages/coding-agent-harness/src/agents-md.ts=: lines 136-153 (the
+    references are split on commas and kept verbatim).
+  - =packages/coding-agent-harness/src/harness-impl.ts=: lines 357-369
+    (=HarnessImpl.read= delegates to =enrichedRead=).
+  - =packages/coding-agent-harness/src/__tests__/file-apis.test.ts= and
+    =harness-e2e.test.ts= test guide injection with in-root guides only (file-apis.test.ts:78,
+    94); the one rejection case (line 172) covers the requested path.
+
+* Confirmation
+
+  A vitest case in =packages/coding-agent-harness/src/__tests__/file-apis.test.ts=
+  (Linux and macOS): create a temporary workspace and, outside it, a file
+  =secret.txt= holding =TOP-SECRET=. Write =src/a.ts= in the workspace
+  starting with =/** @dev-guide <absolute path of secret.txt> */=. Call
+  =new HarnessImpl({ root: workspace, ... }).read('src/a.ts')=.
+  Expected by the spec: the result does not contain =TOP-SECRET= (the
+  out-of-root reference is skipped or the read throws "Path access
+  denied"). Today it contains =TOP-SECRET= inside a =<file-contents>=
+  block. Repeat with =@spec ../secret.txt= for the relative case; a
+  negative control with an in-root guide still injects it.

@@ -1,0 +1,82 @@
+#+TITLE: No harness runs in ACP hybrid mode: its CLI neither uses the ACP LLM adapter nor emits =session/update=
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 8928ea2630 (spec-vs-implementation audit, code reading; not run)
+  :area: =packages/coding-agent-harness/src/cli.ts=, =packages/workspace-manager-harness/src/cli.ts=, =packages/coding-agent-harness/src/acp-server.ts= (=AcpServerEmitter=), =packages/coding-agent-harness/src/acp-llm-adapter.ts= (=AcpLlmAdapter=)
+  :spec: specs/Agent-Harnesses/Agent-Harbor-Harnesses.md § ACP Hybrid Mode, § Event Types; specs/Agent-Harnesses/Coding-Agent-Harness.md § ACP Server Mode; specs/Agent-Harnesses/Workspace-Manager-Harness.md § Orchestration Event Emission
+  :kind: missing
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-harness
+  :END:
+
+* Observed
+
+  - *ACP client half.* Both harness CLIs talk to the LLM with a direct
+    HTTP =POST {endpoint}/v1/chat/completions= (coding cli.ts:112-138,
+    manager cli.ts:120-146). =AcpLlmAdapter= is exported but nothing in
+    the tree instantiates it (=rg 'new AcpLlmAdapter'= and
+    =rg AcpLlmAdapter --glob '!packages/coding-agent-harness/**'= find
+    nothing).
+  - *ACP server half.* =AcpServerEmitter= is exported (index.ts:57) and
+    never instantiated; no loop or CLI calls =emitMessage=, =emitToolCall=,
+    =emitToolResult=, =emitSubAgent=, =emitDelegation= or
+    =emitOrchestration=. The CLIs print human log lines with =console.log=
+    ("=== Turn 1 ===", "[Code executed OK]"; coding cli.ts:144-183,
+    manager cli.ts:152-191). Nothing writes a JSON-RPC 2.0 notification to
+    stdout.
+  - Consequently none of the ten =harbor/orchestration_{kind}= events
+    (=task_created= ... =memory_written=) is ever emitted:
+    =ManagerHarnessImpl= has no emitter and no event hook
+    (workspace-manager-harness harness-impl.ts:69-95, 200-480).
+
+  The product runs the manager CLI as the =manager-harness= task engine
+  with inherited stdio (crates/ah-core/src/task_executor.rs:1257-1351, stdout inherited at 1334), so
+  what an ACP client of that session sees is the log text, not
+  =session/update= notifications.
+
+* Expected
+
+  specs/Agent-Harnesses/Agent-Harbor-Harnesses.md:42-47@8928ea2630, § ACP Hybrid Mode:
+  "Each harness operates as both an ACP client and an ACP server
+  simultaneously: - *ACP client*: The harness connects upstream to an LLM
+  via the ACP LLM adapter ... - *ACP server*: The harness emits JSON-RPC
+  2.0 notifications to stdout following the ACP =session/update= protocol.
+  This makes harness output consumable by any standard ACP client -- TUI,
+  WebUI, or another harness. This dual role means any ACP agent can drive
+  any harness, and the harness output is consumable by standard ACP
+  clients without special integration."
+
+  specs/Agent-Harnesses/Coding-Agent-Harness.md:186-194@8928ea2630, § ACP
+  Server Mode (=agent_message_chunk= for text output, =tool_call= for
+  harness operations, =tool_call_update= for their completion);
+  specs/Agent-Harnesses/Workspace-Manager-Harness.md:179-190, § Orchestration
+  Event Emission ("The 10 orchestration event kinds correspond to key
+  manager actions: 1. =task_created= -- A new task was created. ...").
+
+* Evidence
+
+  At agents 8928ea2630:
+  - =packages/coding-agent-harness/src/acp-server.ts=: lines 17-135
+    (methods only); =packages/coding-agent-harness/src/index.ts=: line 57
+    (the only reference outside the file).
+  - =packages/coding-agent-harness/src/acp-llm-adapter.ts=: lines 43-207.
+  - =packages/coding-agent-harness/src/cli.ts=: lines 112-138, 144-183,
+    216-223.
+  - =packages/workspace-manager-harness/src/cli.ts=: lines 120-146,
+    152-191, 230-237.
+  - =git log -S'new AcpServerEmitter' origin/agents= finds no commit that
+    ever instantiated it.
+
+* Confirmation
+
+  A test that spawns the built manager CLI (=node packages/workspace-manager-harness/dist/cli.js --task x --max-turns 1 --llm-endpoint <stub>=)
+  against a stub HTTP LLM returning
+  =await m.writeMemoryFile('a.md','x'); m.done({status:'solved',summary:'ok'})=,
+  and parses each stdout line as JSON (Linux; home: the harness package's
+  vitest suite or =crates/ah-core= tests that already spawn the engine).
+  Expected: every line is a JSON-RPC 2.0 notification, among them a
+  =session/update= whose =customType= is =harbor/orchestration_memory_written=.
+  Today the first line, =\n=== Turn 1 ===\n=, fails to parse.

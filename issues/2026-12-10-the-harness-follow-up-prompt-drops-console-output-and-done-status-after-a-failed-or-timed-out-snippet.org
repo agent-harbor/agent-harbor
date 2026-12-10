@@ -1,0 +1,67 @@
+#+TITLE: The harness follow-up prompt drops console output and the =done()= status after a failed or timed-out snippet
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 8928ea2630 (spec-vs-implementation audit, code reading; not run)
+  :area: =buildFollowUpPrompt= in =packages/coding-agent-harness/src/system-prompt.ts=, =packages/delegating-agent-harness/src/system-prompt.ts= and =packages/workspace-manager-harness/src/system-prompt.ts=
+  :spec: specs/Agent-Harnesses/Coding-Agent-Harness.md § Agent Loop, § System Prompt Structure
+  :kind: differs
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-harness
+  :END:
+
+* Observed
+
+  Each loop formats the execution result with =formatExecutionSummary=,
+  which does carry "Execution: TIMED OUT" or "Execution: ERROR", the console
+  output (first 100 lines) and the =done()= status (coding agent-loop.ts:239-271).
+  It then calls =buildFollowUpPrompt= with =hadError: !execResult.ok=
+  (line 219). When =hadError= is true, =buildFollowUpPrompt= discards
+  =executionResult= and sends only =ERROR: <message>= plus a fixed "Fix the
+  issue and try again" line (coding system-prompt.ts:212-219). So after any
+  snippet that threw or timed out:
+  - the model never sees the snippet's console output, the evidence of how
+    far the snippet got before it failed (which commands ran, what they
+    printed);
+  - a timeout reaches the model as =ERROR: Hard timeout: snippet exceeded
+    300000ms=, not as the TIMED OUT result;
+  - whether =done()= was called is not reported.
+  The delegating (system-prompt.ts:223-230) and manager
+  (system-prompt.ts:323-330) copies do the same.
+
+* Expected
+
+  specs/Agent-Harnesses/Coding-Agent-Harness.md:154@8928ea2630, § System Prompt Structure:
+  "Follow-up prompts include: execution result (OK/ERROR/TIMED OUT), console
+  output (truncated to 100 lines), =h.done()= status, and current =h.state=."
+
+  The same file, line 113 (§ Agent Loop, step 4): "*Build follow-up*: Format
+  the execution result (success/error/timeout, console output, done status)
+  and send it back as context for the next turn." The delegating and
+  manager specs say their prompts have "the same ... structure" (Delegating-Agent-Harness.md:134).
+
+* Evidence
+
+  At agents 8928ea2630:
+  - =packages/coding-agent-harness/src/agent-loop.ts=: lines 213-223
+    (summary built, then =hadError= passed), 239-271
+    (=formatExecutionSummary=).
+  - =packages/coding-agent-harness/src/system-prompt.ts=: lines 196-231
+    (=buildFollowUpPrompt=; the =hadError= branch at 212-216 never uses
+    =opts.executionResult=).
+  - =packages/delegating-agent-harness/src/system-prompt.ts=: lines 207-242.
+  - =packages/workspace-manager-harness/src/system-prompt.ts=: lines 307-342.
+
+* Confirmation
+
+  A vitest case in =packages/coding-agent-harness/src/__tests__/= (any
+  platform): =runAgentLoop= with =maxTurns: 2=; turn 1's snippet is
+  =console.log('step-1 ok'); throw new Error('boom');=, turn 2's calls
+  =h.done({status:'solved', summary:''})=. Capture the messages
+  =sendToLlm= receives on turn 2. Expected: the last user message contains
+  =step-1 ok=, =boom= and the "not called" =done()= line. Today it contains
+  =boom= only. Repeat with =snippetTimeoutMs: 50= and a snippet that logs
+  and then awaits forever: expected =TIMED OUT= and the log line. Add the
+  same case for the delegating and manager loops.
