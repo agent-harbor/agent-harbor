@@ -9,6 +9,17 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+# The checkout's test snapshots daemon (scripts/start-ah-fs-snapshots-daemon.sh)
+# and nothing else: compiles in the two default-open switches of the root
+# daemon, `--unrestricted` and `AH_DEV_MODE=1` on a per-user socket
+# (`server::DaemonBuild`). Off by default, so a package or service ships a
+# production daemon, which refuses to start with `--unrestricted` and reads
+# `AH_DEV_MODE` as unset. A release-channel build (AH_BUILD_CHANNEL=release)
+# that enables it does not compile. Never enable it in a release recipe or a
+# Nix package.
+dev-test-daemon = []
+
 [dependencies]
 ah-process-output = { workspace = true }
 anyhow = { workspace = true }

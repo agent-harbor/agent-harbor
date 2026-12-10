@@ -87,9 +87,11 @@ struct Args {
 
     /// Explicitly opt into the legacy "default-open" behaviour: permit
     /// snapshot/clone/destroy on ANY dataset/path when no allowlist is
-    /// configured. Without this flag (and without an allowlist), the
-    /// daemon fails CLOSED in production, rejecting every operation. Only
-    /// safe behind a trusted socket ACL.
+    /// configured. Only a build with the `dev-test-daemon` cargo feature
+    /// (the checkout's test daemon) accepts it; a production build, the one
+    /// every package ships, refuses to start with it. Without this flag (and
+    /// without an allowlist), the daemon fails CLOSED, rejecting every
+    /// operation. Only safe behind a trusted socket ACL.
     #[arg(long)]
     unrestricted: bool,
 
@@ -320,6 +322,39 @@ async fn main() -> Result<()> {
     let span = tracing::info_span!("daemon", component = "ah-fs-snapshots-daemon");
     let _enter = span.enter();
 
+    // Say once which build this is, then decide whether the validators are
+    // default-open, before the daemon creates anything. Only a dev-test
+    // build (cargo feature `dev-test-daemon`) has the two default-open
+    // switches; a production build refuses to start with `--unrestricted`,
+    // whoever runs it, and reads `AH_DEV_MODE` as unset
+    // (`server::DaemonBuild`, `server::startup_default_open`).
+    let build = server::DaemonBuild::CURRENT;
+    match build {
+        server::DaemonBuild::Production => info!(
+            operation = "daemon_build",
+            build = build.as_str(),
+            "Production build: no default-open mode (--unrestricted is refused, AH_DEV_MODE \
+             opens nothing)"
+        ),
+        server::DaemonBuild::DevTest => tracing::warn!(
+            operation = "daemon_build",
+            build = build.as_str(),
+            "Dev-test build (cargo feature dev-test-daemon): --unrestricted and AH_DEV_MODE can \
+             make the validators default-open; for the checkout's test daemon only"
+        ),
+    }
+    let unrestricted =
+        server::startup_default_open(args.unrestricted, client::is_dev_mode(), &socket_path)
+            .map_err(|refusal| {
+                error!(
+                    operation = "daemon_startup_refused",
+                    build = build.as_str(),
+                    reason = %refusal,
+                    "Refusing to start"
+                );
+                anyhow!(refusal)
+            })?;
+
     // Install a panic hook that logs the panic before aborting.
     // Without this, tokio task panics silently kill the process.
     let default_hook = std::panic::take_hook();
@@ -392,13 +427,7 @@ async fn main() -> Result<()> {
         "Daemon startup parameters"
     );
 
-    // Default-open is only acceptable in dev mode behind a per-user socket,
-    // or when explicitly opted into with --unrestricted. Otherwise the
-    // validators fail closed. This reads the raw AH_DEV_MODE in both build
-    // channels on purpose; a `release` build ignores it only for path
-    // resolution, which is why the system-wide socket is excluded here.
-    let unrestricted =
-        args.unrestricted || server::dev_mode_default_open_for(client::is_dev_mode(), &socket_path);
+    // `unrestricted` was decided above, right after logging started.
     let daemon_state = Arc::new(DaemonState::new_with_options(
         log_level_str,
         should_log_to_file,

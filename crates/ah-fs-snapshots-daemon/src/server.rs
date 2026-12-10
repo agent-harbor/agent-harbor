@@ -1736,14 +1736,14 @@ pub struct DaemonState {
     allowed_btrfs_paths: Vec<String>,
     /// When true, snapshot/clone/destroy operations are permitted on any
     /// dataset/path even with no allowlist configured. This is the
-    /// historic "default-open" behaviour and is only safe in dev mode
-    /// (where the socket ACL + per-user runtime dir is the boundary) or
-    /// when an operator has explicitly opted in with `--unrestricted`.
+    /// historic "default-open" behaviour and is only safe for the test
+    /// daemon, behind its per-user socket. The daemon binary sets it only
+    /// in a dev-test build ([`DaemonBuild`]), from `--unrestricted` or dev
+    /// mode ([`startup_default_open`]); a production build never does.
     ///
-    /// In production (non-dev) mode WITHOUT this flag and WITHOUT an
-    /// allowlist, `validate_*` fails CLOSED: every operation is rejected
-    /// so a root daemon can never be coaxed into destroying/cloning an
-    /// arbitrary host dataset.
+    /// WITHOUT this flag and WITHOUT an allowlist, `validate_*` fails
+    /// CLOSED: every operation is rejected so a root daemon can never be
+    /// coaxed into destroying/cloning an arbitrary host dataset.
     unrestricted: bool,
     /// Sudo-Broker M7 single-use elevation capability table (decision tokens).
     decision_tokens: DecisionTokenTable,
@@ -1763,16 +1763,16 @@ impl DaemonState {
     ) -> Self {
         // Preserve the historic signature: callers that don't thread the
         // unrestricted flag get dev-mode-derived default-open behaviour
-        // (dev mode => unrestricted; production => fail closed unless an
-        // allowlist is configured). `new_with_options` is the explicit
-        // entry point for the daemon binary.
+        // (dev mode in a dev-test build => unrestricted; otherwise fail
+        // closed unless an allowlist is configured). `new_with_options` is
+        // the explicit entry point for the daemon binary.
         Self::new_with_options(
             log_level,
             log_to_file,
             log_dir,
             allowed_zfs_datasets,
             allowed_btrfs_paths,
-            is_dev_mode_default_open(),
+            dev_mode_in_this_build(),
         )
     }
 
@@ -1810,8 +1810,9 @@ impl DaemonState {
             warn!(
                 operation = "dataset_restriction",
                 "Daemon running UNRESTRICTED with no allowlist: snapshot/clone/destroy \
-                 operations are permitted on any dataset/path. Only safe behind a \
-                 trusted socket ACL (dev mode / explicit --unrestricted)."
+                 operations are permitted on any dataset/path. Only safe for the test \
+                 daemon behind a trusted per-user socket (dev mode / explicit \
+                 --unrestricted, dev-test build only)."
             );
         }
 
@@ -1949,12 +1950,16 @@ impl DaemonState {
         }
 
         if self.allowed_zfs_datasets.is_empty() {
-            // No allowlist: fail closed in production unless explicitly
-            // opted into unrestricted mode.
+            // No allowlist: fail closed unless a dev-test build opted into
+            // unrestricted mode.
             if self.unrestricted {
                 return Ok(());
             }
-            return Err(unrestricted_required_msg("ZFS dataset", dataset));
+            return Err(unrestricted_required_msg(
+                DaemonBuild::CURRENT,
+                "ZFS dataset",
+                dataset,
+            ));
         }
 
         for allowed in &self.allowed_zfs_datasets {
@@ -1979,11 +1984,8 @@ impl DaemonState {
              Allowed dataset prefixes: [{}].\n\n{}{}",
             dataset,
             self.allowed_zfs_datasets.join(", "),
-            allowlist_guidance(
-                AllowlistKind::Zfs,
-                ah_domain_types::workspace::is_dev_mode()
-            ),
-            removing_flags_guidance(),
+            allowlist_guidance(AllowlistKind::Zfs, dev_mode_in_this_build()),
+            removing_flags_guidance(DaemonBuild::CURRENT),
         ))
     }
 
@@ -2044,12 +2046,16 @@ impl DaemonState {
         }
 
         if self.allowed_btrfs_paths.is_empty() {
-            // No allowlist: fail closed in production unless explicitly
-            // opted into unrestricted mode.
+            // No allowlist: fail closed unless a dev-test build opted into
+            // unrestricted mode.
             if self.unrestricted {
                 return Ok(());
             }
-            return Err(unrestricted_required_msg("Btrfs path", path));
+            return Err(unrestricted_required_msg(
+                DaemonBuild::CURRENT,
+                "Btrfs path",
+                path,
+            ));
         }
 
         // Canonicalize the requested path (resolving symlinks + `.`) and
@@ -2080,11 +2086,8 @@ impl DaemonState {
              Allowed path prefixes: [{}].\n\n{}{}",
             path,
             self.allowed_btrfs_paths.join(", "),
-            allowlist_guidance(
-                AllowlistKind::Btrfs,
-                ah_domain_types::workspace::is_dev_mode()
-            ),
-            removing_flags_guidance(),
+            allowlist_guidance(AllowlistKind::Btrfs, dev_mode_in_this_build()),
+            removing_flags_guidance(DaemonBuild::CURRENT),
         ))
     }
 
@@ -4239,28 +4242,138 @@ impl DaemonState {
     }
 }
 
-/// Whether, in the ABSENCE of an explicit `--unrestricted` flag and any
-/// allowlist, the daemon should fall back to default-open behaviour.
+/// Which build of the daemon this is: the cargo feature `dev-test-daemon`,
+/// fixed when the binary is compiled.
 ///
-/// Only dev mode (`AH_DEV_MODE=1`, where the daemon runs as the developer
-/// behind a 0700 per-user runtime dir) gets default-open. In production the
-/// answer is `false`, so `validate_*` fails closed until an allowlist (or
-/// explicit `--unrestricted`) is supplied. It reads the raw `AH_DEV_MODE` in
-/// both build channels; only path resolution ignores it in a `release` build.
-fn is_dev_mode_default_open() -> bool {
-    ah_domain_types::workspace::is_dev_mode()
+/// With no allowlist the validators fail closed. Two switches open them
+/// instead ("default-open": snapshot, clone and destroy on any dataset or
+/// path, as root): an explicit `--unrestricted`, and `AH_DEV_MODE=1` on a
+/// per-user socket. They are for the checkout's test snapshots daemon
+/// alone, so both exist only in a [`DaemonBuild::DevTest`] build, which
+/// `scripts/start-ah-fs-snapshots-daemon.sh` (and
+/// `scripts/build-fuse-test-binaries.sh`, which builds the same binary) asks
+/// for. That daemon also passes both allowlists, and with an allowlist
+/// neither switch is read. A [`DaemonBuild::Production`] build,
+/// the default and the one every package and service ships, has neither: it
+/// refuses to start with `--unrestricted` and reads `AH_DEV_MODE` as unset,
+/// whatever the euid, the socket or the build channel
+/// ([`startup_default_open`]). Before this gate every build honoured both, so
+/// a packaged daemon that inherited `AH_DEV_MODE=1` from a dev shell served
+/// any dataset or path to every client of a per-user socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DaemonBuild {
+    /// The default build: no default-open switch.
+    Production,
+    /// Built with the `dev-test-daemon` feature: `--unrestricted` and the
+    /// `AH_DEV_MODE` default-open behave as they did before the gate.
+    DevTest,
 }
 
-/// Whether `AH_DEV_MODE` (`dev_mode`) opens the validators by default for a
-/// daemon serving `socket_path`: only behind a per-user socket.
+impl DaemonBuild {
+    /// This binary's build.
+    pub const CURRENT: Self = if cfg!(feature = "dev-test-daemon") {
+        Self::DevTest
+    } else {
+        Self::Production
+    };
+
+    /// The build's name, as the daemon logs it at startup.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Production => "production",
+            Self::DevTest => "dev-test",
+        }
+    }
+
+    /// Whether this build has the default-open switches at all.
+    const fn has_default_open_switches(self) -> bool {
+        matches!(self, Self::DevTest)
+    }
+}
+
+/// Whether a build of `channel` may carry the default-open switches of
+/// `build`: a `release`-channel build (`AH_BUILD_CHANNEL=release`, every
+/// release job and Nix release package) never may.
+const fn build_allowed_in_channel(
+    build: DaemonBuild,
+    channel: ah_domain_types::BuildChannel,
+) -> bool {
+    !(build.has_default_open_switches()
+        && matches!(channel, ah_domain_types::BuildChannel::Release))
+}
+
+// A release-channel build refuses the `dev-test-daemon` opt-in outright: it
+// does not compile.
+const _: () = assert!(
+    build_allowed_in_channel(DaemonBuild::CURRENT, ah_domain_types::BUILD_CHANNEL),
+    "the dev-test-daemon feature compiles the default-open switches into the root \
+     snapshots daemon; a release-channel build (AH_BUILD_CHANNEL=release) must not enable it"
+);
+
+/// Why a production build refuses to start with `--unrestricted`.
+const PRODUCTION_BUILD_REFUSES_UNRESTRICTED: &str = "--unrestricted is refused: this is a \
+     production build of ah-fs-snapshots-daemon, which has no default-open mode, whoever runs \
+     it. With no allowlist it fails CLOSED and rejects every snapshot, clone and destroy \
+     request; confine it with --allowed-zfs-dataset / --allowed-btrfs-path instead. \
+     --unrestricted and the AH_DEV_MODE default-open exist only in a build with the \
+     dev-test-daemon cargo feature: the checkout's test daemon \
+     (scripts/start-ah-fs-snapshots-daemon.sh).";
+
+/// Decide once, at startup, whether the validators of this build
+/// ([`DaemonBuild::CURRENT`]) are default-open for a daemon serving
+/// `socket_path`, given `--unrestricted` (`unrestricted`) and `AH_DEV_MODE`
+/// (`dev_mode`).
 ///
-/// Default-open in dev mode is acceptable because the daemon then serves one
-/// user. A `release` build ignores `AH_DEV_MODE` when it resolves its socket
-/// (`ah_domain_types::workspace::dev_mode_applies`), so in dev mode it can
-/// serve the system-wide socket every user reaches (and a root daemon binds
-/// it). There `AH_DEV_MODE` opens nothing; `--unrestricted` still does.
-pub fn dev_mode_default_open_for(dev_mode: bool, socket_path: &Path) -> bool {
-    dev_mode && !ah_domain_types::workspace::is_system_wide_snapshots_socket(socket_path)
+/// `Ok(true)`: default-open. `Ok(false)`: the validators fail closed until
+/// an allowlist is configured. `Err`: the daemon must not start, and the
+/// message says why (a production build given `--unrestricted`).
+pub fn startup_default_open(
+    unrestricted: bool,
+    dev_mode: bool,
+    socket_path: &Path,
+) -> Result<bool, String> {
+    startup_default_open_in(DaemonBuild::CURRENT, unrestricted, dev_mode, socket_path)
+}
+
+/// The decision behind [`startup_default_open`], with the build passed in so
+/// both builds can be tested in either (as
+/// `ah_domain_types::workspace::dev_mode_for` takes its channel). The euid
+/// is deliberately not an input: a production build refuses `--unrestricted`
+/// for root and for anyone else alike.
+fn startup_default_open_in(
+    build: DaemonBuild,
+    unrestricted: bool,
+    dev_mode: bool,
+    socket_path: &Path,
+) -> Result<bool, String> {
+    if unrestricted && !build.has_default_open_switches() {
+        return Err(PRODUCTION_BUILD_REFUSES_UNRESTRICTED.to_string());
+    }
+    Ok(unrestricted || dev_mode_default_open_for(build, dev_mode, socket_path))
+}
+
+/// Whether `AH_DEV_MODE` (`dev_mode`) opens the validators of a `build`
+/// daemon serving `socket_path`: never in a production build, and in a
+/// dev-test build only behind a per-user socket.
+///
+/// Default-open in dev mode is acceptable for the test daemon because it then
+/// serves one user. A `release` build ignores `AH_DEV_MODE` when it resolves
+/// its socket (`ah_domain_types::workspace::dev_mode_applies`), so in dev
+/// mode it can serve the system-wide socket every user reaches (and a root
+/// daemon binds it). There `AH_DEV_MODE` opens nothing; in a dev-test build an
+/// explicit `--unrestricted` still does.
+fn dev_mode_default_open_for(build: DaemonBuild, dev_mode: bool, socket_path: &Path) -> bool {
+    build.has_default_open_switches()
+        && dev_mode
+        && !ah_domain_types::workspace::is_system_wide_snapshots_socket(socket_path)
+}
+
+/// `AH_DEV_MODE` as this build reads it outside socket resolution: a
+/// production build reads it as unset. It is the default-open default of
+/// [`DaemonState::new`], which knows no socket, and it selects the test
+/// daemon's wording of a denial ([`allowlist_guidance`]).
+fn dev_mode_in_this_build() -> bool {
+    DaemonBuild::CURRENT.has_default_open_switches() && ah_domain_types::workspace::is_dev_mode()
 }
 
 /// Validate a ZFS dataset name's structure independently of any allowlist.
@@ -4340,12 +4453,13 @@ fn canonicalize_best_effort(path: &std::path::Path) -> PathBuf {
 ///
 /// This is deliberately colocated with [`unrestricted_required_msg`] so the
 /// two operator-facing explanations of the same rule cannot drift apart: an
-/// empty allowlist means "reject everything" in production, and only
-/// `--unrestricted` (or dev mode) restores the legacy default-open behaviour.
-/// Guidance that instead reads "remove all flags to disable restrictions"
-/// would send a production operator looking for a way out of a daemon that is
-/// refusing every request, and the only thing they would find is the
-/// default-open switch.
+/// empty allowlist means "reject everything", and only a dev-test build's
+/// `--unrestricted` (or dev mode) restores the legacy default-open behaviour
+/// ([`DaemonBuild`]); a production build has no such switch. Guidance that
+/// instead reads "remove all flags to disable restrictions" would send a
+/// production operator looking for a way out of a daemon that is refusing
+/// every request, and the only thing they would find is a default-open switch
+/// their build refuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AllowlistKind {
     Zfs,
@@ -4392,22 +4506,46 @@ fn allowlist_guidance(kind: AllowlistKind, dev_mode: bool) -> String {
     }
 }
 
-fn removing_flags_guidance() -> &'static str {
-    " Removing every flag does NOT disable restrictions: with no allowlist the daemon fails \
-     CLOSED and rejects every operation, unless it was started with --unrestricted or in dev \
-     mode (AH_DEV_MODE=1). Prefer widening the allowlist over opting into default-open."
+/// What removing every allowlist flag does, in `build`: it names only the
+/// default-open switches that build has.
+fn removing_flags_guidance(build: DaemonBuild) -> &'static str {
+    match build {
+        DaemonBuild::Production => {
+            " Removing every flag does NOT disable restrictions: with no allowlist the daemon \
+             fails CLOSED and rejects every operation, and this production build has no \
+             default-open mode (it refuses --unrestricted, and AH_DEV_MODE opens nothing). \
+             Widen the allowlist instead."
+        }
+        DaemonBuild::DevTest => {
+            " Removing every flag does NOT disable restrictions: with no allowlist the daemon \
+             fails CLOSED and rejects every operation, unless it was started with \
+             --unrestricted or in dev mode (AH_DEV_MODE=1). Prefer widening the allowlist over \
+             opting into default-open."
+        }
+    }
 }
 
 /// Error message returned when a destroy/clone is attempted with no
-/// allowlist configured and the daemon is not in unrestricted mode.
-fn unrestricted_required_msg(kind: &str, target: &str) -> String {
-    format!(
-        "Refusing {kind} operation on '{target}': no allowlist is configured and the daemon is \
-         not running in unrestricted mode. In production the daemon fails closed — pass \
-         --allowed-zfs-dataset / --allowed-btrfs-path to confine operations to specific \
-         datasets/paths, or pass --unrestricted to explicitly opt into the legacy \
-         default-open behaviour (only safe behind a trusted socket ACL)."
-    )
+/// allowlist configured and the daemon is not in unrestricted mode. Only a
+/// dev-test `build` is told about `--unrestricted`: a production build
+/// refuses to start with it.
+fn unrestricted_required_msg(build: DaemonBuild, kind: &str, target: &str) -> String {
+    match build {
+        DaemonBuild::Production => format!(
+            "Refusing {kind} operation on '{target}': no allowlist is configured, and a \
+             production build of the daemon fails closed — pass --allowed-zfs-dataset / \
+             --allowed-btrfs-path to confine operations to specific datasets/paths. This build \
+             has no default-open mode."
+        ),
+        DaemonBuild::DevTest => format!(
+            "Refusing {kind} operation on '{target}': no allowlist is configured and the daemon \
+             is not running in unrestricted mode. The daemon fails closed — pass \
+             --allowed-zfs-dataset / --allowed-btrfs-path to confine operations to specific \
+             datasets/paths, or pass --unrestricted to explicitly opt into the legacy \
+             default-open behaviour (only safe behind a trusted socket ACL; dev-test build \
+             only)."
+        ),
+    }
 }
 
 impl Default for DaemonState {
@@ -5936,12 +6074,25 @@ exit 99
                  message={message:?}; log={}",
                 log.display()
             );
-            assert!(
-                message.contains("--unrestricted") && message.contains("AH_DEV_MODE=1"),
-                "{kind} denial does not name the two real default-open switches; \
-                 message={message:?}; log={}",
-                log.display()
-            );
+            // The real default-open switches are the build's (`DaemonBuild`):
+            // a dev-test build has two, a production build none, and a
+            // production denial must not send its operator to a switch the
+            // daemon refuses (`dev_mode_denials_name_only_the_switches_the_build_has`
+            // covers both wordings in either build).
+            match DaemonBuild::CURRENT {
+                DaemonBuild::DevTest => assert!(
+                    message.contains("--unrestricted") && message.contains("AH_DEV_MODE=1"),
+                    "{kind} denial does not name the two real default-open switches; \
+                     message={message:?}; log={}",
+                    log.display()
+                ),
+                DaemonBuild::Production => assert!(
+                    message.contains("no default-open mode") && !message.contains("AH_DEV_MODE=1"),
+                    "{kind} denial of a production build names a default-open switch it \
+                     does not have; message={message:?}; log={}",
+                    log.display()
+                ),
+            }
         }
     }
 
@@ -5978,37 +6129,6 @@ exit 99
         let state = state_with_allowlist(vec![], vec![], false);
         assert!(state.validate_btrfs_path("/anything").is_err());
         assert!(state.validate_zfs_dataset("pool/anything").is_err());
-    }
-
-    /// `AH_DEV_MODE` opens a daemon by default only behind a per-user socket.
-    /// A `release` build in dev mode resolves the system-wide socket (or a
-    /// root daemon binds it), and serving every user default-open there would
-    /// lift the dataset restrictions machine-wide
-    /// (`issues/2026-11-04-a-release-daemon-started-from-a-dev-shell-uses-the-per-user-fs-snapshots-socket-for-its-whole-life.org`).
-    #[test]
-    fn dev_mode_default_open_never_applies_to_a_system_wide_socket() {
-        let per_user = Path::new("/run/user/1000/agentharborfsd/ah-fs-snapshots-daemon");
-        let per_worktree =
-            Path::new("/run/user/1000/agentharborfsd/checkout-0123abcd/ah-fs-snapshots-daemon");
-        let macos_per_user =
-            Path::new("/Users/dev/Library/Caches/agent-harbor/run/ah-fs-snapshots-daemon");
-        for socket in [per_user, per_worktree, macos_per_user] {
-            assert!(dev_mode_default_open_for(true, socket), "{socket:?}");
-            assert!(!dev_mode_default_open_for(false, socket), "{socket:?}");
-        }
-
-        let linux_system =
-            Path::new(ah_domain_types::LINUX_SYSTEM_SOCKET_DIR).join("ah-fs-snapshots-daemon");
-        let macos_system = Path::new(ah_domain_types::workspace::MACOS_SYSTEM_SOCKET_DIR)
-            .join("ah-fs-snapshots-daemon");
-        // On macOS `/var` is a symlink to `/private/var`: a daemon given the
-        // resolved spelling serves the same system-wide socket.
-        let macos_system_private =
-            Path::new("/private/var/run/agent-harbor").join("ah-fs-snapshots-daemon");
-        for socket in [linux_system, macos_system, macos_system_private] {
-            assert!(!dev_mode_default_open_for(true, &socket), "{socket:?}");
-            assert!(!dev_mode_default_open_for(false, &socket), "{socket:?}");
-        }
     }
 
     /// The explicit `--unrestricted` opt-in restores default-open.
@@ -6797,5 +6917,368 @@ mod idle_reexec_tests {
         let server = DaemonServer::from_listener(listener, socket, test_state(temp.path()))
             .with_replacement(Some(ReplacementRequest::new()));
         assert!(server.replacement_request().is_none());
+    }
+}
+
+/// The build gate on the default-open switches ([`DaemonBuild`]).
+///
+/// Every decision takes the build as a parameter, so both builds are tested
+/// whichever one this test binary is (`cargo test` with or without
+/// `--features dev-test-daemon`). Only the `dev_mode_this_build_*` tests read
+/// the feature this binary was compiled with, so they are the ones that turn
+/// red when the `cfg` gate in [`DaemonBuild::CURRENT`] is removed. The
+/// process-level proof (exit status, a served request) is
+/// `tests/dev_mode_build_gate.rs`. Every name contains `dev_mode`, the filter
+/// of the acceptance runs.
+#[cfg(all(test, unix))]
+mod daemon_build_gate_tests {
+    use super::*;
+    use std::io::Write as _;
+
+    /// One unique log per test, holding every case it checked. On a panic it
+    /// prints its path and size, as the other tests of this crate do.
+    struct CaseLog {
+        path: PathBuf,
+        file: std::fs::File,
+    }
+
+    impl CaseLog {
+        fn new(test: &str) -> Self {
+            let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/test-logs/ah-fs-snapshots-daemon");
+            std::fs::create_dir_all(&dir).expect("create test log directory");
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system time before epoch")
+                .as_nanos();
+            let path = dir.join(format!("{test}-{}-{nanos}.log", std::process::id()));
+            let file = std::fs::File::create(&path).expect("create test log");
+            Self { path, file }
+        }
+
+        fn record(&mut self, line: impl std::fmt::Display) {
+            writeln!(self.file, "{line}").expect("write test log");
+        }
+    }
+
+    impl Drop for CaseLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let size = std::fs::metadata(&self.path).map(|meta| meta.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({size} bytes)",
+                    self.path.display()
+                );
+            }
+        }
+    }
+
+    /// Sockets of a daemon one user started: Linux per-user, a dev build's
+    /// per-worktree socket, and macOS per-user.
+    fn per_user_sockets() -> Vec<PathBuf> {
+        vec![
+            PathBuf::from("/run/user/1000/agentharborfsd/ah-fs-snapshots-daemon"),
+            PathBuf::from("/run/user/1000/agentharborfsd/checkout-0123abcd/ah-fs-snapshots-daemon"),
+            PathBuf::from("/Users/dev/Library/Caches/agent-harbor/run/ah-fs-snapshots-daemon"),
+        ]
+    }
+
+    /// The system-wide socket every user reaches, in each spelling.
+    fn system_wide_sockets() -> Vec<PathBuf> {
+        vec![
+            Path::new(ah_domain_types::LINUX_SYSTEM_SOCKET_DIR).join("ah-fs-snapshots-daemon"),
+            Path::new(ah_domain_types::workspace::MACOS_SYSTEM_SOCKET_DIR)
+                .join("ah-fs-snapshots-daemon"),
+            // On macOS `/var` is a symlink to `/private/var`: a daemon given
+            // the resolved spelling serves the same system-wide socket.
+            Path::new("/private/var/run/agent-harbor").join("ah-fs-snapshots-daemon"),
+        ]
+    }
+
+    fn all_sockets() -> Vec<PathBuf> {
+        per_user_sockets().into_iter().chain(system_wide_sockets()).collect()
+    }
+
+    /// `AH_DEV_MODE` opens a dev-test daemon by default only behind a
+    /// per-user socket. A `release` build in dev mode resolves the
+    /// system-wide socket (or a root daemon binds it), and serving every user
+    /// default-open there would lift the dataset restrictions machine-wide
+    /// (`issues/2026-11-04-a-release-daemon-started-from-a-dev-shell-uses-the-per-user-fs-snapshots-socket-for-its-whole-life.org`).
+    /// A production build is never opened by it (the next test).
+    #[test]
+    fn dev_mode_default_open_never_applies_to_a_system_wide_socket() {
+        let mut log = CaseLog::new("dev_mode_default_open_never_applies_to_a_system_wide_socket");
+        for socket in per_user_sockets() {
+            log.record(format_args!("dev-test per-user {socket:?}"));
+            assert!(
+                dev_mode_default_open_for(DaemonBuild::DevTest, true, &socket),
+                "{socket:?}"
+            );
+            assert!(
+                !dev_mode_default_open_for(DaemonBuild::DevTest, false, &socket),
+                "{socket:?}"
+            );
+        }
+        for socket in system_wide_sockets() {
+            log.record(format_args!("dev-test system-wide {socket:?}"));
+            assert!(
+                !dev_mode_default_open_for(DaemonBuild::DevTest, true, &socket),
+                "{socket:?}"
+            );
+            assert!(
+                !dev_mode_default_open_for(DaemonBuild::DevTest, false, &socket),
+                "{socket:?}"
+            );
+        }
+    }
+
+    /// A production build reads `AH_DEV_MODE` as unset: on a per-user or
+    /// per-worktree socket as much as on the system-wide one, dev mode does
+    /// not open its validators.
+    #[test]
+    fn dev_mode_never_opens_the_validators_of_a_production_build() {
+        let mut log = CaseLog::new("dev_mode_never_opens_the_validators_of_a_production_build");
+        for socket in all_sockets() {
+            for dev_mode in [true, false] {
+                let decision =
+                    startup_default_open_in(DaemonBuild::Production, false, dev_mode, &socket);
+                log.record(format_args!("{socket:?} dev_mode={dev_mode}: {decision:?}"));
+                assert!(
+                    !dev_mode_default_open_for(DaemonBuild::Production, dev_mode, &socket),
+                    "AH_DEV_MODE={dev_mode} opened a production build on {socket:?}; log={}",
+                    log.path.display()
+                );
+                assert_eq!(
+                    decision,
+                    Ok(false),
+                    "production build on {socket:?}, AH_DEV_MODE={dev_mode}; log={}",
+                    log.path.display()
+                );
+            }
+        }
+    }
+
+    /// A production build refuses to start with `--unrestricted`, on every
+    /// socket and in dev mode or not, and says why and what to do instead.
+    /// The euid is not an input of the decision, so the refusal is the same
+    /// for root and for anyone else.
+    #[test]
+    fn dev_mode_production_build_refuses_unrestricted() {
+        let mut log = CaseLog::new("dev_mode_production_build_refuses_unrestricted");
+        for socket in all_sockets() {
+            for dev_mode in [true, false] {
+                let decision =
+                    startup_default_open_in(DaemonBuild::Production, true, dev_mode, &socket);
+                log.record(format_args!("{socket:?} dev_mode={dev_mode}: {decision:?}"));
+                let refusal = match decision {
+                    Err(refusal) => refusal,
+                    Ok(open) => panic!(
+                        "a production build accepted --unrestricted (default-open={open}) on \
+                         {socket:?}, AH_DEV_MODE={dev_mode}; log={}",
+                        log.path.display()
+                    ),
+                };
+                for needed in [
+                    "--unrestricted is refused",
+                    "production build",
+                    "--allowed-zfs-dataset",
+                    "dev-test-daemon",
+                ] {
+                    assert!(
+                        refusal.contains(needed),
+                        "the refusal does not say {needed:?}: {refusal:?}; log={}",
+                        log.path.display()
+                    );
+                }
+            }
+        }
+    }
+
+    /// The control: a dev-test build keeps the dev behaviour. An explicit
+    /// `--unrestricted` opens any socket, and `AH_DEV_MODE` opens a per-user
+    /// socket but never the system-wide one.
+    #[test]
+    fn dev_mode_dev_test_build_keeps_both_switches() {
+        let mut log = CaseLog::new("dev_mode_dev_test_build_keeps_both_switches");
+        for socket in all_sockets() {
+            for dev_mode in [true, false] {
+                let decision =
+                    startup_default_open_in(DaemonBuild::DevTest, true, dev_mode, &socket);
+                log.record(format_args!(
+                    "--unrestricted {socket:?} dev_mode={dev_mode}: {decision:?}"
+                ));
+                assert_eq!(decision, Ok(true), "{socket:?}; log={}", log.path.display());
+            }
+            let decision = startup_default_open_in(DaemonBuild::DevTest, false, false, &socket);
+            log.record(format_args!("neither {socket:?}: {decision:?}"));
+            assert_eq!(
+                decision,
+                Ok(false),
+                "{socket:?}; log={}",
+                log.path.display()
+            );
+        }
+        for socket in per_user_sockets() {
+            let decision = startup_default_open_in(DaemonBuild::DevTest, false, true, &socket);
+            log.record(format_args!(
+                "AH_DEV_MODE per-user {socket:?}: {decision:?}"
+            ));
+            assert_eq!(decision, Ok(true), "{socket:?}; log={}", log.path.display());
+        }
+        for socket in system_wide_sockets() {
+            let decision = startup_default_open_in(DaemonBuild::DevTest, false, true, &socket);
+            log.record(format_args!(
+                "AH_DEV_MODE system-wide {socket:?}: {decision:?}"
+            ));
+            assert_eq!(
+                decision,
+                Ok(false),
+                "{socket:?}; log={}",
+                log.path.display()
+            );
+        }
+    }
+
+    /// The default build is a production build: the decision `main` takes
+    /// refuses `--unrestricted`, and dev mode opens nothing.
+    #[cfg(not(feature = "dev-test-daemon"))]
+    #[test]
+    fn dev_mode_this_build_is_production_without_the_feature() {
+        let mut log = CaseLog::new("dev_mode_this_build_is_production_without_the_feature");
+        log.record(format_args!("CURRENT={:?}", DaemonBuild::CURRENT));
+        assert_eq!(
+            DaemonBuild::CURRENT,
+            DaemonBuild::Production,
+            "log={}",
+            log.path.display()
+        );
+        assert_eq!(DaemonBuild::CURRENT.as_str(), "production");
+        for socket in all_sockets() {
+            let refused = startup_default_open(true, false, &socket);
+            let dev_mode = startup_default_open(false, true, &socket);
+            log.record(format_args!(
+                "{socket:?}: --unrestricted {refused:?}; AH_DEV_MODE {dev_mode:?}"
+            ));
+            assert!(refused.is_err(), "{socket:?}; log={}", log.path.display());
+            assert_eq!(
+                dev_mode,
+                Ok(false),
+                "{socket:?}; log={}",
+                log.path.display()
+            );
+        }
+    }
+
+    /// The control of the previous test: with the feature, the decision
+    /// `main` takes is the dev behaviour, unchanged.
+    #[cfg(feature = "dev-test-daemon")]
+    #[test]
+    fn dev_mode_this_build_is_dev_test_with_the_feature() {
+        let mut log = CaseLog::new("dev_mode_this_build_is_dev_test_with_the_feature");
+        log.record(format_args!("CURRENT={:?}", DaemonBuild::CURRENT));
+        assert_eq!(
+            DaemonBuild::CURRENT,
+            DaemonBuild::DevTest,
+            "log={}",
+            log.path.display()
+        );
+        assert_eq!(DaemonBuild::CURRENT.as_str(), "dev-test");
+        for socket in per_user_sockets() {
+            let unrestricted = startup_default_open(true, false, &socket);
+            let dev_mode = startup_default_open(false, true, &socket);
+            log.record(format_args!(
+                "{socket:?}: --unrestricted {unrestricted:?}; AH_DEV_MODE {dev_mode:?}"
+            ));
+            assert_eq!(
+                unrestricted,
+                Ok(true),
+                "{socket:?}; log={}",
+                log.path.display()
+            );
+            assert_eq!(dev_mode, Ok(true), "{socket:?}; log={}", log.path.display());
+        }
+    }
+
+    /// A release-channel build never carries the switches: the predicate of
+    /// the compile-time assertion next to [`DaemonBuild`].
+    #[test]
+    fn dev_mode_switches_are_refused_in_a_release_channel_build() {
+        let mut log = CaseLog::new("dev_mode_switches_are_refused_in_a_release_channel_build");
+        for (build, channel, allowed) in [
+            (
+                DaemonBuild::DevTest,
+                ah_domain_types::BuildChannel::Release,
+                false,
+            ),
+            (
+                DaemonBuild::DevTest,
+                ah_domain_types::BuildChannel::Dev,
+                true,
+            ),
+            (
+                DaemonBuild::Production,
+                ah_domain_types::BuildChannel::Release,
+                true,
+            ),
+            (
+                DaemonBuild::Production,
+                ah_domain_types::BuildChannel::Dev,
+                true,
+            ),
+        ] {
+            log.record(format_args!("{build:?} in {channel:?}: allowed={allowed}"));
+            assert_eq!(
+                build_allowed_in_channel(build, channel),
+                allowed,
+                "{build:?} in {channel:?}; log={}",
+                log.path.display()
+            );
+        }
+    }
+
+    /// A denial names only the default-open switches its build has: a
+    /// production operator is never sent to `--unrestricted` or
+    /// `AH_DEV_MODE=1`, which their daemon refuses or ignores.
+    #[test]
+    fn dev_mode_denials_name_only_the_switches_the_build_has() {
+        let mut log = CaseLog::new("dev_mode_denials_name_only_the_switches_the_build_has");
+        for message in [
+            removing_flags_guidance(DaemonBuild::Production).to_string(),
+            unrestricted_required_msg(DaemonBuild::Production, "ZFS dataset", "pool/x"),
+            unrestricted_required_msg(DaemonBuild::Production, "Btrfs path", "/srv/x"),
+        ] {
+            log.record(format_args!("production: {message}"));
+            assert!(
+                message.contains("no default-open mode"),
+                "{message:?}; log={}",
+                log.path.display()
+            );
+            for misleading in [
+                "AH_DEV_MODE=1",
+                "pass --unrestricted",
+                "opting into default-open",
+            ] {
+                assert!(
+                    !message.contains(misleading),
+                    "a production denial says {misleading:?}: {message:?}; log={}",
+                    log.path.display()
+                );
+            }
+        }
+        let guidance = removing_flags_guidance(DaemonBuild::DevTest);
+        log.record(format_args!("dev-test: {guidance}"));
+        assert!(
+            guidance.contains("--unrestricted") && guidance.contains("AH_DEV_MODE=1"),
+            "{guidance:?}; log={}",
+            log.path.display()
+        );
+        let required = unrestricted_required_msg(DaemonBuild::DevTest, "ZFS dataset", "pool/x");
+        log.record(format_args!("dev-test: {required}"));
+        assert!(
+            required.contains("pass --unrestricted"),
+            "{required:?}; log={}",
+            log.path.display()
+        );
     }
 }

@@ -615,10 +615,11 @@ fn run_signal_case(
     ))?;
     let stderr = log.child_writer()?;
     let mut command = Command::new(env!("CARGO_BIN_EXE_ah-fs-snapshots-daemon"));
+    // No `--unrestricted`: a production build refuses to start with it, and
+    // these cases make no ZFS or Btrfs request.
     command
         .arg("--socket-path")
         .arg(&paths.daemon_socket)
-        .arg("--unrestricted")
         .arg("--log-level")
         .arg("debug")
         .env("AGENTHARBORFS_FUSE_RUNTIME_DIR", &paths.fuse_runtime)

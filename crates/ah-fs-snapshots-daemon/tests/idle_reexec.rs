@@ -133,10 +133,11 @@ wait "$child"
         // and stderr go beside it.
         let log = File::create(root.join("daemon.out")).map_err(|e| format!("daemon out: {e}"))?;
         let mut command = Command::new(env!("CARGO_BIN_EXE_ah-fs-snapshots-daemon"));
+        // No `--unrestricted`: a production build refuses to start with it,
+        // and these cases make no ZFS or Btrfs request.
         command
             .arg("--socket-path")
             .arg(&socket)
-            .arg("--unrestricted")
             .arg("--log-level")
             .arg("debug")
             .arg("--log-file")
@@ -765,7 +766,6 @@ fn inherited_variables_with_another_pid_are_ignored() {
         let mut daemon = Command::new(env!("CARGO_BIN_EXE_ah-fs-snapshots-daemon"))
             .arg("--socket-path")
             .arg(&socket)
-            .arg("--unrestricted")
             .arg("--log-file")
             .arg(temp.path().join("daemon.log"))
             .env("RUST_LOG", "info")

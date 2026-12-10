@@ -142,10 +142,12 @@ mod fuse_tests {
 
             let stdout = log.child_writer()?;
             let stderr = log.child_writer()?;
+            // No `--unrestricted`: a production build of the daemon (built
+            // without the `dev-test-daemon` feature) refuses to start with it,
+            // and this harness makes no ZFS or Btrfs request.
             let daemon = Command::new(&daemon_bin)
                 .arg("--socket-path")
                 .arg(&socket_path)
-                .arg("--unrestricted")
                 .arg("--log-level")
                 .arg("info")
                 // Keep daemon output in the test's durable, unique log rather

@@ -201,7 +201,11 @@ if [ "$DO_BUILD" = "1" ]; then
   if [ "$(id -u)" = "0" ] && [ -n "${SUDO_USER:-}" ]; then
     CARGO_PREFIX=(sudo -u "$SUDO_USER" -H -E)
   fi
-  "${CARGO_PREFIX[@]}" cargo build "${CARGO_FLAGS[@]}" --package ah-fs-snapshots-daemon --bins
+  # This is the checkout's test daemon: build it with `dev-test-daemon`, the
+  # one build that keeps the dev mode default-open and `--unrestricted`. The
+  # default (production) build refuses `--unrestricted` and ignores
+  # AH_DEV_MODE (`DaemonBuild` in crates/ah-fs-snapshots-daemon/src/server.rs).
+  "${CARGO_PREFIX[@]}" cargo build "${CARGO_FLAGS[@]}" --package ah-fs-snapshots-daemon --bins --features dev-test-daemon
   "${CARGO_PREFIX[@]}" cargo build "${CARGO_FLAGS[@]}" --package agentharborfs-daemon
   # The FUSE host links against macFUSE (fuse.pc) and is only used by the Linux
   # FUSE mount path; macOS mounts via interpose (agentharborfs-daemon, built above),

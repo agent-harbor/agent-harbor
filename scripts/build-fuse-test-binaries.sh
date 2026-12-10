@@ -8,8 +8,10 @@ if [ "$(uname)" = "Linux" ]; then
   # `just start-ah-fs-snapshots-daemon` defaults to release-mode binaries and
   # keeps their paths in the long-running daemon environment. Rebuild that
   # release toolchain here so a clean test run after `cargo clean` does not
-  # leave the daemon pointing at missing helper binaries.
-  cargo build --release --package ah-fs-snapshots-daemon --bins
+  # leave the daemon pointing at missing helper binaries. The daemon is built
+  # with the same `dev-test-daemon` feature as scripts/start-ah-fs-snapshots-daemon.sh
+  # builds it with, so the two never replace each other's binary.
+  cargo build --release --package ah-fs-snapshots-daemon --bins --features dev-test-daemon
   cargo build --release --package agentharborfs-daemon
   cargo build --release --package agentharborfs-interpose-shim
   cargo build --release --package agentharborfs-fuse-host --features fuse
@@ -22,7 +24,7 @@ elif [ "$(uname)" = "Darwin" ]; then
   # Check if macFUSE is installed
   if [ -d "/Library/Filesystems/macfuse.fs" ]; then
     echo "Building FUSE test binaries for macOS (macFUSE detected)"
-    cargo build --release --package ah-fs-snapshots-daemon --bins
+    cargo build --release --package ah-fs-snapshots-daemon --bins --features dev-test-daemon
     cargo build --release --package agentharborfs-daemon
     cargo build --release --package agentharborfs-interpose-shim
     cargo build --release --package agentharborfs-fuse-host --features fuse
