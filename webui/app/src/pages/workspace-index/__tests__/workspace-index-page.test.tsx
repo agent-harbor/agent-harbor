@@ -281,6 +281,13 @@ describe('workspace index page', () => {
     expect(spokenCount(), `log: ${logPath}`).toBe(
       `${shown.toLocaleString('en-US')} of the first 5,000 indexed issues`,
     );
+    // Below 1024 px a sighted reader sees the short form, `N of M+`.
+    const issueTotal = (await api.listIssues('ws-agent-harbor')).items.length;
+    expect(
+      screen.getByTestId('workspace-index-count').querySelector('[aria-hidden="true"]')
+        ?.textContent,
+      `log: ${logPath}`,
+    ).toBe(` of ${issueTotal.toLocaleString('en-US')}+`);
     const notice = screen.getByTestId('workspace-index-truncated');
     expect(notice.textContent, `log: ${logPath}`).toMatch(/other issue files are not indexed/);
     expect(notice.textContent, `log: ${logPath}`).toMatch(/no filter can find them/);
