@@ -1,0 +1,41 @@
+#+TITLE: The Manager's shared prompt still describes a long-lived canonical session kept current by =ah agent notifications= deltas
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
+  :area: =ah-lib/agents/Manager-Agent.md= (the shared role prompt every seed starts with)
+  :severity: low
+  :spec_refs: specs/Manager-Agent.md:279@18049258 specs/Manager-Agent.md:312@18049258 specs/Manager-Agent.md:355@18049258
+  :code_refs: ah-lib/agents/Manager-Agent.md:40@18049258 ah-lib/agents/Manager-Agent.md:54@18049258 ah-lib/agents/Manager-Agent.md:226@18049258 crates/ah-manager-agent/src/spawn.rs:154@18049258
+  :END:
+
+* Observed
+
+  The prompt that FM-AREQ22 puts first in every seed says:
+  - "Your canonical session holds *three file groups* in its cached
+    prefix … kept current via =ah agent notifications= delta updates"
+    (lines 40-42);
+  - "Conversations, wake evaluations, and proactive investigations run
+    as *short-lived forks* of the canonical Manager session … When the
+    canonical session's context grows too large, the server restarts a
+    fresh session …" (54-58);
+  - "fork your own session so … only the final Manager Journal entry
+    returns to the canonical session" (226-227).
+
+* Expected
+
+  [[file:../specs/Manager-Agent.md][Manager-Agent.md]] FM-AREQ25: "There is *no long-lived Manager
+  session that accumulates events*". FM-AREQ23: delivery by
+  =ah agent notifications= is superseded ("There is no long-lived
+  Manager session to deliver them to"). And "Nothing delivers the
+  missed entries to a live fork; the fresh seed is the only way a fork
+  learns them." =JOURNAL_DUTY= in =crates/ah-manager-agent/src/spawn.rs=
+  already states this correctly. The role prompt contradicts it in the
+  same seed.
+
+* Evidence
+
+  =rg -n 'canonical' ah-lib/agents/Manager-Agent.md= at 18049258.
+  Test idea: a lint or golden test that forbids "canonical session" and
+  "delta updates" under =ah-lib/agents/=.

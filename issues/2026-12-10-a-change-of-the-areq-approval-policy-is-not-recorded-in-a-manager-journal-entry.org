@@ -1,0 +1,36 @@
+#+TITLE: A change of the AREQ approval policy is not recorded in a Manager Journal entry (FM-AREQ50)
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
+  :area: =crates/ah-cli/src/areq_ledger_settings.rs= (=approval_for=, =configured_approval_policy_for=); =crates/ah-areq-ledger/src/journal.rs=
+  :severity: low
+  :spec_refs: specs/Manager-Agent.md:1003@18049258
+  :code_refs: crates/ah-cli/src/areq_ledger_settings.rs:243@18049258 crates/ah-cli/src/agent_manager_cmd.rs:503@18049258
+  :END:
+
+* Observed
+
+  The approval policy (=[areq-ledger] approval=,
+  =[[areq-ledger.approval-override]]=) is read afresh at each
+  =propose= (=approval_for=). No code detects that it has changed or
+  appends a journal entry when it does. =rg -i 'policy (changed|change)|journal.*approval policy'=
+  over =areq_ledger_settings.rs=, =ah-areq-ledger/src/journal.rs= and
+  =ah-rest-server/src/areq_ledger.rs= finds nothing. The only AREQ
+  journal entries are written per AREQ write (=agent_manager_cmd.rs=).
+
+* Expected
+
+  [[file:../specs/Manager-Agent.md][Manager-Agent.md]] FM-AREQ50, "Who may set it": "… the most specific
+  matching entry wins. Changing it is recorded in a journal entry the
+  next fork reads." Without the entry, the next fork does not know
+  whether its AREQs will now land approved or proposed.
+
+* Evidence
+
+  Read from source at 18049258; medium confidence, since a writer
+  outside the crates searched could exist. Reproduction: with the
+  daemon running, change =[areq-ledger] approval= from =judgement= to
+  =manual=, then list =<manager-journal-dir>/YYYY/MM/=. No new entry
+  appears.

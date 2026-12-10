@@ -22,6 +22,7 @@ Classes: OK (as specified) · DIFFERS · MISSING · UNSPECIFIED · CONTRADICTS.
 | Multi-Participant-Sessions.md | 520 | done | 3 | 0 | 0 | 0 | 3 |
 | Modular-Nix-Configuration-Guidelines.md | 501 | done (style guide; tree conforms) | 0 | 0 | 0 | 0 | 0 |
 | Milestones-Files.md (= ah-lib/specs/Milestones-Files.md, a symlink) | 1473 | done | 8 | 2 | 7 | 4 | 14 |
+| Manager-Agent.md part 1 (lines 1–1402, FM-AREQ*) | 1402 | done | 5 | 1 | 5 | 1 | 7 |
 
 ## Findings
 
@@ -143,6 +144,36 @@ selector. Sub-agent report (Opus 5.5): 66 requirements examined.
   `pending` status.
 - Could not check: whether packaged runtimes ship `oq` (needs builds); `:requires:` placement
   (belongs to other specs).
+
+### Manager-Agent.md part 1 (lines 1–1402: Summary, Goals, FM-AREQ fleet management)
+
+About 30 OK and about 8 PLANNED (☐ / `planned` milestones FM3, FM5, FM6, FM8–FM10). Sub-agent
+report (Opus 5.5).
+
+- DIFFERS (medium): settling a conversation ignores open feedback requests (FM-AREQ46) →
+  `issues/2026-12-10-settling-a-manager-conversation-is-not-refused-while-a-feedback-request-in-it-is-open.org`
+- CONTRADICTS + DIFFERS (medium): FM-AREQ7 (logs and diffs via the CLI) vs the FM-AREQ52 allowlist; 403
+  today. This needs an operator decision →
+  `issues/2026-12-10-a-manager-cannot-read-a-sessions-logs-or-diffs-because-its-token-allowlist-refuses-them.org`
+- DIFFERS (medium): fresh-spawn Manager sessions have no fixed MCP servers (FM-AREQ38) →
+  `issues/2026-12-10-fresh-spawn-manager-sessions-start-without-fixed-mcp-servers-and-no-agent-is-refused-for-lacking-one.org`
+- DIFFERS (low): `conversation-kickoff-turns` is read from the ENV only →
+  `issues/2026-12-10-manager-conversation-kickoff-turns-is-read-only-from-the-environment-so-the-config-key-and-flag-are-ignored.org`
+- DIFFERS (low): the stuck flag ignores pending approvals (FM-AREQ42) →
+  `issues/2026-12-10-the-areq-stuck-flag-ignores-a-citing-plan-or-spec-change-that-waits-on-operator-approval.org`
+- DIFFERS (low): `ah-lib/agents/Manager-Agent.md` still describes a canonical session (FM-AREQ23/25) →
+  `issues/2026-12-10-the-managers-shared-prompt-still-describes-a-long-lived-canonical-session-fed-by-notification-deltas.org`
+- MISSING (low): a change of approval policy is not journaled (FM-AREQ50) →
+  `issues/2026-12-10-a-change-of-the-areq-approval-policy-is-not-recorded-in-a-manager-journal-entry.org`
+- Already recorded: the autonomy doc is not in the seed (2026-11-14); session rewind/transcript are
+  unbuilt (2026-11-24); AREQ id collisions (2026-12-04). Claimed by cli-b: conversation start writes
+  no journal entry; areq writes are accepted from any session; propose pushes nothing without a
+  landing-queue handle. Tracked by planned milestones: FM-AREQ28/29 (FM5), FM-AREQ48 (FM17).
+- UNSPECIFIED: `ah agent areq land`/`show`/`withdraw`; `ah agent conversation list --state`;
+  `--message-file`; a busy conversation turn answered by a one-off fork; AREQ reads refused on a
+  multi-tenant hub.
+- Could not check: FM-AREQ11 and FM-AREQ15 (cross-cutting); FM-AREQ9/12/17/18/20/21 (other specs);
+  FM-AREQ32..37 (live-run observations); whether agy's ACP home already excludes user MCP servers.
 
 ## Could not check
 

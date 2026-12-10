@@ -1,0 +1,53 @@
+#+TITLE: Fresh-spawn Manager sessions start without fixed MCP servers, and no agent is refused for lacking a strict-MCP equivalent (FM-AREQ38)
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
+  :area: =crates/ah-rest-server/src/manager_fresh_spawn.rs= (=manager_task_request=); =crates/ah-rest-server/src/executor.rs= (=manager_feed_cli_args_in=); =crates/ah-manager-agent/src/mechanism.rs=
+  :severity: medium
+  :spec_refs: specs/Manager-Agent.md:668@18049258
+  :code_refs: crates/ah-rest-server/src/manager_fresh_spawn.rs:528@18049258 crates/ah-rest-server/src/executor.rs:1390@18049258 crates/ah-rest-server/src/manager_acp_launch.rs:171@18049258 crates/ah-manager-agent/src/mechanism.rs:130@18049258
+  :END:
+
+* Observed
+
+  - =--strict-mcp-config= is added only when the session carries
+    =settings.managerFeed= and the agent is Claude Code
+    (=manager_feed_cli_args_in=): the proxy-fed baseline and its forks.
+  - The ACP launch adds =strictMcpConfig= only for claude-code-acp
+    (=session_meta=; =ManagerAcpAgentKind::Agy => None=).
+  - The fresh-spawn task request (=manager_task_request=) carries no
+    MCP restriction at all; =rg -i mcp manager_fresh_spawn.rs= finds
+    nothing.
+  - =mechanism.rs= routes Codex, goose and opencode
+    (=&[NativeFork, FreshSpawn]=, where native fork "is not built"),
+    =Other(_)= (=&[FreshSpawn]=) and Claude Code's fallback through
+    fresh spawns.
+
+  So those Managers launch each event's session with whatever MCP
+  servers the user or project configuration adds, and nothing refuses
+  an agent that has no way to fix them.
+
+* Expected
+
+  [[file:../specs/Manager-Agent.md][Manager-Agent.md]] FM-AREQ38: "every session a =ManagerSessionHost=
+  launches, whatever the agent and mechanism (baselines, feeds, forks
+  and fresh spawns alike), has exactly the MCP servers the Manager
+  configures for it from its first request … every other agent uses
+  its equivalent, and an agent with none cannot run the Manager until
+  one is found." A late MCP server rewrites the whole prompt cache,
+  which this requirement exists to prevent.
+
+* Evidence
+
+  Read from source at 18049258; medium-high confidence. Reproduction:
+  =manager.agent = "codex"= with a user-level MCP server in
+  =~/.codex/config.toml=. Trigger an evaluation: the launched session's
+  first-request tool list includes the user's MCP tools. Unit test idea:
+  =manager_task_request= for =AgentSoftware::Codex= carries no MCP
+  restriction, and the Manager accepts =Codex= without an "MCP fixed"
+  capability check.
+
+  Not verified: whether agy's isolated ACP home already excludes user
+  and project MCP servers.

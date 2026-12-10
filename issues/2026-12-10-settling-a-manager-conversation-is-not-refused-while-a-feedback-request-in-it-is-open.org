@@ -1,0 +1,46 @@
+#+TITLE: Settling a Manager conversation is not refused while a feedback request in it is open
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
+  :area: =crates/ah-rest-server/src/handlers/manager_conversations.rs= (=settle_conversation=, =proposals_by_conversation=); =crates/ah-rest-server/src/manager_conversations.rs= (=ConversationStore::settle=)
+  :severity: medium
+  :spec_refs: specs/Manager-Agent.md:1045@18049258 specs/CLI/manager.md:320@18049258
+  :code_refs: crates/ah-rest-server/src/handlers/manager_conversations.rs:370@18049258 crates/ah-rest-server/src/handlers/manager_conversations.rs:78@18049258 crates/ah-rest-server/src/manager_conversations.rs:585@18049258 crates/ah-rest-server/src/handlers/manager_conversations.rs:218@18049258
+  :END:
+
+* Observed
+
+  #+begin_example
+  let waiting = proposals_by_conversation(&state).await;
+  let blocking = waiting.get(&id).cloned().unwrap_or_default();
+  state.config.manager_conversations.settle(Some(&tenant), &id, request.note, &blocking, Utc::now())?;
+  #+end_example
+
+  =blocking= holds only AREQ ledger entries at =AreqStage::Proposed=,
+  and the 409 reads "still has proposed AREQs waiting on the operator".
+  The same handler file already counts a conversation's open
+  questions (=get_conversation= sets =summary.waiting.feedback_requests=
+  from =feedback_of_sessions(..., Some("pending"))= over the
+  conversation's fork sessions), but settle never looks at that count.
+  A conversation whose fork is waiting on an operator answer can be
+  settled, then sinks and later hides.
+
+* Expected
+
+  [[file:../specs/Manager-Agent.md][Manager-Agent.md]] FM-AREQ46: "Settling a conversation that still
+  has a proposed AREQ or an open feedback request is refused, naming
+  them, so a settled conversation never hides something waiting on the
+  operator." [[file:../specs/CLI/manager.md][CLI/manager.md]] says the same.
+
+* Evidence
+
+  Read from source at 18049258. Test idea, in
+  =crates/ah-rest-server/tests/manager_conversations.rs=: start a
+  conversation, have its fork session raise a pending feedback request
+  (=POST /tasks/{id}/feedback=), then
+  =POST /api/v1/manager/conversations/{id}/settle=. Today it returns
+  200; expected 409 naming the request. The existing test
+  =manager_conversation_settle_sinks_hides_and_reopens= covers only
+  the AREQ case.
