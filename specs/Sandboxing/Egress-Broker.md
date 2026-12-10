@@ -409,6 +409,54 @@ session rather than running with an open network). The regression is guarded by
 `verify_egress_firewall_installs_under_nonroot_uid_map`, which drives the exact
 production uid mapping (not the ns-root `uid_map: None` the other e2e cells use).
 
+### Which helpers run, and the resolver's confinement
+
+The ambient raise hands `CAP_NET_ADMIN` to whatever program is executed. That
+program must therefore be the one the launcher chose, never one the workload
+can place.
+
+- **Helpers run by absolute path, resolved before the fork.**
+  `ProcessManager::launch` resolves `ip`, `nft` and `slirp4netns` once, in the
+  launcher, before the sandbox exists
+  ([`process/network_helpers.rs`](../../crates/sandbox-core/src/process/network_helpers.rs)),
+  and carries the absolute paths to the setup in its payload.
+  - **Search order.** The absolute entries of the launcher's `PATH`, then
+    `/run/current-system/sw/bin`, `/usr/sbin`, `/usr/bin`, `/sbin` and `/bin`.
+  - **What qualifies.** Every directory entry that leads to the program,
+    symlinks included, must be controlled by root:
+    - owned by root, or, in a nested user namespace, by the overflow uid that
+      stands for an unmapped owner;
+    - not writable by others;
+    - writable by its group only when sticky (`/nix/store`).
+  - **Never run.** A helper in `~/.local/bin`, under `/tmp`, or in a
+    single-user Nix store. A launch that needs a helper and finds none fails
+    closed, and names the candidates it skipped.
+  - **How they run.** The setup, the resolver and the host-side `slirp4netns`
+    execute only those paths. `argv[0]` is the tool's name, and the environment
+    is only `PATH=/run/current-system/sw/bin:/usr/sbin:/usr/bin:/sbin:/bin` and
+    `LC_ALL=C`.
+  - **Why.** All three used to be executed by bare name, from the `PATH` the
+    workload shares. A planted `nft` then ran with `CAP_NET_ADMIN` on the next
+    allowed lookup, and could delete the egress and host-loopback tables.
+- **The resolver keeps `CAP_NET_ADMIN` alone.** The resolver is forked before
+  the guest's capability hardening, so it starts as the namespace's
+  full-capability root.
+  - **When it confines itself.** After it has bound its port, which needs
+    `CAP_NET_BIND_SERVICE`. That is before it signals readiness or starts a
+    thread ([`process/resolver_confinement.rs`](../../crates/sandbox-core/src/process/resolver_confinement.rs)).
+  - **What it keeps.** `CAP_NET_ADMIN` alone in its bounding, permitted and
+    effective sets. Its ambient and inheritable sets are empty, and
+    `NO_NEW_PRIVS` is set. It needs `CAP_NET_ADMIN` for `SO_MARK` on its
+    upstream socket, and to hand to its `nft` child.
+  - **On failure.** A confinement it cannot verify fails the session closed.
+
+Tests: `process::dns_hardening_tests` in sandbox-core covers three things:
+planted `ip`, `nft` and `slirp4netns` first on `PATH` never run; the
+resolver's capability sets and `NO_NEW_PRIVS`; an allowed lookup still admits
+its answer, both as the namespace's root and as a non-root uid that keeps its
+namespace's capabilities (the production uid map's shape).
+`process::network_helpers::tests` covers which entries qualify.
+
 ## Security considerations
 
 - **Peer verification**: every request is checked with `SO_PEERCRED` /
@@ -428,6 +476,11 @@ production uid mapping (not the ns-root `uid_map: None` the other e2e cells use)
   added only when the firewall is active, and its absence fails closed (egress is
   not opened to a wide-network fallback).
 - **Fail-closed**: any broker/decider/grant/transport error denies the request.
+- **Trusted network helpers (EG4)**: `ip`, `nft` and `slirp4netns` run only
+  from absolute paths reached through root-controlled entries. The launcher
+  resolves them before the sandbox exists, never by name from a `PATH` the
+  workload can write. The resolver holds `CAP_NET_ADMIN` alone, under
+  `NO_NEW_PRIVS`.
 
 ## UI routing (EG1)
 

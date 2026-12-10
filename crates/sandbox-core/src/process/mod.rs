@@ -57,6 +57,14 @@ use crate::namespaces::NamespaceConfig;
 /// DNS-informed dynamic egress allowlist (EX8b): the in-netns filtering
 /// resolver and the deny-by-default dynamic-set nftables ruleset.
 pub mod dns_filter;
+/// Regression tests for the resolver's confinement and the helper lookup.
+#[cfg(test)]
+mod dns_hardening_tests;
+/// `ip`, `nft` and `slirp4netns`, found only through root-controlled entries
+/// and executed by absolute path with a fixed environment.
+mod network_helpers;
+/// The filtering resolver keeps `CAP_NET_ADMIN` alone, under `NO_NEW_PRIVS`.
+mod resolver_confinement;
 /// Termination signals sent to a launcher reach the command it waits for.
 use ah_proc_contain::forward_signals;
 mod fs_policy;
@@ -221,6 +229,12 @@ struct PreparedLaunch {
     /// so that the launcher can create the missing ones before it forks.
     /// Empty for a launch without the full sandbox mount tree.
     state_roots: Vec<std::path::PathBuf>,
+    /// The absolute paths of the network helpers (`ip`, `nft`,
+    /// `slirp4netns`) the launch runs, resolved in the parent through
+    /// root-controlled entries only, where file ownership reads as on the
+    /// host (see [`network_helpers`]). The setup and the filtering resolver
+    /// execute these paths and never look a helper up by name.
+    network_helpers: network_helpers::NetworkHelpers,
 }
 
 /// (De)serialize cBPF instructions as `(code, jt, jf, k)` tuples, for the
@@ -472,41 +486,26 @@ pub fn describe_child_exit(status: std::process::ExitStatus) -> String {
     }
 }
 
-/// Look `name` up on a `PATH`-style search list, like `execvp` would.
-fn find_on_search_path(name: &str, path: Option<&std::ffi::OsStr>) -> Option<std::path::PathBuf> {
-    use std::os::unix::fs::PermissionsExt as _;
-    std::env::split_paths(path?).map(|dir| dir.join(name)).find(|candidate| {
-        std::fs::metadata(candidate)
-            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
-    })
-}
-
 /// The helpers a requested network setup depends on must exist BEFORE the
 /// sandbox forks (agent-harbor#647: a missing helper used to be a warning,
 /// and the command ran with isolation half set up or without the network it
 /// asked for). `net_ns` needs `ip` (loopback); `internet` additionally needs
-/// `slirp4netns`.
+/// `slirp4netns`. Each must be found in a root-controlled location: the
+/// absolute entries of `path` (the launcher's `PATH`), then the system
+/// directories, skipping any candidate the sandboxed agent could have planted
+/// (see `network_helpers`). A launch resolves them this way itself; this
+/// answers whether it would.
 pub fn preflight_network_helpers(
     net_ns: bool,
     internet: bool,
     path: Option<&std::ffi::OsStr>,
 ) -> Result<()> {
-    let mut missing = Vec::new();
-    if net_ns && find_on_search_path("ip", path).is_none() {
-        missing.push("ip (iproute2), needed to bring up the sandbox's loopback interface");
-    }
-    if internet && find_on_search_path("slirp4netns", path).is_none() {
-        missing.push("slirp4netns, needed for the requested internet access");
-    }
-    if missing.is_empty() {
-        return Ok(());
-    }
-    Err(Error::Execution(format!(
-        "sandbox network setup cannot be honoured: {} not found on PATH; \
-         refusing to run the command without the requested network setup",
-        missing.join(" and ")
-    )))
+    network_helpers::resolve_for_launch(
+        net_ns,
+        internet,
+        &network_helpers::HelperSearch::for_launcher(path),
+    )
+    .map(|_| ())
 }
 
 /// Configuration for process execution
@@ -811,7 +810,7 @@ struct CapHeader {
 
 /// One 32-bit word of each capability set, as `capget(2)` reports them.
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 struct CapData {
     effective: u32,
     permitted: u32,
@@ -1929,7 +1928,7 @@ impl ProcessManager {
             )));
         }
 
-        let prepared = self.prepare_launch()?;
+        let mut prepared = self.prepare_launch()?;
         // This crate's unit tests only: a test launch must not create the
         // paths below in the real user's home (see the guard's doc).
         #[cfg(test)]
@@ -2000,13 +1999,18 @@ impl ProcessManager {
         // to bring up loopback, and requested internet access needs
         // slirp4netns. Without them the sandbox used to warn and run the
         // command anyway, with isolation half set up or no network at all
-        // (agent-harbor#647).
+        // (agent-harbor#647). Each is resolved here, once, to an absolute path
+        // reached through root-controlled entries only, never to a program
+        // the sandboxed agent could have planted on `PATH`
+        // (see [`network_helpers`]).
         let has_net_ns = self.namespace_config.as_ref().map(|c| c.net_ns).unwrap_or(false);
-        preflight_network_helpers(
+        prepared.network_helpers = network_helpers::resolve_for_launch(
             has_net_ns,
             has_net_ns && self.config.allow_internet,
-            std::env::var_os("PATH").as_deref(),
+            &network_helpers::HelperSearch::for_launcher(std::env::var_os("PATH").as_deref()),
         )?;
+        // The parent runs slirp4netns itself; `prepared` goes to the helper.
+        let slirp4netns = prepared.network_helpers.slirp4netns.clone();
 
         // Create pipes for parent-child synchronization
         // child_to_parent: child signals when unshare() is complete
@@ -2291,7 +2295,12 @@ impl ProcessManager {
                 let mut slirp_child = None;
                 if let Some((net_fd, user_fd)) = ns_fds {
                     if net_fd >= 0 && user_fd >= 0 {
-                        match self.spawn_slirp4netns_with_fd(child, net_fd, user_fd) {
+                        match self.spawn_slirp4netns_with_fd(
+                            slirp4netns.as_ref(),
+                            child,
+                            net_fd,
+                            user_fd,
+                        ) {
                             Ok(mut proc) => {
                                 info!(
                                     "slirp4netns spawned for internet access (PID {})",
@@ -3986,13 +3995,15 @@ impl ProcessManager {
     ///
     /// This provides complete network isolation - the process cannot communicate
     /// with the host network or the internet.
-    fn setup_network_isolation(&self) -> Result<()> {
+    fn setup_network_isolation(&self, helpers: &network_helpers::NetworkHelpers) -> Result<()> {
         info!("Setting up network isolation (loopback only)");
 
-        // Bring up the loopback interface using the `ip` command.
+        // Bring up the loopback interface using the `ip` command, by the
+        // absolute path the launcher resolved and with a fixed environment
+        // (never a bare name: see `network_helpers`).
         // This is required for localhost connectivity (127.0.0.1).
         // Without this, even connections to localhost would fail.
-        let mut ip_cmd = StdCommand::new("ip");
+        let mut ip_cmd = helpers.require(network_helpers::NetworkHelper::Ip)?.command()?;
         ip_cmd
             .args(["link", "set", "lo", "up"])
             .stdout(Stdio::null())
@@ -4035,7 +4046,7 @@ impl ProcessManager {
     /// **Fail-closed:** the caller treats any error here as fatal and aborts the
     /// session rather than running with unrestricted network. Returning `Ok`
     /// means the deny-by-default ruleset is active.
-    fn setup_egress_firewall(&self) -> Result<()> {
+    fn setup_egress_firewall(&self, helpers: &network_helpers::NetworkHelpers) -> Result<()> {
         let admitted = self.egress_admitted();
         let ruleset = build_egress_nft_ruleset(&admitted);
         info!(
@@ -4043,47 +4054,7 @@ impl ProcessManager {
             admitted.len()
         );
         debug!("nftables egress ruleset:\n{}", ruleset);
-
-        let mut nft_cmd = StdCommand::new("nft");
-        nft_cmd
-            .args(["-f", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        // EG4: raise CAP_NET_ADMIN into the ambient set of the forked `nft` child
-        // so the ruleset installs under the production non-root `uid_map` (see
-        // `raise_net_admin_ambient`). Without it, `nft` fails closed with
-        // "cache initialization failed: Operation not permitted".
-        unsafe {
-            nft_cmd.pre_exec(raise_net_admin_ambient);
-        }
-        let mut child = nft_cmd.spawn().map_err(|e| {
-            Error::Execution(format!(
-                "Failed to spawn 'nft' to install egress allowlist \
-                 (is nftables installed?): {e}"
-            ))
-        })?;
-
-        child
-            .stdin
-            .take()
-            .ok_or_else(|| Error::Execution("nft stdin unavailable".to_string()))?
-            .write_all(ruleset.as_bytes())
-            .map_err(|e| Error::Execution(format!("Failed to write nft ruleset: {e}")))?;
-
-        let output = child
-            .reliable_wait_with_output()
-            .map_err(|e| Error::Execution(format!("Failed to wait for nft: {e}")))?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(Error::Execution(format!(
-                "nft rejected egress allowlist ruleset (status {:?}): {}",
-                output.status.code(),
-                stderr.trim()
-            )));
-        }
-
+        self.load_nft_ruleset(helpers, &ruleset)?;
         debug!("Per-host egress allowlist firewall active");
         Ok(())
     }
@@ -4102,7 +4073,10 @@ impl ProcessManager {
     /// Order matters: the nftables table/sets must exist before the resolver
     /// tries to add elements, and the resolver must be *listening* before the
     /// guest execs (so its first lookup is served, not refused).
-    fn setup_dynamic_egress_firewall(&self) -> Result<()> {
+    fn setup_dynamic_egress_firewall(
+        &self,
+        helpers: &network_helpers::NetworkHelpers,
+    ) -> Result<()> {
         let upstream = self.config.dns_upstream.unwrap_or_else(default_dns_upstream);
         let min_ttl = self.config.dns_min_ttl_secs.unwrap_or(DEFAULT_DNS_MIN_TTL_SECS);
 
@@ -4120,7 +4094,7 @@ impl ProcessManager {
             &self.egress_admitted(),
         );
         debug!("nftables dynamic egress ruleset:\n{}", ruleset);
-        self.load_nft_ruleset(&ruleset)?;
+        self.load_nft_ruleset(helpers, &ruleset)?;
 
         // 2. Point the guest's resolver at our in-netns filtering resolver.
         self.wire_guest_resolv_conf()?;
@@ -4135,6 +4109,10 @@ impl ProcessManager {
             // EG0: hand the resolver the egress-broker grant control channel (if
             // the trusted launcher wired one) so approved domains open live.
             control_fd: self.config.resolver_control_fd,
+            // The resolver runs `nft add element` on every allowed lookup,
+            // while the workload runs: only ever the `nft` the launcher
+            // resolved through root-controlled entries.
+            nft: helpers.require(network_helpers::NetworkHelper::Nft)?.path().to_path_buf(),
         };
         self.spawn_filtering_resolver(resolver_cfg)?;
 
@@ -4180,18 +4158,24 @@ impl ProcessManager {
     /// Narrow the host loopback slirp4netns kept to
     /// [`ProcessManager::with_host_loopback_ports`]. Nothing to do when none
     /// are named: slirp4netns then runs with `--disable-host-loopback`.
-    fn setup_host_loopback_firewall(&self) -> Result<()> {
+    fn setup_host_loopback_firewall(
+        &self,
+        helpers: &network_helpers::NetworkHelpers,
+    ) -> Result<()> {
         let ports = &self.launch_options.host_loopback_ports;
         if ports.is_empty() {
             return Ok(());
         }
         info!(?ports, "Narrowing the host loopback to its allowed ports");
-        self.load_nft_ruleset(&build_host_loopback_nft_ruleset(ports))
+        self.load_nft_ruleset(helpers, &build_host_loopback_nft_ruleset(ports))
     }
 
     /// Narrow each address of [`ProcessManager::with_egress_port_restrictions`]
     /// to its ports. Nothing to do when none are named.
-    fn setup_egress_port_restriction_firewall(&self) -> Result<()> {
+    fn setup_egress_port_restriction_firewall(
+        &self,
+        helpers: &network_helpers::NetworkHelpers,
+    ) -> Result<()> {
         let allowed = &self.launch_options.egress_port_restrictions;
         if allowed.is_empty() {
             return Ok(());
@@ -4200,13 +4184,19 @@ impl ProcessManager {
             ?allowed,
             "Narrowing admitted egress addresses to their allowed ports"
         );
-        self.load_nft_ruleset(&build_egress_port_restriction_nft_ruleset(allowed))
+        self.load_nft_ruleset(helpers, &build_egress_port_restriction_nft_ruleset(allowed))
     }
 
     /// Load an nftables ruleset via `nft -f -`, mapping a non-zero exit to a
     /// fail-closed error. Shared by the static (EX8) and dynamic (EX8b) paths.
-    fn load_nft_ruleset(&self, ruleset: &str) -> Result<()> {
-        let mut nft_cmd = StdCommand::new("nft");
+    /// `nft` runs by the absolute path the launcher resolved, with a fixed
+    /// environment (see `network_helpers`).
+    fn load_nft_ruleset(
+        &self,
+        helpers: &network_helpers::NetworkHelpers,
+        ruleset: &str,
+    ) -> Result<()> {
+        let mut nft_cmd = helpers.require(network_helpers::NetworkHelper::Nft)?.command()?;
         nft_cmd
             .args(["-f", "-"])
             .stdin(Stdio::piped())
@@ -4362,8 +4352,12 @@ impl ProcessManager {
     /// The resolver child inherits the netns and `CAP_NET_ADMIN` (it forks from
     /// the still-privileged namespace root, before the guest's capability drop),
     /// so it can stamp the firewall mark on its upstream sockets and run `nft add
-    /// element`. It runs as a child of PID 1, so the PID-namespace teardown that
-    /// follows the guest's exit `SIGKILL`s it — no explicit teardown needed.
+    /// element`. Once its port is bound it confines itself to that one
+    /// capability under `NO_NEW_PRIVS` (see [`resolver_confinement`] and
+    /// [`dns_filter::run_filtering_resolver`]); it no longer keeps everything
+    /// the namespace root holds for the whole session. It runs as a child of
+    /// PID 1, so the PID-namespace teardown that follows the guest's exit
+    /// `SIGKILL`s it — no explicit teardown needed.
     ///
     /// A readiness pipe makes this **fail-closed and race-free**: the parent
     /// (grandchild) only returns `Ok` after the resolver signals it has bound its
@@ -4442,6 +4436,7 @@ impl ProcessManager {
     /// Returns the spawned child process so the caller can manage its lifecycle.
     fn spawn_slirp4netns_with_fd(
         &self,
+        slirp4netns: Option<&network_helpers::TrustedHelper>,
         target_pid: Pid,
         netns_fd: std::os::unix::io::RawFd,
         userns_fd: std::os::unix::io::RawFd,
@@ -4493,7 +4488,19 @@ impl ProcessManager {
 
         debug!("Starting slirp4netns with args: {:?}", args);
 
-        let mut command = StdCommand::new("slirp4netns");
+        // The launcher's own child, on the host and outside the sandbox: run
+        // only the slirp4netns resolved through root-controlled entries before
+        // the fork, by absolute path, with a fixed environment (see
+        // `network_helpers`), never whatever comes first on `PATH`.
+        let mut command = slirp4netns
+            .ok_or_else(|| {
+                Error::Execution(
+                    "slirp4netns was not resolved before the launch; refusing to look it \
+                     up by name"
+                        .to_string(),
+                )
+            })?
+            .command()?;
         command
             .args(args)
             .stdin(Stdio::null())
@@ -5189,13 +5196,29 @@ mod setup_failure_line_tests {
 }
 
 /// agent-harbor#647: a requested network setup whose helpers are missing must
-/// refuse the launch instead of warning. These drive the preflight with
-/// synthetic PATHs made of real temp directories and real executable files
-/// (no mocks): one with the helpers present, one without.
+/// refuse the launch instead of warning. These drive the launch's helper
+/// resolution with synthetic PATHs made of real temp directories and real
+/// executable files (no mocks): one with the helpers present, one without.
+/// Which locations count as root-controlled is `network_helpers`'s to test;
+/// here the temporary directories (the test user's, under a world-writable
+/// `/tmp`) are taken as controlled, and the system directories are not
+/// searched, so the host's own `ip` cannot answer for a missing one.
 #[cfg(test)]
 mod network_preflight_tests {
+    use super::network_helpers::{HelperSearch, RootControl, resolve_for_launch};
     use super::preflight_network_helpers;
     use std::os::unix::fs::PermissionsExt as _;
+
+    /// The launch's resolution over `path` alone.
+    fn preflight(
+        net_ns: bool,
+        internet: bool,
+        path: Option<&std::ffi::OsStr>,
+    ) -> crate::Result<()> {
+        let control =
+            RootControl::for_tests(vec![nix::unistd::geteuid().as_raw()], &std::env::temp_dir());
+        resolve_for_launch(net_ns, internet, &HelperSearch::only(path, control)).map(|_| ())
+    }
 
     fn dir_with(tools: &[&str]) -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -5210,14 +5233,14 @@ mod network_preflight_tests {
     #[test]
     fn no_network_namespace_needs_nothing() {
         let empty = dir_with(&[]);
-        preflight_network_helpers(false, false, Some(empty.path().as_os_str())).unwrap();
+        preflight(false, false, Some(empty.path().as_os_str())).unwrap();
         preflight_network_helpers(false, false, None).unwrap();
     }
 
     #[test]
     fn network_namespace_requires_ip() {
         let empty = dir_with(&[]);
-        let err = preflight_network_helpers(true, false, Some(empty.path().as_os_str()))
+        let err = preflight(true, false, Some(empty.path().as_os_str()))
             .expect_err("a missing `ip` must refuse the launch");
         let msg = err.to_string();
         assert!(
@@ -5227,20 +5250,18 @@ mod network_preflight_tests {
         assert!(!msg.contains("slirp4netns"), "{msg}");
 
         let with_ip = dir_with(&["ip"]);
-        preflight_network_helpers(true, false, Some(with_ip.path().as_os_str())).unwrap();
+        preflight(true, false, Some(with_ip.path().as_os_str())).unwrap();
     }
 
     #[test]
     fn internet_requires_slirp4netns_and_ip() {
         let only_ip = dir_with(&["ip"]);
-        let err = preflight_network_helpers(true, true, Some(only_ip.path().as_os_str()))
+        let err = preflight(true, true, Some(only_ip.path().as_os_str()))
             .expect_err("a missing slirp4netns must refuse a launch that asked for internet");
         assert!(err.to_string().contains("slirp4netns"), "{err}");
 
         let neither = dir_with(&[]);
-        let msg = preflight_network_helpers(true, true, Some(neither.path().as_os_str()))
-            .unwrap_err()
-            .to_string();
+        let msg = preflight(true, true, Some(neither.path().as_os_str())).unwrap_err().to_string();
         assert!(
             msg.contains("ip (iproute2)") && msg.contains("slirp4netns"),
             "{msg}"
@@ -5249,14 +5270,14 @@ mod network_preflight_tests {
         // Both present, found on the second PATH entry.
         let both = dir_with(&["ip", "slirp4netns"]);
         let path = std::env::join_paths([neither.path(), both.path()]).unwrap();
-        preflight_network_helpers(true, true, Some(path.as_os_str())).unwrap();
+        preflight(true, true, Some(path.as_os_str())).unwrap();
     }
 
     #[test]
     fn a_non_executable_file_does_not_count() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("ip"), "not executable").unwrap();
-        assert!(preflight_network_helpers(true, false, Some(dir.path().as_os_str())).is_err());
+        assert!(preflight(true, false, Some(dir.path().as_os_str())).is_err());
     }
 }
 

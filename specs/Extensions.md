@@ -2203,6 +2203,9 @@ namespace** under the production `uid_map = "<uid> <uid> 1"` — the setup raise
 survives `execve` (a non-root euid otherwise loses it on exec of a no-file-caps
 binary, which fail-closed every real launch until EG4); the raise is scoped to the
 `ip`/`nft` children only, and the guest still execs with all ambient caps cleared.
+Those helpers run only from the absolute paths the launcher resolved through
+root-controlled entries, never by name from the workload's `PATH`. The resolver
+confines itself to `CAP_NET_ADMIN` under `NO_NEW_PRIVS` once its port is bound.
 See [Egress-Broker](Sandboxing/Egress-Broker.md) (EG4) for details. A third-party set with **no** declared
 `http`/`sse` host has nothing to allow, so the coarse posture keeps network
 entirely off (deny-by-default, never open). First-party / no-Extensions sessions are
