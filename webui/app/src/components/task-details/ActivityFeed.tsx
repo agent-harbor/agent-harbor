@@ -177,7 +177,12 @@ export interface ActivityFeedProps {
    * gives the viewer's mark its initials.
    */
   self?: { id?: string; name?: string };
-  /** The session owner's account id: a human participant before any input of theirs (FST-1). */
+  /**
+   * The session owner's account id: a human participant before any input of
+   * theirs (FST-1). Pass it with `self.id`: without the viewer's id every
+   * account counts as another participant, the owner included, so the
+   * viewer's own unattributed inputs would read "Unknown".
+   */
   owner?: string;
   /**
    * The events are a conversation's turns (`lib/conversation-events.ts`): the

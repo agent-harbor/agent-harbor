@@ -314,7 +314,7 @@ const NO_EXIT_CODE = 4294967295;
  * The user names recorders write on an input they do not attribute: they
  * name nobody (FST-1).
  */
-const PLACEHOLDER_NAMES = new Set(['', 'you', 'native-session']);
+const PLACEHOLDER_NAMES = new Set(['', 'you', 'user', 'native-session']);
 
 function toolArgs(event: AnyEvent): Record<string, unknown> {
   const args = event['tool_args'] ?? event['args'];
@@ -1065,7 +1065,8 @@ function hasOtherHuman(
 
 /**
  * The colour key of the operator rows whose author is unknown: one colour
- * for all of them, under a key no account id takes.
+ * for all of them, under a key no account id takes. It is never the
+ * author's `id`: an Unknown author has none to show.
  */
 const UNKNOWN_OPERATOR_KEY = ':unknown';
 
@@ -1085,12 +1086,28 @@ function humanAuthor(event: AnyEvent, ctx: Context): FeedAuthor {
   }
   const name = PLACEHOLDER_NAMES.has(userName.toLowerCase()) ? '' : userName;
   if (!userId && !name) {
-    return { ...operatorAuthor(UNKNOWN_OPERATOR_KEY, 'Unknown', ctx), initials: '?' };
+    return {
+      role: 'operator',
+      name: 'Unknown',
+      operatorIndex: operatorIndexOf(UNKNOWN_OPERATOR_KEY, ctx),
+      initials: '?',
+    };
   }
   return operatorAuthor(userId || name, name || userId, ctx);
 }
 
 function operatorAuthor(id: string, name: string, ctx: Context): FeedAuthor {
+  return {
+    role: 'operator',
+    name,
+    id,
+    operatorIndex: operatorIndexOf(id, ctx),
+    initials: initialsOf(name),
+  };
+}
+
+/** An operator's colour index (FST-4), by its identity, filled in transcript order. */
+function operatorIndexOf(id: string, ctx: Context): number {
   let index = ctx.operatorIndex.get(id);
   if (index === undefined) {
     const taken = new Set(ctx.operatorIndex.values());
@@ -1101,7 +1118,7 @@ function operatorAuthor(id: string, name: string, ctx: Context): FeedAuthor {
     for (let step = 0; step < 8 && taken.has(index); step++) index = (index + 1) % 8;
     ctx.operatorIndex.set(id, index);
   }
-  return { role: 'operator', name, id, operatorIndex: index, initials: initialsOf(name) };
+  return index;
 }
 
 /** A sub-agent by its spawn call: named by its type ("Explore"), else its task name or description. */
@@ -1203,10 +1220,10 @@ function questionOf(row: ActivityRow, ctx: Context): FeedQuestion {
     }
     if (type === 'session_resumed' || (type === 'status' && str(later['status']) === 'completed')) {
       question.answered = true;
-      const participant = str(later['participant_id']);
+      const participant = str(later['participant_id']).trim();
       if (participant) {
         question.answeredBy =
-          participant === ctx.self.id
+          participant === ctx.self.id?.trim()
             ? { role: 'self', name: 'You', initials: initialsOf(ctx.self.name ?? 'You') }
             : operatorAuthor(participant, participant, ctx);
       }

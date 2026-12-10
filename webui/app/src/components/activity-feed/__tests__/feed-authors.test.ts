@@ -88,6 +88,90 @@ describe('the author of an unattributed message (FST-1)', () => {
   });
 });
 
+describe('the edges of authorship (FST-1)', () => {
+  const rolesAndNames = (events: unknown[], options: Parameters<typeof toFeedItems>[2]) => {
+    const rows: FeedItem[] = [];
+    walkItems(toFeedItems(events, DEFAULT_VERBOSITY, options), item => {
+      if (item.author.role === 'self' || item.author.role === 'operator') rows.push(item);
+    });
+    return rows.map(row => [row.author.role, row.author.name]);
+  };
+
+  it('with no viewer id, every account is another participant', () => {
+    const events = [
+      userInput(0, 'Run the tests', { user_id: SELF.id, user_name: SELF.name }),
+      userInput(5, 'Skip the slow suite'),
+    ];
+    expect(rolesAndNames(events, {})).toEqual([
+      ['operator', 'Sam Rivera'],
+      ['operator', 'Unknown'],
+    ]);
+    expect(rolesAndNames(events, { self: { name: SELF.name } })).toEqual([
+      ['operator', 'Sam Rivera'],
+      ['operator', 'Unknown'],
+    ]);
+    // Control: no account id anywhere, no owner: the viewer's.
+    expect(rolesAndNames([userInput(0, 'Skip the slow suite')], {})).toEqual([['self', 'You']]);
+  });
+
+  it('reads account ids and the owner with their surrounding spaces trimmed', () => {
+    const events = [
+      userInput(0, 'Run the tests', { user_id: ` ${SELF.id} ` }),
+      userInput(5, 'Skip the slow suite'),
+    ];
+    expect(rolesAndNames(events, { self: { id: `${SELF.id} ` } })).toEqual([
+      ['self', 'You'],
+      ['self', 'You'],
+    ]);
+    expect(
+      rolesAndNames([userInput(0, 'Skip the slow suite')], { self: SELF, owner: '  ' }),
+    ).toEqual([['self', 'You']]);
+    expect(
+      rolesAndNames([userInput(0, 'Skip the slow suite')], {
+        self: SELF,
+        owner: ` ${ALICE.user_id} `,
+      }),
+    ).toEqual([['operator', 'Unknown']]);
+  });
+
+  it('reads placeholder names in any case; an account id with one is named by its id', () => {
+    const rows = rolesAndNames(
+      [
+        userInput(0, 'Use the staging database', ALICE),
+        userInput(5, 'One', { user_name: 'Native-Session' }),
+        userInput(10, 'Two', { user_name: 'You' }),
+        userInput(15, 'Three', { user_name: 'user' }),
+        userInput(20, 'Four', { user_id: 'acct-jordan-9', user_name: 'native-session' }),
+      ],
+      { self: SELF },
+    );
+    expect(rows).toEqual([
+      ['operator', 'Alice Moreau'],
+      ['operator', 'Unknown'],
+      ['operator', 'Unknown'],
+      ['operator', 'Unknown'],
+      ['operator', 'acct-jordan-9'],
+    ]);
+  });
+
+  it('gives an Unknown author no id to show', () => {
+    const rows: FeedItem[] = [];
+    walkItems(
+      toFeedItems(
+        [userInput(0, 'Use the staging database', ALICE), userInput(5, 'Skip the slow suite')],
+        DEFAULT_VERBOSITY,
+        { self: SELF },
+      ),
+      item => {
+        if (item.author.name === 'Unknown') rows.push(item);
+      },
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.author.id).toBeUndefined();
+    expect(rows[0]!.author.operatorIndex).toBeTypeOf('number');
+  });
+});
+
 describe('a display name (FST-1)', () => {
   it("never makes a row the viewer's, even when it is the viewer's name", () => {
     const rows = humanRows([
