@@ -28,6 +28,11 @@ libc = { workspace = true }
 windows-sys = { version = "0.60", features = [
   "Win32_Foundation",
   "Win32_System_Threading",
-  # required by CreateEventW's SECURITY_ATTRIBUTES arg
+  # required by CreateEventW's SECURITY_ATTRIBUTES arg, and by the owner-only
+  # named pipes (`pipe_security`): SECURITY_ATTRIBUTES, GetTokenInformation
   "Win32_Security",
+  # `pipe_security`: the SDDL descriptor and string SIDs
+  "Win32_Security_Authorization",
+  # `pipe_security`: GetNamedPipeServerProcessId
+  "Win32_System_Pipes",
 ] }

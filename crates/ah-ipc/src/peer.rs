@@ -242,19 +242,51 @@ impl PeerProcess {
         }
     }
 
+    /// Whether the listener this process connected to runs as this process's
+    /// user: the peer-uid check every client of an Agent Harbor endpoint runs
+    /// before it sends anything, so another account that created the socket
+    /// where this user's clients connect (a shared directory such as `/tmp`)
+    /// receives nothing. The uid is the kernel's (`SO_PEERCRED` on Linux,
+    /// `getpeereid` elsewhere; [`Self::of_unix_stream`]). `Err`, with the
+    /// reason, for another uid and for a peer the kernel did not describe.
+    ///
+    /// On Windows no pipe peer is described here: a pipe client checks the
+    /// server's user with [`crate::pipe_security::verify_pipe_server`]
+    /// ([`crate::connect_same_user`]).
+    pub fn check_same_user(&self) -> Result<(), String> {
+        self.check_same_user_as(Self::effective_uid())
+    }
+
+    /// [`Self::check_same_user`] against the uid `own_uid`.
+    // Only a Unix peer has a uid to compare; elsewhere every peer is unknown.
+    #[cfg_attr(not(unix), allow(unused_variables))]
+    pub(crate) fn check_same_user_as(&self, own_uid: u32) -> Result<(), String> {
+        match &self.inner {
+            Inner::Unknown => Err("the connection carries no kernel peer credentials".to_string()),
+            #[cfg(unix)]
+            Inner::Unix { uid, .. } if *uid == own_uid => Ok(()),
+            #[cfg(unix)]
+            Inner::Unix { uid, .. } => Err(format!(
+                "the listener runs as uid {uid}, not as this process's uid {own_uid}"
+            )),
+        }
+    }
+
     /// Whether this process may trust the peer as the listener it connected
-    /// to: `Err` (with the reason) when the listener runs as another user or
-    /// inside a sandbox nested below this process.
+    /// to: `Err` (with the reason) when the listener runs as another user
+    /// ([`Self::check_same_user`]) or inside a sandbox nested below this
+    /// process.
     ///
     /// On Linux a listener whose pid this PID namespace cannot see runs in an
     /// enclosing PID namespace (every process in a nested one is visible from
     /// here), so it is not inside a sandbox below this process: that is the
     /// case of a sandboxed client reaching the daemon that runs its sandbox.
     /// A visible listener must pass [`Self::sandbox_attestation`]. macOS
-    /// requires an unsandboxed listener. Windows cannot tell (see
-    /// `issues/2026-10-13-windows-cannot-attest-a-recorder-control-peer.org`)
-    /// and accepts; elsewhere a listener the kernel did not describe is
-    /// refused.
+    /// requires an unsandboxed listener. Windows describes no pipe peer here
+    /// (see `issues/2026-10-13-windows-cannot-attest-a-recorder-control-peer.org`)
+    /// and accepts: [`crate::connect_trusted`] checks a pipe server's user
+    /// itself there ([`crate::pipe_security::verify_pipe_server`]). Elsewhere
+    /// a listener the kernel did not describe is refused.
     pub fn trusted_listener(&self) -> Result<(), String> {
         match &self.inner {
             #[cfg(windows)]
@@ -263,13 +295,7 @@ impl PeerProcess {
             Inner::Unknown => Err("the connection carries no kernel peer credentials".to_string()),
             #[cfg(target_os = "linux")]
             Inner::Unix { uid, pid, pidfd } => {
-                // SAFETY: geteuid cannot fail.
-                let own_uid = unsafe { libc::geteuid() };
-                if *uid != own_uid {
-                    return Err(format!(
-                        "the listener runs as uid {uid}, not as this process's uid {own_uid}"
-                    ));
-                }
+                self.check_same_user()?;
                 if pid.is_none_or(|pid| pid <= 0) {
                     return Ok(());
                 }
@@ -282,12 +308,15 @@ impl PeerProcess {
             }
             #[cfg(not(target_os = "linux"))]
             #[cfg(unix)]
-            Inner::Unix { .. } => match self.sandbox_attestation() {
-                SandboxAttestation::Unsandboxed => Ok(()),
-                SandboxAttestation::Sandboxed(reason) | SandboxAttestation::Unknown(reason) => {
-                    Err(reason)
+            Inner::Unix { .. } => {
+                self.check_same_user()?;
+                match self.sandbox_attestation() {
+                    SandboxAttestation::Unsandboxed => Ok(()),
+                    SandboxAttestation::Sandboxed(reason) | SandboxAttestation::Unknown(reason) => {
+                        Err(reason)
+                    }
                 }
-            },
+            }
         }
     }
 
@@ -599,8 +628,8 @@ pub mod nested_namespace_peer {
 
     /// The forked peer. Dropping it kills it.
     pub struct NestedNamespacePeer {
-        pid: libc::pid_t,
-        output: Option<std::fs::File>,
+        pub(super) pid: libc::pid_t,
+        pub(super) output: Option<std::fs::File>,
     }
 
     impl NestedNamespacePeer {
@@ -687,12 +716,19 @@ pub mod nested_namespace_peer {
     }
 
     #[derive(Clone, Copy)]
-    enum Role {
+    pub(super) enum Role {
         Connect,
         Listen,
+        /// Listen, as the user `uid`, in this user and PID namespace:
+        /// [`super::other_user_peer`].
+        ListenAs(libc::uid_t),
     }
 
-    fn fork_nested(socket: &Path, payload: &[u8], role: Role) -> io::Result<NestedNamespacePeer> {
+    pub(super) fn fork_nested(
+        socket: &Path,
+        payload: &[u8],
+        role: Role,
+    ) -> io::Result<NestedNamespacePeer> {
         let path = CString::new(socket.as_os_str().as_bytes())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in socket path"))?;
         // SAFETY: zeroed sockaddr_un is a valid value.
@@ -752,25 +788,42 @@ pub mod nested_namespace_peer {
         unsafe {
             libc::close(read_end);
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-            if libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWPID) != 0 {
-                libc::_exit(10);
+            if let Role::ListenAs(uid) = role {
+                // Another account, in this namespace: drop the supplementary
+                // groups, then every gid and uid. Raw system calls, because
+                // this child of a multi-threaded process must not take the C
+                // library's set*id machinery, which signals threads the child
+                // does not have. Each step needs CAP_SETGID or CAP_SETUID.
+                if libc::syscall(libc::SYS_setgroups, 0, std::ptr::null::<libc::gid_t>()) != 0 {
+                    libc::_exit(20);
+                }
+                if libc::syscall(libc::SYS_setresgid, uid, uid, uid) != 0 {
+                    libc::_exit(21);
+                }
+                if libc::syscall(libc::SYS_setresuid, uid, uid, uid) != 0 {
+                    libc::_exit(22);
+                }
+            } else {
+                if libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWPID) != 0 {
+                    libc::_exit(10);
+                }
+                let inner = libc::fork();
+                if inner < 0 {
+                    libc::_exit(11);
+                }
+                if inner > 0 {
+                    libc::close(write_end);
+                    let mut status = 0;
+                    libc::waitpid(inner, &mut status, 0);
+                    libc::_exit(if libc::WIFEXITED(status) {
+                        libc::WEXITSTATUS(status)
+                    } else {
+                        1
+                    });
+                }
+                // The new PID namespace's init.
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
             }
-            let inner = libc::fork();
-            if inner < 0 {
-                libc::_exit(11);
-            }
-            if inner > 0 {
-                libc::close(write_end);
-                let mut status = 0;
-                libc::waitpid(inner, &mut status, 0);
-                libc::_exit(if libc::WIFEXITED(status) {
-                    libc::WEXITSTATUS(status)
-                } else {
-                    1
-                });
-            }
-            // The new PID namespace's init.
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
             let mut fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
             if fd < 0 {
                 libc::_exit(12);
@@ -782,7 +835,7 @@ pub mod nested_namespace_peer {
                         libc::_exit(13);
                     }
                 }
-                Role::Listen => {
+                Role::Listen | Role::ListenAs(_) => {
                     if libc::bind(fd, (addr as *const libc::sockaddr_un).cast(), addr_len) != 0 {
                         libc::_exit(15);
                     }
@@ -811,7 +864,7 @@ pub mod nested_namespace_peer {
                     libc::MSG_NOSIGNAL,
                 );
                 if n <= 0 {
-                    if matches!(role, Role::Listen) {
+                    if matches!(role, Role::Listen | Role::ListenAs(_)) {
                         // The client hung up; what it sent is still to read.
                         break;
                     }
@@ -829,6 +882,87 @@ pub mod nested_namespace_peer {
             }
             libc::_exit(0);
         }
+    }
+}
+
+/// A process of another account listening at a socket: an account that
+/// created the socket a client of this user is about to connect to (a shared
+/// directory such as `/tmp` lets it), for tests of the peer-uid check every
+/// client runs before it sends ([`PeerProcess::check_same_user`],
+/// [`crate::connect_same_user`]).
+///
+/// Unlike [`nested_namespace_peer`], the listener stays in this user and PID
+/// namespace and differs only by its uid: what the kernel then reports for
+/// it (`SO_PEERCRED`) is another uid, and nothing else about it is odd.
+/// Taking another uid needs `CAP_SETUID` and `CAP_SETGID` (root);
+/// [`listen`](other_user_peer::listen) says so, rather than timing out,
+/// without them.
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub mod other_user_peer {
+    use std::io;
+    use std::path::Path;
+
+    pub use super::nested_namespace_peer::NestedNamespacePeer as OtherUserPeer;
+    use super::nested_namespace_peer::{Role, fork_nested};
+
+    /// The uid of the `nobody` account, the other account tests listen as.
+    pub const NOBODY: libc::uid_t = 65534;
+
+    /// Exit codes of the listener when a step fails: 20 `setgroups`, 21
+    /// `setresgid`, 22 `setresuid`, 12 `socket`, 15 `bind`, 16 `listen`, 17
+    /// `accept`.
+    ///
+    /// Fork a child that becomes the user `uid`, listens at `socket` (which
+    /// must not exist, in a directory `uid` may create it in), accepts one
+    /// connection, writes `reply` to it and copies everything the connecting
+    /// process sends into the pipe
+    /// [`OtherUserPeer::read_until_closed`] reads. Returns once the socket is
+    /// bound.
+    ///
+    /// # Errors
+    /// The child cannot be forked, or cannot become `uid` or bind
+    /// (`PermissionDenied` naming the step), or never binds.
+    pub fn listen(socket: &Path, uid: libc::uid_t, reply: &[u8]) -> io::Result<OtherUserPeer> {
+        let mut peer = fork_nested(socket, reply, Role::ListenAs(uid))?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !socket.exists() {
+            let mut status = 0;
+            // SAFETY: polls our own child without blocking.
+            let exited = unsafe { libc::waitpid(peer.pid, &mut status, libc::WNOHANG) };
+            if exited == peer.pid {
+                peer.pid = 0;
+                let code = if libc::WIFEXITED(status) {
+                    libc::WEXITSTATUS(status)
+                } else {
+                    -1
+                };
+                let step = match code {
+                    20 => "setgroups",
+                    21 => "setresgid",
+                    22 => "setresuid",
+                    12 => "socket",
+                    15 => "bind",
+                    16 => "listen",
+                    _ => "an unknown step",
+                };
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "the listener of uid {uid} failed at {step} (exit {code}); taking \
+                         another uid needs root"
+                    ),
+                ));
+            }
+            if std::time::Instant::now() > deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the listener of another uid never bound its socket",
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Ok(peer)
     }
 }
 

@@ -2203,10 +2203,22 @@ pub fn task_manager_socket_path() -> std::path::PathBuf {
         //
         // `get_worktree_suffix()` returns `None` outside dev mode, so a
         // production daemon keeps the well-known name that clients discover.
+        //
+        // That name carries the user's SID ([`default_task_manager_pipe_name`]):
+        // one machine-wide name let one account's daemon hold every other
+        // account's task-manager endpoint, and let another account create it
+        // first, while no daemon of this user held it, and receive this user's
+        // recorders. `AH_TASK_MANAGER_PIPE` is a literal name, used as it is.
         let endpoint = std::env::var("AH_TASK_MANAGER_PIPE").unwrap_or_else(|_| {
-            match ah_domain_types::workspace::get_worktree_suffix() {
-                Some(suffix) => format!(r"\\.\pipe\agent-harbor-task-manager-{suffix}"),
-                None => r"\\.\pipe\agent-harbor-task-manager".to_string(),
+            let suffix = ah_domain_types::workspace::get_worktree_suffix();
+            match ah_ipc::pipe_security::current_user_sid() {
+                Ok(user_sid) => default_task_manager_pipe_name(&user_sid, suffix.as_deref())
+                    .unwrap_or_else(|_| unscoped_task_manager_pipe_name(suffix.as_deref())),
+                // The SID of this process's own token is always readable in
+                // practice. Should it not be, the name has none, and the
+                // listener and the trusted clients, which need the SID for the
+                // pipe's DACL and for their check of the server, fail instead.
+                Err(_) => unscoped_task_manager_pipe_name(suffix.as_deref()),
             }
         });
         std::path::PathBuf::from(endpoint)
@@ -2232,6 +2244,37 @@ pub fn task_manager_socket_path() -> std::path::PathBuf {
             }
         }
         portable_socket_path("task-manager.sock")
+    }
+}
+
+/// The default Windows task-manager pipe of the user `user_sid`:
+/// `\\.\pipe\agent-harbor-task-manager.<SID>`, or
+/// `\\.\pipe\agent-harbor-task-manager-<worktree suffix>.<SID>` for a dev-mode
+/// worktree (`ah_ipc::pipe_security::user_scoped_pipe_name`;
+/// `specs/Local-State-Channels.md` § State roots). Pipe names are one
+/// machine-wide namespace, so the name carries the SID: two accounts never
+/// contend for one task-manager endpoint.
+pub fn default_task_manager_pipe_name(
+    user_sid: &str,
+    worktree_suffix: Option<&str>,
+) -> std::io::Result<String> {
+    let base = match worktree_suffix {
+        Some(suffix) => format!("agent-harbor-task-manager-{suffix}"),
+        None => "agent-harbor-task-manager".to_string(),
+    };
+    ah_ipc::pipe_security::user_scoped_pipe_name(
+        &ah_ipc::pipe_security::sanitize_pipe_component(&base),
+        user_sid,
+    )
+}
+
+/// The task-manager pipe name without a SID, for a process that cannot read
+/// its own ([`task_manager_socket_path`]).
+#[cfg(windows)]
+fn unscoped_task_manager_pipe_name(worktree_suffix: Option<&str>) -> String {
+    match worktree_suffix {
+        Some(suffix) => format!(r"\\.\pipe\agent-harbor-task-manager-{suffix}"),
+        None => r"\\.\pipe\agent-harbor-task-manager".to_string(),
     }
 }
 
@@ -2375,6 +2418,102 @@ pub fn check_private_socket_dir(
     }
     if mode & 0o7777 != 0o700 {
         return refuse(format!("its mode is {:o}, not 700", mode & 0o7777));
+    }
+    Ok(())
+}
+
+/// Make `dir`, a directory a socket is bound in, this user's own and
+/// owner-only, or refuse it (`specs/Local-State-Channels.md` § Endpoint
+/// ownership):
+///
+/// - a missing `dir` is created with `mkdir(2)` mode `0700` (its parents as
+///   [`std::fs::create_dir_all`] creates them);
+/// - the entry itself is opened without following a symbolic link
+///   (`O_NOFOLLOW | O_DIRECTORY`) and refused unless it is a real directory
+///   owned by this process's effective uid: a link may point anywhere, and
+///   another account's directory lets its owner put its own socket where this
+///   user's clients connect, or swap this user's after the bind;
+/// - a mode with any bit beyond `0700` is set to `0700` (`fchmod(2)` on that
+///   descriptor, so no link swapped in meanwhile is followed). A failed
+///   `chmod` is an error, never ignored: the directory is then inspected
+///   again and refused unless it is still this user's directory with no group
+///   or other permission bits.
+///
+/// Only the directory itself is checked. Its ancestors are this user's
+/// choice: a home directory reached through a symbolic link, as `/home` is on
+/// some systems, stays usable. The shared temporary fallback that
+/// [`portable_socket_path`] picks for a path too long for `sun_path` is
+/// validated component by component instead.
+///
+/// Unlike [`ensure_private_socket_dir`], which refuses a task-manager
+/// directory whose mode is not exactly `0700`, an existing directory of this
+/// user is tightened: the parents this serves were created by older releases
+/// with a `chmod` whose failure they ignored.
+///
+/// # Errors
+/// The directory cannot be created, opened or tightened, or is refused
+/// (`PermissionDenied`, naming the path and the reason).
+#[cfg(unix)]
+pub fn ensure_owner_only_socket_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    // SAFETY: geteuid(2) has no preconditions and cannot fail.
+    ensure_owner_only_socket_dir_as(dir, unsafe { libc::geteuid() })
+}
+
+/// [`ensure_owner_only_socket_dir`] for a process whose effective uid is
+/// `own_uid`.
+#[cfg(unix)]
+fn ensure_owner_only_socket_dir_as(dir: &std::path::Path, own_uid: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
+
+    let refusal = |why: String| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("refusing the socket directory {}: {why}", dir.display()),
+        )
+    };
+    if let Some(parent) = dir.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    let directory = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir)
+        .map_err(|error| match error.raw_os_error() {
+            Some(libc::ELOOP) | Some(libc::ENOTDIR) => {
+                refusal("it is not a directory (a symbolic link or another file)".to_string())
+            }
+            _ => refusal(format!("it cannot be opened: {error}")),
+        })?;
+    let owned = |metadata: &std::fs::Metadata| {
+        if metadata.uid() == own_uid {
+            Ok(())
+        } else {
+            Err(refusal(format!(
+                "it is owned by uid {}, not this user (uid {own_uid})",
+                metadata.uid()
+            )))
+        }
+    };
+    let metadata = directory.metadata()?;
+    owned(&metadata)?;
+    if metadata.permissions().mode() & 0o7777 != 0o700 {
+        directory
+            .set_permissions(std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| {
+                refusal(format!("it cannot be made owner-only (chmod 700): {error}"))
+            })?;
+    }
+    let verified = directory.metadata()?;
+    owned(&verified)?;
+    let mode = verified.permissions().mode() & 0o7777;
+    if mode & 0o077 != 0 {
+        return Err(refusal(format!("its mode is {mode:o} after chmod 700")));
     }
     Ok(())
 }
@@ -2540,7 +2679,9 @@ pub async fn task_manager_socket_answers(
     budget: std::time::Duration,
 ) -> bool {
     let probe = async {
-        let mut stream = crate::task_manager_ipc::connect(path).await.ok()?;
+        // A listener of another user is no daemon of ours: it gets no frame
+        // and does not count as an answer (`connect_same_user`).
+        let mut stream = crate::task_manager_ipc::connect_same_user(path).await.ok()?;
         stream
             .write_all(&TaskManagerMessage::PassthroughPing(0).to_length_prefixed_bytes())
             .await
@@ -2562,8 +2703,13 @@ pub async fn task_manager_socket_answers(
 /// connected to as it is, so the error is the last candidate's. Returns the
 /// path connected to with the stream.
 ///
+/// Every connection is to a listener of this user
+/// ([`ah_ipc::connect_same_user`]): the caller writes on the stream, and a
+/// socket another account put at a candidate path receives nothing.
+///
 /// # Errors
-/// No candidate, or the last candidate's connect error.
+/// No candidate, or the last candidate's connect error (`PermissionDenied`
+/// for a listener of another user).
 pub async fn connect_task_manager_socket(
     candidates: &[std::path::PathBuf],
     probe_budget: std::time::Duration,
@@ -2576,12 +2722,12 @@ pub async fn connect_task_manager_socket(
     };
     for candidate in earlier {
         if task_manager_socket_answers(candidate, probe_budget).await {
-            if let Ok(stream) = crate::task_manager_ipc::connect(candidate).await {
+            if let Ok(stream) = crate::task_manager_ipc::connect_same_user(candidate).await {
                 return Ok((candidate.clone(), stream));
             }
         }
     }
-    let stream = crate::task_manager_ipc::connect(last).await?;
+    let stream = crate::task_manager_ipc::connect_same_user(last).await?;
     Ok((last.clone(), stream))
 }
 
@@ -5188,6 +5334,182 @@ mod tests {
         assert_eq!(connected, layout.run, "run/ first when it is served");
     }
 
+    /// A task-manager socket another account created where this user's
+    /// clients look (a swapped socket) gets nothing from them: the probe
+    /// sends it no `PassthroughPing` and does not count it as a daemon, and a
+    /// connect refuses it (`PermissionDenied`) before the caller can send its
+    /// registration. The other account is real: a child of this process that
+    /// became `nobody`, which needs root; without root the helper must say
+    /// so, and the peer-cred fake in `ah_ipc` (`same_user_connect_tests`) is
+    /// the evidence.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn task_manager_clients_send_nothing_to_a_listener_of_another_account() {
+        use ah_ipc::peer::other_user_peer::{NOBODY, listen};
+        use std::os::unix::fs::PermissionsExt as _;
+        let shared = tempfile::tempdir_in("/tmp").expect("tempdir");
+        std::fs::set_permissions(shared.path(), std::fs::Permissions::from_mode(0o1777))
+            .expect("chmod 1777");
+        // SAFETY: geteuid(2) has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            let refused = listen(&shared.path().join("probe.sock"), NOBODY, b"")
+                .map(drop)
+                .expect_err("listening as another uid needs root");
+            assert_eq!(
+                refused.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "{refused}"
+            );
+            return;
+        }
+        // A daemon's answer, in case a client asks: a pong frame.
+        let pong = TaskManagerMessage::PassthroughPong(0).to_length_prefixed_bytes();
+        let budget = std::time::Duration::from_millis(500);
+
+        let probed = shared.path().join("probed.sock");
+        let mut squatter = listen(&probed, NOBODY, &pong).expect("listen as nobody");
+        assert!(
+            !task_manager_socket_answers(&probed, budget).await,
+            "a listener of another account is no daemon of this user"
+        );
+        let received = squatter.read_until_closed().expect("squatter output");
+        assert!(
+            received.is_empty(),
+            "the probe sent the other account {} bytes",
+            received.len()
+        );
+
+        let connected = shared.path().join("connected.sock");
+        let mut squatter = listen(&connected, NOBODY, &pong).expect("listen as nobody");
+        let error =
+            match connect_task_manager_socket(std::slice::from_ref(&connected), budget).await {
+                Ok((path, _)) => panic!(
+                    "connected to another account's listener at {}",
+                    path.display()
+                ),
+                Err(error) => error,
+            };
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{error}"
+        );
+        assert!(error.to_string().contains("uid 65534"), "{error}");
+        assert!(
+            squatter.read_until_closed().expect("squatter output").is_empty(),
+            "nothing reaches the other account"
+        );
+    }
+
+    /// The socket directory of an endpoint is this user's own: a missing one
+    /// is created `0700`, and one of this user's with a looser mode is
+    /// tightened to `0700`. The control of the two refusals below.
+    #[cfg(unix)]
+    #[test]
+    fn an_owner_only_socket_directory_is_created_or_tightened() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let scratch = tempfile::tempdir().expect("tempdir");
+        let created = scratch.path().join("new").join("sockets");
+        ensure_owner_only_socket_dir(&created).expect("create");
+        let metadata = std::fs::symlink_metadata(&created).expect("lstat");
+        assert!(metadata.is_dir());
+        assert_eq!(metadata.permissions().mode() & 0o7777, 0o700);
+        // SAFETY: geteuid(2) has no preconditions and cannot fail.
+        assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
+
+        let loose = scratch.path().join("loose");
+        std::fs::create_dir(&loose).expect("mkdir");
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o755)).expect("755");
+        ensure_owner_only_socket_dir(&loose).expect("tighten");
+        assert_eq!(
+            std::fs::symlink_metadata(&loose).expect("lstat").permissions().mode() & 0o7777,
+            0o700
+        );
+    }
+
+    /// A socket directory that is a symbolic link is refused, even to a
+    /// directory of this user, and nothing is changed through it: the link
+    /// could as well point at another account's directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_socket_directory_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let scratch = tempfile::tempdir().expect("tempdir");
+        let real = scratch.path().join("real");
+        std::fs::create_dir(&real).expect("mkdir");
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).expect("755");
+        let link = scratch.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        let error = ensure_owner_only_socket_dir(&link).expect_err("a symlinked directory");
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{error}"
+        );
+        assert!(error.to_string().contains("symbolic link"), "{error}");
+        assert_eq!(
+            std::fs::symlink_metadata(&real).expect("lstat").permissions().mode() & 0o7777,
+            0o755,
+            "nothing was changed through the link"
+        );
+    }
+
+    /// A socket directory of this user whose mode cannot be made `0700` is
+    /// refused: a failed `chmod` is an error, never ignored. This process's
+    /// own `/proc/<pid>` is a real directory it owns whose mode the kernel
+    /// refuses to change (`EPERM`), for root too.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_socket_directory_that_cannot_be_made_owner_only_is_refused() {
+        let own = std::path::PathBuf::from(format!("/proc/{}", std::process::id()));
+        let error = ensure_owner_only_socket_dir(&own).expect_err("a mode chmod cannot change");
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("cannot be made owner-only"),
+            "{error}"
+        );
+    }
+
+    /// A socket directory another account owns is refused, and left as it
+    /// is. As root a scratch directory is given to `nobody`; otherwise `/`,
+    /// which root owns, is the other account's directory (no change is made
+    /// before the owner check refuses it).
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_directory_another_account_owns_is_refused() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let scratch = tempfile::tempdir().expect("tempdir");
+        // SAFETY: geteuid(2) has no preconditions and cannot fail.
+        let foreign = if unsafe { libc::geteuid() } == 0 {
+            let foreign = scratch.path().join("foreign");
+            std::fs::create_dir(&foreign).expect("mkdir");
+            std::fs::set_permissions(&foreign, std::fs::Permissions::from_mode(0o755))
+                .expect("755");
+            std::os::unix::fs::chown(&foreign, Some(65534), Some(65534)).expect("chown nobody");
+            foreign
+        } else {
+            std::path::PathBuf::from("/")
+        };
+        let before = std::fs::symlink_metadata(&foreign).expect("lstat");
+        let error = ensure_owner_only_socket_dir(&foreign).expect_err("another account's");
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{error}"
+        );
+        assert!(error.to_string().contains("owned by uid"), "{error}");
+        let after = std::fs::symlink_metadata(&foreign).expect("lstat");
+        assert_eq!(
+            (after.uid(), after.permissions().mode()),
+            (before.uid(), before.permissions().mode()),
+            "the other account's directory is left as it is"
+        );
+    }
+
     /// A dev-mode worktree's task-manager socket is its own, in
     /// `ah-dev/<checkout>/` beside the per-user `ah/`
     /// (`specs/Local-State-Channels.md` § State roots). At the per-user path a
@@ -5268,8 +5590,34 @@ mod tests {
         );
     }
 
-    /// Production keeps the well-known pipe name, because that is the name
-    /// clients discover. Only dev mode adds the worktree suffix.
+    /// The default task-manager pipe is the user's own: its name carries the
+    /// user's SID, so another account's daemon never holds it and another
+    /// account's pipe never has its name. A dev-mode worktree adds its suffix
+    /// before the SID. Runs on every platform: the name is pure.
+    #[test]
+    fn default_task_manager_pipe_name_carries_the_user_sid() {
+        const ALICE: &str = "S-1-5-21-1111111111-2222222222-3333333333-1001";
+        const BOB: &str = "S-1-5-21-1111111111-2222222222-3333333333-1002";
+        let alice = default_task_manager_pipe_name(ALICE, None).expect("alice");
+        assert_eq!(
+            alice,
+            format!(r"\\.\pipe\agent-harbor-task-manager.{ALICE}")
+        );
+        assert_ne!(
+            alice,
+            default_task_manager_pipe_name(BOB, None).expect("bob"),
+            "two accounts must never share the task-manager pipe"
+        );
+        assert_eq!(
+            default_task_manager_pipe_name(ALICE, Some("checkout-0123abcd")).expect("dev"),
+            format!(r"\\.\pipe\agent-harbor-task-manager-checkout-0123abcd.{ALICE}")
+        );
+        assert!(default_task_manager_pipe_name("Everyone", None).is_err());
+    }
+
+    /// Production keeps a well-known pipe name, because that is the name
+    /// clients discover: this user's ([`default_task_manager_pipe_name`]).
+    /// Only dev mode adds the worktree suffix.
     #[cfg(windows)]
     #[test]
     #[serial_test::serial(env)]
@@ -5277,10 +5625,11 @@ mod tests {
         let _guard = ENV_LOCK.lock().expect("env lock");
         std::env::remove_var("AH_TASK_MANAGER_PIPE");
         std::env::remove_var("AH_DEV_MODE");
+        let sid = ah_ipc::pipe_security::current_user_sid().expect("this user's SID");
         let path = task_manager_socket_path();
         assert_eq!(
             path.to_string_lossy(),
-            r"\\.\pipe\agent-harbor-task-manager"
+            format!(r"\\.\pipe\agent-harbor-task-manager.{sid}")
         );
     }
 
@@ -5314,14 +5663,18 @@ mod tests {
         // identifier; otherwise `get_worktree_suffix()` legitimately returns
         // `None` and the production name is correct.
         if let Some(suffix) = suffix {
-            assert_eq!(
-                rendered,
-                format!(r"\\.\pipe\agent-harbor-task-manager-{suffix}"),
+            let sid = ah_ipc::pipe_security::current_user_sid().expect("this user's SID");
+            let expected_suffix = ah_ipc::pipe_security::sanitize_pipe_component(&suffix);
+            assert!(
+                rendered.starts_with(r"\\.\pipe\agent-harbor-task-manager-")
+                    && rendered.contains(&expected_suffix)
+                    && rendered.ends_with(&format!(".{sid}")),
                 "dev-mode pipe must be worktree-scoped so two checkouts cannot \
-                 collide in the global pipe namespace"
+                 collide in the global pipe namespace, and the user's: {rendered}"
             );
             assert_ne!(
-                rendered, r"\\.\pipe\agent-harbor-task-manager",
+                rendered,
+                format!(r"\\.\pipe\agent-harbor-task-manager.{sid}"),
                 "dev-mode pipe must not reuse the production name"
             );
         }

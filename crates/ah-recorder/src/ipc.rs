@@ -937,14 +937,27 @@ fn is_brief_id(value: &str) -> bool {
 /// Send [`Request::EnsureDaemon`] to the recorder at `socket_path` and wait
 /// up to `timeout` for its answer, blocking. For a daemon spawner, which runs
 /// inside a synchronous spawn hook (`ah_server::daemon_spawn_route`).
+///
+/// A listener of another user is refused before the request is written
+/// (`PermissionDenied`; [`ah_ipc::PeerProcess::check_same_user`]).
 #[cfg(unix)]
 pub fn request_daemon_spawn_blocking(
     socket_path: &std::path::Path,
     timeout: std::time::Duration,
 ) -> io::Result<Response> {
     use std::io::{Read, Write};
+    use std::os::fd::AsRawFd as _;
 
     let mut stream = std::os::unix::net::UnixStream::connect(socket_path)?;
+    if let Err(reason) = ah_ipc::PeerProcess::of_unix_fd(stream.as_raw_fd()).check_same_user() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing the listener at {}: {reason}",
+                socket_path.display()
+            ),
+        ));
+    }
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     let request = Request::EnsureDaemon(0).as_ssz_bytes();
@@ -1081,8 +1094,11 @@ impl IpcClient {
         self.send_request(Request::AgentSessionReport(report)).await
     }
 
+    /// Send `request` and read the answer. The listener must run as this
+    /// user, or nothing is sent ([`ah_ipc::connect_same_user`]): requests
+    /// carry launch tokens and prompts.
     async fn send_request(&self, request: Request) -> io::Result<Response> {
-        let stream = ah_ipc::connect(&self.socket_path).await?;
+        let stream = ah_ipc::connect_same_user(&self.socket_path).await?;
         let mut reader = BufReader::new(stream);
         let request_bytes = request.as_ssz_bytes();
         let request_len = request_bytes.len() as u32;
@@ -1722,6 +1738,58 @@ mod tests {
             assert!(!response.is_success(), "{response:?}");
         }
         assert!(commands.try_recv().is_err(), "the recorder saw nothing");
+    }
+
+    /// A recorder IPC socket another account created where the agent's
+    /// commands connect (a swapped socket) receives none of their requests:
+    /// both clients refuse a listener of another uid before writing
+    /// (`PermissionDenied`). The other account is real: a child of this
+    /// process that became `nobody`, which needs root; without root the
+    /// helper must say so, and the peer-cred fake in `ah_ipc`
+    /// (`same_user_connect_tests`) is the evidence.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn recorder_ipc_clients_send_nothing_to_a_listener_of_another_account() {
+        use ah_ipc::peer::other_user_peer::{NOBODY, listen};
+        use std::os::unix::fs::PermissionsExt as _;
+        let shared = tempfile::tempdir_in("/tmp").expect("tempdir");
+        std::fs::set_permissions(shared.path(), std::fs::Permissions::from_mode(0o1777))
+            .expect("chmod 1777");
+        // SAFETY: geteuid(2) has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            let refused = listen(&shared.path().join("probe.sock"), NOBODY, b"")
+                .map(drop)
+                .expect_err("listening as another uid needs root");
+            assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied, "{refused}");
+            return;
+        }
+        // A well-formed success answer, in case a client asks.
+        let answer = Response::success(0, 0, 0).as_ssz_bytes();
+        let mut reply = (answer.len() as u32).to_le_bytes().to_vec();
+        reply.extend_from_slice(&answer);
+
+        let socket = shared.path().join("recorder.sock");
+        let mut squatter = listen(&socket, NOBODY, &reply).expect("listen as nobody");
+        let error = IpcClient::new(socket)
+            .notify_launch_prompt("launch-token", "the user's prompt")
+            .await
+            .expect_err("another account's listener");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+        assert!(error.to_string().contains("uid 65534"), "{error}");
+        assert!(
+            squatter.read_until_closed().expect("squatter output").is_empty(),
+            "the prompt and its token never reach the other account"
+        );
+
+        let socket = shared.path().join("spawn.sock");
+        let mut squatter = listen(&socket, NOBODY, &reply).expect("listen as nobody");
+        let error = request_daemon_spawn_blocking(&socket, std::time::Duration::from_secs(2))
+            .expect_err("another account's listener");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+        assert!(
+            squatter.read_until_closed().expect("squatter output").is_empty(),
+            "no EnsureDaemon request reaches the other account"
+        );
     }
 
     /// A summary is one line with its control and invisible characters

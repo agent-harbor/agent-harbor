@@ -881,8 +881,13 @@ and its reports name it
 - **Control socket** (`control_sock`): a per-user UDS dedicated to
   CLI-initiated RPC. The CLI's `TaskManager` client connects here.
   Path follows `ah_acp_bridge::default_uds_path()` conventions
-  ([`crates/ah-acp-bridge/src/lib.rs:1041–1066`](../crates/ah-acp-bridge/src/lib.rs))
-  but uses filename `daemon.sock`. When `AH_HOME` is set and
+  ([`crates/ah-acp-bridge/src/lib.rs`](../crates/ah-acp-bridge/src/lib.rs))
+  but uses filename `daemon.sock`. A path too long for `sun_path` moves to
+  the user's own `/tmp/ah-uds-<uid>-<hash>/`, created `0700` and checked
+  before use, never to a directory accounts share
+  ([Endpoint ownership](#endpoint-ownership); the control socket's
+  fallback in `ah-server` still names the shared `/tmp/io.agentharbor/`
+  until that crate follows). When `AH_HOME` is set and
   `AH_DAEMON_CONTROL_SOCK` is not set, the default control socket is
   `$AH_HOME/daemon.sock`, matching the AH_HOME-scoped PID file and
   preventing isolated daemons from sharing the normal per-user socket.
@@ -950,6 +955,39 @@ and its reports name it
 - **REST + SSE TCP port**: the existing `ah webui` port-discovery
   algorithm (default 3001, sequential probe up to +99) is reused
   ([`webui.rs:95–174`](../crates/ah-cli/src/webui.rs)).
+
+#### Endpoint ownership
+
+Every local endpoint is its user's own, and every client checks that before
+it sends anything (2026-12-10):
+
+- **The directory.** The directory a socket is bound in is created `0700`
+  and then opened without following a link: it is refused unless it is a
+  real directory this user owns, and a looser mode is set to `0700`, where
+  a failed `chmod` is an error, not ignored
+  (`ah_core::task_manager_wire::ensure_owner_only_socket_dir`;
+  `ah_acp_bridge::ensure_uds_parent`). The fallback for a path too long for
+  `sun_path` is the user's own `/tmp/ah-uds-<uid>-<hash>/`, checked
+  component by component ([Local-State-Channels.md § Runtime endpoints and the handshake](Local-State-Channels.md#runtime-endpoints-and-the-handshake)).
+- **The listener's user.** A client asks the kernel who listens before it
+  writes: on Unix the uid of the process that called `listen(2)`
+  (`SO_PEERCRED`, `getpeereid`), which must be the client's own
+  (`ah_ipc::connect_same_user`); `ah_ipc::connect_trusted` adds the sandbox
+  check of [the two-process model](#the-two-process-model). A listener of another
+  account gets a closed connection and nothing else.
+- **Windows named pipes.** Every pipe instance is created with a protected
+  DACL that grants the user and `SYSTEM` only (`D:P(A;;GA;;;<SID>)(A;;GA;;;SY)`,
+  owner the user), rejects remote clients (`PIPE_REJECT_REMOTE_CLIENTS`),
+  and the first instance with `FILE_FLAG_FIRST_PIPE_INSTANCE`. When that
+  fails another process already holds the name: the server refuses to start
+  and says so, with no other name and no shared instance instead, because
+  that process may be another account waiting for this user's clients. A
+  pipe name derived from a socket path ends in the user's SID, and so does
+  the default task-manager pipe, `\\.\pipe\agent-harbor-task-manager.<SID>`
+  (a name given in `AH_TASK_MANAGER_PIPE` is used as it is). A verifying
+  client (`connect_trusted`, `connect_same_user`) asks for the server's
+  process (`GetNamedPipeServerProcessId`) and its token's user SID, and
+  writes nothing unless that is its own SID (`ah_ipc::pipe_security`).
 
 > **Why three UDSs and one TCP port?** Each protocol family already has
 > a stable path/port and well-tested clients. Consolidating them into
@@ -1519,7 +1557,11 @@ attach`/`view` connect only to a listener that runs as their user and in no
 sandbox nested below them (on Linux: the same test as above when the
 listener's pid is visible; a listener whose pid is not visible runs in an
 enclosing PID namespace, which is how a sandboxed client sees the daemon that
-runs its sandbox). Anything else gets a closed connection and nothing more. On
+runs its sandbox). On Windows the same clients compare the user SID of the
+pipe server's process with their own and refuse any other, before they write
+([Endpoint ownership](#endpoint-ownership)); every pipe admits only its user
+and `SYSTEM`, and a name another process already holds is refused, not
+shared. Anything else gets a closed connection and nothing more. On
 top of that, the directory of every Agent Harbor socket an agent is handed is
 read-only inside its sandbox, in every posture, so it cannot bind a listener in
 the socket's place
@@ -1564,7 +1606,9 @@ service a sandbox can still reach (every posture hides the host's session bus
 and runtime directory, §5.4.1) — hold the user's own authority. They can
 already `ah session prompt` any session, read every recording and debug the
 recorder; the rule does not separate them from the user. On Windows a
-named-pipe peer cannot be attested yet, so the listener accepts it there.
+named-pipe client cannot be attested yet, so the listener accepts it there;
+the pipe's DACL admits only the user's own processes and `SYSTEM`, so it is
+one of those.
 
 The wire format already exists. ACP's "TaskManager Event Pipeline"
 ([ACP.md](ACP.md):101–148) describes exactly this flow for ACP-aware
@@ -3479,8 +3523,11 @@ inherits. The new spec inherits and extends those tests:
   `degraded: true`, `activeAgents: 1` without dropping the stream.
 - **Cross-platform**: Linux is the reference; macOS uses the same
   paths; Windows is in scope (operator, 2026-11-18): the control channel
-  is a named pipe (`\\.\pipe\agent-harbor-<user>-control`, ACL'd to the
-  user), Tier 1 submits launches over it, and the tray has parity. Before
+  is a named pipe (`\\.\pipe\<sanitized control-socket path>.<SID>`, with
+  a protected DACL for the user and `SYSTEM` only, remote clients rejected,
+  and the first instance required; its clients check the server's user SID,
+  [Endpoint ownership](#endpoint-ownership)), Tier 1 submits launches over
+  it, and the tray has parity. Before
   that lands Windows is documented as "named-pipe equivalent + manual
   daemon start" until the `setsid()` equivalent lands (matching
   today's ACP coverage, [`acp.rs:1071–1079`](../crates/ah-cli/src/acp.rs)).

@@ -315,8 +315,8 @@ the application directory name (`agent-harbor`, `.agent-harbor`,
 |                                                  | Windows  | `%LOCALAPPDATA%\AgentHarbor\`                                     | `%LOCALAPPDATA%\AgentHarbor-dev\<checkout>\`                             |
 | task-manager socket                              | Linux    | `${XDG_RUNTIME_DIR:-/tmp}/ah/`                                    | `${XDG_RUNTIME_DIR:-/tmp}/ah-dev/<checkout>/`                            |
 |                                                  | macOS    | `${TMPDIR:-/private/tmp}/ah/`                                     | `${TMPDIR:-/private/tmp}/ah-dev/<checkout>/`                             |
-|                                                  | Windows  | pipe `\\.\pipe\agent-harbor-task-manager`                         | pipe `\\.\pipe\agent-harbor-task-manager-dev-<checkout>`                 |
-| long socket path fallback (Unix)                 | all      | `/tmp/io.agentharbor/`                                            | `/tmp/io.agentharbor-dev/<checkout>/`                                    |
+|                                                  | Windows  | pipe `\\.\pipe\agent-harbor-task-manager.<SID>`                   | pipe `\\.\pipe\agent-harbor-task-manager-dev-<checkout>.<SID>`           |
+| long socket path fallback (Unix)                 | all      | `/tmp/ah-uds-<uid>-<hash>/` (macOS: `/private/tmp/…`)             | the same, hashed from the dev directory                                  |
 | REST port probe (`MAX_REST_PORT_ATTEMPTS` = 100) | all      | 3001 to 3100                                                      | 3201 to 3300                                                             |
 
 The dev roots are siblings, not children, of the release roots: deleting
@@ -376,6 +376,21 @@ Not channel-scoped: the user-authored configuration (`config.toml`, see
 [Configuration.md](Configuration.md)), which AH does not migrate.
 
 ### Runtime endpoints and the handshake
+
+Every endpoint in the table is its user's own
+([Auto-Daemonization.md § Endpoint ownership](Auto-Daemonization.md#endpoint-ownership)).
+A Unix socket path too long for `sun_path` moves to
+`/tmp/ah-uds-<uid>-<hash of the preferred directory>/`, which carries the uid,
+is created `0700`, and is used only while every component of its path is a
+real directory owned by root or the user and its own mode is `0700`; anything
+else fails closed (`ah_core::task_manager_wire::portable_socket_path`). It
+replaced `/tmp/io.agentharbor/`, one directory every account shared: another
+account could create it first and then hold or swap the user's sockets. The
+daemon control socket's fallback in `ah-server` (`paths.rs`) still names
+`/tmp/io.agentharbor/` until that crate follows (2026-12-10). A Windows pipe
+name derived from a socket path ends in the user's SID
+(`\\.\pipe\<sanitized path>.<SID>`), so the names of two accounts never
+meet in the machine-wide pipe namespace.
 
 A CLI never connects to, stops or replaces a daemon of another channel: the
 paths differ, and the handshake carries the channel, the checkout id and the

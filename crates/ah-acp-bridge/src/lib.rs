@@ -31,7 +31,7 @@ use ah_rest_api_contract::{
 };
 use serde_json::{Value, json};
 use std::{
-    fs, io,
+    io,
     path::{Path, PathBuf},
 };
 
@@ -1876,22 +1876,18 @@ pub fn default_uds_path() -> PathBuf {
 
     #[cfg(target_os = "macos")]
     {
-        let preferred = with_worktree_isolation(
+        let preferred_dir = with_worktree_isolation(
             dirs::home_dir()
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join("Library")
                 .join("Caches")
                 .join("io.agentharbor"),
-        )
-        .join("acp.sock");
+        );
+        let preferred = preferred_dir.join(ACP_SOCKET_FILE);
         if preferred.as_os_str().len() < 104 {
             preferred
         } else {
-            let fallback_dir = PathBuf::from("/tmp").join("io.agentharbor");
-            match ah_domain_types::workspace::get_worktree_suffix() {
-                Some(suffix) => fallback_dir.join(suffix).join("acp.sock"),
-                None => fallback_dir.join("acp.sock"),
-            }
+            overlong_acp_socket_path(&preferred_dir)
         }
     }
     #[cfg(target_os = "windows")]
@@ -1910,36 +1906,62 @@ pub fn default_uds_path() -> PathBuf {
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
-        let preferred = with_worktree_isolation(
+        let preferred_dir = with_worktree_isolation(
             dirs::runtime_dir()
                 .or_else(dirs::data_local_dir)
                 .unwrap_or_else(|| PathBuf::from("/tmp"))
                 .join("agentharbor"),
-        )
-        .join("acp.sock");
+        );
+        let preferred = preferred_dir.join(ACP_SOCKET_FILE);
         if preferred.as_os_str().len() < 108 {
             preferred
         } else {
-            let fallback_dir = PathBuf::from("/tmp").join("io.agentharbor");
-            match ah_domain_types::workspace::get_worktree_suffix() {
-                Some(suffix) => fallback_dir.join(suffix).join("acp.sock"),
-                None => fallback_dir.join("acp.sock"),
-            }
+            overlong_acp_socket_path(&preferred_dir)
         }
     }
 }
 
-/// Ensure the parent directory for a Unix socket exists with conservative
-/// permissions. Callers can ignore errors when the directory already exists
-/// with stricter permissions than requested.
+/// The file name of the ACP access-point socket.
+const ACP_SOCKET_FILE: &str = "acp.sock";
+
+/// The ACP socket for a preferred directory whose path is too long for
+/// `sun_path`: this user's own short directory in the system temporary
+/// directory, `/tmp/ah-uds-<uid>-<hash of the preferred directory>/acp.sock`
+/// (`/private/tmp` on macOS), which ah-core creates `0700`, checks component
+/// by component (no symbolic link, owned by this user, mode `0700`) and
+/// refuses otherwise, failing closed to a path under `/dev/null`
+/// ([`ah_core::task_manager_wire::portable_socket_path_in`]).
+///
+/// It replaces `/tmp/io.agentharbor/`, one directory every account shared:
+/// another account could create it first and then hold, or swap, the socket
+/// this user's daemon bound and its `ah acp` clients connect to. The hash
+/// keeps the dev-mode worktree suffix of the preferred directory, so two
+/// checkouts still get two sockets.
+#[cfg(unix)]
+fn overlong_acp_socket_path(preferred_dir: &Path) -> PathBuf {
+    ah_core::task_manager_wire::portable_socket_path_in(preferred_dir, ACP_SOCKET_FILE)
+}
+
+/// Ensure the parent directory of the socket `path` exists, as this user's own
+/// owner-only directory, before the socket is bound there.
+///
+/// On Unix a missing directory is created mode `0700`; an existing one must
+/// be a real directory (not a symbolic link) this user owns, and is
+/// tightened to `0700`. Anything else, and a failed `chmod`, is an error
+/// (`PermissionDenied`): another account's directory, or one it can write,
+/// lets it hold or swap the socket
+/// ([`ah_core::task_manager_wire::ensure_owner_only_socket_dir`]). On Windows
+/// the directory only names the pipe, whose own DACL is owner-only, and is
+/// created as it is.
+///
+/// # Errors
+/// The directory cannot be created or made owner-only, or is refused.
 pub fn ensure_uds_parent(path: &Path) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-        }
+        ah_core::task_manager_wire::ensure_owner_only_socket_dir(parent)?;
+        #[cfg(not(unix))]
+        std::fs::create_dir_all(parent)?;
     }
     Ok(())
 }
@@ -1947,6 +1969,8 @@ pub fn ensure_uds_parent(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use ah_domain_types::task::TaskState;
+    #[cfg(unix)]
+    use std::fs;
 
     use super::*;
 
@@ -2246,6 +2270,180 @@ mod tests {
                 None => std::env::remove_var("AH_HOME"),
             }
         }
+    }
+
+    /// A scratch directory of this test, removed when dropped. The crate
+    /// has no `tempfile` dependency, and these tests need only this.
+    #[cfg(unix)]
+    struct Scratch(PathBuf);
+
+    #[cfg(unix)]
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default();
+            let dir = std::env::temp_dir().join(format!(
+                "ah-acp-bridge-{name}-{}-{nanos}",
+                std::process::id()
+            ));
+            fs::create_dir(&dir).expect("scratch directory");
+            Self(dir)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The uid this process creates files as: the owner of a fresh
+    /// directory.
+    #[cfg(unix)]
+    fn own_uid(scratch: &Scratch) -> u32 {
+        use std::os::unix::fs::MetadataExt as _;
+        fs::metadata(&scratch.0).expect("stat scratch").uid()
+    }
+
+    /// An ACP socket path too long for `sun_path` moves to this user's own
+    /// directory, `/tmp/ah-uds-<uid>-<hash>/`, created `0700` and checked,
+    /// not to `/tmp/io.agentharbor/`, which every account shared and any of
+    /// them could create first.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_overlong_acp_socket_path_moves_to_this_users_own_directory() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let scratch = Scratch::new("overlong");
+        let uid = own_uid(&scratch);
+        let runtime = scratch.0.join("r".repeat(120));
+        fs::create_dir_all(&runtime).expect("deep runtime dir");
+        let names = ["AH_SOCKET_DIR", "AH_HOME", "AH_DEV_MODE", "XDG_RUNTIME_DIR"];
+        let saved: Vec<_> = names.iter().map(|name| (*name, std::env::var_os(name))).collect();
+        unsafe {
+            std::env::remove_var("AH_SOCKET_DIR");
+            std::env::remove_var("AH_HOME");
+            std::env::remove_var("AH_DEV_MODE");
+            std::env::set_var("XDG_RUNTIME_DIR", &runtime);
+        }
+        let path = default_uds_path();
+        unsafe {
+            for (name, value) in saved {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+
+        assert_eq!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("acp.sock")
+        );
+        let dir = path.parent().expect("socket directory");
+        let dir_name = dir.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+        assert!(
+            dir.parent() == Some(Path::new("/tmp"))
+                && dir_name.starts_with(&format!("ah-uds-{uid}-")),
+            "an overlong ACP socket moves to this user's own /tmp directory, not a shared \
+             one: {}",
+            path.display()
+        );
+        let metadata = fs::symlink_metadata(dir).expect("lstat the fallback directory");
+        assert!(metadata.is_dir(), "a real directory");
+        assert_eq!(metadata.uid(), uid, "owned by this user");
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o700, "owner-only");
+        let _ = fs::remove_dir(dir);
+    }
+
+    /// The control: the parent of a socket is created owner-only, and an
+    /// existing one of this user is tightened to `0700`.
+    #[cfg(unix)]
+    #[test]
+    fn ensure_uds_parent_creates_or_tightens_this_users_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let scratch = Scratch::new("parent");
+        let created = scratch.0.join("new").join("sockets");
+        ensure_uds_parent(&created.join("acp.sock")).expect("create");
+        assert_eq!(
+            fs::symlink_metadata(&created).expect("lstat").permissions().mode() & 0o7777,
+            0o700
+        );
+        let loose = scratch.0.join("loose");
+        fs::create_dir(&loose).expect("mkdir");
+        fs::set_permissions(&loose, fs::Permissions::from_mode(0o755)).expect("755");
+        ensure_uds_parent(&loose.join("acp.sock")).expect("tighten");
+        assert_eq!(
+            fs::symlink_metadata(&loose).expect("lstat").permissions().mode() & 0o7777,
+            0o700
+        );
+    }
+
+    /// A socket parent that is a symbolic link is refused, and nothing is
+    /// changed through it.
+    #[cfg(unix)]
+    #[test]
+    fn ensure_uds_parent_refuses_a_symlinked_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let scratch = Scratch::new("symlink");
+        let real = scratch.0.join("real");
+        fs::create_dir(&real).expect("mkdir");
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).expect("755");
+        let link = scratch.0.join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        let error = ensure_uds_parent(&link.join("acp.sock")).expect_err("a symlinked parent");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+        assert_eq!(
+            fs::symlink_metadata(&real).expect("lstat").permissions().mode() & 0o7777,
+            0o755,
+            "nothing was changed through the link"
+        );
+    }
+
+    /// A socket parent of this user whose mode cannot be made `0700` is
+    /// refused rather than used as it is: a failed `chmod` is an error. This
+    /// process's own `/proc/<pid>` is such a directory (`EPERM`, for root
+    /// too).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ensure_uds_parent_refuses_a_directory_it_cannot_make_owner_only() {
+        let own = PathBuf::from(format!("/proc/{}", std::process::id()));
+        let error =
+            ensure_uds_parent(&own.join("acp.sock")).expect_err("a mode chmod cannot change");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+    }
+
+    /// A socket parent another account owns (one it created first) is
+    /// refused and left as it is. As root a scratch directory is given to
+    /// `nobody`; otherwise `/`, which root owns, is the other account's (the
+    /// owner check refuses it before any change).
+    #[cfg(unix)]
+    #[test]
+    fn ensure_uds_parent_refuses_another_accounts_directory() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let scratch = Scratch::new("foreign");
+        let foreign = if own_uid(&scratch) == 0 {
+            let foreign = scratch.0.join("io.agentharbor");
+            fs::create_dir(&foreign).expect("mkdir");
+            fs::set_permissions(&foreign, fs::Permissions::from_mode(0o777)).expect("777");
+            std::os::unix::fs::chown(&foreign, Some(65534), Some(65534)).expect("chown nobody");
+            foreign
+        } else {
+            PathBuf::from("/")
+        };
+        let before = fs::symlink_metadata(&foreign).expect("lstat");
+        let error =
+            ensure_uds_parent(&foreign.join("acp.sock")).expect_err("another account's directory");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+        let after = fs::symlink_metadata(&foreign).expect("lstat");
+        assert_eq!(
+            (after.uid(), after.permissions().mode()),
+            (before.uid(), before.permissions().mode()),
+            "the other account's directory is left as it is"
+        );
     }
 }
 

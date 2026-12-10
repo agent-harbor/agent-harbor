@@ -7,6 +7,7 @@
 
 pub mod codesign;
 pub mod peer;
+pub mod pipe_security;
 pub mod readiness;
 pub use peer::{
     CodeSignatureAttestation, PeerProcess, SandboxAttestation, this_process_sandbox_attestation,
@@ -20,7 +21,9 @@ use std::path::{Path, PathBuf};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 #[cfg(windows)]
-use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
+use pipe_security::WindowsPipeOs;
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::NamedPipeServer;
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 
@@ -47,6 +50,14 @@ pub struct IpcListener {
 }
 
 impl IpcListener {
+    /// Listen at `path`: a Unix-domain socket there, or on Windows the named
+    /// pipe of this user for it ([`pipe_security::endpoint_pipe_name`]).
+    ///
+    /// On Windows every instance is created owner-only (a protected DACL
+    /// that allows this user and LocalSystem alone, remote clients
+    /// rejected), and the first one creates the name: when another process
+    /// already holds it, which may be a squatter, this fails and nothing else
+    /// is tried ([`pipe_security::create_owner_only_pipe`]).
     pub fn bind(path: &Path) -> io::Result<Self> {
         #[cfg(unix)]
         {
@@ -56,8 +67,8 @@ impl IpcListener {
         }
         #[cfg(windows)]
         {
-            let pipe_name = to_pipe_name(path);
-            let pending = ServerOptions::new().first_pipe_instance(true).create(&pipe_name)?;
+            let pipe_name = pipe_security::endpoint_pipe_name(&WindowsPipeOs, path)?;
+            let pending = pipe_security::create_owner_only_pipe(&WindowsPipeOs, &pipe_name, true)?;
             Ok(Self { pipe_name, pending })
         }
     }
@@ -75,7 +86,7 @@ impl IpcListener {
     /// listening socket follows its inode, so connections through `path`
     /// reach this listener. Like `bind`, it fails with
     /// [`io::ErrorKind::AddrInUse`] when `path` already exists. On Windows it
-    /// is [`Self::bind`].
+    /// is [`Self::bind`], whose pipes are owner-only already.
     pub fn bind_owner_only(path: &Path) -> io::Result<Self> {
         #[cfg(unix)]
         {
@@ -119,7 +130,10 @@ impl IpcListener {
         #[cfg(windows)]
         {
             self.pending.connect().await?;
-            let next = ServerOptions::new().create(&self.pipe_name)?;
+            // Each later instance gets the same owner-only descriptor; only
+            // the first one created the name.
+            let next =
+                pipe_security::create_owner_only_pipe(&WindowsPipeOs, &self.pipe_name, false)?;
             let connected = std::mem::replace(&mut self.pending, next);
             Ok((Box::new(connected), PeerProcess::unknown()))
         }
@@ -242,6 +256,10 @@ fn address_in_use(path: &Path) -> io::Error {
     )
 }
 
+/// Connect to the listener at `path` (on Windows, this user's pipe for it),
+/// retrying a missing or busy pipe on Windows. Nothing is checked about the
+/// listener: a client that sends it anything it must not see, or acts on
+/// what it answers, uses [`connect_trusted`].
 pub async fn connect(path: &Path) -> io::Result<BoxedIpcStream> {
     #[cfg(unix)]
     {
@@ -249,31 +267,24 @@ pub async fn connect(path: &Path) -> io::Result<BoxedIpcStream> {
     }
     #[cfg(windows)]
     {
-        let pipe_name = to_pipe_name(path);
-        let mut last_err: Option<io::Error> = None;
-        for _ in 0..100 {
-            match ClientOptions::new().open(&pipe_name) {
-                Ok(client) => return Ok(Box::new(client)),
-                Err(e) => {
-                    last_err = Some(e);
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                }
-            }
-        }
-        Err(last_err.unwrap_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("Failed to connect to pipe {}", pipe_name),
-            )
-        }))
+        let client = pipe_security::connect_endpoint(&WindowsPipeOs, path, false).await?;
+        Ok(Box::new(client))
     }
 }
 
-/// [`connect`], refusing a listener this process must not trust (see
-/// [`PeerProcess::trusted_listener`]) before anything is written to it: a
-/// sandboxed process that bound the path first gets a closed connection and
-/// nothing else. For clients that send the listener secrets or output, or act
-/// on what it answers.
+/// [`connect`], refusing a listener this process must not trust before
+/// anything is written to it. For clients that send the listener secrets or
+/// output, or act on what it answers.
+///
+/// - **Unix**: the kernel's account of the listener must pass
+///   [`PeerProcess::trusted_listener`]: it runs as this process's user
+///   (`SO_PEERCRED` / `getpeereid`), and not inside a sandbox below this
+///   process, so a sandboxed process that bound the path first gets a closed
+///   connection and nothing else.
+/// - **Windows**: the process serving the pipe must run as this process's
+///   user ([`pipe_security::verify_pipe_server`]:
+///   `GetNamedPipeServerProcessId`, then that process's token), so another
+///   account that created the pipe name first gets nothing.
 pub async fn connect_trusted(path: &Path) -> io::Result<BoxedIpcStream> {
     #[cfg(unix)]
     {
@@ -288,27 +299,68 @@ pub async fn connect_trusted(path: &Path) -> io::Result<BoxedIpcStream> {
     }
     #[cfg(windows)]
     {
-        connect(path).await
+        let client = pipe_security::connect_endpoint(&WindowsPipeOs, path, true).await?;
+        Ok(Box::new(client))
     }
 }
 
+/// [`connect`], refusing a listener that does not run as this process's user
+/// before anything is written to it: the check every client of an Agent
+/// Harbor endpoint runs, so another account that created the socket or the
+/// pipe name first receives nothing. Unlike [`connect_trusted`] it does not
+/// ask whether the listener runs in a sandbox.
+///
+/// - **Unix**: the listener's uid, as the kernel reports it (`SO_PEERCRED`,
+///   `getpeereid`; [`PeerProcess::check_same_user`]).
+/// - **Windows**: the user of the process serving the pipe
+///   ([`pipe_security::verify_pipe_server`]).
+pub async fn connect_same_user(path: &Path) -> io::Result<BoxedIpcStream> {
+    #[cfg(unix)]
+    {
+        connect_same_user_as(path, PeerProcess::effective_uid()).await
+    }
+    #[cfg(windows)]
+    {
+        let client = pipe_security::connect_endpoint(&WindowsPipeOs, path, true).await?;
+        Ok(Box::new(client))
+    }
+}
+
+/// [`connect_same_user`] for a process whose uid is `own_uid`.
+#[cfg(unix)]
+async fn connect_same_user_as(path: &Path, own_uid: u32) -> io::Result<BoxedIpcStream> {
+    let stream = UnixStream::connect(path).await?;
+    if let Err(reason) = PeerProcess::of_unix_stream(&stream).check_same_user_as(own_uid) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing the listener at {}: {reason}", path.display()),
+        ));
+    }
+    Ok(Box::new(stream))
+}
+
+/// The named pipe ah-ipc serves and connects to for `path` on Windows: a
+/// literal `\\.\pipe\` name as it is, else the path's text, sanitized, with
+/// this user's SID ([`pipe_security::endpoint_pipe_name`]), so the endpoints
+/// of two accounts never share a name.
+///
+/// For code that opens such a pipe without [`connect`] or reports its name.
+/// Should this process's SID be unreadable (it never is in practice), the
+/// name has no SID; [`IpcListener::bind`] and [`connect`] fail then instead.
 #[cfg(windows)]
 pub fn to_pipe_name(path: &Path) -> String {
-    let raw = path.to_string_lossy().to_string();
-    if raw.starts_with(r"\\.\pipe\") {
-        return raw;
-    }
-    let sanitized: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    format!(r"\\.\pipe\{}", sanitized)
+    pipe_security::endpoint_pipe_name(&WindowsPipeOs, path).unwrap_or_else(|_| {
+        let raw = path.to_string_lossy();
+        if raw.starts_with(pipe_security::PIPE_PREFIX) {
+            raw.into_owned()
+        } else {
+            format!(
+                "{}{}",
+                pipe_security::PIPE_PREFIX,
+                pipe_security::sanitize_pipe_component(&raw)
+            )
+        }
+    })
 }
 
 #[cfg(not(windows))]
@@ -328,6 +380,122 @@ pub fn normalize_ipc_path(path: &Path) -> PathBuf {
     #[cfg(not(windows))]
     {
         path.to_path_buf()
+    }
+}
+
+/// The peer-uid check every client runs before it sends
+/// ([`connect_same_user`]): a listener of another uid gets nothing, one of
+/// this user is connected to.
+#[cfg(all(test, unix))]
+mod same_user_connect_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    /// A socket another account put where this user's clients connect (a
+    /// swapped socket in a shared directory) is refused before anything is
+    /// written to it. Through the peer-cred fake: the listener is this very
+    /// process, and the client takes its own uid to be another one, so what
+    /// the kernel reports for the listener (`SO_PEERCRED`, `getpeereid`) is
+    /// a uid that is not the client's.
+    #[tokio::test]
+    async fn a_listener_of_another_uid_is_refused_before_anything_is_sent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("swapped.sock");
+        let listener = UnixListener::bind(&path).expect("bind");
+        let received = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).await.expect("read");
+            bytes
+        });
+
+        let listener_uid = PeerProcess::effective_uid();
+        let client_uid = listener_uid ^ 1;
+        let error = match connect_same_user_as(&path, client_uid).await {
+            Ok(_) => panic!("a listener of uid {listener_uid} was trusted by uid {client_uid}"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+        let message = error.to_string();
+        assert!(
+            message.contains("refusing the listener")
+                && message.contains(&format!("uid {listener_uid}")),
+            "the refusal names the listener's uid: {message}"
+        );
+        assert!(
+            received.await.expect("listener task").is_empty(),
+            "nothing reaches a listener of another uid"
+        );
+    }
+
+    /// The same, against a real second account: a child of this process
+    /// that became `nobody` listens at the path, and [`connect_same_user`]
+    /// (and [`connect_trusted`]) refuse it and send it nothing. Taking another
+    /// uid needs root; without it the helper must say so (and the fake above
+    /// is the evidence).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_socket_swapped_in_by_another_account_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        // A shared, sticky directory, like /tmp: the other account may
+        // create its socket there.
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o1777))
+            .expect("chmod 1777");
+        let path = dir.path().join("daemon.sock");
+        if PeerProcess::effective_uid() != 0 {
+            let refused = peer::other_user_peer::listen(&path, peer::other_user_peer::NOBODY, b"")
+                .map(drop)
+                .expect_err("listening as another uid needs root");
+            assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied, "{refused}");
+            return;
+        }
+        let mut squatter = peer::other_user_peer::listen(
+            &path,
+            peer::other_user_peer::NOBODY,
+            b"a forged answer\n",
+        )
+        .expect("listen as nobody");
+
+        let error = match connect_same_user(&path).await {
+            Ok(_) => panic!("a listener of uid 65534 was trusted"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+        assert!(
+            error.to_string().contains("uid 65534"),
+            "the refusal names the other account's uid: {error}"
+        );
+        let refused_trusted = connect_trusted(&path).await;
+        assert!(
+            refused_trusted.is_err(),
+            "connect_trusted refuses it too: the same check"
+        );
+        let received = squatter.read_until_closed().expect("squatter output");
+        assert!(
+            received.is_empty(),
+            "nothing reaches the other account: {received:?}"
+        );
+    }
+
+    /// The control: a listener of this user is connected to, and what the
+    /// client writes reaches it.
+    #[tokio::test]
+    async fn a_listener_of_this_user_is_connected_to() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("own.sock");
+        let mut listener = IpcListener::bind_owner_only(&path).expect("bind");
+        let received = tokio::spawn(async move {
+            let mut stream = listener.accept().await.expect("accept");
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).await.expect("read");
+            bytes
+        });
+        let mut stream = connect_same_user(&path).await.expect("this user's listener");
+        stream.write_all(b"hello").await.expect("write");
+        stream.shutdown().await.expect("shutdown");
+        drop(stream);
+        assert_eq!(received.await.expect("listener task"), b"hello");
     }
 }
 
