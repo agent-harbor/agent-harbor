@@ -1,0 +1,51 @@
+#+TITLE: An ah-config-types unit test sets HOME for the whole process and races the sandbox profile tests
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, observed once under cargo test; not reproduced under nextest
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ cc8b16adc6 (the command-execution-shell floor fix), cargo test -p ah-config-types
+  :area: crates/ah-config-types/src/server.rs, crates/ah-config-types/src/sandbox_profiles/tests.rs
+  :END:
+
+* Observed
+
+  =timeout 3000 cargo test -p ah-config-types= failed once (exit 101) at
+  cc8b16adc6 in a test the change did not touch,
+  =sandbox_profiles::tests::test_tighten_only_profile_refuses_each_widening_override=:
+  the hidden paths it expected and the ones it got differed only in the home
+  directory (=/root/...= against =/tmp/.tmpXXXXXX/...=). The rerun of the
+  whole crate passed (508 tests), and the test passes alone.
+
+  =server::tests::key_file_path_expands_tilde= (=crates/ah-config-types/src/server.rs=
+  ~l.535) calls =std::env::set_var("HOME", home.path())= on a
+  =tempfile::tempdir()= and never restores it. =cargo test= runs a crate's
+  unit tests on parallel threads of one process, so every test that reads
+  the home directory while or after it runs sees the temporary directory,
+  which is deleted when that test returns. A test that resolves a =~= path
+  twice (once for the expectation, once through the code under test) gets
+  two different answers when the change lands between the two reads.
+
+  The repository's own runner, =cargo nextest=, starts a process per test, so
+  =just test-rust-package ah-config-types= does not see this; plain
+  =cargo test=, which task prompts ask for, does.
+
+* Expected
+
+  No unit test changes a process-wide variable without serializing against
+  every test that reads it and restoring it afterwards. =ah-cli= has
+  =crate::test_env::EnvSnapshot= for this; =ah-config-types= has none.
+
+* Suggested direction
+
+  Give =key_file_path_expands_tilde= a home directory without touching the
+  process: pass it to the resolver (a =resolve_api_key_with_home= seam, or a
+  home-directory parameter on the tilde expansion), so the test sets no
+  variable at all. Failing that, hold a crate-wide lock around every test
+  that sets or reads =HOME= and restore the previous value on drop.
+
+* Confirmation
+
+  Run =cargo test -p ah-config-types sandbox_profiles server::tests= in a
+  loop (=for i in $(seq 50)=) before and after the change: before, it fails
+  at least once in the loop on a multi-core host; after, never.

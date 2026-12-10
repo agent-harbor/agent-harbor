@@ -46,9 +46,10 @@
 //!
 //! The keys are named by their dotted paths, not by `SecurityCriticalKey`
 //! variants. The first five tests use only API the base had, and failed there
-//! by assertion; the last two read the family through
+//! by assertion; the next two read the family through
 //! `CommandExecutionConfig::from_policy_floor`, the accessor a consumer that
-//! spawns the interpreter uses, which the base did not have.
+//! spawns the interpreter uses, which the base did not have. The last checks
+//! that a misspelled or empty key of the family still fails the load.
 //!
 //! Every test is named `command_execution_shell_key_scope_*`, so `cargo test
 //! -p ah-config-types key_scope` selects them with the key-scope declaration's
@@ -926,8 +927,15 @@ fn command_execution_shell_key_scope_a_third_party_grant_refuses_an_unconfigured
                         check_eq(
                             log,
                             refusal.kind,
-                            FloorRefusalKind::ThirdPartyRepoHookForbidden,
+                            FloorRefusalKind::ThirdPartyCommandShellForbidden,
                             &format!("{what}: the refusal"),
+                        )?;
+                        // The id an operator greps for, transcribed rather than
+                        // read back from `FloorRefusalKind::id`.
+                        check(
+                            log,
+                            refusal.to_string().starts_with("third_party_command_shell_forbidden:"),
+                            format!("{what}: the refusal names its id: {refusal}"),
                         )?;
                         check_eq(
                             log,
@@ -947,6 +955,158 @@ fn command_execution_shell_key_scope_a_third_party_grant_refuses_an_unconfigured
                 // Without a grant the same configuration resolves.
                 floor_family(&resolved, SessionPolicy::UNRESTRICTED)
                     .map_err(|error| format!("{what}: refused without a grant: {error}"))?;
+            }
+            Ok(())
+        },
+    );
+}
+
+/// The family check over the merged document, as `ah-cli`'s strict load
+/// runs it (`command_execution_from_resolved`): the production
+/// [`CommandExecutionConfig::from_root_entries`] over every root entry of the
+/// loaded configuration.
+fn merged_family_check(
+    resolved: &Resolved,
+) -> Result<CommandExecutionConfig, CommandExecutionConfigError> {
+    let root = resolved.json.as_object().cloned().unwrap_or_default();
+    CommandExecutionConfig::from_root_entries(root)
+}
+
+/// A misspelled or empty key of the family fails the whole load, whichever
+/// layer wrote it, rather than being dropped. The floor ignores a repository's
+/// value, but it judges only the spellings it knows
+/// (`CommandExecutionConfig::from_policy_floor` reads the floor's keys and
+/// nothing else), so the check over the merged document is what refuses
+/// `command-execution-shell-win`, an empty string, an empty list and a
+/// blank string: a typo must not quietly leave the platform default in
+/// place of the interpreter its writer meant, and an empty invocation names
+/// no program to run. The control, one variable changed: the same layers
+/// with a valid value load, and the user's interpreter stands.
+#[test]
+fn command_execution_shell_key_scope_a_misspelled_or_empty_family_key_fails_closed() {
+    logged(
+        "command_execution_shell_key_scope_a_misspelled_or_empty_family_key_fails_closed",
+        |log| {
+            let user = bare_toml(USER_SHELL);
+            // (what the layer writes, the key it is under, a misspelling?)
+            // cspell:ignore linx
+            let invalid: [(&str, &str, bool); 5] = [
+                (
+                    "command-execution-shell-win = \"pwsh -c\"\n",
+                    "command-execution-shell-win",
+                    true,
+                ),
+                (
+                    "command-execution-shell-linx = [\"/bin/bash\", \"-c\"]\n",
+                    "command-execution-shell-linx",
+                    true,
+                ),
+                (
+                    "command-execution-shell = \"\"\n",
+                    COMMAND_EXECUTION_SHELL_KEY,
+                    false,
+                ),
+                (
+                    "command-execution-shell = []\n",
+                    COMMAND_EXECUTION_SHELL_KEY,
+                    false,
+                ),
+                (
+                    "command-execution-shell-linux = \"   \"\n",
+                    "command-execution-shell-linux",
+                    false,
+                ),
+            ];
+            for (text, key, misspelled) in invalid {
+                // From each untrusted file over the user's value, and from the
+                // user's own file: the scope does not matter.
+                let cases = [
+                    (
+                        "repo over user",
+                        with_repository_layer(
+                            Layers {
+                                user: Some(&user),
+                                ..Layers::default()
+                            },
+                            Scope::Repo,
+                            text,
+                        ),
+                    ),
+                    (
+                        "repo-user over user",
+                        with_repository_layer(
+                            Layers {
+                                user: Some(&user),
+                                ..Layers::default()
+                            },
+                            Scope::RepoUser,
+                            text,
+                        ),
+                    ),
+                    (
+                        "user",
+                        Layers {
+                            user: Some(text),
+                            ..Layers::default()
+                        },
+                    ),
+                ];
+                for (where_, layers) in cases {
+                    let what = format!("{where_}: {}", text.trim_end());
+                    // The loader itself may refuse the file; either way the
+                    // load fails. What must not happen is a family that loads.
+                    let resolved = match load(&layers) {
+                        Ok(resolved) => resolved,
+                        Err(error) => {
+                            log.line(format!("{what}: the loader refused it: {error}"));
+                            continue;
+                        }
+                    };
+                    log.line(format!("{what}: {}", describe(&resolved)));
+                    match merged_family_check(&resolved) {
+                        Err(CommandExecutionConfigError::UnknownOsSuffix {
+                            key: refused, ..
+                        }) if misspelled => {
+                            check_eq(log, refused.as_str(), key, &format!("{what}: the key"))?;
+                        }
+                        Err(CommandExecutionConfigError::EmptyInvocation { key: refused })
+                            if !misspelled =>
+                        {
+                            check_eq(log, refused.as_str(), key, &format!("{what}: the key"))?;
+                        }
+                        other => {
+                            return check(
+                                log,
+                                false,
+                                format!(
+                                    "{what}: expected the load to fail on `{key}`, got {other:?}"
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+
+            // The control: a valid repository value in the same place loads,
+            // and is ignored for the user's.
+            let valid = hostile_per_os_toml();
+            let resolved = load(&with_repository_layer(
+                Layers {
+                    user: Some(&user),
+                    ..Layers::default()
+                },
+                Scope::Repo,
+                &valid,
+            ))?;
+            merged_family_check(&resolved)
+                .map_err(|error| format!("control: a valid family failed the load: {error}"))?;
+            for os in KNOWN_OS_SUFFIXES {
+                check_eq(
+                    log,
+                    interpreter(&resolved, os)?,
+                    argv_of(USER_SHELL),
+                    &format!("control: the interpreter on {os}"),
+                )?;
             }
             Ok(())
         },

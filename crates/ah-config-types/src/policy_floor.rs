@@ -337,6 +337,16 @@ pub enum FloorRefusalKind {
     /// Consent cannot admit it (`specs/Shared-Agent-Configuration/README.md`
     /// § Security).
     ThirdPartyRepoAgentConfigForbidden,
+    /// `command-execution-shell` or one of its `-<os>` keys came, under a
+    /// grant, from a scope other than a configured one: a repository, a
+    /// workspace file outside its enrolled revision, or the invoking party's
+    /// own environment, `--config` or flags. The interpreter is the program the
+    /// host spawns for an admin's shell-form `[branch]` hook and a starting
+    /// point's build command, so the launch is refused rather than letting that
+    /// scope choose it. Consent cannot admit one. Its own id, not
+    /// [`Self::ThirdPartyRepoHookForbidden`]: what was refused is the program
+    /// that runs a hook, not a hook.
+    ThirdPartyCommandShellForbidden,
 }
 
 impl FloorRefusalKind {
@@ -357,6 +367,7 @@ impl FloorRefusalKind {
         Self::ThirdPartyNativeCredentialProjectionForbidden,
         Self::ThirdPartyCloakingForbidden,
         Self::ThirdPartyRepoAgentConfigForbidden,
+        Self::ThirdPartyCommandShellForbidden,
     ];
 
     /// The stable, greppable identifier. Exhaustive `match`: a new kind without an
@@ -384,6 +395,7 @@ impl FloorRefusalKind {
             }
             Self::ThirdPartyCloakingForbidden => "third_party_cloaking_forbidden",
             Self::ThirdPartyRepoAgentConfigForbidden => "third_party_repo_agent_config_forbidden",
+            Self::ThirdPartyCommandShellForbidden => "third_party_command_shell_forbidden",
         }
     }
 }
@@ -2162,121 +2174,122 @@ security_critical_keys! {
         // hooks it runs (and `agent-config.shell`, the agent's own shell):
         // the grant session's environment, `--config` and flags are the
         // invoking party's, so an interpreter from them, or a repository's,
-        // refuses the launch rather than choosing what runs an admin's hook.
+        // refuses the launch rather than choosing what runs an admin's hook,
+        // under its own id (`third_party_command_shell_forbidden`).
         GrantFloor::ConfiguredScopesOnly {
-            refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden,
+            refusal: FloorRefusalKind::ThirdPartyCommandShellForbidden,
         };
     /// `command-execution-shell-android`; see [`Self::CommandExecutionShell`].
     CommandExecutionShellAndroid => "command-execution-shell-android",
         Monotonicity::TrustedScopesOnly,
         AbsentFloor::LowerScopeStands,
         GrantFloor::ConfiguredScopesOnly {
-            refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden,
+            refusal: FloorRefusalKind::ThirdPartyCommandShellForbidden,
         };
     /// `command-execution-shell-dragonfly`; see [`Self::CommandExecutionShell`].
     CommandExecutionShellDragonfly => "command-execution-shell-dragonfly",
         Monotonicity::TrustedScopesOnly,
         AbsentFloor::LowerScopeStands,
         GrantFloor::ConfiguredScopesOnly {
-            refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden,
+            refusal: FloorRefusalKind::ThirdPartyCommandShellForbidden,
         };
     /// `command-execution-shell-freebsd`; see [`Self::CommandExecutionShell`].
     CommandExecutionShellFreebsd => "command-execution-shell-freebsd",
         Monotonicity::TrustedScopesOnly,
         AbsentFloor::LowerScopeStands,
         GrantFloor::ConfiguredScopesOnly {
-            refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden,
+            refusal: FloorRefusalKind::ThirdPartyCommandShellForbidden,
         };
     /// `command-execution-shell-haiku`; see [`Self::CommandExecutionShell`].
     CommandExecutionShellHaiku => "command-execution-shell-haiku",
         Monotonicity::TrustedScopesOnly,
         AbsentFloor::LowerScopeStands,
         GrantFloor::ConfiguredScopesOnly {
-            refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden,
+            refusal: FloorRefusalKind::ThirdPartyCommandShellForbidden,
         };
     /// `command-execution-shell-illumos`; see [`Self::CommandExecutionShell`].
     CommandExecutionShellIllumos => "command-execution-shell-illumos",
         Monotonicity::TrustedScopesOnly,
         AbsentFloor::LowerScopeStands,
         GrantFloor::ConfiguredScopesOnly {
-            refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden,
+            refusal: FloorRefusalKind::ThirdPartyCommandShellForbidden,
         };
     /// `command-execution-shell-ios`; see [`Self::CommandExecutionShell`].
     CommandExecutionShellIos => "command-execution-shell-ios",
         Monotonicity::TrustedScopesOnly,
         AbsentFloor::LowerScopeStands,
         GrantFloor::ConfiguredScopesOnly {
-            refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden,
+            refusal: FloorRefusalKind::ThirdPartyCommandShellForbidden,
         };
     /// `command-execution-shell-linux`; see [`Self::CommandExecutionShell`].
     CommandExecutionShellLinux => "command-execution-shell-linux",
         Monotonicity::TrustedScopesOnly,
         AbsentFloor::LowerScopeStands,
         GrantFloor::ConfiguredScopesOnly {
-            refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden,
+            refusal: FloorRefusalKind::ThirdPartyCommandShellForbidden,
         };
     /// `command-execution-shell-macos`; see [`Self::CommandExecutionShell`].
     CommandExecutionShellMacos => "command-execution-shell-macos",
         Monotonicity::TrustedScopesOnly,
         AbsentFloor::LowerScopeStands,
         GrantFloor::ConfiguredScopesOnly {
-            refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden,
+            refusal: FloorRefusalKind::ThirdPartyCommandShellForbidden,
         };
     /// `command-execution-shell-netbsd`; see [`Self::CommandExecutionShell`].
     CommandExecutionShellNetbsd => "command-execution-shell-netbsd",
         Monotonicity::TrustedScopesOnly,
         AbsentFloor::LowerScopeStands,
         GrantFloor::ConfiguredScopesOnly {
-            refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden,
+            refusal: FloorRefusalKind::ThirdPartyCommandShellForbidden,
         };
     /// `command-execution-shell-openbsd`; see [`Self::CommandExecutionShell`].
     CommandExecutionShellOpenbsd => "command-execution-shell-openbsd",
         Monotonicity::TrustedScopesOnly,
         AbsentFloor::LowerScopeStands,
         GrantFloor::ConfiguredScopesOnly {
-            refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden,
+            refusal: FloorRefusalKind::ThirdPartyCommandShellForbidden,
         };
     /// `command-execution-shell-redox`; see [`Self::CommandExecutionShell`].
     CommandExecutionShellRedox => "command-execution-shell-redox",
         Monotonicity::TrustedScopesOnly,
         AbsentFloor::LowerScopeStands,
         GrantFloor::ConfiguredScopesOnly {
-            refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden,
+            refusal: FloorRefusalKind::ThirdPartyCommandShellForbidden,
         };
     /// `command-execution-shell-solaris`; see [`Self::CommandExecutionShell`].
     CommandExecutionShellSolaris => "command-execution-shell-solaris",
         Monotonicity::TrustedScopesOnly,
         AbsentFloor::LowerScopeStands,
         GrantFloor::ConfiguredScopesOnly {
-            refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden,
+            refusal: FloorRefusalKind::ThirdPartyCommandShellForbidden,
         };
     /// `command-execution-shell-tvos`; see [`Self::CommandExecutionShell`].
     CommandExecutionShellTvos => "command-execution-shell-tvos",
         Monotonicity::TrustedScopesOnly,
         AbsentFloor::LowerScopeStands,
         GrantFloor::ConfiguredScopesOnly {
-            refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden,
+            refusal: FloorRefusalKind::ThirdPartyCommandShellForbidden,
         };
     /// `command-execution-shell-visionos`; see [`Self::CommandExecutionShell`].
     CommandExecutionShellVisionos => "command-execution-shell-visionos",
         Monotonicity::TrustedScopesOnly,
         AbsentFloor::LowerScopeStands,
         GrantFloor::ConfiguredScopesOnly {
-            refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden,
+            refusal: FloorRefusalKind::ThirdPartyCommandShellForbidden,
         };
     /// `command-execution-shell-watchos`; see [`Self::CommandExecutionShell`].
     CommandExecutionShellWatchos => "command-execution-shell-watchos",
         Monotonicity::TrustedScopesOnly,
         AbsentFloor::LowerScopeStands,
         GrantFloor::ConfiguredScopesOnly {
-            refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden,
+            refusal: FloorRefusalKind::ThirdPartyCommandShellForbidden,
         };
     /// `command-execution-shell-windows`; see [`Self::CommandExecutionShell`].
     CommandExecutionShellWindows => "command-execution-shell-windows",
         Monotonicity::TrustedScopesOnly,
         AbsentFloor::LowerScopeStands,
         GrantFloor::ConfiguredScopesOnly {
-            refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden,
+            refusal: FloorRefusalKind::ThirdPartyCommandShellForbidden,
         };
 }
 
@@ -5069,7 +5082,7 @@ mod tests {
             assert_eq!(
                 key.grant_floor(),
                 GrantFloor::ConfiguredScopesOnly {
-                    refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden,
+                    refusal: FloorRefusalKind::ThirdPartyCommandShellForbidden,
                 },
                 "{dotted}"
             );
@@ -5149,7 +5162,7 @@ mod tests {
                     matches!(
                         &constraint,
                         Constraint::Refused(FloorRefusal {
-                            kind: FloorRefusalKind::ThirdPartyRepoHookForbidden,
+                            kind: FloorRefusalKind::ThirdPartyCommandShellForbidden,
                             scope: Some(by),
                             ..
                         }) if by == scope
@@ -5545,9 +5558,10 @@ mod tests {
         // added nine more (one per distinct floor item), and TPWI M18 adds three
         // — plaintext credential storage, the single-UID launch, and native
         // credential projection, and ACS-M2 adds the cloaking opt-in, and
-        // SAC-M1 the repository's security-critical agent-config values.
-        assert_eq!(1 + 9 + 3 + 1 + 1, 15);
-        assert_eq!(FloorRefusalKind::ALL.len(), 15);
+        // SAC-M1 the repository's security-critical agent-config values, and
+        // the `command-execution-shell` family its own interpreter refusal.
+        assert_eq!(1 + 9 + 3 + 1 + 1 + 1, 16);
+        assert_eq!(FloorRefusalKind::ALL.len(), 16);
         let mut ids: Vec<&str> = FloorRefusalKind::ALL.iter().map(|k| k.id()).collect();
         let before = ids.len();
         ids.sort_unstable();

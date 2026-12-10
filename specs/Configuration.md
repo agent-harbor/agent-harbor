@@ -832,6 +832,27 @@ system/org/**grant** policy is applied **after** every scope has resolved, so
 "non-overridable" is structural rather than a precedence number: the grant never enters
 the precedence list at all.
 
+**Which layers count as trusted.** The workspace file at its **enrolled** revision is
+trusted: enrolling a workspace is its owner naming that revision. A database layer
+(`db-org`, `db-team`, `db-workspace`, `db-repo`) is trusted only where its value was
+written through an authenticated owner or admin API. A database value derived from a
+repository (imported, mirrored or computed from the repository's own files) is
+**untrusted**, whichever database layer holds it, as the file it came from is. ☐ The
+code does not make this distinction yet: `config_core::Scope::trust_tier` classifies
+every database layer `configured`, while `[multiplexer.navigation]` already treats
+`db-repo` and `db-workspace` as repository-or-workspace layers
+(`config_core::loader::multiplexer_navigation_faults`). Open questions, one per layer
+whose writers are not yet established:
+
+- `db-org` and `db-team`: which APIs write them, and whether each authenticates an
+  owner or admin of that organization or team.
+- `db-workspace`: the configuration of a database-only workspace source, keyed by the
+  workspace's enrolled identity (`ah_cli::workspace_db_layer`). Can any path fill it
+  from the repository's `.agents/workspace.toml`, or from another repository file?
+- `db-repo`: the out-of-tree override of a repository's committed configuration (see
+  "Conflict warnings (database repo vs in-tree repo)"). Can any path fill it from the
+  repository's own files rather than from an owner or admin?
+
 **The constrained value reaches the consumers, and for some keys that is a behaviour
 change worth stating plainly.** The lattice is applied **in the resolution path**: by the
 time anything holds a resolved configuration, the effective values for
@@ -5391,7 +5412,7 @@ The interpreter names a program the machine will spawn, so it is resolved by the
 For the same reason every key of the family is a [security-critical key](#security-critical-keys-and-the-monotonic-policy-floor), honoured only from trusted scopes (`TrustedScopesOnly`; approval: pending). A repository is untrusted input, and the interpreter is what the host runs for the user's **own** shell-form `[branch]` hooks and for the starting-point build: a cloned repository's `.agents/config.toml` holding `command-execution-shell = ["./tools/pwn.sh", "-c"]` would otherwise run a program the repository ships every time one of those commands runs. So:
 
 - A value from the repo, repo-user or un-enrolled workspace-file scope is **ignored**: it is never the interpreter. When it would have won the ordinary merge, `ah config --explain-security` reports it (`UntrustedValueIgnored`, naming the scope). The highest trusted value stands; with none, the [built-in default](#default) applies.
-- Under a third-party grant only a **configured** scope (the system and user files, the database layers, and the workspace file at its enrolled revision) may name the interpreter, as only a configured scope may name the `[branch]` hooks it runs. A value from a repository, or from the grant session's environment, `--config`, managed file or flags, **refuses the launch** (`third_party_repo_hook_forbidden`) rather than being dropped for a lower key or the platform default.
+- Under a third-party grant only a **configured** scope (the system and user files, a database layer written through an authenticated owner or admin API, and the workspace file at its enrolled revision; see "Which layers count as trusted") may name the interpreter, as only a configured scope may name the `[branch]` hooks it runs. A value from a repository, or from the grant session's environment, `--config`, managed file or flags, **refuses the launch** (`third_party_command_shell_forbidden`) rather than being dropped for a lower key or the platform default.
 - Each `command-execution-shell-<os>` is a key of the floor in its own right. An OS-specific key beats the bare key, so a floor on the bare key alone would be bypassed by `command-execution-shell-linux` (see [Behavior](#behavior)).
 - A repository's pin of any of these keys (`enforced = [...]`) is refused at load, like its pin of any other security-critical key, so it cannot stop the invoking user's environment or `--config` value from applying.
 - A consumer that spawns the interpreter reads the family through the floor (`CommandExecutionConfig::from_policy_floor` over the floor's report), not from the merged document, which still carries the ignored value; the merged document's check still rejects a misspelled suffix. (☐ `ah-cli` still builds the interpreter from the merged document, in `config_result_from_resolved`.)

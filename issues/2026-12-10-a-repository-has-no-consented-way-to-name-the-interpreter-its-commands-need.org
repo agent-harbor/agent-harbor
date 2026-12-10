@@ -1,0 +1,68 @@
+#+TITLE: A repository has no consented way to name the interpreter its commands need
+
+* Issue
+  :PROPERTIES:
+  :status: follow-up, ruled out of the command-execution-shell floor fix (no repository-settable interpreter until a consent path exists)
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ cc8b16adc6, read while making command-execution-shell security-critical
+  :area: crates/ah-config-types/src/policy_floor.rs, crates/ah-config-types/src/command_execution.rs, specs/Configuration.md § Command execution shell
+  :END:
+
+* Observed
+
+  =command-execution-shell= and its sixteen =command-execution-shell-<os>=
+  keys are now security-critical and read from trusted scopes only
+  (=Monotonicity::TrustedScopesOnly=): a repository's =.agents/config.toml=,
+  its =.agents/config.user.toml= and a workspace file outside its enrolled
+  revision cannot name the program the host spawns for a shell-form
+  =[branch]= hook or =starting-point.build-command=. Their value is ignored,
+  and reported as =UntrustedValueIgnored= when it would have won.
+
+  That also removes the one legitimate use the repository layer had: a
+  project whose commands need a particular interpreter on one operating
+  system (=command-execution-shell-windows = ["pwsh", "-NoProfile",
+  "-Command"]= for a Windows-only build script) can no longer say so. Each
+  user has to copy the value into their own configuration, and nothing tells
+  them the repository wanted one beyond the ignored-value report.
+
+* Expected
+
+  A repository can propose an interpreter, and the user can accept it once,
+  as the =[branch]= hooks a repository proposes are accepted through the
+  hook consent store (=HookConsentStore=, the record =branch.post-create=
+  uses), so that:
+
+  - the proposal names the program and its arguments, and the consent is
+    keyed to that exact value, so a changed value asks again;
+  - nothing runs under a proposed interpreter before consent, and a declined
+    one leaves the trusted value or the platform default in place;
+  - under a third-party grant a repository's interpreter is still refused
+    (=third_party_command_shell_forbidden=), consent or not, as
+    =third_party_repo_agent_config_forbidden= is for the agent's own shell.
+
+* Suggested direction
+
+  Treat the family as the =agent-config= security-critical keys are treated
+  (=specs/Shared-Agent-Configuration/README.md= § Security): a repository
+  value is withheld until consent rather than ignored outright, with the
+  consent record keyed by key, value and repository. That needs a consent
+  surface in =ah-cli= (=ah config --explain-security= lists the withheld
+  value; a prompt, or =ah config consent=), which is why it was not part of
+  the floor fix.
+
+* Related
+
+  - =specs/Configuration.md= § Command execution shell, § Security.
+  - =specs/Session-Starting-Points.md= (the build command runs under the
+    interpreter).
+  - The owner's ruling on the command-execution-shell floor: no
+    repository-settable =-<os>= interpreter now; a consent path is this
+    follow-up.
+
+* Confirmation
+
+  A test in which a repository layer names
+  =command-execution-shell-windows= and the user has not consented resolves
+  to the user's value (or the platform default) and lists the proposal as
+  pending; after consent to that exact value it resolves to the repository's
+  value; a changed value is pending again; under a grant it is refused.

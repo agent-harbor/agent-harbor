@@ -65,7 +65,8 @@
 //! Under a third-party grant only a configured scope may name the interpreter,
 //! as only a configured scope may name the `[branch]` hooks it runs: a
 //! repository's value, or one from the grant session's environment,
-//! `--config` or flags, refuses the launch. Each `-<os>` spelling is a key of
+//! `--config` or flags, refuses the launch
+//! (`third_party_command_shell_forbidden`). Each `-<os>` spelling is a key of
 //! its own, because the OS-specific key beats the bare one: a floor on the
 //! bare key alone would leave a repository's
 //! `command-execution-shell-windows` a way around it.
@@ -860,10 +861,15 @@ mod tests {
             panic!("expected a refusal, got {error:?}");
         };
         assert_eq!(key, "command-execution-shell-linux");
-        assert_eq!(refusal.kind, FloorRefusalKind::ThirdPartyRepoHookForbidden);
+        assert_eq!(
+            refusal.kind,
+            FloorRefusalKind::ThirdPartyCommandShellForbidden
+        );
         assert_eq!(refusal.scope.as_deref(), Some("repo"));
+        // The id is the CLI contract, transcribed here rather than read back
+        // from `FloorRefusalKind::id`.
         assert!(
-            error.to_string().contains("third_party_repo_hook_forbidden"),
+            error.to_string().contains("third_party_command_shell_forbidden"),
             "{error}"
         );
 
