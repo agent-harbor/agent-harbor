@@ -53,9 +53,10 @@ pub fn resolve_workers(requested: Option<usize>, env: Option<&str>, cpus: Option
 
 /// How long [`RuntimeBuilder::build`] waits for every worker to take its
 /// thread. A worker does so within milliseconds of the runtime's start, even
-/// on a loaded host; the bound only keeps a runtime whose worker never
-/// starts from hanging the process (its threads may then be misnamed, and
-/// a warning says so).
+/// on a loaded host. The bound only keeps a runtime whose worker never
+/// starts from hanging the process: when it is reached, `build` still
+/// returns the runtime (startup does not fail) and logs a warning that a
+/// thread's name may not match its work.
 pub const WORKER_START_BOUND: Duration = Duration::from_secs(10);
 
 /// The name of the `started`-th thread (counting from 0) a runtime with
@@ -73,6 +74,18 @@ pub fn thread_name(started: usize, workers: usize) -> String {
 /// [`resolve_workers`] count of async workers (`workers` when the environment
 /// does not set one; `None` for one per CPU), named threads and the blocking
 /// pool capped at [`max_blocking_threads`].
+///
+/// [`RuntimeBuilder::build`] names each thread for the work it runs:
+/// `ah-worker-*` for the async workers, `ah-blocking-*` for the blocking
+/// pool. It waits for the workers to take their threads first, at most
+/// [`WORKER_START_BOUND`]; past that it builds the runtime anyway and logs a
+/// warning instead of failing startup.
+///
+/// One case is not covered: `tokio::task::block_in_place` moves the calling
+/// worker's scheduler onto a new `ah-blocking-*` pool thread, and the
+/// `ah-worker-*` thread runs the blocking closure until it takes its
+/// scheduler back. Tokio does this by design, and a thread's name cannot
+/// follow it.
 pub fn multi_thread_builder(workers: Option<usize>) -> RuntimeBuilder {
     RuntimeBuilder {
         workers: resolve_workers(
@@ -116,11 +129,12 @@ impl RuntimeBuilder {
     /// has parked once, which an idle worker does at once: by then the first
     /// `workers` threads, the ones named for workers, hold the workers, and
     /// every thread started later runs blocking work only. The wait is
-    /// bounded by [`WORKER_START_BOUND`].
+    /// bounded by [`WORKER_START_BOUND`]: once that has passed, `build`
+    /// returns the runtime anyway and logs a warning, so startup never fails
+    /// or hangs on it.
     ///
-    /// One case stays outside this: `tokio::task::block_in_place` moves a
-    /// worker onto a new pool thread while the `ah-worker-*` thread runs the
-    /// blocking closure, by design.
+    /// `tokio::task::block_in_place` is outside this; see
+    /// [`multi_thread_builder`].
     ///
     /// Every call starts a new runtime whose threads are numbered from 0.
     ///
