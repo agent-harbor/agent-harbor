@@ -742,9 +742,26 @@ export function isBalanceWindow(window: AccountLimitWindow): boolean {
  */
 export const RESET_CREDITS_SCOPE = 'reset_credits';
 
+/**
+ * The scope of an account's banked-expiry row (CLD-M10, AL-AREQ17;
+ * `ah_rest_api_contract::RESET_CREDITS_EXPIRY_SCOPE`): every banked reset in
+ * `limit_value` and the soonest expiry in `reset_at_ms`.
+ */
+export const RESET_CREDITS_EXPIRY_SCOPE = 'reset_credits_expiry';
+
 /** Whether the window is the account's banked-reset row (AL27). */
 export function isResetCreditsWindow(window: AccountLimitWindow): boolean {
   return window.window_kind === 'credits' && window.scope === RESET_CREDITS_SCOPE;
+}
+
+/** Whether the window is the account's banked-expiry row (CLD-M10). */
+export function isResetCreditsExpiryWindow(window: AccountLimitWindow): boolean {
+  return window.window_kind === 'credits' && window.scope === RESET_CREDITS_EXPIRY_SCOPE;
+}
+
+/** Whether the window is either banked-reset row: a count, never a balance. */
+export function isBankedResetRow(window: AccountLimitWindow): boolean {
+  return isResetCreditsWindow(window) || isResetCreditsExpiryWindow(window);
 }
 
 /**
@@ -758,8 +775,15 @@ export interface BankedResetsModel {
   nextAvailableAtMs: number | null;
   /** The windows a reset clears (`five_hour`, `five_hour,seven_day`), when stated. */
   window: string | null;
-  /** `3 banked` (Codex), `1 available` / `next: 18:00` / `0 available` (Claude). */
+  /**
+   * `3 banked` (Codex), `1 available` / `next: 18:00` / `0 available` (Claude),
+   * or `2 banked · expires 18:00` (Claude's grants, CLD-M10).
+   */
   label: string;
+  /** Every banked reset, usable now or not (Claude's grants); `null` when not stated. */
+  bankedCount: number | null;
+  /** When the soonest banked reset expires (Unix ms); `null` when not stated. */
+  expiresAtMs: number | null;
   /** The provider's field mapping is confirmed; `false` while it is U (Claude). */
   confirmed: boolean;
   /** It was not read within its freshness budget. */
@@ -816,11 +840,34 @@ export function bankedResetsOf(
     const at = formatClockTime(next, nowMs, clock);
     label = next <= nowMs ? `next: ${at} (passed; not observed since)` : `next: ${at}`;
   }
+  // Claude's grants (CLD-M10): the expiry row read with the same body.
+  const expiryRow = row
+    ? account.windows.find(
+        w => isResetCreditsExpiryWindow(w) && w.observed_at_ms === row.observed_at_ms,
+      )
+    : undefined;
+  const bankedRaw = expiryRow ? expiryRow.limit_value : (served?.banked_count ?? null);
+  const bankedCount =
+    bankedRaw !== null && Number.isInteger(bankedRaw) && bankedRaw >= 0 ? bankedRaw : null;
+  const expiresAtMs =
+    bankedCount !== null && bankedCount > 0
+      ? ((expiryRow ? expiryRow.reset_at_ms : served?.expires_at_ms) ?? null)
+      : null;
+  if (bankedCount !== null) {
+    label = `${bankedCount} banked`;
+    if (expiresAtMs !== null) {
+      const at = formatClockTime(expiresAtMs, nowMs, clock);
+      label += expiresAtMs <= nowMs ? ` · expired ${at}` : ` · expires ${at}`;
+    }
+    if (count > 0) label += ` · ${count} usable`;
+  }
   return {
     count,
     nextAvailableAtMs: count === 0 ? next : null,
     window,
     label,
+    bankedCount,
+    expiresAtMs,
     confirmed: served?.confirmed ?? codex,
     stale: freshness === 'stale',
     age: formatAge(Math.max(0, nowMs - observedAt)),
@@ -968,7 +1015,7 @@ export function isWindowDepletedAt(window: AccountLimitWindow, nowMs: number): b
 export function nearestResetAtMs(windows: AccountLimitWindow[], nowMs: number): number | null {
   let nearest: number | null = null;
   for (const window of windows) {
-    if (isResetCreditsWindow(window)) continue;
+    if (isBankedResetRow(window)) continue;
     const reset = window.reset_at_ms;
     if (reset !== null && reset > nowMs && (nearest === null || reset < nearest)) nearest = reset;
   }
@@ -3164,7 +3211,7 @@ export function toAccountCardModel(
   // AL48: a superseded 5-hour row (no 5-hour limit) is shown nowhere.
   const inForce = shownWindows(account);
   // The banked-reset row is shown as a count of its own (AL27).
-  const windows = orderWindows(inForce.filter(window => !isResetCreditsWindow(window)));
+  const windows = orderWindows(inForce.filter(window => !isBankedResetRow(window)));
   const bankableResets = bankedResetsOf(account, nowMs, options.clock);
   const pacing = accountPacingOf(account, nowMs);
   const newest = inForce.reduce<AccountLimitWindow | null>(

@@ -70,6 +70,8 @@ describe('/calls/{id} (WCALL-AREQ7)', () => {
     cleanup();
     show(STORY_URGENT_RING.ringId, { answered: STORY_URGENT_RING }, 'large');
     await waitFor(() => expect(screen.getByTestId('large-call')).toBeTruthy());
+    // The call alone: over the shell, not inside its page.
+    expect(screen.getByTestId('call-page-large').className).toContain('fixed inset-0');
   });
 
   it('shows a call held on another device with no audio, until its record says it ended', async () => {

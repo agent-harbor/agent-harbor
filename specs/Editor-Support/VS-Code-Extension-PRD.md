@@ -776,7 +776,7 @@ The REST and SSE contract is verified by the existing `js-libs/rest-client/` and
 
 ## Compatibility
 
-- **VS Code**: minimum engine `^1.95.0` (December 2024). Required for `WebviewView.retainContextWhenHidden` in stable, the modernized TreeView APIs, and the `vscode.l10n` i18n surface. [status:proposed]
+- **VS Code**: minimum engine `^1.95.0` (December 2024). Required for `WebviewView.retainContextWhenHidden` in stable and the modernized TreeView APIs. Localization (`vscode.l10n`, available since VS Code 1.73) sets no higher floor; the extension's localization is specified in [Localization.md § VS Code extension](../Localization.md#vs-code-extension). [status:proposed]
 - **VSCodium, Cursor, Windsurf**: tested as a target list. The extension uses no Microsoft-proprietary APIs (Copilot Chat APIs, etc.). [status:proposed]
 - **OS**: macOS 13+, Linux (glibc 2.31+), Windows 10/11. Aligned with the rest of agent-harbor.
 
