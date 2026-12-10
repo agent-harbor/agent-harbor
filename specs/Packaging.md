@@ -1,6 +1,6 @@
 # Agent Harbor Packaging
 
-<!-- cspell:words LASTEXITCODE lsregister msiexec NAVIMATICS WDAC accesspointd dearmored espeak followerd GGML ggml gpasswd gpgcheck HKLM Intune Kokoro lessac libclang libonnxruntime onnxruntime phonemize postupgrade preremove preun preupgrade SLES soname Zorin pullable NSPR ALSA Pango Xcomposite Xdamage Xext Xfixes Xrandr alsa MSIRESTARTMANAGERCONTROL UPGRADINGPRODUCTCODE osslsigncode csops tzdata Rekor libcudart libcublas libcublasLt libnvblas cccl libnvjpeg ctranslate cuSPARSELt cuobjdump nvdisasm ptxas NVTX NCCL torchvision -->
+<!-- cspell:words LASTEXITCODE lsregister msiexec NAVIMATICS WDAC accesspointd dearmored espeak followerd GGML ggml gpasswd gpgcheck gpgkey HKLM Intune Kokoro lessac libclang libonnxruntime onnxruntime phonemize postupgrade preremove preun preupgrade SLES soname Zorin pullable NSPR ALSA Pango Xcomposite Xdamage Xext Xfixes Xrandr alsa MSIRESTARTMANAGERCONTROL UPGRADINGPRODUCTCODE osslsigncode csops tzdata Rekor libcudart libcublas libcublasLt libnvblas cccl libnvjpeg ctranslate cuSPARSELt cuobjdump nvdisasm ptxas NVTX NCCL torchvision rpmsign addsign rpmkeys -->
 
 ## Overview
 
@@ -2406,7 +2406,9 @@ The three portable approaches solve this differently:
 All repositories are static files hosted on Cloudflare R2 (zero egress fees, global CDN).
 The root URL of the Arch and Alpine repositories is not a page and answers 404; the index
 files that clients and probes read are listed in
-[Public Release Channels](#public-release-channels). Packages are GPG-signed. Alpine uses
+[Public Release Channels](#public-release-channels). Packages are GPG-signed: APT through
+its signed `Release` file, YUM through its signed metadata and a signature on each `.rpm`
+([RPM package signatures](#rpm-package-signatures)). Alpine uses
 RSA keys (not GPG) per apk conventions. The release workflow currently builds the Arch and
 Alpine repositories unsigned (see [Observed state](#observed-state-2026-11-13)).
 
@@ -2446,6 +2448,47 @@ so the old package's final-removal script runs: the snapshot daemon's socket mus
 be enabled again, and the login units registered again. No user has the package,
 so no migration is provided. The install script does not name or remove it
 ([Native Installation Flow](#native-installation-flow), step 5).
+
+#### RPM package signatures
+
+_Approved 2026-12-10 by ZK (RPM package signatures)._ Corrected after approval, and
+accepted by the operator the same day: the repository job does not run in a dry run, so CI
+exercises the signing step through `just test-yum-repo-rpm-signing` (the approved text
+said a dry run signs). Implemented 2026-12-10;
+☐ not yet in a release, so [the published RPMs still carry no signature](../issues/2026-11-19-the-installers-dnf-and-yum-path-requires-package-signatures-that-the-published-rpms-do-not-carry.org).
+
+Every `.rpm` the YUM repository serves carries an OpenPGP signature of its own, made with
+the release key: the key that signs `repodata/repomd.xml` and is served as
+`gpg-key.asc`. A DNF or YUM client therefore checks the metadata (`repo_gpgcheck=1`) and
+each package (`gpgcheck=1`) against the one key it imported. DNF refuses an unsigned
+package under `gpgcheck=1`
+([dnf.conf(5)](https://dnf.readthedocs.io/en/latest/conf_ref.html)).
+
+- `build-and-upload-repos` signs each `.rpm` with `rpmsign --addsign`, with `%_gpg_name`
+  set to `GPG_KEY_ID` and SHA-256 as the digest (`%_gpg_digest_algo sha256`), because
+  RHEL 9 rejects SHA-1 signatures. It signs after `scripts/check-repo-package-names.py`
+  and before the repository metadata is built, so the checksums in `primary.xml` are
+  those of the signed files. A republish signs the release's packages the same way. The
+  repository job does not run in a dry run, so CI exercises the step instead:
+  `just test-yum-repo-rpm-signing` signs a real nFPM package with a throwaway key through
+  the same scripts.
+- Before anything is uploaded, the job checks every `.rpm` against an RPM database that
+  holds only `gpg-key.asc` (`scripts/check-rpm-signatures.sh`), and stops the release on
+  a package whose signature is missing or does not verify. `rpmkeys -K` alone passes an
+  unsigned package ("digests OK", exit 0), so the check requires "signatures OK".
+- The install script ([Native Installation Flow](#native-installation-flow), step 4), the
+  published `agent-harbor.repo` and the release's YUM check (`scripts/verify-yum-repo.sh`)
+  all set `gpgcheck=1` and `repo_gpgcheck=1` with
+  `gpgkey=${YUM_REPO_URL}/gpg-key.asc`, so the check installs with the configuration
+  users get.
+- Signing the RPMs adds no key. The job signs with the key it already imports
+  (`GPG_SIGNING_KEY`, `GPG_PASSPHRASE`, `GPG_KEY_ID`), which is the key `gpg-key.asc`
+  serves: today the previous release key, `49A05F0A96A838FA15CA27831E1251FF0C8CD19D`,
+  held only in this repository's secrets. infra's `release-gpg-key-mint` has minted its
+  successor and sealed it with agenix (infra, `release-gpg-signing` in the governance
+  root's secret inventory). Moving to it is a rotation with a transition, because every
+  installed host trusts only the previous key
+  ([issue](../issues/2026-12-10-the-release-signing-key-must-move-to-the-agenix-sealed-key-with-a-transition-because-installed-hosts-trust-only-the-previous-key.org)).
 
 ### Linux Hot-Upgrade Requirements
 
@@ -3847,8 +3890,9 @@ Every host that is not NixOS takes this flow ([Installation Method Selection](#i
      `/etc/apt/sources.list.d/agent-harbor.list` holds
      `deb [signed-by=/etc/apt/keyrings/agent-harbor.gpg] ${APT_REPO_URL} stable main`.
    - DNF/YUM: `rpm --import ${YUM_REPO_URL}/gpg-key.asc`, then
-     `/etc/yum.repos.d/agent-harbor.repo` with `repo_gpgcheck=1` and `gpgcheck=0`: the repository
-     metadata is signed (`repodata/repomd.xml.asc`) and the packages are not.
+     `/etc/yum.repos.d/agent-harbor.repo` with `repo_gpgcheck=1` and `gpgcheck=1`: the repository
+     metadata is signed (`repodata/repomd.xml.asc`), and so is each package
+     ([RPM package signatures](#rpm-package-signatures)).
    - Pacman: an `[agent-harbor]` section with `Server = ${ARCH_REPO_URL}/$arch` in
      `/etc/pacman.conf`, and the key `${ARCH_REPO_URL}/gpg-key.asc` added with `pacman-key`.
    - APK: `${APK_REPO_URL}/v3.19/main` in `/etc/apk/repositories`, and the key
