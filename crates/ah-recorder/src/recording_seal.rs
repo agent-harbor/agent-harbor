@@ -8,6 +8,13 @@
 //! Recording Archive Encryption at Rest (`AHRE` v1 Envelope)") and §
 //! "Lockable history key".
 //!
+//! **Status: library only.** No writer calls [`seal_recording`]: every
+//! recording is written as a plain `AHRC` stream, and no production code
+//! provisions a recipient key (the same spec's § "Known Defects", item 6).
+//! Only `crate::coding_transcript` reads through [`open_recording`]. The
+//! envelope seals a complete stream in one call, so a writer that appends
+//! blocks while a session runs cannot use it as it stands.
+//!
 //! An `.ahr` recording is a stream of Brotli-compressed blocks, each prefixed
 //! with the `AHRC` magic (`crate::format::AHR_MAGIC`). SDS4 seals a recording
 //! **to the history database's X25519 recipient public key** rather than to a

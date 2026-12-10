@@ -10,13 +10,16 @@
 
 ## Overview
 
-Every sensitive store is encrypted at rest. The open question is who may
-obtain the key that reads it. Today the answer is "the OS store, which on
-macOS releases it only to the signed Agent Harbor binaries". That is a strong
-answer on macOS because the OS attests the requester's code identity. This
-spec asks how far that model ports to Windows and Linux, and which other
-custodians (hardware tokens, a second device, a confidential VM) could hold
-the key, and how each of them would know that the requester is Agent Harbor.
+Every sensitive store is to be encrypted at rest. `.ahr` recordings are not
+yet: they are written unsealed
+([Encrypted-Chat-History-Database.md § Known Defects](Encrypted-Chat-History-Database.md#known-defects)
+6). The open question is who may obtain the key that reads it. Today the
+answer is "the OS store, which on macOS releases it only to the signed Agent
+Harbor binaries". That is a strong answer on macOS because the OS attests the
+requester's code identity. This spec asks how far that model ports to Windows
+and Linux, and which other custodians (hardware tokens, a second device, a
+confidential VM) could hold the key, and how each of them would know that the
+requester is Agent Harbor.
 
 The threat this serves is SDS-AREQ1 in
 [Sensitive-Data-Sources.md](Sensitive-Data-Sources.md): same-user malware

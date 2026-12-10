@@ -1,0 +1,501 @@
+#+TITLE: The chat-history threat model says =.ahr= recordings are sealed at rest, but nothing seals them
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ f358c1fb7f
+  :area: crates/ah-recorder (writer.rs, recording_seal.rs, coding_transcript.rs), crates/ah-local-db/src/chat_history.rs
+  :spec: specs/Encrypted-Chat-History-Database.md (§1, § Known Defects, §2.1, §2.2, §3.2, § Lockable history key), specs/ah-agent-record.md, specs/Local-Mode.md, specs/Sensitive-Store-Key-Custody.md
+  :kind: security
+  :severity: high
+  :source: cloud-mgr campaign task "ah-recorder: .ahr recordings are sealed at rest as the chat-history threat model says (or the model is corrected)", checked 2026-12-10
+  :related: spec-review campaign question Q-826 (which =AHRE= envelope, and the =AHRC= downgrade); the queued sensitive-file-list task #71 (=ahsec-daemon-db-plaintext-backup=)
+  :END:
+
+* Observed
+
+  =specs/Encrypted-Chat-History-Database.md= § "2.1 Threat Model" listed
+  this threat as defended:
+
+  #+begin_quote
+  *Offline disk / backup compromise* (stolen laptop disk, Time Machine
+  backup, cloud backup of =~/.local/share/agent-harbor/*.db= or
+  =recordings/*.ahr=, leftover SQLite =-wal= / =-shm= pages) | *Yes* | ...
+  and =.ahr= Brotli archives are sealed in an =AHRE= v1 AEAD envelope using
+  keys derived from a 256-bit Master Key.
+  #+end_quote
+
+  § 1 said the same ("additionally *sealed at rest in an =AHRE= v1
+  key-committing AEAD envelope*"). So did =specs/Local-Mode.md= ("Every
+  local session is recorded with byte-perfect fidelity and encrypted at
+  rest"), =specs/ah-agent-record.md= (§ 2, the shutdown step and § 5.1) and
+  the overview of =specs/Sensitive-Store-Key-Custody.md= ("Every sensitive
+  store is encrypted at rest").
+
+  Nothing seals a recording:
+
+  - =AhrWriter= (=crates/ah-recorder/src/writer.rs=) creates the file with
+    =File::create= and appends each block with one =write_all=: a plaintext
+    48-byte header, then a Brotli payload. Brotli is compression, not
+    protection. The public reader (=AhrReader::new=) decodes the transcript
+    and the tool output without any key. Every production writer goes through
+    it: =ah agent record= (=crates/ah-tui/src/record.rs=), the in-VM
+    =PassthroughRecorder=, the daemon's =events.ahr= writers
+    (=crates/ah-rest-server/src/ahr_events.rs=, =crates/ah-server/src/recorder.rs=),
+    imports and snapshot exports.
+  - Neither =AHRE= library has a production caller:
+    - =encrypt_ahr_archive= and =EncryptedChatHistoryStore::encrypt_session_ahr=
+      in =crates/ah-local-db/src/chat_history.rs=;
+    - =seal_recording= in =crates/ah-recorder/src/recording_seal.rs=. It was
+      added by =9ad2ccd281= (2026-10-29), which is still the only commit that
+      calls it.
+  - No production code provisions a key to seal to:
+    - The symmetric =K_ahr= is derived by =ChatHistoryKeys=, from =M_chat=
+      (the OS store) and =db_salt= (inside the database). KC-AREQ2 of
+      =specs/Sensitive-Store-Key-Custody.md= forbids handing it to a writer.
+    - The SDS4 recipient key pair is minted only by =lock_history_key=, and
+      no history path calls it. =ah-screen-archive= calls it, but only to
+      lock its own archive.
+  - Only =ah_recorder::coding_transcript= reads through =open_recording=.
+    Its consumer, =ah_rest_server::coding_history=, is not wired. Every other
+    reader opens a recording as =AHRC=.
+
+  The § Implementation Status row did say "Library functions only; the
+  recorder does not call them yet", so the document contradicted itself. The
+  two envelopes also disagree with each other and with § 3.2. Both use the
+  magic =AHRE= and version 1:
+
+  - § 3.2 as written: a 5-byte header, then an =AV\x01= blob under
+    =K_ahr_dek=, AAD =AH/chat-history/ahr-v1|{session_id}=.
+  - =encrypt_ahr_archive= (=ah-local-db=): a 16-byte header (magic, version,
+    cipher tag, two reserved bytes, the plaintext length) under =K_ahr_dek=,
+    AAD =AH/chat-history/ahr-archive/v1|{session_id}|1=.
+  - =seal_recording= (=ah-recorder=): a 5-byte header, then a sealed box to
+    an X25519 recipient, AAD =AH/chat-history/ahr-recipient/v1=.
+
+  Both libraries seal a complete stream in one AEAD call. A recording,
+  however, is written another way:
+
+  - It is appended block by block, by more than one writer for =events.ahr=
+    (serialized by =events.ahr.lock=).
+  - It is reopened after finalize, and runner adoption appends to it.
+  - The daemon reads it while it is being written: =pty_stream=,
+    =terminal_logs=, the =recording_rpc= keyframe index, =SessionEventsTail=,
+    =session_index=, the summaries fold, and the =?format=ahr= download of a
+    flushed prefix.
+  - The upstream uploader reads it too (=ah-server='s =RecordingTail= and
+    =direct_upstream=).
+
+  Neither library can therefore be called from the writer as it stands.
+
+* Expected
+
+  Either every recording is sealed, or the threat model and every statement
+  that relies on sealing say that recordings are not sealed. The task asked
+  for the first if it can be done in =ah-recorder=, with key access through
+  =ah-vault= / =ah-vault-crypto= or the SDS3 key hierarchy, and for the
+  second otherwise.
+
+* Evidence
+
+  At agent-harbor =f358c1fb7f= (branch =agents=):
+
+  #+begin_src sh
+  git grep -n "sealed at rest" f358c1fb7f -- specs/ | cut -d: -f2-3
+  git grep -n -w "seal_recording\|encrypt_ahr_archive\|encrypt_session_ahr" f358c1fb7f -- crates/ | cut -d: -f2- | cut -c1-100
+  git grep -n "File::create(path.as_ref())\|self.file.write_all(&block)" f358c1fb7f -- crates/ah-recorder/src/writer.rs | cut -d: -f2-
+  git log --format='%h %ad %s' --date=short -S'seal_recording(' f358c1fb7f -- crates/
+  #+end_src
+
+  #+begin_example
+  specs/Email-Login-Link-Forwarding.md:3295      (another store; not a recording)
+  specs/Encrypted-Chat-History-Database.md:179
+  specs/Local-Mode.md:101
+  specs/ah-agent-record.md:57
+  specs/ah-agent-record.md:146
+  specs/ah-agent-record.md:281
+
+  crates/ah-local-db/src/chat_history.rs:607:pub fn encrypt_ahr_archive(
+  crates/ah-local-db/src/chat_history.rs:1520:    pub fn encrypt_session_ahr(
+  crates/ah-local-db/src/chat_history.rs:1527:        encrypt_ahr_archive(cipher, &dek, session_id, raw_ahr_bytes)
+  crates/ah-local-db/src/chat_history.rs:3932:            encrypt_ahr_archive(ChatAeadCipher::Aes256Gcm, &ahr_dek, session
+  crates/ah-local-db/src/lib.rs:1070:    decrypt_and_decompress_bytes, encrypt_ahr_archive, hmac_sha256,
+  crates/ah-recorder/src/recording_seal.rs:76:pub fn seal_recording(
+  crates/ah-recorder/src/recording_seal.rs:204:        let sealed = seal_recording(&recipient.public(), &raw).unwrap();
+  crates/ah-recorder/src/recording_seal.rs:265:        let sealed = seal_recording(&recipient.public(), &raw).unwrap();
+
+  crates/ah-recorder/src/writer.rs:245:        let file = File::create(path.as_ref()).context("Failed to create .ahr file")?;
+  crates/ah-recorder/src/writer.rs:484:        self.file.write_all(&block).context("Failed to write AHR block")?;
+
+  9ad2ccd281 2026-10-29 feat(ah-local-db): lockable history key, sealed spool, recorder AHRE (SDS4)
+  #+end_example
+
+  These hits are definitions, the store wrapper, a re-export and tests
+  (=chat_history.rs:3932= and =recording_seal.rs:204,265= are test modules);
+  none is a production call. The =platform= submodule has none either.
+
+  The acceptance test under * Confirmation, run at =f358c1fb7f=, is red. Its
+  control passes (the key holder reads both secrets back), and the public
+  decoder recovers both secrets with no key:
+
+  #+begin_example
+  test a_recording_reveals_no_transcript_without_the_key ... FAILED
+  an .ahr recording is readable without the key (155 bytes, magic "AHRC"): the public AHRC decoder recovers the PTY output; the public AHRC decoder recovers the tool output
+  test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+  #+end_example
+
+  The raw bytes did *not* contain either secret, because Brotli encodes
+  them. A test that only searches the file for transcript text therefore
+  passes on an unsealed recording. The keyless decode is the check that
+  matters.
+
+* Decision taken here (2026-12-10): the model is corrected
+
+  Sealing is not implemented in this change, because none of the four things
+  it needs is in =ah-recorder=:
+
+  1. *A key.* The writer may hold only a public key (KC-AREQ2), and none is
+     provisioned. The SDS4 pair exists only while history is locked, and
+     nothing locks history. =ah-vault='s identity key (=umk.json=) belongs
+     to another custody, and no spec names it for recordings.
+  2. *Readers.* Every reader but one opens the raw file. They live in the
+     daemon (=ah-rest-server=, =ah-server=), the CLI (=ah-cli=, =ah-tui=),
+     the in-VM guest and the hub. Only the unlocked daemon could hold the
+     private key.
+  3. *Writers that read their own file.* These all decode plaintext from the
+     file they append to:
+     - =open_append= recovers a torn tail by decompressing every block;
+     - =ahr_events.rs= allocates event indices by rereading the file
+       (=next_event_index_after=) and de-duplicates the same way
+       (=write_event_once=, =write_delivery_event_once=);
+     - =ah-server= rebuilds its reconnect cursor by counting events.
+  4. *A format.* The two envelopes conflict (table above), and both are
+     whole-stream envelopes. Which one is the recording format is an open
+     operator question (Q-826).
+
+  Changed with this issue:
+
+  - =specs/Encrypted-Chat-History-Database.md=:
+    - § Implementation Status;
+    - a new Known Defect 6;
+    - § 1;
+    - § 2.1, where the offline row is split and recordings are *No*;
+    - § 2.2, where =K_ahr= is noted as derived but unused;
+    - § 3.2, which gets a status note naming both envelopes and the AAD the
+      code uses;
+    - § Lockable history key, noting that it is not wired and that the pair
+      exists only while locked.
+  - =specs/Local-Mode.md=, =specs/ah-agent-record.md= and
+    =specs/Sensitive-Store-Key-Custody.md=: their sealing claims are
+    corrected.
+  - =crates/ah-recorder/src/recording_seal.rs=: the module documentation now
+    says the module is a library only.
+
+* What sealing needs (fleet work)
+
+  In order:
+
+  1. The owner's decisions under * Decision needed.
+  2. *Key provisioning* (=ah-local-db=, the daemon):
+     - every history store gets an X25519 recipient pair, whether or not
+       history is locked;
+     - the public key is stored in plaintext beside =daemon.sqlite=;
+     - the private key is wrapped under the history key, and the daemon
+       unwraps it when history is unlocked.
+  3. *Key delivery* to every writer, which holds only the public key:
+     - =ah agent record=: the launcher in =crates/ah-cli/src/agent_launchers.rs=
+       passes it, like =AH_DAEMON_DB_KEY_FD=, or the recorder reads the
+       public-key file;
+     - the daemon's =events.ahr= writers;
+     - the in-VM =PassthroughRecorder= (=crates/ah-cli/src/server/in_vm_local_services.rs=),
+       whose key comes from the host;
+     - imports (=crates/ah-cli/src/session_import.rs=,
+       =session_file_cmd.rs=) and =ah record export=.
+  4. *A per-block sealed format* in =ah-recorder=, modelled on
+     =crates/ah-screen-archive/src/chunk.rs=:
+     - a fresh data key for each block, or for each writer session, wrapped
+       to the recipient (=ah_vault_crypto::wrap=);
+     - the plaintext block header as the AEAD's additional data;
+     - a hash chain over the blocks, so a removed or reordered block is
+       detected.
+
+     The headers stay readable (timing, sizes and PTY byte counts leak; no
+     text does). They gain what recovery now decompresses to learn: the end
+     PTY offset and a checksum of the ciphertext. A writer holding only the
+     public key can then recover a torn tail. File offsets stored elsewhere
+     stay valid, because they are measured on the file as written: the tail
+     hint, =SNAPSHOT_INDEX=, keyframe block offsets and
+     =recording_summaries.folded_offset=.
+  5. *The writers that read their own file* (item 3 above) need plaintext
+     metadata, such as an =event_idx= in the block header, or the private
+     key.
+  6. *Readers*:
+     - =AhrReader=, =keyframes=, =replay_ahr_file= and =llm_traffic= take a
+       key;
+     - the daemon's live readers get the private key from the unlocked
+       daemon. What a live view shows while history is locked must be
+       decided;
+     - CLI readers (=ah agent replay=, the =ah session= file commands,
+       =resume-ahr=) read through the daemon;
+     - =recording/append= uploads carry decoded records, so the format does
+       not change them, but the hub stores what it receives. Its at-rest
+       protection is the hosted-custody question (KC-AREQ3).
+  7. =recording_summaries.head_bytes= / =boundary_bytes= in =daemon.sqlite=
+     copy up to 256 raw bytes of each recording. Today those bytes are
+     compressed transcript (the family of Known Defect 5); under sealing they
+     would be ciphertext.
+  8. *Tests*:
+     - the acceptance test below, with the recipient handed to the writer;
+     - append and torn-tail recovery with only the public key;
+     - a live tail with the key;
+     - with history locked, a reader without the private key fails closed;
+     - a plain =AHRC= file planted for a sealed session is refused.
+
+* Existing (plaintext) recordings
+
+  Nothing is migrated here, because no sealed format exists yet. Readers
+  already pass plain =AHRC= through, so recordings written before sealing
+  keep replaying once it lands. The recommended migration for the fleet:
+
+  - The daemon seals each finalized plain recording in place. That needs
+    only the public key: write the sealed copy to a temporary file, fsync it,
+    rename it over the original.
+  - The session row records that its recording is sealed, and from then on
+    a plain =AHRC= file for that session is refused (the downgrade Q-826
+    raises).
+
+  Rewriting does not remove the plaintext from free disk blocks, file-system
+  snapshots (AgentHarborFS, ZFS, btrfs) or backups already taken. The release
+  note should say so.
+
+* Sandboxed agents (coordination with #71, the shared sensitive-file list)
+
+  Sealed or not, recordings must be hidden from sandboxed agents. In the
+  standard places they are. =SENSITIVE_STATE_DIR_NAMES= in
+  =crates/ah-domain-types/src/agent_harbor_state.rs= names =recordings= in
+  every state root (=~/.local/share/agent-harbor=,
+  =~/.local/state/agent-harbor=, =$AH_HOME=), and =AH_RECORDINGS_DIR= is
+  added explicitly:
+
+  | Platform | Hidden? | How |
+  |-
+  | Linux | Yes | sandbox-core hides each state root whole (an empty tmpfs; =fs_policy.rs=), else each entry (=hide_agent_harbor_state=) |
+  | macOS | Yes, by default | SBPL deny rules for approach 2 and =ah <agent>= (=crates/ah-cli/src/sandbox.rs=). The opt-in approach 1 (=AH_MACOS_SANDBOX_APPROACH=1=) adds none |
+  | Windows | Partly, unverified | =ah sandbox= consults the AgentHarborFS blacklist. =ah agent start= / =ah <agent>= runs the shim with "no filesystem redirection" (=crates/ah-cli/src/agent/start.rs=) |
+
+  Gaps for #71 and the sandbox owners (the Windows ones are inferred from
+  the code, not checked on a Windows host):
+
+  1. The set is resolved from the environment only. It misses the daemon's
+     =--recordings-dir= flag and the REST server's =[server] recordings_dir=.
+     It also misses the =recordings/= beside =AH_DAEMON_DB_PATH= for macOS
+     =ah sandbox= and for Windows.
+  2. Linux: an explicit path (=AH_RECORDINGS_DIR=) that does not exist at
+     launch is not covered, and neither is a recording created there later.
+  3. Not in the set at all:
+     - in-VM recordings in =/var/lib/ah/recordings= and their
+       =$TMPDIR/ah-recordings= fallback;
+     - arbitrary =ah agent record --out-file= / =AH_RECORD_OUT_FILE= paths;
+     - the =resume-ahr= download (=session-<id>.ahr= in a =tempfile=
+       directory).
+  4. Windows =ah agent start=: Sensitive-Data-Sources.md marks the hiding
+     ✓ on Windows, but this path seems to apply no file-system hiding. It
+     needs checking on a Windows host.
+  5. #71's own subject: =history.sqlite= (and its companions) and the SDS3
+     plaintext backups =*.pre-sds3.bak= (=crates/ah-local-db/src/history/migration.rs=)
+     are not named.
+
+  The set names directories, not a =*.ahr= pattern, so a recording outside a
+  named directory is never covered.
+
+  Related, and not changed here: the writer applies no file mode of its own
+  (=File::create= with the process umask, typically =0644=). On a host where
+  a parent directory allows traversal, other local users can read
+  recordings.
+
+* Confirmation
+
+  The acceptance test. A test that demonstrates a security weakness stays
+  in its issue as a patch. Applies to =f358c1fb7f=; extract it with:
+
+  #+begin_src sh
+  sed -n '/^  #+begin_src diff$/,/^  #+end_src$/p' <this file> | sed '1d;$d;s/^  //' | git apply
+  timeout 1800 cargo test -p ah-recorder --test ahr_sealed_at_rest
+  #+end_src
+
+  #+begin_src diff
+  diff --git a/crates/ah-recorder/tests/ahr_sealed_at_rest.rs b/crates/ah-recorder/tests/ahr_sealed_at_rest.rs
+  new file mode 100644
+  index 0000000000..6c619b817c
+  --- /dev/null
+  +++ b/crates/ah-recorder/tests/ahr_sealed_at_rest.rs
+  @@ -0,0 +1,117 @@
+  +// Copyright 2026 Schelling Point Labs Inc
+  +// SPDX-License-Identifier: AGPL-3.0-only
+  +
+  +//! Acceptance test: an `.ahr` recording is sealed at rest.
+  +//!
+  +//! `specs/Encrypted-Chat-History-Database.md` § 2.1 (offline disk / backup
+  +//! compromise) and § 3.2 require that a recording read off the disk reveals
+  +//! none of the agent transcript or tool output it holds to a reader without
+  +//! the history key. This test writes a recording through the production
+  +//! writer and reads it the way such a reader would: the raw bytes, then the
+  +//! public `AHRC` decoder, which needs no key because Brotli is compression,
+  +//! not protection. The control shows that the transcript is in the recording:
+  +//! the key holder reads it back through `recording_seal::open_recording`.
+  +//!
+  +//! Red while the writer writes plain `AHRC` blocks
+  +//! (`issues/2026-12-10-the-chat-history-threat-model-says-ahr-recordings-are-sealed-at-rest-but-nothing-seals-them.org`).
+  +//! Once the writer seals, hand it the recipient's public key where `FLEET`
+  +//! marks the call.
+  +
+  +use ah_recorder::ahr_events::AhrEvent;
+  +use ah_recorder::format::{EVENT_TAG_TOOL_EXECUTION, RecAgentEvent, RecData, Record};
+  +use ah_recorder::reader::AhrReader;
+  +use ah_recorder::recording_seal::open_recording;
+  +use ah_recorder::writer::{AhrWriter, WriterConfig};
+  +use ah_vault_crypto::wrap::{RecipientKeypair, RecipientPublicKey};
+  +use std::path::Path;
+  +
+  +/// What the agent printed to its terminal (a PTY `Data` record).
+  +const PTY_SECRET: &[u8] = b"export DEPLOY_TOKEN=grey-heron-7f3c9a-pty";
+  +/// What a tool returned (an agent event's payload).
+  +const TOOL_SECRET: &[u8] = b"grey-heron-7f3c9a-tool-output";
+  +
+  +/// Write a recording holding both secrets through the production writer.
+  +fn write_recording(path: &Path, _recipient: &RecipientPublicKey) {
+  +    // FLEET: hand `_recipient` to the writer here once it takes one.
+  +    let mut writer = AhrWriter::create(path, WriterConfig::default()).expect("create the recording");
+  +    writer
+  +        .append_record(Record::Data(RecData::new(1, 0, PTY_SECRET.to_vec())))
+  +        .expect("append the PTY output");
+  +    let payload = format!(
+  +        r#"{{"tool_result":{{"output":"{}"}}}}"#,
+  +        std::str::from_utf8(TOOL_SECRET).expect("ASCII secret")
+  +    );
+  +    writer
+  +        .append_record(Record::AgentEvent(RecAgentEvent::new(
+  +            2,
+  +            0,
+  +            EVENT_TAG_TOOL_EXECUTION,
+  +            payload.into_bytes(),
+  +        )))
+  +        .expect("append the tool result");
+  +    writer.finalize().expect("finalize the recording");
+  +}
+  +
+  +/// Every byte the events carry: PTY data and agent-event payloads.
+  +fn transcript_of(events: &[AhrEvent]) -> Vec<u8> {
+  +    let mut out = Vec::new();
+  +    for event in events {
+  +        match event {
+  +            AhrEvent::Data { data, .. } => out.extend_from_slice(data),
+  +            AhrEvent::AgentEvent { payload, .. } => out.extend_from_slice(payload),
+  +            _ => {}
+  +        }
+  +    }
+  +    out
+  +}
+  +
+  +/// What anyone who can read the file recovers with the public decoder alone.
+  +/// A sealed recording does not decode without the key, so it yields nothing.
+  +fn keyless_transcript(path: &Path) -> Vec<u8> {
+  +    AhrReader::new(path)
+  +        .and_then(|mut reader| reader.read_all_events())
+  +        .map(|events| transcript_of(&events))
+  +        .unwrap_or_default()
+  +}
+  +
+  +fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+  +    haystack.windows(needle.len()).any(|window| window == needle)
+  +}
+  +
+  +#[test]
+  +fn a_recording_reveals_no_transcript_without_the_key() {
+  +    let dir = tempfile::tempdir().expect("temp dir");
+  +    let path = dir.path().join("recording.ahr");
+  +    let recipient = RecipientKeypair::generate();
+  +    write_recording(&path, &recipient.public());
+  +
+  +    // Control: the transcript is in the recording, and the key holder reads it
+  +    // back, so the checks below cannot pass on an empty or unreadable file.
+  +    let mut held = open_recording(&path, Some(&recipient)).expect("the key holder opens it");
+  +    let held = transcript_of(&held.read_all_events().expect("the key holder decodes it"));
+  +    assert!(
+  +        contains(&held, PTY_SECRET) && contains(&held, TOOL_SECRET),
+  +        "control: the key holder must read both secrets back"
+  +    );
+  +
+  +    // Without the key: neither the raw bytes nor the public decoder may yield
+  +    // either secret. Every leak is collected so a failure names all of them.
+  +    let bytes = std::fs::read(&path).expect("read the recording");
+  +    let decoded = keyless_transcript(&path);
+  +    let mut leaks = Vec::new();
+  +    for (name, secret) in [("PTY output", PTY_SECRET), ("tool output", TOOL_SECRET)] {
+  +        if contains(&bytes, secret) {
+  +            leaks.push(format!("the raw bytes contain the {name}"));
+  +        }
+  +        if contains(&decoded, secret) {
+  +            leaks.push(format!("the public AHRC decoder recovers the {name}"));
+  +        }
+  +    }
+  +    assert!(
+  +        leaks.is_empty(),
+  +        "an .ahr recording is readable without the key ({} bytes, magic {:?}): {}",
+  +        bytes.len(),
+  +        String::from_utf8_lossy(&bytes[..4.min(bytes.len())]),
+  +        leaks.join("; ")
+  +    );
+  +}
+  #+end_src
+
+  Results on this host (Linux, rustc 1.97.0):
+
+  - At =f358c1fb7f= (plain =AHRC=): *red*, as quoted under * Evidence.
+  - Positive control, never committed: after finalize, =write_recording=
+    seals the file with =recording_seal::seal_recording= to the same
+    recipient, simulating a sealing writer. Result: *green*
+    (=1 passed; 0 failed=). The test therefore separates a sealed recording
+    from a plain one in both directions.
+  - At the head of the branch that recorded this issue: *red*, the same
+    failure, because this change does not seal.
+
+  Once a writer seals, this test passes with the recipient handed to it.
+  Writing unsealed again (the falsifying mutation) turns it red.
+
+* Decision needed
+
+  1. *Which envelope is the recording format* (Q-826)? Recommended: SDS4's
+     recipient seal in a per-block form. The symmetric variant gets another
+     magic or is removed, and § 3.2 is rewritten to the result.
+  2. *Sealed always, or only while history is locked?* Today the SDS4 key
+     pair exists only while history is locked. Recommended: always, with a
+     pair provisioned for every history store; otherwise § 2.1 stays *No*
+     for every history that is not locked.
+  3. *Downgrade.* Should a session whose row records a sealed recording
+     refuse a plain =AHRC= file (Q-826 option (a))? Recommended: yes.
+  4. *Live views while locked.* With the private key only in the unlocked
+     daemon, should the WebUI terminal, the SSE tail and the summaries fold
+     of a live session stop, or show only header metadata, while history is
+     locked?
+  5. *Until sealing lands*, should the writer create recordings owner-only
+     (=0600=, directories =0700=), as =ipc.rs= does for its sockets?
+     Containers or VMs that read a recording under another uid would need
+     checking first.
+  6. *Windows =ah agent start=*: are recordings hidden there? If not, the ✓
+     for Windows in Sensitive-Data-Sources.md § Session availability is
+     wrong.
+
+* Related
+
+  - =milestones/2026-10-16-Sensitive-Data-Sources.milestones.org= (SDS4):
+    "Wire the recipient into the live recorder (the PTY writer) so new
+    =.ahr= recordings are sealed on write while history is locked" is still
+    open.
+  - =milestones/2026-11-25-Spec-Review-Campaign.data/questions/Q-826.md=
+    (which =AHRE= envelope; the =AHRC= downgrade).
+  - =issues/2026-11-30-the-chat-history-threat-model-says-the-aad-defends-session-kind-tampering-but-the-aad-does-not-bind-session-kind.org=
+    (same threat model, another claim the code did not meet).
+  - =specs/Encrypted-Chat-History-Database.md= § Known Defects 5 (plaintext
+    copies in =daemon.sqlite=).

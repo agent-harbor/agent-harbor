@@ -95,10 +95,10 @@ All runtime activity within the local daemon flows through a unified in-memory e
 
 ### 3.4 Recording Engine (`ah-recorder`)
 
-Every local session is recorded with byte-perfect fidelity and encrypted at rest:
+Every local session is recorded with byte-perfect fidelity. ☐ Recordings are not yet encrypted at rest ([Encrypted-Chat-History-Database.md § Known Defects](Encrypted-Chat-History-Database.md#known-defects) 6):
 
 - **Session Event Log**: Stored at `<recordings_dir>/<session_id>/events.ahr`.
-- **Raw PTY Stream**: Stored at `<recordings_dir>/<session_id>/recording.ahr` (compressed via Brotli into `AHRC` blocks and sealed at rest in an `AHRE` v1 AEAD envelope under `K_ahr_dek`, with transparent read passthrough for legacy `AHRC` files).
+- **Raw PTY Stream**: Stored at `<recordings_dir>/<session_id>/recording.ahr` (compressed via Brotli into `AHRC` blocks; the `AHRE` envelope meant to seal it at rest is not wired, and readers pass a plain `AHRC` file through).
 - **Index Synchronization & Unified Search**: The daemon updates `recordings_index` in SQLite upon frame ingestion and indexes normalized prompts, turns, and command summaries into `EncryptedChatHistoryStore` (`session_kind = 'coding'`), enabling fast session hydration and unified keyword search across coding and chat sessions.
 
 See [`ah-agent-record.md`](ah-agent-record.md) and [`Encrypted-Chat-History-Database.md`](Encrypted-Chat-History-Database.md) for recording and encryption details.

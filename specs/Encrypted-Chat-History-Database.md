@@ -11,7 +11,7 @@
 | Per-row zstd + AEAD payloads, HKDF key hierarchy                         | ✓      | `crates/ah-local-db/src/chat_history.rs`                                                                                                                                                                                                                                                                                             |
 | Blind word/trigram index, BM25 ranking, encrypted FTS snapshot           | ☐      | To be removed (SDS-AREQ13, SDS30): search is served by FTS5 inside the encrypted databases ([Dropping the blind indices](#-dropping-the-blind-indices-sds30))                                                                                                                                                                        |
 | Master key in the OS Keychain                                            | ✓      | OS store first, no fallback key (SDS1); bounded keystore waits ([Keystore prompts](#keystore-prompts-and-updates))                                                                                                                                                                                                                   |
-| `.ahr` `AHRE` envelope                                                   | ⚠     | Library functions only; the recorder does not call them yet                                                                                                                                                                                                                                                                          |
+| `.ahr` `AHRE` envelope                                                   | ⚠     | Library functions only, in two incompatible variants; no writer calls either, so every recording is written unsealed ([Known Defects](#known-defects) 6)                                                                                                                                                                             |
 | Backfill sweep outcomes and stale-session report (§6.5)                  | ✓      | `chat_history_cmd.rs`, `chat_history_staleness.rs`, `chat-history/backfill.ts`, `gemini/login-check.ts` (HBR2)                                                                                                                                                                                                                       |
 | Paced, resumable reads; fallback reported `partial` (§6.6)               | ✓      | `page-fetch.ts`, `chat-history/backfill.ts`, `chat_history_cmd.rs`, store sweep state in `chat_history.rs` (HBR3)                                                                                                                                                                                                                    |
 | History export/import between devices (`AHH1` bundle)                    | ✓      | `chat_history/bundle.rs`, `chat_history_bundle_cmd.rs`; sealed to the vault identity keys ([Moving history between devices](#-moving-history-between-devices-ah-chat-history-export--import), HBR4)                                                                                                                                  |
@@ -24,10 +24,12 @@
 
 ## Known Defects
 
-Found on 2026-10-16. Items 1–4 were fixed by milestone SDS1 in
+Items 1–5 were found on 2026-10-16, item 6 on 2026-12-10. Items 1–4 were
+fixed by milestone SDS1 in
 [milestones/2026-10-16-Sensitive-Data-Sources.milestones.org](../milestones/2026-10-16-Sensitive-Data-Sources.milestones.org);
 item 5 is addressed by encrypting `daemon.sqlite` (SDS3,
-[Planned Changes](#planned-changes)).
+[Planned Changes](#planned-changes)). Item 6 needs the daemon and the CLI as
+well as the recorder; its issue lists the work.
 
 1. ✓ Fixed (SDS1). **The key file is consulted before the Keychain.**
    `load_or_provision_keychain_master_key` returns the contents of
@@ -50,6 +52,18 @@ item 5 is addressed by encrypting `daemon.sqlite` (SDS3,
    `recording_summaries`
    ([Session-Activity-States.md § Recording summaries are kept as recordings are written](Session-Activity-States.md#recording-summaries-are-kept-as-recordings-are-written);
    operator decision, 2026-11-11).
+6. ☐ Open. **`.ahr` recordings are not sealed at rest.** Every writer of a
+   recording (`ah agent record`, the daemon's `events.ahr` writers, imports)
+   writes a plain `AHRC` block stream. Brotli is compression, not protection:
+   anyone who can read the file decodes its transcript and tool output with
+   the public reader, no key needed. Neither `AHRE` library of §3.2 has a
+   production caller, and no production code provisions a key a writer could
+   seal to. Until a writer seals, §2.1 lists recordings as not defended. A
+   recording is protected only by file-system permissions (the writer applies
+   none of its own: it creates files with the process umask) and, against
+   sandboxed agents, by the sandbox's hiding of `recordings/`
+   ([Sensitive-Data-Sources.md](Sensitive-Data-Sources.md#current-state)).
+   See [the issue](../issues/2026-12-10-the-chat-history-threat-model-says-ahr-recordings-are-sealed-at-rest-but-nothing-seals-them.org).
 
 ---
 
@@ -176,7 +190,7 @@ Agent Harbor unifies **coding sessions** (`.ahr` terminal/event recordings and s
 
 1. **Coding Sessions (`session_kind = "coding"`):**
    - Supervised Agent Harbor coding tasks and `.ahr` session recordings (`events.ahr` / `recording.ahr`).
-   - `.ahr` files are already Brotli-compressed block streams (`AHRC` magic) and are additionally **sealed at rest in an `AHRE` v1 key-committing AEAD envelope** under a domain-separated subkey (`K_ahr` → per-session `K_ahr_dek`), with transparent read-path passthrough for legacy unencrypted `AHRC` files.
+   - `.ahr` files are Brotli-compressed block streams (`AHRC` magic). ☐ They are **not sealed at rest**: the `AHRE` envelope of §3.2 exists only as library code and no writer calls it, so anyone who can read a recording can read the transcript and tool output it holds ([Known Defects](#known-defects) 6). Readers already pass a plain `AHRC` file through, so recordings written today stay readable once sealing lands.
    - Normalized prompts, assistant turns, and command/event summaries extracted from coding sessions are indexed into the exact same encrypted `chat_sessions` + `chat_blind_index` tables with `session_kind = "coding"`.
    - ✓ Every recorded session of a server, live or imported from a native store ([`Fleet-Session-Archive.md`](./Fleet-Session-Archive.md) §4, FSA5), has one coding-session entry here: its whole `events.ahr`, tool calls and bounded tool output included, rebuilt when its upload is finalized, extended when a live session's recording is appended, and brought up to date before a search. FSA5 gave `chat_sessions` and `chat_blind_index` a tenant column (`org_id`) and `chat_sessions` the recording sequence an entry covers (`index_source_seq`), and created the three tables the index uses by migration `20261028000100_chat_history_session_index` in both database dialects; each session is indexed under its tenant and searched only by it (`GET /api/v1/search/sessions`). The session index's entries, ranking and bounds are specified there.
 2. **Human-facing interactive chat surfaces (`session_kind = "chat"`, `origin_kind = "human"`):**
@@ -188,7 +202,7 @@ Agent Harbor unifies **coding sessions** (`.ahr` terminal/event recordings and s
 3. **Agent-initiated consultations (`session_kind = "chat"`, `origin_kind = "agent_ask"`):**
    - Sub-queries executed via `ah ask` _inside_ an active Agent Harbor session (`IN_AGENT_SHELL=1`)
 
-Unlike ephemeral temp-file logs, users expect both their coding and chat history to be **persistently stored, fast to search (sub-50ms interactive typeahead across `All`, `Coding`, or `Chat`), compact on disk, and encrypted at rest** so that an attacker or rogue process reading `~/.local/share/agent-harbor/` (or SQLite WAL/SHM files) cannot harvest raw conversation transcripts, `.ahr` recordings, or search terms without access to the user's unlocked OS Keychain (or, on Linux only, a `0600` key file when configured or when no Secret Service exists).
+Unlike ephemeral temp-file logs, users expect both their coding and chat history to be **persistently stored, fast to search (sub-50ms interactive typeahead across `All`, `Coding`, or `Chat`), compact on disk, and encrypted at rest** so that an attacker or rogue process reading `~/.local/share/agent-harbor/` (or SQLite WAL/SHM files) cannot harvest raw conversation transcripts or search terms without access to the user's unlocked OS Keychain (or, on Linux only, a `0600` key file when configured or when no Secret Service exists). ☐ `.ahr` recordings are not covered yet: they are written unsealed ([Known Defects](#known-defects) 6).
 
 At the same time, Agent Harbor strictly separates **coding sessions**, **human-typed chat conversations**, and **agent-performed `ah ask` consultations**:
 
@@ -205,7 +219,8 @@ At the same time, Agent Harbor strictly separates **coding sessions**, **human-t
 
 | Threat / Adversary                                                                                                                                                                              | Defended?     | Mechanism                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Offline disk / backup compromise** (stolen laptop disk, Time Machine backup, cloud backup of `~/.local/share/agent-harbor/*.db` or `recordings/*.ahr`, leftover SQLite `-wal` / `-shm` pages) | **Yes**       | Every conversation title, snippet, turn payload, and FTS segment snapshot is `zstd`-compressed and sealed with key-committing AEAD (`AES-256-GCM` or `XChaCha20-Poly1305`), and `.ahr` Brotli archives are sealed in an `AHRE` v1 AEAD envelope using keys derived from a 256-bit Master Key.                                                                                                                                                                                |
+| **Offline disk / backup compromise of the history store** (stolen laptop disk, Time Machine backup, cloud backups of `~/.local/share/agent-harbor/*.db`, leftover SQLite `-wal` / `-shm` pages) | **Yes**       | Every conversation title, snippet, turn payload, and FTS segment snapshot is `zstd`-compressed and sealed with key-committing AEAD (`AES-256-GCM` or `XChaCha20-Poly1305`) using keys derived from a 256-bit Master Key.                                                                                                                                                                                                                                                     |
+| **Offline disk / backup compromise of recordings** (the same stolen disk or backup holding `recordings/<session_id>/*.ahr`)                                                                     | **No**        | ☐ Recordings are written unsealed: a plain Brotli `AHRC` block stream that the public reader decodes with no key ([Known Defects](#known-defects) 6). The `AHRE` envelope of §3.2 is designed, not wired; until it is, only encryption outside Agent Harbor (full-disk, encrypted backups) protects a copied recording.                                                                                                                                                      |
 | **Plaintext leakage via SQLite FTS5 tables** (standard SQLite `USING fts5(...)` writes unencrypted inverted token lists to disk)                                                                | **Yes**       | Unencrypted SQLite `fts5` tables are **prohibited** for chat and coding payloads. On-disk token filtering uses an **HMAC-SHA-256 blind index** keyed with an HKDF subkey (`K_idx`), and full BM25/phrase ranking uses encrypted segment snapshots decrypted only in daemon RAM.                                                                                                                                                                                              |
 | **Cross-row ciphertext swapping / tampering** (attacker swaps encrypted blobs between session rows or modifies `origin` / `session_kind` metadata in SQLite)                                    | **Yes**       | Every AEAD seal binds canonical metadata (`session_id`, `origin`, `session_kind`, `provider`, `schema_version`) into the AEAD Additional Authenticated Data (AAD, §3.1) and derives a per-session DEK via HKDF salted with `session_id`.                                                                                                                                                                                                                                     |
 | **Multi-key / invisible salamander attacks**                                                                                                                                                    | **Yes**       | Reuses `ah_vault_crypto::aead::{seal, open}`, which prepends a 32-byte HKDF key-commitment tag (`INFO_COMMIT = "AH/vault/commit/v1"`) verified in constant time before AEAD decryption.                                                                                                                                                                                                                                                                                      |
@@ -564,6 +579,7 @@ approved identity
    - **`.ahr` Recording Archive Root Subkey (`K_ahr`) & Per-Session `.ahr` DEK (`K_ahr_dek`):**
      `K_ahr = HKDF-SHA256(salt = db_salt, ikm = M_chat, info = "AH/chat-history/ahr-archive/v1")`
      `K_ahr_dek = HKDF-SHA256(salt = session_id_bytes, ikm = K_ahr, info = "AH/chat-history/ahr-dek/v1")`
+     ☐ Derived (`ChatHistoryKeys` in `crates/ah-local-db/src/chat_history.rs`) but unused: no recording is sealed under it (§3.2). A recorder may not hold it either, because [Sensitive-Store-Key-Custody.md KC-AREQ2](Sensitive-Store-Key-Custody.md#kc-areq2-writing-never-needs-the-read-key) gives every writer only a public key; SDS4 therefore plans to seal recordings to a recipient key ([Lockable history key](#lockable-history-key)).
 
 ---
 
@@ -606,6 +622,15 @@ On `decrypt_and_decompress_payload`:
 2. The inner `AHZ1` magic and `uncompressed_len: u32` are validated against `MAX_UNCOMPRESSED_PAYLOAD_BYTES` (default `64 MiB`), and `zstd::bulk::decompress` is bounded to that exact capacity so a malformed frame can never allocate unbounded memory.
 
 ### 3.2 `.ahr` Recording Archive Encryption at Rest (`AHRE` v1 Envelope)
+
+☐ Not implemented ([Known Defects](#known-defects) 6, checked 2026-12-10): no writer seals a recording, and no production code provisions a key to seal to. Two `AHRE` v1 envelopes exist as library code under the same magic and version byte, and neither can read the other's files:
+
+- The symmetric envelope this section describes: `encrypt_ahr_archive` and `decrypt_ahr_archive_or_passthrough` in `crates/ah-local-db/src/chat_history.rs`. Its header is 16 bytes (magic, version, cipher tag, two reserved bytes, the plaintext length), not the 5 bytes drawn below, and its AAD is `AH/chat-history/ahr-archive/v1|{session_id}|1`, not the AAD given below. Only its tests call it.
+- SDS4's recipient seal: `seal_recording`, `unseal_recording` and `open_recording` in `crates/ah-recorder/src/recording_seal.rs`. A 5-byte header is followed by a sealed box to the history database's X25519 public key, under the AAD `AH/chat-history/ahr-recipient/v1` ([Lockable history key](#lockable-history-key)). Only `ah_recorder::coding_transcript` reads through it; every other reader opens a recording as `AHRC`.
+
+Both seal a complete stream in one AEAD call. A recording, however, is appended block by block (`events.ahr` by more than one writer) and read by the daemon while it is written. Neither envelope can therefore be called from the writer as it stands. Which envelope is the recording format, and how a reader refuses a plain `AHRC` file planted in place of a sealed one, are open questions for the owner.
+
+The design follows.
 
 Agent Harbor session recordings (`events.ahr`, `recording.ahr`, `<session_id>.ahr`; see [`ah-agent-record.md`](./ah-agent-record.md)) are already compressed on the fly using Brotli into `AHRC` (`0x43524841`) blocks. To protect `.ahr` archives at rest without re-compressing them:
 
@@ -4256,6 +4281,11 @@ continue while history is locked.
 - `.ahr` recordings are sealed the same way, wiring the `AHRE` envelope into
   the recorder with a recipient key instead of a symmetric one, so the recorder
   never holds a key that could decrypt past recordings.
+  ☐ Not wired ([Known Defects](#known-defects) 6). As planned, the key pair
+  exists only while history is locked (`lock_history_key` mints it), so a
+  history that is not locked would still record unsealed. The recorder also
+  appends blocks that the daemon reads while the session runs, which a seal
+  over the whole stream cannot serve.
 
 ### Residual leakage, accepted
 
