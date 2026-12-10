@@ -15,27 +15,58 @@
 import { Show, type JSX } from 'solid-js';
 
 import { WorkspaceSwitcher } from './WorkspaceSwitcher';
+import type { Workspace } from '@agent-harbor/rest-client';
+
 import {
+  DEFAULT_WORKSPACE,
   resolveWorkspaces,
   type WorkspaceSwitcherServices,
 } from '../../viewmodel/workspace-switcher-services';
+
+/** A page that belongs to one workspace: its id, and its name as the page knows it. */
+export interface PageWorkspace {
+  id: string;
+  name?: string | undefined;
+}
 
 export interface PageWorkspaceSwitcherProps {
   services?: WorkspaceSwitcherServices | undefined;
   /** The workspace's name as the page knows it (the task's workspace). */
   fallbackName?: string | undefined;
+  /**
+   * The page's own workspace (`/workspaces/:id/…`): the crumb names it and
+   * shows its counters, though it need not be the selected one; the
+   * selection stays as it was (WSIX-AREQ8). Absent: the selected workspace.
+   */
+  pageWorkspace?: PageWorkspace | undefined;
   /** Draws the chevron that leads to the next crumb. */
   separator?: boolean;
 }
 
 export function PageWorkspaceSwitcher(props: PageWorkspaceSwitcherProps): JSX.Element {
   const resolved = () => resolveWorkspaces(props.services, props.fallbackName);
+  // The page's workspace as the list knows it, else by its id and name (one
+  // the operator cannot list or read is still named, WSI-47).
+  const shown = (): Workspace | undefined => {
+    const page = props.pageWorkspace;
+    if (!page) return undefined;
+    return (
+      resolved().workspaces.find(w => w.id === page.id) ?? {
+        ...DEFAULT_WORKSPACE,
+        id: page.id,
+        name: page.name || page.id,
+        slug: page.id,
+        isDefault: false,
+      }
+    );
+  };
   return (
     <>
       <WorkspaceSwitcher
         compact
         workspaces={resolved().workspaces}
         currentWorkspace={resolved().current}
+        shownWorkspace={shown()}
         {...(props.services?.onSwitch ? { onSwitch: props.services.onSwitch } : {})}
         {...(props.services?.templatePicker
           ? { templatePicker: props.services.templatePicker }
@@ -62,6 +93,8 @@ export function PageWorkspaceSwitcher(props: PageWorkspaceSwitcherProps): JSX.El
 
 export interface PageTitleCrumbsProps {
   services?: WorkspaceSwitcherServices | undefined;
+  /** The page's own workspace, named in the first crumb (see {@link PageWorkspaceSwitcherProps}). */
+  pageWorkspace?: PageWorkspace | undefined;
   /** The page's title, the crumb after the workspace (`h1`). */
   title: JSX.Element;
   /** What follows the title (metadata, a link), truncated with it. */
@@ -77,7 +110,11 @@ export function PageTitleCrumbs(props: PageTitleCrumbsProps): JSX.Element {
   return (
     <div class="flex min-w-0 items-center gap-2">
       <div class="flex flex-none items-center gap-1">
-        <PageWorkspaceSwitcher services={props.services} separator />
+        <PageWorkspaceSwitcher
+          services={props.services}
+          pageWorkspace={props.pageWorkspace}
+          separator
+        />
       </div>
       <h1 class="min-w-0 truncate text-sm font-semibold text-heading">{props.title}</h1>
       {props.children}

@@ -22,7 +22,7 @@ import {
 } from '@agent-harbor/webui-shared/components/task-details/TaskDetailsShell';
 
 import { HamburgerMenu } from '../layout/HamburgerMenu';
-import { PageTitleCrumbs } from '../layout/PageWorkspaceSwitcher';
+import { PageTitleCrumbs, type PageWorkspace } from '../layout/PageWorkspaceSwitcher';
 import { StatusBarInbox } from '../common/InboxNavigation';
 import { WorkspaceSidebar } from '../sidebar/WorkspaceSidebar';
 import type { BrowseShellVM } from './browse-shell-vm';
@@ -39,6 +39,11 @@ export interface BrowsePageFrameProps {
   center: JSX.Element;
   /** The right sidebar. */
   contents: JSX.Element;
+  /**
+   * The workspace the page belongs to (`/workspaces/:id/…`): the first crumb
+   * names it, not the selected one (WSIX-AREQ8).
+   */
+  workspace?: PageWorkspace;
 }
 
 export function BrowsePageFrame(props: BrowsePageFrameProps): JSX.Element {
@@ -64,7 +69,13 @@ export function BrowsePageFrame(props: BrowsePageFrameProps): JSX.Element {
             </Show>
           </>
         }
-        crumbs={<PageTitleCrumbs services={shell.workspaceSwitcher} title={props.title} />}
+        crumbs={
+          <PageTitleCrumbs
+            services={shell.workspaceSwitcher}
+            pageWorkspace={props.workspace}
+            title={props.title}
+          />
+        }
         actions={
           // The task page's search box (specs/Hub-Synced-Session-Search.md,
           // HSS4): the hub's sessions and the tree's conversations.

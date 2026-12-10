@@ -505,6 +505,14 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
       title={TAB_TITLES[vm.tab()]}
       testId="workspace-index"
       rightToggleLabel="Toggle the contents sidebar"
+      workspace={{
+        get id() {
+          return vm.workspaceId();
+        },
+        get name() {
+          return vm.workspaceName();
+        },
+      }}
       center={listing}
       contents={
         <section

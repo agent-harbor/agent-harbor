@@ -422,7 +422,7 @@ function selectedRow(): string {
 }
 
 describe("the crumb names the page's workspace (WSIX-AREQ8)", () => {
-  it.fails('a_workspace_index_page_names_its_own_workspace_in_the_crumb', async () => {
+  it('a_workspace_index_page_names_its_own_workspace_in_the_crumb', async () => {
     // Opened in a fresh tab (or by a pasted URL): nothing switched before.
     const { switched } = renderWithSwitcher(() => PAGE.id);
     await waitFor(() => expect(rows().length).toBeGreaterThan(0));
@@ -440,7 +440,7 @@ describe("the crumb names the page's workspace (WSIX-AREQ8)", () => {
     expect(switched).toEqual([]);
   });
 
-  it.fails("names each page's workspace in turn, Back included, and never switches", async () => {
+  it("names each page's workspace in turn, Back included, and never switches", async () => {
     const [id, setId] = createSignal(PAGE.id);
     const { switched } = renderWithSwitcher(id);
     expect((await crumb()).name).toBe(PAGE.name);
@@ -457,22 +457,19 @@ describe("the crumb names the page's workspace (WSIX-AREQ8)", () => {
     expect(switched).toEqual([]);
   });
 
-  it.fails(
-    'names a workspace whose index answers 404, shows the unavailable state, keeps the selection',
-    async () => {
-      const api = standInWorkspaceIndexApi();
-      const { switched } = renderWithSwitcher(() => PAGE.id, {
-        ...api,
-        listIssues: async () => {
-          throw Object.assign(new Error('workspace not found'), { status: 404 });
-        },
-      });
-      expect(await screen.findByTestId('workspace-index-unavailable')).toBeTruthy();
-      expect((await crumb()).name).toBe(PAGE.name);
-      expect(selectedRow()).toContain(SELECTED.name);
-      expect(switched).toEqual([]);
-    },
-  );
+  it('names a workspace whose index answers 404, shows the unavailable state, keeps the selection', async () => {
+    const api = standInWorkspaceIndexApi();
+    const { switched } = renderWithSwitcher(() => PAGE.id, {
+      ...api,
+      listIssues: async () => {
+        throw Object.assign(new Error('workspace not found'), { status: 404 });
+      },
+    });
+    expect(await screen.findByTestId('workspace-index-unavailable')).toBeTruthy();
+    expect((await crumb()).name).toBe(PAGE.name);
+    expect(selectedRow()).toContain(SELECTED.name);
+    expect(switched).toEqual([]);
+  });
 
   it("the selected workspace's own page names it (control)", async () => {
     const { switched } = renderWithSwitcher(() => SELECTED.id, {
