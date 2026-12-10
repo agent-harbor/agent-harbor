@@ -266,13 +266,15 @@
     - test_name: a_truncated_issue_list_shows_the_index_limit
       file: webui/app/src/pages/workspace-index/__tests__/workspace-index-page.test.tsx
       description: Services whose issue list answer has =truncated: true=; the page shows the first-5,000 count and the notice. Control: an untruncated answer shows =N of M= and no notice.
-      status: passing 2026-12-10 on b479d9d1e (with its control, =an_untruncated_issue_list_shows_n_of_m_and_no_index_limit_notice=); failing on agents 0bd84ae1f with "expected '45 of 60 issues' to match /^\d+ of the first 5,000 indexed issues$/", committed as =it.fails= in aa2fcbc4c.
+      status: passing 2026-12-10 on bff8624ac (first on b479d9d1e; with its control and an AREQ-tab case, =an_untruncated_issue_list_shows_n_of_m_and_no_index_limit_notice=); failing on agents 0bd84ae1f with "expected '45 of 60 issues' to match /^\d+ of the first 5,000 indexed issues$/", committed as =it.fails= in aa2fcbc4c.
 
 *** Implementation Details
     - =WorkspaceIndexPageView= reads the list answer's =truncated= for the open tab: the count reads =N of the first 5,000 indexed issues= (or AREQs), and a one-line note (=workspace-index-truncated=, =role="note"=) under the toolbar's rule says the index holds the first 5,000 issue (or spec) files and the workspace's other files are not indexed, so no filter can find them. =INDEX_LIMIT= (5,000) is the daemon index's limit from Agentic-Issue-Tracking.md § The Daemon's In-Memory Index; the list answer carries only the flag.
+    - The limit counts files, and one spec file holds many AREQs: a truncated AREQ list reads =N AREQs in the first 5,000 spec files=. Below 1024 px the truncated count shows only =N of 5,000= (or =N in 5,000 spec files=); the rest is read by a screen reader and said by the note, so the sort control keeps its room.
 
 *** Key Source Files
-    - webui/app/src/pages/workspace-index/WorkspaceIndexPageView.tsx - the count (=shown() of total()=) and the notices.
+    - webui/app/src/pages/workspace-index/WorkspaceIndexPageView.tsx - the count (=shown() of total()=, the truncated forms), the note under the toolbar, =INDEX_LIMIT=.
+    - webui/app/src/pages/workspace-index/__tests__/workspace-index-page.test.tsx - the milestone's test, its control and the AREQ-tab case.
 
 *** Outstanding Tasks
     - [X] Write the test above first; it fails on today's page.
@@ -292,21 +294,26 @@
     - test_name: the_task_page_opens_with_the_right_sidebar_collapsed_at_900
       file: webui/app/src/components/task-details/__tests__/TaskDetailsShell.test.tsx
       description: The shell at 900 px with no saved widths starts with the right sidebar collapsed and the centre at least 360 px; opening it gives a right sidebar of at least 220 px and a centre of at least 360 px. Control: at 1280 px both are open and the centre and right sidebar are equal within 1 px.
-      status: passing 2026-12-10 on 8b3bc3938 (with its 1280 px control, the overlay case at 860 px and a shell without the task page's rule at 900 px); failing on agents (merged at 1839542c2) with "expected true to be false" (the right sidebar opens at 900 px), committed as =it.fails= in 1c426fe08.
+      status: passing 2026-12-10 on b3d22652e (first on 8b3bc3938; with its 1280 px control, widening back showing the sidebar, two left-drag regressions, the overlay case at 860 px and a shell without the task page's rule at 900 px); failing on agents (merged at 1839542c2) with "expected true to be false" (the right sidebar opens at 900 px), committed as =it.fails= in 1c426fe08.
 
 *** Implementation Details
     - =ResizableShell= (=TaskDetailsShell.tsx=) takes =rightYieldsToCentre=, which =TaskDetailsPageView= sets: the rule is the task page's (task-details.md § 3.1), while the same shell frames the home page, the browse pages and the app shell, which keep WUI-SH-12's narrowing.
     - At its first measurement, with no dragged width and both sidebars side by side (=sidebarPresentation=), the shell hides the right sidebar for the width (=onSidebarHide('right', 'layout')=: the user's choice is kept and nothing is saved) when an even split of the room beside the left sidebar would leave the centre under 360 px, i.e. below 288 + 4 + 2 × 360 + 4 = 1,016 px with the default left sidebar. Widening past that width shows it again (=onSidebarsFit=). A sidebar the user opens stays open.
     - Opened, the right sidebar takes what the centre leaves above 360 px (=fitSidebarWidths=; 244 px at 900). Where that is under 220 px, it overlays the centre at 220 px (=absolute=, no resize handle, =data-overlays-centre=) instead of narrowing the left sidebar.
+    - The rule applies when the page opens: narrowing to 700 px and widening back reopens the right sidebar through WUI-SH-12's own =onSidebarsFit=.
+    - A sidebar drag seeds the right sidebar's dragged width from the width it would open at when it is not drawn beside the centre (hidden by the rule, or overlaying), and its width never goes under 220 px: before that review fix a left drag at 900 px left it 0 px wide.
 
 *** Key Source Files
     - webui/shared/src/components/task-details/TaskDetailsShell.tsx - the default widths and the excess rule.
     - webui/shared/src/lib/shell-layout.ts - =SIDEBAR_MIN_WIDTH_PX=, =CENTER_MIN_WIDTH_PX=.
+    - webui/app/src/pages/task-details/TaskDetailsPageView.tsx - sets =rightYieldsToCentre=.
+    - webui/app/src/components/task-details/__tests__/TaskDetailsShell.test.tsx - the milestone's test and its companions.
 
 *** Outstanding Tasks
     - [X] Write the test above first; it fails on today's shell, which opens the right sidebar at 900 px.
     - [ ] Decision for the owner: TDP-18 gives the left sidebar a 240 px minimum, while the shell (=SIDEBAR_MIN_WIDTH_PX=, WUI-SH-5) uses 220 px for both sidebars. Which holds? Nothing was changed for it.
     - [ ] Decision for the owner: should the home page and the browse pages, which share the shell, follow the task page's 900 px rule? Today they keep WUI-SH-12's narrowing.
+    - [ ] The overlaying right sidebar (860 px with a 288 px left sidebar) covers the centre's right 220 px, the composer's right-aligned controls among them; it has no Escape and the covered controls stay in the tab order. The spec says only that it overlays; whether it should then be modal (as WUI-SH-12's full-screen overlay is) is for the owner.
     - [ ] Not run here (fleet host or a dev shell with =ah=): the task page's own vitest files (=src/pages/__tests__/task-details-*.test.tsx=, among them =task-details-sidebar-state=) and the app shell's (=app-shell-layout=, =app-shell-rings=), which load recorded fixtures through =ah=; the task-details Storybook captures at 900, 1280, 1600 and 1920 px; the Playwright suites.
 
 ** WBG-M13: A queued instruction can be sent with the pointer while the agent works
@@ -339,22 +346,29 @@
    :END:
 
 *** Deliverables
-    - [ ] On =/workspaces/:id/issues= and =/areqs= the breadcrumb's workspace item shows workspace =:id=, its name and its two counters, while the selected workspace stays as it was; the item's ▾ still opens the popup with the selected workspace as its current row ([[file:../specs/Workspace-Index.md][Workspace-Index.md]] WSIX-AREQ8; [[file:../specs/Design-System/WebUI/workspace-index.md][workspace-index.md]] WSI-47, WSI-73; [[file:../specs/Design-System/WebUI/top-bar.md][top-bar.md]] TOP-60). Today =BrowsePageFrame= renders =PageTitleCrumbs= from the switcher's services, so B's index is labelled with the selected workspace A and A's counters.
-    - [ ] Opening the page by a counter link, a pasted URL, Back, or in a new tab never changes the selected workspace; a page whose workspace the operator cannot read shows the page's unavailable state and leaves the selection as it was.
+    - [X] On =/workspaces/:id/issues= and =/areqs= the breadcrumb's workspace item shows workspace =:id=, its name and its two counters, while the selected workspace stays as it was; the item's ▾ still opens the popup with the selected workspace as its current row ([[file:../specs/Workspace-Index.md][Workspace-Index.md]] WSIX-AREQ8; [[file:../specs/Design-System/WebUI/workspace-index.md][workspace-index.md]] WSI-47, WSI-73; [[file:../specs/Design-System/WebUI/top-bar.md][top-bar.md]] TOP-60). Today =BrowsePageFrame= renders =PageTitleCrumbs= from the switcher's services, so B's index is labelled with the selected workspace A and A's counters.
+    - [X] Opening the page by a counter link, a pasted URL, Back, or in a new tab never changes the selected workspace; a page whose workspace the operator cannot read shows the page's unavailable state and leaves the selection as it was.
 
 *** Verification
     - test_name: a_workspace_index_page_names_its_own_workspace_in_the_crumb
       file: webui/app/src/pages/workspace-index/__tests__/workspace-index-page.test.tsx
       description: Selected workspace A; the page for workspace B renders; the crumb's workspace item names B and its counters are B's, the switcher's selected workspace is still A, and the counters link to B's pages. Variants: the page opened in a fresh tab (no prior selection change), after Back from B to A's page, and with B's index answering 404. Control: the page for the selected workspace A names A.
-      status: pending
+      status: passing 2026-12-10 on afd04849f (with the Back variant, whose control is A's page naming A, and the 404 variant; the fresh-tab variant is the first case, which makes no selection change before the page renders); failing on 84ef4cdf3 with "expected 'Platform' to be 'Agent Harbor'" (the crumb names the selected workspace), committed as =it.fails= in 44b530340.
+
+*** Implementation Details
+    - =WorkspaceSwitcher= takes =shownWorkspace=, the workspace the crumb names, apart from =currentWorkspace=, the selection: the trigger's name, initials, tooltip and counters (TOP-60) are the shown workspace's, while the popup keeps the selection as its current row and a pick still goes through =onSwitch=.
+    - =PageWorkspaceSwitcher= and =PageTitleCrumbs= take =pageWorkspaceId= (a workspace the switcher does not list is named by its id); =BrowsePageFrame= takes =workspaceId=; =WorkspaceIndexPageView= passes its own.
+    - Nothing on the page changes the selection, so a counter link, a pasted URL, Back or a new tab leaves it as it was; a page whose index cannot be read (404 included) shows its unavailable state under its own crumb.
 
 *** Key Source Files
     - webui/app/src/components/browse-page/BrowsePageFrame.tsx - the crumbs from =shell.workspaceSwitcher=.
     - webui/app/src/components/layout/PageWorkspaceSwitcher.tsx - =PageTitleCrumbs=.
     - webui/app/src/pages/workspace-index/WorkspaceIndexPageView.tsx - passes the page's workspace.
+    - webui/app/src/components/layout/WorkspaceSwitcher.tsx - =shownWorkspace=, apart from the selection.
 
 *** Outstanding Tasks
-    - [ ] Write the test above first; it fails on today's page, whose crumb names the selected workspace.
+    - [X] Write the test above first; it fails on today's page, whose crumb names the selected workspace.
+    - [ ] Not run here (fleet host or a dev shell with =ah=): =shell-top-bar-stories.test.tsx= and the app shell's vitest files, which load recorded fixtures through =ah=; the workspace-index Storybook captures and Playwright suites.
 
 ** WBG-M15: The status bar holds no page chip but the inbox strip
    :PROPERTIES:
