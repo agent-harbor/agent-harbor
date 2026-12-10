@@ -633,7 +633,7 @@ describe('TaskDetailsShell', () => {
        * both sidebars the user's choice (`createShownSidebars`), the right
        * one's toggle in the top bar.
        */
-      function renderPage(px: number) {
+      function renderPage(px: number, expanded: 'left' | 'right' | null = null) {
         const resize = drivenWidth(px);
         const [leftWant, setLeftWant] = createSignal(true);
         const [rightWant, setRightWant] = createSignal(true);
@@ -656,6 +656,7 @@ describe('TaskDetailsShell', () => {
               }
               onSidebarHide={sidebars.onSidebarHide}
               onSidebarsFit={sidebars.onSidebarsFit}
+              expanded={expanded}
               taskList={<div>Task history</div>}
               center={<div>Agent activity</div>}
               files={<div>Changed files</div>}
@@ -746,6 +747,29 @@ describe('TaskDetailsShell', () => {
         expect(toggle().getAttribute('aria-pressed')).toBe('true');
         const { right, centre } = columns();
         expect(Math.abs(centre - right)).toBeLessThanOrEqual(1);
+      });
+
+      it('a page that opens with the right sidebar maximized at 900 keeps it shown', () => {
+        renderPage(900, 'right');
+        const files = screen.getByTestId('task-details-files-panel');
+        expect(files.style.width).toBe('100%');
+        expect(
+          screen.getByTestId('task-details-right-sidebar-toggle').getAttribute('aria-pressed'),
+        ).toBe('true');
+      });
+
+      it('hiding the left sidebar does not bring back the right one; only the width does', () => {
+        const { sidebars, resize } = renderPage(900);
+        sidebars.left.set(false);
+        // Without the left sidebar the even split would fit at 899, but the
+        // page opened with it: the right one stays behind its toggle.
+        resize(899);
+        expect(sidebars.right.shown()).toBe(false);
+        // Wide enough for the split as the page opened (from 1015 px).
+        resize(1014);
+        expect(sidebars.right.shown()).toBe(false);
+        resize(1015);
+        expect(sidebars.right.shown()).toBe(true);
       });
 
       it('a right sidebar the user closed stays closed when the window widens', () => {

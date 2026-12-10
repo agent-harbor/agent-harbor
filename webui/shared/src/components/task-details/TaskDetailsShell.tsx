@@ -356,7 +356,7 @@ function evenSplitRight(shared: number): number {
  * dragged, starts with its right sidebar collapsed to its toggle
  * (task-details.md § 3.1, TDP-18): the even split would leave the centre
  * under its {@link MIN_CENTER} px minimum beside the right sidebar. With the
- * left sidebar at 288 px that is below 1016 px, so at 900 the page opens with
+ * left sidebar at 288 px that is below 1015 px, so at 900 the page opens with
  * the centre beside the left sidebar alone; at 1280 the two split evenly.
  */
 export function rightSidebarStartsCollapsed(input: {
@@ -537,16 +537,16 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
     (props.layout.isTaskListVisible ? left() + HANDLE_PX : 0) -
     (props.layout.isFilesVisible ? HANDLE_PX : 0);
   const right = () => rightDragged() ?? evenSplitRight(shared());
-  // Whether the right sidebar is collapsed because the page opened too narrow
-  // for the even split (task-details.md § 3.1): the width, not the user, hid
-  // it, and it shows again once the window is wide enough.
-  const [rightCollapsedForWidth, setRightCollapsedForWidth] = createSignal(false);
-  const evenSplitTooNarrow = () =>
-    rightSidebarStartsCollapsed({
-      width: width(),
-      left: left(),
-      leftVisible: props.layout.isTaskListVisible,
-    });
+  // The left sidebar as it was when the page opened too narrow for the even
+  // split with the right sidebar collapsed (task-details.md § 3.1), or null:
+  // the width, not the user, hid it, and it shows again once the window is
+  // wide enough for the split as the page opened. Measured against that left
+  // sidebar, so hiding the left one later leaves the right one to its toggle.
+  const [rightCollapsedForWidth, setRightCollapsedForWidth] = createSignal<{
+    left: number;
+    leftVisible: boolean;
+  } | null>(null);
+  const leftNow = () => ({ left: left(), leftVisible: props.layout.isTaskListVisible });
   onMount(() => {
     if (!root) return;
     // A dragged quiet scrollbar stays shown when the pointer leaves its area.
@@ -556,14 +556,17 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
     // null): too narrow for the even split, the right sidebar starts collapsed
     // to its toggle, the user's saved choice kept (`onSidebarHide`'s
     // 'layout'). Narrower than both sidebars beside the centre, the
-    // one-at-a-time and overlay rules (WUI-SH-12) decide instead.
+    // one-at-a-time and overlay rules (WUI-SH-12) decide instead; a page that
+    // opens with a sidebar maximized keeps it so.
+    const opened = leftNow();
     if (
       props.layout.isFilesVisible &&
+      !props.expanded &&
       rightDragged() === null &&
       sidebarPresentation(width()) === 'side-by-side' &&
-      evenSplitTooNarrow()
+      rightSidebarStartsCollapsed({ width: width(), ...opened })
     ) {
-      setRightCollapsedForWidth(true);
+      setRightCollapsedForWidth(opened);
       props.onSidebarHide?.('right', 'layout');
     }
     if (typeof ResizeObserver === 'undefined') return;
@@ -572,15 +575,16 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
     onCleanup(() => observer.disconnect());
   });
   // Once the user shows it, the collapse is over; once the window widens to
-  // where the even split fits, the right sidebar shows again. Only the width
-  // brings it back: hiding the left sidebar leaves it to its toggle.
+  // where the even split, as the page opened, fits, the right sidebar shows
+  // again. Only the width brings it back.
   createEffect(
-    on([width, () => props.layout.isFilesVisible], ([, filesVisible]) => {
-      if (!untrack(rightCollapsedForWidth)) return;
+    on([width, () => props.layout.isFilesVisible], ([shellWidth, filesVisible]) => {
+      const opened = untrack(rightCollapsedForWidth);
+      if (!opened) return;
       if (filesVisible) {
-        setRightCollapsedForWidth(false);
-      } else if (!untrack(evenSplitTooNarrow)) {
-        setRightCollapsedForWidth(false);
+        setRightCollapsedForWidth(null);
+      } else if (!rightSidebarStartsCollapsed({ width: shellWidth, ...opened })) {
+        setRightCollapsedForWidth(null);
         props.onSidebarsFit?.();
       }
     }),
