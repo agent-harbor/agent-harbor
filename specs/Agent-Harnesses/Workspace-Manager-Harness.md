@@ -250,6 +250,7 @@ interface ManagerAgentLoopConfig {
   extraContext?: string;
   maxTurns?: number; // Default: 50
   snippetTimeoutMs?: number;
+  includeFileApis?: boolean; // Default: false. See Optional File APIs
 
   sendToLlm: (messages: LlmMessage[]) => Promise<string>;
 
@@ -273,6 +274,8 @@ interface ManagerAgentLoopConfig {
 ```
 
 All callbacks are optional because the harness can operate in degraded mode (e.g., without search or without snapshot support). Methods that lack their callback throw an error when called, providing clear feedback to the LLM.
+
+`includeFileApis` is how the host enables the [Optional File APIs](#optional-file-apis): the loop passes it both to the `m` instance it builds for each turn, which then carries `read()`, `write()` and `ls()`, and to the system prompt, which then declares them. The two never disagree: the model is told about the file APIs exactly when its snippets can call them.
 
 Code execution reuses `executeCode` from the coding agent harness package, with the `m` harness instance passed as the execution context global.
 

@@ -169,10 +169,14 @@ interface DelegatingAgentLoopConfig {
   createSession: CreateSessionFn; // Create a sub-agent session
   subscribeToSession: SubscribeToSessionFn; // Subscribe to session events
   cancelSession: CancelSessionFn; // Cancel a session
+
+  includeFileApis?: boolean; // Default: false. See Optional File APIs
 }
 ```
 
 The host provides these callbacks to integrate with Agent Harbor's REST API or any other session management backend. The harness itself is backend-agnostic.
+
+`includeFileApis` is how the host enables the [Optional File APIs](#optional-file-apis): the loop passes it both to the `d` instance it builds for each turn, which then carries `read()`, `write()` and `ls()`, and to the system prompt, which then declares them. The two never disagree: the model is told about the file APIs exactly when its snippets can call them.
 
 Code execution reuses `executeCode` from the coding agent harness package, with the `d` harness instance passed as the execution context global.
 
