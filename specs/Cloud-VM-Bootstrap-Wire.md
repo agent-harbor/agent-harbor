@@ -241,6 +241,20 @@ Adapter notes per platform:
   mutable from the VM's IMDS over its full lifetime and would
   re-expose the (already-scrubbed) enrollment token to processes
   that gain IMDS access later.
+- **OCI** — every launch disables the instance metadata service's
+  legacy (v1) endpoints
+  (`instanceOptions.areLegacyImdsEndpointsDisabled = true`). Without
+  that, `/opc/v1/` and `/openstack/` hand `user_data`, the enrollment
+  token included, to any request with no header, as IMDSv1 does on
+  AWS; with it, `user_data` is served only at `/opc/v2/`, which
+  requires the `Authorization: Bearer Oracle` header
+  ([OCI instance metadata](https://docs.oracle.com/en-us/iaas/Content/Compute/Tasks/gettingmetadata.htm)),
+  so the image's cloud-init must read v2 (its Oracle datasource does,
+  from 20.3). Only an explicit `require-imdsv2 = false` in the host's
+  `[cloud.oci]` table opts out, logged as a warning; a launch's own
+  options carry no metadata setting. The `ah` CLI builds the OCI
+  adapter from environment variables and does not read `[cloud.oci]`
+  yet, so no launch opts out today.
 - **Hetzner**, **DigitalOcean** — IMDS is unauthenticated on these
   clouds. The in-guest bootstrap MUST scrub user-data from IMDS
   reach before `ah-enrollment-daemon.service` declares ready (§6).
