@@ -43,6 +43,13 @@ export interface DelegatingAgentLoopConfig {
   maxTurns?: number | undefined;
   /** Hard timeout per code snippet (ms). */
   snippetTimeoutMs?: number | undefined;
+  /**
+   * When true, the harness global `d` carries the shared file APIs
+   * (`d.read()` with AGENTS.md enrichment, `d.write()`, `d.ls()`) and the
+   * system prompt declares them. Off by default: the delegating LLM works
+   * through sub-agents, and the host opts in to direct workspace access.
+   */
+  includeFileApis?: boolean | undefined;
 
   /**
    * Function to send a prompt to the cloud LLM and get a response.
@@ -150,6 +157,7 @@ export async function runDelegatingAgentLoop(
     task: config.task,
     workspaceRoot: config.workspaceRoot,
     extraContext: config.extraContext,
+    includeFileApis: config.includeFileApis,
   });
   messages.push({ role: 'system', content: systemPrompt });
 
@@ -188,13 +196,17 @@ export async function runDelegatingAgentLoop(
       cancelSession: config.cancelSession,
       onSay: config.onSay ?? defaultSay,
       onAsk: config.onAsk ?? defaultAsk,
+      includeFileApis: config.includeFileApis,
     });
 
     // 3. Execute the code with `d` as the global
     emit({ kind: 'code_executing', code: llmResponse });
 
+    // The delegating system prompt programs against `d`; the executor's
+    // default global is the coding harness's `h`.
     const execResult = await executeCode(llmResponse, harness as never, {
       hardTimeoutMs: config.snippetTimeoutMs,
+      harnessGlobal: 'd',
     });
 
     emit({ kind: 'code_result', result: execResult });

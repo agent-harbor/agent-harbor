@@ -1,0 +1,12 @@
+// Emit configuration. tsconfig.json type-checks the package together with the
+// coding-agent-harness sources that its `paths` alias reaches, which lie
+// outside `src`; the emit keeps `rootDir: src` so that dist/ mirrors src/,
+// and leaves the tests out of dist/.
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "rootDir": "src"
+  },
+  "exclude": ["node_modules", "dist", "tests", "src/__tests__"]
+}
