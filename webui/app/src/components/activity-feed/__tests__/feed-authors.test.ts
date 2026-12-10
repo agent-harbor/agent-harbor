@@ -8,10 +8,8 @@
  * otherwise an `operator` row, named "Unknown" when it carries no name. A
  * missing name is never proof that the viewer wrote it (FEED-5).
  *
- * The shared-session case is `it.fails`: today's `humanAuthor` reads an empty
- * `user_name` as the viewer's (WBG-M6 in
- * milestones/2026-11-30-WebUI-Brief-Gaps.milestones.org). The fix flips it to
- * `it`.
+ * The session's participants are its owner and its user inputs' account ids;
+ * the owner alone makes a session shared before they write in it.
  */
 
 import { describe, expect, it } from 'vitest';
@@ -38,9 +36,10 @@ function userInput(seconds: number, content: string, who: Record<string, unknown
 }
 
 /** The human rows of the feed, in order. */
-function humanRows(events: unknown[]): FeedItem[] {
+function humanRows(events: unknown[], owner?: string): FeedItem[] {
   const rows: FeedItem[] = [];
-  walkItems(toFeedItems(events, DEFAULT_VERBOSITY, { self: SELF }), item => {
+  const opts = { self: SELF, ...(owner ? { owner } : {}) };
+  walkItems(toFeedItems(events, DEFAULT_VERBOSITY, opts), item => {
     if (item.author.role === 'self' || item.author.role === 'operator') rows.push(item);
   });
   return rows;
@@ -52,7 +51,7 @@ describe('the author of an unattributed message (FST-1)', () => {
     expect(rows.map(row => row.author.role)).toEqual(['self', 'self']);
   });
 
-  it.fails('is not the viewer in a session another operator has joined', () => {
+  it('is not the viewer in a session another operator has joined', () => {
     const rows = humanRows([
       userInput(0, 'Run the tests', { user_id: SELF.id, user_name: SELF.name }),
       userInput(5, 'Use the staging database', ALICE),
@@ -60,5 +59,40 @@ describe('the author of an unattributed message (FST-1)', () => {
     ]);
     expect(rows.map(row => row.author.role)).toEqual(['self', 'operator', 'operator']);
     expect(rows[2]!.author.name).toBe('Unknown');
+    expect(rows[2]!.author.initials).toBe('?');
+  });
+
+  it('is not the viewer in a session another account owns', () => {
+    const rows = humanRows([userInput(0, 'Run the tests')], ALICE.user_id);
+    expect(rows.map(row => row.author.role)).toEqual(['operator']);
+    expect(rows[0]!.author.name).toBe('Unknown');
+    // Control: the viewer's own session.
+    expect(humanRows([userInput(0, 'Run the tests')], SELF.id)[0]!.author.role).toBe('self');
+  });
+
+  it('is named by its user name, which never makes it the viewer, in a shared session', () => {
+    const rows = humanRows([
+      userInput(0, 'Use the staging database', ALICE),
+      userInput(5, 'As Sam', { user_name: SELF.name }),
+      userInput(10, 'As you', { user_name: 'you' }),
+      userInput(15, 'As the native session', { user_name: 'native-session' }),
+    ]);
+    expect(rows.map(row => row.author.role)).toEqual([
+      'operator',
+      'operator',
+      'operator',
+      'operator',
+    ]);
+    expect(rows.slice(1).map(row => row.author.name)).toEqual([SELF.name, 'you', 'native-session']);
+  });
+});
+
+describe('the author of an attributed message (FST-1)', () => {
+  it('is the viewer by account id only', () => {
+    const rows = humanRows([
+      userInput(0, 'Mine', { user_id: SELF.id }),
+      userInput(5, 'Same name, other account', { user_id: 'acct-other-2', user_name: SELF.name }),
+    ]);
+    expect(rows.map(row => row.author.role)).toEqual(['self', 'operator']);
   });
 });
