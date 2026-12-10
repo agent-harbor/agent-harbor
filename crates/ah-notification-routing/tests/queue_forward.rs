@@ -83,6 +83,7 @@ impl QueueWriteForwarder for LoopbackForwarder {
             Daemon::Absent => Err(ForwardUnavailable("no daemon is listening".into())),
             Daemon::Refusing(kind) => Ok(QueueWriteReply::Refused {
                 kind: *kind,
+                replaces: None,
                 message: format!("scripted {kind:?}"),
             }),
         }

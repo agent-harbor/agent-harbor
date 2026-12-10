@@ -602,6 +602,7 @@ async fn a_sandboxed_peer_cannot_write_a_session_queue_through_the_daemon() {
                 ah_notification_routing::queue_forward::QueueWriteReply::Refused {
                     kind,
                     message,
+                    ..
                 } => {
                     assert!(!kind.falls_back_to_direct_write(), "{kind:?}");
                     message
@@ -688,7 +689,7 @@ async fn a_sandboxed_peer_cannot_read_a_session_queue_through_the_daemon() {
                 .expect("a QueueWrite result")
                 .expect("a refused read is a typed reply, not an error string");
             match serde_json::from_value::<QueueWriteReply>(value).expect("a queue write reply") {
-                QueueWriteReply::Refused { kind, message } => {
+                QueueWriteReply::Refused { kind, message, .. } => {
                     assert!(!kind.falls_back_to_direct_write(), "{kind:?}");
                     message
                 }

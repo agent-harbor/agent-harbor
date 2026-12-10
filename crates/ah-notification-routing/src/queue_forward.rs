@@ -357,6 +357,14 @@ pub enum QueueWriteReply {
     Refused {
         kind: RefusalKind,
         message: String,
+        /// The version-skew refusal a PostgreSQL hub's daemon answered as
+        /// [`RefusalKind::Failed`] instead (`specs/Agent-Notification-Channel.md`
+        /// § "The daemon is the single writer"): the viewer still sees `Failed`
+        /// and never falls back, and a reader that counts version skew apart
+        /// (an `Unsupported` here is a hub daemon older than the viewer) reads
+        /// it here. Absent on every other reply; additive on the wire.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replaces: Option<RefusalKind>,
     },
 }
 
@@ -365,6 +373,7 @@ impl QueueWriteReply {
         Self::Refused {
             kind,
             message: message.into(),
+            replaces: None,
         }
     }
 }
@@ -947,6 +956,7 @@ mod tests {
     fn a_reply_round_trips() {
         let reply = QueueWriteReply::Refused {
             kind: RefusalKind::Failed,
+            replaces: None,
             message: "database is locked".into(),
         };
         let json = serde_json::to_string(&reply).expect("serialise");

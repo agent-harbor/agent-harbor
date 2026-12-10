@@ -367,7 +367,11 @@ impl DaemonQueueWriter {
 }
 
 fn refused(kind: RefusalKind, message: String) -> QueueWriteReply {
-    QueueWriteReply::Refused { kind, message }
+    QueueWriteReply::Refused {
+        kind,
+        message,
+        replaces: None,
+    }
 }
 
 /// `reply` as a hub whose queue is in PostgreSQL answers it: a version-skew
@@ -385,7 +389,7 @@ fn refused(kind: RefusalKind, message: String) -> QueueWriteReply {
 /// not admit, which only an upgrade of the hub can deliver.
 fn hub_refusal(reply: QueueWriteReply) -> QueueWriteReply {
     match reply {
-        QueueWriteReply::Refused { kind, message } if is_version_skew(kind) => {
+        QueueWriteReply::Refused { kind, message, .. } if is_version_skew(kind) => {
             warn!(
                 component = "ah-cli",
                 operation = "queue_writer",
@@ -394,13 +398,16 @@ fn hub_refusal(reply: QueueWriteReply) -> QueueWriteReply {
                  PostgreSQL, so it cannot be written to the per-host file instead; the write \
                  is lost unless the viewer and the hub run one version: {message}"
             );
-            refused(
-                RefusalKind::Failed,
-                format!(
+            // The refusal it replaces stays readable as a type, so a reader
+            // that counts version skew apart (an older hub daemon) still can.
+            QueueWriteReply::Refused {
+                kind: RefusalKind::Failed,
+                message: format!(
                     "this hub keeps its notification queue in PostgreSQL, so the write cannot be \
                      made in the per-host file instead ({kind:?}): {message}"
                 ),
-            )
+                replaces: Some(kind),
+            }
         }
         other => other,
     }
@@ -864,8 +871,13 @@ mod tests {
         ] {
             let reply = hub_refusal(refused(kind, "why".to_string()));
             assert!(
-                matches!(&reply, QueueWriteReply::Refused { kind: RefusalKind::Failed, message } if message.ends_with("why")),
+                matches!(&reply, QueueWriteReply::Refused { kind: RefusalKind::Failed, message, .. } if message.ends_with("why")),
                 "{kind:?}: {reply:?}"
+            );
+            // The replaced refusal stays readable (hub-ha, 2026-12-10).
+            assert!(
+                matches!(&reply, QueueWriteReply::Refused { replaces: Some(replaced), .. } if *replaced == kind),
+                "{kind:?} is named as replaced: {reply:?}"
             );
         }
         for kind in [
@@ -885,5 +897,43 @@ mod tests {
             hub_refusal(QueueWriteReply::Recorded),
             QueueWriteReply::Recorded
         ));
+    }
+
+    /// An older hub daemon refuses a newer viewer's op (`Unsupported`) or
+    /// protocol (`UnsupportedVersion`): on the wire the viewer reads `failed`
+    /// with the replaced kind, so the proxy counts it as version skew, not as a
+    /// failure. A reply without the field (an older daemon's) still decodes.
+    #[test]
+    fn a_hub_refusal_names_the_skew_it_replaces_on_the_wire() {
+        for (kind, name) in [
+            (RefusalKind::Unsupported, "unsupported"),
+            (RefusalKind::UnsupportedVersion, "unsupported_version"),
+        ] {
+            let json = serde_json::to_value(hub_refusal(refused(kind, "why".to_string())))
+                .expect("serialise");
+            assert_eq!(json["outcome"], "refused", "{json}");
+            assert_eq!(
+                json["kind"], "failed",
+                "the viewer never falls back: {json}"
+            );
+            assert_eq!(json["replaces"], name, "{json}");
+            let decoded: QueueWriteReply = serde_json::from_value(json).expect("decode");
+            assert!(
+                matches!(decoded, QueueWriteReply::Refused { kind: RefusalKind::Failed, replaces: Some(replaced), .. } if replaced == kind)
+            );
+        }
+        // Every other reply omits the field.
+        let plain = serde_json::to_value(refused(RefusalKind::Failed, "why".to_string()))
+            .expect("serialise");
+        assert!(plain.get("replaces").is_none(), "{plain}");
+        // An older daemon's reply, without the field, decodes as before.
+        let old: QueueWriteReply = serde_json::from_str(
+            r#"{"outcome":"refused","kind":"unsupported","message":"cannot decode"}"#,
+        )
+        .expect("an older daemon's reply decodes");
+        assert_eq!(
+            old,
+            refused(RefusalKind::Unsupported, "cannot decode".to_string())
+        );
     }
 }

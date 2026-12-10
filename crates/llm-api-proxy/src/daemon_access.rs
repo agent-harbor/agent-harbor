@@ -85,7 +85,9 @@ impl QueueWriteForwarder for ProxyQueueForwarder {
             // queue would write directly on its read-only pool and fail, so the
             // fallback is made here, as every other viewer's is. A refusal that is not
             // skew (the gate's, a daemon failure) is the answer and is returned.
-            Ok(QueueWriteReply::Refused { kind, message }) if kind.falls_back_to_direct_write() => {
+            Ok(QueueWriteReply::Refused { kind, message, .. })
+                if kind.falls_back_to_direct_write() =>
+            {
                 tracing::debug!(
                     component = "llm-api-proxy",
                     operation = "daemon_access",
@@ -119,6 +121,7 @@ impl QueueWriteForwarder for ProxyQueueForwarder {
             // Not "write it yourself": this process has no pool it may write on.
             Err(error) => Ok(QueueWriteReply::Refused {
                 kind: RefusalKind::Failed,
+                replaces: None,
                 message: format!(
                     "the daemon is unavailable and the notification store at {} cannot be \
                      opened for a direct write: {error}",
@@ -152,6 +155,7 @@ mod tests {
                 }
                 Self::Refusing(kind) => Ok(QueueWriteReply::Refused {
                     kind: *kind,
+                    replaces: None,
                     message: format!("scripted {kind:?}"),
                 }),
             }

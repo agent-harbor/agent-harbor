@@ -395,7 +395,7 @@ impl ProgressChannel {
             };
             match forwarder.forward(write).await {
                 Ok(QueueWriteReply::Mirrored) => return,
-                Ok(QueueWriteReply::Refused { kind, message })
+                Ok(QueueWriteReply::Refused { kind, message, .. })
                     if !kind.falls_back_to_direct_write() =>
                 {
                     warn!(
@@ -2030,6 +2030,7 @@ mod lazy_open_tests {
             Ok(QueueWriteReply::Refused {
                 kind: RefusalKind::Failed,
                 message: "the scripted daemon performs nothing".to_string(),
+                replaces: None,
             })
         }
     }

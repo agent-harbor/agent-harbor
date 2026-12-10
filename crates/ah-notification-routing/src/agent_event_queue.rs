@@ -306,7 +306,7 @@ pub(crate) async fn forwarded(
             );
             Ok(None)
         }
-        Ok(QueueWriteReply::Refused { kind, message }) if kind.falls_back_to_direct_write() => {
+        Ok(QueueWriteReply::Refused { kind, message, .. }) if kind.falls_back_to_direct_write() => {
             tracing::debug!(
                 component = "ah-notification-routing",
                 operation = "queue_forward",
@@ -329,7 +329,9 @@ pub(crate) async fn forwarded(
                 id,
             })
         }
-        Ok(QueueWriteReply::Refused { kind, message }) => Err(QueueError::Daemon { kind, message }),
+        Ok(QueueWriteReply::Refused { kind, message, .. }) => {
+            Err(QueueError::Daemon { kind, message })
+        }
         Ok(reply) => Ok(Some(reply)),
     }
 }

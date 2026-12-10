@@ -2526,6 +2526,7 @@ impl SteeringKind {
                 // not retry directly (`RefusalKind::falls_back_to_direct_write`).
                 let reply = ah_notification_routing::queue_forward::QueueWriteReply::Refused {
                     kind: ah_notification_routing::queue_forward::RefusalKind::Failed,
+                    replaces: None,
                     message: format!("denied by the control socket's gate: {reason}"),
                 };
                 let result: Result<serde_json::Value, String> =

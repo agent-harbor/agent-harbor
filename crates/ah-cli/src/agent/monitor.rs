@@ -4550,6 +4550,7 @@ mod postgres_hub_monitor_tests {
             if self.refused.contains(&self.seen.fetch_add(1, Ordering::SeqCst)) {
                 return Ok(QueueWriteReply::Refused {
                     kind: RefusalKind::Unsupported,
+                    replaces: None,
                     message: "this daemon cannot decode the queue write".to_string(),
                 });
             }

@@ -130,6 +130,7 @@ impl QueueWriteForwarder for DaemonQueueForwarder {
             Err(_elapsed) => {
                 return Ok(QueueWriteReply::Refused {
                     kind: RefusalKind::Failed,
+                    replaces: None,
                     message: format!(
                         "the daemon did not perform the write within {}s: its database \
                          (daemon.sqlite) is locked by another writer or is slow; the write was \

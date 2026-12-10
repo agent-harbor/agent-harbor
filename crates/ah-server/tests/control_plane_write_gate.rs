@@ -150,7 +150,7 @@ async fn a_sandboxed_peers_queue_write_is_denied_and_is_not_to_be_written_direct
     let value = result.expect("an Ok reply, not an Err the client reads as 'the daemon is down'");
     let reply: QueueWriteReply = serde_json::from_value(value).expect("a queue write reply");
     match reply {
-        QueueWriteReply::Refused { kind, message } => {
+        QueueWriteReply::Refused { kind, message, .. } => {
             assert!(
                 !kind.falls_back_to_direct_write(),
                 "the refusal must not send the client to the file: {kind:?}"
