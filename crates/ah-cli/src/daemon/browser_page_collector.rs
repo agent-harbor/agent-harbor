@@ -333,6 +333,21 @@ impl BrowserRunner for AhBrowserRunner {
         profile: &str,
         service: BrowserService,
     ) -> Result<Value, BrowserRunError> {
+        self.run_script(profile, service, CAPTURE_SCRIPT).await
+    }
+}
+
+impl AhBrowserRunner {
+    /// Run `script` (a usage-runtime call such as [`CAPTURE_SCRIPT`]) for
+    /// `service` in a fresh headless instance of `profile` and answer the
+    /// script's result. `ah cloud resets` runs its banked-reset scripts
+    /// through it (Claude-Code-Web.md § Design: banked resets).
+    pub async fn run_script(
+        &self,
+        profile: &str,
+        service: BrowserService,
+        script: &str,
+    ) -> Result<Value, BrowserRunError> {
         let deadline = tokio::time::Instant::now() + self.run_bound;
         let remaining = || deadline.saturating_duration_since(tokio::time::Instant::now());
         let name = format!("ah-limits-{}", uuid::Uuid::now_v7().simple());
@@ -376,7 +391,7 @@ impl BrowserRunner for AhBrowserRunner {
             ]);
             command.stdin(Stdio::piped());
             let child = command.spawn().map_err(|_| BrowserRunError::Failed("spawn"))?;
-            let output = output_within(child, Some(CAPTURE_SCRIPT), remaining()).await?;
+            let output = output_within(child, Some(script), remaining()).await?;
             payload_of_envelope(&output.stdout)
         }
         .await;

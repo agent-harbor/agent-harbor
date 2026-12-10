@@ -5,16 +5,16 @@
   :status: provisional
   :recorded: 2026-12-10
   :observed_in: agent-harbor @ 3f2dea326c
-  :area: =specs/Department-SaaS-Connectors.md= § "=--with= Selection", § "Implementation"
-  :kind: divergence
+  :area: specs/Department-SaaS-Connectors.md
+  :kind: stale
   :severity: low
-  :source: audit-ah-top-3, spec-vs-implementation audit (=docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, SAAS-2), 2026-12-10
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
   :END:
 
 * Observed
 
-  =specs/Department-SaaS-Connectors.md:7104@3f2dea326c= (§ "=--with=
-  Selection") lists "the REST =extras.with= of a task" among the surfaces
+  =specs/Department-SaaS-Connectors.md:7104@3f2dea326c= (§ "=--with= Selection")
+  lists "the REST =extras.with= of a task" among the surfaces
   taking =--with=. The REST server refuses that field:
   =crates/ah-rest-server/src/handlers/tasks.rs:1001@3f2dea326c=
   (=RETIRED_EXTRAS_KEY_REFUSAL=): "the per-task Extension overrides are the
@@ -40,7 +40,8 @@
 
   Found by reading code at 3f2dea326c; nothing was run.
 
-  Read only.
+  Read only. Audit item SAAS-2 in
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
 
 * Related
 
@@ -50,7 +51,10 @@
 
   Not yet confirmed.
 
-  Reproduction: =POST /api/v1/tasks= with
-  ={"extras":{"with":["stripe-finance"]}}= is refused with the message
-  above. =git cat-file -e 3f2dea326c:crates/ah-cli/src/extras/gateway.rs=
-  fails.
+  No program run can demonstrate this: it is documentation text the code
+  has moved past. It is confirmed by an independent reader re-checking the
+  quotes in * Observed against the cited code at the current tip, and
+  closed by the edit to the document. The reader's checks:
+  =POST /api/v1/tasks= with ={"extras":{"with":["stripe-finance"]}}= is
+  refused with the message above, and
+  =git cat-file -e 3f2dea326c:crates/ah-cli/src/extras/gateway.rs= fails.

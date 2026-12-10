@@ -3571,6 +3571,13 @@ pub struct SessionActivity {
     /// `legacy-park` (a recorder that predates the state, read from its park).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_source: Option<String>,
+    /// For `waiting_on_operator`, the wait's reason, named as the inbox
+    /// item's `kind` (`blocked_question`, `permission_gate`,
+    /// `login_request`, `login_expired`, `ended_turn`, …;
+    /// `specs/Session-Activity-States.md` § An expired login). Absent for
+    /// any other state, and from servers that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_reason: Option<String>,
     /// When the session entered `state`, in epoch milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_since: Option<u64>,
@@ -3795,6 +3802,10 @@ pub enum InboxItemKind {
     PermissionGate,
     /// The agent waits on a login.
     LoginRequest,
+    /// The agent's own login expired, which ended its turn; the item goes to
+    /// credential rotation (`specs/Session-Activity-States.md` § An expired
+    /// login, NI-AREQ3).
+    LoginExpired,
     /// The agent waits on a person's approval of an irreversible outward
     /// step it prepared (`specs/Interactive-Login-Requests.md` APR-AREQ1).
     ApprovalRequest,
@@ -7064,6 +7075,13 @@ pub enum AwaitingInputKind {
     /// No kind was recorded for this wait.
     #[default]
     Unknown,
+    /// The turn ended because the provider no longer accepts the agent's
+    /// login (`specs/Session-Activity-States.md` § An expired login). The
+    /// wait outlives the agent and goes to credential rotation. Appended
+    /// after every earlier variant (wire rule 3,
+    /// `specs/Session-Events.md` § Wire compatibility of the SSZ union): a
+    /// peer that predates it drops the refinement and keeps the park.
+    LoginExpired,
 }
 
 /// Session-lifecycle event: the session requested input and parked, going

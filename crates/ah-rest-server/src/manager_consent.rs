@@ -131,6 +131,7 @@ pub fn act_for_item(kind: ah_inbox::InboxItemKind, has_question: bool) -> Option
         }
         InboxItemKind::EndedTurn => Some(ActKind::Prompt),
         InboxItemKind::LoginRequest
+        | InboxItemKind::LoginExpired
         | InboxItemKind::ApprovalRequest
         | InboxItemKind::BudgetApprovalRequired
         | InboxItemKind::AsyncFeedback
