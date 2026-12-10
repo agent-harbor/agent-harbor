@@ -1,0 +1,117 @@
+#+TITLE: Remote Test Execution prefers Reprobuild for macOS and Windows, whose default workers do not meet backend obligation 1
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 85225edc (read, not run); reprobuild-pm latest @ 56b9e70e; reprobuild agents @ 2075be954a78
+  :area: specs/Remote-Test-Execution.md (§ Backend Contract: capabilities, Selection, obligation 1; § Backend: Reprobuild)
+  :spec: specs/Remote-Test-Execution.md § Backend Contract
+  :kind: contradiction
+  :severity: medium
+  :source: review-xc-rb-ah, cross-repo consistency review Reprobuild ↔ Agent Harbor, 2026-12-10
+  :END:
+
+* Observed
+
+  RTX selects a backend by platform, runners and record mode, and puts
+  Reprobuild first. Nothing in the selection checks the backend's isolation,
+  although obligation 1 requires one:
+
+  - § "RTX-AREQ2" (:46-50 at 85225edc): "A test can be run on any platform
+    the fleet offers … Observed: a test of a branch developed on a Linux
+    executor is run on macOS and Windows from one request".
+  - § "Backend Contract" (:182): =capabilities()= returns
+    "features, runners, can_record, recorders, can_reuse, max_parallel". No
+    isolation level.
+  - § "Backend Contract", Selection (:204-208): "the first backend in the
+    configured preference order (=[test-execution] backends = ["reprobuild",
+    "ah-executors"]=) whose capabilities cover the platform, the runners of
+    the selected tests and the record mode."
+  - § "Backend Contract", obligation 1 (:211-214): "Runs execute in a sandbox
+    with no credentials of the user or the session: the code under test was
+    written by an agent ([[file:../specs/Sandbox-Profiles.md][Sandbox-Profiles.md]])."
+
+  Reprobuild's specs say its default worker profile does not provide that on
+  macOS and Windows:
+
+  - reprobuild-pm =spec/Distributed-Execution.md= § "Security And Trust"
+    (:271-272 at 56b9e70e): "=trusted= is the DEFAULT — a single-owner fleet
+    where every host and requester is trusted, the sandbox serves correctness
+    (Nix-style)". The opt-in =hardened= profile has "(on macOS and Windows)
+    no worker until a VM-grade lease boundary exists" (:279-280).
+  - reprobuild-pm =spec/Distributed-Execution-Threat-Model.md= §3a, row
+    "macOS / Windows lease" (:170): "Windows: a Job Object … running as the
+    DAEMON'S OWN USER, filesystem and network unconfined, =hidePaths= not
+    enforced, so a goal CAN read the worker's host key (G37 …)".
+  - Same file, §6 I2 (:372): "Partly on macOS (D2, G8): an allow-default
+    Seatbelt profile under the developer's own uid … Not controlled on
+    Windows (G37)".
+
+  AH's own sandbox model already refuses the Windows case:
+  =specs/Sandbox-Profiles.md= § "Conformance artifact format" (:374-378):
+  =windows-job-object-only= "is the one member for which
+  =is_structural_boundary()= is false, and the gate refuses it by name". That
+  is how Reprobuild's =windows-job= lease runs.
+
+  So an implementation that follows RTX's Selection paragraph sends a
+  session's macOS or Windows test run to a Reprobuild worker that runs the
+  agent's test code with the worker user's full file access. Obligation 1 is
+  stated, but no field or step of the contract checks it.
+
+  Reprobuild's =RequesterGoalContext.minIsolation= (=Distributed-Execution.md=
+  :555-563; reprobuild =lease.nim= =isolationSatisfies=) does not fill the gap.
+  It refuses a result before the requester signs it, after the code has run.
+  It is not a placement control.
+
+  Linux workers are not affected: a trusted Linux lease is a new root holding
+  only the closure (threat model :268-271).
+
+* Expected
+
+  Not specified. Proposed:
+  - =PlatformCapability= carries the backend's isolation level for that
+    platform, and Selection skips a backend whose level does not meet
+    obligation 1. The level is shown on the platform run with the selected
+    backend.
+  - § "Backend: Reprobuild" states which Reprobuild profiles and platforms
+    meet obligation 1 today (trusted Linux leases), and that macOS and Windows
+    are offered only once Reprobuild provides a boundary that meets it (its
+    DE M2 Windows build user / restricted token is the first step).
+  - RTX names how the level is obtained from Reprobuild for placement, as
+    asked in the reprobuild-pm counterpart issue.
+
+* Evidence
+
+  Inferred from reading; nothing was run. AH has no backend code yet (RTX
+  § "Current State", :303: "Test-run REST types, backend trait, runner
+  declaration | Not found"). Read at agent-harbor 85225edc, reprobuild-pm
+  56b9e70e, reprobuild 2075be954a78.
+
+  An independent reader re-read every cited text and upheld the finding
+  with corrections. It narrowed the trigger to macOS and Windows workers in
+  Reprobuild's default profile. It found that =minIsolation= is not a
+  placement control, so the remedy is a capability field and a selection
+  rule. It set the severity to medium: RTX is Proposed and nothing runs yet.
+
+* Related
+
+  - reprobuild-pm =issues/2026-12-10-agent-harbor-would-send-agent-written-tests-to-trusted-macos-and-windows-leases-that-confine-nothing-the-worker-s-user-can-read.md=
+    (the Reprobuild side: whether agent-written code may use the trusted
+    profile, and isolation for placement).
+  - issues/2026-12-10-certified-reuse-names-no-key-store-key-class-or-test-id-mapping-for-reprobuild-certificates.org
+    (the same backend's reuse path).
+  - specs/Sandbox-Profiles.md § Conformance artifact format.
+
+* Confirmation
+
+  Not yet confirmed. Once the backend trait exists, a unit test in the crate
+  that implements Selection gives it two backends. The first, "reprobuild",
+  advertises =os.windows= with isolation =windows-job=. The second,
+  "ah-executors", advertises =os.windows= with a structural boundary. A
+  request for Windows must select "ah-executors", and with only the first
+  backend configured the run must be refused with a message naming the
+  isolation shortfall. Today's text has no field for the test to set, which
+  is the finding. A negative control: the same request for =os.linux= with
+  "reprobuild" advertising =linux-namespace+landlock+floor= selects
+  "reprobuild".
