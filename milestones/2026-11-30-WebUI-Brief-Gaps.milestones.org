@@ -30,21 +30,38 @@
    :END:
 
 *** Deliverables
-    - [ ] =createArenaPageVM= (=webui/app/src/pages/arena/arena-page-vm.ts=) gives each side its own end (completed, failed, timed out) and a cancel action; a rejected or timed-out =startBattle= leaves no battle in =streaming= ([[file:../specs/ArenaMode.md][ArenaMode.md]] § When an answer does not complete).
-    - [ ] =ArenaPageView= shows the failed side's reason in its pane and offers New battle and Retry in place of the vote row (arena-leaderboard.md ARENA-7).
+    - [x] =createArenaPageVM= (=webui/app/src/pages/arena/arena-page-vm.ts=) gives each side its own end (completed, failed, timed out) and a cancel action; a rejected or timed-out =startBattle= leaves no battle in =streaming= ([[file:../specs/ArenaMode.md][ArenaMode.md]] § When an answer does not complete).
+    - [x] =ArenaPageView= shows the failed side's reason in its pane and offers New battle and Retry in place of the vote row (arena-leaderboard.md ARENA-7).
     - [ ] The platform's battle API reports a side's failure or time-out to the page, and records no vote and no ELO change for such a battle (platform repository; [[file:../specs/ArenaMode.md][ArenaMode.md]] § API Endpoints).
 
 *** Verification
     - test_name: a_battle_whose_start_fails_offers_retry_and_no_vote
+      file: webui/app/src/pages/__tests__/arena-leaderboard-vm.test.ts
       description: Services whose =startBattle= rejects; the VM leaves =streaming=, records the failure, exposes Retry and New battle, and =vote= is not available. Control: services that resolve both answers reach =voting=.
-      status: pending
+      status: passing 2026-12-10 582452e68c (=timeout 900 yarn workspace ah-webui-ssr-sidecar run test:run src/pages/__tests__/arena-page-view.test.tsx src/pages/__tests__/arena-leaderboard-vm.test.ts src/components/task-details/__tests__/InstructionsCard.test.tsx=, 70/70). Red first on 08adb5db05: "expected 'streaming' to be 'ended'", with the rejection unhandled ("Error: The provider answered 503"). Its control is "services that resolve both answers reach voting (control)". The same describe adds a side the services report failed (red: "expected 'voting' to be 'ended'"), a start that answers after the time-out (red: the same) and a cancel (red: "vm.onCancel is not a function").
+    - test_name: a failed side says why in its pane; New battle and Retry replace the vote row; a running battle can be cancelled: no vote and no Retry
+      file: webui/app/src/pages/__tests__/arena-page-view.test.tsx
+      description: The View over the VM: a side the services report failed shows its reason (=arena-side-end=) in its pane and no "Writing…", the other its answer; no vote buttons; the =arena-ended= row offers Retry and New battle, and Retry writes again. A start that never answers shows the votes disabled with "Waiting for both answers" and Cancel battle; cancelled, each pane says so (=data-end="cancelled"=) and the row offers New battle only. Control: both answers complete shows the four votes and no ended row.
+      status: passing 2026-12-10 582452e68c (in the 70/70 above). Red first on 08adb5db05's arena page: 2 failures, "Unable to find an element by: [data-testid="arena-ended"]" and "expected null to be 'Waiting for both answers'"; the control passed there.
+
+*** Implementation Details
+    - =ArenaServices.startBattle= answers both sides at once; a side that did not complete carries its end (=failureA= / =failureB=: =failed= or =timed-out= with a reason, =ArenaSideEnd= in =services.ts=).
+    - The VM adds the =ended= phase with =endA= / =endB=: a rejected start fails both sides with its message (or "The battle could not be started."), a reported failure or time-out ends the battle with the other side's answer kept, a start with no answer within =timeoutMs= (default =BATTLE_TIMEOUT_MS=, ten minutes) times out both, and =onCancel= ends a streaming battle with both cancelled. A generation count drops the answer of a start a new battle, a retry, a cancel or the time-out overtook. =onVote= does nothing outside =voting=; =onRetry= starts the same prompt again unless the battle was cancelled.
+    - The View: a side's end replaces its answer and the "Writing…" status in its pane (=text-status-error-text=); while streaming the votes are disabled with the title "Waiting for both answers" and Cancel battle (=btn-ghost=) follows them; an ended battle shows "This battle ended. No vote." (or "Battle cancelled. No vote."), Retry (secondary, unless cancelled) and New battle (primary) in place of the vote row; Battle! says "Start a new battle below".
+    - Stories =SideFailed= and =Cancelled= render the production View and VM from an ended battle.
 
 *** Key Source Files
-    - webui/app/src/pages/arena/arena-page-vm.ts - the battle phases; today idle → streaming → voting → revealed with no failure branch.
-    - webui/app/src/pages/arena/services.ts - =ArenaServices.startBattle=.
+    - webui/app/src/pages/arena/arena-page-vm.ts - the battle phases, the time-out, cancel and retry.
+    - webui/app/src/pages/arena/services.ts - =ArenaServices.startBattle=, =ArenaSideEnd=.
+    - webui/app/src/pages/arena/ArenaPageView.tsx - the side's end in its pane, Cancel battle, the ended row.
+    - webui/app/src/stories/pages/Arena.stories.tsx - =SideFailed=, =Cancelled=.
 
 *** Outstanding Tasks
-    - [ ] Write the test above first; it fails on today's VM, whose =startBattle= promise has no rejection handler.
+    - [x] Write the test above first; it fails on today's VM, whose =startBattle= promise has no rejection handler.
+    - [ ] Not done here: the platform's battle API (the third deliverable, platform repository). The REST server serves no arena routes (=live-services.ts=), so the live page gets no answers and ends each battle timed out after ten minutes.
+    - [ ] ArenaMode.md names the time-out but not its length (ten minutes here), nor whether a cancel reaches the server; ARENA-7 does not say which of New battle and Retry is the primary (New battle here, as after a reveal). Spec decisions.
+    - [ ] The answers arrive at once (=startBattle=), so a side cannot end while the other still writes and a cancel ends both; per-side streaming waits on the battle API.
+    - [ ] Not run here: =arena-leaderboard-parity.test.tsx= (its imports load an =ah-recording:= fixture and =ah= is not on PATH), the Storybook captures of =pages-arena--side-failed= and =--cancelled= and the WebUI Playwright suites (fleet host).
 
 ** WBG-M2: An expanded group's members are windowed
    :PROPERTIES:
