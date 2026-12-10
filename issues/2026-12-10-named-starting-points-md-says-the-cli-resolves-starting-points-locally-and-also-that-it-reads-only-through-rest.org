@@ -1,0 +1,39 @@
+#+TITLE: Named-Starting-Points.md says the CLI reads its checkout and resolves locally, and also that it reads only through REST
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: low
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run)
+  :area: =crates/ah-cli/src/starting_points.rs:270-345=, =crates/ah-named-starting-points/src/stale.rs:160= (=GitLsRemote=, no production caller)
+  :spec: =specs/Named-Starting-Points.md:149=, :156, :162 vs :174
+  :class: CONTRADICTS
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  Lines 149, 156 and 162 describe a CLI path in a checkout:
+  - "a CLI in a checkout reads its own workspace file";
+  - "=resolve= where the caller may fetch (the CLI in a checkout)";
+  - "Where the caller has a checkout's network access (the CLI) the heads of
+    tracked refs are read with =git ls-remote=".
+
+  Line 174 says the commands "read through the REST server". The code does
+  only that: list, show and resolve call =target.get_json(…)=
+  (starting_points.rs:270-345). =GitLsRemote= is re-exported but called by
+  nothing in production, and the CLI never builds a =DefinitionCatalog=
+  locally.
+
+* Expected
+
+  The spec describes one CLI behaviour. If the local path is intended, it is
+  built (and :174 changes); otherwise :149/:156/:162 lose their CLI clauses
+  and =GitLsRemote= is dropped or reserved.
+
+* Reproduction / test idea
+
+  Doc check. Behaviour today: =ah starting-points resolve web --workspace
+  ws_…= in a checkout with no server fails to connect instead of resolving
+  locally.

@@ -1,0 +1,40 @@
+#+TITLE: A structural error in a starting-point definition (a wrong type, an unknown nested key) names no field
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: low
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run)
+  :area: =crates/ah-named-starting-points/src/definition.rs:291-330=, :526-537
+  :spec: =specs/Named-Starting-Points.md:147=
+  :class: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  Spec line 147: "Each refusal names the field it concerns … a structural
+  error (a wrong type) is reported as a schema violation of that field."
+
+  =parse_definition= deserializes with =serde_json::from_value=, which carries
+  no path. Its =structural_field= helper returns only the first unknown top-
+  level key. A wrong type (=cache.mode = 5=, =cache = "x"=) or an unknown key
+  inside =source=, =cache= or =recipe= is therefore reported with =field: ""=.
+  No test covers =SchemaViolation=.
+
+  Related: any =paths.isolation= value other than =focus-only= (=none=, a
+  typo) is reported as =enforced-path-isolation=, whose message says enforced
+  isolation is unavailable (:526-537).
+
+* Expected
+
+  Structural errors carry the field path (for example via
+  =serde_path_to_error=), and an unknown =isolation= value is a schema
+  violation of =source.paths.isolation=, not =enforced-path-isolation=.
+
+* Reproduction / test idea
+
+  =parse_definition("x",
+  json!({"source":{"workspace":WS,"subset":"web"},"cache":{"mode":5}}), …)=
+  should name =cache.mode=; today the field is empty.
