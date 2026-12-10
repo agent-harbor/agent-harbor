@@ -13,7 +13,7 @@ The daemon serves two categories of functionality:
 1. **Filesystem snapshot management** — ZFS, Btrfs, and AgentHarborFS mount operations that require root for device/mount manipulation.
 2. **Sandbox launch** (macOS) — chroot, privilege drop, and Seatbelt application for sandboxed workloads.
 
-On Linux, sandbox setup uses user namespaces (no daemon involvement needed for namespace/cgroup/seccomp setup). The daemon's role on Linux is limited to snapshot and mount operations.
+On Linux, sandbox setup uses user namespaces (no daemon involvement needed for namespace/cgroup/seccomp setup). The daemon's role on Linux is limited to snapshot and mount operations, and to one optional step of a sandbox launch: writing the id maps of the sandbox's user namespace so that the sandbox can drop the caller's supplementary groups ([Sandbox user namespace mapping](#sandbox-user-namespace-mapping-linux)). A sandbox launches without it.
 
 ---
 
@@ -93,10 +93,25 @@ The rule applies to these requests, which are every `Request` variant whose payl
 
 This is the rule the daemon has always stated for sandbox launches. Before 2026-12-01 it was applied only to `LaunchAgentHarborFsSandbox` and (uid only) `RegisterDecisionToken`; the FUSE and interpose mounts used the requested identity unchecked, so a peer able to open the socket could have the root daemon run a FUSE host as root or an interpose daemon as another user (`issues/2026-12-01-the-snapshot-daemon-runs-fuse-and-interpose-hosts-as-whatever-uid-the-request-names.org`).
 
+`MapSandboxUserNamespace` also carries a uid and a gid, under a stricter rule of its own ([Sandbox user namespace mapping](#sandbox-user-namespace-mapping-linux)): any peer, root included, may name only its own uid and its primary gid.
+
 Clients therefore name an identity they hold. A non-root AgentHarborFS client names its effective uid, and the workspace directory's group when it holds that group (as its effective gid, or on Linux as a supplementary group), otherwise its effective gid. A root client names the workspace directory's owner, as before. The macOS sandbox launch and the FUSE helpers name the caller's effective uid and gid.
 
 Per-principal scoping of the ZFS dataset allowlist by socket credentials is
 planned in [Per-principal ZFS dataset scoping](#per-principal-zfs-dataset-scoping).
+
+### Sandbox user namespace mapping (Linux)
+
+`MapSandboxUserNamespace { pid, uid, gid, inside_uid, inside_gid }` writes the `uid_map` and `gid_map` of a sandbox's new user namespace and leaves its `setgroups` allowed ([`user_namespace_map.rs`](../../crates/ah-fs-snapshots-daemon/src/user_namespace_map.rs)). A launcher that writes a `gid_map` without `CAP_SETGID` over the namespace's parent must first write `deny` to the namespace's `setgroups`, and then no process in the namespace can change its supplementary groups: the workload keeps every group of the caller, shown as the overflow gid and still honoured by the kernel ([user_namespaces(7)](https://man7.org/linux/man-pages/man7/user_namespaces.7.html), "The /proc/[pid]/setgroups file"). The daemon holds that capability, so the sandbox's first child can set the caller's primary gid as its only supplementary group ([Local Sandboxing on Linux § 10](Local-Sandboxing-on-Linux.md#10-privilege-model--hardening)).
+
+The daemon maps exactly one uid, the peer's, and one gid, the peer's **primary** gid, each to the inside id the request names. It never maps a supplementary group, even one the peer holds: with `setgroups` allowed, the namespace's root may set any gid mapped in it, so a mapped supplementary group is one the sandbox could keep. A request for another uid or gid is refused for every peer, root included. The daemon then maps the namespace only for a process that
+
+- is a child of the peer (its parent is the peer's pid, from `SO_PEERCRED`), runs as the peer's uid and primary gid alone, and is not the peer;
+- is in a user namespace of its own, which the peer's uid owns (`NS_GET_OWNER_UID`) and whose parent is the daemon's namespace (`NS_GET_PARENT`), with `setgroups` still allowed and nothing mapped yet.
+
+That is a namespace the peer could map itself, but for leaving `setgroups` allowed. Every check and both writes go through one descriptor of the process's `/proc/<pid>` directory, which keeps naming that process if the pid is reused; the map files are opened before the namespace is checked again, so they write the maps of the namespace that was checked. A refusal writes nothing and returns an `Error` response.
+
+What the peer gains is the power to drop its own supplementary groups in that namespace. Dropping a group can widen access to a file whose group permissions are narrower than its permissions for others: the reason the kernel denies `setgroups` to an unprivileged mapper (CVE-2014-8989). Only a peer that can open the daemon's socket can ask. A launch without the daemon (not installed, not reachable, too old for the request, or refusing it) maps the namespace itself, as before, and logs a warning that the sandbox keeps the caller's supplementary groups.
 
 ---
 
@@ -135,6 +150,7 @@ File descriptors (for PTY forwarding) are passed out‑of‑band via `SCM_RIGHTS
 | `StatusAgentHarborFsInterpose`         | Query interpose daemon status                  | macOS       |
 | `MountAgentHarborFsInterposeWithHints` | Mount interpose with socket/runtime hints      | macOS       |
 | `LaunchAgentHarborFsSandbox`           | Launch a sandboxed process (chroot + Seatbelt) | macOS       |
+| `MapSandboxUserNamespace`              | Map a sandbox's user namespace (setgroups on)  | Linux       |
 
 ### Response types
 

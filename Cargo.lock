@@ -18030,11 +18030,13 @@ version = "0.6.19"
 dependencies = [
  "ah-domain-types",
  "ah-egress-broker",
+ "ah-fs-snapshots-daemon",
  "ah-proc-contain",
  "ah-process-output",
  "ah-sudo-broker",
  "anyhow",
  "ci-skip-tracker",
+ "ethereum_ssz",
  "nix 0.27.1",
  "sandbox-cgroups",
  "sandbox-devices",

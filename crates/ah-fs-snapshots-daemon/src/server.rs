@@ -201,6 +201,10 @@ pub struct PeerCred {
     /// The peer's supplementary groups, where the platform reports them
     /// (Linux `SO_PEERGROUPS`); empty otherwise.
     pub supplementary_gids: PeerGroups,
+    /// The peer's process id when it connected, where the platform reports
+    /// one (Linux `SO_PEERCRED`); `None` otherwise. A request that names a
+    /// child of the peer (`MapSandboxUserNamespace`) needs it.
+    pub pid: Option<i32>,
 }
 
 impl PeerCred {
@@ -210,7 +214,15 @@ impl PeerCred {
             uid,
             gid,
             supplementary_gids: PeerGroups::EMPTY,
+            pid: None,
         }
+    }
+
+    /// The same peer, known to run as process `pid`. A pid the kernel could
+    /// not express in the daemon's namespace (zero) leaves it unknown.
+    pub fn with_pid(mut self, pid: i32) -> Self {
+        self.pid = (pid > 0).then_some(pid);
+        self
     }
 
     /// The same peer, additionally holding `groups` as supplementary groups.
@@ -1496,7 +1508,7 @@ async fn handle_client(
                     "Captured peer credentials from socket"
                 );
                 use std::os::unix::io::AsRawFd;
-                let peer = PeerCred::new(cred.uid(), cred.gid());
+                let peer = PeerCred::new(cred.uid(), cred.gid()).with_pid(cred.pid());
                 // Without the supplementary groups only the primary gid
                 // authorises a group, which refuses more, never less.
                 Some(match peer_supplementary_groups(socket.as_raw_fd()) {
@@ -2294,6 +2306,28 @@ impl DaemonState {
                 }
                 let _guard = self.zfs_mutations.lock().await;
                 handle_zfs_unmount_exact(target, policy).await
+            }
+            Request::MapSandboxUserNamespace(req) => {
+                // SECURITY: authorised against the peer's socket credentials
+                // alone (its own uid and primary gid, a child it started), in
+                // `user_namespace_map`, before anything is opened.
+                #[cfg(target_os = "linux")]
+                {
+                    tokio::task::spawn_blocking(move || {
+                        crate::user_namespace_map::handle(req, peer_cred)
+                    })
+                    .await
+                    .unwrap_or_else(|e| {
+                        Response::error(format!("MapSandboxUserNamespace failed: {e}"))
+                    })
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = req;
+                    Response::error(
+                        "MapSandboxUserNamespace: user namespaces exist only on Linux".to_string(),
+                    )
+                }
             }
             Request::PrepareZfsCloneTeardownExact((target, policy)) => {
                 let target = match decode_zfs_wire_target(target, "exact ZFS teardown target") {

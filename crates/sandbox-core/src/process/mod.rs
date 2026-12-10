@@ -69,6 +69,9 @@ pub mod hosts_only;
 /// Writable directories pinned by descriptor at validation and mounted only
 /// after their identity is verified in the sandbox (no swap window).
 mod pinned;
+/// The root snapshots daemon maps the sandbox's user namespace with
+/// `setgroups` allowed, so the sandbox drops the caller's supplementary groups.
+mod privileged_id_map;
 /// The sandbox setup in a freshly executed, single-threaded helper process
 /// (the fork-safety boundary of [`ProcessManager`]).
 mod setup_helper;
@@ -304,6 +307,69 @@ fn read_inside_id_from_proc(path: &str) -> Option<u32> {
 
 fn identity_id_map(id: u32) -> String {
     format!("{id} {id} 1")
+}
+
+/// How the parent mapped the sandbox's user namespace. The parent tells the
+/// first child with one byte once the maps are written ('F' when it could
+/// not write them).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChildIdMapping {
+    /// Two UIDs or more: the setup may drop to the caller's real identity
+    /// later ('2').
+    SeveralUids,
+    /// One UID, mapped by the launch itself with `setgroups` denied: the
+    /// caller's supplementary groups stay ('O').
+    SingleUid,
+    /// The caller's UID and primary GID alone, mapped by the root daemon
+    /// with `setgroups` allowed: the child drops the caller's other groups
+    /// first ('G'; [`privileged_id_map`]).
+    DaemonMapped,
+}
+
+impl ChildIdMapping {
+    /// The byte the parent sends.
+    const fn sync_byte(self) -> u8 {
+        match self {
+            Self::SeveralUids => b'2',
+            Self::SingleUid => b'O',
+            Self::DaemonMapped => b'G',
+        }
+    }
+
+    /// The mapping a byte from the parent announces; `None` for 'F' and
+    /// anything else.
+    const fn from_sync_byte(byte: u8) -> Option<Self> {
+        match byte {
+            b'2' => Some(Self::SeveralUids),
+            b'O' => Some(Self::SingleUid),
+            b'G' => Some(Self::DaemonMapped),
+            _ => None,
+        }
+    }
+}
+
+/// Make `gid`, the primary GID inside the namespace, the calling process's
+/// only supplementary group, and check that it is: a namespace the root
+/// daemon mapped allows `setgroups(2)` and maps no other GID
+/// (user_namespaces(7)). An error leaves the caller's groups in place; the
+/// launch must then fail.
+fn keep_only_the_primary_group(gid: Gid) -> Result<()> {
+    nix::unistd::setgroups(&[gid]).map_err(|e| {
+        Error::Namespace(format!(
+            "Failed to drop the caller's supplementary groups (setgroups to GID {gid}): {e}"
+        ))
+    })?;
+    let groups = nix::unistd::getgroups().map_err(|e| {
+        Error::Namespace(format!(
+            "Failed to check the sandbox's supplementary groups: {e}"
+        ))
+    })?;
+    if groups != [gid] {
+        return Err(Error::Namespace(format!(
+            "The sandbox's supplementary groups are {groups:?} after dropping them to GID {gid}"
+        )));
+    }
+    Ok(())
 }
 
 /// Parse /etc/subuid or /etc/subgid to find subordinate ranges for a user.
@@ -2025,6 +2091,22 @@ impl ProcessManager {
         // getuid() reports the inside-ns id, for the children).
         let host = HostIdentity::current();
         let (uid, gid) = (host.uid, host.gid);
+        // Whether the root snapshots daemon is asked to map the user
+        // namespace, so the sandbox drops the caller's supplementary groups
+        // ([`privileged_id_map`]). Decided before forking: the daemon's
+        // socket is resolved from the environment
+        // (`AH_FS_SNAPSHOTS_DAEMON_SOCKET`, else this installation's socket).
+        let privileged_mapping = match self.namespace_config.as_ref() {
+            Some(ns_config) if ns_config.user_ns => privileged_id_map::Plan::for_launch(
+                ns_config.uid_map.as_deref(),
+                ns_config.gid_map.as_deref(),
+                uid,
+                gid,
+                privileged_id_map::caller_groups().as_deref(),
+                ah_domain_types::get_default_socket_path,
+            ),
+            _ => privileged_id_map::Plan::NothingToDrop,
+        };
         // Our own PID, for the parent-death race check in the first child.
         let supervisor_pid = nix::unistd::getpid();
         // The supervisor's working directory, by path, for a launch that
@@ -2222,15 +2304,15 @@ impl ProcessManager {
                         }
 
                         // Write UID/GID mappings for the child from the parent namespace
-                        // Returns true if 2+ UIDs were mapped (privilege dropping is possible)
-                        let has_uid_1 = match self.write_child_mappings(
+                        let mapping = match self.write_child_mappings(
                             child,
                             ns_config,
                             uid,
                             gid,
                             host.user.as_deref(),
+                            &privileged_mapping,
                         ) {
-                            Ok(has_uid_1) => has_uid_1,
+                            Ok(mapping) => mapping,
                             Err(e) => {
                                 error!("Parent failed to write child mappings: {}", e);
                                 // Clean up namespace fds if opened
@@ -2252,11 +2334,9 @@ impl ProcessManager {
                             }
                         };
 
-                        // Signal child that mappings are complete:
-                        // - '2' = 2 UIDs mapped, privilege dropping to UID 1 is possible
-                        // - 'O' = single UID mapped, privilege dropping not possible
-                        let sync_byte = if has_uid_1 { b"2" } else { b"O" };
-                        if let Err(e) = nix_write(parent_to_child_write, sync_byte) {
+                        // Signal child that mappings are complete, and how
+                        // they were made (`ChildIdMapping::sync_byte`).
+                        if let Err(e) = nix_write(parent_to_child_write, &[mapping.sync_byte()]) {
                             // Clean up namespace fds if opened
                             if let Some((net_fd, user_fd)) = ns_fds {
                                 if net_fd >= 0 {
@@ -2276,10 +2356,7 @@ impl ProcessManager {
                                 e
                             )));
                         }
-                        debug!(
-                            "Parent completed uid_map/gid_map setup for child (has_uid_1={})",
-                            has_uid_1
-                        );
+                        debug!("Parent completed uid_map/gid_map setup for child ({mapping:?})");
                     }
                 }
 
@@ -2386,8 +2463,10 @@ impl ProcessManager {
     /// This must be called from the parent process (in the parent user namespace)
     /// after the child has created its user namespace via unshare().
     ///
-    /// Returns `true` if 2+ UIDs were mapped (enabling privilege dropping to UID 1),
-    /// or `false` if only a single UID was mapped (privilege dropping not possible).
+    /// Where the launch writes a map itself, it must deny `setgroups` first,
+    /// and the sandbox then keeps the caller's supplementary groups; the root
+    /// daemon is asked first, as `privileged` says ([`privileged_id_map`]).
+    /// The result says how the namespace was mapped.
     fn write_child_mappings(
         &self,
         child_pid: Pid,
@@ -2395,14 +2474,37 @@ impl ProcessManager {
         parent_uid: u32,
         parent_gid: u32,
         username: Option<&str>,
-    ) -> Result<bool> {
+        privileged: &privileged_id_map::Plan,
+    ) -> Result<ChildIdMapping> {
         let proc_path = format!("/proc/{}", child_pid);
         // Captured before forking: reading the environment here would hold
         // std's environment lock while sibling launches fork (see ChildEnv).
         let username = username.unwrap_or("nobody");
+        // Ask the root daemon to map the namespace, with `setgroups` allowed.
+        let map_through_the_daemon = || {
+            let pid = u32::try_from(child_pid.as_raw()).unwrap_or(0);
+            match privileged.map(pid, parent_uid, parent_gid) {
+                privileged_id_map::Outcome::Mapped => {
+                    info!(
+                        "The root snapshots daemon mapped the sandbox's user namespace \
+                         (uid {parent_uid}, gid {parent_gid}); the sandbox drops the caller's \
+                         supplementary groups"
+                    );
+                    true
+                }
+                privileged_id_map::Outcome::NotAsked => false,
+                privileged_id_map::Outcome::Refused(reason) => {
+                    warn!(reason = %reason, "{}", privileged_id_map::FALLBACK_WARNING);
+                    false
+                }
+            }
+        };
 
         // Check if user-provided custom mappings are configured
         if config.uid_map.is_some() || config.gid_map.is_some() {
+            if map_through_the_daemon() {
+                return Ok(ChildIdMapping::DaemonMapped);
+            }
             // For direct writes, we must deny setgroups first (required since Linux 3.19)
             let setgroups_path = format!("{}/setgroups", proc_path);
             if let Err(e) = self.write_mapping_file(&setgroups_path, "deny") {
@@ -2431,7 +2533,11 @@ impl ProcessManager {
                 .split_whitespace()
                 .nth(2)
                 .is_some_and(|count| count.parse::<u32>().is_ok_and(|c| c >= 2));
-            return Ok(has_uid_1);
+            return Ok(if has_uid_1 {
+                ChildIdMapping::SeveralUids
+            } else {
+                ChildIdMapping::SingleUid
+            });
         }
 
         // Try to use newuidmap/newgidmap with subordinate ID ranges for devcontainer-like behavior.
@@ -2495,7 +2601,7 @@ impl ProcessManager {
                         parent_gid,
                         parent_gid
                     );
-                    return Ok(true);
+                    return Ok(ChildIdMapping::SeveralUids);
                 }
                 (Ok(uid_out), Ok(gid_out)) => {
                     // One or both commands failed
@@ -2532,6 +2638,10 @@ impl ProcessManager {
         // Keeping the numeric identity prevents sandboxed tools from treating
         // the caller as root while retaining the kernel's user-namespace
         // isolation. Privilege dropping is unnecessary with this mapping.
+        // The root daemon writes the same maps with `setgroups` allowed.
+        if map_through_the_daemon() {
+            return Ok(ChildIdMapping::DaemonMapped);
+        }
         debug!(
             "UID mapping preparation: username={} parent_uid={} (single UID mapping, privilege drop disabled)",
             username, parent_uid
@@ -2557,7 +2667,7 @@ impl ProcessManager {
             "Parent wrote uid_map='{}', gid_map='{}' for child {} (single-UID, no privilege drop)",
             uid_map, gid_map, child_pid
         );
-        Ok(false)
+        Ok(ChildIdMapping::SingleUid)
     }
 
     /// Write content to a file (used for /proc/.../uid_map, gid_map, setgroups)
@@ -2643,21 +2753,27 @@ impl ProcessManager {
             read(parent_to_child_read, &mut buf)
                 .map_err(|e| Error::Namespace(format!("Failed to read parent sync: {}", e)))?;
 
-            // Sync byte meanings:
-            // - '2' = 2 UIDs mapped, privilege dropping to UID 1 is possible
-            // - 'O' = single UID mapped, privilege dropping not possible
-            // - 'F' = mapping failed
-            match buf[0] {
-                b'2' => {
+            // Sync byte meanings (`ChildIdMapping::sync_byte`), and 'F'
+            // when the mapping failed.
+            let mut drop_supplementary_groups = false;
+            match ChildIdMapping::from_sync_byte(buf[0]) {
+                Some(ChildIdMapping::SeveralUids) => {
                     debug!("Child received '2': 2 UIDs mapped, privilege dropping possible");
                     can_drop_to_uid_1 = true;
                 }
-                b'O' => {
+                Some(ChildIdMapping::SingleUid) => {
                     debug!(
                         "Child received 'O': single UID mapped, privilege dropping not available"
                     );
                 }
-                _ => {
+                Some(ChildIdMapping::DaemonMapped) => {
+                    debug!(
+                        "Child received 'G': the root daemon mapped one UID and the primary GID \
+                         with setgroups allowed; dropping the supplementary groups"
+                    );
+                    drop_supplementary_groups = true;
+                }
+                None => {
                     return Err(Error::Namespace(
                         "Parent failed to set up uid_map/gid_map".to_string(),
                     ));
@@ -2676,6 +2792,16 @@ impl ProcessManager {
             // parent chose.
             let inside_uid = read_inside_id_from_proc("/proc/self/uid_map").unwrap_or(0);
             let inside_gid = read_inside_id_from_proc("/proc/self/gid_map").unwrap_or(0);
+
+            // Keep the primary gid, the only gid mapped, as the only
+            // supplementary group, before anything else runs in the
+            // namespace: every process of the sandbox descends from this one.
+            // Nothing else is mapped, so no process in the namespace can take
+            // another group back. Fail closed: a sandbox that should have
+            // dropped the groups and did not is not started.
+            if drop_supplementary_groups {
+                keep_only_the_primary_group(Gid::from_raw(inside_gid))?;
+            }
 
             // Set GID before UID: dropping/changing UID can remove the
             // capability needed to finish the group transition.
@@ -5118,6 +5244,27 @@ mod tests {
     #[test]
     fn single_id_fallback_preserves_the_callers_numeric_identity() {
         assert_eq!(identity_id_map(1001), "1001 1001 1");
+    }
+
+    /// The child reads back every mapping the parent announces, and only
+    /// those: 'F' (and any other byte) fails the setup, so a parent that
+    /// could not map the namespace never starts a sandbox that keeps groups
+    /// it was meant to drop.
+    #[test]
+    fn the_supplementary_groups_sync_byte_names_one_mapping_each() {
+        for mapping in [
+            ChildIdMapping::SeveralUids,
+            ChildIdMapping::SingleUid,
+            ChildIdMapping::DaemonMapped,
+        ] {
+            assert_eq!(
+                ChildIdMapping::from_sync_byte(mapping.sync_byte()),
+                Some(mapping)
+            );
+        }
+        assert_eq!(ChildIdMapping::DaemonMapped.sync_byte(), b'G');
+        assert_eq!(ChildIdMapping::from_sync_byte(b'F'), None);
+        assert_eq!(ChildIdMapping::from_sync_byte(0), None);
     }
 
     /// The workload environment replaces values in place, keeps insertion

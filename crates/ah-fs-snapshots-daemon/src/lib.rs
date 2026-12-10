@@ -23,6 +23,8 @@ pub mod server;
 #[cfg(unix)]
 mod supervisor_process;
 pub mod types;
+#[cfg(target_os = "linux")]
+mod user_namespace_map;
 
 #[cfg(all(test, unix))]
 mod tests {

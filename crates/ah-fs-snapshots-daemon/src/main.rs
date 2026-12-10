@@ -44,6 +44,8 @@ mod server;
 mod supervisor_process;
 #[cfg(unix)]
 mod types;
+#[cfg(target_os = "linux")]
+mod user_namespace_map;
 
 // Re-use the library's client module for socket path computation
 #[cfg(unix)]

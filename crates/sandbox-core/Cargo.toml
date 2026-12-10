@@ -54,7 +54,16 @@ tracing = { workspace = true }
 # `ah-sudo-broker` hosts the consolidated broker (`Broker::bind_with_domain`) the
 # EG2a e2e drives the domain request through the ONE socket with.
 ah-egress-broker = { workspace = true }
+# The supplementary-groups tests (`tests/supplementary_groups_e2e.rs`) serve the
+# root snapshots daemon in-process, so the sandbox's user namespace is mapped
+# by the daemon's own code, and `process::privileged_id_map`'s unit tests check
+# its request against the daemon's types. Another dev-dependency cycle (the daemon reaches
+# sandbox-core through ah-core); `ah-sudo-broker` already builds it here.
+ah-fs-snapshots-daemon = { workspace = true }
 ah-sudo-broker = { workspace = true }
 ci-skip-tracker = { workspace = true }
+# The daemon's own SSZ encoding, against which `process::privileged_id_map`'s
+# hand-written request is checked.
+ethereum_ssz = { workspace = true }
 serial_test = { version = "3", features = ["file_locks"] }
 tempfile = { workspace = true }

@@ -156,6 +156,36 @@ pub enum Request {
     /// [`Response::SuccessWithList`] with a JSON [`ZfsCloneTeardownPlan`].
     /// Appended to preserve every existing selector.
     PrepareZfsCloneTeardownExact((Vec<u8>, ZfsExactResourcePolicy)),
+    /// Write the id maps of a sandbox's new user namespace and leave its
+    /// `setgroups` allowed, so the sandbox can drop the caller's
+    /// supplementary groups (Linux; an unprivileged writer must deny
+    /// `setgroups` first, after which they can never be dropped). The daemon
+    /// maps only the peer's own uid and its primary gid, for a child of the
+    /// peer in a fresh user namespace the peer owns: `user_namespace_map` has
+    /// the rules. Answers [`Response::Success`] or [`Response::Error`]. A
+    /// daemon that predates it closes the connection without an answer,
+    /// which the client takes for "unsupported". Appended to preserve every
+    /// existing selector.
+    MapSandboxUserNamespace(SandboxUserNamespaceMapRequest),
+}
+
+/// The payload of [`Request::MapSandboxUserNamespace`]: whose user namespace
+/// to map, and to what. Fixed-size fields only, so its SSZ encoding is five
+/// little-endian `u32`s after the selector; `sandbox-core` writes the request
+/// by hand, and `request_ssz_map_sandbox_user_namespace_layout` pins it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
+pub struct SandboxUserNamespaceMapRequest {
+    /// The process whose user namespace is mapped: the sandbox's first
+    /// child, which has just created it. Must be a child of the peer.
+    pub pid: u32,
+    /// The uid mapped (outside the namespace): the peer's own.
+    pub uid: u32,
+    /// The gid mapped (outside the namespace): the peer's primary gid.
+    pub gid: u32,
+    /// What `uid` is inside the namespace.
+    pub inside_uid: u32,
+    /// What `gid` is inside the namespace.
+    pub inside_gid: u32,
 }
 
 /// What [`Request::PrepareZfsCloneTeardownExact`] did, and what the clone's
@@ -646,6 +676,7 @@ impl Request {
             Self::UnmountZfsExact(..) => "UnmountZfsExact",
             Self::ConfirmZfsAbsentExact(..) => "ConfirmZfsAbsentExact",
             Self::PrepareZfsCloneTeardownExact(..) => "PrepareZfsCloneTeardownExact",
+            Self::MapSandboxUserNamespace(..) => "MapSandboxUserNamespace",
         }
     }
 
@@ -944,6 +975,36 @@ mod tests {
         }
     }
 
+    /// `sandbox-core` writes `MapSandboxUserNamespace` by hand
+    /// (`sandbox_core::process::privileged_id_map`): selector 37, then `pid`,
+    /// `uid`, `gid`, `inside_uid` and `inside_gid` as little-endian `u32`s,
+    /// with no offsets. This pins that layout.
+    #[test]
+    fn request_ssz_map_sandbox_user_namespace_layout() {
+        let request = Request::MapSandboxUserNamespace(SandboxUserNamespaceMapRequest {
+            pid: 0x0403_0201,
+            uid: 1000,
+            gid: 100,
+            inside_uid: 0,
+            inside_gid: 0x0102_0304,
+        });
+        let encoded = request.as_ssz_bytes();
+        assert_eq!(
+            encoded,
+            [
+                vec![37],
+                vec![1, 2, 3, 4],
+                1000u32.to_le_bytes().to_vec(),
+                100u32.to_le_bytes().to_vec(),
+                vec![0, 0, 0, 0],
+                vec![4, 3, 2, 1],
+            ]
+            .concat()
+        );
+        assert_eq!(Request::from_ssz_bytes(&encoded).expect("decode"), request);
+        assert_eq!(request.kind(), "MapSandboxUserNamespace");
+    }
+
     /// Request variants up through RecoverAgentHarborFsWedge predate the owned ZFS
     /// requests on the current development line. Their union selectors must
     /// remain byte-stable forever.
@@ -1049,6 +1110,16 @@ mod tests {
             (24, Request::recover_agentharborfs_wedge()),
             (29, Request::ValidateZfsOwnedProtocol(vec![])),
             (31, Request::ValidateZfsOwnedCreateProtocol(vec![])),
+            (
+                37,
+                Request::MapSandboxUserNamespace(SandboxUserNamespaceMapRequest {
+                    pid: 0,
+                    uid: 0,
+                    gid: 0,
+                    inside_uid: 0,
+                    inside_gid: 0,
+                }),
+            ),
         ];
         for (selector, request) in requests {
             let encoded = request.as_ssz_bytes();
