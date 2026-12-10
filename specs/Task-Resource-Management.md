@@ -751,6 +751,37 @@ snapshot.
   own cooperation. Order: bump epoch → issue idempotent terminate → confirm
   terminated → launch replacement.
 
+  **Which instance is the stale one (substrate birth identity).** _Operator
+  decision 2026-12-09; this text is pending the operator's review of this
+  edit._ This is an authoritative requirement for every substrate STONITH:
+  - **Outcome.** The stale instance is the one under the lease's recorded id
+    that carries the stale lease's own R3 owning-lease tag (`ah-lease-id`).
+    The terminate acts only on that instance, and the confirmation that the
+    stale instance is gone holds when no instance under the id carries that
+    tag. An instance under the same id without that tag, or with another
+    lease's, is not the stale one: it is never terminated by this fence, and
+    its presence does not keep the stale instance from counting as absent.
+  - **Known limit (accepted).** GCE and Incus delete an instance by name with
+    no precondition, so between the tag check and the delete another instance
+    can take the name and be deleted in the stale one's place. The fence
+    re-reads the instance's tag immediately before the delete and again after
+    it, and records both readings with the outcome; the window that remains is
+    accepted by the operator's decision of 2026-12-09.
+  - **Untagged instance.** _Proposal, pending the operator's decision:_ an
+    instance created before R3 tagging carries no owning-lease tag, so it can
+    be neither confirmed as the stale one nor told apart from a newcomer. The
+    fence does not terminate it and does not count the stale instance absent
+    while it is there: the replacement stays blocked (rule 8.6), and the
+    instance is reported to the operator as unverifiable, as R3 treats an
+    unassignable resource.
+  - **Rationale.** Where an instance's id is its name, an id alone cannot tell
+    the stale instance from a recreation that reused it, and the lease tag is
+    already written on every create.
+  - **Observation.** Satisfaction is observed when a recreated instance that
+    takes the stale one's id under another lease survives the fence while the
+    stale one is confirmed gone, on the stateful simulator keyed by name and on
+    Incus.
+
 - **8.4 Resume from a fenced snapshot, not from live state.** The replacement
   resumes the branch from its **last fenced snapshot**
   ([Session-Leadership-Migration.md](Session-Leadership-Migration.md)) plus the
