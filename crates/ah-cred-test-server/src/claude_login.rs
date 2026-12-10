@@ -20,7 +20,9 @@
 //!   a "Continue with email" button) — or, when this context has a pending
 //!   sign-in, the code-entry page ("Check your email", a "Verification code"
 //!   field, a "Verify" button and "Use a different email", which starts over).
-//!   A signed-in context is sent to `/new`.
+//!   A signed-in context is sent to `/new`, unless the page is the
+//!   re-authentication page (`/login?reauth=1`), which claude.ai shows a
+//!   signed-in browser when its authorize page wants a fresh sign-in.
 //! * `POST /login/email` records a pending sign-in for the context and "mails"
 //!   the sign-in message ([`SignInMail`]) into the outbox
 //!   ([`ClaudeLoginHandle::take_outbox`]); the test harness delivers it to the
@@ -96,6 +98,11 @@ pub enum LinkContext {
     /// Every context gets the "use this code" page (the provider decided the
     /// link was opened elsewhere).
     AlwaysForeign,
+    /// claude.ai's live shape (sampled 2026-12-10, m1-mini): every context,
+    /// the requesting one included, gets "Use verification code to
+    /// continue" with the code and a "Sign in here instead" button, which
+    /// signs the opening context in (`POST /magic-link/sign-in-here`).
+    CodePageWithSignInHere,
 }
 
 /// The mock's behaviour.
@@ -181,6 +188,8 @@ pub struct ClaudeLoginStats {
     pub human_check_pages: u32,
     /// Valid magic links answered with the configured off-site redirect.
     pub redirected_links: u32,
+    /// Sign-ins by "Sign in here instead" on the link's code page.
+    pub sign_in_here: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -305,6 +314,7 @@ pub async fn serve_claude_login(
         .route("/login/verify", post(verify_code))
         .route("/login/restart", post(restart))
         .route("/magic-link", get(magic_link))
+        .route("/magic-link/sign-in-here", post(sign_in_here))
         .route("/challenge", get(challenge))
         .route("/new", get(signed_in_page))
         .with_state(Arc::clone(&shared));
@@ -407,8 +417,21 @@ fn code_form(notice: Option<&str>) -> String {
     )
 }
 
-async fn login_page(State(shared): State<AppState>, headers: HeaderMap) -> Response {
+/// `GET /login`'s query: `reauth=1` asks a signed-in context to sign in
+/// again.
+#[derive(Deserialize, Default)]
+struct LoginQuery {
+    #[serde(default)]
+    reauth: Option<String>,
+}
+
+async fn login_page(
+    State(shared): State<AppState>,
+    Query(query): Query<LoginQuery>,
+    headers: HeaderMap,
+) -> Response {
     let (context, set) = context_of(&headers);
+    let reauth = query.reauth.as_deref() == Some("1");
     let state = shared.lock();
     if state.human_check {
         drop(state);
@@ -417,7 +440,7 @@ async fn login_page(State(shared): State<AppState>, headers: HeaderMap) -> Respo
             set,
         );
     }
-    if signed_in(&state, &headers) {
+    if signed_in(&state, &headers) && !reauth {
         return with_cookie(Redirect::to("/new").into_response(), set);
     }
     let body = if state.pending.contains_key(&context) {
@@ -555,6 +578,25 @@ async fn magic_link(
         return sign_in(&mut state, &context, set);
     }
     state.stats.foreign_link_opens += 1;
+    if state.config.link_context == LinkContext::CodePageWithSignInHere {
+        return with_cookie(
+            Html(page(
+                "Use verification code to continue",
+                &format!(
+                    "<p>Enter this verification code where you first tried to sign in</p>\
+                     <p>{}</p>\
+                     <form method=\"post\" action=\"/magic-link/sign-in-here\">\
+                       <input type=\"hidden\" name=\"token\" value=\"{}\">\
+                       <button type=\"submit\">Sign in here instead</button>\
+                     </form>",
+                    escape(&code),
+                    escape(&query.token)
+                ),
+            ))
+            .into_response(),
+            set,
+        );
+    }
     with_cookie(
         Html(page(
             "Use this code to sign in",
@@ -567,6 +609,35 @@ async fn magic_link(
         .into_response(),
         set,
     )
+}
+
+/// `POST /magic-link/sign-in-here`: the code page's "Sign in here instead"
+/// signs the opening context in with the link's pending sign-in.
+async fn sign_in_here(
+    State(shared): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<LinkQuery>,
+) -> Response {
+    let (_, set) = context_of(&headers);
+    let mut state = shared.lock();
+    let owner = state
+        .pending
+        .iter()
+        .find(|(_, pending)| !form.token.is_empty() && pending.token == form.token)
+        .map(|(owner, _)| owner.clone());
+    let Some(owner) = owner else {
+        state.stats.rejected_links += 1;
+        return with_cookie(
+            Html(page(
+                "This link has expired",
+                "<p>Request a new sign-in link from the sign-in page.</p>",
+            ))
+            .into_response(),
+            set,
+        );
+    };
+    state.stats.sign_in_here += 1;
+    sign_in(&mut state, &owner, set)
 }
 
 #[derive(Deserialize)]

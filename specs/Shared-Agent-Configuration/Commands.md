@@ -97,6 +97,15 @@ Where that section's conditions do not hold, the line follows the preamble in
 the first turn, and an agent that recognises a command only at the start of a
 turn does not expand it. A headless launch is one of those: it has no running
 session to type into, so its one turn is the preamble followed by the line.
+The launch report says so: in a headless launch whose prompt is a command
+line, the command the line names (the line's first word is its native name)
+is reported `partial`, not `delivered`, when the launch's one turn carries
+anything in front of the line (the session preamble, or instructions
+delivered in the first turn), with that loss as its detail. The command is
+in the agent, but the launch prompt does not run it. An agent with a
+system-prompt channel gets the line alone as its turn, so the command stays
+`delivered` there; a command already reported otherwise keeps its line
+(☐ pending approval, SAC-M8, 2026-12-09; operator decision of 2026-12-09).
 
 The translation is exact or refused; it never guesses. Where an agent cannot
 spell something, the command is `unsupported` with the reason:

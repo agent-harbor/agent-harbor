@@ -105,6 +105,15 @@ pub enum Request {
     /// ([`LAUNCH_PROMPT_TOKEN_ENV`]); the recorder takes one per recording.
     /// Appended last, so every earlier variant keeps its union index.
     LaunchPrompt(LaunchPromptPayload),
+    /// The launch that handed this recorder its launch prompt
+    /// ([`Request::LaunchPrompt`]) is starting the agent now: the recorder's
+    /// hold bound for the prompt starts here, not at the hand-over, so the
+    /// time `ah agent start` spends before the agent runs (consent questions
+    /// on the terminal, delivery, sandbox setup) does not use it up
+    /// (`specs/Configuration.md` § "The launch prompt of an `assembly`
+    /// launch"). The payload is the recorder's [`LAUNCH_PROMPT_TOKEN_ENV`],
+    /// UTF-8. Appended last, so every earlier variant keeps its union index.
+    LaunchPromptAgentStarted(Vec<u8>),
 }
 
 /// The environment variable a recorder hands the launch it records: the
@@ -543,6 +552,13 @@ pub enum IpcCommand {
         text: String,
         response_tx: tokio::sync::oneshot::Sender<Response>,
     },
+    /// The launch that handed over the launch prompt is starting the agent
+    /// ([`Request::LaunchPromptAgentStarted`]).
+    LaunchPromptAgentStarted {
+        /// The token the sender presented ([`LAUNCH_PROMPT_TOKEN_ENV`]).
+        token: String,
+        response_tx: tokio::sync::oneshot::Sender<Response>,
+    },
     /// Record a gate report, which came on the gate link
     /// ([`crate::gate_link`]); the link does not wait for the answer.
     Gate {
@@ -861,6 +877,17 @@ async fn handle_connection(
                 .await;
             }
         },
+        Request::LaunchPromptAgentStarted(token) => match String::from_utf8(token) {
+            Ok(token) => IpcCommand::LaunchPromptAgentStarted { token, response_tx },
+            // Answered here: no recorder token is anything but UTF-8.
+            Err(_) => {
+                return write_response(
+                    reader.into_inner(),
+                    &Response::error("the launch prompt token is not UTF-8".into()),
+                )
+                .await;
+            }
+        },
         Request::GateParked(_) | Request::GateDecided(_) => unreachable!("answered above"),
         Request::EnsureDaemon(_) => unreachable!("answered above"),
     };
@@ -1007,6 +1034,14 @@ impl IpcClient {
             prompt: prompt.as_bytes().to_vec(),
         }))
         .await
+    }
+
+    /// Tell the recorder that held this launch's prompt that the agent is
+    /// starting now ([`Request::LaunchPromptAgentStarted`]), with the token
+    /// the recorder handed this launch: the prompt's hold bound starts here.
+    pub async fn notify_launch_prompt_agent_started(&self, token: &str) -> io::Result<Response> {
+        self.send_request(Request::LaunchPromptAgentStarted(token.as_bytes().to_vec()))
+            .await
     }
 
     /// Tell the recorder a deep-research run of its session produced the
@@ -1583,6 +1618,68 @@ mod tests {
         assert!(
             commands.try_recv().is_err(),
             "the refused prompt never reached the recorder"
+        );
+        server.shutdown().await;
+    }
+
+    /// The launch's report that it is starting the agent (the start of the
+    /// launch prompt's hold, `specs/Configuration.md` § "The launch prompt of
+    /// an `assembly` launch") reaches the recorder with the token the sender
+    /// presented, and the recorder's answer reaches the sender; a token that
+    /// is not UTF-8 is refused before the recorder sees it. The variant is
+    /// appended after every earlier one.
+    #[tokio::test]
+    async fn the_agents_start_reaches_the_recorder_with_its_token() {
+        let request = Request::LaunchPromptAgentStarted(b"t".to_vec());
+        let bytes = request.as_ssz_bytes();
+        assert_eq!(Request::from_ssz_bytes(&bytes).expect("decode"), request);
+        let launch_prompt = Request::LaunchPrompt(LaunchPromptPayload {
+            token: Vec::new(),
+            prompt: Vec::new(),
+        });
+        assert_eq!(
+            bytes[0],
+            launch_prompt.as_ssz_bytes()[0] + 1,
+            "appended last"
+        );
+
+        let tmp_dir = tempfile::tempdir().expect("create tempdir");
+        let socket_path = tmp_dir.path().join("recorder.sock");
+        let (server, mut commands) = IpcServer::start(
+            IpcServerConfig {
+                socket_path: socket_path.clone(),
+                daemon_spawner: None,
+            },
+            Arc::new(AtomicU64::new(0)),
+        )
+        .await
+        .expect("start ipc server");
+        let recorder = tokio::spawn(async move {
+            match commands.recv().await {
+                Some(IpcCommand::LaunchPromptAgentStarted { token, response_tx }) => {
+                    let _ = response_tx.send(Response::error("armed".into()));
+                    (token, commands)
+                }
+                other => panic!("expected the agent's start, got {other:?}"),
+            }
+        });
+        let client = IpcClient::new(socket_path.clone());
+        let response = client.notify_launch_prompt_agent_started("token-1").await.expect("send");
+        assert_eq!(response.error_message().as_deref(), Some("armed"));
+        let (token, mut commands) = recorder.await.expect("recorder task");
+        assert_eq!(token, "token-1");
+
+        let refused = client
+            .send_request(Request::LaunchPromptAgentStarted(vec![0xff, 0xfe]))
+            .await
+            .expect("send");
+        assert!(
+            refused.error_message().is_some_and(|m| m.contains("UTF-8")),
+            "{refused:?}"
+        );
+        assert!(
+            commands.try_recv().is_err(),
+            "the refused report never reached the recorder"
         );
         server.shutdown().await;
     }

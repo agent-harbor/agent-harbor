@@ -54,6 +54,7 @@ pub mod budget_approval;
 pub mod budget_pause;
 pub mod budget_release;
 pub mod cache_warmth;
+pub mod call_records;
 pub(crate) mod campaign_telemetry;
 pub mod changes_source;
 pub mod channel_inbound;

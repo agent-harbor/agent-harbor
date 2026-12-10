@@ -142,6 +142,7 @@ impl ConsentTransport for HttpConsent {
     async fn approve(
         &mut self,
         authorize_url: &Url,
+        _consent_origins: &[String],
         _redirected: watch::Receiver<bool>,
     ) -> Result<(), FullLoginError> {
         let client = reqwest::Client::builder()
@@ -300,26 +301,84 @@ fn authorize_url_has_claude_codes_parameters_in_order() {
 }
 
 #[test]
+fn production_consent_origins_are_the_two_the_bundle_names() {
+    // Claude Code 2.1.322 declares the authorize URL on claude.com and
+    // `CLAUDE_AI_ORIGIN: "https://claude.ai"`; the authorize endpoint
+    // answers 307 to claude.ai (measured 2026-12-10).
+    assert_eq!(
+        FullLoginEndpoints::production().consent_origins(),
+        ["https://claude.com", "https://claude.ai"]
+    );
+    // A simulated provider is never paired with the live claude.ai.
+    let simulated = FullLoginEndpoints::with_overrides(
+        Some("http://127.0.0.1:9/cai/oauth/authorize"),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(simulated.consent_origins(), ["http://127.0.0.1:9"]);
+    let two = simulated.with_claude_ai_origin(Some("http://localhost:9")).unwrap();
+    assert_eq!(
+        two.consent_origins(),
+        ["http://127.0.0.1:9", "http://localhost:9"]
+    );
+    let error = FullLoginEndpoints::production()
+        .with_claude_ai_origin(Some("https://claude.example.test"))
+        .unwrap_err();
+    assert_eq!(error.code(), "config", "{error}");
+}
+
+#[test]
 fn consent_page_classification_fails_closed() {
     const ORIGIN: &str = "https://claude.example.test";
+    const SECOND: &str = "https://ai.example.test";
+    let origins = [ORIGIN.to_string(), SECOND.to_string()];
     let ready = ConsentPageState {
         origin: ORIGIN.into(),
+        path: "/cai/oauth/authorize".into(),
         complete: true,
         approve: 1,
         consent: 1,
         ..Default::default()
     };
-    assert_eq!(classify_consent_page(&ready, ORIGIN), ConsentPage::Ready);
+    assert_eq!(classify_consent_page(&ready, &origins), ConsentPage::Ready);
     let with = |f: &dyn Fn(&mut ConsentPageState)| {
         let mut state = ready.clone();
         f(&mut state);
-        classify_consent_page(&state, ORIGIN)
+        classify_consent_page(&state, &origins)
     };
     assert_eq!(with(&|s| s.complete = false), ConsentPage::Wait);
+    // The consent page after the claude.com -> claude.ai hop.
+    assert_eq!(
+        with(&|s| {
+            s.origin = SECOND.into();
+            s.path = "/oauth/authorize".into();
+        }),
+        ConsentPage::Ready
+    );
     assert!(matches!(
         with(&|s| s.origin = "https://login.example.test".into()),
         ConsentPage::NotSignedIn(_)
     ));
+    // claude.ai's reauth page on a consent origin is a sign-in page even
+    // when none of the sign-in locators match and it carries consent-like
+    // elements.
+    for path in ["/login", "/login/", "/Login/sso", "/prefix/login"] {
+        match with(&|s| {
+            s.origin = SECOND.into();
+            s.path = path.into();
+        }) {
+            ConsentPage::ReauthRequired(why) => {
+                assert_eq!(why, format!("the sign-in page of {SECOND}"));
+            }
+            other => panic!("{path}: {other:?}"),
+        }
+    }
+    assert_eq!(
+        with(&|s| s.path = "/loginx".into()),
+        ConsentPage::Ready,
+        "only a `login` segment marks the sign-in page"
+    );
     assert!(matches!(
         with(&|s| s.sign_in = 1),
         ConsentPage::NotSignedIn(_)
