@@ -129,38 +129,3 @@ fn unique_log_path(test_name: &str) -> PathBuf {
         .as_nanos();
     log_dir.join(format!("{test_name}-{}-{unique}.log", std::process::id()))
 }
-
-/// Write a stand-in executable `name` into `dir` and put `dir` first on
-/// `PATH`, so a backend under test runs the stand-in instead of a real
-/// terminal: none is needed, and a real one on a developer's desktop is never
-/// touched.
-///
-/// The stand-in appends each argument it is given to `<dir>/<name>.args`, one
-/// per line, and prints `stdout`. Returns the path of that record, which lets
-/// a test check what the terminal would have received.
-///
-/// Only for a `#[serial_test::serial(env)]` test that holds a
-/// [`crate::test_env::EnvSnapshot`], which puts `PATH` back.
-pub(crate) fn put_stand_in_first_on_path(dir: &Path, name: &str, stdout: &str) -> PathBuf {
-    let record = dir.join(format!("{name}.args"));
-    let script = format!(
-        "#!/bin/sh\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\"; done >> {record}\nprintf '%s\\n' {stdout}\n",
-        record = shell_single_quote(&record.to_string_lossy()),
-        stdout = shell_single_quote(stdout),
-    );
-    ah_test_process_tree::write_executable(dir.join(name), script)
-        .unwrap_or_else(|error| panic!("failed to write the stand-in {name}: {error}"));
-
-    let mut entries = vec![dir.to_path_buf()];
-    entries.extend(std::env::split_paths(
-        &std::env::var_os("PATH").unwrap_or_default(),
-    ));
-    let path = std::env::join_paths(entries).expect("PATH entries must join");
-    std::env::set_var("PATH", path);
-    record
-}
-
-/// `value` as one POSIX shell word.
-fn shell_single_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
-}

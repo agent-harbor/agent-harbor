@@ -36,6 +36,7 @@
 //!
 //! See: <https://sw.kovidgoyal.net/kitty/remote-control/>
 
+use crate::pane_env::{LaunchPlan, PaneEnvLauncher, Word};
 use crate::utils::{TimedCommandError, command_output_with_timeout, sanitize_args_for_logging};
 use ah_mux_core::TestMultiplexer;
 use ah_mux_core::*;
@@ -806,34 +807,69 @@ impl Multiplexer for KittyMultiplexer {
             args.extend_from_slice(&["--cwd".to_string(), cwd.to_string_lossy().to_string()]);
         }
 
-        // Add environment variables if specified
+        // The pane's environment travels in a launcher the pane runs (see
+        // `crate::pane_env`), never as `--env KEY=VALUE` arguments, which put
+        // every value on the `kitty @` command line. The launcher runs the
+        // command as kitty did, `bash -c <cmd>`, or the user's shell.
         // See: https://sw.kovidgoyal.net/kitty/launch/
-        if let Some(env_vars) = opts.env {
-            for (key, value) in env_vars {
-                args.extend_from_slice(&["--env".to_string(), format!("{}={}", key, value)]);
+        let launcher = match opts.env.filter(|env_vars| !env_vars.is_empty()) {
+            Some(env_vars) => {
+                let exec = match initial_cmd {
+                    Some(cmd) => vec![
+                        Word::Literal("bash".into()),
+                        Word::Flag("-c"),
+                        Word::Literal(cmd.into()),
+                    ],
+                    None => vec![Word::PaneShell],
+                };
+                Some(PaneEnvLauncher::create(
+                    env_vars,
+                    &LaunchPlan {
+                        before_exec: None,
+                        exec,
+                    },
+                )?)
             }
-        }
+            None => None,
+        };
 
         // Add initial command if specified (after -- separator as documented)
         // See: https://sw.kovidgoyal.net/kitty/launch/
         // Note: We wrap the command in bash -c to handle complex command lines with arguments
         // We use --hold to keep the window open after the command completes, so the window
         // doesn't immediately close and can still receive focus/commands
-        if let Some(cmd) = initial_cmd {
+        if initial_cmd.is_some() {
             args.push("--hold".to_string());
-            args.push("--".to_string());
-            args.push("bash".to_string());
-            args.push("-c".to_string());
-            args.push(cmd.to_string());
+        }
+        match (&launcher, initial_cmd) {
+            (Some(launcher), _) => {
+                args.push("--".to_string());
+                args.extend(launcher.argv());
+            }
+            (None, Some(cmd)) => {
+                args.push("--".to_string());
+                args.push("bash".to_string());
+                args.push("-c".to_string());
+                args.push(cmd.to_string());
+            }
+            (None, None) => {}
         }
 
         // Convert to slice of &str for the command
         let args_str: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
 
-        // Run the command and capture the pane ID. The `--env` values are a
-        // pane's credentials: log the arguments with them redacted.
-        debug!(args = ?sanitize_args_for_logging(&args_str), "Running kitty launch command for pane split");
+        // Run the command and capture the pane ID. No argument carries an
+        // environment value; the pane's variables are logged by name.
+        debug!(
+            args = ?sanitize_args_for_logging(&args_str),
+            pane_env = ?opts.env.map(RedactedEnv),
+            "Running kitty launch command for pane split"
+        );
+        // Dropping the launcher on an error path removes it.
         let output = self.run_kitty_command(&args_str)?;
+        if let Some(launcher) = launcher {
+            launcher.hand_over();
+        }
         let pane_id = self.parse_pane_id_from_output(&output)?;
 
         info!(pane_id = %pane_id, "kitty pane split successfully");
@@ -3684,23 +3720,32 @@ mod tests {
 
     /// A pane's environment values must never reach the log; their names may.
     ///
-    /// `split_pane` hands the pane environment to kitty as `--env KEY=VALUE`
-    /// arguments. `run_kitty_command` recorded its whole argument list in its
-    /// span (`args = ?args`, at INFO), which the log repeats on every event
-    /// inside the span, and `split_pane` logged the list again at DEBUG. A
-    /// stand-in `kitty` first on `PATH` answers the remote-control call, so no
-    /// kitty instance is needed or touched; its argument record shows the value
-    /// still reaches kitty.
+    /// `split_pane` handed the pane environment to kitty as `--env KEY=VALUE`
+    /// arguments (a private launcher carries it now, see `crate::pane_env`).
+    /// `run_kitty_command` recorded its whole argument list in its span
+    /// (`args = ?args`, at INFO), which the log repeats on every event inside
+    /// the span, and `split_pane` logged the list again at DEBUG. A stand-in
+    /// `kitty` first on `PATH` answers the remote-control call and runs the
+    /// new pane's program, so no kitty instance is needed or touched (see
+    /// `crate::env_transport_tests::Sandbox`); a recorder as the pane's
+    /// command shows the value still reaches the pane.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial(env)]
     fn pane_env_values_never_reach_the_log() {
+        use crate::env_transport_tests::{PaneProgram, RunPanes, Sandbox};
+
         let _env = crate::test_env::EnvSnapshot::take();
-        let bin = tempfile::TempDir::new().expect("create the stand-in directory");
-        let received =
-            crate::test_log_capture::put_stand_in_first_on_path(bin.path(), "kitty", "7");
+        let mut sandbox = Sandbox::new("kitty-pane-env-values-never-reach-the-log");
+        sandbox.stand_in(
+            "kitty",
+            "7",
+            PaneProgram::ArgvAfterDoubleDash,
+            RunPanes::Yes,
+        );
+        let recorder = sandbox.recorder("SECRET_TOKEN");
         let mux = KittyMultiplexer::with_socket_path(
-            bin.path().join("kitty.sock").to_string_lossy().into_owned(),
+            sandbox.bin.join("kitty.sock").to_string_lossy().into_owned(),
         );
 
         let env = [("SECRET_TOKEN", "xyz123")];
@@ -3715,22 +3760,18 @@ mod tests {
                 SplitDirection::Vertical,
                 None,
                 &opts,
-                Some("echo hi"),
+                Some(&recorder.command()),
             )
         });
+        let pane_log = sandbox.save_log();
 
         assert_eq!(
             split.as_deref().ok(),
             Some("7"),
-            "split_pane should succeed against the stand-in: {split:?}; {}",
+            "split_pane should succeed against the stand-in: {split:?}; {}; {pane_log}",
             logs.location()
         );
-        let argv = std::fs::read_to_string(&received).unwrap_or_default();
-        assert!(
-            argv.lines().any(|arg| arg == "SECRET_TOKEN=xyz123"),
-            "kitty must still receive the pane environment; stand-in argv: {}",
-            received.display()
-        );
+        recorder.assert_received("xyz123", &pane_log);
         logs.assert_env_value_never_logged("SECRET_TOKEN", "xyz123");
     }
 }

@@ -9,6 +9,9 @@
 use tracing::{debug, error, info, instrument, warn};
 
 pub mod detection;
+#[cfg(all(test, unix))]
+mod env_transport_tests;
+pub(crate) mod pane_env;
 #[cfg(test)]
 mod test_env;
 #[cfg(all(test, unix))]

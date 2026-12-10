@@ -25,9 +25,8 @@ use std::ffi::OsStr;
 use std::process::{Child, Command, Stdio};
 use tracing::{debug, error, info, instrument, warn};
 
-use crate::utils::{
-    build_env_wrapped_command, env_wrapped_command_for_logging, sanitize_args_for_logging,
-};
+use crate::pane_env::{LaunchPlan, PaneEnvLauncher, Word, path_then};
+use crate::utils::{build_env_wrapped_command, sanitize_args_for_logging};
 use ah_mux_core::{
     CommandOptions, Multiplexer, MuxError, PaneId, SplitDirection, TestMultiplexer, WindowId,
     WindowOptions,
@@ -92,24 +91,11 @@ impl TilixMultiplexer {
     }
 
     /// Run a tilix command with the given arguments
+    #[instrument(skip(args))]
     fn run_tilix_command(&self, args: &[&str]) -> Result<String, MuxError> {
         // Sanitize args for logging: PATH values as $PATH, environment
         // assignment values redacted.
-        self.run_tilix_command_logged_as(args, &sanitize_args_for_logging(args))
-    }
-
-    /// [`Self::run_tilix_command`], logging `logged_args` in place of `args`.
-    ///
-    /// For a caller whose arguments embed values the log must not carry: a
-    /// `--command` built with the pane environment holds the values, so the
-    /// caller renders it without them
-    /// ([`crate::utils::env_wrapped_command_for_logging`]).
-    #[instrument(name = "run_tilix_command", skip(args, logged_args))]
-    fn run_tilix_command_logged_as(
-        &self,
-        args: &[&str],
-        logged_args: &[String],
-    ) -> Result<String, MuxError> {
+        let logged_args = sanitize_args_for_logging(args);
         info!("Running tilix command with args: {:?}", logged_args);
 
         let output = Command::new("tilix").args(args).reliable_output().map_err(|e| {
@@ -252,28 +238,40 @@ impl Multiplexer for TilixMultiplexer {
             args.extend_from_slice(&["--working-directory".to_string(), cwd_str]);
         }
 
-        // The arguments as the log shows them, built alongside `args`.
-        let mut logged_args = sanitize_args_for_logging(&args);
-
-        // Add command if specified
+        // Add command if specified. The pane runs it under `bash -c` with this
+        // process's PATH and the pane's environment, which travel in a
+        // private launcher file (see `crate::pane_env`): `--command` names
+        // only the launcher, so no value is on tilix's command line (any local
+        // user can read a process's arguments) or in the log.
+        let mut launcher = None;
         if let Some(cmd) = initial_cmd {
             debug!("Setting initial command for split: {}", cmd);
 
-            // Pass environment variables directly to build_env_wrapped_command from utils
-            let custom_command = build_env_wrapped_command(cmd, opts.env);
-            args.extend_from_slice(&["--command".to_string(), custom_command]);
-            // The built command holds the pane environment's values; the log
-            // gets the same command with each value redacted.
-            logged_args.extend_from_slice(&[
-                "--command".to_string(),
-                env_wrapped_command_for_logging(cmd, opts.env),
-            ]);
+            let path = std::env::var("PATH").unwrap_or_default();
+            let pane_launcher = PaneEnvLauncher::create(
+                &path_then(&path, opts.env),
+                &LaunchPlan {
+                    before_exec: None,
+                    exec: vec![
+                        Word::Literal("bash".into()),
+                        Word::Flag("-c"),
+                        Word::Literal(cmd.into()),
+                    ],
+                },
+            )?;
+            args.extend_from_slice(&["--command".to_string(), pane_launcher.shell_command()]);
+            launcher = Some(pane_launcher);
         }
 
         // Convert to &str for the command
         let args_str: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
 
-        self.run_tilix_command_logged_as(&args_str, &logged_args)?;
+        self.run_tilix_command(&args_str)?;
+        // Tilix accepted the pane; the launcher is the pane's to run (and
+        // remove) now.
+        if let Some(launcher) = launcher {
+            launcher.hand_over();
+        }
 
         // Tilix doesn't return pane IDs, so we'll generate one based on the direction and timestamp
         let pane_id = format!(
@@ -1050,14 +1048,19 @@ mod tests {
     /// at INFO, so every value given to a pane (an API key, a proxy URL with a
     /// password, an `AH_*` token) was written to the file log, whose redaction
     /// recognises only some key shapes. A stand-in `tilix` first on `PATH`
-    /// answers `split_pane`, so no Tilix session is needed or touched; its
-    /// argument record shows the value still reaches the pane.
+    /// answers `split_pane` and runs the new pane's command, so no Tilix
+    /// session is needed or touched (see `crate::env_transport_tests::Sandbox`);
+    /// a recorder as the pane's command shows the value still reaches the pane.
+    #[cfg(unix)]
     #[test]
     #[serial_test::serial(env)]
     fn pane_env_values_never_reach_the_log() {
+        use crate::env_transport_tests::{PaneProgram, RunPanes, Sandbox};
+
         let _env = crate::test_env::EnvSnapshot::take();
-        let bin = TempDir::new().expect("create the stand-in directory");
-        let received = crate::test_log_capture::put_stand_in_first_on_path(bin.path(), "tilix", "");
+        let mut sandbox = Sandbox::new("tilix-pane-env-values-never-reach-the-log");
+        sandbox.stand_in("tilix", "", PaneProgram::TilixCommand, RunPanes::Yes);
+        let recorder = sandbox.recorder("SECRET_TOKEN");
 
         let env = [("SECRET_TOKEN", "xyz123")];
         let opts = CommandOptions {
@@ -1074,10 +1077,11 @@ mod tests {
                     SplitDirection::Vertical,
                     None,
                     &opts,
-                    Some("echo hi"),
+                    Some(&recorder.command()),
                 );
                 (run, split)
             });
+        let pane_log = sandbox.save_log();
 
         assert!(
             matches!(run, Err(MuxError::NotAvailable(_))),
@@ -1086,15 +1090,10 @@ mod tests {
         );
         assert!(
             split.is_ok(),
-            "split_pane should succeed against the stand-in: {split:?}; {}",
+            "split_pane should succeed against the stand-in: {split:?}; {}; {pane_log}",
             logs.location()
         );
-        let argv = std::fs::read_to_string(&received).unwrap_or_default();
-        assert!(
-            argv.contains("SECRET_TOKEN=xyz123"),
-            "the pane must still receive its environment; stand-in argv: {}",
-            received.display()
-        );
+        recorder.assert_received("xyz123", &pane_log);
         logs.assert_env_value_never_logged("SECRET_TOKEN", "xyz123");
     }
 }

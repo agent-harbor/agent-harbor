@@ -7,6 +7,7 @@
 //! Based on the tmux integration guide in specs/Terminal-Multiplexers/tmux.md
 
 #[cfg(not(windows))]
+use crate::pane_env::{LaunchPlan, PaneEnvLauncher, Word};
 use crate::utils::{TimedCommandError, command_output_with_timeout};
 use ah_mux_core::TestMultiplexer;
 use ah_mux_core::*;
@@ -334,12 +335,15 @@ fn redact_tmux_args(args: &[&str]) -> Vec<String> {
     crate::utils::sanitize_args_for_logging(args)
 }
 
-/// Maximum combined byte length for `-e` arguments passed to `tmux new-session`.
+/// The largest pane environment, counted as `-e KEY=VALUE` arguments, that
+/// tmux used to be given inline.
 ///
 /// tmux uses `imsg` for client→server communication; the buffer size varies by
-/// version (2048 in older releases, 16384 in 3.3+).  We use a conservative
-/// threshold: if the serialised env arguments exceed this, we fall back to a
-/// wrapper script that sets the environment before exec-ing the shell.
+/// version (2048 in older releases, 16384 in 3.3+), so a larger environment
+/// went through a launcher script instead. No environment is passed inline
+/// any more (every value would be on the tmux command line); the limit now
+/// only keeps each pane running its command as it did on its side of the
+/// limit (see [`tmux_env_launcher`]).
 ///
 /// See: <https://github.com/tmux/tmux/blob/master/imsg.h> (`MAX_IMSGSIZE`)
 const TMUX_ENV_INLINE_LIMIT: usize = 1536;
@@ -415,19 +419,119 @@ fn tmux_env_arg_bytes(env_vars: &[(&str, &str)]) -> usize {
         .sum()
 }
 
+/// Whether tmux used to take `env_vars` inline (see [`TMUX_ENV_INLINE_LIMIT`]).
 fn tmux_env_fits_inline(env_vars: &[(&str, &str)]) -> bool {
     tmux_env_arg_bytes(env_vars) <= TMUX_ENV_INLINE_LIMIT
 }
 
-fn push_tmux_inline_env_args(args: &mut Vec<String>, env_vars: &[(&str, &str)]) {
-    for (key, value) in env_vars.iter() {
-        args.push("-e".to_string());
-        args.push(format!("{}={}", key, value));
-    }
+/// What a new tmux pane runs once its environment is set.
+#[derive(Clone, Copy, Debug)]
+enum TmuxPaneCommand<'a> {
+    /// The user's shell: a pane opened without a command.
+    Shell,
+    /// `command`, after `tmux set-option -p remain-on-exit on`, so a pane
+    /// whose command fails stays on screen with its exit status
+    /// (`new-window`, `split-window`).
+    KeepingDeadPane(&'a str),
+    /// `command` as it is (`respawn-pane`).
+    Plain(&'a str),
 }
 
-fn shell_single_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
+/// The launcher that gives a new tmux pane the environment `env_vars` and
+/// then runs `command`. tmux is given [`PaneEnvLauncher::shell_command`] as
+/// the pane's shell-command, so no value is on the tmux command line: the
+/// `-e KEY=VALUE` arguments tmux used to get were on the client's argv, and
+/// on the server's for as long as it runs when that client started the
+/// server (on Linux tmux renames its server only with `prctl(PR_SET_NAME)`,
+/// which leaves the argv as it was). See [`crate::pane_env`].
+///
+/// Each pane runs its command as it did before, so only the transport
+/// changes:
+///
+/// * an environment tmux used to take inline ([`tmux_env_fits_inline`]):
+///   the command through `$SHELL -c <command>` (`$SHELL` as tmux set it, its
+///   `default-shell`), with no login profile, or a login shell when there is
+///   no command — what tmux itself runs for a pane
+///   (<https://man7.org/linux/man-pages/man1/tmux.1.html>, "shell-command"
+///   and "default-shell");
+/// * a larger one: what its launcher script ran, see
+///   [`write_env_launcher_script`].
+fn tmux_env_launcher(
+    env_vars: &[(&str, &str)],
+    command: TmuxPaneCommand<'_>,
+) -> Result<PaneEnvLauncher, MuxError> {
+    if !tmux_env_fits_inline(env_vars) {
+        let command = match command {
+            TmuxPaneCommand::Shell => None,
+            TmuxPaneCommand::KeepingDeadPane(cmd) | TmuxPaneCommand::Plain(cmd) => Some(cmd),
+        };
+        return write_env_launcher_script(env_vars, command);
+    }
+    let exec = match command {
+        TmuxPaneCommand::Shell => vec![Word::PaneShell, Word::Flag("-l")],
+        TmuxPaneCommand::KeepingDeadPane(cmd) => vec![
+            Word::PaneShell,
+            Word::Flag("-c"),
+            Word::Literal(tmux_remain_on_exit_command(cmd).into()),
+        ],
+        TmuxPaneCommand::Plain(cmd) => {
+            vec![Word::PaneShell, Word::Flag("-c"), Word::Literal(cmd.into())]
+        }
+    };
+    PaneEnvLauncher::create(
+        env_vars,
+        &LaunchPlan {
+            before_exec: None,
+            exec,
+        },
+    )
+}
+
+/// The launcher for an environment too large for tmux to have taken inline.
+///
+/// With `initial_cmd`, the launcher sets `remain-on-exit` for the pane and
+/// runs the command in a login shell. The login profile runs after the
+/// launcher exported the environment and may export some of these very
+/// variables (a profile exporting `AH_BIN`, `PATH` or `AH_HOME`), so the
+/// command re-applies them first ([`Word::RestoringEnvThen`]): the window
+/// sees the environment it was given, as a window whose environment fits
+/// inline does. Without a command, the launcher `exec`s the shell.
+///
+/// The shell is the `SHELL` in `env_vars`, else this process's `$SHELL`, else
+/// `/bin/sh`.
+fn write_env_launcher_script(
+    env_vars: &[(&str, &str)],
+    initial_cmd: Option<&str>,
+) -> Result<PaneEnvLauncher, MuxError> {
+    let shell = env_vars
+        .iter()
+        .find(|(k, _)| *k == "SHELL")
+        .map(|(_, v)| v.to_string())
+        .or_else(|| std::env::var("SHELL").ok())
+        .unwrap_or_else(|| "/bin/sh".to_string());
+    let plan = match initial_cmd {
+        Some(cmd) => LaunchPlan {
+            before_exec: Some("tmux set-option -p remain-on-exit on"),
+            exec: vec![
+                Word::Literal(shell.into()),
+                Word::Flag("-lc"),
+                Word::RestoringEnvThen(cmd),
+            ],
+        },
+        None => LaunchPlan {
+            before_exec: None,
+            exec: vec![Word::Literal(shell.into())],
+        },
+    };
+    PaneEnvLauncher::create(env_vars, &plan)
+}
+
+/// The arguments of a `tmux new-session`, and the launcher that carries the
+/// session's environment to its first pane: keep it until tmux has accepted
+/// the command, then [`PaneEnvLauncher::hand_over`] it.
+struct NewSessionArgs {
+    args: Vec<String>,
+    launcher: Option<PaneEnvLauncher>,
 }
 
 /// The tmux user-option name (`@<key>`) a pane marker is stored under.
@@ -572,7 +676,7 @@ fn build_new_session_args(
     session_name: &str,
     cwd: Option<&std::path::Path>,
     env: Option<&[(&str, &str)]>,
-) -> Vec<String> {
+) -> Result<NewSessionArgs, MuxError> {
     let mut args = vec![
         "new-session".to_string(),
         "-d".to_string(),
@@ -588,131 +692,20 @@ fn build_new_session_args(
         args.extend_from_slice(&["-c".to_string(), tmux_working_dir_arg(cwd)]);
     }
 
-    if let Some(env_vars) = env {
-        // Check whether the env vars fit within the tmux command buffer.
-        // Each entry adds `-e KEY=VALUE` (4 bytes overhead + key=value).
-        let env_bytes = tmux_env_arg_bytes(env_vars);
-
-        if tmux_env_fits_inline(env_vars) {
-            // Small enough — pass inline.
-            push_tmux_inline_env_args(&mut args, env_vars);
-        } else {
-            // Too large for inline — write a launcher script that sets
-            // the environment and exec's $SHELL. The session will run
-            // this script as its initial command, and subsequent
-            // `send-keys` delivers the dashboard command into the resulting
-            // shell.
-            if let Some(script_path) = write_env_launcher_script(env_vars, None) {
-                // Tell new-session to run the launcher as a shell command.
-                // The script exec's $SHELL so the pane ends up in a normal
-                // shell with all env vars set.
-                args.push(format!("sh {}", script_path.display()));
-            } else {
-                // Fallback: skip env injection and log a warning.
-                // The dashboard will still start but may lack PATH, etc.
-                warn!(
-                    "Failed to write env launcher script; env vars ({} bytes) \
-                     exceed tmux inline limit and cannot be passed",
-                    env_bytes
-                );
-            }
+    // The environment reaches the session's first pane through a launcher,
+    // run as the pane's shell-command; never as `-e` arguments, which put
+    // every value on the tmux command line (see `tmux_env_launcher`). The
+    // dashboard command is sent to the resulting shell with `send-keys`.
+    let launcher = match env.filter(|env_vars| !env_vars.is_empty()) {
+        Some(env_vars) => {
+            let launcher = tmux_env_launcher(env_vars, TmuxPaneCommand::Shell)?;
+            args.push(launcher.shell_command());
+            Some(launcher)
         }
-    }
+        None => None,
+    };
 
-    args
-}
-
-/// Write a temporary shell script that exports the given environment
-/// variables and then exec's the user's shell (or `/bin/sh`).
-///
-/// When `initial_cmd` is provided, the script sets `remain-on-exit` for the
-/// current pane and then runs that command through the user's shell. This keeps
-/// large environment blocks out of tmux's client/server command buffer for
-/// `new-window` and `split-window`, where inline `-e` arguments can otherwise
-/// fail with "command too long".
-///
-/// Returns the path to the script, or `None` on failure.
-///
-/// The script is placed in `$TMPDIR` (or `/tmp`) and is deleted by the
-/// shell after sourcing via a self-removing `trap`.
-fn write_env_launcher_script(
-    env_vars: &[(&str, &str)],
-    initial_cmd: Option<&str>,
-) -> Option<std::path::PathBuf> {
-    use std::io::Write;
-
-    let dir = std::env::temp_dir();
-    let pid = std::process::id();
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let path = dir.join(format!("ah-env-{pid}-{ts}.sh"));
-
-    let mut file = std::fs::File::create(&path).ok()?;
-
-    writeln!(file, "#!/bin/sh").ok()?;
-    writeln!(file, "# Agent Harbor environment launcher (auto-generated)").ok()?;
-    // Self-delete on exit so we don't leave temp files around.
-    writeln!(file, "trap 'rm -f \"{}\"' EXIT", path.display()).ok()?;
-
-    for (key, value) in env_vars {
-        // Shell-escape the value with single quotes. Any embedded
-        // single quotes are handled by ending the quote, inserting an
-        // escaped single quote, and re-opening the quote.
-        writeln!(file, "export {key}={}", shell_single_quote(value)).ok()?;
-    }
-
-    // Determine the user's shell. Prefer $SHELL from the env vars we're
-    // setting (the caller already resolved it), then the process env,
-    // then fall back to /bin/sh.
-    let shell = env_vars
-        .iter()
-        .find(|(k, _)| *k == "SHELL")
-        .map(|(_, v)| v.to_string())
-        .or_else(|| std::env::var("SHELL").ok())
-        .unwrap_or_else(|| "/bin/sh".to_string());
-
-    if let Some(cmd) = initial_cmd {
-        writeln!(file, "tmux set-option -p remain-on-exit on").ok()?;
-        // A login shell (`-l`) runs the user's profile, which may export some
-        // of these very variables (a profile exporting `AH_BIN`, `PATH` or
-        // `AH_HOME`). The exports above would then lose to it, and the
-        // command would see a different environment than a window whose
-        // environment fits inline (`-e`, no login shell) — so a large
-        // environment changed which binaries and state a task window used.
-        // The command re-applies them after the profile has run.
-        let exports: String = env_vars
-            .iter()
-            .map(|(key, value)| format!("export {key}={}; ", shell_single_quote(value)))
-            .collect();
-        writeln!(
-            file,
-            "exec {} -lc {}",
-            shell_single_quote(&shell),
-            shell_single_quote(&format!("{exports}{cmd}"))
-        )
-        .ok()?;
-    } else {
-        writeln!(file, "exec {}", shell_single_quote(&shell)).ok()?;
-    }
-
-    drop(file);
-
-    // Make executable (owner rwx).
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
-    }
-
-    debug!(
-        path = %path.display(),
-        env_count = env_vars.len(),
-        "Wrote env launcher script for tmux session"
-    );
-
-    Some(path)
+    Ok(NewSessionArgs { args, launcher })
 }
 
 /// tmux multiplexer implementation
@@ -1273,30 +1266,26 @@ impl Multiplexer for TmuxMultiplexer {
             args.extend_from_slice(&["-c".to_string(), tmux_working_dir_arg(cwd)]);
         }
 
-        let large_env = opts.env.filter(|env_vars| !tmux_env_fits_inline(env_vars));
-
-        // Add environment variables inline only when they fit within tmux's
-        // client/server command buffer. Large environments are handled by a
-        // temp launcher script below, keeping the tmux argv bounded.
-        if let Some(env_vars) = opts.env.filter(|env_vars| tmux_env_fits_inline(env_vars)) {
-            push_tmux_inline_env_args(&mut args, env_vars);
-        }
+        // The environment reaches the pane through a launcher, run as the
+        // pane's shell-command; never as `-e` arguments, which put every
+        // value on the tmux command line (see `tmux_env_launcher`). A window
+        // whose environment cannot be carried is not opened without it.
+        let launcher = match opts.env.filter(|env_vars| !env_vars.is_empty()) {
+            Some(env_vars) => Some(tmux_env_launcher(
+                env_vars,
+                match opts.init_command {
+                    Some(init_cmd) => TmuxPaneCommand::KeepingDeadPane(init_cmd),
+                    None => TmuxPaneCommand::Shell,
+                },
+            )?),
+            None => None,
+        };
 
         // Target the session explicitly (trailing ":" avoids pinning a window index).
         args.extend_from_slice(&["-t".to_string(), format!("{}:", self.session_name)]);
 
-        if let Some(env_vars) = large_env {
-            if let Some(script_path) = write_env_launcher_script(env_vars, opts.init_command) {
-                args.push(format!("sh {}", script_path.display()));
-            } else {
-                warn!(
-                    env_bytes = tmux_env_arg_bytes(env_vars),
-                    "Failed to write env launcher script for tmux new-window; launching without injected env"
-                );
-                if let Some(init_cmd) = opts.init_command {
-                    args.push(tmux_remain_on_exit_command(init_cmd));
-                }
-            }
+        if let Some(launcher) = &launcher {
+            args.push(launcher.shell_command());
         } else if let Some(init_cmd) = opts.init_command {
             // Wrap command to set remain-on-exit so we can see errors if the process fails.
             // The window will show "Pane is dead" with the exit status if the command fails.
@@ -1310,6 +1299,9 @@ impl Multiplexer for TmuxMultiplexer {
         // Run the command and capture output
         debug!(args = ?redact_tmux_args(&args_str), "Running tmux new-window command");
         let output = self.run_tmux_command(&args_str)?;
+        if let Some(launcher) = launcher {
+            launcher.hand_over();
+        }
 
         // new-window -P returns session:window.pane, but we need session:window as WindowId
         let pane_id = output.trim();
@@ -1373,14 +1365,20 @@ impl Multiplexer for TmuxMultiplexer {
             args.extend_from_slice(&["-c".to_string(), tmux_working_dir_arg(cwd)]);
         }
 
-        let large_env = opts.env.filter(|env_vars| !tmux_env_fits_inline(env_vars));
-
-        // Add environment variables inline only when they fit within tmux's
-        // client/server command buffer. Large environments are handled by a
-        // temp launcher script below, keeping the tmux argv bounded.
-        if let Some(env_vars) = opts.env.filter(|env_vars| tmux_env_fits_inline(env_vars)) {
-            push_tmux_inline_env_args(&mut args, env_vars);
-        }
+        // The environment reaches the pane through a launcher, run as the
+        // pane's shell-command; never as `-e` arguments, which put every
+        // value on the tmux command line (see `tmux_env_launcher`). A pane
+        // whose environment cannot be carried is not opened without it.
+        let launcher = match opts.env.filter(|env_vars| !env_vars.is_empty()) {
+            Some(env_vars) => Some(tmux_env_launcher(
+                env_vars,
+                match initial_cmd {
+                    Some(cmd) => TmuxPaneCommand::KeepingDeadPane(cmd),
+                    None => TmuxPaneCommand::Shell,
+                },
+            )?),
+            None => None,
+        };
 
         // Target the specific pane or window (or current window if None)
         if let Some(target_spec) = target {
@@ -1391,18 +1389,8 @@ impl Multiplexer for TmuxMultiplexer {
         // If both target and window are None, tmux will operate on the current window
 
         // Add initial command if specified
-        if let Some(env_vars) = large_env {
-            if let Some(script_path) = write_env_launcher_script(env_vars, initial_cmd) {
-                args.push(format!("sh {}", script_path.display()));
-            } else {
-                warn!(
-                    env_bytes = tmux_env_arg_bytes(env_vars),
-                    "Failed to write env launcher script for tmux split-window; launching without injected env"
-                );
-                if let Some(cmd) = initial_cmd {
-                    args.push(tmux_remain_on_exit_command(cmd));
-                }
-            }
+        if let Some(launcher) = &launcher {
+            args.push(launcher.shell_command());
         } else if let Some(cmd) = initial_cmd {
             // Wrap command to set remain-on-exit so we can see errors if the process fails.
             // The window will show "Pane is dead" with the exit status if the command fails.
@@ -1415,6 +1403,9 @@ impl Multiplexer for TmuxMultiplexer {
         // Run the command and capture the new pane ID
         debug!(args = ?redact_tmux_args(&args_str), "Running tmux split-window command");
         let output = self.run_tmux_command(&args_str)?;
+        if let Some(launcher) = launcher {
+            launcher.hand_over();
+        }
         let mut pane_id = output.trim().to_string();
 
         if self.ensure_pane_exists(&pane_id).is_err() {
@@ -1514,27 +1505,21 @@ impl Multiplexer for TmuxMultiplexer {
         if let Some(cwd) = opts.cwd {
             args.extend_from_slice(&["-c".to_string(), tmux_working_dir_arg(cwd)]);
         }
-        let large_env = opts.env.filter(|env_vars| !tmux_env_fits_inline(env_vars));
-        if let Some(env_vars) = opts.env.filter(|env_vars| tmux_env_fits_inline(env_vars)) {
-            push_tmux_inline_env_args(&mut args, env_vars);
-        }
+        let launcher = match opts.env.filter(|env_vars| !env_vars.is_empty()) {
+            Some(env_vars) => Some(tmux_env_launcher(env_vars, TmuxPaneCommand::Plain(cmd))?),
+            None => None,
+        };
         args.push("-t".into());
         args.push(pane.to_string());
-        match large_env {
-            Some(env_vars) => {
-                let script = write_env_launcher_script(env_vars, Some(cmd)).ok_or_else(|| {
-                    MuxError::CommandFailed(format!(
-                        "could not write the launcher script carrying {} bytes of environment \
-                         for tmux respawn-pane",
-                        tmux_env_arg_bytes(env_vars)
-                    ))
-                })?;
-                args.push(format!("sh {}", script.display()));
-            }
+        match &launcher {
+            Some(launcher) => args.push(launcher.shell_command()),
             None => args.push(cmd.into()),
         }
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         self.run_tmux_command(&args)?;
+        if let Some(launcher) = launcher {
+            launcher.hand_over();
+        }
         Ok(())
     }
 
@@ -1713,8 +1698,11 @@ impl Multiplexer for TmuxMultiplexer {
         if !has_session {
             info!("Session does not exist – creating new detached session");
 
-            // Build the `new-session` command.
-            let args = build_new_session_args(session_name, opts.cwd, opts.env);
+            // Build the `new-session` command. The launcher carrying the
+            // session's environment is removed again if tmux refuses the
+            // command (dropped on the error paths below).
+            let NewSessionArgs { args, launcher } =
+                build_new_session_args(session_name, opts.cwd, opts.env)?;
             let args_str: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
             let create_result = self.run_tmux_command(&args_str);
             if let Err(error) = create_result {
@@ -1729,6 +1717,9 @@ impl Multiplexer for TmuxMultiplexer {
                 } else {
                     return Err(error);
                 }
+            }
+            if let Some(launcher) = launcher {
+                launcher.hand_over();
             }
             if !Self::wait_for_session_ready(&self.socket, session_name, 50, 100) {
                 return Err(MuxError::CommandFailed(format!(
@@ -2302,7 +2293,9 @@ mod tests {
     fn detached_sessions_are_created_with_an_explicit_geometry() {
         let _env = crate::test_env::EnvSnapshot::take();
         let _guard = EnvVarGuard::unset(TMUX_DETACHED_SIZE_ENV_VAR);
-        let args = build_new_session_args("some-session", None, None);
+        let args = build_new_session_args("some-session", None, None)
+            .expect("no environment, nothing to refuse")
+            .args;
 
         let x = args.iter().position(|a| a == "-x").expect(
             "new-session must pass -x; a detached session otherwise gets tmux's 80x24 default",
@@ -2385,7 +2378,11 @@ mod tests {
         let socket = format!("{session}-sock");
 
         let mut args = vec!["-L".to_string(), socket.clone()];
-        args.extend(build_new_session_args(&session, None, None));
+        args.extend(
+            build_new_session_args(&session, None, None)
+                .expect("no environment, nothing to refuse")
+                .args,
+        );
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let created = std::process::Command::new("tmux")
             .args(&args)
@@ -2595,21 +2592,27 @@ mod tests {
 
     /// A pane's environment values must never reach the log; their names may.
     ///
-    /// tmux takes the pane environment as `-e KEY=VALUE` arguments.
-    /// `run_tmux_command` logs them through `redact_tmux_args`, but its
-    /// `#[instrument]` did not skip `args`, so the span recorded the raw list
-    /// (at INFO), which the log repeats on every event inside the span: at the
-    /// default level, every failed tmux command wrote the values out. A
-    /// stand-in `tmux` first on `PATH` answers, so no tmux server is needed;
-    /// its argument record shows the value still reaches tmux.
+    /// tmux took the pane environment as `-e KEY=VALUE` arguments (a private
+    /// launcher carries it now, see `crate::pane_env`). `run_tmux_command`
+    /// logs its arguments through `redact_tmux_args`, but its `#[instrument]`
+    /// did not skip `args`, so the span recorded the raw list (at INFO), which
+    /// the log repeats on every event inside the span: at the default level,
+    /// every failed tmux command wrote the values out. A stand-in `tmux` first
+    /// on `PATH` answers and runs the new pane's program, so no tmux server is
+    /// needed (see `crate::env_transport_tests::Sandbox`); a recorder standing
+    /// in for the user's shell, which a pane with no command runs, shows the
+    /// value still reaches the pane.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial(env)]
     fn pane_env_values_never_reach_the_log() {
+        use crate::env_transport_tests::{PaneProgram, RunPanes, Sandbox};
+
         let _env = crate::test_env::EnvSnapshot::take();
-        let bin = tempfile::TempDir::new().expect("create the stand-in directory");
-        let received =
-            crate::test_log_capture::put_stand_in_first_on_path(bin.path(), "tmux", "%7");
+        let mut sandbox = Sandbox::new("tmux-pane-env-values-never-reach-the-log");
+        sandbox.stand_in("tmux", "%7", PaneProgram::TmuxShellCommand, RunPanes::Yes);
+        let recorder = sandbox.recorder("SECRET_TOKEN");
+        std::env::set_var("SHELL", recorder.command());
         let mux = TmuxMultiplexer::with_socket_and_existing_session(
             "ah-env-log-test".to_string(),
             "ah".to_string(),
@@ -2623,19 +2626,15 @@ mod tests {
         let (split, logs) = crate::test_log_capture::capture_logs("tmux-pane-env-values", || {
             mux.split_pane(None, None, SplitDirection::Vertical, None, &opts, None)
         });
+        let pane_log = sandbox.save_log();
 
         assert_eq!(
             split.as_deref().ok(),
             Some("%7"),
-            "split_pane should succeed against the stand-in: {split:?}; {}",
+            "split_pane should succeed against the stand-in: {split:?}; {}; {pane_log}",
             logs.location()
         );
-        let argv = std::fs::read_to_string(&received).unwrap_or_default();
-        assert!(
-            argv.lines().any(|arg| arg == "SECRET_TOKEN=xyz123"),
-            "tmux must still receive the pane environment; stand-in argv: {}",
-            received.display()
-        );
+        recorder.assert_received("xyz123", &pane_log);
         logs.assert_env_value_never_logged("SECRET_TOKEN", "xyz123");
     }
 
@@ -2644,29 +2643,34 @@ mod tests {
     fn build_new_session_args_includes_cwd_and_env_vars() {
         let mut log = TestLog::new("build_new_session_args_includes_cwd_and_env_vars");
         let env_vars = [("PATH", "/tmp/bin:/usr/bin"), ("HOME", "/tmp/home")];
-        let args = build_new_session_args("ah-test", Some(Path::new("/tmp/work")), Some(&env_vars));
-        let _ = writeln!(log.file, "args={args:?}");
+        let NewSessionArgs { args, launcher } =
+            build_new_session_args("ah-test", Some(Path::new("/tmp/work")), Some(&env_vars))
+                .expect("portable names, no NUL: the launcher is written");
+        let launcher = launcher.expect("an environment is carried by a launcher");
+        let script = std::fs::read_to_string(launcher.script_path()).unwrap_or_default();
+        let _ = writeln!(log.file, "args={args:?}\nscript:\n{script}");
 
         assert!(
             args.windows(2)
                 .any(|window| window == ["-c".to_string(), "/tmp/work".to_string()]),
             "expected -c /tmp/work in args: {args:?}"
         );
-        assert!(
-            args.windows(2)
-                .any(|window| window == ["-e".to_string(), "PATH=/tmp/bin:/usr/bin".to_string()]),
-            "expected PATH env injection in args: {args:?}"
+        assert_eq!(
+            args.last(),
+            Some(&launcher.shell_command()),
+            "the session's first pane runs the launcher: {args:?}"
         );
         assert!(
-            args.windows(2)
-                .any(|window| window == ["-e".to_string(), "HOME=/tmp/home".to_string()]),
-            "expected HOME env injection in args: {args:?}"
+            script.contains("export PATH='/tmp/bin:/usr/bin'\n")
+                && script.contains("export HOME='/tmp/home'\n"),
+            "the launcher exports the session's environment; see {}",
+            log.path.display()
         );
     }
 
-    /// When env vars exceed the inline limit, `build_new_session_args`
+    /// When env vars exceed the old inline limit, `build_new_session_args`
     /// must NOT include `-e` flags and instead produce a launcher script
-    /// reference (last arg starts with `sh <temp_dir>/ah-env-`).
+    /// reference (the last arg runs a launcher under the temp directory).
     #[test]
     #[serial_test::parallel(env)]
     fn build_new_session_args_uses_launcher_script_for_large_env() {
@@ -2681,8 +2685,11 @@ mod tests {
 
         let _ = writeln!(log.file, "PATH length: {}", long_path.len());
 
-        let args = build_new_session_args("ah-test", Some(Path::new("/tmp/work")), Some(&env_vars));
+        let NewSessionArgs { args, launcher } =
+            build_new_session_args("ah-test", Some(Path::new("/tmp/work")), Some(&env_vars))
+                .expect("portable names, no NUL: the launcher is written");
         let _ = writeln!(log.file, "args: {args:?}");
+        let launcher = launcher.expect("an environment is carried by a launcher");
 
         // Must NOT contain any -e flags.
         assert!(
@@ -2690,23 +2697,26 @@ mod tests {
             "Large env vars must not be passed inline via -e; got args: {args:?}"
         );
 
-        // Must contain a reference to a launcher script.
-        // The script is created in the system temp directory, which may vary
-        // (e.g., /tmp, /tmp/nix-shell.*/), so we check for the pattern dynamically.
-        // Use Path::join to properly handle trailing slashes in temp_dir (macOS returns
-        // paths like /var/folders/.../T/ with trailing slash).
-        let temp_dir = std::env::temp_dir();
-        let expected_prefix = format!("sh {}", temp_dir.join("ah-env-").display());
+        // Must end with the command that runs the launcher script, which is
+        // created under the system temp directory (it may vary: /tmp,
+        // /tmp/nix-shell.*/, /var/folders/.../T/ on macOS).
         let last_arg = args.last().expect("args must not be empty");
+        assert_eq!(
+            last_arg,
+            &launcher.shell_command(),
+            "Last arg must run the launcher script"
+        );
+        let temp_dir = std::env::temp_dir();
         assert!(
-            last_arg.starts_with(&expected_prefix),
-            "Last arg must reference a launcher script; got: {last_arg}, expected prefix: {expected_prefix}"
+            launcher.script_path().starts_with(&temp_dir),
+            "the launcher {} must be under the temp directory {}",
+            launcher.script_path().display(),
+            temp_dir.display()
         );
 
         // Verify the launcher script was created and contains the env vars.
-        let script_path = last_arg.strip_prefix("sh ").unwrap();
         let script_content =
-            std::fs::read_to_string(script_path).expect("launcher script must exist");
+            std::fs::read_to_string(launcher.script_path()).expect("launcher script must exist");
         let _ = writeln!(log.file, "script:\n{script_content}");
 
         assert!(
@@ -2722,33 +2732,43 @@ mod tests {
             "Launcher script must exec a shell"
         );
 
-        // Clean up the temp script.
-        let _ = std::fs::remove_file(script_path);
+        // Dropping the launcher removes it (and its directory).
+        let dir = launcher
+            .script_path()
+            .parent()
+            .expect("the launcher is in a directory of its own")
+            .to_path_buf();
+        drop(launcher);
+        assert!(!dir.exists(), "{} must be removed", dir.display());
     }
 
-    /// When env vars are small, `build_new_session_args` passes them inline.
+    /// Small env vars were passed inline (`-e KEY=VALUE`), which put every
+    /// value on the tmux command line, where any local user can read it
+    /// (`/proc/<pid>/cmdline`). They go through the launcher too.
     #[test]
     #[serial_test::parallel(env)]
-    fn build_new_session_args_uses_inline_for_small_env() {
-        let mut log = TestLog::new("build_new_session_args_uses_inline_for_small_env");
+    fn build_new_session_args_never_inlines_a_small_env() {
+        let mut log = TestLog::new("build_new_session_args_never_inlines_a_small_env");
 
-        let env_vars = [("PATH", "/usr/bin"), ("HOME", "/tmp")];
-        let args = build_new_session_args("ah-test", Some(Path::new("/tmp/work")), Some(&env_vars));
+        let env_vars = [("PATH", "/usr/bin"), ("HOME", "/tmp/small-env-home")];
+        let NewSessionArgs { args, launcher } =
+            build_new_session_args("ah-test", Some(Path::new("/tmp/work")), Some(&env_vars))
+                .expect("portable names, no NUL: the launcher is written");
         let _ = writeln!(log.file, "args: {args:?}");
+        let launcher = launcher.expect("an environment is carried by a launcher");
 
         assert!(
-            args.contains(&"-e".to_string()),
-            "Small env vars must be passed inline via -e; got args: {args:?}"
+            !args.contains(&"-e".to_string()),
+            "Small env vars must not be passed inline via -e; got args: {args:?}"
         );
-        // Must NOT contain a launcher script reference.
-        // Check for the pattern dynamically using the actual temp directory.
-        // Use Path::join to properly handle trailing slashes in temp_dir.
-        let temp_dir = std::env::temp_dir();
-        let script_prefix = format!("sh {}", temp_dir.join("ah-env-").display());
-        let has_script = args.iter().any(|a| a.starts_with(&script_prefix));
         assert!(
-            !has_script,
-            "Small env vars must not use a launcher script; got args: {args:?}"
+            !args.iter().any(|arg| arg.contains("/tmp/small-env-home")),
+            "no value may be on the tmux command line; got args: {args:?}"
+        );
+        assert_eq!(
+            args.last(),
+            Some(&launcher.shell_command()),
+            "Small env vars use a launcher script; got args: {args:?}"
         );
     }
 
@@ -2759,9 +2779,10 @@ mod tests {
         let mut log = TestLog::new("env_launcher_script_escapes_single_quotes");
 
         let env_vars: Vec<(&str, &str)> = vec![("MY_VAR", "it's a test")];
-        let path =
+        let launcher =
             write_env_launcher_script(&env_vars, None).expect("script creation must succeed");
-        let content = std::fs::read_to_string(&path).expect("script must be readable");
+        let content =
+            std::fs::read_to_string(launcher.script_path()).expect("script must be readable");
         let _ = writeln!(log.file, "script:\n{content}");
 
         // The value must be properly escaped for sh single-quoting.
@@ -2769,8 +2790,6 @@ mod tests {
             content.contains("export MY_VAR='it'\\''s a test'"),
             "Single quotes in values must be escaped; got:\n{content}"
         );
-
-        let _ = std::fs::remove_file(&path);
     }
 
     /// Large-env pane/window scripts should run the requested command through
@@ -2781,9 +2800,10 @@ mod tests {
         let mut log = TestLog::new("env_launcher_script_runs_initial_command_with_remain_on_exit");
 
         let env_vars: Vec<(&str, &str)> = vec![("PATH", "/tmp/bin"), ("SHELL", "/bin/sh")];
-        let path = write_env_launcher_script(&env_vars, Some("echo 'hello world'"))
+        let launcher = write_env_launcher_script(&env_vars, Some("echo 'hello world'"))
             .expect("script creation must succeed");
-        let content = std::fs::read_to_string(&path).expect("script must be readable");
+        let content =
+            std::fs::read_to_string(launcher.script_path()).expect("script must be readable");
         let _ = writeln!(log.file, "script:\n{content}");
 
         assert!(
@@ -2798,8 +2818,6 @@ mod tests {
             content.contains("echo '\\''hello world'\\'''"),
             "the initial command is passed to the shell intact; got:\n{content}"
         );
-
-        let _ = std::fs::remove_file(&path);
     }
 
     /// The launcher script's command runs in a login shell, whose profile
@@ -2837,10 +2855,10 @@ mod tests {
             ("HOME", home_dir.as_str()),
             ("AH_BIN", "/from/the/task/manager"),
         ];
-        let path =
+        let launcher =
             write_env_launcher_script(&env_vars, Some(&cmd)).expect("script creation must succeed");
         let status = std::process::Command::new("sh")
-            .arg(&path)
+            .arg(launcher.script_path())
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", home.path())
@@ -2911,7 +2929,7 @@ case "$1" in
     ;;
 esac
 "#,
-                shell_single_quote(fake_tmux_log.to_string_lossy().as_ref())
+                crate::utils::shell_single_quote(fake_tmux_log.to_string_lossy().as_ref())
             ),
         )
         .expect("write fake tmux");
@@ -2924,6 +2942,10 @@ esac
         let _socket_guard = EnvVarGuard::set("AH_TMUX_SOCKET", "ah-large-env-test");
         let _tmux_guard = EnvVarGuard::unset("TMUX");
         let _tmux_test_socket_guard = EnvVarGuard::unset("TMUX_TEST_SOCKET");
+        // The fake tmux never runs the pane: do not wait the default 10 s for
+        // it to take the launcher.
+        let _launcher_timeout_guard =
+            EnvVarGuard::set(crate::pane_env::LAUNCHER_TIMEOUT_ENV, "100");
 
         let long_path = (0..200)
             .map(|i| format!("/nix/store/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx-pkg-{i}/bin"))
@@ -2961,6 +2983,10 @@ esac
         assert!(
             new_window_line.contains(" sh "),
             "large env should launch through a temp script: {new_window_line}"
+        );
+        assert!(
+            !new_window_line.contains(&long_path),
+            "no value may be on the tmux command line: {new_window_line}"
         );
 
         let _ = std::fs::remove_dir_all(temp_root);

@@ -110,11 +110,15 @@ fn receive_pipe_output(
 /// // Returns: "env PATH=/usr/bin:... MY_VAR=value bash -c 'echo hello'"
 /// ```
 ///
+/// Never use it for a pane's environment: the result is a command line, so
+/// every value in `env` (and in `cmd`) ends up on the argv of a process, which
+/// any local user can read, and neither the values nor `cmd` are quoted for
+/// the shell. A pane's environment travels through
+/// [`crate::pane_env::PaneEnvLauncher`] instead.
+///
 /// Neither the span nor any event of this function records `cmd` or an
-/// environment value: a caller may build the pane environment into `cmd`
-/// itself (WezTerm's `export KEY='VALUE'` statements), and the values are a
-/// pane's credentials. Log the result through
-/// [`env_wrapped_command_for_logging`] instead.
+/// environment value, and the values are a pane's credentials. Log the result
+/// through [`env_wrapped_command_for_logging`] instead.
 #[instrument(skip_all, fields(env_vars = ?env.map(RedactedEnv)))]
 pub fn build_env_wrapped_command(cmd: &str, env: Option<&[(&str, &str)]>) -> String {
     let path = std::env::var("PATH").unwrap_or_default();
@@ -161,6 +165,34 @@ fn render_env_wrapped_command(
 
 /// What a value withheld from a log line is shown as.
 pub(crate) const REDACTED: &str = "<redacted>";
+
+/// `value` as one word of a POSIX shell command line.
+///
+/// The value is enclosed in single quotes, inside which every character is
+/// taken literally — `$`, `` ` ``, `\`, `"`, a newline and all the rest —
+/// except `'` itself, which no quoting can contain; each `'` of the value is
+/// therefore written as `'\''` (end the quoting, a backslash-escaped quote,
+/// start the quoting again). See POSIX "Shell Command Language" 2.2.2
+/// "Single-Quotes" and 2.2.1 "Escape Character (Backslash)":
+/// <https://pubs.opengroup.org/onlinepubs/9799919799/utilities/V3_chap02.html#tag_19_02_02>.
+///
+/// This is the one function this crate quotes data for a shell with (the
+/// pane launchers of `crate::pane_env`); data must never be pasted into shell
+/// text any other way. A value with a NUL byte cannot be represented (no
+/// shell can hold one); callers reject such values first.
+pub(crate) fn shell_single_quote(value: &str) -> String {
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('\'');
+    for c in value.chars() {
+        if c == '\'' {
+            quoted.push_str(r"'\''");
+        } else {
+            quoted.push(c);
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
 
 /// Flags after which the multiplexer CLIs this crate drives take one
 /// environment assignment, `KEY=VALUE`, for the new pane: tmux's `-e`
@@ -562,6 +594,38 @@ mod tests {
         let output = probe_output(command).expect("the tool answers");
         assert_eq!(String::from_utf8_lossy(&output.stdout), "tool 1.2\n");
         assert!(!probe_succeeds(Command::new("/nonexistent/ah-mux-probe")));
+    }
+
+    /// `shell_single_quote` gives the documented spelling, and `sh` reads
+    /// each quoted word back as exactly the original value.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn shell_single_quote_round_trips_through_sh() {
+        assert_eq!(shell_single_quote(""), "''");
+        assert_eq!(shell_single_quote("plain"), "'plain'");
+        assert_eq!(shell_single_quote("it's"), r"'it'\''s'");
+        assert_eq!(shell_single_quote("''"), r"''\'''\'''");
+        for value in [
+            "",
+            "it's",
+            "'",
+            "$(id) `id` ${HOME} $HOME",
+            "\"double\" \\ back",
+            "line one\nline two\n",
+            "tab\there",
+            "*?[a-z] ~ ; & | < > ( ) { } # !",
+            "unicode ü ✓",
+        ] {
+            let output = ah_process_output::ReliableOutput::reliable_output(
+                std::process::Command::new("sh")
+                    .arg("-c")
+                    .arg(format!("printf '%s' {}", shell_single_quote(value))),
+            )
+            .expect("run sh");
+            assert!(output.status.success(), "sh failed for {value:?}");
+            assert_eq!(String::from_utf8_lossy(&output.stdout), value);
+        }
     }
 
     /// Test basic command wrapping with PATH
