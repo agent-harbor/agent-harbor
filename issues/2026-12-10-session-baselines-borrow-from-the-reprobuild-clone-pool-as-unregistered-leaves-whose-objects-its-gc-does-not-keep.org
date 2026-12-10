@@ -1,0 +1,132 @@
+#+TITLE: Session baselines borrow from the Reprobuild clone pool as unregistered leaves, whose objects its gc does not keep
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 85225edc (read, not run); reprobuild-pm latest @ 56b9e70e
+  :area: specs/Workspace-Repositories.md (§ Current State; § Full workspace starting points and session subsets: baselines, Git metadata); crates/ah-session-subset (layout.rs, view.rs)
+  :spec: specs/Workspace-Repositories.md § Full workspace starting points and session subsets
+  :kind: gap
+  :severity: medium
+  :source: review-xc-rb-ah, cross-repo consistency review Reprobuild ↔ Agent Harbor, 2026-12-10
+  :END:
+
+* Observed
+
+  AH keeps the Reprobuild alternates in its immutable baselines and in the
+  session instances branched from them, and relies on the pool never
+  dropping what they name:
+
+  =specs/Workspace-Repositories.md=, at 85225edc:
+  - § "Current State" (:41-48): "each member repository has a real =.git=
+    whose =objects/info/alternates= holds an *absolute* path into the
+    host-wide clones cache … Session preparation must handle both, and must
+    never delete, move or prune either object store."
+  - § "Full workspace starting points and session subsets" (:772-775): "1.
+    Prepare a full workspace baseline under its own preparation principal,
+    and keep it immutable. 2. Create the session instance as a *branch* of
+    the baseline". (:916-917): "A baseline is released only when no published
+    or still-preparing instance references it."
+  - Same §, "Git metadata" (:1095-1096): "Selected repositories keep their
+    alternates into the clones cache; that cache stays readable so Git works
+    inside the session."
+
+  Reprobuild keeps a pool's objects only for leaves it knows about:
+
+  reprobuild-pm =spec/Shared-Clone-Pool-Integrity.md= (SPI), at 56b9e70e:
+  - SPI-GOAL-2 (:118-121): "No pool operation may delete an object a
+    *registered* leaf still names".
+  - §2 "Non-goals" (:136-140): "Protecting an unregistered leaf outside
+    §3.2's sibling-workspace discovery domain … beyond what §4.3's
+    self-registration achieves."
+  - §3.2 (:249-254): =<pool>/repro/borrowers= gains a leaf "whenever
+    reprobuild wires alternates to the pool … and whenever §4 runs in a leaf
+    whose alternates point at the pool". (:303-305): "not a claim to discover
+    arbitrary checkouts elsewhere on the filesystem."
+  - §3.1 (:167-168): "Reprobuild's own maintenance runs =git -c
+    gc.pruneExpire=2.weeks.ago gc= when §3.2's readiness conditions hold".
+
+  AH's baselines and instances are copy-on-write copies (ZFS or Btrfs
+  snapshots and clones, AgentHarborFS branches; WR :776-799). They are never
+  wired by Reprobuild, never run Reprobuild's §4 detector (sync, health,
+  status), and usually sit outside the discovery domain (ZFS clones mounted
+  below =/tmp=, WR :1080-1082). AH never registers them:
+  =crates/ah-session-subset/src/layout.rs= accepts alternates into a clones
+  cache as-is, and =borrowers= appears in AH code only in tests. WR :702-704
+  states that =resolve=, =plan= and =materialize= leave "its borrower list"
+  unchanged; no step of baseline or instance preparation adds to it.
+
+  So the pool's gc may drop objects that only a baseline and its instances
+  still name. Sessions on that baseline then fail with "bad object", or
+  cannot push work built on those commits. This is the failure SPI was
+  written to stop (SPI :20-34), now for AH's copies.
+
+* Expected
+
+  Not specified. Proposed, in § "Full workspace starting points and session
+  subsets", one of:
+  - when a member's object store is a Reprobuild pool, the baseline is
+    dissociated (self-contained, as server-side contract preparation already
+    is: "a prepared clone is self-contained, so no shared object store is
+    reached", :1036-1038);
+  - each baseline pins its tips with refs it owns in the pool, released with
+    the baseline (as RSF's =keep= refs do for its consumers);
+  - baselines and instances are registered as borrowers through an
+    interface Reprobuild states. reprobuild-pm's
+    =issues/2026-11-21-the-shared-clone-pool-lock-and-foreign-refs-in-a-pool-are-not-a-stated-interface.md=
+    (blocked) is the closest. Its proposed SPI §3.8 would let a foreign tool
+    pin objects with refs under =refs/<tool>/=.
+
+* Evidence
+
+  Inferred from reading; nothing was run. Read at agent-harbor 85225edc
+  (specs; =crates/ah-session-subset/src/layout.rs:9-22=, =view.rs:394-451=)
+  and reprobuild-pm 56b9e70e (SPI).
+
+  An independent reader re-read every cited text and upheld the finding
+  with corrections that narrow it:
+  - Server-side contract preparation is not affected: it makes
+    self-contained clones. The trigger is baselines captured from Reprobuild
+    leaves with alternates, on developer machines and on executors with a
+    clones cache (WR :1066, :1109-1110).
+  - Objects upstream still serves are fetched again through the copied
+    leaf's pool refetch configuration (SPI-AREQ-2, §3.4). Loss is limited to
+    objects upstream no longer serves: a branch deleted after merge, or
+    rewritten history.
+  - Exposure starts late. The registered source leaf protects the same
+    objects while its refs and reflogs still name them (SPI :352-357). The
+    risk begins when that leaf moves on or is deleted, and then needs the
+    two-week window. How long baselines are kept is an open question in WR
+    (:1195-1196).
+  - AH's Repository State Fetcher =keep= refs pin pool commits only for its
+    own consumers (RSF :400, :954-1040). No consumer pins session baselines.
+
+  Severity medium: a high consequence (lost objects, unpushable work) on an
+  unusual path.
+
+* Related
+
+  - reprobuild-pm =issues/2026-11-21-the-shared-clone-pool-lock-and-foreign-refs-in-a-pool-are-not-a-stated-interface.md=
+    (the interface a foreign tool would need).
+  - reprobuild-pm =issues/2026-11-30-pool-gc-drops-a-borrower-whose-path-is-absent-for-the-moment-and-expires-the-pool-objects-its-private-history-needs.md=
+    (even a registered AH instance on a mount that comes and goes would be
+    dropped while unmounted).
+  - specs/Repository-State-Fetcher.md § Reprobuild clone-cache mode.
+
+* Confirmation
+
+  Not yet confirmed. An integration test in =crates/ah-session-subset=, on
+  Linux with a real =git= and a real =repro= (no mocks):
+  1. Create a pool and a Reprobuild leaf with alternates into it. Commit
+     =C= on a branch, push it to a local upstream, and fetch it into the
+     pool.
+  2. Capture an AH baseline from the leaf (copy-on-write copy or plain copy
+     outside the leaf's sibling-workspace domain) and create an instance.
+  3. Delete the branch upstream and in the leaf, and expire the leaf's
+     reflog. Run Reprobuild's pool maintenance with the prune window forced
+     to now.
+  4. Assert =git -C <instance>/<repo> cat-file -e C= succeeds and =git log=
+     on the instance's branch works. Today I expect "bad object".
+  Negative control: the same sequence with the baseline registered in
+  =<pool>/repro/borrowers= keeps =C=.
