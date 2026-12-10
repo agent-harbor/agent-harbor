@@ -58,9 +58,16 @@
 //! [`ZcodeLaunchMode`] names the two ways the adapter starts the binary: the
 //! TUI, and a headless `--prompt` turn; either may resume a session with
 //! `--resume <id>`. The TUI takes **no initial prompt** — the CLI's
-//! positionals are subcommands — so an interactive launch that carries a
-//! prompt is refused with a clear error until the output matcher (M9) can
-//! tell when the TUI is ready to have it typed.
+//! positionals are subcommands — so a TUI launch (interactive, in the `text`
+//! format) that carries a prompt is refused with a clear error until the
+//! output matcher (M9) can tell when the TUI is ready to have it typed.
+//!
+//! The requested output format picks the mode as well (spec § Agent Harbor
+//! Output Options Mapping): only `text` has an interactive form, the TUI.
+//! `json` and `stream-json` are written only by a headless turn, and an
+//! interactive `basic-text` launch takes the table's documented fallback,
+//! `--non-interactive` (`--prompt … --output-format text --no-color`), so
+//! [`ZcodeLaunchMode::for_config`] runs all three headless.
 
 use crate::binary_resolver;
 use crate::session::import_directory;
@@ -158,12 +165,32 @@ pub enum ZcodeLaunchMode {
 
 impl ZcodeLaunchMode {
     /// The mode a plain launch configuration asks for: the TUI when the
-    /// launch is interactive, a headless turn otherwise.
+    /// launch is interactive and its output format is one the TUI writes, a
+    /// headless turn otherwise. Like Claude Code's `--print` for
+    /// `basic-text` (`uses_print_mode` in `claude.rs`), the format alone can
+    /// select the headless run.
     pub fn for_config(config: &AgentLaunchConfig) -> Self {
-        if config.output_config.non_interactive || !config.interactive {
+        let output = &config.output_config;
+        let headless = output.non_interactive
+            || !config.interactive
+            || !Self::tui_writes(output.output_format);
+        if headless {
             Self::Prompt { resume: None }
         } else {
             Self::Tui { resume: None }
+        }
+    }
+
+    /// Whether the TUI writes `format` (spec § Agent Harbor Output Options
+    /// Mapping): only `text`. `json` and `stream-json` come only from a
+    /// headless `--prompt` turn, and `basic-text` has no interactive form
+    /// ("✗ — headless is single-turn"); its documented fallback is
+    /// `--non-interactive`. The match names every format, so a new one has to
+    /// be placed on one side.
+    fn tui_writes(format: OutputFormat) -> bool {
+        match format {
+            OutputFormat::Text => true,
+            OutputFormat::BasicText | OutputFormat::Json | OutputFormat::StreamJson => false,
         }
     }
 }
@@ -643,7 +670,8 @@ impl ZcodeAgent {
                 let prompt = prompt.ok_or_else(|| {
                     AgentError::ConfigurationError(
                         "a headless ZCode turn needs a prompt (`zcode --prompt` refuses an \
-                         empty one)"
+                         empty one); --non-interactive and the basic-text, json and \
+                         stream-json output formats run headless"
                             .to_string(),
                     )
                 })?;

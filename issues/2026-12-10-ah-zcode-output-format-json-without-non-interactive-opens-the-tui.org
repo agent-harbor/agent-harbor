@@ -1,7 +1,7 @@
 #+TITLE: ah zcode --output-format json, stream-json or basic-text without --non-interactive opens the TUI instead of a headless run
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved -- ZcodeLaunchMode::for_config consults the output format: basic-text, json and stream-json run the headless --prompt turn, only interactive text opens the TUI
   :recorded: 2026-12-10
   :observed_in: agent-harbor agents 0abed1535a29 (read, not run)
   :area: =specs/3rd-Party-Agents/Zai-ZCode.md= (§ Agent Harbor Output Options Mapping); =ZcodeLaunchMode::for_config= in =crates/ah-agents/src/zcode.rs=

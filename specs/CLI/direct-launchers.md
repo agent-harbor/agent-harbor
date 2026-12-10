@@ -417,8 +417,10 @@ become the one `api-key` provider of the `provider_config.json` Agent Harbor
 writes into ZCode's synthetic HOME, and a one-shot turn also disallows
 `AskUserQuestion`, `EnterPlanMode` and `ExitPlanMode`, which no client could
 answer ([Zai-ZCode.md](../3rd-Party-Agents/Zai-ZCode.md)). Its TUI takes no
-initial prompt, so an interactive `ah zcode` that carries one is refused until
-the output matcher can type it.
+initial prompt, so an interactive `ah zcode` in the `text` output format that
+carries one is refused until the output matcher can type it; with
+`--output-format basic-text`, `json` or `stream-json` it runs ZCode's headless
+`--prompt` turn instead.
 MiniMax Code takes its bypass from the `config.yaml` Agent Harbor writes into
 its synthetic data dir (`MINIMAX_DATA_DIR`), where `--llm-api` also becomes an
 `agent-harbor` anthropic-messages custom provider selected as `defaultModel`;

@@ -147,10 +147,12 @@ _(source: apps/zcode-cli/docs/usage/02-cli-reference.md, 06-sessions.md)_
   sets the working directory.
 - Interactive vs non-interactive: no arguments → TUI; `--prompt` → headless,
   one turn, exits. The TUI accepts **no initial prompt** _(source: run.ts —
-  positionals are subcommands)_. The adapter refuses an interactive launch
-  that carries a prompt: typing one into the ready TUI needs a recorder-side
-  prompt injector that no adapter has yet, which the output matcher (M9) does
-  not provide by itself.
+  positionals are subcommands)_. The adapter refuses an interactive `text`
+  launch (the TUI) that carries a prompt: typing one into the ready TUI needs
+  a recorder-side prompt injector that no adapter has yet, which the output
+  matcher (M9) does not provide by itself. An interactive `basic-text`,
+  `json` or `stream-json` launch runs the headless turn instead (§ Agent
+  Harbor Output Options Mapping).
 - Output: `--json`, or `--output-format text|json|stream-json` (overrides
   `--json`); `stream-json` is NDJSON ending in a `type:"result"` line on
   success and at `turn.failed` on failure. The JSON result carries
