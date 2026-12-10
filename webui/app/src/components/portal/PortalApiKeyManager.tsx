@@ -22,6 +22,13 @@ import { PortalApiError } from '~/services/portal/api';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 import { usePortalApi } from '~/services/portal/context';
 
+/**
+ * The banner for a create whose answer never arrived (PORT-14): the server
+ * may have made the key, whose plaintext is then lost.
+ */
+export const KEY_MAY_HAVE_BEEN_CREATED =
+  'The key may have been created. Check the list and revoke any key you did not get.';
+
 export interface PortalApiKeyManagerProps {
   /** Initial API keys data (for SSR) */
   initialData?: PortalApiKeyListResponse;
@@ -109,9 +116,18 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
     } catch (err) {
       console.error('Failed to create API key:', err);
       if (err instanceof PortalApiError) {
+        // The server answered and refused: no key was made; the form stays.
         setError(err.message);
       } else {
-        setError(err instanceof Error ? err.message : 'Failed to create API key');
+        // No answer from the server (a network error, a timeout, an answer
+        // that could not be read): the key may exist (PORT-14). Close the
+        // modal and reload the list, which shows it if it does; the banner
+        // is set after the reload, which clears earlier errors.
+        setDescription('');
+        setExpiresAt('');
+        setShowCreateForm(false);
+        await fetchKeys();
+        setError(KEY_MAY_HAVE_BEEN_CREATED);
       }
     } finally {
       setCreating(false);
@@ -200,6 +216,12 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
     if (!expiresAt) return false;
     return new Date(expiresAt) < new Date();
   }
+
+  /**
+   * A key that can still authenticate: active and not expired. Only such a
+   * key is revocable; the others are dimmed alike (PORT-11, PORT-12).
+   */
+  const isUsable = (key: PortalApiKey) => key.is_active && !isExpired(key.expires_at);
 
   return (
     <div class="space-y-6">
@@ -472,7 +494,10 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
             <tbody class="divide-y divide-bdr-subtle bg-surface-overlay">
               <For each={keys()}>
                 {key => (
-                  <tr class={!key.is_active ? 'bg-surface-hover/50' : ''}>
+                  <tr
+                    class={isUsable(key) ? '' : 'bg-surface-hover/50'}
+                    data-dimmed={isUsable(key) ? undefined : ''}
+                  >
                     <td class="whitespace-nowrap px-6 py-4">
                       <code class="rounded bg-surface-hover px-2 py-1 font-mono text-sm">
                         {key.key_prefix}
@@ -501,7 +526,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
                       {key.last_used_at ? formatDate(key.last_used_at) : 'Never'}
                     </td>
                     <td class="whitespace-nowrap px-6 py-4 text-right text-sm font-medium">
-                      <Show when={key.is_active}>
+                      <Show when={isUsable(key)}>
                         <button
                           onClick={() => setKeyToRevoke(key.id)}
                           type="button"
