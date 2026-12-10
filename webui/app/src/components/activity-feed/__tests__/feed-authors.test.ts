@@ -8,8 +8,8 @@
  * otherwise an `operator` row, named "Unknown" when it carries no name. A
  * missing name is never proof that the viewer wrote it (FEED-5).
  *
- * The cases WBG-M6 (milestones/2026-11-30-WebUI-Brief-Gaps.milestones.org)
- * fixes are `it.fails` until the fix flips them to `it`.
+ * WBG-M6 (milestones/2026-11-30-WebUI-Brief-Gaps.milestones.org) brought
+ * `humanAuthor` in line with these cases.
  *
  * Each test writes the rows it saw to its own log file under the system temp
  * directory and prints the path only when it fails.
@@ -85,7 +85,7 @@ describe('the author of an unattributed message (FST-1)', () => {
     expect(rows.map(row => row.author.role)).toEqual(['self', 'self']);
   });
 
-  it.fails('is not the viewer in a session another operator has joined', () => {
+  it('is not the viewer in a session another operator has joined', () => {
     const rows = humanRows([
       userInput(0, 'Run the tests', { user_id: SELF.id, user_name: SELF.name }),
       userInput(5, 'Use the staging database', ALICE),
@@ -95,12 +95,12 @@ describe('the author of an unattributed message (FST-1)', () => {
     expect(rows[2]!.author.name).toBe('Unknown');
   });
 
-  it.fails('is Unknown with the initials ? when it carries no name', () => {
+  it('is Unknown with the initials ? when it carries no name', () => {
     const rows = humanRows([userInput(0, 'Use the staging database', ALICE), userInput(5, 'Go')]);
     expect(rows[1]!.author).toMatchObject({ role: 'operator', name: 'Unknown', initials: '?' });
   });
 
-  it.fails('is not the viewer in a session owned by another account', () => {
+  it('is not the viewer in a session owned by another account', () => {
     // The owner has written nothing yet; they take part all the same.
     const rows = humanRows([userInput(0, 'Skip the slow suite')], 'acct-owner-c0de');
     expect(rows.map(row => row.author.role)).toEqual(['operator']);
@@ -119,7 +119,7 @@ describe('the author of an unattributed message (FST-1)', () => {
     expect(rows[1]!.author).toMatchObject({ role: 'operator', name: 'Bob Ortiz' });
   });
 
-  it.fails("is not the viewer for carrying the viewer's display name", () => {
+  it("is not the viewer for carrying the viewer's display name", () => {
     const rows = humanRows([
       userInput(0, 'Use the staging database', ALICE),
       userInput(5, 'Ship it', { user_name: SELF.name }),
@@ -138,7 +138,7 @@ describe('the author of an attributed message (FST-1)', () => {
     expect(rows[1]!.author.name).toBe('You');
   });
 
-  it.fails("is another operator when only its display name is the viewer's", () => {
+  it("is another operator when only its display name is the viewer's", () => {
     const rows = humanRows([
       userInput(0, 'Ship it', { user_id: 'acct-namesake-99', user_name: SELF.name }),
     ]);

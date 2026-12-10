@@ -279,8 +279,16 @@ export interface FeedLink {
 }
 
 export interface FeedOptions {
-  /** The viewer: user inputs with this id or name are `self` (FST-1). */
+  /**
+   * The viewer: user inputs with this account id are `self` (FST-1); the name
+   * only labels the viewer's person mark, it never makes a row `self`.
+   */
   self?: { id?: string; name?: string };
+  /**
+   * The account id of the session's owner, a human participant even before
+   * they write anything (FST-1).
+   */
+  ownerId?: string;
   /** Strip this prefix from paths; detected from the events when absent. */
   workspaceRoot?: string;
   /** Present a finished session (no running rows). Default false (as the stories' sessions are). */
@@ -301,8 +309,8 @@ type AnyEvent = Record<string, unknown>;
 const str = (value: unknown): string => (typeof value === 'string' ? value : '');
 const NO_EXIT_CODE = 4294967295;
 
-/** The user names the recorders give the session's own operator. */
-const SELF_NAMES = new Set(['', 'you', 'native-session']);
+/** The colour identity and label of a human row that names no one (FST-1). */
+const UNKNOWN_HUMAN = 'Unknown';
 
 function toolArgs(event: AnyEvent): Record<string, unknown> {
   const args = event['tool_args'] ?? event['args'];
@@ -988,6 +996,8 @@ interface Context {
   events: AnyEvent[];
   root: string;
   self: { id?: string; name?: string };
+  /** The account ids of the session's human participants: its owner and its user inputs' authors. */
+  participants: ReadonlySet<string>;
   /** Session model at each event, sub-agent events left out. */
   models: string[];
   /** Operator identity → colour index (FST-4), filled in transcript order. */
@@ -1028,18 +1038,42 @@ function subagentModels(events: readonly AnyEvent[]): Map<string, string> {
   return out;
 }
 
+/** The account ids of the session's human participants (FST-1): the owner and the authors of its user inputs. */
+function humanParticipants(events: readonly AnyEvent[], ownerId: string | undefined): Set<string> {
+  const out = new Set<string>();
+  const owner = ownerId?.trim();
+  if (owner) out.add(owner);
+  for (const event of events) {
+    // A sub-agent's prompt is a `user_input` too, written by the agent.
+    if (str(event['type']) !== 'user_input' || subagentCallOf(event)) continue;
+    const id = str(event['user_id']).trim();
+    if (id) out.add(id);
+  }
+  return out;
+}
+
+function selfAuthor(ctx: Context): FeedAuthor {
+  return { role: 'self', name: 'You', initials: initialsOf(ctx.self.name ?? 'You') };
+}
+
+/**
+ * A user input's author (FST-1): the viewer by account id; with no account
+ * id, the viewer only while the session has no other human participant,
+ * since a missing or matching display name proves nothing (FEED-5);
+ * otherwise an operator named by the input's `user_name`, or "Unknown".
+ */
 function humanAuthor(event: AnyEvent, ctx: Context): FeedAuthor {
   const userId = str(event['user_id']).trim();
   const userName = str(event['user_name']).trim();
-  const isSelf =
-    (ctx.self.id !== undefined && userId === ctx.self.id) ||
-    (ctx.self.name !== undefined && userName === ctx.self.name) ||
-    (!userId && SELF_NAMES.has(userName.toLowerCase()));
-  if (isSelf) {
-    return { role: 'self', name: 'You', initials: initialsOf(ctx.self.name ?? 'You') };
+  if (userId) {
+    return userId === ctx.self.id
+      ? selfAuthor(ctx)
+      : operatorAuthor(userId, userName || userId, ctx);
   }
-  const id = userId || userName;
-  return operatorAuthor(id, userName || userId, ctx);
+  const othersTakePart = [...ctx.participants].some(id => id !== ctx.self.id);
+  if (!othersTakePart) return selfAuthor(ctx);
+  if (userName) return operatorAuthor(userName, userName, ctx);
+  return { ...operatorAuthor(UNKNOWN_HUMAN, UNKNOWN_HUMAN, ctx), initials: '?' };
 }
 
 function operatorAuthor(id: string, name: string, ctx: Context): FeedAuthor {
@@ -1159,7 +1193,7 @@ function questionOf(row: ActivityRow, ctx: Context): FeedQuestion {
       if (participant) {
         question.answeredBy =
           participant === ctx.self.id
-            ? { role: 'self', name: 'You', initials: initialsOf(ctx.self.name ?? 'You') }
+            ? selfAuthor(ctx)
             : operatorAuthor(participant, participant, ctx);
       }
       // Keep looking for the human input that carries the answer's text.
@@ -1382,6 +1416,7 @@ export function toFeedItems(
     events: list,
     root: opts.workspaceRoot ?? detectWorkspaceRoot(list),
     self: opts.self ?? {},
+    participants: humanParticipants(list, opts.ownerId),
     models: sessionModels(list),
     operatorIndex: new Map(),
     subagentModels: subagentModels(list),

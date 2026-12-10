@@ -165,8 +165,10 @@ export interface ActivityFeedProps {
   readOnly?: boolean;
   /** FST-B-52: the current GUI style's spacing; default `comfortable`. */
   spacing?: FeedSpacing;
-  /** The viewer: user inputs with this id or name are "you" (FST-1). */
+  /** The viewer: user inputs with this account id are "you" (FST-1). */
   self?: { id?: string; name?: string };
+  /** The session owner's account id, a human participant of the session (FST-1). */
+  ownerId?: string;
   /**
    * The events are a conversation's turns (`lib/conversation-events.ts`): the
    * last reply is not a completion summary (FEED-34).
@@ -622,6 +624,7 @@ export function ActivityFeed(props: ActivityFeedProps) {
     toFeedItems(presentedEvents(), ITEMS_VERBOSITY_FOR_STYLE[guiStyle()], {
       live: live(),
       ...(props.self ? { self: props.self } : {}),
+      ...(props.ownerId ? { ownerId: props.ownerId } : {}),
       ...(props.conversation ? { completion: false } : {}),
     }),
   );
