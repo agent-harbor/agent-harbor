@@ -476,6 +476,13 @@ jobs:
       - name: Verify agents-branch CI policy
         run: just test-agents-branch-ci-contract
 
+      # The voice specs' security and privacy amendments of 2026-12-10 (#138,
+      # #139a, #139b; Proposed): the contract fails when an edit drops one of
+      # their rules, and its mutations prove that it does. Plain Python on the
+      # spec text, about a second.
+      - name: Verify the voice specs keep their security and privacy rules
+        run: just test-voice-security-spec-contract
+
       - name: Verify content-bound large-file hook policy
         run: just test-large-file-hook
 

@@ -5910,10 +5910,11 @@ test-agents-branch-ci-contract:
 
 # The voice specs keep their security and privacy amendments of 2026-12-10
 # (the findings' rules, read back from the spec text), and every mutation that
-# reverts one of them is rejected. Reads only specs/; builds nothing.
+# reverts one of them is rejected. Reads only specs/ and the findings' records
+# under issues/; builds nothing. CI's lint job runs it.
 test-voice-security-spec-contract:
-    @python3 "{{root-dir}}/tests/voice_security_spec_contract.py"
-    @python3 "{{root-dir}}/tests/voice_security_spec_contract.py" --mutations
+    @python3 -I "{{root-dir}}/tests/voice_security_spec_contract.py"
+    @python3 -I "{{root-dir}}/tests/voice_security_spec_contract.py" --mutations
 
 # Exercise the real shared hook, including exact vendored-byte approval.
 test-large-file-hook:

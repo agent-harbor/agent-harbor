@@ -32,6 +32,9 @@ under issues/, which the specs cite and the contract reads like a spec: a
 record that is deleted, or whose confirmation stops asserting the expected
 behaviour, fails it. #139a describes no code yet and has no record.
 
+The contract also pins where it runs: CI's lint job runs its Just recipe, which
+runs it with an isolated interpreter (`python3 -I`).
+
 Each RULE names a spec, the text that must be in it and what that text stands
 for. Text is matched with its whitespace collapsed, so rewrapping a paragraph
 or re-aligning a table does not break a rule; changing what the rule says
@@ -85,7 +88,22 @@ ISSUE_139B = (
     "en-off-and-no-listening-indicator-which-voice-apps-forbids.org"
 )
 
-SPECS = (READ_BACK, APPS, ACTIVATION, TRANSCRIPTION, PHONE, ISSUE_138, ISSUE_139B)
+# Where the contract runs: CI's lint job, through the Just recipe. Pinned so that
+# dropping or masking the step, or the recipe's isolated interpreter, fails here.
+CI_WORKFLOW = ".github/workflows/ci.yml"
+JUSTFILE = "Justfile"
+
+SPECS = (
+    READ_BACK,
+    APPS,
+    ACTIVATION,
+    TRANSCRIPTION,
+    PHONE,
+    ISSUE_138,
+    ISSUE_139B,
+    CI_WORKFLOW,
+    JUSTFILE,
+)
 
 
 @dataclass(frozen=True)
@@ -389,6 +407,22 @@ RULES: tuple[Rule, ...] = (
         "On a fixture clock, an ambient read-back that nothing confirms is cancelled 120 s after "
         "its latest presentation.",
         "an acceptance gate: a pending ambient read-back expires",
+    ),
+    # --- where the contract runs (landing review finding 4) ---
+    Rule(
+        "CI.lint-step",
+        CI_WORKFLOW,
+        r"- name: Verify the voice specs keep their security and privacy rules run: just "
+        r"test-voice-security-spec-contract - name: ",
+        "CI's lint job runs the contract, unconditionally and unmasked",
+        regex=True,
+    ),
+    Rule(
+        "CI.recipe-isolated",
+        JUSTFILE,
+        '@python3 -I "{{root-dir}}/tests/voice_security_spec_contract.py" '
+        '@python3 -I "{{root-dir}}/tests/voice_security_spec_contract.py" --mutations',
+        "the recipe runs the contract and its mutations with an isolated interpreter",
     ),
     # --- the records of the live findings, and the specs' citations of them ---
     Rule(
@@ -1001,6 +1035,25 @@ MUTATIONS: tuple[Mutation, ...] = (
         READ_BACK,
         "**Synthetic input is not a device confirm.**",
         "",
+    ),
+    Mutation(
+        "ci-step-dropped",
+        CI_WORKFLOW,
+        "- name: Verify the voice specs keep their security and privacy rules run: just "
+        "test-voice-security-spec-contract ",
+        "",
+    ),
+    Mutation(
+        "ci-step-masked",
+        CI_WORKFLOW,
+        "run: just test-voice-security-spec-contract ",
+        "run: just test-voice-security-spec-contract continue-on-error: true ",
+    ),
+    Mutation(
+        "ci-recipe-not-isolated",
+        JUSTFILE,
+        '@python3 -I "{{root-dir}}/tests/voice_security_spec_contract.py" --mutations',
+        '@python3 "{{root-dir}}/tests/voice_security_spec_contract.py" --mutations',
     ),
     Mutation(
         "rec-138-citation-dropped",
