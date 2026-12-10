@@ -1,0 +1,60 @@
+#+TITLE: A feedback request's timeout is never applied: no 24h default, no move to expired, no feedback_expired event
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, code reading; not run)
+  :area: crates/ah-rest-server/src/handlers/feedback.rs (=create_task_feedback=), crates/ah-rest-api-contract/src/types.rs (=CreateFeedbackRequest::timeout=), crates/ah-local-db/src/models.rs (=FeedbackRequestStore::expire_overdue=)
+  :spec: specs/REST-Service/API.md § "Feedback" → "Create a feedback request"
+  :kind: missing behaviour
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p5
+  :END:
+
+* Expected
+
+  =specs/REST-Service/API.md:5679-5681@e6e2e741a2= (§ "Create a feedback request"):
+
+  #+begin_quote
+  `timeout` _(optional, default 24h)_: ISO-8601 duration or shorthand (`24h`, `30m`). After expiry
+  the server moves the request to `expired` and emits a `feedback_expired` SSE event.
+  #+end_quote
+
+  The =201= example (=API.md:5725@e6e2e741a2=) carries an =expiresAt= 24 hours after =createdAt=.
+
+* Observed
+
+  - =create_task_feedback= copies the strings through unchanged
+    (=crates/ah-rest-server/src/handlers/feedback.rs:936-937@e6e2e741a2=:
+    =timeout: request.timeout.clone(), expires_at: request.expires_at.clone()=). The contract
+    documents =timeout= as "Human-friendly timeout metadata" (=crates/ah-rest-api-contract/src/types.rs:13986-13988@e6e2e741a2=).
+    Nothing parses =timeout=, derives =expiresAt= from it, or applies a 24h default; a request
+    sent with only =timeout=, or with neither field, has no expiry at all.
+  - =FeedbackRequestStore::expire_overdue= (=crates/ah-local-db/src/models.rs:6875@e6e2e741a2=) is
+    the only code that moves a request to =expired=. Its one caller,
+    =crates/ah-local-db/src/session_delivery_operations.rs:3289=, is inside that file's
+    =#[cfg(test)]= module (from line 2548); no server task, scheduler or route calls it.
+  - The string =feedback_expired= occurs in no Rust source (only in =packages/loop-driver=, a
+    TypeScript client).
+  - A request with an =expiresAt= in the past is refused lazily on =respond= (=is_past_expiry=,
+    =feedback.rs:1229-1236=), but GET, the list, =?status=pending= and =/feedback-deliveries= keep
+    reporting it as =pending=, and no client is told it expired.
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor. Test home: a new =crates/ah-rest-server/tests/feedback_expiry.rs=
+    (or =complete_rest_m17_feedback.rs=). Platform: any.
+  - =POST /api/v1/tasks/{id}/feedback {"type":"question","question":"q","timeout":"1s"}=: expect
+    =expiresAt= about now + 1s in the response and the record. Today it is absent.
+  - The same without =timeout=: expect =expiresAt= about now + 24h. Today it is absent.
+  - After expiry (a request created with an =expiresAt= in the past, plus the server's expiry
+    sweep), expect =GET .../feedback/{fid}= → =status: "expired"= and a =feedback_expired= event on
+    the session stream. Today: =pending=, no event.
+
+* Search
+
+  Partly recorded: =issues/2026-10-20-the-m17-custom-form-feedback-e2e-answers-a-request-that-expired-in-may.org=
+  notes in passing that production code never calls =expire_overdue=; it records a test-data
+  problem, not the missing timeout parse, default, sweep and event. Searched =feedback_expired=,
+  =expire_overdue=, =timeout= over =issues/=, =milestones/=, =docs/audits/= and the =origin/audit/*= branches.

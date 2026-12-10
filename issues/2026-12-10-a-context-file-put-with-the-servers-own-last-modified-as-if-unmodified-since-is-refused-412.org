@@ -1,0 +1,52 @@
+#+TITLE: A context-file PUT carrying the server's own Last-Modified as If-Unmodified-Since is refused with 412
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, code reading; not run)
+  :area: crates/ah-rest-server/src/handlers/context_files.rs (=put_context_file=, =hosted::put=)
+  :spec: specs/REST-Service/API.md § "Task Context Files" (PUT, =If-Unmodified-Since=)
+  :kind: precondition logic
+  :severity: low
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p5
+  :END:
+
+* Expected
+
+  =specs/REST-Service/API.md:6716@e6e2e741a2= (§ "Task Context Files", =PUT /api/v1/tasks/{id}/context-files/{name}=):
+
+  #+begin_quote
+  `If-Unmodified-Since: <http-date>`: alternative concurrency check. Returns `412` if the file has
+  been modified since.
+  #+end_quote
+
+  A file not modified since the =Last-Modified= the server served (=API.md:6728=) passes.
+  HTTP-date comparison is at one-second granularity (RFC 9110 §13.1.4,
+  https://www.rfc-editor.org/rfc/rfc9110#section-13.1.4).
+
+* Observed
+
+  The server serves =Last-Modified= with =httpdate::fmt_http_date= (whole seconds,
+  =context_files.rs:294-296@e6e2e741a2=), then compares the parsed header against the file's full
+  nanosecond mtime:
+
+  - local: =if modified > parsed {= → =PreconditionFailed= (=crates/ah-rest-server/src/handlers/context_files.rs:566-572@e6e2e741a2=);
+  - hosted: =.is_some_and(|modified| modified > parsed)= (=context_files.rs:1010-1019@e6e2e741a2=).
+
+  On any filesystem with sub-second mtimes (ext4, APFS, btrfs, ZFS), an unmodified file's mtime
+  is a fraction of a second after the truncated =Last-Modified=, so a client that echoes the
+  =Last-Modified= it was just given gets =412=. No test covers this header.
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor. Test home: =crates/ah-rest-server/tests/context_files_api.rs=.
+    Platform: Linux (ext4/tmpfs, nanosecond mtimes).
+  - Write the file with a non-zero sub-second mtime (=filetime= or a plain write), =GET= it, then
+    =PUT= with =If-Unmodified-Since: <the GET's Last-Modified>=. Expected: =200=. Today: =412=.
+  - Negative control: modify the file one second later, PUT with the old date: =412=.
+
+* Search
+
+  No record found: =rg -il 'If-Unmodified-Since|IF_UNMODIFIED_SINCE'= over =issues/=,
+  =milestones/=, =docs/audits/= and the =origin/audit/*= branches.

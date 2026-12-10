@@ -1,0 +1,50 @@
+#+TITLE: A session moment created with a type reads back as type "user", and a checkpoint as "snapshot"
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, code reading; not run)
+  :area: crates/ah-rest-server/src/handlers/sessions.rs (=create_session_moment=, =build_timeline_data=)
+  :spec: specs/REST-Service/API.md § "Session Timeline and Time-Travel" (=POST /api/v1/sessions/{id}/moments=)
+  :kind: data dropped
+  :severity: low
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p5
+  :END:
+
+* Expected
+
+  =specs/REST-Service/API.md:8491-8512@e6e2e741a2= (§ "Session Timeline and Time-Travel",
+  =POST /api/v1/sessions/{id}/moments=): the request carries
+  ="type": "milestone"=, and the =201 Created= response is
+  ={ "id": "m3", ..., "kind": "moment", "type": "milestone", "fsSnapshotId": "s3", ... }=; the
+  moment then appears on the session's timeline with that type.
+
+* Observed
+
+  =create_session_moment= stores the requested type
+  (=type_: request.type_.or_else(|| Some("user".to_string()))=,
+  =crates/ah-rest-server/src/handlers/sessions.rs:8234@e6e2e741a2=), but nothing reads it back.
+  =build_timeline_data= rebuilds every snapshot-backed moment with a type derived from its kind
+  alone (=sessions.rs:4460-4470@e6e2e741a2=):
+
+  #+begin_src rust
+  type_: if kind == "moment" { "user".to_string() } else { "snapshot".to_string() },
+  #+end_src
+
+  The create response is that rebuilt moment, so the =201= body, =GET .../timeline= and every
+  later read say ="type": "user"= for a =milestone= moment; a checkpoint (stored as =checkpoint=)
+  reads back as ="snapshot"=.
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor. Test home: =crates/ah-rest-server/tests/complete_rest_m12_time_travel.rs=.
+    Platform: any with the snapshot provider the file already uses.
+  - =POST /api/v1/sessions/{id}/moments {"label":"x","type":"milestone"}=: expect =type ==
+    "milestone"= in the =201= body and on the moment in =GET /api/v1/sessions/{id}/timeline=. Today
+    both are ="user"=.
+
+* Search
+
+  No record found: =rg -il 'create_session_moment|/moments'= over =issues/=, =docs/audits/= and the
+  =origin/audit/*= branches.

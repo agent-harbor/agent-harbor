@@ -1,0 +1,71 @@
+#+TITLE: A context-file PUT writes through a symbolic link planted at its temp path, outside the workspace's .ah/
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, code reading; not run)
+  :area: crates/ah-rest-server/src/handlers/context_files.rs (=write_atomic=, =put_context_file=)
+  :spec: specs/REST-Service/API.md § "Task Context Files" (Where a context file may be; PUT)
+  :kind: security (path confinement)
+  :severity: medium (security)
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p5
+  :END:
+
+* Expected
+
+  =specs/REST-Service/API.md:6654@e6e2e741a2= (§ "Task Context Files", "Where a context file may be"):
+
+  #+begin_quote
+  On every deployment a registered path (`taskContextFiles`) is absolute and below the task's
+  `<workspace>/.ah/`, with no `.` or `..` component, and `.ah/` itself is not a symbolic link.
+  Task creation refuses any other path with `400`, and the routes below check it again, with
+  symbolic links resolved, before they read, write or stat it, so a registered entry whose target
+  has left `.ah/` is not served. Possession of a task id never reaches a file outside its
+  workspace's `.ah/`.
+  #+end_quote
+
+  =specs/REST-Service/API.md:6728@e6e2e741a2= (PUT =/api/v1/tasks/{id}/context-files/{name}=):
+  "Writes are atomic (temp+rename)."
+
+* Observed
+
+  The local (non-hosted) PUT validates the registered target and then calls =write_atomic=
+  (=crates/ah-rest-server/src/handlers/context_files.rs:578@e6e2e741a2=). =write_atomic=
+  (=context_files.rs:729-744@e6e2e741a2=) opens a sibling temp path that nothing validated, following
+  symbolic links, truncating whatever it reaches:
+
+  #+begin_src rust
+  let tmp = target.with_extension("tmp.ah-context-write");
+  let mut f =
+      std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&tmp)?;
+  f.write_all(bytes)?;
+  ...
+  std::fs::rename(&tmp, target)
+  #+end_src
+
+  The temp path for a registered =<ws>/.ah/backlog.md= is =<ws>/.ah/backlog.tmp.ah-context-write=, a
+  name the agent working in the workspace can create. If it is a symbolic link to a file outside
+  =.ah/= (for example =~/.ssh/authorized_keys= or a shell rc file of the account the daemon runs
+  as), the next PUT of =backlog= truncates and rewrites that file with the PUT body, then renames the
+  link over =backlog.md=. The write therefore reaches a file outside the workspace's =.ah/=, with
+  the daemon's rights, which a sandboxed agent may lack. The read path is guarded
+  (=read_file_no_follow=, =O_NOFOLLOW=, =context_files.rs:701-724=); the temp open is not
+  (no =O_NOFOLLOW=, no =create_new=). The hosted arm writes through =workspace.write= on the executor
+  and is not affected.
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor. Test home: =crates/ah-rest-server/tests/context_files_api.rs=. Platform:
+    Linux and macOS (Unix symlinks).
+  - Create a task whose =taskContextFiles= registers =backlog= at =<ws>/.ah/backlog.md=; create
+    =<tmp>/outside.txt= with =ORIGINAL=; create the symlink
+    =<ws>/.ah/backlog.tmp.ah-context-write -> <tmp>/outside.txt=.
+  - =PUT /api/v1/tasks/{id}/context-files/backlog= with body =X=.
+  - Expected after a fix: =outside.txt= still reads =ORIGINAL= (the temp file is created with
+    =O_CREAT|O_EXCL|O_NOFOLLOW= under a random name, or the PUT fails). Today: =outside.txt= reads =X=.
+
+* Search
+
+  No record found: =rg -il 'write_atomic|tmp.ah-context-write|context-files'= over =issues/=,
+  =milestones/=, =docs/audits/= and the =origin/audit/*= branches' issues; =git log -S'write_atomic' -- issues/=.

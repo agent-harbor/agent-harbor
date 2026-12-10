@@ -1,0 +1,70 @@
+#+TITLE: A Manager token (owner JWT with the ah_manager_session claim) posts conversation turns as the operator
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, code reading; not run)
+  :area: crates/ah-rest-server/src/handlers/manager_conversations.rs (=caller=, =post_turn=, =create_conversation=), crates/ah-rest-server/src/middleware/tenant.rs (=ManagerCaller=), crates/ah-rest-server/src/manager_consent.rs (=MANAGER_TOKEN_ALLOWLIST=)
+  :spec: specs/REST-Service/API.md § "AREQ Ledger" → "Who may decide, and the session listener"; § "A Manager's credential and the session's consent"
+  :kind: security (provenance / author spoofing)
+  :severity: medium (security)
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p5
+  :END:
+
+* Expected
+
+  =specs/REST-Service/API.md:7736-7741@e6e2e741a2= (§ "Who may decide, and the session listener"):
+
+  #+begin_quote
+  A conversation turn's author, and whether a caller may start or post as the Manager, derive from
+  that token (its session), never from the request body: a request without an agent credential is
+  the operator's and may not claim `author: manager` or a non-operator `origin` (`403`), and a
+  session that is not the Manager's is refused (`403`).
+  #+end_quote
+
+  =specs/REST-Service/API.md:7757-7760@e6e2e741a2= (§ "A Manager's credential and the session's
+  consent"): the credential a Manager session gets is an owner Bearer JWT whose claim
+  =ah_manager_session= "names the Manager session"; =:7806-7807= puts "the Manager's own conversation
+  routes (`/manager/conversations` and its `{id}`, `turns`, `settle` and `reopen`)" on that token's
+  allowlist; =:7843= says the session receives it as =AH_JWT=.
+
+* Observed
+
+  The tenant middleware recognises the claim and inserts =ManagerCaller=
+  (=crates/ah-rest-server/src/middleware/tenant.rs:393-396@e6e2e741a2=), and the allowlist admits
+  =POST /manager/conversations= and =POST /manager/conversations/:id/turns=
+  (=crates/ah-rest-server/src/manager_consent.rs:762,769@e6e2e741a2=). The conversation handlers never
+  read =ManagerCaller=. =caller= (=crates/ah-rest-server/src/handlers/manager_conversations.rs:58-75@e6e2e741a2=)
+  only knows a capability-token principal:
+
+  #+begin_src rust
+  let Some(DataPrincipal::AgentSession { session_id, .. }) = principal else {
+      return Ok(Caller::Operator);
+  };
+  #+end_src
+
+  A request bearing the Manager's =AH_JWT= is therefore =Caller::Operator=: =post_turn=
+  (=manager_conversations.rs:303-349=) records a turn with =author: operator= and no
+  =forkSessionId=, records the installer, and starts a Manager reply fork (=spawn_reply=);
+  =create_conversation= (=:148-183=) opens an operator conversation. The Manager session, or any
+  process in it that reads =AH_JWT=, can put words in the operator's mouth, which later forks read
+  as the operator's instructions and which AREQ =Origin:= text can be drawn from. The CLI's
+  =ah agent conversation= path uses the session's capability token and is not affected.
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor. Test home: =crates/ah-rest-server/tests/manager_session_env.rs= (it
+    already mints Manager JWTs). Platform: any.
+  - Mint a Manager JWT for a Manager session M (=ah_manager_session = M=), create a conversation as
+    the operator, then =POST /api/v1/manager/conversations/{id}/turns {"text":"x"}= with
+    =Authorization: Bearer <manager jwt>=.
+  - Expected: the turn's =author= is =manager= with =forkSessionId = M= (or the request is
+    refused with =403=). Today: =201= with =author: "operator"=, and a reply fork starts.
+
+* Search
+
+  No record found: =rg -il 'ManagerCaller|ah_manager_session|AH_JWT'= over =issues/= and the
+  =origin/audit/*= branches. Related, different defect:
+  =issues/2026-11-26-a-manager-fork-cannot-reply-on-a-hosted-hub-and-the-manager-marker-is-spoofable.org=
+  (resolved; about task labels on session tokens).

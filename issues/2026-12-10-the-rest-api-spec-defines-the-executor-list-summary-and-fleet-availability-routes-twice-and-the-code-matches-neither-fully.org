@@ -1,0 +1,79 @@
+#+TITLE: The REST API spec defines the executor list, summary and fleet-availability routes twice, incompatibly, and the code matches neither definition fully
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test; waits on an owner decision (which definition is canonical)
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, code reading; not run)
+  :area: specs/REST-Service/API.md (§ "Executor Fleet", § "Capability Discovery"), crates/ah-rest-api-contract/src/types.rs (=Executor=, =ExecutorSummaryResponse=, =FleetAvailabilityResponse=, =FleetAvailabilityCheckRequest/Response=), crates/ah-rest-server/src/handlers/capabilities.rs (=ExecutorsListQuery=), crates/ah-rest-server/src/handlers/executors.rs (=aggregate_availability=)
+  :spec: specs/REST-Service/API.md § "Executor Fleet" (6916-7158) and § "Capability Discovery" (8780-8939)
+  :kind: contradiction (spec vs spec), with wire differences
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p5
+  :END:
+
+* Expected (the two definitions)
+
+  - =GET /api/v1/executors=:
+    - § "Executor Fleet", =specs/REST-Service/API.md:6987-7021@e6e2e741a2=: items
+      ={name, os, arch, status, capabilities: ["zfs", ...], currentSessions, maxSessions, lastHeartbeat}=
+      plus =total=, and "Query parameters: `os`: Filter by OS ... `status`: Filter by status
+      (`available`, `busy`, `offline`)".
+    - § "Capability Discovery", =API.md:8818-8826@e6e2e741a2=: entries carry =id=, =os=, =arch=,
+      =snapshotCapabilities=, health, an object =capabilities= (=os=, =arch=, =snapshotProviders=,
+      =sandboxProfiles=, =entitled=, =entitlementReason=), =entitlement=, =sessionRoot=, =source=,
+      =overlay=.
+  - =GET /api/v1/executors/fleet-availability=:
+    - =API.md:7091-7113=: ={ "linux": { "available": 2, "hosts": [{name, status, currentSession}] }, ... }=.
+    - =API.md:8832-8893=: ={ "summary": {available, busy, offline}, "hosts": [...], "canSatisfy": ... }=,
+      with =os= (comma-separated), =status= and repeatable =tag= filters.
+  - =POST /api/v1/executors/fleet-availability/check=:
+    - =API.md:7115-7158=: request ={shape, requiredHosts}=, response ={satisfiable, assignment}= or
+      ={satisfiable: false, unmet, unavailableHosts}=.
+    - =API.md:8895-8935=: request ={shape, requiredHosts, optionalHosts}=, response
+      ={canSatisfy, proposedAssignment, unassigned}= or ={canSatisfy: false, unmet, unavailableHosts}=.
+  - =GET /api/v1/executors/summary= (=API.md:7023=, example at =7082-7088=): top-level per-OS keys
+    ={"linux": {total, available, busy, offline}, ...}=.
+
+* Observed
+
+  - =Executor= (=crates/ah-rest-api-contract/src/types.rs:11013@e6e2e741a2=) follows the 8818 version
+    (no =name=, =status=, =currentSessions=, =maxSessions=, =lastHeartbeat=). =ExecutorsListQuery=
+    (=crates/ah-rest-server/src/handlers/capabilities.rs:101-118@e6e2e741a2=) has only =features=,
+    =healthy=, =page=, =perPage=: =?os== and =?status== are silently ignored and the full list is returned.
+  - =FleetAvailabilityResponse= (=types.rs:16413-16422=) is ={totalHosts, availableHosts, byOs: [...]}=,
+    matching neither availability definition; =aggregate_availability=
+    (=crates/ah-rest-server/src/handlers/executors.rs:366-392=) reads =os= as one value and folds
+    =status= into a bool, and =tag= is "not yet implemented" (=executors.rs:459=).
+  - =FleetAvailabilityCheckRequest= (=types.rs:16456=) is ={fleet: FleetConfig}=; a spec-shaped
+    ={"shape": ...}= body is refused. =FleetAvailabilityCheckResponse= (=types.rs:16471-16488=) is
+    ={satisfied, proposedAssignment, unmetRequirements}=.
+  - =ExecutorSummaryResponse= (=types.rs:16501=) is ={total, available, byOs, servers}= with no
+    =busy= / =offline=.
+
+  A client written from either section of the spec fails against the server; the spec gives the
+  reader no way to know which section is current.
+
+* Decision needed (owner)
+
+  Which section is canonical for each of the four routes; the other is deleted or replaced with a
+  link. Then either the code or the remaining section changes. Note that
+  =milestones/Multi-OS-Testing.status.md= (M12.3) claims the =os, status, tag= filters and "response
+  schema matches specification".
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor. Test home: =crates/ah-rest-server/tests/fleet_availability_tests.rs=.
+    Platform: any.
+  - =GET /api/v1/executors?os=windows= on a registry holding only Linux hosts: expect no items
+    (both spec sections filter by =os=). Today: every host.
+  - =POST /api/v1/executors/fleet-availability/check= with the spec's ={"shape": {"linux": {"min": 1}}}=:
+    expect =200=. Today: a deserialization refusal (missing =fleet=).
+  - A doc check after the decision: one definition per route in API.md.
+
+* Search
+
+  No record found: =rg -il 'fleet-availability|executors/summary|currentSessions|maxSessions'= over
+  =issues/=, =docs/audits/= and the =origin/audit/*= branches. Related, different symptoms (audit
+  ah-top-6a): =issues/2026-12-10-the-fleet-requirements-unmet-409-carries-no-requirements-object-so-a-client-cannot-read-which-os-or-host-is-short.org=,
+  =issues/2026-12-10-multi-os-testing-spells-the-fleet-mode-multi-os-but-the-api-and-server-accept-only-multios.org=.

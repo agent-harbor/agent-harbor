@@ -1,0 +1,58 @@
+#+TITLE: A branch can be created on an executor the caller's own listing marks unusable (another user's machine, or no fleet entitlement)
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, code reading; not run)
+  :area: crates/ah-rest-server/src/handlers/executors.rs (=resolve_executor_target=, =executor_use_entitlement=), crates/ah-rest-server/src/handlers/branches.rs (=resolve_branch_executor_target=)
+  :spec: specs/REST-Service/API.md § "Capability Discovery" (=POST /api/v1/branches?executorId==, =GET /api/v1/executors= entitlement)
+  :kind: security (authorization)
+  :severity: medium (security)
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p5
+  :END:
+
+* Expected
+
+  =specs/REST-Service/API.md:8830@e6e2e741a2= (§ "Capability Discovery"):
+
+  #+begin_quote
+  `POST /api/v1/branches?executorId=<id>` → the executor a branch is for (`ah branch create
+  --executor`). Optional; a target that is not an executor the caller may use is refused with `400`
+  naming it, **before** the branch is provisioned.
+  #+end_quote
+
+  =API.md:8820@e6e2e741a2= defines which listed executors the caller may use: =capabilities.entitled=,
+  with =entitlementReason= one of =no-fleet-entitlement=, =other-organization=,
+  =owned-by-another-principal=, "so an executor that is visible and unusable says which".
+
+* Observed
+
+  =resolve_branch_executor_target= (=crates/ah-rest-server/src/handlers/branches.rs:76-90@e6e2e741a2=)
+  delegates to =resolve_executor_target= (=crates/ah-rest-server/src/handlers/executors.rs:212-273@e6e2e741a2=),
+  which accepts any tenant-visible registry host, or any active gateway lease of the caller's
+  org and team (=ExecutorGatewayStore::active_for_team_on=). It never calls
+  =executor_use_entitlement= (=executors.rs:170-198=), the check the listing uses to mark an
+  executor =entitled: false=: no fleet entitlement (=org.view=), and above all
+  =owner_user_id= ≠ the caller (=OwnedByAnotherPrincipal=). A team member can therefore target a
+  branch at another member's self-enrolled machine, which the listing told them they may not use.
+  Hosted task placement does scope by owner (=PlacementScope::for_user=,
+  =crates/ah-rest-server/src/hosted_placement.rs:545-549=), so the branch route is the
+  inconsistent site.
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor. Test home: =crates/ah-rest-server/tests/= (a =*_pg= test beside the
+    executor-enrollment and branch tests). Platform: any with Postgres.
+  - User B self-enrolls an executor (an active gateway lease with =owner_user_id = B=) in a team
+    that also has user A. As A, =GET /api/v1/executors= shows it with =entitled: false,
+    entitlementReason: "owned-by-another-principal"=.
+  - As A, =POST /api/v1/branches?executorId=<B's executor>=. Expected: =400= naming the executor,
+    nothing provisioned. Today: the target resolves and the branch is created.
+  - Second case: a caller without =org.view= names a visible executor; expected =400= (or the
+    listing's =403=), today accepted.
+
+* Search
+
+  No record found: =rg -il 'resolve_executor_target|executorId|owned-by-another-principal'= over
+  =issues/=, =milestones/=, =docs/audits/= and the =origin/audit/*= branches.

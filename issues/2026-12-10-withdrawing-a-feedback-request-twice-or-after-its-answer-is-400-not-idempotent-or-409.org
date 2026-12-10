@@ -1,0 +1,60 @@
+#+TITLE: Withdrawing a feedback request twice, or after its answer, is 400: not idempotent, and not 409
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, code reading; not run)
+  :area: crates/ah-rest-server/src/handlers/feedback.rs (=withdraw_feedback=), crates/ah-rest-server/tests/feedback_channel_symmetry.rs
+  :spec: specs/REST-Service/API.md § "Feedback" → "List / get / respond / withdraw" (DELETE)
+  :kind: status-code mismatch
+  :severity: low
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p5
+  :END:
+
+* Expected
+
+  =specs/REST-Service/API.md:6008-6012@e6e2e741a2= (§ "List / get / respond / withdraw",
+  =DELETE /api/v1/tasks/{taskId}/feedback/{feedbackId}=):
+
+  #+begin_quote
+  Withdraw a pending request. Idempotent on requests already in `withdrawn` state. Returns
+  `409 Conflict` if the request has already been `answered` or `expired`.
+  #+end_quote
+
+  with the =200= body ={ "id", "status": "withdrawn", "withdrawnAt" }= (=:6016=).
+
+* Observed
+
+  =withdraw_feedback= (=crates/ah-rest-server/src/handlers/feedback.rs:1472-1477@e6e2e741a2=):
+
+  #+begin_src rust
+  if existing.is_terminal() {
+      return Err(ServerError::BadRequest(format!(
+          "Cannot withdraw feedback request in '{}' status", existing.status)));
+  }
+  #+end_src
+
+  =is_terminal= is true for =Answered=, =Expired= and =Withdrawn=
+  (=crates/ah-local-db/src/models.rs:5348-5353@e6e2e741a2=). A second withdraw of a withdrawn request
+  is therefore =400=, not an idempotent =200=, and a withdraw of an answered or expired one is
+  =400=, not =409=. A client that retries a DELETE after a lost response sees an error for an
+  operation that succeeded. The behaviour is pinned by a test that asserts the opposite of the
+  spec: =crates/ah-rest-server/tests/feedback_channel_symmetry.rs:1251-1260@e6e2e741a2=
+  ("Withdrawal is not repeatable", =assert_eq!(again.status(), StatusCode::BAD_REQUEST)=).
+  =WithdrawFeedbackResponse= also has no =withdrawnAt= (=crates/ah-rest-api-contract/src/types.rs:15491-15503=).
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor. Test home: =crates/ah-rest-server/tests/feedback_channel_symmetry.rs=
+    (the existing withdraw case). Platform: any.
+  - DELETE a pending request twice: expect =200 {status: "withdrawn"}= both times and one
+    =deleteMessage= only. Today the second is =400=.
+  - Answer a request, then DELETE it: expect =409=. Today =400=.
+  - The existing assertion at line 1260 must change with the fix; it encodes the current
+    behaviour, not the spec. If the owner prefers the code, the spec sentence changes instead.
+
+* Search
+
+  No record found: =rg -il 'withdraw'= with =idempot|409|Cannot withdraw= over =issues/=,
+  =milestones/=, =docs/audits/= and the =origin/audit/*= branches.

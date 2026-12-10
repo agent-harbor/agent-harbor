@@ -1,0 +1,64 @@
+#+TITLE: The Manager channel routes serve a different wire contract (fields, required body, status codes) than the REST API spec documents
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test; waits on an owner decision (spec or code is authoritative)
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, code reading; not run)
+  :area: crates/ah-rest-server/src/handlers/manager_channels.rs (=ChannelResponse=, =ChannelRequest=, =TestMessageResponse=, =create_channel=, =delete_channel=), crates/ah-cli/src/manager.rs
+  :spec: specs/REST-Service/API.md § "Manager Agent" → "List Channels" … "Test Channel"
+  :kind: wire-contract mismatch
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p5
+  :END:
+
+* Expected
+
+  =specs/REST-Service/API.md:7251-7367@e6e2e741a2= (§ "List Channels" to "Test Channel"):
+
+  - list item and single channel ={ "id", "type", "name", "enabled", "config", "lastUsed", "status" }=
+    (=:7257-7271=, =:7321=);
+  - create takes ={"type", "name", "config"}= with required config keys per type (=:7276-7283=) and
+    answers "Response `201 Created`" (=:7299=);
+  - update: "Request (all fields optional)", ={ "enabled": false, "config": {...} }= (=:7327-7336=);
+  - delete: "Response `204 No Content`." (=:7344=);
+  - test: ={ "success": true, "message": ... }= (=:7352-7367=).
+
+* Observed
+
+  =crates/ah-rest-server/src/handlers/manager_channels.rs@e6e2e741a2=:
+
+  - =ChannelResponse= (=:62-71=) is ={id, channel_type, config, registered_at}=: no =type=, =name=,
+    =enabled=, =lastUsed= or =status=.
+  - =ChannelRequest= (=:75-82=) requires =channel_type= (no =#[serde(default)]=): the spec's create
+    body (=type=) and its PATCH body (=enabled= only) are refused with a deserialization error
+    ("missing field `channel_type`"); =name= and =enabled= are ignored when present.
+  - =create_channel= checks only that =channel_type= is not empty (=:324=); the per-type required
+    keys are not validated. It answers =200= (=Json=), not =201=.
+  - =delete_channel= answers =200 {"removed": id}= (=:626=), not =204=.
+  - =TestMessageResponse= (=:86-94=) is ={success, message_id, error}=.
+
+  The CLI (=crates/ah-cli/src/manager.rs:1209-1225=) and =crates/ah-rest-server/tests/tenant_isolation.rs:2826,2865=
+  use the code's shape, so the two halves agree with each other and not with the spec, whose text
+  dates from the 2026-04-24 channel-wizard design (commit 22ecbeedd7).
+
+* Decision needed (owner)
+
+  Either the spec is rewritten to the served contract (=channel_type=, =registered_at=, =200= on
+  create and delete, =message_id= / =error=), or the server, CLI and tests move to the spec's
+  (=type=, =name=, =enabled=, =status=, =lastUsed=, =201= / =204=, per-type validation).
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor. Test home: a new =crates/ah-rest-server/tests/manager_channels_contract.rs=.
+    Platform: any.
+  - =POST /api/v1/manager/channels {"type":"slack","name":"Eng","config":{"webhook_url":"https://x","channel_name":"#a"}}=:
+    expect =201= with =body.type == "slack"=. Today: refused, "missing field `channel_type`".
+  - =PATCH /api/v1/manager/channels/{id} {"enabled":false}=: expect =200= with =enabled: false=.
+    Today: refused.
+  - =DELETE /api/v1/manager/channels/{id}=: expect =204=. Today: =200 {"removed": ...}=.
+
+* Search
+
+  No record found: =rg -il 'manager/channels|ChannelResponse|registered_at|lastUsed'= over
+  =issues/=, =milestones/=, =docs/audits/= and the =origin/audit/*= branches.

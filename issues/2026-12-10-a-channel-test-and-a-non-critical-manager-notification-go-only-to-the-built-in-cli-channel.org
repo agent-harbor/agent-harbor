@@ -1,0 +1,61 @@
+#+TITLE: A channel test and a non-critical Manager notification go only to the built-in CLI channel, and report success
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, code reading; not run)
+  :area: crates/ah-rest-server/src/dependencies.rs (=build_outbound_only_router=, =build_tenant_channel_router_from_store=), crates/ah-core/src/communication.rs (=ChannelRouter::route=, =CliChannel=), crates/ah-rest-server/src/handlers/manager_channels.rs (=test_channel=), crates/ah-rest-server/src/handlers/sdk.rs (=send_notification=)
+  :spec: specs/REST-Service/API.md § "Manager Agent" → "Test Channel"; → "Manager SDK Notifications"
+  :kind: functional (wrong delivery target, false success)
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p5
+  :END:
+
+* Expected
+
+  =specs/REST-Service/API.md:7350@e6e2e741a2= (§ "Test Channel", =POST /api/v1/manager/channels/:id/test=):
+  "Sends a test message through the channel to verify connectivity.", with a failure body
+  ={"success": false, ...}= (=:7361-7367=).
+
+  =API.md:7535-7537@e6e2e741a2= (§ "Manager SDK Notifications", =POST /api/v1/manager/notifications=):
+  "The server resolves the active communication channel and returns whether the notification was
+  delivered." (the example request is =urgency: "low"=).
+
+* Observed
+
+  Both routes build a tenant router with =build_tenant_channel_router_from_store=
+  (=crates/ah-rest-server/src/dependencies.rs:7153@e6e2e741a2=), whose router comes from
+  =build_outbound_only_router= (=dependencies.rs:7089-7091=):
+  =let mut channels = vec![Box::new(CliChannel)];=, then the tenant's channels. =CliChannel::status=
+  is always =Connected= (=crates/ah-core/src/communication.rs:527-528=), and =ChannelRouter::route=
+  sends any non-=Critical= message to =connected[0]= (=communication.rs:822-824=), i.e. to the CLI
+  channel, a server log line.
+
+  - =test_channel= (=crates/ah-rest-server/src/handlers/manager_channels.rs:641-690@e6e2e741a2=) checks
+    that the id exists and then routes an =Urgency::Low= message through that router: the named
+    channel is never contacted and =success= is always =true=, whatever its webhook or token.
+    =tests/tenant_isolation.rs:2849-2854= asserts =success == true= for a Slack channel whose
+    webhook host (=hooks.slack.test=) cannot resolve.
+  - =send_notification= (=crates/ah-rest-server/src/handlers/sdk.rs:3174-3225@e6e2e741a2=) returns
+    =delivered: true= for =low=, =normal= and =high= notifications that reached only the log; only
+    =critical= fans out to the operator's channels.
+  - The registry is keyed by =channel_type= (=dependencies.rs:7203=), so of two channels of one type
+    only one is in the router.
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor. Test home: =crates/ah-rest-server/tests/tenant_isolation.rs= or a new
+    =manager_channel_delivery.rs=. Platform: any.
+  - Register a Slack channel whose =webhook_url= is a local HTTP mock (and one at a closed port).
+  - =POST /api/v1/manager/channels/{id}/test=: expect one request at the mock; with the closed port,
+    expect =success: false=. Today: no request, =success: true=.
+  - =POST /api/v1/manager/notifications= with an =AhSdkToken= and =urgency: "high"=: expect one
+    request at the mock. Today: none, and =delivered: true=.
+
+* Search
+
+  No record found: =rg -il 'CliChannel|test_channel|manager/notifications|connected\[0\]'= over
+  =issues/=, =milestones/=, =docs/audits/= and the =origin/audit/*= branches. Related, different
+  router: =issues/2026-12-10-nofm-notification-fanout-behaves-as-first-available.org= (audit
+  ah-top-6b, =ah-notification-routing=).

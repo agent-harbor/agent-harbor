@@ -1,0 +1,53 @@
+#+TITLE: Answering a feedback request never appends to the task's Feedback Log in the milestone file
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, code reading; not run)
+  :area: crates/ah-rest-server/src/handlers/feedback.rs (=respond_to_feedback=, =create_task_feedback=)
+  :spec: specs/REST-Service/API.md § "Feedback" → "List / get / respond / withdraw" (respond side effects)
+  :kind: missing behaviour (audit trail)
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p5
+  :END:
+
+* Expected
+
+  =specs/REST-Service/API.md:5926-5928@e6e2e741a2= (§ "List / get / respond / withdraw",
+  =POST /api/v1/tasks/{taskId}/feedback/{feedbackId}/respond=):
+
+  #+begin_quote
+  Side effects: the server appends an entry to the task's `Feedback Log` in the milestone file (see
+  Agent-Feedback.md §Persistence and audit) and emits a `feedback_responded` SSE event on the task's
+  session stream.
+  #+end_quote
+
+  The linked section (=specs/Agent-Feedback.md:1412-1415@e6e2e741a2=) calls that record "the durable
+  audit trail; the database row is the index".
+
+* Observed
+
+  =respond_to_feedback= (=crates/ah-rest-server/src/handlers/feedback.rs:1174-1450@e6e2e741a2=) writes
+  the database row, the durable session-delivery operation and a session log event. No Rust code
+  writes a =Feedback Log= section: the string =Feedback Log= (and =feedback_log=) occurs in no file
+  under =crates/=. The only writer is the TypeScript loop driver
+  (=packages/loop-driver/src/feedback/manager.ts:508-519=), a client-side recorder for loop-driver
+  status files, not the server, and its plan items are open
+  (=milestones/Long-Horizon-Loop-Driver.plan.org:965,1029=). A request answered through the REST
+  API, the WebUI, a chat channel or =ah inbox answer= therefore leaves no record in the milestone
+  file; the audit trail the spec names as durable does not exist.
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor. Test home: =crates/ah-rest-server/tests/complete_rest_m17_feedback.rs=.
+    Platform: any.
+  - Create a task whose workspace has a milestone file, create a =question= feedback request,
+    answer it with =POST .../respond=.
+  - Expected: the milestone file contains =* Feedback Log= with a =Request= entry and a
+    =Response by= entry for the request id. Today: the file is unchanged.
+
+* Search
+
+  No record found: =rg -il 'Feedback Log|feedback_log'= over =issues/=, =docs/audits/= and the
+  =origin/audit/*= branches; the only milestone hits are the loop driver's own open items cited above.
