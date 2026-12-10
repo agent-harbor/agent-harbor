@@ -19,14 +19,20 @@
 import { MetaProvider } from '@solidjs/meta';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/testing-library';
 import { createSignal } from 'solid-js';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { Workspace } from '@agent-harbor/rest-client';
 
 import { createStandInWorkspaceSidebarServices } from '../../../stand-ins/sidebar';
 import { createFixtureHomeApi } from '../../../stand-ins/home';
 import { WorkspaceIndexPageView } from '../WorkspaceIndexPageView';
 import { createWorkspaceIndexPageVM } from '../workspace-index-page-vm';
 import type { WorkspaceIndexApi } from '../services';
-import { AGENT_HARBOR_INDEX, standInWorkspaceIndexApi } from '../../../stand-ins/workspace-index';
+import {
+  AGENT_HARBOR_INDEX,
+  PLATFORM_INDEX,
+  standInIndexSummary,
+  standInWorkspaceIndexApi,
+} from '../../../stand-ins/workspace-index';
 import { isWorkspaceIndexTab, type WorkspaceIndexTab } from '../../../viewmodel/workspace-index-vm';
 
 function renderPage(
@@ -282,4 +288,125 @@ describe('workspace index page', () => {
     expect(screen.getByTestId('workspace-index-count').textContent).toMatch(/^\d+ of \d+ issues$/);
     expect(screen.queryByTestId('workspace-index-truncated')).toBeNull();
   });
+});
+
+/**
+ * WSIX-AREQ8 (specs/Workspace-Index.md), WSI-47, WSI-73, TOP-60: a workspace's
+ * index page names its own workspace in the crumb, with its counters, while
+ * the selected workspace (the switcher's) stays as it was.
+ */
+describe('a workspace index page and the selected workspace', () => {
+  const workspace = (id: string, name: string): Workspace => ({
+    id,
+    name,
+    slug: id,
+    repoCount: 1,
+    createdAt: '',
+    isDefault: false,
+  });
+  /** The selected workspace A (the platform's index) and the page's workspace B (this repository's). */
+  const A = workspace(PLATFORM_INDEX!.id, 'Platform');
+  const B = workspace(AGENT_HARBOR_INDEX.id, 'Agent Harbor');
+
+  function renderSelected(
+    pageWorkspace: () => string,
+    api: WorkspaceIndexApi = standInWorkspaceIndexApi(),
+  ) {
+    const [selected, setSelected] = createSignal<Workspace>(A);
+    const onSwitch = vi.fn((next: Workspace) => setSelected(next));
+    render(() => {
+      const navigate = () => {};
+      const vm = createWorkspaceIndexPageVM(
+        {
+          api,
+          navigate,
+          sidebar: createStandInWorkspaceSidebarServices({
+            tree: createFixtureHomeApi(),
+            navigate,
+            pollMs: 0,
+          }),
+          workspaceSwitcher: {
+            workspaces: () => [A, B],
+            current: selected,
+            onSwitch,
+            loadIndexSummary: w => standInIndexSummary(w.id),
+          },
+        },
+        { workspaceId: pageWorkspace, tab: () => 'issues', item: () => undefined },
+      );
+      return (
+        <MetaProvider>
+          <WorkspaceIndexPageView vm={vm} />
+        </MetaProvider>
+      );
+    });
+    return { selected, onSwitch };
+  }
+
+  const crumbName = () => screen.getByTestId('workspace-switcher-name').textContent;
+  const crumbCounterLinks = () =>
+    [
+      ...screen.getByTestId('workspace-crumb-counters').querySelectorAll<HTMLAnchorElement>('a'),
+    ].map(a => a.getAttribute('href'));
+
+  /** The crumb names `expected`, with its counters linking to its own pages. */
+  async function expectCrumbNames(expected: Workspace) {
+    expect(crumbName()).toBe(expected.name);
+    await waitFor(() =>
+      expect(screen.getByTestId('workspace-crumb-counters').dataset['state']).toBe('ready'),
+    );
+    const links = crumbCounterLinks();
+    expect(links.length).toBeGreaterThan(0);
+    for (const href of links) expect(href).toMatch(new RegExp(`^/workspaces/${expected.id}/`));
+  }
+
+  it.fails('a_workspace_index_page_names_its_own_workspace_in_the_crumb', async () => {
+    const { selected, onSwitch } = renderSelected(() => B.id);
+    await waitFor(() => expect(rows().length).toBeGreaterThan(0));
+    await expectCrumbNames(B);
+    // B's counters: its live issues, not A's.
+    const counters = screen.getByTestId('workspace-crumb-counters');
+    expect(counters.textContent).toContain(String(AGENT_HARBOR_INDEX.summary.issues.live));
+    // The selection is A still, and the popup's current row is A.
+    expect(selected().id).toBe(A.id);
+    expect(onSwitch).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId('workspace-switcher-trigger'));
+    const current = within(screen.getByTestId('workspace-switcher-popup'))
+      .getAllByTestId('workspace-switcher-row')
+      .find(row => row.querySelector('[aria-current="true"]'));
+    expect(current?.textContent).toContain(A.name);
+  });
+
+  it.fails(
+    'after Back from B to A, the page names A, and the selection never changed',
+    async () => {
+      const [page, setPage] = createSignal(A.id);
+      const { selected, onSwitch } = renderSelected(page);
+      // A (the platform's index) has no org issues: its page lists none.
+      await expectCrumbNames(A);
+      setPage(B.id); // a counter link to B's page
+      await expectCrumbNames(B);
+      setPage(A.id); // Back
+      await expectCrumbNames(A);
+      expect(selected().id).toBe(A.id);
+      expect(onSwitch).not.toHaveBeenCalled();
+    },
+  );
+
+  it.fails(
+    "a page whose workspace's index answers 404 shows its unavailable state and keeps the selection",
+    async () => {
+      const api = standInWorkspaceIndexApi();
+      const { selected, onSwitch } = renderSelected(() => B.id, {
+        ...api,
+        listIssues: async () => {
+          throw Object.assign(new Error('workspace not found'), { status: 404 });
+        },
+      });
+      expect(await screen.findByTestId('workspace-index-unavailable')).toBeTruthy();
+      expect(crumbName()).toBe(B.name);
+      expect(selected().id).toBe(A.id);
+      expect(onSwitch).not.toHaveBeenCalled();
+    },
+  );
 });
