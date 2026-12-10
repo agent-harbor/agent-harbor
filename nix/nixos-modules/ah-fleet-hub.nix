@@ -646,11 +646,14 @@ let
   # environment.
   #
   # The server accepts a key file only if this unit's user owns it and its mode
-  # is 0600 or stricter (read_private_key_file in ah-rest-server). A
-  # LoadCredential= file is neither: systemd makes it root-owned, and grants the
-  # unit's user read access through an ACL whose mask shows as mode 0440. So
-  # each key is copied, by this script running as the unit's user, into the
-  # unit's 0700 RuntimeDirectory, where the copy is the user's own and 0600.
+  # is 0600 or stricter (read_private_key_file in ah-rest-server), and holds
+  # each file of the named-key directory (AH_API_KEYS_DIR) to the same rule and
+  # the directory itself to its owner's alone (0700 or stricter), refusing to
+  # start otherwise. A LoadCredential= file is neither: systemd makes it
+  # root-owned, and grants the unit's user read access through an ACL whose
+  # mask shows as mode 0440. So each key is copied, by this script running as
+  # the unit's user, into the unit's 0700 RuntimeDirectory, where the copy is
+  # the user's own and 0600, and the named keys into a 0700 directory there.
   startScript = pkgs.writeShellScript "ah-fleet-hub-start" ''
     set -euo pipefail
     ${lib.optionalString (cfg.apiKeyFile != null) ''

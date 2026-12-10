@@ -373,7 +373,6 @@ sudo gpg --dearmor -o /etc/apt/keyrings/agent-harbor.gpg agent-harbor.asc
 - Ubuntu 22.04 LTS (Jammy Jellyfish)
 - Ubuntu 24.04 LTS (Noble Numbat)
 - Debian 12 (Bookworm)
-- Debian 11 (Bullseye)
 
 ## Architectures
 

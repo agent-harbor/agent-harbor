@@ -210,6 +210,19 @@ async fn test_oss_multiple_named_api_keys() {
     std::fs::create_dir(&keys_dir).expect("create key directory");
     std::fs::write(keys_dir.join("laptop"), format!("{laptop_key}\n")).expect("write laptop key");
     std::fs::write(keys_dir.join("ci"), &ci_key).expect("write ci key");
+    // The server accepts the directory and its keys only when they are its
+    // user's alone (Self-Hosted-Fleet.md §3.3); the umask decides the defaults.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let private = |path: &std::path::Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+                .expect("make the key private");
+        };
+        private(&keys_dir, 0o700);
+        private(&keys_dir.join("laptop"), 0o600);
+        private(&keys_dir.join("ci"), 0o600);
+    }
     let upgraded_sources = ApiKeySources {
         api_key: Some(shared_key.clone()),
         api_key_file: None,

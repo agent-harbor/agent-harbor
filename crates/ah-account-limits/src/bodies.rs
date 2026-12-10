@@ -157,9 +157,9 @@ use crate::headers::{
     parse_reset_time_ms, parse_rfc3339_ms, status_from_used_percent,
 };
 use crate::model::{
-    FIVE_HOURS_SECONDS, LimitProvider, LimitSource, ObservationId, RESET_CREDITS_SCOPE,
-    RESET_CREDITS_UNIT, ResetBasis, SEVEN_DAYS_SECONDS, WindowKind, WindowObservation,
-    WindowStatus, WindowValues,
+    FIVE_HOURS_SECONDS, LimitProvider, LimitSource, ObservationId, RESET_CREDITS_EXPIRY_SCOPE,
+    RESET_CREDITS_SCOPE, RESET_CREDITS_UNIT, ResetBasis, SEVEN_DAYS_SECONDS, WindowKind,
+    WindowObservation, WindowStatus, WindowValues,
 };
 use crate::variants::{FieldClass, ParseFailure, Variant, VariantError, read_variant};
 
@@ -669,10 +669,13 @@ fn optional_members(
             Ok(credits) => (credits.window(), None),
             Err(failure) => (None, Some(failure)),
         }],
-        UsageEndpoint::AnthropicOauthUsage => vec![match anthropic_limit_resets(body) {
-            Ok(resets) => (resets.and_then(ClaudeLimitResets::window), None),
-            Err(failure) => (None, Some(failure)),
-        }],
+        UsageEndpoint::AnthropicOauthUsage => match anthropic_limit_resets(body) {
+            Ok(Some(resets)) => {
+                vec![(resets.window(), None), (resets.expiry_window(), None)]
+            }
+            Ok(None) => vec![(None, None)],
+            Err(failure) => vec![(None, Some(failure))],
+        },
         _ => Vec::new(),
     }
 }
@@ -1102,19 +1105,81 @@ pub const CLAUDE_RESET_WINDOWS: &[&str] = &[
     "seven_day_oauth_apps",
 ];
 
+/// The grant kinds Claude Code 2.1.322 names (`type` of a `cedar_ember`
+/// grant). Another value is kept as `None`, so that no provider text is
+/// stored.
+pub const CLAUDE_GRANT_KINDS: &[&str] = &["session", "weekly", "full"];
+
+/// One grant of Claude's `cedar_ember` program, as Claude Code 2.1.322 reads
+/// it (`specs/3rd-Party-Agents/Claude-Code-Web.md` § "Design: banked resets
+/// (CLD-M10, CLD-M11)"; `specs/Account-Limits-Dashboard.md` § Banked
+/// resets). Every grant of the body is kept, usable now or not, with its
+/// expiry.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ClaudeResetGrant {
+    /// The grant's id: what a claim names (`grant_id`). It is used by the
+    /// claim path only and is **never** stored in a window, so the
+    /// account-limits store and its synchronization never carry it.
+    pub id: String,
+    /// `type`, when it is one of [`CLAUDE_GRANT_KINDS`].
+    pub kind: Option<&'static str>,
+    /// `resets_left`.
+    pub resets_left: u32,
+    /// `ends_at`, Unix milliseconds: when the grant's unused resets expire.
+    pub ends_at_ms: Option<i64>,
+    /// `clears`, known window names only ([`CLAUDE_RESET_WINDOWS`]).
+    pub clears: Vec<&'static str>,
+    /// `usable_now` (absent reads as `false`).
+    pub usable_now: bool,
+    /// `use_requires_limit` (absent reads as `true`, as Claude Code reads
+    /// it): a reset of this grant can be spent only while the account is at
+    /// a limit the grant clears.
+    pub use_requires_limit: bool,
+    /// `paused` (absent reads as `false`).
+    pub paused: bool,
+}
+
+impl std::fmt::Debug for ClaudeResetGrant {
+    // The id is provider text the claim path alone needs; a `Debug` dump of
+    // a reading (logs, test failures) leaves it out.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClaudeResetGrant")
+            .field("id", &"[kept for the claim]")
+            .field("kind", &self.kind)
+            .field("resets_left", &self.resets_left)
+            .field("ends_at_ms", &self.ends_at_ms)
+            .field("clears", &self.clears)
+            .field("usable_now", &self.usable_now)
+            .field("use_requires_limit", &self.use_requires_limit)
+            .field("paused", &self.paused)
+            .finish()
+    }
+}
+
+impl ClaudeResetGrant {
+    /// Whether a reset of this grant may be claimed now: resets left,
+    /// `usable_now`, not paused, and (`at` = when) not past `ends_at`.
+    pub fn claimable_at(&self, now_ms: i64) -> bool {
+        self.resets_left > 0
+            && self.usable_now
+            && !self.paused
+            && self.ends_at_ms.is_none_or(|ends| ends > now_ms)
+    }
+}
+
 /// What a Claude `/api/oauth/usage` body states about the account's limit
-/// resets (milestone AL27), read passively from the body Claude Code itself
-/// fetches. **Unconfirmed on the wire (U)**: the layout is the Claude Code
-/// 2.1.300 bundle's own reading of two optional members of that body, which
-/// it requests as `/api/oauth/usage?at_wall=1&skip_spend=1` (and
-/// `?cedar_ember=1&skip_spend=1`) when an account reaches a limit; whether a
-/// plain request carries them, and which member a given account gets, is
-/// not known (the milestone's NEEDS-LIVE step):
+/// resets (milestones AL27, CLD-M10). Read from the body Claude Code fetches
+/// as `/api/oauth/usage?cedar_ember=1&skip_spend=1` (and
+/// `?at_wall=1&skip_spend=1` at a limit), which the cloud launcher now
+/// requests itself with the account's full login (Account-Limits-Dashboard
+/// Open Question 14, Option B). The layout is the Claude Code 2.1.322
+/// bundle's own reading of two optional members; it is **unconfirmed on the
+/// wire** until the live check `live_usage_request_variants_compared`:
 ///
 /// * `cedar_ember` (a grant program): `{eligible, ineligible_reason?,
-///   at_limit?, grants?: [{id, resets_left, resets_total, usable_now,
-///   clears: [<window>], starts_at?, ends_at?, paused?, …}], next_grant_id?,
-///   weekly_resets_at?, cooldown_until?}`;
+///   at_limit?, grants?: [{id, type?, resets_left, resets_total, usable_now,
+///   use_requires_limit?, clears: [<window>], starts_at?, ends_at?, paused?,
+///   …}], next_grant_id?, weekly_resets_at?, cooldown_until?}`;
 /// * `juniper_tide` (the weekly session-limit reset): `{eligible,
 ///   ineligible_reason?, in_experiment?, arm?, available?,
 ///   next_available_at?, weekly_resets_at?, resets_per_week?}`.
@@ -1122,7 +1187,8 @@ pub const CLAUDE_RESET_WINDOWS: &[&str] = &[
 /// The `anthropic-ratelimit-unified-representative-claim` header is **not**
 /// a grant: Claude Code reads it as the `rateLimitType` of a limit error,
 /// the window the aggregate status and reset describe, and offers a grant
-/// for that window from the body above. A grant's id is never kept.
+/// for that window from the body above. A grant's id is kept in
+/// [`ClaudeResetGrant::id`] for the claim and never in a window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaudeLimitResets {
     /// Resets usable now: the next grant's `resets_left` when it is
@@ -1137,13 +1203,45 @@ pub struct ClaudeLimitResets {
     /// `five_hour` for the session-limit reset, the next grant's `clears`
     /// for a grant.
     pub clears: Vec<&'static str>,
+    /// Every grant of `cedar_ember`, in the body's order; empty for
+    /// `juniper_tide`.
+    pub grants: Vec<ClaudeResetGrant>,
+    /// `cedar_ember.at_limit`.
+    pub at_limit: Option<bool>,
+    /// `cedar_ember.next_grant_id`: the grant Claude Code offers first.
+    pub next_grant_id: Option<String>,
+    /// `cedar_ember.cooldown_until`, Unix milliseconds.
+    pub cooldown_until_ms: Option<i64>,
 }
 
 impl ClaudeLimitResets {
+    /// The banked resets: `resets_left` summed over every grant (usable now
+    /// or not). `None` for `juniper_tide`, which states no count.
+    pub fn banked_count(&self) -> Option<u32> {
+        if self.grants.is_empty() && self.next_grant_id.is_none() && self.at_limit.is_none() {
+            // `juniper_tide`, or a `cedar_ember` that names no grant at all.
+            return None;
+        }
+        Some(
+            self.grants
+                .iter()
+                .fold(0u32, |sum, grant| sum.saturating_add(grant.resets_left)),
+        )
+    }
+
+    /// The grant whose unused resets expire first: the soonest `ends_at`
+    /// among grants with resets left (a grant without `ends_at` sorts last).
+    pub fn soonest_expiring(&self) -> Option<&ClaudeResetGrant> {
+        self.grants
+            .iter()
+            .filter(|grant| grant.resets_left > 0)
+            .min_by_key(|grant| grant.ends_at_ms.unwrap_or(i64::MAX))
+    }
+
     /// The banked-reset row of this reading: the count in `limit_value`, the
     /// next availability as its `reset_at_ms`, the cleared windows as its
     /// label (`five_hour`, `five_hour,seven_day`).
-    fn window(self) -> Option<BodyWindow> {
+    fn window(&self) -> Option<BodyWindow> {
         Some(BodyWindow {
             endpoint: UsageEndpoint::AnthropicOauthUsage,
             window_kind: WindowKind::Credits,
@@ -1155,6 +1253,32 @@ impl ClaudeLimitResets {
             unit: Some(RESET_CREDITS_UNIT.to_string()),
             status: WindowStatus::Ok,
             reset_at_ms: self.next_available_at_ms,
+            reset_basis: ResetBasis::Absolute,
+            window_seconds: None,
+        })
+    }
+
+    /// The banked-expiry row of this reading (milestone CLD-M10, AL-AREQ17):
+    /// the banked count ([`Self::banked_count`]) in `limit_value`, the
+    /// soonest expiry ([`Self::soonest_expiring`]) as its `reset_at_ms`, and
+    /// the windows that grant clears as its label. `None` for a program that
+    /// states no grants (`juniper_tide`).
+    fn expiry_window(&self) -> Option<BodyWindow> {
+        let banked = self.banked_count()?;
+        let soonest = self.soonest_expiring();
+        Some(BodyWindow {
+            endpoint: UsageEndpoint::AnthropicOauthUsage,
+            window_kind: WindowKind::Credits,
+            scope: RESET_CREDITS_EXPIRY_SCOPE.to_string(),
+            label: soonest
+                .filter(|grant| !grant.clears.is_empty())
+                .map(|grant| grant.clears.join(",")),
+            used_percent: None,
+            used: None,
+            limit_value: Some(f64::from(banked)),
+            unit: Some(RESET_CREDITS_UNIT.to_string()),
+            status: WindowStatus::Ok,
+            reset_at_ms: soonest.and_then(|grant| grant.ends_at_ms),
             reset_basis: ResetBasis::Absolute,
             window_seconds: None,
         })
@@ -1217,8 +1341,10 @@ fn anthropic_limit_resets(body: &UsageBody) -> Field<Option<ClaudeLimitResets>> 
         if eligible {
             let next_id = program.string("next_grant_id")?;
             let cooldown_until = program.reset_time("cooldown_until")?;
+            let at_limit = program.bool("at_limit")?;
             let mut available_count = 0;
             let mut clears = Vec::new();
+            let mut kept = Vec::new();
             if let Some(grants) = program.array("grants")? {
                 for grant in grants.iter() {
                     let grant = grants.object(grant)?;
@@ -1236,14 +1362,30 @@ fn anthropic_limit_resets(body: &UsageBody) -> Field<Option<ClaudeLimitResets>> 
                     }
                     let usable = grant.bool("usable_now")?.unwrap_or(false);
                     let paused = grant.bool("paused")?.unwrap_or(false);
+                    let use_requires_limit = grant.bool("use_requires_limit")?.unwrap_or(true);
+                    let ends_at_ms = grant.reset_time("ends_at")?;
+                    let kind = grant
+                        .string("type")?
+                        .and_then(|kind| CLAUDE_GRANT_KINDS.iter().find(|known| **known == kind))
+                        .copied();
                     let grant_clears = known_reset_windows(&grant, "clears")?;
                     // Claude Code offers only the program's next grant.
                     if next_id == Some(id) {
-                        clears = grant_clears;
+                        clears = grant_clears.clone();
                         if usable && !paused {
                             available_count = left as u32;
                         }
                     }
+                    kept.push(ClaudeResetGrant {
+                        id: id.to_owned(),
+                        kind,
+                        resets_left: left as u32,
+                        ends_at_ms,
+                        clears: grant_clears,
+                        usable_now: usable,
+                        use_requires_limit,
+                        paused,
+                    });
                 }
             }
             return Ok(Some(ClaudeLimitResets {
@@ -1254,6 +1396,10 @@ fn anthropic_limit_resets(body: &UsageBody) -> Field<Option<ClaudeLimitResets>> 
                     None
                 },
                 clears,
+                grants: kept,
+                at_limit,
+                next_grant_id: next_id.map(str::to_owned),
+                cooldown_until_ms: cooldown_until,
             }));
         }
     }
@@ -1270,6 +1416,10 @@ fn anthropic_limit_resets(body: &UsageBody) -> Field<Option<ClaudeLimitResets>> 
                     next_available_at_ms
                 },
                 clears: vec!["five_hour"],
+                grants: Vec::new(),
+                at_limit: None,
+                next_grant_id: None,
+                cooldown_until_ms: None,
             }));
         }
     }
@@ -3666,7 +3816,8 @@ mod tests {
         let body = anthropic_body_with("cedar_ember", grant(true, 2));
         let reading = read(&body);
         assert!(reading.field_drifts.is_empty());
-        assert_eq!(reading.windows.len(), base.len() + 1);
+        // The banked-reset row and the banked-expiry row (CLD-M10).
+        assert_eq!(reading.windows.len(), base.len() + 2);
         let row = window(&reading.windows, WindowKind::Credits, RESET_CREDITS_SCOPE);
         assert_eq!(row.limit_value, Some(2.0));
         assert_eq!(row.label.as_deref(), Some("five_hour,seven_day"));
@@ -3699,8 +3850,13 @@ mod tests {
                 available_count: 1,
                 next_available_at_ms: None,
                 clears: vec!["five_hour"],
+                grants: Vec::new(),
+                at_limit: None,
+                next_grant_id: None,
+                cooldown_until_ms: None,
             }
         );
+        assert_eq!(now.banked_count(), None, "juniper_tide states no count");
         let later =
             parse_anthropic_limit_resets(&anthropic_body_with("juniper_tide", juniper(false)))
                 .expect("reads")
@@ -3752,6 +3908,115 @@ mod tests {
                 "{value}"
             );
         }
+    }
+
+    /// CLD-M10 (`cedar_ember_grants_keep_expiry_and_count`): every grant of
+    /// `cedar_ember` is kept with its expiry, kind, `use_requires_limit` and
+    /// whether it is usable now; the banked count sums every grant's
+    /// `resets_left`, usable now or not; and the banked-expiry row states the
+    /// count with the soonest expiry of a grant that has resets left.
+    /// Falsifying mutations: counting only `usable_now` grants in
+    /// `banked_count` (the AL27 rule) gives 1 here, not 4; taking the first
+    /// grant's `ends_at` instead of the soonest gives the weekly grant's.
+    #[test]
+    fn cedar_ember_grants_keep_expiry_and_count() {
+        let read = |body: &[u8]| {
+            read_usage_reading(UsageEndpoint::AnthropicOauthUsage, body, NOW_MS).expect("reads")
+        };
+        let program = json!({"eligible": true, "at_limit": false,
+        "next_grant_id": "grant-fixture-s",
+        "cooldown_until": null,
+        "grants": [
+            {"id": "grant-fixture-w", "type": "weekly", "resets_left": 2, "resets_total": 2,
+             "usable_now": false, "clears": ["seven_day"],
+             "ends_at": "2025-10-20T00:00:00Z"},
+            {"id": "grant-fixture-s", "type": "session", "resets_left": 1, "resets_total": 3,
+             "usable_now": true, "use_requires_limit": false,
+             "clears": ["five_hour"], "ends_at": "2025-10-12T06:00:00Z"},
+            {"id": "grant-fixture-x", "type": "invented-kind", "resets_left": 1,
+             "usable_now": false, "clears": ["five_hour", "seven_day"],
+             "ends_at": 1_760_000_000},
+            {"id": "grant-fixture-0", "type": "full", "resets_left": 0,
+             "usable_now": false, "clears": ["five_hour", "seven_day"],
+             "ends_at": "2025-10-01T00:00:00Z"}
+        ]});
+        let body = anthropic_body_with("cedar_ember", program);
+        let resets = parse_anthropic_limit_resets(&body).expect("reads").expect("eligible");
+        assert_eq!(resets.grants.len(), 4, "every grant is kept");
+        let weekly = &resets.grants[0];
+        assert_eq!(weekly.id, "grant-fixture-w");
+        assert_eq!(weekly.kind, Some("weekly"));
+        assert_eq!(weekly.resets_left, 2);
+        assert!(!weekly.usable_now);
+        assert!(weekly.use_requires_limit, "absent reads as true");
+        assert_eq!(weekly.ends_at_ms, rfc3339("2025-10-20T00:00:00Z"));
+        assert_eq!(weekly.clears, vec!["seven_day"]);
+        let session = &resets.grants[1];
+        assert!(session.usable_now);
+        assert!(!session.use_requires_limit);
+        assert_eq!(resets.grants[2].kind, None, "an unknown type is not kept");
+        assert_eq!(resets.grants[2].ends_at_ms, Some(1_760_000_000_000));
+        assert_eq!(resets.at_limit, Some(false));
+        assert_eq!(resets.next_grant_id.as_deref(), Some("grant-fixture-s"));
+        // Usable now: the next grant's resets, as before.
+        assert_eq!(resets.available_count, 1);
+        // Banked: every grant's resets, usable now or not.
+        assert_eq!(resets.banked_count(), Some(4));
+        // The soonest expiry among grants with resets left: the epoch-seconds
+        // grant (2025-10-09T08:53:20Z), not the spent `full` one.
+        let soonest = resets.soonest_expiring().expect("a grant expires");
+        assert_eq!(soonest.ends_at_ms, Some(1_760_000_000_000));
+        // A grant is claimable only usable now, with resets left, before its end.
+        assert!(session.claimable_at(rfc3339("2025-10-12T05:59:00Z").unwrap()));
+        assert!(!session.claimable_at(rfc3339("2025-10-12T06:00:00Z").unwrap()));
+        assert!(!weekly.claimable_at(0));
+
+        // The rows: the banked-reset row as before, and the expiry row.
+        let reading = read(&body);
+        assert!(reading.field_drifts.is_empty());
+        let row = window(&reading.windows, WindowKind::Credits, RESET_CREDITS_SCOPE);
+        assert_eq!(row.limit_value, Some(1.0));
+        let expiry = window(
+            &reading.windows,
+            WindowKind::Credits,
+            RESET_CREDITS_EXPIRY_SCOPE,
+        );
+        assert_eq!(expiry.limit_value, Some(4.0));
+        assert_eq!(expiry.reset_at_ms, Some(1_760_000_000_000));
+        assert_eq!(expiry.label.as_deref(), Some("five_hour,seven_day"));
+        assert_eq!(expiry.unit.as_deref(), Some(RESET_CREDITS_UNIT));
+        assert_eq!(expiry.status, WindowStatus::Ok);
+        assert!(
+            !format!("{reading:?}").contains("grant-fixture"),
+            "no grant id reaches a window"
+        );
+        assert!(
+            !format!("{resets:?}").contains("grant-fixture-w"),
+            "a grant's Debug leaves its id out"
+        );
+
+        // Negative control: `juniper_tide` gives no expiry row.
+        let juniper =
+            anthropic_body_with("juniper_tide", json!({"eligible": true, "available": true}));
+        assert!(
+            read(&juniper).windows.iter().all(|w| w.scope != RESET_CREDITS_EXPIRY_SCOPE),
+            "no grants, no expiry row"
+        );
+        // A grant with a reshaped `ends_at` drifts the member alone.
+        let reshaped = anthropic_body_with(
+            "cedar_ember",
+            json!({"eligible": true, "grants": [
+                {"id": "g", "resets_left": 1, "ends_at": "next tuesday"}]}),
+        );
+        let reading = read(&reshaped);
+        assert_eq!(reading.field_drifts.len(), 1);
+        assert!(
+            reading
+                .windows
+                .iter()
+                .all(|w| w.scope != RESET_CREDITS_SCOPE && w.scope != RESET_CREDITS_EXPIRY_SCOPE),
+            "a drifted member gives no banked rows"
+        );
     }
 
     /// The body and the headers of one Codex account name the same windows,

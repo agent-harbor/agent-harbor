@@ -3395,6 +3395,15 @@
             "description": "How many resets are usable now: Codex's banked count (`3 banked`),\nClaude's usable grant count (usually 0 or 1, `1 available`). 0 is a\nreading: the account has the feature and nothing usable now.",
             "minimum": 0
           },
+          "banked_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Every banked reset, usable now or not (Claude's `cedar_ember` grants'\n`resets_left` summed; milestone CLD-M10, AL-AREQ17), from the\nbanked-expiry row; `null` when the provider states no grants.",
+            "minimum": 0
+          },
           "confirmed": {
             "type": "boolean",
             "description": "Whether the provider's field mapping is confirmed: `true` for Codex,\nwhose client source reads the count exactly as stored; `false` for\nClaude, whose mapping is read from its client bundle and marked U\n(unconfirmed) until a live observation confirms it."
@@ -3402,6 +3411,21 @@
           "device_id": {
             "type": "string",
             "description": "The device that observed it."
+          },
+          "expires_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the soonest banked reset expires (Unix milliseconds; the soonest\n`ends_at` of a grant with resets left); `null` when none states one."
+          },
+          "expiring_window": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The windows the soonest-expiring grant clears (`five_hour,seven_day`)."
           },
           "freshness": {
             "type": "string",
@@ -6674,7 +6698,8 @@
         "enum": [
           "turn_ended",
           "question_pending",
-          "unknown"
+          "unknown",
+          "login_expired"
         ]
       },
       "BadgeForgeKind": {
@@ -17658,6 +17683,7 @@
           "ended_turn",
           "permission_gate",
           "login_request",
+          "login_expired",
           "approval_request",
           "async_feedback",
           "budget_approval_required",
@@ -25370,6 +25396,13 @@
             "propertyNames": {
               "type": "string"
             }
+          },
+          "state_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For `waiting_on_operator`, the wait's reason, named as the inbox\nitem's `kind` (`blocked_question`, `permission_gate`,\n`login_request`, `login_expired`, `ended_turn`, …;\n`specs/Session-Activity-States.md` § An expired login). Absent for\nany other state, and from servers that predate it."
           },
           "state_since": {
             "type": [
