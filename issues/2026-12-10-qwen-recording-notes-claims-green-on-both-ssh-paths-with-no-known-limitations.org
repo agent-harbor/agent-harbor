@@ -1,7 +1,7 @@
 #+TITLE: Qwen-Recording-Notes claims GREEN on both SSH paths and no known limitations, while the native-TUI cell never runs and a skip is recorded
 * Issue
   :PROPERTIES:
-  :status: resolved -- Qwen-Recording-Notes.md states ACP green on Linux and gated off on macOS, the native TUI not verified since qwen-code 0.14.5 and gated off everywhere, and lists both gaps as known limitations linking the 2026-11-03 issue
+  :status: resolved -- Qwen-Recording-Notes.md states ACP green on Linux and gated off on macOS and the native TUI gated off on every OS since 2026-11-08, and lists the macOS gap, the native TUI and an ACP failure under host load as known limitations, linking their open issues
   :recorded: 2026-12-10
   :observed_in: agent-harbor agents 0abed1535a29 (read, not run)
   :area: =specs/3rd-Party-Agents/Qwen-Recording-Notes.md= (§ Remote Sessions (SSH), § Known Limitations); =crates/ah-cli/tests/remote_agent_matrix.rs=; =specs/SSH-Remote-Sessions.md=
@@ -45,10 +45,13 @@
   =Qwen-Recording-Notes.md= (=last_updated: 2026-12-10=) states each path's
   status as the gate in =remote_agent_matrix.rs= has it at 6f500b672: ACP
   green on Linux (the passes =real_agent_launch_is_hermetic='s doc comment
-  records) and gated off on macOS; the native TUI not verified since
-  qwen-code 0.14.5 and a tracked skip on every OS since 2026-11-08. Known
-  Limitations lists the macOS gap and the native TUI and links the open
-  2026-11-03 issue.
+  records) and gated off on macOS; the native TUI a tracked skip on every OS
+  since 2026-11-08. Known Limitations lists the macOS gap and the native TUI,
+  linking the open 2026-11-03 issue, and one recorded failure of the ACP
+  marker cell on a clean =agents= tree on a loaded host (=8901aeb077=,
+  nixos-ci-bare-003, 2026-11-26, together with the claude, codex, cursor
+  and goose real-agent cells), linking the open
+  =issues/2026-11-17-140-ah-cli-tests-fail-on-a-clean-agents-tree-on-nixos-ci-bare-002.org=.
 
   Two parts of Expected did not hold at 6f500b672 and are not written:
 
@@ -61,12 +64,16 @@
     skip is still described in =specs/SSH-Remote-Sessions.md= (SRS-AREQ1)
     and at the end of the 2026-11-03 issue's qwen row.
   - "Not re-measured since 0.14.5". The cell did run with 0.23.4, the dev
-    shell's pin since =9169ca4360= (2026-09-15), before the gate: the
-    2026-10-23 record, in this repository until =3ba0ab6189= moved it to
-    agent-harbor-pm, has it failing once in a full =just test-rust-package
-    ah-cli= run on Linux at =51ca10de5e= and passing alone right after. Its
-    only verified green is the 0.14.5 one, so the spec says "not verified
-    since qwen-code 0.14.5".
+    shell's pin since =9169ca4360= (2026-09-15), before the gate. The
+    2026-10-23 record was in this repository until =3ba0ab6189= moved it to
+    agent-harbor-pm. It has the cell running in three full =just
+    test-rust-package ah-cli= runs on Linux, at =cb08e299f1= (2026-10-22)
+    and =51ca10de5e= (2026-10-23), both trees pinning 0.23.4. The cell
+    failed with exit 1 in the run at =51ca10de5e=, passed in the other two,
+    and passed alone right after. The spec says what holds now
+    instead: the cell has been gated off on every OS since 2026-11-08. It
+    adds that its doc comment's green is the 0.14.5 one and that its 0.23.4
+    runs predate the gate.
 
 * Related
 
