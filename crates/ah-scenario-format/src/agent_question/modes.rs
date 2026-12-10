@@ -37,6 +37,9 @@ pub type ModeId = &'static str;
 pub const DEFAULT_MODE: ModeId = "default";
 /// The canonical id of a read-only planning mode.
 pub const PLAN_MODE: ModeId = "plan";
+/// The canonical id of a persistent-objective (goal) mode, entered through the
+/// agent's own goal mechanism (Agent-Capability-Model § Shape: `goal`).
+pub const GOAL_MODE: ModeId = "goal";
 
 /// How an agent handles tool-use consent while in a mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -325,7 +328,7 @@ pub const MODES: &[AgentModeDescriptor] = &[
     // Harbor's unrestricted launch passes `--mode yolo`. AskUserQuestion is
     // declared in every mode. Plan mode is entered at launch with `--mode plan`
     // (in session: `/mode plan`, or the model's `EnterPlanMode` tool) and left
-    // through `ExitPlanMode`. `/goal` sets a session goal.
+    // through `ExitPlanMode`. `/goal` sets a session goal (the `goal` mode below).
     AgentModeDescriptor {
         agent: QuestionAgent::Zcode,
         versions: VersionScope::Any,
@@ -349,6 +352,27 @@ pub const MODES: &[AgentModeDescriptor] = &[
             question_available: true,
             tools: &["AskUserQuestion", "ExitPlanMode"],
             approval: ApprovalBehavior::PlanningReadOnly,
+            transports: &[QuestionTransport::Native],
+        },
+    },
+    // Goal mode (Zai-ZCode.md § Agent-Question Automation, obligation 6), with
+    // its MEASURED entry only: `zcode --help` 0.18.0 lists the in-session
+    // `/goal` command, so the mode is entered with it from that change point
+    // on. The handbook's `--target <objective>` launch flag has no measurement
+    // and is not recorded; it is never substituted for `/goal` either. The
+    // other facets are not captured in goal mode: `tools` is an honest TBD,
+    // the question tool is declared in every mode (tools.json 0.18.0), and the
+    // approval is that of the TUI default `build` the command is typed into.
+    AgentModeDescriptor {
+        agent: QuestionAgent::Zcode,
+        versions: VersionScope::From("0.18.0"),
+        mode_id: GOAL_MODE,
+        native_name: "goal",
+        entry: Some(ModeEntryMechanism::SlashCommand("/goal")),
+        facets: ModeFacets {
+            question_available: true,
+            tools: &[],
+            approval: ApprovalBehavior::PromptsForApproval,
             transports: &[QuestionTransport::Native],
         },
     },

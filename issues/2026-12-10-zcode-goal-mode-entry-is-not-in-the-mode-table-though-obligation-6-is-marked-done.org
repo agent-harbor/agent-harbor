@@ -1,7 +1,7 @@
 #+TITLE: ZCode's goal-mode entry (--target, /goal) is not in the mode table, though capability obligation 6 is marked done
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved -- ZCode goal mode recorded in modes.rs (SlashCommand("/goal") from 0.18.0); obligation 6 reopened as partly done, --target awaits a measurement
   :recorded: 2026-12-10
   :observed_in: agent-harbor agents 0abed1535a29 (read, not run)
   :area: =specs/3rd-Party-Agents/Zai-ZCode.md= (§ Agent-Question Automation & Capability-Model Obligations, item 6); ZCode's descriptors in =crates/ah-scenario-format/src/agent_question/modes.rs=

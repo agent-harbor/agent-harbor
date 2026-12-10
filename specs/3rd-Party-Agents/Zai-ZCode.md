@@ -582,7 +582,8 @@ yet.`; in `guarded`: `No permission client configured`). `AskUserQuestion`,
 
 ### Agent-Question Automation & Capability-Model Obligations
 
-Status per obligation (1, 2, 4, 5 and 6 done in M12; 7 as its item states):
+Status per obligation (1, 2, 4 and 5 done in M12; 6 and 7 as their items
+state):
 
 1. **`QuestionAgent::Zcode`** in
    `crates/ah-scenario-format/src/agent_question/capabilities.rs`, wired into
@@ -624,7 +625,12 @@ Status per obligation (1, 2, 4, 5 and 6 done in M12; 7 as its item states):
    the default mode is `build`, which asks before tools run (an unrestricted
    Agent Harbor launch passes `--mode yolo`), and plan mode is entered with
    `--mode plan`. Both come from `zcode --help` (0.18.0); `/mode plan` and
-   `/goal` are the in-session commands it lists.
+   `/goal` are the in-session commands it lists. _Recorded (2026-12-10):_
+   goal mode (`goal`) is entered with `/goal` from 0.18.0, the version whose
+   `--help` lists it. _Partly done:_ `--target` is known only from the
+   handbook (`02-cli-reference.md`) and awaits a measurement on a pinned
+   version, so the mode table leaves it out. The in-session plan entry, still
+   _(measure)_, is not recorded either.
 7. **`matrix_native_tui.rs`** entry: real `zcode` asks a genuine
    `AskUserQuestion`, parked by the M12 pipe, answered by both human and
    Manager paths; tracked skip (`ci_skip_tracker`) when the binary is absent.
