@@ -1,0 +1,93 @@
+#+TITLE: Fix-now bounds depth only, so its fan-out grows exponentially with the number of filings per session
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 85225edc19 (spec deep review, reading only; not run)
+  :area: specs/Agentic-Issue-Tracking.md
+  :spec: specs/Agentic-Issue-Tracking.md § "The Loop Bound", § "The filing process", § "Fix-now"
+  :kind: design
+  :severity: medium
+  :source: review-ah-p6, spec deep review of planned specs, 2026-12-10
+  :END:
+
+* Observed
+
+  Inferred from reading; nothing was run. Fix-now is planned and not
+  implemented.
+
+  Agentic-Issue-Tracking.md § "The Loop Bound" bounds fix-now with one
+  counter. "=ah agent issue new= carries an issue-filing depth, incremented
+  when a fix-now session is launched and inherited by that session, and
+  refuses to launch a fix-now session at depth 8."
+
+  It justifies the number by the fork bound: "the reasoning quoted above —
+  honest use needs few, a loop needs bounding — transfers without change". It
+  calls the number a limit on "how far an agent's self-directed fan-out can
+  go".
+
+  The fork bound it borrows from counts forks per launch. Its documentation
+  says "an agent stuck in a loop stops at eight workspaces"
+  (=crates/ah-cli/src/session_fork.rs=, =MAX_FORKS_PER_LAUNCH=). That bound
+  caps a total. A depth counter does not:
+  - every filing may launch a fix session (§ "The filing process", step 4);
+  - "a fresh session inherits no budget";
+  - nothing counts fix-now launches per session or per tree of sessions.
+
+  With k fix-now filings per session, depth 8 allows the sum of k^i for
+  i = 1 to 8 sessions. For k = 5 that is 488,280. Each of those sessions may
+  also take 8 investigation forks. The capacity oracle limits how many run at
+  once and stops at account exhaustion, so the total is bounded by capacity
+  and quota, not by a count. The plan's M7 deliverables carry the same
+  depth-only bound.
+
+* Expected
+
+  The spec's own stated purpose: "a loop needs bounding", with the fork
+  bound's property that a looping agent stops after a small fixed number of
+  launches.
+
+  Not specified. Proposed: add a bound on the number of fix-now launches per
+  root filing (or per session tree), carried as a session attribute alongside
+  the depth. Or state that the oracle is the only count bound, and drop the
+  "transfers without change" claim.
+
+* Evidence
+
+  Read at agent-harbor agents 85225edc19:
+  - specs/Agentic-Issue-Tracking.md:718 (step 4, fix-now after each filing),
+    :957-959 ("a fresh session inherits no budget"), :961-965 (depth counter,
+    refused at depth 8), :967-972 ("transfers without change"; "how far an
+    agent's self-directed fan-out can go"), :877-884 (capacity oracle).
+  - crates/ah-cli/src/session_fork.rs:152-160 (=MAX_FORKS_PER_LAUNCH= and "stops
+    at eight workspaces"). The spec cites it at :954 as =session_fork.rs:140=,
+    a stale line.
+  - milestones/2026-10-07-agentic-issue-tracking.milestones.org:1347-1355 (M7
+    loop bound, depth only).
+  - =rg -n -i "fix-now" specs/ milestones/= found no breadth, count or
+    per-tree budget.
+
+  An independent Opus reader re-read every citation at 85225edc19 and upheld
+  the finding. It corrected the plan citation (:1347-1355, not :1335-1345). It
+  narrowed "nothing bounds" to "nothing bounds the number; the oracle bounds
+  concurrency and quota".
+
+* Related
+
+  - issues/2026-12-10-a-cloned-repository-or-the-calling-agent-can-switch-on-fix-now-and-raise-its-loop-bound-through-the-ordinary-config-merge.org
+    (the ceiling itself is caller-settable).
+  - milestones/2026-10-07-agentic-issue-tracking.milestones.org (M7).
+
+* Confirmation
+
+  Not yet confirmed. Once M7 exists, a test in agent-harbor's ah-cli
+  integration tests can drive it. Use a stub agent that, in each fix
+  session, files 3 issues with =--fix-now=, and an oracle that always
+  answers yes. Lower =max-fix-depth= to 3 to keep it small.
+
+  - Claim: launches are bounded by depth, not by count. Assert that the total
+    number of fix-now launches recorded is 3 + 9 + 27 = 39 (exact), which no
+    count bound limits.
+  - Negative control: with 1 filing per session the total is 3, equal to the
+    depth.

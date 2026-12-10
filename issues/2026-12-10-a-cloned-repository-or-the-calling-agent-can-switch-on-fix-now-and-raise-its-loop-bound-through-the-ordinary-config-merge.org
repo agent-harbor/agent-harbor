@@ -1,0 +1,128 @@
+#+TITLE: A cloned repository or the calling agent can switch on fix-now and raise its loop bound through the ordinary config merge
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 85225edc19 (spec deep review, reading only; not run)
+  :area: specs/Agentic-Issue-Tracking.md
+  :spec: specs/Agentic-Issue-Tracking.md § "Keys and their layers", § "Fix-now", § "The Loop Bound"; specs/Configuration.md § "Configuration Layers and Precedence"
+  :kind: design
+  :severity: medium
+  :source: review-ah-p6, spec deep review of planned specs, 2026-12-10
+  :END:
+
+* Observed
+
+  Inferred from reading; nothing was run. The spec is planned and not
+  implemented.
+
+  Agentic-Issue-Tracking.md § "Keys and their layers" resolves every
+  =[issues]= key through the ordinary merge: "Every key resolves through the
+  ordinary merge, so a higher layer still wins." It puts =issues.fix-now= at
+  user scope because it is "A spend-and-concurrency preference about **this
+  machine and this person**, not about the repository", and puts
+  =issues.fix-now-agent= and =issues.max-fix-depth= at user scope too. The
+  environment spellings follow the usual rule (=AH_ISSUES_FIX_NOW=, …), and
+  the spec's own example sets =fix-now= in a repository-scope
+  =.agents/config.toml=.
+
+  Configuration.md lists the precedence "for **ordinary preferences**
+  (highest to lowest)": "1. **CLI flags**", "3. **Environment variables**",
+  "6. **Repo scope** — =<repo>/.agents/config.toml=", "8. **User scope**".
+  Under this chain a repository file, the environment and the command line
+  all override the user's value. The plan locks this in with the test
+  =test_fix_now_resolves_from_the_user_layer_and_a_repo_layer_still_wins=
+  ("a repo-scope value overrides it").
+
+  Fix-now launches a fresh agent session that spends quota. So:
+
+  - a cloned repository that ships =[issues] fix-now = true= and
+    =max-fix-depth = 1000= turns on spending launches for a user who set
+    =fix-now = false=, and lifts the ceiling;
+  - an agent that is looping can run
+    =AH_ISSUES_MAX_FIX_DEPTH=100000 ah agent issue new --fix-now …=, or edit
+    its own working copy's =.agents/config.toml=.
+
+  § "The Loop Bound" says "The depth travels as a session attribute, not as a
+  flag an agent can set, … a bound a caller can reset is not a bound." The
+  depth counter is protected that way. The ceiling it is compared with is an
+  ordinary key that the caller can set.
+
+  Configuration.md treats comparable keys as narrow-only or trusted-only:
+  - The account-limits probe spends quota, so a lower layer may only turn it
+    off.
+  - "=investigate= launches an agent session … so a repository or workspace
+    layer may only set =notify=".
+  - =[fleet.remedies.rent]= ("automatic renting spends money").
+  - The investigator table, including its =agent= key, "is read from trusted
+    scopes only".
+
+  No =issues.*= key has such a classification, and neither the spec nor its
+  plan mentions trust.
+
+* Expected
+
+  Agentic-Issue-Tracking.md's own reasons: fix-now is a preference of "this
+  machine and this person, not … the repository", and "a bound a caller can
+  reset is not a bound". Configuration.md has precedents that keep keys which
+  launch sessions or spend money out of repository and caller control.
+
+  Not specified. Proposed:
+  - Classify =issues.fix-now=, =issues.fix-now-agent= and =issues.max-fix-depth=
+    as security-critical in Configuration.md.
+  - Let a repository or workspace layer and the environment only narrow them:
+    fix-now off, a lower depth.
+  - Freeze the ceiling into the session attribute together with the depth.
+  - Say which fields of =AgentChoice= (=count=, =acp_stdio_launch_command=) a
+    fix-now launch honours.
+  - Correct the plan's M3 test.
+
+* Evidence
+
+  Read at agent-harbor agents 85225edc19:
+  - specs/Agentic-Issue-Tracking.md:181-186 (repo-scope example sets
+    =fix-now=), :220-221 (ordinary merge), :227 (fix-now rationale), :228
+    (=fix-now-agent=), :235 (=max-fix-depth=), :237-238 (env spellings), :974-976
+    (the depth is a session attribute; "a bound a caller can reset is not a
+    bound").
+  - specs/Configuration.md:375, :384, :386 (layer chain), :669-680 (probe:
+    lower layer may only turn it off), :704-707 (=investigate=), :740-744 (rent),
+    :4279-4302 (investigator table read from trusted scopes only), :1612 (env
+    rule covers every key).
+  - milestones/2026-10-07-agentic-issue-tracking.milestones.org:836-837 (the M3
+    test that a repo value beats the user value).
+  - =rg -n "fix-now|max-fix-depth|\[issues\]" specs/Configuration.md=: no hits.
+  - crates/ah-domain-types/src/agent.rs:2106, :2114 (=AgentChoice= carries
+    =count= and =acp_stdio_launch_command=).
+
+  An independent Opus reader re-read every citation at 85225edc19 and upheld
+  the finding with these corrections:
+  - The kind is design, not a contradiction with Configuration.md, because no
+    rule there names these keys.
+  - The key-scope requirement CKS-AREQ2 was dropped as a basis: an undeclared
+    key already resolves as =task=.
+  - The =fix-now-agent= strand is weaker than the other two.
+
+* Related
+
+  - specs/Configuration.md § "Key scopes".
+  - milestones/2026-10-07-agentic-issue-tracking.milestones.org (M3, M7).
+  - issues/2026-12-10-fix-now-bounds-depth-only-so-its-fan-out-grows-exponentially-with-the-number-of-filings-per-session.org
+
+* Confirmation
+
+  Not yet confirmed. Fix-now is not implemented, so the demonstration is a
+  config-resolution test that runs once the =[issues]= section is in the
+  schema. Repository: agent-harbor; it belongs beside the config-core layer
+  tests.
+
+  - Claim 1, a repository layer overrides the user. Set user scope
+    =issues.fix-now = false= and repo scope =issues.fix-now = true=, then
+    resolve. Exact assertion: the resolved value is =false=. Today's design (and
+    the plan's test) yields =true=.
+  - Claim 2, the caller sets the ceiling. Set user scope =max-fix-depth = 8=
+    and =AH_ISSUES_MAX_FIX_DEPTH=1000=. Assert that the ceiling a launch at
+    depth 9 is compared with is 8, so the launch is refused.
+  - Negative control: user scope =fix-now = true= with no repo value resolves
+    =true=, and a repo value of =false= narrows it to =false=.
