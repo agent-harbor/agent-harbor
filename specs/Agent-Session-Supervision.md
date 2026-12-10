@@ -347,7 +347,8 @@ different boot or executor to recover it without relying on lost memory:
 - agent software, integration kind, exact version or version constraint, and
   selected recovery-capability revision;
 - native session, ACP session, remote thread, conversation, or job identity;
-- redacted launch capsule: executable/runtime identity, working directory,
+- the reference to its current redacted launch capsule ("Launch capsules"
+  below): executable/runtime identity, working directory,
   arguments and policy settings, environment allowlist, sandbox and approval
   policy, model selection, workspace provider, and activation payload identity;
 - process or remote-execution identity, process-tree containment identity,
@@ -362,6 +363,42 @@ different boot or executor to recover it without relying on lost memory:
 
 Secrets are stored only as references to the existing secret system. Logs,
 events, API projections, and recovery messages never expose secret values.
+
+**Launch capsules.** _Manager decision 2026-12-10, pending the operator's
+review._ A launch capsule is a record of its own, one per profile generation
+and execution epoch of the obligation, immutable once written; the
+obligation names its current capsule, and "the launch capsule" elsewhere in
+this specification means that one. A target launch writes the capsule of its
+generation and epoch before it spawns (SS-1); no capsule is rewritten. The
+one replacement is the first launch's: its provisional capsule is replaced
+by the final one exactly once (§3.1 rule 7).
+
+**`ContinuationLaunchSpec`.** _Manager decision 2026-12-10, pending the
+operator's review._ What a target launch consumes: a recovery relaunch (crash,
+OOM, host reboot, maintenance, dormant resume) and the target launch of an
+admitted profile or version transition (§7.5). It is read from the ledger,
+never from the launching process's configuration:
+
+- For an automatic relaunch it is the obligation's current capsule: agent
+  software, integration, exact version, the recorded agent executable (its
+  `sha256:` digest and canonical path, recorded at admission, SS-7), model
+  selection, provider account and credential references, policy digests,
+  AHR import mode and context policy, workspace provider, bound workspace
+  and working directory.
+- For a transition it is the admitted, open operation's target profile
+  (§7.3) at the next profile generation; its executable is the one the
+  target's own probe selects within the target's version constraint.
+- Not pinned: the Agent Harbor runner of an automatic relaunch, which
+  [Live-Upgrades.md](Live-Upgrades.md) OD-10 decides (the current runner,
+  the recorded one when the current capability revision does not admit the
+  recorded agent version); the capability revision, which SS-8 re-resolves;
+  argv and environment names, rendered from the selected registry entry.
+
+Before it spawns, a target launch compares the capsule projection of its
+prepared launch with the spec (`ContinuationLaunchSpec::check`) and starts
+nothing when any pinned field differs. Only an admitted profile transition,
+or a `version_transition` for a newer executable of the same agent (§7.5),
+changes the agent's identity; ambient drift is refused, not followed.
 
 The runtime or installed-version payload named by an open obligation is a live
 resource reference. Activation cleanup cannot remove it until the obligation is
@@ -510,7 +547,9 @@ so no adapter invents its own:
      probing the agent binary in the environment the launcher is handed, which
      does not exist before the workspace does, so the provisional capsule
      records that nothing was probed and recovery never relaunches from it. An
-     exact replay returns the stored obligation.
+     exact replay returns the stored obligation. This is the only replacement
+     of a capsule; a later generation or epoch writes a capsule of its own
+     (§3 "Launch capsules").
    - An obligation that names a branch protects it for as long as the
      obligation is open, against two reapers. The death of the process that
      created or owned the workspace, a launcher or the daemon that ran the
