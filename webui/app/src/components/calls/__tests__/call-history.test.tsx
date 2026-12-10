@@ -36,7 +36,7 @@ describe('CallHistory (WCALL-AREQ7)', () => {
     const first = urgent.getAllByTestId('call-history-row')[0]!;
     expect(first.textContent).toContain('2026-12-10T09:40 · It starts in ten minutes.');
     expect(within(first).getByTestId('call-history-facts').textContent).toBe(
-      'Answered · 4:30 · 1 decision · Verdict: Confirmed',
+      'Answered · Duration 4:30 · 1 decision · Verdict: Confirmed',
     );
     expect(within(first).getByRole('link').getAttribute('href')).toBe('/calls/urgent-answered');
   });
@@ -51,9 +51,24 @@ describe('CallHistory (WCALL-AREQ7)', () => {
     expect(screen.getByTestId('call-history-mark').textContent).toBe('You marked it not urgent');
   });
 
-  it('says so when a group is empty', () => {
+  it('says so in one line when there are no calls, and per group when one is empty', () => {
     render(() => <CallHistory history={{ urgent: [], requests: [] }} onMark={() => {}} />);
+    expect(screen.getByTestId('call-history-empty').textContent).toBe('No calls yet.');
+    expect(screen.queryByTestId('call-history-urgent')).toBeNull();
+    cleanup();
+    const requestsOnly = callHistory(STORY_CALL_RECORDS.filter(r => r.kind === 'call_request'));
+    render(() => <CallHistory history={requestsOnly} onMark={() => {}} />);
     expect(screen.getByText('No urgent calls yet.')).toBeTruthy();
-    expect(screen.getByText('No call requests yet.')).toBeTruthy();
+  });
+
+  it('makes a verdict to confirm stand out, apart from the facts', () => {
+    render(() => <CallHistory history={callHistory(STORY_CALL_RECORDS)} onMark={() => {}} />);
+    const row = screen
+      .getAllByTestId('call-history-row')
+      .find(r => r.dataset['id'] === 'request-answered')!;
+    expect(within(row).getByTestId('call-history-to-confirm').textContent).toContain(
+      'Verdict to confirm',
+    );
+    expect(within(row).getByTestId('call-history-facts').textContent).not.toContain('Verdict');
   });
 });

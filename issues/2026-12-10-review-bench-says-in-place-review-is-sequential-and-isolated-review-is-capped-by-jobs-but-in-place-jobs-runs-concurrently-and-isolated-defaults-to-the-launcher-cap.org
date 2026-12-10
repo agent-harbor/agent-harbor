@@ -1,0 +1,62 @@
+#+TITLE: Review-bench says in-place review is sequential and isolated review is capped by --jobs, but in-place --jobs runs concurrently and isolated defaults to the launcher's cap
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: ah-lib/loops/review-isolation.ts (=resolveReviewExecution=); crates/ah-cli/src/review/invocation.rs (=max_default_concurrent=)
+  :spec: specs/Review-Bench/Current-State.md § How a review runs is already configurable; specs/Review-Bench/Data-Sources.md § Matches; specs/CLI/review.md (=--jobs=)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-rb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =resolveReviewExecution= has three behaviours the page does not describe:
+  1. With =--jobs N= and in-place, N reviewers run concurrently in the one
+     shared checkout (=sharedCheckout: true=).
+  2. Isolated without =--jobs= is capped by the launcher's default concurrency.
+     That cap is 2 for Claude (=max_default_concurrent: Some(2)=), not "all
+     selected reviewers".
+  3. In-place runs share the checkout, so reviewers do not see the same subject:
+     each sees the earlier reviewers' fixes.
+
+* Expected
+
+  Current-State.md:50-51: "In-place review runs reviewers one after another, so
+  each sees earlier fixes. Isolated review runs them concurrently, capped by
+  =--jobs=." Data-Sources.md:29-31 then treats every run as a match whose
+  "Reviewers of one run reviewed the same subject at the same moment", which is
+  false for in-place runs. CLI/review.md:110-112 says =--jobs= "Defaults to all
+  selected reviewers when workspace isolation is used". With the Claude cap of
+  2, that is wrong for any run of three or more reviewers.
+
+  Current-State should state the three behaviours. The match definition should
+  exclude, or qualify, runs where reviewers saw each other's fixes. CLI/review.md
+  should name the launcher cap.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - ah-lib/loops/review-isolation.ts:202-212 (=--jobs= path, =sharedCheckout=), :215-218 (=agentCap= default).
+  - crates/ah-cli/src/review/invocation.rs:589-593 (Claude =max_default_concurrent: Some(2)=).
+  - specs/Review-Bench/Current-State.md:50-51; specs/Review-Bench/Data-Sources.md:29-31; specs/CLI/review.md:110-115.
+
+* Related
+
+  - issues/2026-12-10-review-plans-cannot-express-todays-in-place-review-and-refuse-the-shared-checkout-mode-the-cli-and-long-horizon-specs-keep.org (the shared-checkout mode, from Review-Plans.md).
+  - issues/2026-12-10-a-reviewer-classified-warn-or-non-blocking-fails-the-review-run-on-any-blocking-issue-it-writes.org (sequential runs stop at the first reviewer with a blocking issue, so later slots are =cancelled=; this bears on review-bench's match recall).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Unit tests on =resolveReviewExecution=: =('in-place', 4, 2)= gives
+  =concurrency 2, sharedCheckout true=; =('isolated', 6, undefined, 2)= gives
+  =concurrency 2=. Run =ah review codebase --working-copy isolated= with six
+  reviewers on Claude: only two sessions run at once. Negative control:
+  =('in-place', 4)= gives concurrency 1.

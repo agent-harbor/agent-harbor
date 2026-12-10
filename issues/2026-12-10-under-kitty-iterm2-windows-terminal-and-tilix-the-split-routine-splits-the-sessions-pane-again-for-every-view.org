@@ -1,0 +1,89 @@
+#+TITLE: Under kitty, iTerm2, Windows Terminal and Tilix the viewer's split routine splits the session's pane again for every view: kitty keeps no pane markers, and the other three claim they can split a chosen pane
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726
+  :area: crates/ah-mux/src/kitty.rs, crates/ah-mux/src/iterm2.rs, crates/ah-mux/src/windows_terminal.rs, crates/ah-mux/src/tilix.rs (no =tag_pane= / =find_tagged_panes=; default =can_split_a_chosen_pane=), crates/ah-tui-multiplexer/src/view_placement.rs (=split_beside_viewer=)
+  :spec: =specs/Clickable-Identifiers.md= § Split routine, CLK-AREQ8; =specs/TUI-PRD.md= TWT-AREQ2
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-tmux, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  - The routine finds its earlier panes with =find_tagged_panes(ah_side_split, <anchor>)=; a backend
+    that answers =NotAvailable= gets an empty side split, so every request splits the anchor again
+    (=crates/ah-tui-multiplexer/src/view_placement.rs:185-200@6f500b6726=, comment at :190-192). The
+    workspace tools send a split through the outer multiplexer whenever
+    =outer_multiplexer_can_split= (= =can_split_a_chosen_pane=, view_placement.rs:133-135) is true
+    (=crates/ah-tui/src/workspace_tools.rs:541-547,570@6f500b6726=), and they use the multiplexer of the
+    terminal the viewer runs in, kitty, iTerm2, Tilix or Windows Terminal included
+    (=crates/ah-tui/src/workspace_tools.rs:486-505@6f500b6726=; =crates/ah-tui-multiplexer/src/task_manager_init.rs:105-124@6f500b6726=).
+  - kitty, iTerm2, Windows Terminal and Tilix implement neither =tag_pane= nor =find_tagged_panes= and
+    keep the default =can_split_a_chosen_pane() == true= (=crates/ah-mux-core/src/lib.rs:329-332,349-352,390-392@6f500b6726=;
+    =rg -n 'fn (tag_pane|find_tagged_panes|can_split_a_chosen_pane)' crates/ah-mux/src/= finds only
+    tmux, zellij and GNU screen).
+  - kitty can aim a split and names the window it made, and kitty windows carry user variables
+    (=launch --var=, =kitty @ set-user-vars=, matched by =var:=, Kitty.md:48), but the backend keeps no
+    marker in them.
+  - iTerm2, Windows Terminal and Tilix can neither aim a split nor name the pane they made: iTerm2
+    splits the front tab's current session and returns a counter (=crates/ah-mux/src/iterm2.rs:331-391@6f500b6726=);
+    Windows Terminal ignores the target and returns ="wt:pane:1"= (=crates/ah-mux/src/windows_terminal.rs:152-203@6f500b6726=);
+    Tilix runs =--action session-add-<direction>= on the active terminal and returns
+    =tilix:pane:<direction>:<milliseconds>= (=crates/ah-mux/src/tilix.rs:201-267@6f500b6726=).
+  - So under these four, the first tool halves the session's pane, and each later one, opened from the
+    viewer (which has the focus when its key is pressed), halves it again. The opened pane stays
+    unmarked (=crates/ah-tui-multiplexer/src/workspace_tool_placement.rs:174-198@6f500b6726=,
+    =tagged: false=), so pressing the same key opens a second tool.
+
+  Impact: With =workspace-tools.placement = split=, each tool opened from the viewer halves the
+  session's pane again (1/2, 1/4, 1/8 ...), and a tool opened in a split is never found again, so
+  its key opens another.
+
+* Expected
+  - =specs/Clickable-Identifiers.md:690-693@6f500b6726=: "A multiplexer that can split but cannot aim
+    the split at a chosen pane, or cannot list the pane it made, counts as one that cannot split ...
+    [it takes] the built-in path."
+  - CLK-AREQ8 (=Clickable-Identifiers.md:126-130=) and :705-710: the anchor "keeps half of the window
+    and is never split twice"; :716-718: "Panes the routine opens carry a marker ... under an outer
+    multiplexer the pane marker =ah_side_split=<anchor pane id>= (=tag_pane= and =find_tagged_panes= ...)".
+  - =specs/TUI-PRD.md:81-82@6f500b6726= (TWT-AREQ2): "pressing the key twice leaves one tool pane, focused".
+  - =crates/ah-mux-core/src/lib.rs:326-328@6f500b6726=: the =NotAvailable= default is for "Backends
+    without any per-pane storage".
+
+* Evidence
+  Nothing was run: the finding is inferred from reading the code and the specifications at
+  agent-harbor 6f500b6726.
+  Inferred from code reading, not executed. kitty 0.47.0 as installed on the audit host has the
+  =set-user-vars= remote command (=kitty/rc/set_user_vars.py=, window match) and =ls= reports each
+  window's user variables.
+  - =rg -n 'fn (tag_pane|find_tagged_panes|can_split_a_chosen_pane)' crates/ah-mux/src/=
+  - =sed -n 178,242p crates/ah-tui-multiplexer/src/view_placement.rs=
+  - =git show 6f500b6726:crates/ah-tui/src/workspace_tools.rs | sed -n 530,575p=
+
+* Suggested direction
+  For kitty, implement =tag_pane= as =kitty @ set-user-vars --match id:<pane> <key>=<value>= (one variable per key, so a
+  pane keeps several markers), =find_tagged_panes= from the =user_vars= that =kitty @ ls= reports.
+
+* Related
+  - =issues/2026-12-10-kitty-split-pane-matches-the-target-panes-window-id-against-kitty-tab-ids-so-splits-land-in-another-tab-or-fail.org=
+    (kitty's aim goes to a tab, not the pane, until that is fixed)
+  - =issues/2026-12-10-iterm2-window-and-pane-ids-are-counters-that-name-no-iterm2-object-so-split-run-send-and-focus-act-on-the-current-or-second-session.org=
+  - =issues/2026-12-10-windows-terminal-open-window-runs-no-init-command-and-neither-it-nor-split-pane-targets-a-window-with-w.org=
+  - WezTerm also has no =tag_pane= and keeps =can_split_a_chosen_pane() == true=; left to the WezTerm
+    part of this audit.
+  - The click-opened editor uses only tmux, zellij, GNU screen or the built-in multiplexer
+    (=crates/ah-tui/src/agent_session_loop.rs:1013-1020@6f500b6726=), so it does not reach these four.
+
+* Confirmation
+  Not yet confirmed.
+
+  Unit test: =outer_multiplexer_can_split= must be false for =ITerm2Multiplexer=, =TilixMultiplexer=
+  and =WindowsTerminalMultiplexer= (true today), so their tools take the viewer's built-in split.
+  For kitty, in the test kitty: call =split_beside_viewer= three times from one anchor, focusing the
+  anchor before each call as a key press in the viewer does, and read =kitty @ ls=; today all three
+  new windows were made beside the anchor (it was split three times); expected one split of the
+  anchor and the other two inside the side split, and =find_tagged_panes(SIDE_SPLIT_MARKER, anchor)=
+  returning them.

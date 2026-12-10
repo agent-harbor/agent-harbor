@@ -1,0 +1,42 @@
+#+TITLE: Composable-Branch-Agent-Workflow documents =ah branch create --no-enter= and =ah <agent> --no-snapshots=, which do not exist, and contradicts CLI/snapshot.md on whether =create= enters the branch
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a29
+  :area: specs/Composable-Branch-Agent-Workflow.md; crates/ah-cli/src/rest_branch_cmd.rs (RestBranchCreateArgs); crates/ah-cli/src/common_agent_flags.rs
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-top-2, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - =ah branch create= is =RestBranchCreateArgs= (=crates/ah-cli/src/rest_branch_cmd.rs:155-221@0abed1535a29=): =--from-snapshot=, =--name=, =--session=, =--executor=, =--working-copy=, =--fs-snapshots=, =--cwd=, =--task-id=, =--base-branch=, =--exec=, hooks. There is no =--no-enter=; =create= never enters a shell (=--exec= runs a command). =--no-enter= exists only on the older =ah agent branch create= (=crates/ah-cli/src/agent/branch.rs:71@0abed1535a29=).
+  - The direct launchers' shared flags (=crates/ah-cli/src/common_agent_flags.rs=) have =--no-record= (:688), =--no-viewer= (:706), =--no-sandbox= (=sandbox_selection.rs:132=) and =--fs-snapshots= (:551), but no =--no-snapshots=; =rg 'no-snapshots' crates/ah-cli/src= finds only a test name.
+
+  Severity: every example in the spec that uses these flags fails with a clap
+  "unexpected argument" error.
+
+* Expected
+
+  =specs/Composable-Branch-Agent-Workflow.md:39-44@0abed1535a29= (Key flags for =create=): "=--from-snapshot <ID>= — base snapshot (default: latest)", "=--no-enter= — create without entering"; examples at lines 173 and 207 (=ah branch create --no-enter --name "task-{id}" …=). Lines 19, 78, 103: =ah claude --no-snapshots …= and "=--no-snapshots= and =--fs-snapshots disable= disable snapshot creation entirely".
+  The command's own spec says otherwise: =specs/CLI/snapshot.md:82@0abed1535a29=: "=ah branch create= provisions an isolated branch/workspace and, by default, prints where it is … (it does *not* spawn a shell …; use =--exec=, or =ah agent branch=…)", and its synopsis (line 67) has no =--no-enter=; =--from-snapshot= omitted means the live working copy (line 90), not "latest".
+
+* Evidence
+
+  Found by reading code at 0abed1535a29; nothing was run. Re-checked unchanged
+  at 3ea0520f0533.
+
+  Read the clap structs above. Not run.
+
+* Related
+
+  specs/CLI/snapshot.md § ah branch; specs/CLI/direct-launchers.md.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Reproduction: =ah branch create --name x --no-enter= and =ah claude --no-snapshots "hi"= both exit 2 with "unexpected argument". Fix: update the workflow spec to =ah branch create --name x= / =--fs-snapshots disable=, or add the flags.

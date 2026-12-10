@@ -1,0 +1,45 @@
+#+TITLE: The Delegated-Agent-Layer spec names two audit kinds for an engagement rejection
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: specs/Delegated-Agent-Layer.md, crates/ah-delegated-agent-session/src/engagement.rs
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =specs/Delegated-Agent-Layer.md:477@3f2dea326c= says "append
+  filtered_inbound audit row"; :1444 says "logged as =engagement_reject="; the
+  schema at :1193 lists both. The code
+  (=crates/ah-delegated-agent-session/src/engagement.rs=) writes
+  =engagement_reject= only.
+
+  Severity: low. The spec contradicts itself.
+
+* Expected
+
+  One kind, as the code does; drop or redefine =filtered_inbound=.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only.
+
+* Related
+
+  - =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, finding DAL-15.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate this: two statements in the project's
+  documents disagree. It is confirmed by an independent reader re-checking
+  the quotes in * Observed against the document at the current tip, and
+  closed by the edit that makes them agree.

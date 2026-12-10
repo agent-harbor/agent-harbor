@@ -1,0 +1,59 @@
+#+TITLE: The daemon-key load warning promises an encryption "at its next start" that SDS-AREQ14 removed
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: crates/ah-local-db/src/daemon_db_key.rs, crates/ah-cli/src/daemon/runtime.rs, specs/Encrypted-Chat-History-Database.md
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :class: security
+  :END:
+
+* Observed
+
+  =key_for_open= (=crates/ah-local-db/src/daemon_db_key.rs:467-471@3f2dea326c=)
+  warns "the daemon database is created plaintext, and the daemon
+  encrypts it at its next start (SDS3)"; doc comments at
+  =daemon_db_key.rs:289= and =crates/ah-cli/src/daemon/runtime.rs:1214-1220=
+  say the same. No start converts any more. The spec (:4014) also cites
+  the renamed test
+  =the_hub_start_keys_a_plaintext_database_named_by_db_path= (now
+  =the_hub_start_leaves_a_plaintext_database_named_by_db_path_plaintext=,
+  =crates/ah-cli/tests/sds3_daemon_db_keying.rs:545=).
+
+  Severity: low. It misleads operators about at-rest protection: the
+  database stays plaintext while the log says it will be encrypted.
+
+* Expected
+
+  =specs/Encrypted-Chat-History-Database.md= SDS-AREQ14
+  (:81-89@3f2dea326c): "No start, upgrade or open converts an existing
+  file implicitly"; the warning should point at
+  =ah server encrypt-database=.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only. The spec's test-name cite was corrected from :3770-3771 to
+  :4014 in the format pass.
+
+* Related
+
+  - =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, finding ECHD-8.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A test in =crates/ah-local-db/tests/sds3_daemon_db_keying.rs= that
+  creates a daemon database while the key loader fails, capturing
+  =tracing= output. Expected: the warning names
+  =ah server encrypt-database= and does not say the daemon encrypts it at
+  its next start (fails today). Control: a second start leaves the file
+  plaintext, as
+  =the_hub_start_leaves_a_plaintext_database_named_by_db_path_plaintext=
+  already asserts.

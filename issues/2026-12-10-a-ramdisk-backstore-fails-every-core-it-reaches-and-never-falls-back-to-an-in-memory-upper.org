@@ -1,0 +1,99 @@
+#+TITLE: A RamDisk backstore fails every core it reaches and never falls back to an in-memory upper; only the Linux snapshots daemon's tmpfs path works
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/agentharborfs-core/src/storage.rs=, =crates/agentharborfs-core/src/vfs.rs=, =crates/agentharborfs/src/modes/{interpose,fuse,winfsp}.rs=, =crates/agentharborfs-daemon/src/bin/agentharborfs-daemon.rs=
+  :spec: =specs/AgentHarborFS/AgentHarborFS.md= (§ Backstore; § Functional Requirements "Backstore / Creation"); =specs/AgentHarborFS/AgentHarborFS-Core.md= (§ Backstore Manager)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - The core refuses the mode outright. =create_backstore= answers
+    =BackstoreMode::RamDisk= with an error on every platform
+    (=crates/agentharborfs-core/src/storage.rs:1483-1510@3ea0520f05=:
+    "RamDisk backstore is not supported in agentharborfs-core directly;
+    provision tmpfs at a higher level and use HostFs instead", and the
+    macOS twin naming =agentharborfs-backstore-macos=).
+    =FsCore::new_core_backstore= calls it whenever the backstore is
+    =RamDisk= (=crates/agentharborfs-core/src/vfs.rs:1064-1086@3ea0520f05=),
+    so =FsCore::new= with =RamDisk= always returns that error. No code
+    path falls back to =InMemory=.
+  - Only the Linux FUSE manager of =ah-fs-snapshots-daemon= provisions
+    one: it mounts a tmpfs and hands the core =HostFs=
+    (=crates/ah-fs-snapshots-daemon/src/fuse_manager.rs:325-338@3ea0520f05=).
+    A failed =TmpfsMount::create(..)?= fails the mount; it does not fall
+    back either. On other platforms that manager passes =RamDisk= through
+    to the core (=fuse_manager.rs:845-858@3ea0520f05=), which refuses it.
+  - The macOS helper =create_apfs_ramdisk_backstore=
+    (=crates/agentharborfs-backstore-macos/src/lib.rs:239@3ea0520f05=)
+    has no caller outside its own crate. Its integration test
+    =create_backstore_ramdisk_mode= (=lib.rs:1714-1735=) asserts nothing:
+    success, =Unsupported= and any other error are all accepted.
+  - The umbrella crate offers =BackstoreSpec::RamDisk= for every mode, but:
+    - the interpose mode starts =agentharborfs-daemon= with
+      =--ramdisk-size-mb= (=crates/agentharborfs/src/modes/interpose.rs:199-211=
+      and =:574-585@3ea0520f05=). The daemon has no such flag; its flag is
+      =--backstore-size-mb= (=crates/agentharborfs-daemon/src/bin/agentharborfs-daemon.rs:79-81@3ea0520f05=),
+      so clap rejects the command line. With the right flag, the daemon
+      would still pass =RamDisk= to the core (=agentharborfs-daemon.rs:269-272=)
+      and exit with "Failed to create AgentHarborFS daemon";
+    - the standalone FUSE and WinFsp modes write =BackstoreMode::RamDisk=
+      into the host's config (=crates/agentharborfs/src/modes/fuse.rs:295-296=,
+      =crates/agentharborfs/src/modes/winfsp.rs:153-154@3ea0520f05=), which
+      the core refuses.
+
+  Severity: a documented backstore mode is unusable on every transport but one,
+  and the documented fallback does not exist, so a RamDisk request is a hard
+  start-up failure.
+
+* Expected
+
+  - =specs/AgentHarborFS/AgentHarborFS.md:259@3ea0520f05=: "*Creation:* core
+    can create a ramdisk+FS (platform-specific helper) or attach to a host
+    directory. Failure to provision falls back to in-memory upper."
+  - =AgentHarborFS.md:197-204@3ea0520f05=: on Linux, RamDisk mode creates a
+    tmpfs mount, on macOS APFS volumes on RAM disks, on Windows RAM disks
+    with NTFS; "When =RamDisk=, adapters create a RAM-backed filesystem mount
+    point and use *KBP* against it."
+  - =specs/AgentHarborFS/AgentHarborFS-Core.md:15-21@3ea0520f05=: the Backstore
+    Manager provisions with =create_ramdisk(cfg)=, =attach_hostfs(root)=,
+    =fallback_inmem()=; Linux uses tmpfs (=mount -t tmpfs=), macOS
+    =hdiutil=/=diskutil=.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  - Either side could be fixed. Code: provision in the hosts that accept
+    the mode (tmpfs on Linux, =create_apfs_ramdisk_backstore= on macOS) and
+    fall back to =InMemory= with a warning when provisioning fails. Spec:
+    say RamDisk is provisioned only by the Linux snapshots daemon, drop
+    the fallback sentence, and remove =RamDisk= from the CLIs and
+    =BackstoreSpec= that cannot serve it.
+  - The =--ramdisk-size-mb= / =--backstore-size-mb= mismatch is a plain
+    bug whichever way the spec goes.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Unit: =FsCore::new(FsConfig { backstore: BackstoreMode::RamDisk { size_mb: 16 }, ..Default::default() })=
+    returns =Err(Io("RamDisk backstore is not supported ..."))= on every
+    platform. The spec requires a RAM-backed core or, failing that, an
+    in-memory one.
+  - CLI: =agentharborfs-daemon --backstore-mode RamDisk --ramdisk-size-mb 64 --lower-dir /tmp/l /tmp/s.sock=
+    exits with an unknown-argument error, which is the command line
+    =InterposeMode::setup= builds for =BackstoreSpec::RamDisk=. Without that
+    flag it exits 1 with "Failed to create AgentHarborFS daemon".
+  - Umbrella: =AgentHarborFsMode::setup= with =ModeConfig { backstore: BackstoreSpec::RamDisk { size_mb: 64 }, .. }=
+    for the interpose mode and the standalone FUSE mode fails setup.

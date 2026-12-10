@@ -1,0 +1,74 @@
+#+TITLE: A declared validator.env PATH, HOME, USER or LANG replaces the server's value, which TCC-AREQ4 forbids
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f0
+  :area: crates/ah-rest-server/src/completion_criteria.rs (validator_environment)
+  :spec: specs/Task-Completion-Criteria.md TCC-AREQ4
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =validator_environment= (=crates/ah-rest-server/src/completion_criteria.rs:325-373@3ea0520f0=)
+  inserts the declared =validator.env= first. It then adds the server's
+  =PATH=, =HOME=, =USER= and =LANG= only when no declared value exists:
+
+  #+begin_example
+  for name in ["PATH", "HOME", "USER", "LANG"] {
+      if env.contains_key(name) {
+          continue;
+      }
+  #+end_example
+
+  So a declared value of any of these four wins over the server's value.
+  =TMPDIR= and the =AH_*= variables are inserted after the declared ones, so
+  those do override a declared value. The comment at =:335= reads "Declared
+  first, so nothing Agent Harbor sets can be replaced by them", but the loop
+  does the opposite for these four. The declared =PATH= then also decides
+  where a bare =argv[0]= is looked up: =resolve_program= gets
+  =env.get("PATH")= (=:439-443=).
+
+  Admission does not refuse these names. =CompletionValidator::validate=
+  (=crates/ah-rest-api-contract/src/completion_criteria.rs:332-354=) refuses
+  only names that start with =AH_= or that are not valid identifiers.
+
+* Expected
+
+  =specs/Task-Completion-Criteria.md:211@3ea0520f0=: "=PATH=, =HOME=, =USER=,
+  =LANG= | The server's own values, when it has them, so the validator can find
+  programs." And =:224=: "the declared =validator.env= | As declared. A
+  declared name never replaces one of the variables above."
+
+  Either the code keeps the server's values, or admission refuses these names
+  as it refuses =AH_*=, or the spec says a declared value of these four wins.
+
+* Evidence
+
+  Found by reading code at 3ea0520f0; nothing was run.
+
+  - Code read as cited. The environment test
+    =test_tcc_the_validator_gets_the_documented_environment=
+    (=crates/ah-rest-server/src/executor/tests/completion_criteria.rs:525=)
+    declares only =CHECK_SCHEMA=, so it does not cover this case.
+  - This is inferred from the code. It was not measured.
+
+* Related
+
+  - specs/Task-Completion-Criteria.md TCC-AREQ4, TCC-AREQ9 ("a bare name only
+    in the absolute entries of the validator's =PATH=")
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: declare =validator.env = {"PATH": "/nonexistent", "HOME":
+  "/tmp/x"}= with =argv ["/usr/bin/env"]= and assert that the recorded report
+  shows the server's =PATH= and =HOME=. I expect =/nonexistent= and =/tmp/x=
+  today. With =argv ["sh", ...]= and the declared =PATH=, I expect the
+  evaluation to end in a validator error ("not an executable file in any
+  absolute directory of the validator's PATH").

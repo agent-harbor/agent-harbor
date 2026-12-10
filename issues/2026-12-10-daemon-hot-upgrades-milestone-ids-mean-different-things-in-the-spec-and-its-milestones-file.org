@@ -1,0 +1,47 @@
+#+TITLE: Daemon-Hot-Upgrades milestone ids M1-M8 mean different things in the spec and in its milestones file
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: specs/Daemon-Hot-Upgrades.md, milestones/Daemon-Hot-Upgrades.milestones.org, specs/Daemon-Hot-Upgrade-Integration-Test-Design.md
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =specs/Daemon-Hot-Upgrades.md:21@3f2dea326c= says "(M1 upgrade socket,
+  M2–M5)" are not done, and § Implementation Plan (:2340-2406) defines M5
+  = Unix Listener Handoff, M6 = Service Manager Integration.
+  =milestones/Daemon-Hot-Upgrades.milestones.org= has M1-M7 =completed=
+  with other content (M5 Platform Package Matrix, M6 Rollback/Cleanup, M7
+  Nix Flake); the integration-test design uses the milestones-file
+  numbering.
+
+* Expected
+
+  One numbering, so a reader can tell whether, e.g., the PID-file
+  generation fields and listener fd hand-off are shipped (they are not).
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only. Audit item DHU-2 of
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate this: two statements in the project's documents
+  disagree. It is confirmed by an independent reader re-checking the quotes in *
+  Observed against both documents at the current tip, and closed by the edit
+  that makes them agree.

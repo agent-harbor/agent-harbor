@@ -1,0 +1,57 @@
+#+TITLE: Review-bench Literature says randomizing the supervisor averages its family bias out of every contestant, but Supervisor-Checks says it may need correcting
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: specs only
+  :spec: specs/Review-Bench/Literature.md (design summary); specs/Review-Bench/Supervisor-Checks.md § 3, § 4
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-rb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Literature.md:24-28: "the supervisor is blinded to contestant identity, and
+  its model and the order it sees the work in are randomized, which measures
+  both effects and averages them out of every contestant's figures in
+  expectation".
+
+* Expected
+
+  Supervisor-Checks.md claims averaging only for presentation order (§ 4,
+  :119-121: "a position effect averages out of every contestant's figures in
+  expectation"). For the family effect, § 3 (:103-108) marks a configuration
+  =biased= and makes a correction (a family-match term, unrelated supervisors
+  only, or balanced supervisor families) a methodology change.
+
+  Randomizing the supervisor's model does not cancel a family effect across
+  contestants. A contestant's expected bias is the effect times the chance that
+  its supervisor is related to it, and that chance depends on its family's share
+  of the =rotate-supervisor= pool. Contestants from a family with more
+  supervisors in the pool gain systematically. Literature should claim only
+  that randomization measures the family effect, as Supervisor-Checks does.
+
+* Evidence
+
+  Found by reading the specifications at 3ea0520f05; nothing was run.
+  Review-bench is planned and not implemented.
+
+  At agents 3ea0520f05:
+  - specs/Review-Bench/Literature.md:20-28.
+  - specs/Review-Bench/Supervisor-Checks.md:76-108, :114-121.
+
+* Related
+
+  - issues/2026-12-10-review-bench-degrades-only-the-contestants-related-to-a-biased-supervisor-in-one-page-and-every-entry-it-decided-in-the-contract.org
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Simulation idea: three contestants from families A, A and B, with a pool of
+  two A supervisors and one B, and a family effect of +0.1 acceptance. Each
+  contestant's expected bias differs (A: +0.067, B: +0.033), so the effect does
+  not average out.

@@ -1,0 +1,83 @@
+#+TITLE: Fleet-Summary.md keeps text from earlier rounds that contradicts its own settled rules (capacity name, empty CPU plot, the balance square, the not-measured wording, the dialog's size, the reference colour)
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: specs/Fleet-Balance/Fleet-Summary.md; webui/shared/src/components/charts/CpuLoadChart.tsx, webui/shared/src/lib/fleet-summary/model.ts (=bottleneckSentence=), webui/app/src/components/fleet-pulse/FleetDialog.tsx (=Bottleneck=)
+  :spec: specs/Fleet-Balance/Fleet-Summary.md § Balance, § The top row (States), § ViewModel and services, § Testing Strategy, § Design status for implementers, § What the summary is for (Constraints), § Charts
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-fb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Each passage below states a rule that a later settled passage of the same
+  document replaced. In each case the code follows the later rule, so a
+  reader of the earlier passage builds the wrong thing.
+
+  1. *Capacity name.* § Balance's two-at-once example reads "…is accounts
+     and machines: …" (lines 726-727). The capacity was renamed Inference on
+     2026-11-25 (lines 731-735, 1856-1863). =bottleneckSentence= says
+     "inference and machines".
+  2. *Empty CPU plot.* The strip's state "CPU unavailable" is "'CPU –' and
+     the ideal line alone" (lines 1246-1247). Round 3 settled that "an empty
+     CPU plot draws no ideal" (lines 179-180, 1569-1570). =CpuLoadChart=,
+     shared by the strip and the dialog, draws no ideal without a sample.
+  3. *The balance square.* It is "Superseded … removed from the code"
+     (lines 82, 762-771). Yet § ViewModel and services lists "the square's
+     geometry" among the pure derivations (line 1879). § Testing Strategy
+     still requires "Balance square (unit): corner coordinates for each
+     state … the 2.5 T clip and its chevron …" (lines 1996-1999).
+  4. *Not-measured wording.* The design status says "without G2, 'The
+     current bottleneck is not measured yet.' and the gap's need" (line 49).
+     § The dialog says "'The current bottleneck is not measured:' and the
+     gap's need in words ('… the server does not measure the four
+     capacities yet.')" (lines 1608-1610). It also says "One screen says
+     'yet' once" (line 1594). Both presentations follow § The dialog.
+  5. *The dialog's size.* Constraints give "About 500 × 600 px in the
+     WebUI dialog" (line 431). § The dialog uses the shared Modal at =md=,
+     672 px (line 1367), which the code uses (=size="md"=, =max-w-2xl=).
+  6. *Reference colour.* § Charts says "reference =--text-muted=" (line
+     1959). =CpuLoadChart= and =CpuProfile= in the same section draw the
+     ideal in =--text-secondary= (lines 1904-1905, 1912), as the code does.
+
+* Expected
+
+  One rule per behaviour. Strike or amend each earlier passage, as the
+  2026-11-26 log did for the capacity link: the example in "inference";
+  no ideal in the CPU-unavailable state; drop the square's geometry and
+  unit tests; the dialog's not-measured wording in the design table;
+  672 px (or the intended size) in Constraints; one reference token.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - =specs/Fleet-Balance/Fleet-Summary.md=: lines 726-727 vs 731-735 and 1856-1863; 1246-1247 vs 179-180 and 1569-1570; 1879 and 1996-1999 vs 82 and 762-771; 49 vs 1594 and 1608-1610; 431 vs 1367; 1959 vs 1904-1905 and 1912
+  - =webui/shared/src/lib/fleet-summary/model.ts=: lines 515-520 (=BOTTLENECK_PHRASE=: inference)
+  - =webui/shared/src/components/charts/CpuLoadChart.tsx=: lines 279-292 (no ideal without a sample), 286 (=--text-secondary=)
+  - =webui/app/src/components/fleet-pulse/FleetDialog.tsx=: lines 1797-1803 (the not-measured wording), 3786-3792 (=size="md"=)
+
+* Related
+
+  Cross-session claim (ah-ds-a, 2026-12-10):
+  =issues/2026-12-10-fleet-summary-and-fleet-popup-still-call-the-dialog-under-redesign-after-it-was-settled.org=
+  covers a different stale passage ("under redesign"). Fleet-Popup.md's own
+  stale passages are in
+  =2026-12-10-fleet-popup-still-specifies-superseded-elements-without-marking-them.org=
+  (same audit).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A spec review only. After the fix, this search finds nothing:
+
+  : rg -n 'accounts and machines|the ideal line alone|square.s geometry|\*\*Balance square\*\* \(unit\)|not measured yet\.' specs/Fleet-Balance/Fleet-Summary.md
+
+  Today it finds five lines (49, 727, 1246, 1879, 1996). Negative control:
+  the superseded record in § The balance square stays, marked superseded.
