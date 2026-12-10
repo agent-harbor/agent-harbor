@@ -347,17 +347,22 @@ impl Settings {
         &self.host
     }
 
-    /// `cloud.launch.preflight-max-age`, in milliseconds.
-    pub(super) fn preflight_max_age_ms(&self) -> i64 {
-        self.preflight_max_age_ms
-    }
-
     /// The account's cap on running sessions.
     pub(super) fn max_running_of(&self, account: &str) -> u32 {
         self.accounts
             .get(account)
             .and_then(|a| a.max_running)
             .unwrap_or(self.max_running)
+    }
+
+    /// The account's Agent Harbor browser profile (the web route), when
+    /// configured.
+    pub(super) fn browser_profile_of(&self, account: &str) -> Option<&str> {
+        self.accounts
+            .get(account)
+            .and_then(|a| a.browser_profile.as_deref())
+            .map(str::trim)
+            .filter(|profile| !profile.is_empty())
     }
 
     /// The account's `ah account-limits` id, when configured.
@@ -1546,10 +1551,13 @@ pub(super) async fn launch(ctx: &Ctx, args: &LaunchArgs) -> CmdResult<()> {
                             ctx,
                             &s,
                             &registry,
-                            label,
-                            ah_local_db::ResetClaimTrigger::Launcher,
-                            args.queue_depth,
-                            false,
+                            super::resets::ClaimOrder {
+                                account: label,
+                                trigger: ah_local_db::ResetClaimTrigger::Launcher,
+                                queued: args.queue_depth,
+                                dry_run: false,
+                                route: ah_claude_cloud::resets::ResetsRoute::DEFAULT,
+                            },
                         )
                         .await;
                         tracing::info!(

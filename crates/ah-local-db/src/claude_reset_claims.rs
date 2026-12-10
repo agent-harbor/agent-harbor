@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The claim log of Claude's banked resets (migration
-//! `20261210000100_claude_reset_claims`; `specs/3rd-Party-Agents/Claude-Code-Web.md`
+//! `20261210160000_claude_reset_claims`; `specs/3rd-Party-Agents/Claude-Code-Web.md`
 //! CLD-AREQ17 and § "Design: banked resets (CLD-M10, CLD-M11)"; milestone
 //! CLD-M11).
 //!

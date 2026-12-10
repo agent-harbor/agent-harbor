@@ -5,19 +5,27 @@
 //! (`specs/3rd-Party-Agents/Claude-Code-Web.md` CLD-AREQ17 and § "Design:
 //! banked resets (CLD-M10, CLD-M11)"; milestones CLD-M10 and CLD-M11).
 //!
-//! * `read` sends `GET /api/oauth/usage?cedar_ember=1&skip_spend=1` (or the
-//!   `plain` / `at_wall` variant) with each account's full login, prints its
+//! * `read` reads each account's usage body with its banked resets through
+//!   the default **web route**: the usage runtime's `resetsRead()` runs in
+//!   the account's Agent Harbor browser profile
+//!   (`cloud.accounts.<label>.browser-profile`) and fetches claude.ai's own
+//!   `GET /api/organizations/<org>/usage?cedar_ember=1&skip_spend=1` from
+//!   inside the page (`--route bearer` sends the full login's
+//!   `GET /api/oauth/usage…` instead, which answers no grants). It prints the
 //!   grants, records the account's `five_hour` / `seven_day` windows as a
 //!   usage reading of the registry, and records the body's windows (the
 //!   banked-reset and banked-expiry rows among them) in `ah account-limits`
 //!   under the account's `limits-account`.
 //! * `claim` decides one account's claim through
 //!   `ah_credentials::claude_reset_claim::claim_gate` (cloud work queued, the
-//!   account can launch, at its limit, not resetting by itself within 4
-//!   hours, a grant usable now that clears the window) and, when it passes,
+//!   account can launch, its weekly window at its limit and not resetting by
+//!   itself within 4 hours, a grant usable now that clears it) and, when it
+//!   passes,
 //!   claims through `ResetClaimer`: the request id is committed to the claim
-//!   log before the send, and the send runs under the login's held-login
-//!   lock. `--dry-run` prints the decision and sends nothing.
+//!   log before the send, and the send is the usage page's own claim made
+//!   from inside the account's page (`resetsClaim()`; the bearer route sends
+//!   it with the full login under the held-login lock). `--dry-run` prints
+//!   the decision and sends nothing.
 //! * `claim-due` (the supervisor's trigger) runs the same decision for every
 //!   configured account; `ah cloud launch --account auto` runs it for the
 //!   accounts waiting on their limit when no account is usable.
@@ -31,8 +39,11 @@ use ah_account_limits::{
 };
 use ah_claude_cloud::CloudClient;
 use ah_claude_cloud::login::AccountLogin;
-use ah_claude_cloud::preflight::launch_gate;
-use ah_claude_cloud::resets::{ClaimResult, ClaimSend, ResetClaimRequest, UsageRead};
+use ah_claude_cloud::preflight::can_start_sessions;
+use ah_claude_cloud::resets::{
+    ClaimResult, ClaimSend, ResetClaimRequest, ResetsRoute, UsageRead, WebRead, WebRunFailure,
+    web_claim_of, web_claim_script, web_read_of, web_read_script,
+};
 use ah_credentials::claude_reset_claim::{
     ClaimContext, ClaimInput, ClaimSendOutcome, ClaimSkip, LimitWindowState, ResetClaimError,
     ResetClaimSend, ResetClaimTransport, ResetClaimer, claim_gate,
@@ -86,6 +97,11 @@ pub struct ReadArgs {
     /// The request variant: `cedar_ember` (default), `at_wall` or `plain`
     #[arg(long, value_name = "VARIANT", default_value = "cedar_ember")]
     pub read: String,
+    /// The route: `web` (default: the account's claude.ai web session in its
+    /// `browser-profile`) or `bearer` (the full login against
+    /// api.anthropic.com, which answers no grants; for comparison)
+    #[arg(long, value_name = "ROUTE", default_value = "web")]
+    pub route: String,
 }
 
 /// `ah cloud resets claim`.
@@ -100,6 +116,10 @@ pub struct ClaimArgs {
     /// Print the decision and send nothing
     #[arg(long)]
     pub dry_run: bool,
+    /// The route the grants are read and the claim is sent through: `web`
+    /// (default) or `bearer`
+    #[arg(long, value_name = "ROUTE", default_value = "web")]
+    pub route: String,
 }
 
 /// `ah cloud resets claim-due`.
@@ -111,6 +131,9 @@ pub struct ClaimDueArgs {
     /// Print the decisions and send nothing
     #[arg(long)]
     pub dry_run: bool,
+    /// The route: `web` (default) or `bearer`
+    #[arg(long, value_name = "ROUTE", default_value = "web")]
+    pub route: String,
 }
 
 /// `ah cloud resets log`.
@@ -142,22 +165,27 @@ pub(super) async fn run(ctx: &Ctx, command: &ResetsCommands) -> CmdResult<()> {
         ResetsCommands::Read(args) => read(ctx, args).await,
         ResetsCommands::Claim(args) => {
             check_label(ctx, &args.account)?;
+            let route = route_of(ctx, &args.route)?;
             let s = settings(ctx)?;
             let registry = ctx.registry().await?;
             let report = claim_for(
                 ctx,
                 &s,
                 &registry,
-                &args.account,
-                ResetClaimTrigger::Operator,
-                args.queued,
-                args.dry_run,
+                ClaimOrder {
+                    account: &args.account,
+                    trigger: ResetClaimTrigger::Operator,
+                    queued: args.queued,
+                    dry_run: args.dry_run,
+                    route,
+                },
             )
             .await;
             print_claims(ctx, std::slice::from_ref(&report))?;
             report.into_result(ctx)
         }
         ResetsCommands::ClaimDue(args) => {
+            let route = route_of(ctx, &args.route)?;
             let s = settings(ctx)?;
             let registry = ctx.registry().await?;
             let mut reports = Vec::new();
@@ -167,10 +195,13 @@ pub(super) async fn run(ctx: &Ctx, command: &ResetsCommands) -> CmdResult<()> {
                         ctx,
                         &s,
                         &registry,
-                        &label,
-                        ResetClaimTrigger::Supervisor,
-                        args.queued,
-                        args.dry_run,
+                        ClaimOrder {
+                            account: &label,
+                            trigger: ResetClaimTrigger::Supervisor,
+                            queued: args.queued,
+                            dry_run: args.dry_run,
+                            route,
+                        },
                     )
                     .await,
                 );
@@ -215,6 +246,11 @@ pub(super) async fn run(ctx: &Ctx, command: &ResetsCommands) -> CmdResult<()> {
     }
 }
 
+fn route_of(ctx: &Ctx, name: &str) -> CmdResult<ResetsRoute> {
+    ResetsRoute::parse(name)
+        .ok_or_else(|| CloudCommandFailed::new("usage", "--route must be web or bearer", ctx.json))
+}
+
 fn check_label(ctx: &Ctx, label: &str) -> CmdResult<()> {
     if is_account_label(label) {
         Ok(())
@@ -252,11 +288,18 @@ pub(super) async fn read_account(
     ctx: &Ctx,
     s: &Settings,
     registry: &Registry,
-    login: &AccountLogin,
+    account: &str,
     read: UsageRead,
+    route: ResetsRoute,
 ) -> Result<AccountResets, String> {
-    let client = client_of(ctx, login).map_err(|e| e.to_string())?;
-    let body = client.oauth_usage(read, &login.scopes).await.map_err(|e| e.to_string())?;
+    let body = match route {
+        ResetsRoute::Web => web_usage_body(s, account, read).await?,
+        ResetsRoute::Bearer => {
+            let login = s.logins().login(account).await.map_err(|e| e.to_string())?;
+            let client = client_of(ctx, &login).map_err(|e| e.to_string())?;
+            client.oauth_usage(read, &login.scopes).await.map_err(|e| e.to_string())?
+        }
+    };
     let observed_at_ms = launcher_now_ms();
     let reading = read_usage_reading(
         UsageEndpoint::AnthropicOauthUsage,
@@ -288,10 +331,10 @@ pub(super) async fn read_account(
         })
     };
     let record = CloudAccountUsageRecord {
-        account: login.account.clone(),
+        account: account.to_owned(),
         host: s.host().to_owned(),
         observed_at_ms,
-        source: format!("oauth-usage:{}", read.name()),
+        source: format!("{}-usage:{}", route.name(), read.name()),
         five_hour: window_of("five_hour"),
         seven_day: window_of("seven_day"),
     };
@@ -302,18 +345,51 @@ pub(super) async fn read_account(
         }
     }
     // The body's windows in `ah account-limits`, under the configured id.
-    if let Some(limits_account) = s.limits_account_of(&login.account) {
+    if let Some(limits_account) = s.limits_account_of(account) {
         if let Err(error) = record_limits(limits_account, reading.windows, observed_at_ms).await {
             tracing::warn!(%error, "cloud resets: the account-limits rows were not recorded");
         }
     }
     Ok(AccountResets {
-        account: login.account.clone(),
+        account: account.to_owned(),
         observed_at_ms,
         resets,
         windows,
         drifts,
     })
+}
+
+/// The account's Agent Harbor browser profile, or why there is none.
+fn browser_profile(s: &Settings, account: &str) -> Result<String, String> {
+    s.browser_profile_of(account).map(str::to_owned).ok_or_else(|| {
+        format!(
+            "no cloud.accounts.{account}.browser-profile: the web route needs the account's profile"
+        )
+    })
+}
+
+/// The runner of page scripts: this `ah` binary's `ah browser run-script`.
+fn page_runner() -> Result<crate::daemon::browser_page_collector::AhBrowserRunner, String> {
+    crate::daemon::browser_page_collector::AhBrowserRunner::for_daemon()
+        .ok_or_else(|| "this ah binary cannot be found to run the page script".to_owned())
+}
+
+/// The usage body through the account's claude.ai web session (the usage
+/// runtime's `resetsRead()`).
+async fn web_usage_body(s: &Settings, account: &str, read: UsageRead) -> Result<String, String> {
+    use ah_account_limits::browser_pages::BrowserService;
+    let profile = browser_profile(s, account)?;
+    let payload = page_runner()?
+        .run_script(&profile, BrowserService::Claude, &web_read_script(read))
+        .await
+        .map_err(|e| format!("the page script did not run: {e:?}"))?;
+    match web_read_of(&payload) {
+        WebRead::Usage { body, .. } => Ok(body),
+        WebRead::SignedOut => Err(format!("profile {profile} is not signed in to claude.ai")),
+        WebRead::Throttled => Err("claude.ai answered 429".to_owned()),
+        WebRead::Unavailable => Err("claude.ai's usage route is not there".to_owned()),
+        WebRead::Drift => Err("the page script answered an unknown shape".to_owned()),
+    }
 }
 
 async fn record_limits(
@@ -384,6 +460,7 @@ async fn read(ctx: &Ctx, args: &ReadArgs) -> CmdResult<()> {
             ctx.json,
         )
     })?;
+    let route = route_of(ctx, &args.route)?;
     let s = settings(ctx)?;
     let registry = ctx.registry().await?;
     let labels = if args.accounts.is_empty() {
@@ -391,15 +468,11 @@ async fn read(ctx: &Ctx, args: &ReadArgs) -> CmdResult<()> {
     } else {
         args.accounts.clone()
     };
-    let logins = s.logins();
     let mut answers = Vec::new();
     let mut failed = false;
     for label in labels {
         check_label(ctx, &label)?;
-        let result = match logins.login(&label).await {
-            Ok(login) => read_account(ctx, &s, &registry, &login, read).await,
-            Err(e) => Err(e.to_string()),
-        };
+        let result = read_account(ctx, &s, &registry, &label, read, route).await;
         match result {
             Ok(r) => {
                 let banked = r.resets.as_ref().and_then(ClaudeLimitResets::banked_count);
@@ -448,6 +521,7 @@ async fn read(ctx: &Ctx, args: &ReadArgs) -> CmdResult<()> {
                 answers.push(json!({
                     "account": r.account,
                     "read": read.name(),
+                    "route": route.name(),
                     "observed_at_ms": r.observed_at_ms,
                     "windows": r.windows.iter().map(|w| json!({
                         "name": w.name, "utilization": w.utilization,
@@ -503,6 +577,79 @@ struct HolderTransport {
     login: AccountLogin,
 }
 
+/// The transport of a claim through the account's claude.ai web session
+/// (the default route): the usage runtime's `resetsClaim()` in a fresh
+/// instance of the account's Agent Harbor profile, which `ah browser`
+/// refuses to open while another use holds the profile (the web session's
+/// own lock). The claim is the request the usage page's "Reset for free"
+/// button sends, made from inside the page; no cookie leaves the browser.
+struct WebTransport {
+    profile: String,
+}
+
+impl ResetClaimTransport for WebTransport {
+    async fn send(&self, request: &ResetClaimSend) -> ClaimSendOutcome {
+        use crate::daemon::browser_page_collector::BrowserRunError;
+        use ah_account_limits::browser_pages::BrowserService;
+        let Some(script) = web_claim_script(&request.grant_id, &request.request_id) else {
+            return ClaimSendOutcome::Refused {
+                status: 0,
+                message: "a malformed grant or request id".to_owned(),
+            };
+        };
+        let runner = match page_runner() {
+            Ok(runner) => runner,
+            Err(message) => return ClaimSendOutcome::Refused { status: 0, message },
+        };
+        let ran = runner.run_script(&self.profile, BrowserService::Claude, &script).await;
+        let send = match &ran {
+            Ok(payload) => web_claim_of(Ok(payload)),
+            // Before the page's script reached the POST: the profile was
+            // held, the browser or its instance did not start, or the usage
+            // page did not load (the POST follows the page load).
+            Err(
+                BrowserRunError::ProfileLocked
+                | BrowserRunError::Unsupported
+                | BrowserRunError::Failed("spawn" | "instance" | "navigation"),
+            ) => web_claim_of(Err(WebRunFailure::BeforeScript)),
+            Err(_) => web_claim_of(Err(WebRunFailure::DuringScript)),
+        };
+        outcome_of(send)
+    }
+}
+
+/// A [`ClaimSend`] as the claim state machine reads it.
+fn outcome_of(send: ClaimSend) -> ClaimSendOutcome {
+    match send {
+        ClaimSend::Answered(answer) => ClaimSendOutcome::Answered {
+            result: match &answer.result {
+                ClaimResult::Unrecognized(value) => value.clone(),
+                known => known.as_str().to_owned(),
+            },
+            reason: answer.reason,
+            resets_left: answer.resets_left,
+            cleared: answer.cleared,
+        },
+        ClaimSend::Refused { status, message } => ClaimSendOutcome::Refused { status, message },
+        ClaimSend::Unknown { detail } => ClaimSendOutcome::Unknown { detail },
+    }
+}
+
+/// The transport of one route.
+enum RouteTransport {
+    Web(WebTransport),
+    Bearer(Box<HolderTransport>),
+}
+
+impl ResetClaimTransport for RouteTransport {
+    async fn send(&self, request: &ResetClaimSend) -> ClaimSendOutcome {
+        match self {
+            Self::Web(web) => web.send(request).await,
+            Self::Bearer(bearer) => bearer.send(request).await,
+        }
+    }
+}
+
 impl ResetClaimTransport for HolderTransport {
     async fn send(&self, request: &ResetClaimSend) -> ClaimSendOutcome {
         let Some(org) = self.login.organization_uuid.as_deref() else {
@@ -551,19 +698,7 @@ impl ResetClaimTransport for HolderTransport {
                 };
             }
         };
-        match self.client.reset_rate_limits(&claim).await {
-            ClaimSend::Answered(answer) => ClaimSendOutcome::Answered {
-                result: match &answer.result {
-                    ClaimResult::Unrecognized(value) => value.clone(),
-                    known => known.as_str().to_owned(),
-                },
-                reason: answer.reason,
-                resets_left: answer.resets_left,
-                cleared: answer.cleared,
-            },
-            ClaimSend::Refused { status, message } => ClaimSendOutcome::Refused { status, message },
-            ClaimSend::Unknown { detail } => ClaimSendOutcome::Unknown { detail },
-        }
+        outcome_of(self.client.reset_rate_limits(&claim).await)
     }
 }
 
@@ -659,35 +794,51 @@ impl ClaimReport {
     }
 }
 
+/// What one claim decision is asked for.
+pub(super) struct ClaimOrder<'a> {
+    /// The account label.
+    pub(super) account: &'a str,
+    /// What decided it.
+    pub(super) trigger: ResetClaimTrigger,
+    /// The cloud work queued now.
+    pub(super) queued: u32,
+    /// Print the decision and send nothing.
+    pub(super) dry_run: bool,
+    /// The route the grants are read and the claim is sent through.
+    pub(super) route: ResetsRoute,
+}
+
 /// Decide one account's claim and make it when CLD-AREQ17 allows (module
 /// docs). Never fails: every way it ends is a [`ClaimReport`].
 pub(super) async fn claim_for(
     ctx: &Ctx,
     s: &Settings,
     registry: &Registry,
-    account: &str,
-    trigger: ResetClaimTrigger,
-    queued: u32,
-    dry_run: bool,
+    order: ClaimOrder<'_>,
 ) -> ClaimReport {
+    let ClaimOrder {
+        account,
+        trigger,
+        queued,
+        dry_run,
+        route,
+    } = order;
     if queued == 0 {
         // The gate's first condition, checked before any request is made.
         return ClaimReport::skipped(account, "no_queued_work", None);
     }
-    let login = match s.logins().login(account).await {
-        Ok(login) => login,
-        Err(e) => return ClaimReport::skipped(account, "no_login", Some(e.to_string())),
-    };
     let preflights = registry.preflights(account).await.unwrap_or_default();
-    let can_launch = launch_gate(
+    // Usage does not count here: a preflight at the weekly limit fails at
+    // the canary, and that limit is what the claim clears (spec § Design:
+    // banked resets, the gate's condition 2).
+    let can_launch = can_start_sessions(
         &preflights,
-        &[],
         launcher_now_ms(),
-        s.preflight_max_age_ms(),
+        ah_claude_cloud::preflight::CLAIM_LAUNCHABLE_MAX_AGE_MS,
     )
     .is_ok();
     // A claim-time reading: the grants and the windows as they are now.
-    let resets = match read_account(ctx, s, registry, &login, UsageRead::CedarEmber).await {
+    let resets = match read_account(ctx, s, registry, account, UsageRead::CedarEmber, route).await {
         Ok(resets) => resets,
         Err(e) => return ClaimReport::skipped(account, "read_failed", Some(e)),
     };
@@ -720,15 +871,27 @@ pub(super) async fn claim_for(
             Err(reason) => ClaimReport::skipped(account, reason.code(), None),
         };
     }
-    let client = match client_of(ctx, &login) {
-        Ok(client) => client,
-        Err(e) => return ClaimReport::skipped(account, "no_login", Some(e.to_string())),
+    let transport = match route {
+        ResetsRoute::Web => match browser_profile(s, account) {
+            Ok(profile) => RouteTransport::Web(WebTransport { profile }),
+            Err(e) => return ClaimReport::skipped(account, "no_profile", Some(e)),
+        },
+        ResetsRoute::Bearer => {
+            let login = match s.logins().login(account).await {
+                Ok(login) => login,
+                Err(e) => return ClaimReport::skipped(account, "no_login", Some(e.to_string())),
+            };
+            match client_of(ctx, &login) {
+                Ok(client) => RouteTransport::Bearer(Box::new(HolderTransport { client, login })),
+                Err(e) => return ClaimReport::skipped(account, "no_login", Some(e.to_string())),
+            }
+        }
     };
     let claimer = ResetClaimer::new(
         registry.database().pool().clone(),
         registry.org_id(),
         s.host(),
-        HolderTransport { client, login },
+        transport,
     )
     .with_retries(3, Duration::from_secs(5));
     let claimed = claimer.claim(&input).await;
@@ -736,12 +899,10 @@ pub(super) async fn claim_for(
         if row.result.as_deref() == Some("reset") {
             // A post-claim reading, so that the account's registry reading
             // shows the cleared window and the launcher may use it at once.
-            if let Ok(login) = s.logins().login(account).await {
-                if let Err(error) =
-                    read_account(ctx, s, registry, &login, UsageRead::CedarEmber).await
-                {
-                    tracing::warn!(%error, account, "cloud resets: no post-claim reading");
-                }
+            if let Err(error) =
+                read_account(ctx, s, registry, account, UsageRead::CedarEmber, route).await
+            {
+                tracing::warn!(%error, account, "cloud resets: no post-claim reading");
             }
         }
     }

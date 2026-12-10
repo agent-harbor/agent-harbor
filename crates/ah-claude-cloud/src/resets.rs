@@ -290,6 +290,186 @@ pub enum ClaimSend {
     },
 }
 
+// ---------------------------------------------------------------------------
+// The web route (CLD-AREQ12): the account's claude.ai web session
+
+/// The route `ah cloud resets` reads an account's grants and sends its claims
+/// through (spec § Design: banked resets, "The route").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetsRoute {
+    /// claude.ai's own requests, made from inside the account's page in its
+    /// Agent Harbor browser profile, with the page's session
+    /// (`GET /api/organizations/<org>/usage?cedar_ember=1&skip_spend=1`,
+    /// `POST /api/organizations/<org>/reset_rate_limits`). The usage page
+    /// makes the first, and its "Reset for free" button the second.
+    Web,
+    /// The full login's bearer token against `api.anthropic.com`
+    /// (`/api/oauth/usage…`, `…/reset_rate_limits`). Measured live on
+    /// 2026-12-10, it answers the usage windows but no `cedar_ember` member
+    /// to Agent Harbor's client, so it is kept for comparison only.
+    Bearer,
+}
+
+impl ResetsRoute {
+    /// The route used unless `--route` names another.
+    pub const DEFAULT: Self = Self::Web;
+
+    /// The name `--route` takes.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Web => "web",
+            Self::Bearer => "bearer",
+        }
+    }
+
+    /// The route `name` names.
+    pub fn parse(name: &str) -> Option<Self> {
+        [Self::Web, Self::Bearer].into_iter().find(|route| route.name() == name)
+    }
+}
+
+/// The page script that reads the usage body with its banked resets
+/// (`ahBrowserUsage.resetsRead()` of `crates/ah-cli/src/browser_usage_runtime.js`).
+pub fn web_read_script(read: UsageRead) -> String {
+    format!(
+        "return await ahBrowserUsage.resetsRead({:?});\n",
+        read.name()
+    )
+}
+
+/// The page script that sends one claim (`ahBrowserUsage.resetsClaim()`);
+/// `None` when an id has a shape the bundle would refuse, so an id is never
+/// put into a script unchecked.
+pub fn web_claim_script(grant_id: &str, request_id: &str) -> Option<String> {
+    (is_grant_id(grant_id) && is_request_id(request_id)).then(|| {
+        format!("return await ahBrowserUsage.resetsClaim({grant_id:?}, {request_id:?});\n")
+    })
+}
+
+/// What the page script `resetsRead()` answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WebRead {
+    /// The usage body of the account's organization.
+    Usage {
+        /// The organization's UUID (from `GET /api/organizations`).
+        organization_uuid: String,
+        /// The usage body, as the page received it.
+        body: String,
+    },
+    /// The profile is not signed in to claude.ai.
+    SignedOut,
+    /// claude.ai answered 429.
+    Throttled,
+    /// The route is not there (403, 404, 405, 410 or not JSON).
+    Unavailable,
+    /// The answer has a shape the script does not produce.
+    Drift,
+}
+
+/// Decode the payload of `resetsRead()`.
+pub fn web_read_of(payload: &Value) -> WebRead {
+    match payload.get("outcome").and_then(Value::as_str) {
+        Some("json") => {
+            let org = payload.get("org").and_then(Value::as_str).unwrap_or_default();
+            match payload.get("body") {
+                Some(body) if body.is_object() && crate::login::is_organization_uuid(org) => {
+                    WebRead::Usage {
+                        organization_uuid: org.to_owned(),
+                        body: body.to_string(),
+                    }
+                }
+                _ => WebRead::Drift,
+            }
+        }
+        Some("signed_out") => WebRead::SignedOut,
+        Some("throttled") => WebRead::Throttled,
+        Some("unavailable") => WebRead::Unavailable,
+        _ => WebRead::Drift,
+    }
+}
+
+/// How a run of the claim script failed, when it produced no payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebRunFailure {
+    /// Before the script ran (the profile is held, the browser did not
+    /// start): nothing was sent.
+    BeforeScript,
+    /// While the script ran (a timeout, a lost answer): the claim may or may
+    /// not have left the page.
+    DuringScript,
+}
+
+/// Decode the claim script's answer (`resetsClaim()`), or how its run
+/// failed, into one [`ClaimSend`]:
+///
+/// * `answered`: the HTTP status and body of the `POST`, read as the bearer
+///   route reads its answer (2xx that reads: [`ClaimSend::Answered`]; 408,
+///   429, 5xx or a 2xx that does not read: unknown; any other status:
+///   refused);
+/// * `not_sent`: the page was signed out, or the organization lookup
+///   failed, before the `POST`: refused with status 0;
+/// * `unknown` (the `POST` threw), a payload of another shape, or a failure
+///   while the script ran: [`ClaimSend::Unknown`].
+pub fn web_claim_of(answer: Result<&Value, WebRunFailure>) -> ClaimSend {
+    let payload = match answer {
+        Ok(payload) => payload,
+        Err(WebRunFailure::BeforeScript) => {
+            return ClaimSend::Refused {
+                status: 0,
+                message: "the profile's page did not run; nothing was sent".to_owned(),
+            };
+        }
+        Err(WebRunFailure::DuringScript) => {
+            return ClaimSend::Unknown {
+                detail: "the page script did not answer".to_owned(),
+            };
+        }
+    };
+    let reason = |key: &str| {
+        payload
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or("unspecified")
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .take(40)
+            .collect::<String>()
+    };
+    match payload.get("outcome").and_then(Value::as_str) {
+        Some("answered") => {
+            let Some(status) = payload.get("status").and_then(Value::as_u64) else {
+                return ClaimSend::Unknown {
+                    detail: "an answer without a status".to_owned(),
+                };
+            };
+            let status = u16::try_from(status).unwrap_or(0);
+            let body = payload.get("body").and_then(Value::as_str).unwrap_or_default();
+            match status {
+                200..=299 => match ClaimAnswer::parse(body) {
+                    Some(answer) => ClaimSend::Answered(answer),
+                    None => ClaimSend::Unknown {
+                        detail: format!("HTTP {status}, an answer that does not read"),
+                    },
+                },
+                408 | 429 | 500..=599 => ClaimSend::Unknown {
+                    detail: format!("HTTP {status}"),
+                },
+                _ => ClaimSend::Refused {
+                    status,
+                    message: format!("claude.ai answered HTTP {status}"),
+                },
+            }
+        }
+        Some("not_sent") => ClaimSend::Refused {
+            status: 0,
+            message: format!("not sent: {}", reason("reason")),
+        },
+        _ => ClaimSend::Unknown {
+            detail: format!("the page script answered {}", reason("code")),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,5 +512,143 @@ mod tests {
         );
         assert_eq!(ClaimAnswer::parse(r#"{"no":"result"}"#), None);
         assert_eq!(ClaimAnswer::parse("not json"), None);
+    }
+
+    /// The usage body claude.ai's web session gave niki-f on 2026-12-10
+    /// (live, scrubbed: ids and times invented in the live shape).
+    fn live_web_payload() -> Value {
+        serde_json::json!({
+            "outcome": "json",
+            "org": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
+            "body": {
+                "five_hour": {"utilization": 100.0, "resets_at": "2026-12-10T16:00:00Z"},
+                "seven_day": {"utilization": 87.0, "resets_at": "2026-12-11T18:00:00Z"},
+                "cedar_ember": {
+                    "eligible": true, "at_limit": false, "next_grant_id": "full-reset-fixture",
+                    "cooldown_until": null,
+                    "grants": [
+                        {"id": "full-reset-fixture", "type": "full", "resets_left": 1,
+                         "resets_total": 1, "ends_at": "2026-12-10T22:00:00Z",
+                         "clears": ["five_hour", "seven_day", "seven_day_overage_included"],
+                         "usable_now": true, "use_requires_limit": false, "paused": false},
+                        {"id": "launch-fixture", "type": "weekly", "resets_left": 1,
+                         "resets_total": 1, "ends_at": "2027-03-09T07:59:00Z",
+                         "clears": ["seven_day_overage_included"],
+                         "usable_now": true, "use_requires_limit": false, "paused": false}
+                    ]
+                }
+            }
+        })
+    }
+
+    /// The bearer route's body for the same account (live 2026-12-10): the
+    /// windows, and no `cedar_ember` member.
+    const LIVE_BEARER_BODY: &str = r#"{"five_hour":{"utilization":100.0,"resets_at":"2026-12-10T16:00:00Z"},"seven_day":{"utilization":87.0,"resets_at":"2026-12-11T18:00:00Z"}}"#;
+
+    /// CLD-M10, cloud-mgr's defect 1 (live, 2026-12-10): the grants come
+    /// from where claude.ai's web session reads them. The default route
+    /// reads the body that carries `cedar_ember` with both grants; the
+    /// bearer route, the default as shipped, answers none. Red before (the
+    /// default was the bearer route), green after.
+    #[test]
+    fn cedar_ember_grants_read_through_the_web_session() {
+        let body = match ResetsRoute::DEFAULT {
+            ResetsRoute::Web => match web_read_of(&live_web_payload()) {
+                WebRead::Usage {
+                    organization_uuid,
+                    body,
+                } => {
+                    assert_eq!(organization_uuid, "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b");
+                    body
+                }
+                other => panic!("a usage body, got {other:?}"),
+            },
+            ResetsRoute::Bearer => LIVE_BEARER_BODY.to_owned(),
+        };
+        let value: Value = serde_json::from_str(&body).expect("JSON");
+        let grants = value.pointer("/cedar_ember/grants").and_then(Value::as_array);
+        assert_eq!(grants.map(Vec::len), Some(2), "both grants are read");
+        assert_eq!(
+            value.pointer("/cedar_ember/grants/0/ends_at").and_then(Value::as_str),
+            Some("2026-12-10T22:00:00Z")
+        );
+        // The other answers of the page script.
+        for (outcome, want) in [
+            ("signed_out", WebRead::SignedOut),
+            ("throttled", WebRead::Throttled),
+            ("unavailable", WebRead::Unavailable),
+            ("surprise", WebRead::Drift),
+        ] {
+            assert_eq!(web_read_of(&serde_json::json!({"outcome": outcome})), want);
+        }
+        let mut bad_org = live_web_payload();
+        bad_org["org"] = Value::from("../x");
+        assert_eq!(web_read_of(&bad_org), WebRead::Drift);
+        assert_eq!(
+            web_read_script(UsageRead::CedarEmber),
+            "return await ahBrowserUsage.resetsRead(\"cedar_ember\");\n"
+        );
+    }
+
+    /// The claim through the web session: the script carries only ids of the
+    /// bundle's shapes; every answer maps to one send outcome, and every
+    /// failure after the script started is an unknown outcome, never a
+    /// refusal (which would let a spent reset be claimed again).
+    #[test]
+    fn web_claims_map_every_answer() {
+        assert_eq!(
+            web_claim_script("full-reset-2611", "0b6c4e3a-1f2d").as_deref(),
+            Some(
+                "return await ahBrowserUsage.resetsClaim(\"full-reset-2611\", \"0b6c4e3a-1f2d\");\n"
+            )
+        );
+        assert_eq!(web_claim_script("x\"); evil(\"", "r"), None);
+        assert_eq!(web_claim_script("g", "r r"), None);
+        let answered = |status: u64, body: &str| {
+            web_claim_of(Ok(
+                &serde_json::json!({"outcome": "answered", "status": status, "body": body}),
+            ))
+        };
+        assert!(matches!(
+            answered(
+                200,
+                r#"{"result":"reset","resets_left":0,"cleared":["seven_day"]}"#
+            ),
+            ClaimSend::Answered(ClaimAnswer {
+                result: ClaimResult::Reset,
+                ..
+            })
+        ));
+        assert!(matches!(answered(200, "<html>"), ClaimSend::Unknown { .. }));
+        assert!(matches!(answered(503, ""), ClaimSend::Unknown { .. }));
+        assert!(matches!(answered(429, ""), ClaimSend::Unknown { .. }));
+        assert!(matches!(
+            answered(403, ""),
+            ClaimSend::Refused { status: 403, .. }
+        ));
+        assert!(matches!(
+            web_claim_of(Ok(
+                &serde_json::json!({"outcome": "not_sent", "reason": "signed_out"})
+            )),
+            ClaimSend::Refused { status: 0, .. }
+        ));
+        assert!(matches!(
+            web_claim_of(Ok(
+                &serde_json::json!({"outcome": "unknown", "code": "connect"})
+            )),
+            ClaimSend::Unknown { .. }
+        ));
+        assert!(matches!(
+            web_claim_of(Ok(&serde_json::json!({"no": "outcome"}))),
+            ClaimSend::Unknown { .. }
+        ));
+        assert!(matches!(
+            web_claim_of(Err(WebRunFailure::DuringScript)),
+            ClaimSend::Unknown { .. }
+        ));
+        assert!(matches!(
+            web_claim_of(Err(WebRunFailure::BeforeScript)),
+            ClaimSend::Refused { status: 0, .. }
+        ));
     }
 }

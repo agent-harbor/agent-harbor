@@ -1997,6 +1997,7 @@ limits-account = "claude:zk-example-com"
 headroom-floor = 0.1
 session-share = 0.004
 max-running = 6
+browser-profile = "lim-claude-profile_1"
 ```
 
 The whole `[cloud]` section is read from the user configuration only: a
@@ -2082,7 +2083,10 @@ repository may be allowed to run.
   never `~/.claude`), `limits-account` (its `ah account-limits` id,
   `claude:<name>`, a second source of usage readings and where its banked
   resets are recorded), and `headroom-floor`, `session-share`, `max-running`
-  and `environment` overriding the `[cloud.launch]` values for it. See
+  and `environment` overriding the `[cloud.launch]` values for it, and
+  `browser-profile`: its Agent Harbor browser profile signed in to
+  claude.ai, the web session `ah cloud resets` reads its banked resets and
+  claims them through (CLD-AREQ12, CLD-AREQ17). See
   [Claude-Code-Web.md § Design: preflight, launcher and depletion policy](3rd-Party-Agents/Claude-Code-Web.md#design-preflight-launcher-and-depletion-policy-cld-m3).
 
 ### `[bundles.<name>]` Sections

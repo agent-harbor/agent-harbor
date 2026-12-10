@@ -795,7 +795,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// * `cloud_launches`: the host gate's launch log, kept in a device's own
 ///   database and served by no route;
 /// * `claude_reset_claims`: the claim log of Claude's banked resets
-///   (CLD-AREQ17, CLD-M11; migration `20261210000100_claude_reset_claims`),
+///   (CLD-AREQ17, CLD-M11; migration `20261210160000_claude_reset_claims`),
 ///   kept by the host that holds the account's login and served by no route.
 ///
 /// Learned prompt-cache lifetime samples (Inbox-Prioritization.md "Sources, in

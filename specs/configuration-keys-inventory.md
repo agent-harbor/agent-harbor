@@ -595,7 +595,7 @@ Configuration keys (re-read on every scheduler tick):
 - `cloud.launch.environment` (string, an environment id or name, default none) - The cloud
   environment launched sessions run in (Claude Code's `remote.defaultEnvironmentId`)
 - `cloud.accounts.<label>` (table `{claude-config-dir, limits-account, headroom-floor,
-session-share, max-running, environment}`) - One account the launcher may use, its config dir and its overrides
+session-share, max-running, environment, browser-profile}`) - One account the launcher may use, its config dir and its overrides
   - **Sources**: Configuration.md §"`[cloud]` Section", 3rd-Party-Agents/Claude-Code-Web.md
     §"Design: preflight, launcher and depletion policy (CLD-M3)"
 

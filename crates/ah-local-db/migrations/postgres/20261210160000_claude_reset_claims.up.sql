@@ -2,7 +2,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
 
 -- The claim log of Claude's banked resets: the PostgreSQL twin of
--- migrations/20261210000100_claude_reset_claims.up.sql, which documents it.
+-- migrations/20261210160000_claude_reset_claims.up.sql, which documents it.
 CREATE TABLE claude_reset_claims (
     org_id              text NOT NULL,
     request_id          text NOT NULL,

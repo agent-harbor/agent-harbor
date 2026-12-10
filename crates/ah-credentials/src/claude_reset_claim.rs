@@ -16,12 +16,15 @@
 //! 2. the account can run cloud sessions now: its launch gate passes
 //!    ([`SkipReason::CannotLaunch`]; "don't reset accounts before you have
 //!    the ability to start sessions");
-//! 3. a window of the account is **at its limit** ([`SkipReason::NotAtLimit`];
-//!    "you should not reset any account that's not on the limit");
-//! 4. such a window would not reset by itself within
+//! 3. the account's **weekly** window ([`WEEKLY_WINDOW`], `seven_day`) is
+//!    at its limit ([`SkipReason::NotAtLimit`]; "you should not reset any
+//!    account that's not on the limit"). Only the weekly window decides: a
+//!    five-hour limit is never a reason to claim, since it clears by itself
+//!    within five hours;
+//! 4. the weekly window would not reset by itself within
 //!    [`MIN_NATURAL_RESET_MS`] (4 hours; [`SkipReason::ResetsSoon`]: "don't
 //!    reset accounts that are going to be reset anyway in 4 hours or less");
-//! 5. a grant clears that window and is usable now: resets left,
+//! 5. a grant clears the weekly window and is usable now: resets left,
 //!    `usable_now`, not paused, not past `ends_at`
 //!    ([`SkipReason::NoUsableGrant`]). Of several, the one that expires
 //!    first is claimed.
@@ -75,6 +78,9 @@ pub const MIN_NATURAL_RESET_MS: i64 = 4 * 3_600_000;
 /// A window is at its limit when its status is `rejected` or its
 /// utilization is at least this share (the live claim script's 99 %).
 pub const AT_LIMIT_UTILIZATION: f64 = 0.99;
+/// The window a claim is decided by: the weekly one (the operator,
+/// 2026-12-10).
+pub const WEEKLY_WINDOW: &str = "seven_day";
 /// How many times one claim's request is sent at most.
 pub const DEFAULT_SEND_ATTEMPTS: u32 = 3;
 /// The pause between two sends of one claim.
@@ -172,34 +178,28 @@ pub fn claim_gate(context: &ClaimContext) -> Result<ClaimChoice, SkipReason> {
     if !context.can_launch {
         return Err(SkipReason::CannotLaunch);
     }
-    let limited: Vec<&LimitWindowState> =
-        context.windows.iter().filter(|window| window.at_limit()).collect();
-    if limited.is_empty() {
+    // Only the weekly window decides; a five-hour limit clears by itself.
+    let Some(weekly) = context.windows.iter().find(|window| window.name == WEEKLY_WINDOW) else {
+        return Err(SkipReason::NotAtLimit);
+    };
+    if !weekly.at_limit() {
         return Err(SkipReason::NotAtLimit);
     }
-    // A window with no stated reset is not known to reset soon.
-    let lasting: Vec<&LimitWindowState> = limited
-        .into_iter()
-        .filter(|window| {
-            window
-                .resets_at_ms
-                .is_none_or(|reset| reset - context.now_ms > MIN_NATURAL_RESET_MS)
-        })
-        .collect();
-    if lasting.is_empty() {
+    // A weekly window with no stated reset is not known to reset soon.
+    if weekly
+        .resets_at_ms
+        .is_some_and(|reset| reset - context.now_ms <= MIN_NATURAL_RESET_MS)
+    {
         return Err(SkipReason::ResetsSoon);
     }
     let mut best: Option<(&ClaudeResetGrant, &LimitWindowState)> = None;
     for grant in context.grants.iter().filter(|grant| grant.claimable_at(context.now_ms)) {
-        let Some(window) = lasting
-            .iter()
-            .find(|window| grant.clears.iter().any(|name| *name == window.name))
-        else {
+        if !grant.clears.contains(&WEEKLY_WINDOW) {
             continue;
-        };
+        }
         let expires = |g: &ClaudeResetGrant| g.ends_at_ms.unwrap_or(i64::MAX);
         if best.is_none_or(|(current, _)| expires(grant) < expires(current)) {
-            best = Some((grant, window));
+            best = Some((grant, weekly));
         }
     }
     let (grant, window) = best.ok_or(SkipReason::NoUsableGrant)?;
@@ -671,14 +671,69 @@ mod tests {
         c.windows[1].utilization = 0.5;
         c.windows[1].rejected = true;
         assert!(claim_gate(&c).is_ok());
-        // The 5-hour window at its limit, resetting in 4.5 hours, counts.
+        // The weekly window resetting in 4.5 hours still counts.
         let mut c = context();
-        c.windows = vec![window("five_hour", 1.0, 0)];
-        c.windows[0].resets_at_ms = Some(NOW + 4 * HOUR + 30 * 60_000);
-        assert_eq!(claim_gate(&c).unwrap().limited_window, "five_hour");
+        c.windows[1].resets_at_ms = Some(NOW + 4 * HOUR + 30 * 60_000);
+        assert_eq!(claim_gate(&c).unwrap().limited_window, "seven_day");
         // Of two usable grants, the sooner expiry.
         let mut c = context();
         c.grants.push(grant("g-soon", &["seven_day"], 5));
         assert_eq!(claim_gate(&c).unwrap().grant.id, "g-soon");
+    }
+
+    /// The operator's rule (2026-12-10, cloud-mgr's live check on m1-mini):
+    /// only the weekly (`seven_day`) window decides a claim. The live case:
+    /// the five-hour window at 100 % and resetting within 4 hours, the weekly
+    /// at 87 % with its reset days away, is `not_at_limit` (the defect read
+    /// it as `resets_soon`); a five-hour limit that lasts more than 4 hours
+    /// is no reason to claim either (it would have claimed); and a grant
+    /// that clears only the five-hour window is not usable for the weekly.
+    #[test]
+    fn claim_uses_the_seven_day_window_only() {
+        let refused = |windows: Vec<LimitWindowState>, grants: Vec<ClaudeResetGrant>| {
+            claim_gate(&ClaimContext {
+                windows,
+                grants,
+                ..context()
+            })
+        };
+        let both = || vec![grant("g-full", &["five_hour", "seven_day"], 30)];
+        // The live niki-f reading.
+        assert_eq!(
+            refused(
+                vec![window("five_hour", 1.0, 2), window("seven_day", 0.87, 80)],
+                both()
+            ),
+            Err(SkipReason::NotAtLimit)
+        );
+        // A five-hour limit lasting more than 4 hours is no claim reason.
+        assert_eq!(
+            refused(
+                vec![window("five_hour", 1.0, 5), window("seven_day", 0.5, 80)],
+                both()
+            ),
+            Err(SkipReason::NotAtLimit)
+        );
+        // The weekly window decides, whatever the five-hour one does.
+        let chosen = refused(
+            vec![window("five_hour", 1.0, 1), window("seven_day", 1.0, 40)],
+            both(),
+        )
+        .expect("claimed for the weekly window");
+        assert_eq!(chosen.limited_window, "seven_day");
+        assert_eq!(chosen.natural_reset_at_ms, Some(NOW + 40 * HOUR));
+        // The weekly reset within 4 hours is waited out.
+        assert_eq!(
+            refused(vec![window("seven_day", 1.0, 3)], both()),
+            Err(SkipReason::ResetsSoon)
+        );
+        // A grant that clears only the five-hour window does not help.
+        assert_eq!(
+            refused(
+                vec![window("five_hour", 1.0, 5), window("seven_day", 1.0, 40)],
+                vec![grant("g-session", &["five_hour"], 30)],
+            ),
+            Err(SkipReason::NoUsableGrant)
+        );
     }
 }

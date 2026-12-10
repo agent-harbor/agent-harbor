@@ -817,9 +817,9 @@ variant naming the member's path (the proxy and the scheduler alike; the collect
 
 **Passive only, with one reader that asks.** No collector, proxy path or scheduler sends a request
 for the resets: the count rides the usage answer the agent or the collector already gets. The one
-exception is the cloud launcher (Open Question 14, Option B): with an account's full login it sends
-`/api/oauth/usage?cedar_ember=1&skip_spend=1` (`at_wall=1` at a limit) and records the body's rows
-here ([Claude-Code-Web.md § Design: banked resets](3rd-Party-Agents/Claude-Code-Web.md#design-banked-resets-cld-m10-cld-m11)).
+exceptions (Open Question 14, Option B) are the browser collector, whose claude.ai request is the
+usage page's own `usage?cedar_ember=1&skip_spend=1`, and the cloud launcher, which reads each
+account's usage body the same way through its web session and records the body's rows here ([Claude-Code-Web.md § Design: banked resets](3rd-Party-Agents/Claude-Code-Web.md#design-banked-resets-cld-m10-cld-m11)).
 In particular:
 
 - the provider-API collectors never send Codex's Luna Reserve opt-in
@@ -7331,13 +7331,15 @@ token>`. The collector sends the stored GitHub token as `Bearer`,
       shape, gated like any new read by AL-AREQ11 and CRED-SEL OD-1, and is not taken before the
       live step shows it spends nothing and changes nothing.
 
-    **Decided (cloud-mgr under the operator's decision, 2026-12-10): Option B for full
-    logins.** The cloud launcher reads every account with a full login (`user:profile`)
-    with `?cedar_ember=1&skip_spend=1`, and with `at_wall=1&skip_spend=1` at a limit, and
-    records the body here (milestone CLD-M10); Claude Code itself sends both. The
-    provider-API collector's plain request is unchanged, and setup tokens (no
-    `user:profile`) are never sent it. `live_usage_request_variants_compared` records
-    what each variant answers on a limited and an unlimited account.
+    **Decided (cloud-mgr under the operator's decision, 2026-12-10): Option B.** The
+    usage body is requested with `?cedar_ember=1&skip_spend=1` (`at_wall=1&skip_spend=1`
+    at a limit) where it carries the grants. `live_usage_request_variants_compared`
+    (2026-12-10) found that the full login's bearer request answers no `cedar_ember`
+    member in any variant, while claude.ai's web session (the request its usage page
+    makes) answers every grant. So the browser collector's claude.ai request carries
+    `cedar_ember=1&skip_spend=1`, and the cloud launcher reads each account through its
+    web session (milestone CLD-M10); the provider-API collector's plain request is
+    unchanged, and setup tokens (no `user:profile`) are never sent it.
 
 15. **Open (AL27): Codex's `rate_limit_upsell`.** The parser notes its presence; nothing stores it.
     Storing it would need a column (it is no window value), and Codex shows it only for the

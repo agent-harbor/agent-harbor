@@ -265,6 +265,14 @@ pub struct CloudAccountConfig {
     /// Key: `cloud.accounts.<label>.session-share`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_share: Option<f64>,
+    /// The account's Agent Harbor browser profile, signed in to claude.ai
+    /// (`ah browser-profiles`): the web session `ah cloud resets` reads the
+    /// account's banked resets and claims them through (CLD-AREQ12,
+    /// CLD-AREQ17).
+    ///
+    /// Key: `cloud.accounts.<label>.browser-profile`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_profile: Option<String>,
     /// This account's cap on running sessions (overrides
     /// `cloud.launch.max-running-per-account`).
     ///

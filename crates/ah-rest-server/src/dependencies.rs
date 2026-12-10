@@ -209,7 +209,7 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// claims of credential pool members
 /// (`20261119000300_credential_pool_claims`), which only the claim owner, a
 /// local daemon or the open server, keeps, and the claim log of Claude's
-/// banked resets (`20261210000100_claude_reset_claims`), which only the host
+/// banked resets (`20261210160000_claude_reset_claims`), which only the host
 /// holding the account's login keeps. So are the account limits
 /// dashboard's tables (`20261021000100_account_limits`), which only the local
 /// daemon and the open server use. So are the learned prompt-cache lifetime
