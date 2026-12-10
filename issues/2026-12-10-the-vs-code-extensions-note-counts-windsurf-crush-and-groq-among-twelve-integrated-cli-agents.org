@@ -1,7 +1,7 @@
 #+TITLE: The VS Code extensions note counts Windsurf, Crush and Groq among "12 CLI agents already integrated", which Agent Harbor cannot launch
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved -- =VS-Code-Extensions-Note.md= opens as an October 2025 survey that defers to the template's supported set (=has_direct_launcher()=), marks Windsurf, Crush and Groq Code CLI ❌ and drops the "12 CLI agents already integrated" and "custom flake" claims
   :recorded: 2026-12-10
   :observed_in: agent-harbor agents 0abed1535a29 (read, not run)
   :area: =specs/3rd-Party-Agents/VS-Code-Extensions-Note.md= (§ "Recommendation for Agent Harbor", § "Summary"); =AgentSoftware::has_direct_launcher()= in =crates/ah-domain-types/src/agent.rs=
@@ -59,6 +59,35 @@
 
   Severity: medium. A contributor or agent reading the note as status
   would add Crush/Groq/Windsurf work against the template's explicit rule.
+
+* Resolution
+
+  Fixed in =specs/3rd-Party-Agents/VS-Code-Extensions-Note.md= (base
+  =agents= 6f500b672, where every fact above was re-checked and held).
+
+  - A banner at the top says the note is a survey written in October 2025
+    (=f5137b963d=), not the authority on support, and links the template's
+    supported-set note: the =AgentSoftware= variants whose
+    =has_direct_launcher()= is true.
+  - § "High Priority (Standalone CLI)" keeps the survey's list but marks
+    each entry against that set: ✅ with its launcher (=ah claude=,
+    =ah cursor=, =ah codex=, =ah goose=, =ah gemini=, =ah opencode=,
+    =ah qwen=, =ah copilot=, =ah amp=), ❌ for Windsurf, Crush, Groq Code
+    CLI and OpenHands. It names agents the survey did not cover (Grok
+    Build, Muse Code, ZCode, MiniMax Code, AntiGravity) as examples, and
+    points at =aiCodingAgents= in =nix/package-sets/tools.nix= for where
+    the dev shell gets each agent; Codex is upstream OpenAI Codex
+    (=codex-default-package=), and the "nix-ai-tools" parentheticals are
+    gone.
+  - § "Summary" counts nine of the twelve surveyed CLIs as supported and
+    replaces "Immediate use: 12 CLI agents in flake.nix" and "Use the 12
+    CLI agents already integrated".
+
+  Not changed here: the template's own enumeration of the supported set
+  names ten agents while =has_direct_launcher()= at 6f500b672 is true for
+  sixteen variants (it adds Muse, Zcode, MinimaxCode, Cursor, AntiGravity
+  and Antigravity), and =available_agents()= still names =crush=, =groq=
+  and =windsurf= behind empty features.
 
 * Related
 

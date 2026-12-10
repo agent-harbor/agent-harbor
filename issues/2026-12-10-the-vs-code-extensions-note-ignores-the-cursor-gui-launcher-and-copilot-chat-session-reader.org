@@ -1,7 +1,7 @@
 #+TITLE: The VS Code extensions note says to use the Cursor and Copilot CLIs "not the extension", ignoring Agent Harbor's Cursor GUI launcher and Copilot Chat session reader
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved -- =VS-Code-Extensions-Note.md='s Cursor and Copilot sections name =ah cursor-gui= (=Cursor.md=) and the read-only Copilot Chat session reader (=CLI/session.md= § =ah session-file=), keeping the CLIs for headless runs
   :recorded: 2026-12-10
   :observed_in: agent-harbor agents 0abed1535a29 (read, not run)
   :area: =specs/3rd-Party-Agents/VS-Code-Extensions-Note.md= (§ "Cursor VS Code Extension", § "GitHub Copilot VS Code Extension")
@@ -41,6 +41,26 @@
   - =ls crates/ah-agents/src/session_watchers/copilot_chat.rs=
 
   Severity: low (documentation).
+
+* Resolution
+
+  Fixed in =specs/3rd-Party-Agents/VS-Code-Extensions-Note.md= (base
+  =agents= 6f500b672, where the facts above were re-checked and held).
+
+  - § "Cursor VS Code Extension": the IDE is launched by =ah cursor-gui=
+    (=AgentSoftware::Cursor=, linking =Cursor.md=), the CLI by =ah cursor=
+    (=AgentSoftware::CursorCli=) for headless runs, and =ah session-file=
+    reads the IDE's and the CLI's conversation stores read-only.
+  - § "GitHub Copilot VS Code Extension": Copilot Chat is not launched; its
+    VS Code sessions are the read-only =copilot-chat= source of
+    =ah session-file=, converted by
+    =crates/ah-agents/src/session_watchers/copilot_chat.rs= (linking
+    =specs/CLI/session.md= § =ah session-file=,
+    =specs/Native-Session-Migration.md= and
+    =docs/research/VSCode-Copilot-Chat-Session-Format.md=); the Copilot CLI
+    is launched by =ah copilot= for headless runs.
+  - The note's Summary lists the read-only session ingestion (Copilot Chat,
+    Windsurf), the audit ledger's V4.
 
 * Related
 

@@ -1,8 +1,17 @@
 # VS Code Extensions — Integration Note
 
+> **A survey, not a status page.** This note records a survey, written in October 2025, of the
+> coding agents that ship mainly as VS Code extensions and of what Agent Harbor _could_ integrate.
+> It is not the authority on what Agent Harbor supports. The supported set is the one the
+> [agent description template](3rd-Party-Agent-Description-Template.md) defines in its
+> supported-set note: the `AgentSoftware` variants whose `has_direct_launcher()` is true
+> (`crates/ah-domain-types/src/agent.rs`). The ✅ and ❌ marks below follow that set; where they
+> disagree with it, the set wins. Where Agent Harbor integrates a product this note surveys, its
+> section below says how and links the spec that owns it.
+
 ## Overview
 
-Several popular AI coding agents are primarily available as VS Code extensions rather than standalone CLI tools. This document addresses their integration status with Agent Harbor.
+Several popular AI coding agents are primarily available as VS Code extensions rather than standalone CLI tools. This document surveys how they could be integrated with Agent Harbor.
 
 ## VS Code Extensions in Agent List
 
@@ -10,7 +19,7 @@ The following tools from the template list are VS Code extensions:
 
 1. **Cursor VS Code Extension** - Built into Cursor IDE (fork of VS Code)
 2. **GitHub Copilot VS Code Extension** - Extension for VS Code/IDEs
-3. **Cline** (formerly Claude Dev) - VS Code extension
+3. **Cline** (formerly Claude Dev) - VS Code extension; also ships a CLI, `@cline/cli` (see [Cline](#cline))
 4. **Kilo Code** - VS Code/JetBrains extension
 5. **Roo Code** - VS Code extension (fork of Cline)
 
@@ -61,15 +70,24 @@ See [VS-Code-Extension-Automation.md](VS-Code-Extension-Automation.md) for detai
 
 ### Cline
 
-- **Type**: VS Code extension
+- **Type**: VS Code extension, and a CLI
 - **GitHub**: <https://github.com/cline/cline>
 - **Description**: Autonomous coding agent for VS Code
-- **CLI availability**: No standalone CLI; VS Code extension only
-- **Installation**: VS Code Marketplace
+- **CLI availability**: Yes, the Cline CLI (`@cline/cli`)
+- **Installation**: VS Code Marketplace (the extension)
 - **Modes**: Plan mode (read-only) and Act mode (read/write)
 - **Open source**: Yes, highly popular (3.2M+ users)
 
-**Agent Harbor integration**: Not feasible without significant reverse-engineering or upstream CLI development.
+**Agent Harbor integration**: the notification hook, and nothing more. Agent Harbor's
+`ah agent notification-hook --format cline` is a Cline CLI `PostToolUse` hook: Cline runs it after
+each tool call, and it hands the model the notifications queued for the session. The hook contract
+is verified against `@cline/cli` 3.0.71 (`notification_capability::VERIFIED_VERSIONS` in
+`crates/ah-agents/src/notification_capability/capability.rs`), and `install_cline_hook()` writes
+the hook script for a caller that manages a Cline install. There is no Cline launcher: Cline is
+not in the supported set, so no `ah` launch path installs the hook. See
+[Agent-Notification-Channel.md § Hook-mediated delivery](../Agent-Notification-Channel.md#hook-mediated-delivery-native-hook).
+Agent Harbor does not drive the Cline extension; that would take the VS Code automation this note
+surveys.
 
 ### Kilo Code
 
@@ -98,38 +116,63 @@ See [VS-Code-Extension-Automation.md](VS-Code-Extension-Automation.md) for detai
 ### Cursor VS Code Extension
 
 - **Note**: Cursor is a full IDE (VS Code fork), not just an extension
-- **Cursor CLI**: Available separately as `cursor-cli` / `cursor-agent`
-- **Integration**: Use cursor-cli (already documented in Cursor-CLI.md)
+- **Cursor CLI**: Available separately as `cursor-cli` / `cursor-agent` (see [Cursor-CLI.md](Cursor-CLI.md))
 
-**Agent Harbor integration**: Use cursor-cli, not the VS Code extension.
+**Agent Harbor integration**:
+
+- **The Cursor IDE**: `ah cursor-gui` launches it (`AgentSoftware::Cursor`, in the supported set).
+  It opens a new Cursor window on the task's branch workspace and submits the task prompt there.
+  See [Cursor.md](Cursor.md).
+- **The Cursor CLI**: `ah cursor` launches it (`AgentSoftware::CursorCli`). Use it for headless
+  runs. See [Cursor.md](Cursor.md) and [Cursor-CLI.md](Cursor-CLI.md).
+- **Cursor's sessions**: `ah session-file` reads the IDE's and the CLI's conversation stores
+  (read-only: a source of `convert`, never a target). See
+  [CLI/session.md § `ah session-file`](../CLI/session.md#ah-session-file).
 
 ### GitHub Copilot VS Code Extension
 
 - **Note**: GitHub Copilot has both extension and CLI versions
-- **Copilot CLI**: Available separately (documented in GitHub-Copilot-CLI.md)
-- **Integration**: Use the standalone Copilot CLI, not VS Code extension
+- **Copilot CLI**: Available separately (documented in [GitHub-Copilot-CLI.md](GitHub-Copilot-CLI.md))
 
-**Agent Harbor integration**: Use standalone CLI, not extension.
+**Agent Harbor integration**:
+
+- **Copilot Chat in VS Code**: not launched; its sessions are read. `ah session-file` reads a VS
+  Code chat session (`chatSessions/<id>.json`, or its `.jsonl` log) as its read-only
+  `copilot-chat` source, converted by `crates/ah-agents/src/session_watchers/copilot_chat.rs`. See
+  [CLI/session.md § `ah session-file`](../CLI/session.md#ah-session-file) and
+  [Native-Session-Migration.md](../Native-Session-Migration.md); the file format is in
+  [VSCode-Copilot-Chat-Session-Format.md](../../docs/research/VSCode-Copilot-Chat-Session-Format.md).
+- **The Copilot CLI**: `ah copilot` launches it (`AgentSoftware::Copilot`, in the supported set).
+  Use it for headless runs. See [GitHub-Copilot-CLI.md](GitHub-Copilot-CLI.md).
 
 ## Recommendation for Agent Harbor
 
 ### High Priority (Standalone CLI)
 
-These have standalone CLI tools - immediate integration:
+The survey found standalone CLI tools for these and recommended integrating them first. ✅ marks
+an agent in the supported set, with the `ah` command that launches it; ❌ marks one that is not.
 
-- ✅ **Claude Code** (in nixpkgs)
-- ✅ **Cursor CLI** (in nixpkgs-unstable)
-- ✅ **Codex CLI** (custom flake)
-- ✅ **Goose** (in nixpkgs)
-- ✅ **Gemini CLI** (in nixpkgs)
-- ✅ **OpenCode** (in nixpkgs)
-- ✅ **Qwen Code** (in nixpkgs)
-- ✅ **Windsurf** (in nixpkgs - IDE with CLI)
-- ✅ **GitHub Copilot CLI** (nix-ai-tools)
-- ✅ **Crush** (nix-ai-tools)
-- ✅ **Amp** (nix-ai-tools)
-- ✅ **Groq Code CLI** (nix-ai-tools)
-- ⚠️ **OpenHands** (uv/Python, not in nixpkgs)
+- ✅ **Claude Code** — `ah claude`
+- ✅ **Cursor CLI** — `ah cursor`
+- ✅ **Codex CLI** — `ah codex`
+- ✅ **Goose** — `ah goose`
+- ✅ **Gemini CLI** — `ah gemini`
+- ✅ **OpenCode** — `ah opencode`
+- ✅ **Qwen Code** — `ah qwen`
+- ❌ **Windsurf** (an IDE) — no launcher; Agent Harbor only reads its Cascade conversations (`ah session-file`)
+- ✅ **GitHub Copilot CLI** — `ah copilot`
+- ❌ **Crush** — no launcher
+- ✅ **Amp** — `ah amp`
+- ❌ **Groq Code CLI** — no launcher, and not in the dev shell
+- ❌ **OpenHands** (uv/Python) — no launcher, and not in the dev shell
+
+Windsurf, Crush and Groq Code CLI have no `AgentSoftware` variant: the template counts them among
+the tools studied for reference, not the supported set. The supported set also holds agents this
+survey did not cover, for example Grok Build, Muse Code, ZCode, MiniMax Code and AntiGravity.
+
+Where the dev shell gets each agent it carries is `aiCodingAgents` in `nix/package-sets/tools.nix`,
+not this note. Its Codex, for example, is upstream OpenAI Codex at the version
+`nix/agent-versions.nix` pins (`codex-default-package`).
 
 ### Medium Priority (VS Code Extensions via Automation)
 
@@ -149,13 +192,16 @@ These can be integrated through VS Code automation:
 
 **Of the original agent types listed:**
 
-- **12** have standalone CLI interfaces (all in Agent Harbor flake.nix)
+- **12** have standalone CLI interfaces, plus OpenHands (uv/Python). **9** of the 12 are in Agent
+  Harbor's supported set; Windsurf, Crush and Groq Code CLI are not.
 - **3** are VS Code extensions that CAN be automated via VS Code's programmatic APIs
 - **1** is deprecated (Cody CLI → replaced by Amp)
 
-**Integration Status:**
+**Integration Status** (the supported set decides; see the top of this note):
 
-- ✅ **Immediate use**: 12 CLI agents in flake.nix
+- ✅ **Launched by Agent Harbor**: those 9 CLI agents, and the Cursor IDE (`ah cursor-gui`)
+- 📖 **Sessions read, not launched**: VS Code Copilot Chat and Windsurf (`ah session-file`)
+- 🔔 **Notification hook only**: the Cline CLI
 - 🔄 **Automation possible**: 3 VS Code extensions (Cline, Kilo, Roo)
 - 📋 **Future work**: Develop VS Code Bridge extension for robust automation
 
@@ -163,6 +209,6 @@ These can be integrated through VS Code automation:
 
 For Agent Harbor:
 
-1. **Short term**: Use the 12 CLI agents already integrated
+1. **Short term**: Use the agents in the supported set, each through its `ah` launcher
 2. **Medium term**: Prototype VS Code automation with existing tools
 3. **Long term**: Develop Agent Harbor VS Code Bridge for robust extension control

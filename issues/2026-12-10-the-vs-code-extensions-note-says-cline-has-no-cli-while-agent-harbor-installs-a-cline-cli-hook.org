@@ -1,7 +1,7 @@
 #+TITLE: The VS Code extensions note says Cline has no standalone CLI and cannot be integrated, while Agent Harbor installs a hook for the Cline CLI
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved -- =VS-Code-Extensions-Note.md='s Cline section names the Cline CLI (=@cline/cli=) and its notification hook, states there is no launcher, links =Agent-Notification-Channel.md=, and drops "No standalone CLI" / "Not feasible"
   :recorded: 2026-12-10
   :observed_in: agent-harbor agents 0abed1535a29 (read, not run)
   :area: =specs/3rd-Party-Agents/VS-Code-Extensions-Note.md= (§ "Cline"); =crates/ah-agents/src/notification_capability/=
@@ -48,6 +48,29 @@
     Cline CLI contract version; the fix is a spec edit.
 
   Severity: low (documentation; misleads whoever plans Cline work).
+
+* Resolution
+
+  Fixed in =specs/3rd-Party-Agents/VS-Code-Extensions-Note.md= (base
+  =agents= 6f500b672, where the facts above were re-checked and held, with
+  one correction: the table is =notification_capability::VERIFIED_VERSIONS=
+  (a =&[VerifiedHookContract]= in =capability.rs=); no
+  =VERIFIED_HOOK_CONTRACTS= exists).
+
+  § "Cline" now says Cline ships a CLI (=@cline/cli=) besides the
+  extension, and that Agent Harbor's integration is the notification hook
+  only: =ah agent notification-hook --format cline= as a Cline CLI
+  =PostToolUse= hook, verified against =@cline/cli= 3.0.71, with
+  =install_cline_hook()= for a caller that manages a Cline install, and no
+  launcher, so no =ah= launch path installs it. It links
+  =Agent-Notification-Channel.md= § "Hook-mediated delivery
+  (=native-hook=)". The "No standalone CLI; VS Code extension only" and
+  "Not feasible" lines are gone, so the section no longer contradicts the
+  note's Summary or that spec.
+
+  Not changed here: the Kilo Code and Roo Code sections still say "Not
+  feasible without CLI interface" while the Summary says both CAN be
+  automated.
 
 * Related
 
