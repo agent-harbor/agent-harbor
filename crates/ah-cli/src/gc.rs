@@ -2180,31 +2180,70 @@ fn default_zfs_gc_destroyer<'a>(
     Box::new(DirectZfsGcDestroyer { runner })
 }
 
-/// The branches this host's branch catalog records, which
-/// `--include-branch-clones` never selects: `Unread` when the catalog could
-/// not be read (then no branch workspace is selected).
+/// What the invoking user's branch catalog (the one `ah branch list` reads)
+/// says of its branches, for `--include-branch-clones`: a branch workspace is
+/// selected only when the catalog records its branch as deleted (`ah branch
+/// rm` ran) and not live, the owner's affirmative decision. A branch the
+/// catalog does not know (another user's, a session's) is kept, and so is
+/// every one when the catalog is [`RecordedBranches::Unread`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RecordedBranches {
     Unread,
-    Ids(std::collections::HashSet<String>),
+    Read {
+        live: std::collections::HashSet<String>,
+        deleted: std::collections::HashSet<String>,
+    },
+    /// A catalog whose owner deleted every branch (tests): the tests of the
+    /// lease, ownership and closure rules run beneath the catalog's decision.
+    #[cfg(test)]
+    EveryBranchDeleted,
 }
 
-/// The live branches of the catalog `ah branch list` reads, or
-/// [`RecordedBranches::Unread`] if it cannot be read.
+/// The invoking user's catalog, read with [`recorded_branches_at`]. A run as
+/// root reads none: root's own catalog is not the one that records the
+/// branches the snapshots daemon created for users.
 async fn recorded_branches() -> RecordedBranches {
+    if nix::unistd::geteuid().is_root() {
+        tracing::warn!(
+            "ah gc zfs-snapshots: running as root, which owns no user's branch catalog; \
+             keeping every branch workspace"
+        );
+        return RecordedBranches::Unread;
+    }
+    match ah_local_db::Database::default_daemon_path() {
+        Ok(path) => recorded_branches_at(&path).await,
+        Err(error) => {
+            tracing::warn!(%error, "ah gc zfs-snapshots: no branch catalog path; keeping every branch workspace");
+            RecordedBranches::Unread
+        }
+    }
+}
+
+/// The branch catalog in the daemon database at `path`, opened read-only and
+/// never created or migrated: a missing file, a missing table or a schema this
+/// build cannot read is [`RecordedBranches::Unread`]. Opening it the way the
+/// daemon does would create and migrate an empty database for a user (or
+/// root) that has none, whose empty catalog would then look like a catalog
+/// that records no branch.
+async fn recorded_branches_at(path: &std::path::Path) -> RecordedBranches {
     let read = async {
-        let db = crate::agent::branch::open_branch_intent_db().await?;
-        let catalog = ah_local_db::BranchWorkspaceStore::new(db.pool());
-        let live = catalog.list_live().await?;
-        anyhow::Ok(live.into_iter().map(|workspace| workspace.branch_id).collect())
+        let pool = ah_local_db::connection::open_sqlite_read_only(path).await?;
+        let catalog = ah_local_db::BranchWorkspaceStore::new(&pool);
+        let ids = |rows: Vec<ah_local_db::BranchWorkspace>| {
+            rows.into_iter().map(|workspace| workspace.branch_id).collect()
+        };
+        let live = ids(catalog.list_live().await?);
+        let deleted = ids(catalog.list_deleted().await?);
+        pool.close().await;
+        anyhow::Ok(RecordedBranches::Read { live, deleted })
     };
     match read.await {
-        Ok(ids) => RecordedBranches::Ids(ids),
+        Ok(recorded) => recorded,
         Err(error) => {
             tracing::warn!(
+                path = %path.display(),
                 %error,
-                "ah gc zfs-snapshots: could not read this host's branch catalog; \
-                 keeping every branch workspace"
+                "ah gc zfs-snapshots: could not read the branch catalog; keeping every branch workspace"
             );
             RecordedBranches::Unread
         }
@@ -2212,7 +2251,7 @@ async fn recorded_branches() -> RecordedBranches {
 }
 
 /// [`run_zfs_snapshot_gc_with`] destroying through `runner` directly, with a
-/// branch catalog that records no branch.
+/// branch catalog whose owner deleted every branch.
 #[cfg(test)]
 fn run_zfs_snapshot_gc(
     args: &GcZfsSnapshotsArgs,
@@ -2222,7 +2261,7 @@ fn run_zfs_snapshot_gc(
         args,
         runner,
         &DirectZfsGcDestroyer { runner },
-        &RecordedBranches::Ids(Default::default()),
+        &RecordedBranches::EveryBranchDeleted,
     )
 }
 
@@ -2457,19 +2496,26 @@ fn partition_zfs_gc_resources(
                             .to_string(),
                     ),
                     Some(RecordedBranches::Unread) => Some(
-                        "branch workspace; this host's branch catalog could not be read"
+                        "branch workspace; the invoking user's branch catalog could not be read"
                             .to_string(),
                     ),
-                    Some(RecordedBranches::Ids(ids))
-                        if resource.branch.as_ref().is_some_and(|branch| ids.contains(branch)) =>
-                    {
-                        Some(
-                            "branch workspace of a branch this host still records (ah branch \
-                             list); `ah branch rm` removes it"
-                                .to_string(),
-                        )
+                    #[cfg(test)]
+                    Some(RecordedBranches::EveryBranchDeleted) => None,
+                    Some(RecordedBranches::Read { live, deleted }) => {
+                        match resource.branch.as_deref() {
+                            Some(branch) if live.contains(branch) => Some(
+                                "branch workspace of a branch the invoking user's catalog \
+                                 records live; `ah branch rm` removes it"
+                                    .to_string(),
+                            ),
+                            Some(branch) if deleted.contains(branch) => None,
+                            _ => Some(
+                                "branch workspace the invoking user's catalog does not record \
+                                 as deleted (another user's branch, or a session's)"
+                                    .to_string(),
+                            ),
+                        }
                     }
-                    Some(RecordedBranches::Ids(_)) => None,
                 };
                 if let Some(protection) = kept {
                     protected.push(ZfsGcProtectedResource {
@@ -4937,19 +4983,39 @@ exit 1
         );
     }
 
-    /// With `--include-branch-clones`, a branch the catalog still records is
-    /// kept, and so is every branch workspace when the catalog could not be
-    /// read; one it does not record is destroyed, clone first (the control).
+    /// With `--include-branch-clones`, a branch workspace is destroyed only
+    /// when the invoking user's catalog records its branch as deleted: a live
+    /// branch, a branch the catalog does not know (another user's) and an
+    /// unread catalog all keep it. The recorded-deleted case is the control.
     #[test]
     #[serial_test::parallel(env)]
-    fn include_branch_clones_keeps_recorded_branches_and_fails_closed() {
+    fn include_branch_clones_destroys_only_branches_their_owner_deleted() {
         let _log = test_log("reaper-branch-catalog");
         let mut args = default_zfs_gc_args(true);
         args.min_age_hours = 0;
+        let set = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect();
         for (recorded, kept) in [
             (
-                RecordedBranches::Ids(["branch-test".to_string()].into_iter().collect()),
-                "still records",
+                RecordedBranches::Read {
+                    live: set(&["branch-test"]),
+                    deleted: set(&[]),
+                },
+                "records live",
+            ),
+            (
+                RecordedBranches::Read {
+                    live: set(&["branch-other"]),
+                    deleted: set(&["branch-gone"]),
+                },
+                "does not record",
+            ),
+            // An id both deleted and live (reused by a re-create) is live.
+            (
+                RecordedBranches::Read {
+                    live: set(&["branch-test"]),
+                    deleted: set(&["branch-test"]),
+                },
+                "records live",
             ),
             (RecordedBranches::Unread, "could not be read"),
         ] {
@@ -4989,6 +5055,105 @@ exit 1
             ],
             "{:?}",
             report.protected
+        );
+    }
+
+    /// Without the flag the clone-before-snapshot closure the other tests
+    /// destroy is kept whole, whatever the catalog says.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn without_the_flag_a_deleted_branchs_closure_is_kept_too() {
+        let _log = test_log("reaper-flag-off-closure");
+        let runner = expired_branch_workspace();
+        let mut args = default_zfs_gc_args(true);
+        args.include_branch_clones = false;
+        let report = run_zfs_snapshot_gc(&args, &runner).expect("gc report");
+        assert!(report.candidates.is_empty(), "{:?}", report.candidates);
+        assert!(runner.commands().is_empty(), "{:?}", runner.commands());
+    }
+
+    /// The catalog is read at the real SQLite file boundary, read-only. A
+    /// path with no database yields `Unread` and leaves no file behind (the
+    /// daemon's own open would create and migrate an empty database there,
+    /// whose empty catalog would let every branch workspace be selected); a
+    /// file without the catalog's table is `Unread` too; a real catalog gives
+    /// its live and deleted branches.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_branch_catalog_is_read_from_the_file_read_only_and_never_created() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let missing = dir.path().join("daemon.sqlite");
+        assert_eq!(
+            recorded_branches_at(&missing).await,
+            RecordedBranches::Unread
+        );
+        assert!(
+            !missing.exists(),
+            "reading the catalog created {}",
+            missing.display()
+        );
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert!(
+            left.is_empty(),
+            "reading a missing catalog left files behind: {left:?}"
+        );
+
+        let foreign = dir.path().join("foreign.sqlite");
+        {
+            let db = ah_local_db::Database::open_sqlite_path(
+                &foreign,
+                &ah_local_db::PoolConfig::default(),
+            )
+            .await
+            .unwrap();
+            sqlx::query("DROP TABLE branch_workspaces").execute(db.pool()).await.unwrap();
+            db.pool().close().await;
+        }
+        assert_eq!(
+            recorded_branches_at(&foreign).await,
+            RecordedBranches::Unread
+        );
+
+        let real = dir.path().join("real.sqlite");
+        {
+            let db =
+                ah_local_db::Database::open_sqlite_path(&real, &ah_local_db::PoolConfig::default())
+                    .await
+                    .unwrap();
+            let store = ah_local_db::BranchWorkspaceStore::new(db.pool());
+            for id in ["branch-live", "branch-gone"] {
+                store
+                    .record(&ah_local_db::NewBranchWorkspace {
+                        branch_id: id,
+                        name: None,
+                        exec_path: "/tmp/ah-zfs-clones/clone/repo",
+                        source_path: "/srv/repo",
+                        workspace_root: None,
+                        provider: "zfs",
+                        working_copy: "cow-overlay",
+                        cleanup_token: None,
+                        task_branch: None,
+                        parent_branch_id: None,
+                        created_by_session: None,
+                        interpose: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+            assert!(store.mark_deleted("branch-gone").await.unwrap());
+            db.pool().close().await;
+        }
+        assert_eq!(
+            recorded_branches_at(&real).await,
+            RecordedBranches::Read {
+                live: ["branch-live".to_string()].into_iter().collect(),
+                deleted: ["branch-gone".to_string()].into_iter().collect(),
+            }
         );
     }
 
@@ -6450,7 +6615,7 @@ exit 1
             &default_zfs_gc_args(true),
             &runner,
             &destroyer,
-            &RecordedBranches::Ids(Default::default()),
+            &RecordedBranches::EveryBranchDeleted,
         )
         .expect("gc report");
         assert_eq!(
@@ -6484,7 +6649,7 @@ exit 1
             &default_zfs_gc_args(true),
             &runner,
             &destroyer,
-            &RecordedBranches::Ids(Default::default()),
+            &RecordedBranches::EveryBranchDeleted,
         )
         .expect("gc report");
         assert_eq!(report.destroyed.len(), 0, "log={}", log.display());
@@ -6519,7 +6684,7 @@ exit 1
             &default_zfs_gc_args(false),
             &runner,
             &destroyer,
-            &RecordedBranches::Ids(Default::default()),
+            &RecordedBranches::EveryBranchDeleted,
         )
         .expect("gc report");
         assert!(destroyer.destroyed.borrow().is_empty());
