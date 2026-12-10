@@ -208,7 +208,12 @@ help` / `Filter AREQs… Type ? for help`, untruncated at ≥ 280 px.
   when the list answer is `truncated`, the count says so
   (`809 of the first 5,000 indexed`) and a one-line notice under the
   toolbar says that the workspace's other files are not indexed, so no
-  filter can find them. A
+  filter can find them. The bound counts files, not cards: on the AREQs
+  tab, whose cards come from spec files and can outnumber them, a
+  truncated count keeps the AREQ total and names the files
+  (`430 of 6,200 AREQs from the first 5,000 spec files indexed`; below
+  1024 px `430 of 6,200`), never a fraction over the bound
+  (`6200 of the first 5,000`), and the notice names spec files. A
   story whose fixture shows `45 of 60` beside a switcher counter of `809`
   without a truncation notice fails.
 - **WSI-14** **Sort**: a labelled control (`Sort: Newest`, `Title`, `Status`
