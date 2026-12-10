@@ -1,0 +1,75 @@
+#+TITLE: The Windows sandbox applies no localhost strategy, and its dormant port window rewrites where the default strategy refuses
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-sandbox-interpose-shim/src/lib.rs (=PORT_WINDOW=, =rewrite_port=), crates/ah-sandbox-interpose-shim/src/hooks_net.rs (=sandbox_bind=, =sandbox_connect=)
+  :spec: specs/Sandboxing/Local-Sandboxing-on-Windows.md § 7.2, § 13, § 14, § 19
+  :kind: gap
+  :severity: low
+  :source: audit-ah-sandboxing, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  No Windows launch path gives a session a listening port window: neither
+  =ah sandbox= nor the =ah <agent>= sandbox sets =AH_SANDBOX_PORT_BASE= (the
+  shim's window is off when it is 0, the default) or exposes
+  =LISTENING_BASE_PORT= / =LISTENING_PORT_COUNT=, and nothing allocates
+  windows so that concurrent sessions do not collide. A sandboxed workload
+  binds any port, as the host does, and two sessions that start the same dev
+  server collide.
+
+  The window the shim can apply is not the default strategy either. When a
+  window is configured, the =bind= and =connect= hooks *rewrite* a port
+  outside it into the window (=base + port % count=); the default strategy is
+  to *refuse* such a bind with a clear error and rewrite nothing. The rewrite
+  is the spec's Strategy B, which is opt-in and needs a supervisor-maintained
+  port map, not a modulo.
+
+* Expected
+
+  § 7.2, Strategy A (default): "each sandbox session receives a listening
+  port window; the launcher exposes =LISTENING_BASE_PORT= and optionally
+  =LISTENING_PORT_COUNT=; binds outside the window are denied with a clear
+  error; no rewrite occurs". § 13: "Localhost strategy = fail with error".
+  § 19: "The supervisor allocates a non-overlapping port window per session".
+  § 14: "localhost strategies behave as configured and avoid port collisions".
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - crates/ah-sandbox-interpose-shim/src/config.rs:110-120
+    (=AH_SANDBOX_PORT_BASE= defaults to 0); lib.rs:91-108 (=check_port_allowed=,
+    =rewrite_port=), 182-194 (window off when 0).
+  - crates/ah-sandbox-interpose-shim/src/hooks_net.rs:306-329 (=bind=
+    rewrites a port outside the window), 171-200 (=connect= the same).
+  - crates/ah-cli/src/sandbox.rs:3613-3626,
+    crates/ah-cli/src/agent/start.rs:13039-13056 (no window variable set);
+    =git grep LISTENING_ HEAD -- crates= finds nothing.
+  - crates/ah-sandbox-windows-e2e-tests/tests/network_tests.rs:226
+    (=e2e_windows_bind_outside_window_rewritten= pins the rewrite).
+  - specs/Sandboxing/Local-Sandboxing-on-Windows.md:1637-1647, 1802, 1843,
+    1954.
+
+* Related
+
+  - The macOS and Windows sandbox specs list ah sandbox flags that neither
+    the CLI nor sandbox.md has (=--network-strategy=, =--listening-*=; issue
+    filed the same day).
+  - The Windows sandbox lets a network-denied workload listen on every
+    interface (issue filed the same day).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  On Windows x64, two concurrent =ah sandbox -- python -c "import os,socket;print(os.environ.get('LISTENING_BASE_PORT'));s=socket.socket();s.bind(('127.0.0.1',8080));s.listen();input()"=.
+  Check: each session prints its own base port and the bind of 8080 outside
+  it fails with a clear error (Strategy A). Today, by the code, both print
+  =None=, the first binds 8080 and the second fails with =WSAEADDRINUSE=.
+  Negative control: a bind to a port inside the session's window succeeds.

@@ -1,0 +1,49 @@
+#+TITLE: Existing-VM-Fleet-Setup minor differences: per-VM =build-command= ignored, no =ah-mutagen-sync build --host=, no =[[remote-hosts]]= types, =full=/=verify= semantics, crate name, rsync vs Mutagen
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: crates/ah-fleet-orchestrator/src/stage.rs, crates/ah-mutagen-sync, crates/ah-config-types, crates/ah-remote-build, specs/Existing-VM-Fleet-Setup.md
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - Per-VM =build-command= override is logged "not applied" (=crates/ah-fleet-orchestrator/src/stage.rs:555-558@3f2dea326c=).
+  - =ah-mutagen-sync build --host= (spec :327) does not exist: the =Command= enum of =crates/ah-mutagen-sync/src/bin/main.rs= has no =Build=.
+  - =[[remote-hosts]]= types are not in =ah-config-types=, which M5A claims.
+  - =full= does not run tests; =verify= only connects.
+  - The spec names =ah-source-sync= (:296); the crate is =ah-remote-build=.
+  - The spec says rsync (:457, :469) and Mutagen (:230) for production sync.
+
+* Expected
+
+  =specs/Existing-VM-Fleet-Setup.md= describes the tools as built, or the
+  tools are completed (M5A-M5H are marked done).
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only (the section-8 reviewer's report). Grouped because each is a
+  one-line spec/code mismatch in the same tool set.
+
+* Related
+
+  - =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, finding VF-6.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Each item is confirmed either by a test of the tool or, where the
+  resolution is to edit the spec, by re-reading the spec against the code:
+  - =crates/ah-fleet-orchestrator/tests/=: a stage run against a mock VM whose config sets =build-command= runs that command (fails today: the default build runs and the override is only logged).
+  - =ah-mutagen-sync build --host linux-vm --config fleet.toml= is accepted (fails today: unknown subcommand).
+  - A =fleet.toml= with =[[remote-hosts]]= parses through an =ah-config-types= type (fails today: no such type).
+  - The =full= stage runs the tests; =verify= checks more than connectivity.
+  - The spec's crate name and sync mechanism are re-checked against the tree by a reader.

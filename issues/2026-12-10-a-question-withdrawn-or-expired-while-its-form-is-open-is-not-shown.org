@@ -1,0 +1,35 @@
+#+TITLE: A question withdrawn or expired while its form is open is not shown; the form silently disappears
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/components/task-details/FeedbackResponse.tsx=, =webui/app/src/components/task-details/QuestionStrip.tsx=
+  :spec: =specs/Design-System/WebUI/feedback.md= FB-15, § 2.2
+  :severity: medium -- a typed answer is lost without explanation
+  :END:
+
+* Observed
+
+  Nothing in the feedback components reads a request's status: =grep -rn -i "withdrawn\|expired"
+  webui/app/src/components/task-details/*.tsx= finds no hit in =FeedbackResponse=, =OpenQuestions= or
+  =QuestionStrip=. =FeedbackResponse= accepts =expiresAt= (webui/app/src/components/task-details/FeedbackResponse.tsx:55@0abed1535a) but never uses it. When the refetched
+  list drops the request, =QuestionStrip= removes the row (=<Show when={props.questions.some(...)}>=,
+  webui/app/src/components/task-details/QuestionStrip.tsx:628-650@0abed1535a) and its form with it.
+
+* Expected
+
+  specs/Design-System/WebUI/feedback.md:169-171@0abed1535a (FB-15): "withdrawn/expired while open (the form says so and offers Close, its input is kept for copy)".
+
+* Evidence
+
+  Reads named above. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  Story =pages-taskdetails-questions--question-withdrawn-while-open= (listed missing in § 9): withdraw the open request; expect a notice in the form, a Close button and the textarea's text kept.
+
+* Related
+
+  Agent-Feedback.md § Status enum.

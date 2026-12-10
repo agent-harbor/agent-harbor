@@ -1,0 +1,84 @@
+#+TITLE: The issue-hunting campaign template measures precision and decides when to stop by rules other than the spec's
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: ah-lib/workflows/issue-hunting/campaign.md (=## 6. When to stop=, =## 7. The report=), ah-lib/workflows/issue-hunting/confirmation-pass.md (the report), ah-lib/guides/Provisional-Issues.md (=Measure precision=)
+  :spec: specs/Fleet-Balance/Issue-Hunting-Campaigns.md § Yield and stopping
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-fb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The campaign prompt templates under =ah-lib/workflows/issue-hunting/= are what a campaign runs
+  today. The spec names them as the prompts of the campaign and its roles. They measure and stop
+  differently from the spec:
+
+  - *Precision.* =campaign.md= § 7 and =confirmation-pass.md= define it as "confirmed over
+    confirmed plus behaviour correct". Findings that are filed and still provisional, that could
+    not run, or that await a decision are left out of the denominator. The guide's "Measure
+    precision" bullet counts the same way: confirmed against rejected.
+  - *Stopping.* =campaign.md= § 6 stops the campaign "when the scope is exhausted, when the
+    budget is spent, when a bound holds and nothing you may do would free a place, or when most
+    of your recent candidates are not being upheld: three of the last five". This is a
+    check-upheld rate over candidates. No rule stops on yield, which is confirmed issues per
+    session-hour, and the report has no yield figure. Its "Cost by step" item (§ 7, item 4)
+    reports sessions, tokens and minutes per step, not session-hours.
+
+  A campaign that confirms one issue every few hours, with most of its candidates upheld, runs to
+  the end of its budget. A report's "precision" cannot be compared with
+  =fleet.balance.hunt.precision-floor=, because the floor is defined over filed findings.
+
+* Expected
+
+  Issue-Hunting-Campaigns.md § Yield and stopping (lines 379-400):
+  - "A campaign's *yield* is its confirmed issues per session-hour, and its *precision* is
+    confirmed findings over filed findings, both over its last =fleet.balance.hunt.yield-window=
+    iterations (default 5)."
+  - A campaign stops when its open items are exhausted, its budget is spent, the deficit it
+    served has cleared, its yield stays below =fleet.balance.hunt.yield-floor= (0.5 confirmed
+    issues per session-hour) for two consecutive windows, or its precision falls below
+    =fleet.balance.hunt.precision-floor= (0.5).
+  - Only a campaign whose confirmation is deferred stops "when fewer than half of the findings it
+    sent to the check were upheld over the same window", which is the rule =campaign.md= applies
+    to every campaign.
+
+  Either the templates follow the spec, or the spec adopts the templates' definitions; which one
+  governs is for the spec's owner to decide. The README says how a campaign is measured "is in"
+  the spec (line 7).
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - =specs/Fleet-Balance/Issue-Hunting-Campaigns.md=: lines 379-381 (yield and precision), 383-392
+    (stop conditions), 395-399 (the deferred campaign's check-upheld rule), 269-272 (the templates
+    are the campaign's prompts).
+  - =ah-lib/workflows/issue-hunting/campaign.md=: lines 189-193 (§ 6 When to stop), lines 207-214
+    (§ 7 Numbers, the precision definition; Cost by step).
+  - =ah-lib/workflows/issue-hunting/confirmation-pass.md=: line 112 (the same precision
+    definition).
+  - =ah-lib/guides/Provisional-Issues.md=: lines 399-401 (Measure precision: confirmed against
+    rejected).
+  - =ah-lib/workflows/issue-hunting/README.md=: lines 6-8 (measurement is the spec's).
+
+* Related
+
+  None found (searched =issues/= for issue-hunting, precision and yield).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A template check. Render =campaign.md= with a scripted ledger of five iterations: two
+  candidates upheld and confirmed, three upheld and filed provisional, 6 session-hours. Check
+  that the stop decision and the reported precision follow the spec. Precision = 2 / 5 = 0.4,
+  below the 0.5 floor, so the campaign stops; yield = 2 / 6 ≈ 0.33 per session-hour. Today the
+  template reports precision 2 / 2 = 1.0 and does not stop, because all five candidates were
+  upheld. Negative control: a ledger where all five are confirmed reports 1.0 under both
+  definitions.

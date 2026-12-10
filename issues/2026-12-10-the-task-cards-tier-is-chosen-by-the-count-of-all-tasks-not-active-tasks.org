@@ -1,0 +1,34 @@
+#+TITLE: The task card's tier is chosen by the count of all listed tasks, not active tasks as DASH-9 says
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/components/task-feed/task/TaskFeedTasksSection.tsx= (=cardSizeForTaskCount=, =size=)
+  :spec: =specs/Design-System/WebUI/dashboard.md= DASH-9, § 2.3 Task card
+  :severity: medium -- one running task beside three finished ones is drawn compact instead of hero
+  :END:
+
+* Observed
+
+  =webui/app/src/components/task-feed/task/TaskFeedTasksSection.tsx:155@0abed1535a=: =const size = createMemo(() => cardSizeForTaskCount(sortedTasks().length));=
+  where =sortedTasks= is every task the route returned, completed and failed included
+  (webui/app/src/components/task-feed/task/TaskFeedTasksSection.tsx:152-154@0abed1535a); =cardSizeForTaskCount= maps 1 -> hero, 2-3 -> expanded, else compact
+  (webui/app/src/components/task-feed/task/TaskFeedTasksSection.tsx:129-133@0abed1535a). The same tier is applied to every card, terminal ones too.
+
+* Expected
+
+  specs/Design-System/WebUI/dashboard.md:114-118@0abed1535a (DASH-9): "Tier by active-task count: 1 → **hero** ..., 2–3 → **expanded** ..., ≥ 4 → **compact**"; DASH-18: completed/merged and failed cards are compact.
+
+* Evidence
+
+  Read of webui/app/src/components/task-feed/task/TaskFeedTasksSection.tsx:129-181@0abed1535a. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  vitest: tasks = [running, completed, completed, failed] -> the running card renders the hero title class (=text-lg font-bold=) and the three terminal ones the compact layout.
+
+* Related
+
+  WebUI-PRD.md § Adaptive Card Sizing.

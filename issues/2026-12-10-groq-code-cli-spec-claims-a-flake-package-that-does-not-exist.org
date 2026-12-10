@@ -1,0 +1,35 @@
+#+TITLE: Groq-Code-CLI.md says groq-code-cli is in Agent Harbor's flake.nix via nix-ai-tools; the flake has no such input or package
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (spec-vs-implementation audit ah-3p-b, code reading)
+  :area: =flake.nix= (inputs); =nix/package-sets/tools.nix=
+  :spec: =specs/3rd-Party-Agents/Groq-Code-CLI.md= § Research Status, § Integration with Agent Harbor
+  :severity: low -- stale packaging claim; a reader looking for =groq= in the dev shell finds nothing
+  :classification: DIFFERS
+  :END:
+
+* Observed
+  =flake.nix= has no =nix-ai-tools= input; the numtide input is =llm-agents.url = "github:numtide/llm-agents.nix"=
+  (flake.nix:148@0abed1535a), used for =grok= and =mcode=. No file outside specs/docs/milestones
+  mentions =groq-code-cli= or =groq-code=, and no =groq= package is added to the dev shell.
+
+* Expected
+  Groq-Code-CLI.md:222@0abed1535a: "Groq Code CLI is available in the nix-ai-tools flake and has been
+  added to Agent Harbor's flake.nix." :226: "**Available in flake.nix**: Yes, via
+  `nix-ai-tools.packages.${system}.groq-code-cli`". :195-196: "# Within Agent Harbor dev shell (after
+  flake update) / groq".
+
+* Evidence
+  Inferred from code reading, not executed.
+  - =rg -n -i 'nix-ai-tools|groq' flake.nix nix/= (only the =llm-agents= input; no groq)
+  - =rg -n -i 'groq-code' --glob '!specs/**' --glob '!docs/**' --glob '!milestones/**' .=
+
+* Reproduction / test idea
+  =nix develop -c command -v groq= fails in the dev shell. Either add the package (=llm-agents= may
+  provide it) or change the two spec sentences to "not packaged".
+
+* Related
+  Same stale nix-ai-tools pattern drafted for Amp.md / Crush.md by area 3p-a; specs/3rd-Party-Agents/VS-Code-Extensions-Note.md (Groq listed as integrated, area 3p-c).

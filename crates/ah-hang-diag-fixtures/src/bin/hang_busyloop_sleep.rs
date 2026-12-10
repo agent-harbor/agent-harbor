@@ -9,8 +9,9 @@
 //!
 //! # Expected Classification
 //!
-//! This fixture should be classified as `BlockedCategory::BusyLoop` with lower
-//! confidence than the pure CPU busy loop, as it shows sleep syscalls.
+//! This fixture should be classified as `BlockedCategory::WaitingForEvent`:
+//! it sleeps between checks and uses no CPU, so it is not a busy loop
+//! (`specs/Agent-Anti-Halting.md` § "What a busy loop is").
 //!
 //! # Indicators
 //!

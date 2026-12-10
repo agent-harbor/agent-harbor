@@ -1,0 +1,44 @@
+#+TITLE: The dashboard cards' progress bar opens nothing where DASH-13 requires the anchored Task Progress Viewer
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/components/task-feed/task/TaskFeedTasksSection.tsx= (=TaskFeedTasksSection=), =webui/shared/src/components/task-feed/session/SessionCardView.tsx= (=CardProgressRow=)
+  :spec: =specs/Design-System/WebUI/dashboard.md= DASH-13, § 2.3 Task card; DASH-62, DASH-73
+  :severity: medium -- a numbered interaction of the card (progress -> milestones) does not exist on the dashboard
+  :END:
+
+* Observed
+
+  =TaskCard= accepts =onProgressClick= (webui/shared/src/components/task-feed/session/TaskCard.tsx:77@0abed1535a) and =CardProgressRow= turns the bar into a
+  button only when =onClick= is given (webui/shared/src/components/task-feed/session/SessionCardView.tsx:316-338@0abed1535a). Neither dashboard caller passes it:
+  =TaskFeedTasksSection.taskCardProps= builds the props without =onProgressClick=
+  (webui/app/src/components/task-feed/task/TaskFeedTasksSection.tsx:156-173@0abed1535a), and =SessionCardView= renders =<CardProgressRow ... state={progress().barState} />=
+  with no =onClick= (webui/shared/src/components/task-feed/session/SessionCardView.tsx:622-628@0abed1535a). =TaskProgressViewer= is mounted only by the left sidebar
+  and the task page (=WorkspaceSidebar.tsx:1146=, =TaskDetailsPageView.tsx:1278=). On the task card the
+  bar's fallback =<span title={props.summary}>= gets no =summary=, so the =completed/total= count is not
+  in a =title= either.
+
+* Expected
+
+  specs/Design-System/WebUI/dashboard.md:135-141@0abed1535a (DASH-13): "Height 6 px compact, 8 px hero, with the `completed/total` count in its
+  `title`. Clicking opens the Task Progress Viewer **anchored below the bar** as the top bar's pie does".
+  DASH-62 (specs/Design-System/WebUI/dashboard.md:382@0abed1535a): "progress bar hit area ≥ 16 px tall even when the bar is 6 px".
+
+* Evidence
+
+  =grep -rn "TaskProgressViewer\|onProgressClick" webui/app/src webui/shared/src= (excluding stories
+  and tests) finds the prop only in =TaskCard.tsx= and the viewer only in =WorkspaceSidebar.tsx= and
+  =TaskDetailsPageView.tsx=. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  A dashboard play (=pages-dashboard--*= with a tasks fixture whose task has iterations): click
+  =card-progress-row= inside a =task-card-*= and expect a =[data-anchored]= TaskProgressViewer whose top
+  edge is ~4 px under the bar; expect the bar's button to carry a =title= containing =N/M=.
+
+* Related
+
+  dashboard.md § 9 "Missing stories" (=task-feed-taskcard--progress-popup-open=); TDP-AREQ19; LSB-35.

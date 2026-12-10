@@ -1,0 +1,69 @@
+#+TITLE: Any active instance lease that names an executor makes it cloud-owned, including an owned machine a switch-os session was pinned to
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-rest-server/src/fleet_balance/gather.rs (=gather_executors=, =Seen::ownership=), crates/ah-rest-server/src/switch_os.rs (=intend_target_lease=)
+  :spec: specs/Fleet-Balance/Balance-Model.md § Executor ownership
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-fb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =gather_executors= reads every active instance lease of the organization
+  (=LeaseStore::list_active=) and, for the executor a lease names, sets
+  =cloud_auto_stop= to the lease's =expires_at=. =Seen::ownership= then reports
+  =cloud= before it looks at the managed issuance. Neither the lease kind nor
+  its orchestrator is checked, and the instance-lease store records every
+  substrate Agent Harbor provisions or links ("cloud VM, devcontainer, pod,
+  Nomad alloc, local VM").
+
+  =switch_os= records a =session_instance= lease naming the target executor for
+  a fresh target, a preferred host and an =--executor=-pinned machine alike
+  ("Provision the target-OS executor (fresh, pinned, or preferred)", then
+  =intend_target_lease= and =mark_running(lease_id, Some(&target.executor_id))=).
+  So an owned machine that a session switched to is reported =ownership:
+  "cloud"= in =?detail=executors= while that lease is active. =cloud= also
+  wins over =managed= when a managed executor carries a lease.
+
+  Today the effect is limited to the executor rows, because no =idle_since= is
+  gathered (FBAL-M9). Once it is, such an owned machine idling past the window
+  would be listed as =rented_compute_idling=.
+
+* Expected
+
+  Balance-Model.md lines 436-446: "=owned=: the operator's own machine. This is
+  the default. ... =cloud=: provisioned through a cloud VM adapter on the
+  operator's own cloud account. The platform sets =managed= and the adapter
+  sets =cloud=. ... Ownership decides what counts as perishable." Lines
+  419-421: idle owned compute is not perishable.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - =specs/Fleet-Balance/Balance-Model.md=: lines 419-421, 434-446
+  - =crates/ah-rest-server/src/fleet_balance/gather.rs=: lines 98-106 (=Seen::ownership=: cloud first), lines 388-414 (every active lease naming the executor)
+  - =crates/ah-local-db/src/instance_leases.rs=: lines 4-9 (what an instance lease records), lines 128-135 (=LeaseKind=)
+  - =crates/ah-rest-server/src/switch_os.rs=: lines 28-33, 745-761 (fresh, pinned or preferred target, then the target lease), lines 985-1003 (=session_instance= lease, =mark_running= with the target executor)
+  - =crates/ah-fleet-balance/src/balance.rs=: lines 571-609 (=rented_compute_idling=: managed and cloud executors only)
+
+* Related
+
+  None found (searched issues/ for instance lease, ownership, cloud, switch-os).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  In =crates/ah-rest-server/tests/fleet_balance_live.rs=: an enrolled executor
+  with no managed issuance and an active =session_instance= lease naming it (as
+  =intend_target_lease= records for a pinned switch-os target): expect
+  =ownership: owned= in =GET /api/v1/fleet/balance?detail=executors=; today
+  =cloud=. Negative control: a lease recorded by the cloud VM session launcher
+  (an =aws-ec2= orchestrator) still gives =cloud=.

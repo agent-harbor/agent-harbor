@@ -1,0 +1,61 @@
+#+TITLE: A share of an imported branch cannot be created, because =POST /api/v1/agentharborfs/share= looks the branch up only among local branches; the import-share authorization path is reached only by tokens that tests inject
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/ah-rest-server/src/agentharborfs_snapshots.rs= (=create_share=, =get_branch=, =authorize_share_blob=; test =deleting_import_revokes_share_tokens_for_imported_branch=)
+  :spec: =specs/AgentHarborFS/Cross-Machine-Branch-Sharing.md= (§Lazy blob fetch, "a share of the import"; §"Share This" Gestures)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - The handler checks access with =require_agentharborfs_branch_access=, which does
+    know imports (=branch_tenant_id= consults =imports_by_branch=,
+    =agentharborfs_snapshots.rs:1902-1913@3ea0520f05=). The service's =create_share=
+    then validates the identifier with =get_branch= (=2364-2367=). =get_branch= reads
+    only =state.branches= (=1890-1900=), where an import never is
+    (=ensure_import_branch_id_available_locked= keeps import ids out of it,
+    =1140-1152=). The result is =404 branch '<id>' not found=.
+  - =authorize_share_blob= has a dedicated branch for a share whose identifier is an
+    import (=2479-2490=: "a share of an import grants only the blobs the import
+    holds").
+  - The only test of an import share builds the token by inserting a
+    =ShareTokenRecord= into the service state directly ("injected share token",
+    =6072-6095=). It does not go through =create_share=.
+
+  Severity: re-sharing what a user imported (e.g. forwarding a colleague's
+  branch) fails with 404. It fails closed, but the tested, documented
+  import-share security path is dead code in production.
+
+* Expected
+
+  =specs/AgentHarborFS/Cross-Machine-Branch-Sharing.md:206@3ea0520f05=: "The same holds
+  for everything an import hands out as its own: the blob route, a share of the
+  import, its AHR export, and the fetch status and prefetch counts". This presumes a
+  share of an import can be created. Lines 340-342 offer the Share gesture on any
+  branch.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  If re-sharing imports is not wanted, the spec sentence and the dead branch in
+  =authorize_share_blob= should go instead.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Import a branch (lazy or AHR), then POST =/api/v1/agentharborfs/share= with
+  ={"identifier": "<import branch id>", "scope": "branch", "ttl": "5m"}=. Today: 404.
+  Expected: a token whose blob reads are limited to the blobs the import holds.
+  Replace the injected token in the existing test with a real =create_share= call.

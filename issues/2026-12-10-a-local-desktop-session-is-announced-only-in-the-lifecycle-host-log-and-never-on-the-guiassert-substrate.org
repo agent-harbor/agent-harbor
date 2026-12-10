@@ -1,0 +1,75 @@
+#+TITLE: A local desktop session is announced only in the lifecycle host's log file on the native substrate, and never on the GuiAssert substrate
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: crates/ah-cli/src/use_cmd/desktop/session.rs (=InternalSessionHostArgs::run=, =spawn_lifecycle_host=, =NewSessionArgs::run=), crates/ah-cli/src/use_cmd/desktop/substrate_session.rs (=session_kind=, =run_new=, =AgentOwnedDesktop::start=)
+  :spec: specs/Computer-Use/Computer-Use.md § Execution Modes, Selecting the execution mode
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  With =AH_DESKTOP_SESSION_BACKEND=local= a desktop session drives the operator's own desktop.
+  The only announcement of that is an =eprintln!= ("warning: desktop session ... attaches to your
+  LOCAL desktop; automation will move the real cursor and type into the focused window", and a
+  macOS variant) in =InternalSessionHostArgs::run=. That function runs in the detached lifecycle
+  host process, which =spawn_lifecycle_host= starts with standard output and standard error
+  redirected to =$TMPDIR/ah-desktop-lifecycle-logs/<id>.log=. The command the operator typed
+  (=ah desktop session new=, or a verb that creates a session on demand) prints only the session
+  id or its JSON, so the warning reaches a log file and not the terminal.
+
+  On the GuiAssert substrate, the Linux default, =session_kind= maps =local= to GuiAssert's
+  reserved =host= session, and neither =run_new= (=ah desktop session new=) nor
+  =AgentOwnedDesktop::start= (=ah agent start --with-desktop=) prints anything about it; the
+  GuiAssert lifecycle host (=substrate_session::run_host=) returns before the native warning.
+  An agent launched with =--with-desktop= while the variable is set is handed the operator's
+  desktop silently.
+
+* Expected
+
+  Computer-Use.md § Selecting the execution mode: "=local= is deliberately opt-in on Linux, and
+  it is announced when a session starts. Automation in this mode moves the operator's real
+  cursor, types into whatever currently holds focus, and reads the real accessibility tree —
+  there is no isolation between the agent and the human at the keyboard."
+
+  An announcement that is "made" only into a log nobody is shown does not announce. Proposed:
+  the process that starts the session (=session new=, an on-demand creation, =agent start
+  --with-desktop=) prints the warning on its own standard error, on both substrates.
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  At agents 3ea0520f, inferred from reading; nothing was run:
+  - =specs/Computer-Use/Computer-Use.md=: lines 408-421.
+  - =crates/ah-cli/src/use_cmd/desktop/session.rs=: lines 1346-1352 (=InternalSessionHostArgs::run=
+    hands GuiAssert sessions to =run_host= first), 1363-1373 and 1393-1399 (the two warnings),
+    2056-2099 (=spawn_lifecycle_host=, stdout/stderr to the log), 2102-2104
+    (=lifecycle_host_log_path=), 1008-1043 (=NewSessionArgs::run= prints the id or JSON only).
+  - =crates/ah-cli/src/use_cmd/desktop/substrate_session.rs=: lines 120-131 (=session_kind=:
+    =Local= → no session started, the =host= session), 133-200 (=run_new=), 672-690
+    (=AgentOwnedDesktop::start=); searched the file for "LOCAL", "local" and =eprintln!= near
+    these paths: no announcement.
+
+* Suggested direction
+
+  Print the warning in the starting process, before it returns the id, for both substrates and
+  for the agent-owned path; keep the log line as well.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. A Linux test beside the session e2e tests: with
+  =AH_DESKTOP_SESSION_BACKEND=local= and a =WAYLAND_DISPLAY= set, run =ah desktop session new=
+  (and, on the GuiAssert substrate, =ah agent start --with-desktop= with a stand-in agent) and
+  capture standard error. Today it contains no "LOCAL" warning on either substrate; on the
+  native substrate the warning is in =$TMPDIR/ah-desktop-lifecycle-logs/<id>.log=. Negative
+  control: with the variable unset the warning must not appear.

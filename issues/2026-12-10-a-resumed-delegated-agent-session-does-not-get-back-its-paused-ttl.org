@@ -1,0 +1,49 @@
+#+TITLE: A resumed delegated-agent session does not get back its paused TTL
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: crates/ah-delegated-agent-session/src/manager.rs
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =resume= (=manager.rs:695@3f2dea326c=) only flips the state and keeps
+  the old =expires_at=; the lifecycle test documents that callers must
+  =touch()=. A session that awaited longer than its TTL is reaped at the
+  next sweep (<= 30 s) after resuming.
+
+  Severity: low (no production caller yet).
+
+* Expected
+
+  =specs/Delegated-Agent-Layer.md= :602-605@3f2dea326c and point 4: "the
+  TTL resumes ticking when the awaited response arrives".
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only. Audit item DAL-12 of
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A test in =crates/ah-delegated-agent-session/tests= with a session TTL
+  of 60 s: move the session to =Awaiting=, let 120 s pass (a controllable
+  clock, or the stored timestamps set back), call =resume= without
+  =touch()=, and run one reaper sweep. Assert that the session survives
+  and that its =expires_at= lies at least the unspent TTL after the
+  resume. It fails today: the session is reaped. Control: a session that
+  stays =Active= past its TTL is reaped.

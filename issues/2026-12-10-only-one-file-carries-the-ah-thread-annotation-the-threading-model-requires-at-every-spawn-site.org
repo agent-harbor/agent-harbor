@@ -1,0 +1,81 @@
+#+TITLE: Only one file carries the ah-thread annotation the threading model requires at every spawn site
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: specs/Internal/Threading-Model.md, crates/ (every thread/task spawn site)
+  :spec: specs/Internal/Threading-Model.md (intro, § Rules 1-2, § Enforcement)
+  :kind: gap
+  :severity: low
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The =ah-thread:= token occurs in exactly one Rust file in =crates/=:
+  =crates/ah-core/src/workspace_terms_enumerator.rs=, the spec's own worked example (two blocks,
+  in =spawn_refresh=, and one doc-comment mention). Counting the spawn primitives in non-test
+  sources (=rg= over =crates/= excluding =tests/=, =benches/=, =examples/=; in-file
+  =#[cfg(test)]= modules are still counted, so these are upper bounds):
+
+  | primitive                                 | occurrences |
+  |-------------------------------------------+-------------|
+  | =std::thread::spawn(=                     |         261 |
+  | =thread::Builder=                         |         109 |
+  | =tokio::spawn(= (in 403 files)            |        1211 |
+  | =task::spawn_blocking(=                   |         477 |
+  | =Handle::current().spawn= / =handle.spawn(= |        29 |
+
+  None of them, apart from the two in =workspace_terms_enumerator.rs=, carries the block.
+  No lint, pre-commit hook or CI step greps for unannotated sites, and no =.config/nextest.toml=
+  override carries the =# ah-thread os_at_exit:= comment that strategy 4 requires (the file has
+  no =leak-timeout= override at all), although no code site declares =os_at_exit= either.
+
+* Expected
+
+  specs/Internal/Threading-Model.md, introduction: "Every callsite of =std::thread::spawn=,
+  =tokio::spawn=, =Handle::spawn=, =task::spawn_blocking=, or any other thread/task-spawning
+  primitive MUST carry an =ah-thread:= annotation block." § Rules 1: "Every spawn site is
+  annotated." § Rules 2: when termination is not "let the OS terminate at app exit", the owner
+  MUST hold a handle and act on it in =Drop= or =shutdown=. § Enforcement: "Reviewers MUST reject
+  diffs that introduce a spawn site without an =ah-thread:= block", and "A future lint can grep for
+  unannotated callsites".
+
+  The spec reads as describing the codebase as it is ("makes the entire threading model
+  grep-able"); the tree is nowhere near it, and the spec does not say the convention applies only
+  to new code.
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  At agents 3ea0520f:
+  - =specs/Internal/Threading-Model.md=: lines 5-9 (MUST), 43-51 (Rules 1-2), 223-228 (Enforcement).
+  - =crates/ah-core/src/workspace_terms_enumerator.rs=: lines 293 and 314 (the only two blocks).
+  - =rg -c 'ah-thread:' crates -g '*.rs'= → 3 matches in 1 file.
+  - =git show 3ea0520f:.config/nextest.toml | grep -n 'leak-timeout\|ah-thread'= → no output.
+  - =specs/Internal/Threading-Model.md= was last changed before 2026-10-01; the enumerator's
+    annotation landed in =b7a7bcfb8b= (2026-05-26).
+
+* Suggested direction
+
+  Either scope the rule in the spec (new or changed spawn sites only, with a dated baseline) and
+  add the promised lint with an allowlist of the existing sites, or keep the global MUST and plan
+  the annotation sweep as a milestone. The first is cheap and makes the MUST checkable; the second
+  is what the spec currently promises.
+
+* Related
+
+  - =specs/TUI-Threading.md= (a component threading spec that Rule 5 expects to list its spawn
+    sites by purpose/lifetime/termination).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A lint-style test (e.g. under =crates/ah-lint= or a =scripts/= check run by =just lint=) that
+  walks =crates/**/src/**/*.rs=, finds the spawn primitives above, and requires an =ah-thread:=
+  block within the preceding comment lines. Run at 3ea0520f it fails with ~2000 unannotated sites.
+  Negative control: =crates/ah-core/src/workspace_terms_enumerator.rs= alone passes.

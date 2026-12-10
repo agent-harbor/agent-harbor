@@ -1,0 +1,56 @@
+#+TITLE: ah cloud has no archive or teleport subcommand, though CLD-AREQ3 lists both
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading in a spec-vs-implementation audit; not measured)
+  :area: crates/ah-cli/src/cloud/commands.rs (CloudCommands)
+  :spec: specs/3rd-Party-Agents/Claude-Code-Web.md § Requirements: `ah cloud` (CLD-AREQ), CLD-AREQ3
+  :severity: medium -- two documented commands are missing; an operator who follows CLD-AREQ3 gets a clap usage error
+  :END:
+
+* Observed
+
+  =CloudCommands= (=crates/ah-cli/src/cloud/commands.rs:57-134@0abed1535a=)
+  has =List=, =Status=, =Log=, =Send=, =Land=, =Watch=, =Approve=,
+  =Preflight=, =Launch= and =Aws=. There is no =Archive= and no =Teleport=.
+
+  Archiving exists only as a library call behind a gate:
+  =CloudClient::archive_session= (=crates/ah-claude-cloud/src/client.rs:524@0abed1535a=)
+  and =archive_after_land= behind =ARCHIVE_ENDPOINT_VERIFIED = false=
+  (=crates/ah-claude-cloud/src/archive.rs=). Nothing opens a session in a tmux
+  pane: =teleport= appears in the code only as the =Resume with: claude
+  --teleport <id>= line the launcher parses
+  (=crates/ah-claude-cloud/src/launcher.rs:602=).
+
+* Expected
+
+  =specs/3rd-Party-Agents/Claude-Code-Web.md:73@0abed1535a= (CLD-AREQ3):
+  "=ah cloud launch | list | status | log | send | approve | archive |
+  teleport | land=, all =--json=-capable … =teleport= opens the session in a
+  tmux pane for an operator and is never needed for reading."
+
+  No design section of the spec describes =archive= or =teleport= as
+  commands, and no milestone of
+  =milestones/2026-11-19-Cloud-Sessions.milestones.org= lists either. CLD-M2's
+  open live check covers only the archive endpoint
+  (=ARCHIVE_ENDPOINT_VERIFIED=), not a command. CLD-AREQ11 (line 81) asks that
+  a done session be archived "in the Claude Code web UI".
+
+* Evidence
+
+  Code reading; =grep -rn -i teleport crates/ah-cli/src/cloud= finds nothing.
+  Test idea: =ah cloud archive <id> --json= and =ah cloud teleport <id>=
+  against the fixture server in =crates/ah-cli/tests/cloud_cli.rs=. Today
+  clap exits 2 with "unrecognized subcommand". A correct =archive= posts ={}=
+  to =…/archive= (or refuses while the endpoint is unverified, naming that),
+  and a correct =teleport= starts =claude --teleport <id>= in a tmux pane with
+  the account's =CLAUDE_CONFIG_DIR=.
+
+* Related
+
+  - Either the spec drops the two commands from CLD-AREQ3, or a milestone
+    plans them; the spec's own § What still needs the web UI item 2 says
+    archiving is "still to be called live".
+  - CLD-M13 plans archive and cancel through the ACP adapter.

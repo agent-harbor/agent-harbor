@@ -1,0 +1,36 @@
+#+TITLE: The Arena vote buttons are four equal 32 px secondaries, and while streaming they are disabled without "Waiting for both answers"
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/pages/arena/ArenaPageView.tsx= (=ArenaPageView=, =VOTE_OPTIONS=)
+  :spec: =specs/Design-System/WebUI/arena-leaderboard.md= ARENA-7, ARENA-80, ARENA-82, § 2.1
+  :severity: low -- hierarchy, size and disabled reason of the vote row differ
+  :END:
+
+* Observed
+
+  =VOTE_OPTIONS= are all rendered as =btn btn-secondary px-4= (webui/app/src/pages/arena/ArenaPageView.tsx:61-67,
+  254-268@0abed1535a; comment: "The four votes share one secondary style"). =.btn= is =height: 2rem= (32 px,
+  app.css:2491-2497). During =streaming= they are =disabled= with no title or helper text.
+
+* Expected
+
+  arena-leaderboard.md:95-99@0abed1535a (ARENA-7): "(disabled with "Waiting for both answers" while streaming). "A is
+  better" and "B is better" are the two primary choices, visually equal ...; Tie and Both bad secondary (SET-20). ...
+  36 px tall." ARENA-80 (line 232): "vote buttons 36 px". WUI-HF-10, which the code comment cites, only requires
+  hover/selected/disabled to be distinct; it does not forbid primary A/B.
+
+* Evidence
+
+  Read of ArenaPageView.tsx and app.css =.btn=. Inferred from code reading.
+
+* Reproduction / test idea
+
+  Story =pages-arena--battle-in-progress=: vote buttons are disabled with a reason "Waiting for both answers"; =--battle-complete=: A/B carry =btn-primary=, Tie/Both bad =btn-secondary=, all 36 px.
+
+* Related
+
+  baseline-review.md states-arena-leaderboard item 13.

@@ -1,0 +1,38 @@
+#+TITLE: The "halts prevented" and "changes recorded" chips are about 22 px high with a --border-subtle edge, unlike the 24 px usage chip with its ≥ 3:1 edge
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/shared/src/components/task-details/TaskHealthChips.tsx= (=chipClass=)
+  :spec: =specs/Design-System/WebUI/instruction-card.md= CARD-11, CARD-43, § 2.3 The centred indicator group
+  :severity: low -- the indicator group shows two chip looks side by side
+  :END:
+
+* Observed
+
+  =chipClass= is =rounded-full border border-bdr-subtle bg-surface-hover px-2 py-0.5 text-xs=
+  (webui/shared/src/components/task-details/TaskHealthChips.tsx:140-141@0abed1535a): 2 + 16 + 2 px plus a 1 px border each side, about 22 px, with the
+  subtle border token (=--border-subtle: #0c1220= in the default dark theme,
+  app.css:281). The usage chip next to it is =h-6 ... border border-bdr-interactive=
+  (webui/shared/src/components/task-details/StatusRowChips.tsx:961@0abed1535a).
+
+* Expected
+
+  specs/Design-System/WebUI/instruction-card.md:167-171@0abed1535a (CARD-11): "The chips share the WebUI's chip look: one radius, one
+  height (24–28 px), one subtle border ≥ 3:1 where the chip is the only cue that it is
+  clickable". specs/Design-System/WebUI/instruction-card.md:420-422 (CARD-43): "one height family (28 px controls, 24–28 px chips)".
+
+* Evidence
+
+  Code reading; text-xs line height is Tailwind's 16 px (no fontSize override in the app).
+
+* Reproduction / test idea
+
+  Story =pages-taskdetails--indicators-all= (missing, brief §9): assert every chip in
+  =instructions-usage-group= has the same height in 24–28 px.
+
+* Related
+
+  baseline-review.md:1828 (group layout at 1920).

@@ -1,0 +1,63 @@
+#+TITLE: Review-bench's current-state page says review slots get accounts from select_assignments, but since 2026-11-26 they get hints, only under balanced with two accounts
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-cli/src/review/invocation.rs (slot account planning); crates/ah-cli/src/agent/credential_selection.rs (=select_credentials_for_slots=); crates/ah-cli/src/review/dispatch.rs (=--account-hint=)
+  :spec: specs/Review-Bench/Current-State.md (first bullet, and the "Verified against" stamp); specs/Review-Bench/Contestants.md § Several contestants in one run
+  :kind: stale
+  :severity: low
+  :source: audit-ah-rb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Since de2aff8122 (2026-11-26, "bound the review fan-out and the triage
+  account"), invocation.rs plans review slots through
+  =select_credentials_for_slots=, which calls
+  =select_assignments_admitted_with_repo_policy=. =select_assignments= now
+  appears in invocation.rs only in a comment. Slots get planned accounts only
+  when the effective strategy is =balanced= (alias =auto=) and at least two
+  accounts are permitted; otherwise every slot gets =None= and the launcher
+  picks. =codebase= reviews promote =Default= to =Balanced=, and =changes=
+  keeps the configured strategy. The planned account is passed as an
+  =--account-hint= and re-checked when each reviewer binds.
+
+* Expected
+
+  Current-State.md:16-20 says accounts "are already assigned per reviewer slot …
+  the dispatcher fills the slots by calling =select_assignments= for the run's
+  one agent". Contestants.md:49-51 plans contestant slots on "the existing
+  =select_assignments= path, called once per contestant agent". The page's stamp
+  (:7-9) says it was verified on 2026-10-23 and that "none of the cited code …
+  changed". It was edited three more times after that without re-verification.
+  The page should name the current path and its conditions, and its stamp should
+  be refreshed. Contestants.md should say that per-contestant account planning
+  happens only under =balanced=.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - crates/ah-cli/src/review/invocation.rs:343-350 (non-balanced strategies get no planned accounts), :485-500 (=permitted < 2=; =select_credentials_for_slots=), :416-432 (=effective_review_account_strategy=), :538-540 (the comment).
+  - crates/ah-cli/src/agent/credential_selection.rs:788-801.
+  - crates/ah-cli/src/review/dispatch.rs:471-483 (the hint).
+  - At ad5099753 (the stamp's last re-check) invocation.rs:454, :463 still called =select_assignments[_with_repo_policy]=.
+  - specs/Review-Bench/Current-State.md:7-9, :16-20; specs/Review-Bench/Contestants.md:49-51.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =git show ad5099753:crates/ah-cli/src/review/invocation.rs | rg select_assignments=
+  shows calls. The same command at 3ea0520f05 shows only a comment. Run
+  =ah review changes --reviewers a,b= with the =default= strategy and two
+  accounts: no reviewer gets an =--account-hint=. Negative control: with
+  =--accounts-strategy balanced=, each reviewer gets one.

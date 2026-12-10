@@ -1,0 +1,78 @@
+#+TITLE: AppContainer mode cannot be selected, because --sandbox-mode is an alias of the filesystem --mode flag
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-cli/src/sandbox_selection.rs (=SandboxOverrideArgs::mode=); crates/ah-sandbox-windows/src/launcher.rs (=launch_process_appcontainer=)
+  :spec: specs/Sandboxing/Local-Sandboxing-on-Windows.md § Implementation Status, § 1.1, § "Mode selection", § 4.1, § 4.2, § 13; specs/CLI/sandbox.md § Sandbox Profile Selection and Shared Flags
+  :kind: contradiction
+  :severity: medium
+  :source: audit-ah-sandboxing, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The Windows spec makes =--sandbox-mode <interpose|appcontainer>= the
+  selector of the isolation axis (default =interpose=), separate from
+  =--mode <dynamic|static>=, and lets configuration files set its default.
+  =specs/CLI/sandbox.md= gives the same spelling to the other axis:
+  "=--mode <dynamic|static>= sandbox.mode (=--sandbox-mode= is accepted as an
+  alias)", and =specs/CLI/server.md= and =REST-Service/API.md= use
+  =--sandbox-mode static=. The CLI follows =sandbox.md=:
+  =#[arg(long = "mode", value_enum, alias = "sandbox-mode")]=. So
+  =ah sandbox --sandbox-mode appcontainer= is a clap error (invalid value for
+  =--mode=), and =--sandbox-mode static= silently means =--mode static=.
+
+  Nothing else selects AppContainer mode either: no configuration key names
+  the isolation axis, and nothing in =ah-cli= calls
+  =SandboxSession::launch_process_appcontainer= or the restricted-token
+  launch beside it; both run only in =ah-sandbox-windows-e2e-tests=. Every
+  Windows sandbox is interpose mode under the user's unmodified token, so
+  § 4.2's "The workload must not have =SeDebugPrivilege=,
+  =SeLoadDriverPrivilege=, or similar" fails whenever =ah= itself runs
+  elevated. The Implementation Status still reads "Dual-mode architecture
+  (interpose Detours hooks & AppContainer): =✓=".
+
+* Expected
+
+  One flag per axis, as § 1.1's table says ("Read this before reading any
+  other use of the word 'interpose'"): =--sandbox-mode
+  <interpose|appcontainer>= (default =interpose=) and =--mode
+  <dynamic|static>=, with "Configuration files can set the default per user,
+  project, or organization". Either the CLI spec gives up the alias and the
+  Windows spec's flag is built (with a configuration key), or the Windows
+  spec takes another spelling and its status says AppContainer mode is not
+  reachable yet.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - crates/ah-cli/src/sandbox_selection.rs:157 (the alias).
+  - crates/ah-sandbox-windows/src/launcher.rs:500-560 (restricted token +
+    low integrity), 634 (=launch_process_appcontainer=); =rg= finds no caller
+    outside the crate and its e2e tests.
+  - crates/ah-config-types/src/sandbox.rs: no isolation-mode key
+    (=AH_SANDBOX_MODE= is =sandbox.mode=, dynamic/static).
+  - specs/Sandboxing/Local-Sandboxing-on-Windows.md:8, 47, 344-346, 465,
+    1806-1807; specs/CLI/sandbox.md:94; specs/CLI/server.md:2561;
+    specs/REST-Service/API.md:1262.
+
+* Related
+
+  - issues/2026-11-27-the-windows-sandbox-does-not-restrict-credential-manager-reach.org
+    (records that no launch path uses the AppContainer or restricted token).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  On Windows x64: =ah sandbox --sandbox-mode appcontainer -- whoami /groups=.
+  Check: it runs in an AppContainer (the output lists the session's
+  AppContainer SID and =Mandatory Label\Low Mandatory Level=). Today, by the
+  code, clap rejects the value. Negative control: =ah sandbox --sandbox-mode
+  static -- cmd /c exit 0= is accepted today and resolves =mode= to =static=
+  (=--print-sandbox-spec= shows it).

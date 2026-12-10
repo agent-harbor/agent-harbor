@@ -1,0 +1,40 @@
+#+TITLE: home.md and left-sidebar.md give different copy for the tree's "Show all" button and its empty lines, and the code follows neither
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =specs/Design-System/WebUI/home.md= (HOME-24, HOME-28); =specs/Design-System/WebUI/left-sidebar.md= (LSB-23, LSB-25); =webui/app/src/components/sidebar/WorkspaceSidebar.tsx= (=WorkspaceSidebar=)
+  :spec: =specs/Design-System/WebUI/home.md= HOME-24, HOME-28 § 2.5; =left-sidebar.md= LSB-23, LSB-25
+  :severity: low -- copy; reviewers of the two groups judge the same strings against different texts
+  :END:
+
+* Observed
+
+  WorkspaceSidebar.tsx@0abed1535a:
+  - line 1095: =`Show all ${vm.tree().initiatives.length} active branches`=;
+  - line 1046: ='No conversations yet. Start one with New above.'=;
+  - line 1075: ='No active branches yet. They appear here once the Manager starts work.'=;
+  - line 1139: ='No session matches the search.' : 'No finished sessions.'=.
+
+* Expected
+
+  - Show all: home.md:201-203@0abed1535a, HOME-28: "12 active branches then "Show all (286)"" (also the captures
+    table, home.md:319) vs left-sidebar.md:248-251@0abed1535a, LSB-23: "**Show all N active branches**".
+  - Empty: home.md:179-180@0abed1535a, HOME-24: "("No conversations yet — start one above")" vs
+    left-sidebar.md:259-260@0abed1535a, LSB-25: ""No conversations yet.", "No active branches.", "No finished
+    sessions." / "No session matches the search."".
+  Proposed: settle on the code's strings (they say how a group fills, as HOME-24 asks) and quote them in both briefs.
+
+* Evidence
+
+  Read of both briefs and the strings above. Inferred from code reading.
+
+* Reproduction / test idea
+
+  Spec edit; =workspace-sidebar.test.tsx= then pins the agreed strings.
+
+* Related
+
+  The alignment and size of the same elements: the Show-all draft (LSB-23/LSB-25).

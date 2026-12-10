@@ -1,0 +1,87 @@
+#+TITLE: OutsideWorkspacePolicy::Deny is never read, so a "strict sandbox" core still serves every host path outside the workspace read-only
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/agentharborfs-core/src/vfs.rs= (=classify_path=), =crates/agentharborfs-core/src/config.rs= (=PathPolicyConfig=)
+  :spec: =specs/AgentHarborFS/AgentHarborFS-Core.md= (§ Path Categories and Access Policies, Configuration)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =PathPolicyConfig= has =default_outside_policy: OutsideWorkspacePolicy=
+  with =ReadOnly= (default) and =Deny= ("Deny all access (strict
+  sandbox)") (=crates/agentharborfs-core/src/config.rs:906-946@3ea0520f05=).
+  The classifier never reads it. =FsCore::classify_path= checks the
+  blacklist, the workspace roots (or =lower_root=), the overlay paths and
+  the carve-outs, then returns read-only passthrough unconditionally
+  (=crates/agentharborfs-core/src/vfs.rs:3882-3883@3ea0520f05=:
+  "Default to read-only passthrough based on policy" /
+  =PathCategory::ReadOnlyPassthrough=). Outside =config.rs=, the field
+  appears only in literals that set =ReadOnly= (=agentharborfs-daemon/src/daemon.rs:8782=
+  and core tests). No code path reads it, so =Deny= never produces a denial.
+
+  Every consumer of the category then passes the path through:
+  =getattr=/=stat= go to the host (=vfs.rs:5687-5688=, =:15359-15361=),
+  directory listings go to the host (=:13483ff.=), and interposed read-only
+  opens return a host descriptor (=:10532-10548=).
+
+  Severity: a documented confinement setting is accepted and silently has no
+  effect: a core configured to deny everything outside the workspace still
+  passes those paths through to the host. Nothing in use sets =Deny= today
+  (every production literal sets =ReadOnly=), so it is low.
+
+* Expected
+
+  =specs/AgentHarborFS/AgentHarborFS-Core.md:167-176@3ea0520f05=:
+
+  #+begin_example
+      /// Default policy for paths outside workspace: ReadOnly or Deny
+      pub default_outside_policy: OutsideWorkspacePolicy,
+  ...
+  pub enum OutsideWorkspacePolicy {
+      /// Read-only passthrough to host filesystem (default)
+      ReadOnly,
+      /// Deny all access (strict sandbox)
+      Deny,
+  }
+  #+end_example
+
+  Classification step 4 (=AgentHarborFS-Core.md:134=, "Default to
+  *read-only passthrough*") holds only for the default. With =Deny=, a path
+  in no other class must be refused like a blacklisted one (=EACCES=, no
+  descriptor).
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  - Either implement it (the final arm of =classify_path= returns a denial
+    when =policy.default_outside_policy == Deny=) or remove the variant
+    from the code and the spec. Shipping a strict-sandbox switch that does
+    nothing is the worst of both.
+  - =ah-cli/tests/sandbox_path_classes.rs:596-626=
+    (=drive_wide_default_deny_blocks_writes_outside_workspace=) mentions
+    "the effective =default_outside_policy=" but tests only that writes are
+    refused, which =ReadOnly= also does.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Unit test in =agentharborfs-core=: an interpose core with
+  =overlay.path_policy = PathPolicyConfig { workspace_roots: vec![ws], default_outside_policy: OutsideWorkspacePolicy::Deny, ..Default::default() }=.
+  =classify_path_for_branch(BranchId::DEFAULT, "/etc/hostname")= should
+  return =Blacklisted= (or a new =Denied= category), and
+  =fd_open(pid, "/etc/hostname", O_RDONLY, 0)= should fail. Today the
+  first returns =ReadOnlyPassthrough= and the second returns a host
+  descriptor.
