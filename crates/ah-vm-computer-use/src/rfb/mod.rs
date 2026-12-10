@@ -506,6 +506,11 @@ fn read_rect_header<R: Read>(r: &mut R) -> Result<RectHeader> {
 /// stream spans every ZRLE rectangle the server sends on the connection, so a
 /// connection needs one decoder that sees all of its updates, in order. A new
 /// connection needs a new decoder.
+///
+/// An error from [`read_framebuffer_update`](Self::read_framebuffer_update)
+/// is not recoverable: the RFB stream (and, for ZRLE, the zlib stream) has
+/// stopped at an unknown point, so every later update on the connection would
+/// be misread. Drop the connection and reconnect.
 #[derive(Debug)]
 pub struct FramebufferDecoder {
     zrle: zrle::ZrleDecoder,
@@ -547,6 +552,7 @@ impl FramebufferDecoder {
         let num_rects = read_u16(r)?;
         for _ in 0..num_rects {
             let header = read_rect_header(r)?;
+            check_rect_inside(&header, fb)?;
             match Encoding::from_wire(header.encoding) {
                 Some(Encoding::Raw) => decode_raw_rect(r, pf, &header, fb)?,
                 Some(Encoding::Zrle) => self.zrle.decode_rect(r, pf, &header, fb)?,
@@ -555,6 +561,25 @@ impl FramebufferDecoder {
         }
         Ok(num_rects)
     }
+}
+
+/// Reject a rectangle that does not lie inside the framebuffer.
+///
+/// RFC 6143 §7.6.1 places every rectangle of an update inside the framebuffer
+/// (the client advertises no `DesktopSize` pseudo-encoding, so the size never
+/// changes). Checking the header up front keeps a hostile server from making
+/// the client decode work it can never display: a few KiB of solid ZRLE tiles
+/// can describe a 65535x65535 rectangle.
+fn check_rect_inside(header: &RectHeader, fb: &Framebuffer) -> Result<()> {
+    let right = u32::from(header.x) + u32::from(header.width);
+    let bottom = u32::from(header.y) + u32::from(header.height);
+    if right > u32::from(fb.width) || bottom > u32::from(fb.height) {
+        return Err(RfbError::Malformed(format!(
+            "rectangle {}x{} at ({}, {}) lies outside the {}x{} framebuffer",
+            header.width, header.height, header.x, header.y, fb.width, fb.height
+        )));
+    }
+    Ok(())
 }
 
 /// The bytes per pixel of `pf`, or an error for a pixel size the decoders do
@@ -846,6 +871,29 @@ mod tests {
         let mut c = Cursor::new(wire);
         FramebufferDecoder::new().read_framebuffer_update(&mut c, &pf, &mut fb).unwrap();
         assert_eq!(fb.rgba, vec![255, 0, 0, 255]);
+    }
+
+    /// A Raw rectangle reaching past the framebuffer is a protocol error too,
+    /// not silently clipped (or wrapped to the left edge).
+    #[test]
+    fn raw_rect_outside_the_framebuffer_is_rejected() {
+        let pf = PixelFormat::rgba_32();
+        let mut wire = vec![0u8, 0];
+        wire.extend_from_slice(&1u16.to_be_bytes());
+        for v in [u16::MAX, 0, 2, 1] {
+            wire.extend_from_slice(&v.to_be_bytes()); // x wraps past 65535
+        }
+        wire.extend_from_slice(&0i32.to_be_bytes()); // Raw
+        wire.extend_from_slice(&[0u8; 8]);
+        let mut fb = Framebuffer::new(2, 1);
+        match FramebufferDecoder::new().read_framebuffer_update(
+            &mut Cursor::new(wire),
+            &pf,
+            &mut fb,
+        ) {
+            Err(RfbError::Malformed(m)) => assert!(m.contains("outside"), "{m}"),
+            other => panic!("expected Malformed, got {other:?}"),
+        }
     }
 
     #[test]

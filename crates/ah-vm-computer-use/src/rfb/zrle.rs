@@ -684,6 +684,62 @@ mod tests {
         assert_eq!(fb.rgba, rgba(&[W, G]));
     }
 
+    /// Bytes after the end of a finished zlib stream (final block and Adler-32
+    /// trailer) still belong to the rectangle and must be skipped, so the Raw
+    /// rectangle after it is read from the right offset. There are more of
+    /// them than the decoder reads per chunk, so some are still unread on the
+    /// wire when the stream ends.
+    #[test]
+    fn zrle_skips_compressed_bytes_after_the_zlib_stream_end() {
+        // Adler-32 (RFC 1950 §8.2), written out here so the trailer does not
+        // come from the code under test.
+        fn adler32(data: &[u8]) -> u32 {
+            let (mut a, mut b) = (1u32, 0u32);
+            for &d in data {
+                a = (a + u32::from(d)) % 65521;
+                b = (b + a) % 65521;
+            }
+            (b << 16) | a
+        }
+        let tile = cat(&[&[1], &RED]);
+        let mut zlib = wire::ZLIB_HEADER.to_vec();
+        zlib.push(0x01); // BFINAL = 1, BTYPE = 00 (stored)
+        zlib.extend_from_slice(&(tile.len() as u16).to_le_bytes());
+        zlib.extend_from_slice(&(!(tile.len() as u16)).to_le_bytes());
+        zlib.extend_from_slice(&tile);
+        zlib.extend_from_slice(&adler32(&tile).to_be_bytes());
+        // Past the stream end; the inflater takes no more input after it.
+        zlib.extend(std::iter::repeat_n(0xa5u8, 3 * super::INFLATE_CHUNK));
+        let mut msg = wire::update(&[(0, 0, 1, 1, zlib)]);
+        msg[3] = 2; // two rectangles
+        for v in [1u16, 0, 1, 1] {
+            msg.extend_from_slice(&v.to_be_bytes()); // x, y, w, h
+        }
+        msg.extend_from_slice(&0i32.to_be_bytes()); // Raw
+        msg.extend_from_slice(&[0xff, 0x00, 0x00, 0x00]); // blue (B,G,R,X)
+        let mut fb = Framebuffer::new(2, 1);
+        FramebufferDecoder::new()
+            .read_framebuffer_update(&mut Cursor::new(msg), &PixelFormat::rgba_32(), &mut fb)
+            .unwrap();
+        assert_eq!(fb.rgba, rgba(&[R, B]));
+    }
+
+    /// A rectangle must lie inside the framebuffer (RFC 6143 §7.6.1). Without
+    /// this check a few KiB of solid ZRLE tiles describing a 65535x65535
+    /// rectangle would keep the client painting for minutes.
+    #[test]
+    fn zrle_rect_outside_the_framebuffer_is_rejected_before_decoding() {
+        // 65535x65535 of solid tiles would be 1024 * 1024 tiles; the check must
+        // fire on the header, before any tile is read (no tile data is sent).
+        let msg = wire::update(&[(0, 0, u16::MAX, u16::MAX, wire::stored(true, &[]))]);
+        expect_malformed(decode(&PixelFormat::rgba_32(), 1, 1, msg), "outside");
+        // One pixel past the right edge, and a position that would wrap.
+        let msg = one_rect(1, 0, 2, 1, &cat(&[&[1], &RED]));
+        expect_malformed(decode(&PixelFormat::rgba_32(), 2, 1, msg), "outside");
+        let msg = one_rect(u16::MAX, 0, 2, 1, &cat(&[&[1], &RED]));
+        expect_malformed(decode(&PixelFormat::rgba_32(), 2, 1, msg), "outside");
+    }
+
     /// Big-endian 32 bpp with the colour in the low three bytes: the CPIXEL is
     /// the last three wire bytes, R, G, B.
     #[test]
