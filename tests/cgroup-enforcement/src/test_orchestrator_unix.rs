@@ -564,16 +564,17 @@ fn ah_command(binaries: &Binaries) -> Command {
     command
 }
 
-fn common_ah_arguments() -> [&'static str; 13] {
+/// The `ah sandbox` arguments every cgroup run shares. Nesting stays at the
+/// `local` defaults: `--allow-containers no` and `--allow-vms no` had no
+/// effect on a Linux `local` sandbox and are refused there
+/// (`sandbox_field_not_enforced`, Sandbox-Spec § Backend admission), and
+/// these runs measure cgroup limits, not nesting.
+fn common_ah_arguments() -> [&'static str; 9] {
     [
         "sandbox",
         "--fs-snapshots",
         "disable",
         "--allow-network",
-        "no",
-        "--allow-containers",
-        "no",
-        "--allow-vms",
         "no",
         "--allow-kvm",
         "no",
