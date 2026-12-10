@@ -46,6 +46,7 @@ pub mod llm_traffic;
 pub mod non_interactive;
 pub mod overload_resume;
 pub mod passthrough_recorder;
+pub mod private_fs;
 pub mod propagation_self_test;
 pub mod pty;
 #[cfg(unix)]

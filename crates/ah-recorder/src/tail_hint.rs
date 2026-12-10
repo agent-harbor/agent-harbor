@@ -99,9 +99,10 @@ impl TailHint {
 
     /// Replace the hint at `path`. Best effort: the hint is an optimization,
     /// so a failure (a full disk, a removed directory) is logged at DEBUG and
-    /// otherwise ignored. Never creates the parent directory.
+    /// otherwise ignored. Never creates the parent directory. The hint is
+    /// owner-only like its recording (`crate::private_fs`).
     pub(crate) fn write(&self, path: &Path) {
-        if let Err(error) = std::fs::write(path, self.encode()) {
+        if let Err(error) = crate::private_fs::write_owner_only(path, &self.encode()) {
             tracing::debug!(path = %path.display(), %error, "AHR tail hint not written");
         }
     }

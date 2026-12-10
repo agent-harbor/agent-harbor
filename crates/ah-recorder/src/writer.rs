@@ -7,10 +7,11 @@
 // when size or time thresholds are exceeded.
 
 use crate::format::{AhrBlockHeader, BLOCK_HEADER_SIZE, Record};
+use crate::private_fs::{create_owner_only, create_private_dir_all, open_owner_only};
 use crate::tail_hint::{TailHint, file_identity, tail_hint_path};
 use anyhow::{Context, Result};
 use brotli::enc::BrotliEncoderParams;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -153,21 +154,14 @@ impl AhrWriter {
     /// Used by the M9 daemon-side aggregator to resume aggregation
     /// across daemon restarts without truncating the partial
     /// `events.ahr` left by the previous daemon process.
+    ///
+    /// The recording is owner-only (`crate::private_fs`): a new file is created
+    /// `0600` in directories created `0700`, and an existing file is narrowed
+    /// to its owner's bits, never widened.
     pub fn open_append<P: AsRef<Path>>(path: P, config: WriterConfig) -> Result<Self> {
-        if let Some(parent) = path.as_ref().parent() {
-            if !parent.as_os_str().is_empty() && !parent.exists() {
-                std::fs::create_dir_all(parent).with_context(|| {
-                    format!("Failed to create parent directory: {}", parent.display())
-                })?;
-            }
-        }
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(path.as_ref())
-            .context("Failed to open .ahr file for append")?;
+        create_parent_dirs(path.as_ref())?;
+        let (mut file, _created) =
+            open_owner_only(path.as_ref(), true).context("Failed to open .ahr file for append")?;
         let hint_path = tail_hint_path(path.as_ref());
         let hint = config.tail_hint.then(|| TailHint::read(&hint_path)).flatten();
         let RecoveredTail {
@@ -229,20 +223,17 @@ impl AhrWriter {
 
     /// Create a new writer with the given file path and config.
     ///
-    /// Creates parent directories if they don't exist.
+    /// Creates parent directories if they don't exist. The recording is
+    /// owner-only (`crate::private_fs`): a new file is created `0600` in
+    /// directories created `0700`; a file that already exists is narrowed to
+    /// its owner's bits and then truncated.
     pub fn create<P: AsRef<Path>>(path: P, config: WriterConfig) -> Result<Self> {
-        // Create parent directories if they don't exist.
-        // This is necessary for recording to work in clean environments (e.g., tests)
-        // where the recordings directory structure hasn't been created yet.
-        if let Some(parent) = path.as_ref().parent() {
-            if !parent.as_os_str().is_empty() && !parent.exists() {
-                std::fs::create_dir_all(parent).with_context(|| {
-                    format!("Failed to create parent directory: {}", parent.display())
-                })?;
-            }
-        }
+        // Parent directories are created when missing, so recording works in
+        // clean environments (e.g., tests) where the recordings directory
+        // structure hasn't been created yet.
+        create_parent_dirs(path.as_ref())?;
 
-        let file = File::create(path.as_ref()).context("Failed to create .ahr file")?;
+        let file = create_owner_only(path.as_ref()).context("Failed to create .ahr file")?;
 
         debug!(
             path = ?path.as_ref(),
@@ -581,6 +572,19 @@ impl AhrWriter {
     }
 }
 
+/// Create the missing parent directories of `path` owner-only
+/// ([`create_private_dir_all`]). Directories that exist are left as they are.
+fn create_parent_dirs(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            create_private_dir_all(parent).with_context(|| {
+                format!("Failed to create parent directory: {}", parent.display())
+            })?;
+        }
+    }
+    Ok(())
+}
+
 /// Bytes a block header occupies on disk. `AhrBlockHeader::header_len`
 /// records the aligned C structure size (`BLOCK_HEADER_SIZE`, 48), while the
 /// field-by-field wire encoding is 44 bytes; see `recover_append_tail`.
@@ -868,6 +872,7 @@ mod tests {
     use super::*;
     use crate::format::{RecData, RecResize};
     use crate::reader::AhrReader;
+    use std::fs::OpenOptions;
     use tempfile::NamedTempFile;
 
     fn unique_test_log(test_name: &str) -> Result<(std::fs::File, std::path::PathBuf)> {
@@ -1787,5 +1792,106 @@ mod tests {
             }
         );
         Ok(())
+    }
+
+    /// A recording holds a plaintext transcript (nothing seals it at rest yet:
+    /// `specs/Encrypted-Chat-History-Database.md` § "Known Defects", item 6),
+    /// so the writer makes it owner-only whatever the umask. Under the most
+    /// permissive umask (`0o000`), a new recording and its tail hint are
+    /// `0600` and the directories created for them `0700`, through both
+    /// `create` and `open_append`; an existing file is narrowed before it is
+    /// written, and never widened; an existing directory keeps its mode.
+    #[cfg(unix)]
+    #[test]
+    fn recordings_are_owner_only_even_with_permissive_umask() {
+        crate::permissive_umask_test::run_under_permissive_umask(
+            "writer::tests::recordings_are_owner_only_even_with_permissive_umask",
+            recordings_are_owner_only_under_the_current_umask,
+        );
+    }
+
+    #[cfg(unix)]
+    fn recordings_are_owner_only_under_the_current_umask() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        fn mode(path: &Path) -> u32 {
+            std::fs::symlink_metadata(path)
+                .unwrap_or_else(|error| panic!("metadata of {}: {error}", path.display()))
+                .permissions()
+                .mode()
+                & 0o7777
+        }
+        fn set_mode(path: &Path, mode: u32) {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+                .unwrap_or_else(|error| panic!("chmod {}: {error}", path.display()));
+        }
+        /// One block, then a clean close, which also writes the tail hint.
+        fn record_one_block(mut writer: AhrWriter) {
+            writer
+                .append_record(Record::Data(RecData::new(1, 0, b"owner-only".to_vec())))
+                .expect("append a record");
+            writer.finalize().expect("finalize the recording");
+        }
+        let config = || WriterConfig::default().with_tail_hint(true);
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        // Every mode that is not what it must be, so a failure names them all.
+        let mut wrong = Vec::new();
+        let mut check_mode = |what: &str, path: &Path, want: u32| {
+            let got = mode(path);
+            if got != want {
+                wrong.push(format!("{what} {}: {got:o}, want {want:o}", path.display()));
+            }
+        };
+
+        // New recordings, in directories that do not exist yet: `create`
+        // (`ah agent record`) and `open_append` (the daemon's `events.ahr`).
+        let created = dir.path().join("created/session/recording.ahr");
+        record_one_block(AhrWriter::create(&created, config()).expect("create"));
+        let appended = dir.path().join("appended/session/events.ahr");
+        record_one_block(AhrWriter::open_append(&appended, config()).expect("open_append"));
+        for (how, file) in [("create", &created), ("open_append", &appended)] {
+            check_mode(&format!("new recording ({how})"), file, 0o600);
+            check_mode(
+                &format!("new tail hint ({how})"),
+                &tail_hint_path(file),
+                0o600,
+            );
+            let session_dir = file.parent().expect("session dir");
+            check_mode(&format!("new directory ({how})"), session_dir, 0o700);
+            let top_dir = session_dir.parent().expect("top dir");
+            check_mode(&format!("new parent directory ({how})"), top_dir, 0o700);
+        }
+
+        // An existing recording that was readable by others is narrowed when
+        // it is reopened, and so is a file `create` truncates.
+        set_mode(&appended, 0o644);
+        record_one_block(AhrWriter::open_append(&appended, config()).expect("reopen"));
+        check_mode("reopened recording", &appended, 0o600);
+        let existing = dir.path().join("existing.ahr");
+        std::fs::write(&existing, b"old contents").expect("write an existing file");
+        set_mode(&existing, 0o666);
+        record_one_block(AhrWriter::create(&existing, config()).expect("create over it"));
+        check_mode("file truncated by create", &existing, 0o600);
+
+        // Narrowing only clears bits: an owner-only file keeps a narrower mode.
+        let narrower = dir.path().join("narrower.ahr");
+        std::fs::write(&narrower, b"").expect("write a narrower file");
+        set_mode(&narrower, 0o200);
+        record_one_block(AhrWriter::create(&narrower, config()).expect("create over 0200"));
+        check_mode("owner-only existing file", &narrower, 0o200);
+
+        // A directory that already exists is not the writer's to change.
+        let shared = dir.path().join("shared");
+        std::fs::create_dir(&shared).expect("create a shared dir");
+        set_mode(&shared, 0o755);
+        record_one_block(AhrWriter::create(shared.join("r.ahr"), config()).expect("create"));
+        check_mode("existing directory", &shared, 0o755);
+
+        assert!(
+            wrong.is_empty(),
+            "recordings are not owner-only under umask 000:\n{}",
+            wrong.join("\n")
+        );
     }
 }
