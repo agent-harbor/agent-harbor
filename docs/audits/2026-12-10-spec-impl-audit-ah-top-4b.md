@@ -8,11 +8,18 @@ de-duplicated against `issues/`, the spec's open items, and audit-mgr's claim le
 Classifications: IMPLEMENTED, DIFFERS, MISSING, UNSPECIFIED, CONTRADICTS.
 Only DIFFERS / MISSING / CONTRADICTS (and UNSPECIFIED that matters) are listed below.
 
+## Totals
+
+9 of 9 specs audited. Requirements: 272 implemented / 31 differ / 46 missing (most marked planned by their
+own spec) / 7 unspecified / 13 contradict. 28 provisional issues filed, 4 of them security findings (reported to
+audit-mgr). Rechecked at `origin/agents` = `3f2dea326c` before the last batch: no audited spec or code path
+had changed.
+
 ## Sections
 
 | Spec | Lines | Status | impl / differs / missing / unspec / contradicts | Issues filed |
 |---|---|---|---|---|
-| specs/Glossary.md | 1197 | pending | | |
+| specs/Glossary.md | 1197 | done | 30 / 9 / 2 / 1 / 4 | see findings |
 | specs/Graph-Workflows.md | 1623 | done | 44 / 4 / 4 / 1 / 1 | see findings |
 | specs/Halt-Discovery.md | 730 | done | 37 / 3 / 3 / 0 / 1 | see findings |
 | specs/Halt-Mechanisms.md | 231 | done | 49 / 0 / 0 / 0 / 0 | none |

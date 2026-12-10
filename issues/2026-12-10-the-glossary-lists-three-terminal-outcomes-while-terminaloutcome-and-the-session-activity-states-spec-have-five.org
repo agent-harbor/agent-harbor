@@ -1,0 +1,64 @@
+#+TITLE: The glossary lists three terminal outcomes while TerminalOutcome and the session-activity-states spec have five
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 180492580f (spec-vs-implementation audit, code reading; not run)
+  :area: crates/ah-notification-routing/src/agent_session_producers.rs (=TerminalOutcome=, =TerminalOutcome::from_status=)
+  :spec: specs/Glossary.md § Execution & Events → Terminal Outcome; specs/Session-Activity-States.md § How an execution ends, decision 3
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-top-4b, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =TerminalOutcome= has five variants: =Succeeded=, =Failed=, =Cancelled=,
+  =Stopped= and =Interrupted=, and =TerminalOutcome::as_str= spells them
+  =succeeded=, =failed=, =cancelled=, =stopped=, =interrupted=.
+  =TerminalOutcome::from_status= maps the statuses =stopped= and =interrupted=
+  to =Some(Stopped)= and =Some(Interrupted)=, with a comment citing decision 3
+  ("Dormant ends keep their own word ... NI-OD5 had folded both into
+  =cancelled=").
+
+  The Glossary defines the Terminal Outcome as "How a unit of work ended —
+  succeeded, failed, or cancelled." Its notes name only =finished= and
+  =reclaimed= as terminal statuses without an outcome, so a reader concludes
+  that =stopped= and =interrupted= map to one of the three listed words
+  (=cancelled=, as NI-OD5 once did).
+
+* Expected
+
+  Session-Activity-States.md § How an execution ends, decision 3: "The
+  outcome word in the summary is =stopped= or =interrupted= for those two
+  statuses (=succeeded=, =failed= and =cancelled= keep their meaning)". The
+  code follows the spec; the Glossary definition is the stale side and lists
+  five outcomes, with =stopped= and =interrupted= marked as the dormant ones
+  that can be resumed.
+
+* Evidence
+
+  At agents 180492580f:
+  - specs/Glossary.md line 41 (the three-word definition), lines 44-47 (only
+    =finished= and =reclaimed= carry no outcome).
+  - specs/Session-Activity-States.md lines 551-556 (decision 3).
+  - specs/Agent-Session-Supervision.md line 276 (the outcome set is a strict
+    subset of the terminal set; consistent with five outcomes).
+  - crates/ah-notification-routing/src/agent_session_producers.rs lines
+    199-216 (=enum TerminalOutcome=, five variants), lines 220-229
+    (=as_str=), lines 292-306 (=from_status=).
+
+* Related
+
+  - issues/2026-10-28-the-three-session-state-views-disagree-for-a-stopped-session.org
+    (earlier divergence in the outcome vocabulary; since fixed in code by the
+    =Stopped= variant).
+
+* Confirmation
+
+  Documentation check: the Glossary's Terminal Outcome definition lists every
+  string =TerminalOutcome::as_str= can return. A unit test asserting
+  =TerminalOutcome::from_status("stopped") == Some(TerminalOutcome::Stopped)=
+  already holds on this tip, which is the negative control showing the code,
+  not the spec, is current.
