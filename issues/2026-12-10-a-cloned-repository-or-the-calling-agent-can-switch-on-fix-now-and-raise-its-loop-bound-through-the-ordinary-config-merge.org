@@ -4,12 +4,13 @@
   :PROPERTIES:
   :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents @ 85225edc19 (spec deep review, reading only; not run)
+  :observed_in: agent-harbor @ 85225edc19
   :area: specs/Agentic-Issue-Tracking.md
   :spec: specs/Agentic-Issue-Tracking.md § "Keys and their layers", § "Fix-now", § "The Loop Bound"; specs/Configuration.md § "Configuration Layers and Precedence"
   :kind: design
   :severity: medium
   :source: review-ah-p6, spec deep review of planned specs, 2026-12-10
+  :class: security
   :END:
 
 * Observed
@@ -96,7 +97,7 @@
   - crates/ah-domain-types/src/agent.rs:2106, :2114 (=AgentChoice= carries
     =count= and =acp_stdio_launch_command=).
 
-  An independent Opus reader re-read every citation at 85225edc19 and upheld
+  An independent reader re-read every citation at 85225edc19 and upheld
   the finding with these corrections:
   - The kind is design, not a contradiction with Configuration.md, because no
     rule there names these keys.
@@ -115,7 +116,8 @@
   Not yet confirmed. Fix-now is not implemented, so the demonstration is a
   config-resolution test that runs once the =[issues]= section is in the
   schema. Repository: agent-harbor; it belongs beside the config-core layer
-  tests.
+  tests. As a security test it stays as a patch in a private tracker until
+  the fix ships (Provisional-Issues.md § "Where the failing test lives").
 
   - Claim 1, a repository layer overrides the user. Set user scope
     =issues.fix-now = false= and repo scope =issues.fix-now = true=, then

@@ -1,19 +1,24 @@
 # Spec deep review: review-ah-p6 (planned specs), 2026-12-10
 
-Session `nixos-ci-bare-003:review-ah-p6@audit-mgr`. Reviewed at `origin/agents` =
+<!-- cspell:ignore unfiled uninvestigated -->
+
+Session `review-ah-p6@audit-mgr`. Reviewed at `origin/agents` =
 `85225edc199bd793ca6ec6db4e1463d5612666dd` (cited `@85225edc19`). The ReproOS
 protocol was read in reprobuild-pm at `latest` =
 `56b9e70eba159f23d7759e84dc2a228448e80680`.
 
 Rechecked at `origin/agents` = `e7c67102079b` before filing. None of the
 reviewed specs, cited documents or plans had changed, and no overlapping
-issue had landed.
+issue had landed. Code citations are at `85225edc19`:
+`crates/ah-cli/src/rest_branch_cmd.rs`, cited in deferred item 11, moved by
+18 lines at `e7c67102`.
 
-Method: `~/dotfiles/docs/spec-review-improvement-loop.md` steps 3-4, light
-mode. Nothing was built or run.
-- **Review:** two Opus reviewer sub-agents read the specs in full, with the
+Method: [Provisional-Issues.md](../../ah-lib/guides/Provisional-Issues.md)
+§ "Check it before you file it", light mode. Nothing was built or run.
+
+- **Review:** two reviewer sub-agents read the specs in full, with the
   specs they depend on and the code for feasibility.
-- **Check:** two fresh Opus readers re-read each candidate's citations at the
+- **Check:** two fresh readers re-read each candidate's citations at the
   tip. They were given the claim and its citations, not the reasoning.
 - **Filing:** only upheld findings were filed, as `provisional` issues, capped
   at 6. The rest are in "Deferred".
@@ -22,35 +27,38 @@ mode. Nothing was built or run.
 
 ## Specs reviewed
 
-| Spec | Status line | Findings filed | Deferred |
-|---|---|---|---|
-| specs/Agentic-Issue-Tracking.md | Draft, Needs-Implementation | 4 | 6 |
-| specs/Remote-Test-Execution.md | proposed | 2 | 3 |
-| specs/SC15-NixOS-Incus-E2E.md | design (partly implemented under tests/sc15-incus/) | 0 | 2 |
-| specs/E2E-Orchestration-SDK-Testing-Design.md | Draft | 0 | 1 (stale) |
-| specs/Using-Agent-Harbor-for-CI-Purposes.md | Draft | 0 | 1 |
-| specs/ReproOS-Integration.md | Draft | 0 | 0 (consistent with the protocol at 56b9e70e) |
-| specs/Fleet-Balance/Backlog-Remedies.md | Proposed | 0 | 2 (1 more rejected) |
-| specs/Fleet-Balance/Inference-Remedies.md | Proposed | 0 | 2 |
-| specs/Live-Upgrades-M3-Snapshot-Attach-Design.md | Proposal | 0 | 1 |
-| specs/Implementation-Order.md | Draft | 0 | 1 |
+| Spec                                             | Status line                                         | Findings filed | Deferred                                     |
+| ------------------------------------------------ | --------------------------------------------------- | -------------- | -------------------------------------------- |
+| specs/Agentic-Issue-Tracking.md                  | Draft, Needs-Implementation                         | 4              | 6                                            |
+| specs/Remote-Test-Execution.md                   | proposed                                            | 2              | 3                                            |
+| specs/SC15-NixOS-Incus-E2E.md                    | design (partly implemented under tests/sc15-incus/) | 0              | 2                                            |
+| specs/E2E-Orchestration-SDK-Testing-Design.md    | Draft                                               | 0              | 1 (stale)                                    |
+| specs/Using-Agent-Harbor-for-CI-Purposes.md      | Draft                                               | 0              | 1                                            |
+| specs/ReproOS-Integration.md                     | Draft                                               | 0              | 0 (consistent with the protocol at 56b9e70e) |
+| specs/Fleet-Balance/Backlog-Remedies.md          | Proposed                                            | 0              | 2 (1 more rejected)                          |
+| specs/Fleet-Balance/Inference-Remedies.md        | Proposed                                            | 0              | 2                                            |
+| specs/Live-Upgrades-M3-Snapshot-Attach-Design.md | Proposal                                            | 0              | 1                                            |
+| specs/Implementation-Order.md                    | Draft                                               | 0              | 1                                            |
 
 ## Filed (provisional)
 
-| # | Severity | Kind | Issue |
-|---|---|---|---|
-| 1 | medium | design | [A cloned repository or the calling agent can switch on fix-now and raise its loop bound](../../issues/2026-12-10-a-cloned-repository-or-the-calling-agent-can-switch-on-fix-now-and-raise-its-loop-bound-through-the-ordinary-config-merge.org) |
-| 2 | medium | gap | [ah agent issue new must push every filing to a hard-coded latest branch, which a default sandboxed session cannot do](../../issues/2026-12-10-ah-agent-issue-new-must-push-every-filing-to-a-hard-coded-latest-branch-which-a-default-sandboxed-session-cannot-do.org) |
-| 3 | medium | contradiction | [Remote Test Execution launches executor jobs from a session commit that the sandbox-job API can never resolve](../../issues/2026-12-10-remote-test-execution-launches-executor-jobs-from-a-session-commit-that-the-sandbox-job-api-can-never-resolve.org) |
-| 4 | medium | contradiction | [Remote Test Execution names platforms by an arch feature no executor advertises](../../issues/2026-12-10-remote-test-execution-names-platforms-by-an-arch-feature-no-executor-advertises.org) |
-| 5 | medium | contradiction | [Fix-now launches on an uninvestigated filed record, though the spec refuses it for a provisional one](../../issues/2026-12-10-fix-now-launches-on-an-uninvestigated-filed-record-though-the-spec-refuses-it-for-a-provisional-one.org) |
-| 6 | medium | design | [Fix-now bounds depth only, so its fan-out grows exponentially](../../issues/2026-12-10-fix-now-bounds-depth-only-so-its-fan-out-grows-exponentially-with-the-number-of-filings-per-session.org) |
+| #   | Severity | Kind          | Issue                                                                                                                                                                                                                                                                   |
+| --- | -------- | ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | medium   | design        | [A cloned repository or the calling agent can switch on fix-now and raise its loop bound](../../issues/2026-12-10-a-cloned-repository-or-the-calling-agent-can-switch-on-fix-now-and-raise-its-loop-bound-through-the-ordinary-config-merge.org)                        |
+| 2   | medium   | gap           | [ah agent issue new must push every filing to a hard-coded latest branch, which a default sandboxed session cannot do](../../issues/2026-12-10-ah-agent-issue-new-must-push-every-filing-to-a-hard-coded-latest-branch-which-a-default-sandboxed-session-cannot-do.org) |
+| 3   | medium   | contradiction | [Remote Test Execution launches executor jobs from a session commit that the sandbox-job API can never resolve](../../issues/2026-12-10-remote-test-execution-launches-executor-jobs-from-a-session-commit-that-the-sandbox-job-api-can-never-resolve.org)              |
+| 4   | medium   | contradiction | [Remote Test Execution names platforms by an arch feature no executor advertises](../../issues/2026-12-10-remote-test-execution-names-platforms-by-an-arch-feature-no-executor-advertises.org)                                                                          |
+| 5   | medium   | contradiction | [Fix-now launches on an uninvestigated filed record, though the spec refuses it for a provisional one](../../issues/2026-12-10-fix-now-launches-on-an-uninvestigated-filed-record-though-the-spec-refuses-it-for-a-provisional-one.org)                                 |
+| 6   | medium   | design        | [Fix-now bounds depth only, so its fan-out grows exponentially](../../issues/2026-12-10-fix-now-bounds-depth-only-so-its-fan-out-grows-exponentially-with-the-number-of-filings-per-session.org)                                                                        |
 
-Each check corrected its record. The corrections are listed under each
-issue's `* Evidence`:
+The checks corrected five of the six records; #5 was upheld unchanged.
+Corrections are listed under each issue's `* Evidence`:
+
 - #1 changed from contradiction to design;
-- #1 to #4 had their severity lowered from high to medium;
-- #2, #4 and #6 had citations and wording narrowed.
+- #2, #3, #4 and #6 had citations added or corrected and wording narrowed.
+
+Severity for #1 to #4 was set to medium at the check (high in the first
+draft).
 
 ## Deferred (ranked)
 
@@ -115,7 +123,7 @@ issue's `* Evidence`:
     offer a larger plan past a "hard" limit (Remedies.md:369-370).
 11. **low.** Agentic-Issue-Tracking.md:738, :751-754 reads the working-copy
     mode via `ah branch show "$AH_BRANCH_ID"`, but launcher branches are not
-    recorded (crates/ah-cli/src/rest_branch_cmd.rs:1632-1636). The resolved
+    recorded (`crates/ah-cli/src/rest_branch_cmd.rs:1632-1636`). The resolved
     mode is on the session row (specs/CLI/README.md:199).
 12. **low.** Agentic-Issue-Tracking.md § "Proxy Interception of `TodoWrite`"
     (:991-994, :1040-1046) uses an LLM fork and a corpus search to rewrite.

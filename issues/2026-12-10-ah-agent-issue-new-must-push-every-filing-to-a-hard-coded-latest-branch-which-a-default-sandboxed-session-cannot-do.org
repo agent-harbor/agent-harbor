@@ -4,7 +4,7 @@
   :PROPERTIES:
   :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents @ 85225edc19 (spec deep review, reading only; not run)
+  :observed_in: agent-harbor @ 85225edc19
   :area: specs/Agentic-Issue-Tracking.md, ah-lib/guides/Configuring-Issue-Filing.md
   :spec: specs/Agentic-Issue-Tracking.md § "Repository Policy", § "The four states", § "Keys and their layers"
   :kind: gap
@@ -91,7 +91,7 @@
   - AGENTS.md:165, :244-245 (=agents= is the landing branch; a direct push is
     refused in queue mode).
 
-  An independent Opus reader re-read the citations at 85225edc19 and upheld
+  An independent reader re-read the citations at 85225edc19 and upheld
   the finding. It corrected the citations (the push failure is at :97-99 of
   the 2026-10-29 issue, not :24). It changed "unclassified" to "ambiguously
   classified". It noted that the sandbox default also covers =ah task= with
@@ -111,11 +111,24 @@
   =ah agent issue new --title t --area crates/x= inside the default sandbox
   profile.
 
-  - Claim 1: the push fails. Assert that the command does not report the
-    filing as complete and that the remote has no new commit.
+  - Claim 1: the filing is published from the default sandbox. Assert that
+    the remote has the new commit and that the command reports the filing
+    complete. Today the push is expected to fail with
+    =CONNECT tunnel failed, response 502=.
   - Claim 2: the outcome is defined. Assert that the exit code and message
     match one documented state. Today the spec names none.
   - Claim 3: the branch. With =repo = "."= and a mainline named =agents=,
     assert that the record lands on =agents=, not on a new =latest= branch.
+    This claim waits on the decision below.
   - Negative control: the same command run outside the sandbox completes and
     the remote has the commit.
+
+* Decision needed
+
+  When the tracker repository is the code repository (=repo = "."=), which
+  branch does a filing push to: the spec's =latest=
+  (Agentic-Issue-Tracking.md:328-329), the mainline (Recording-Issues.md:33),
+  or a per-tracker branch key defaulting to the mainline? Both lines are at
+  85225edc19. The spec outranks the guide, so as written =latest= governs,
+  though nothing reads that branch in this repository. Claim 3's test waits
+  on this answer; Claims 1-2 do not.

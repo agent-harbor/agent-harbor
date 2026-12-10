@@ -4,7 +4,7 @@
   :PROPERTIES:
   :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents @ 85225edc19 (spec deep review, reading only; not run)
+  :observed_in: agent-harbor @ 85225edc19
   :area: specs/Agentic-Issue-Tracking.md
   :spec: specs/Agentic-Issue-Tracking.md § "The Loop Bound", § "The filing process", § "Fix-now"
   :kind: design
@@ -68,7 +68,7 @@
   - =rg -n -i "fix-now" specs/ milestones/= found no breadth, count or
     per-tree budget.
 
-  An independent Opus reader re-read every citation at 85225edc19 and upheld
+  An independent reader re-read every citation at 85225edc19 and upheld
   the finding. It corrected the plan citation (:1347-1355, not :1335-1345). It
   narrowed "nothing bounds" to "nothing bounds the number; the oracle bounds
   concurrency and quota".
@@ -86,8 +86,8 @@
   session, files 3 issues with =--fix-now=, and an oracle that always
   answers yes. Lower =max-fix-depth= to 3 to keep it small.
 
-  - Claim: launches are bounded by depth, not by count. Assert that the total
-    number of fix-now launches recorded is 3 + 9 + 27 = 39 (exact), which no
-    count bound limits.
+  - Claim: fix-now launches are bounded by count. Assert that the total
+    number of recorded launches is at most the proposed per-tree bound.
+    Today the expected total is 3 + 9 + 27 = 39.
   - Negative control: with 1 filing per session the total is 3, equal to the
     depth.

@@ -4,7 +4,7 @@
   :PROPERTIES:
   :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents @ 85225edc19 (spec deep review, reading only; not run)
+  :observed_in: agent-harbor @ 85225edc19
   :area: specs/Agentic-Issue-Tracking.md
   :spec: specs/Agentic-Issue-Tracking.md § "ah agent issue new", § "The filing process", § "Fix-now"; ah-lib/specs/Issue-Files.md § "Transitions"
   :kind: contradiction
@@ -69,7 +69,7 @@
     ("with the investigation under way"), :1245-1247 (eligibility),
     :1456-1457 (fails if eligibility is a status check).
 
-  An independent Opus reader re-read every citation at 85225edc19 and upheld
+  An independent reader re-read every citation at 85225edc19 and upheld
   the finding without corrections. It noted that only =open= issues count as
   ready work elsewhere (specs/Fleet-Balance/Issue-Hunting-Campaigns.md:211-212,
   specs/Fleet-Balance/Balance-Model.md:228-232).
