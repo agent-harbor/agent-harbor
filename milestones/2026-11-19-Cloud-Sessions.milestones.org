@@ -261,21 +261,28 @@
    :complexity: medium
    :END:
 
-   Serves CLD-AREQ5, CLD-AREQ6 and CLD-AREQ14 (the `<label>-cloud` full-login label). Executor: =m3:cld-live-login@cloud-mgr=, workspace =~/ah/cld-live-login=. Live steps run on m1-mini by =cloud-accounts@cloud-mgr=.
+   Serves CLD-AREQ5, CLD-AREQ6 and CLD-AREQ14 (the `<label>-cloud` full-login label). Executor: =nixos-ci-bare-003:cld-live-login@cloud-mgr=, workspace =~/ah/fixes/cld-live-login= (moved from m3 on 2026-12-10; m3 builds the macOS binary). Live steps run on m1-mini by =cloud-accounts@cloud-mgr=.
+
+   Notes (2026-12-10): the code is on =cld-live-login=; design in Claude-Code-Web.md § "Design: live full login, canary and held logins (CLD-M6)". Live facts recorded by =cloud-accounts= changed it: an imported claude.ai session always lands on =/login?reauth=1= (the mint reports =reauth-required=, which the CLD-M8 re-login answers with a forced email sign-in), and Authorize needs an hCaptcha attestation, so the consent click is a person's (=--consent-by person=, the default). The canary row now also accepts a push seen in the session's events and deletes a leftover first.
 
 *** Deliverables
+    - [ ] The consent page is handed to a person in the visible window, who clicks Authorize; the mint never clicks it on claude.ai (hCaptcha attestation, not worked around).
     - [ ] The mint follows the live =claude.com/cai/oauth/authorize= → =claude.ai/oauth/authorize= hop (307): both origins the Claude Code bundle names are consent origins; a =claude.ai/login?reauth=1…= page is never consent.
     - [ ] A setup-token target account is refused before the browser opens, naming the parallel =<label>-cloud= label.
     - [ ] The canary: the session pushes =claude/canary-<account>=, the launch host deletes it (CLD-AREQ5); the preflight table's =canary= row matches.
     - [ ] =AccountLogins= materializes the held login under the held lock before each preflight, launch and watch pass (CLD-M3's open deliverable).
+    - [ ] Launches run in the account's ah-cloud environment (remote.defaultEnvironmentId), on an onboarded config dir (onboarding_required otherwise), and report the container limit as capacity_refused (launch and send).
     - [ ] A macOS aarch64 binary handed to m1-mini (=~/ah/cloud-ops/bin/ah=); one account minted, materialized, listed and preflighted live.
 
 *** Verification
+    - test_name: full_login_consent_is_handed_to_a_person
+      description: with --consent-by person the driver recognises the consent page and does not click it; the person's approval (played through the simulated provider) completes the mint; --headless is refused with it
+      status: pending
     - test_name: consent_follows_the_claude_com_redirect_to_claude_ai
       description: the mock authorize endpoint answers 307 to a second origin; the consent page is reached and approved there
       status: pending
     - test_name: claude_ai_login_page_after_redirect_is_not_signed_in
-      description: the claude.ai reauth login page after the hop classifies as not signed in (or reauth required), never as consent
+      description: the claude.ai reauth login page after the hop classifies as reauth-required, never as consent
       status: pending
     - test_name: setup_token_target_refused_before_the_browser
       description: no browser process starts for a setup-token target account, and the error names the <label>-cloud remedy
@@ -285,6 +292,18 @@
       status: pending
     - test_name: account_logins_materialize_the_held_login
       description: preflight, launch and watch read a login materialized from the vault under the held lock, refreshed when it expires soon
+      status: pending
+    - test_name: full_login_sign_in_is_handed_to_a_person
+      description: with --consent-by person the mint hands claude.ai's reauth page to the person in the same window, waits for the window to return to consent, then hands over the consent; it clicks neither
+      status: pending
+    - test_name: launch_runs_in_the_configured_environment
+      description: cloud.launch.environment = "ah-cloud" is resolved through the account's environment list and seeded as remote.defaultEnvironmentId before claude --cloud runs; an unknown name refuses (environment_unavailable) before any run
+      status: pending
+    - test_name: a_fresh_config_dir_is_onboarded_and_a_first_run_screen_is_named
+      description: the launcher seeds hasCompletedOnboarding and a theme; a first-run screen ends the run as onboarding_required at once, never a launch timeout
+      status: pending
+    - test_name: launch_past_the_container_limit_is_capacity_refused
+      description: a failed provision with org_container_limit (the captured event) makes the launch refuse as capacity_refused and records the session failed
       status: pending
     - test_name: live_full_login_lists_sessions
       description: on m1-mini, a full login minted for one account lists its cloud sessions with HTTP 200 and passes ah cloud preflight against agent-harbor/ah-cloud-canary (live)
