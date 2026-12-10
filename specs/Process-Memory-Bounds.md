@@ -9,7 +9,8 @@
 > not implemented yet.
 > Design: § [Bounded structures](#bounded-structures) ✓ terminal parser OSC
 > limit, ✓ the screen model's focus-reporting scan, ✓ the terminal link
-> scanner's line, ☐ per-command sets; § [The memory guard](#the-memory-guard) ✓
+> scanner's line and re-scans, ☐ the size of its emissions, ☐ per-command
+> sets; § [The memory guard](#the-memory-guard) ✓
 > implemented for the agent wrappers, `ah agent record` and the daemon;
 > § [The allocator's arenas](#the-allocators-arenas) ✓ implemented.
 
@@ -51,8 +52,8 @@ fails when the bound is removed (§ [Bounded structures](#bounded-structures)).
 _Partial:_ the terminal parser's OSC buffer and the daemon's reading of a
 session's recording for upload, the structures that grew in the incidents, are
 bounded, as are the screen model's focus-reporting scan and the terminal link
-scanner's line; the per-command sets
-of § [Other structures](#other-structures) are not yet.
+scanner's line and re-scans; the size of the link scanner's emissions and the
+per-command sets of § [Other structures](#other-structures) are not yet.
 
 ### PMB-AREQ2: No wrapper or daemon takes a host down `[status:implemented]`
 
@@ -228,8 +229,11 @@ of `\r` cost work quadratic in the output (a 1 MiB line and 10 000 `\r`, ten
 billion characters scanned) and one stored event per `\r`.
 
 **Bound and policy.** The scanner keeps at most 4096 characters of a line
-(`MAX_LINE_CHARS`, 16 KiB). A line that outgrows them is dropped: none of it is
-kept, scanned or emitted until its newline, and the byte offsets and line
+(`MAX_LINE_CHARS`, 16 KiB), escape-sequence bytes included: it does not strip
+them, so a heavily styled line, or a full-screen frame drawn with cursor
+movements and no newline, reaches the cap with fewer visible columns. A line
+that outgrows it is dropped: none of it is kept, scanned or emitted until its
+newline, and the byte offsets and line
 indices keep counting through it, so the lines after it are anchored where
 they are. A line is scanned only when it changed since its last scan: at its
 newline, and at a `\r` once at least as many characters were written since its
@@ -240,6 +244,13 @@ such a scan: a bare `\r`, or a redraw that leaves the line as it was, emits
 nothing. A redraw that rewrites only part of a line is emitted at the next `\r`
 that completes a full redraw's worth of output, or at its newline. The daemon
 gets this with a rebuild: its executor calls the same `push`.
+
+**Not yet bounded: the size of an emission.** The above bounds the number of
+scans and emissions, not what one emission holds. A path token resolves to a
+target for every indexed file with its basename, and nothing yet caps the
+targets of a span, the spans of a line or the bytes of an emission, so an
+emission's size grows with the workspace index; `chars_scanned` counts the
+characters handed to the resolver, not the resolver's work per token.
 
 ### The daemon's upload of a session's recording
 
@@ -603,8 +614,8 @@ there, so the daemon's limit never covers an agent's processes:
 - `crates/ah-recorder/src/screen_snapshot.rs` (`FocusReporting`,
   `MAX_PARAMS`): the screen model's focus-reporting scan.
 - `crates/ah-recorder/src/link_resolver.rs` (`TerminalLinkScanner`,
-  `MAX_LINE_CHARS`): the terminal link scanner's line, its re-scans and its
-  emissions.
+  `MAX_LINE_CHARS`): the terminal link scanner's line, its re-scans and the
+  number of its emissions.
 - `crates/ah-server/src/recording_tail.rs`, over
   `ah_recorder::AhrReader::block_at` and `read_block_records`: the
   incremental reading of a recording for upload.

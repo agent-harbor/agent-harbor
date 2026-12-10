@@ -512,9 +512,11 @@ pub struct LineSpans {
 }
 
 /// The most characters of one line a [`TerminalLinkScanner`] keeps: 4096,
-/// 16 KiB as `char`s, far wider than any terminal a session is drawn in. A line
-/// that outgrows it is dropped: the scanner keeps and scans none of it, and
-/// emits nothing for it, until its newline (specs/Process-Memory-Bounds.md,
+/// 16 KiB as `char`s. Escape-sequence bytes count toward it, as the scanner does
+/// not strip them, so a heavily styled line, or a full-screen frame drawn with
+/// cursor movements and no newline, reaches it with fewer visible columns. A
+/// line that outgrows it is dropped: the scanner keeps and scans none of it,
+/// and emits nothing for it, until its newline (specs/Process-Memory-Bounds.md,
 /// PMB-AREQ1, "The terminal link scanner's line").
 const MAX_LINE_CHARS: usize = 4096;
 
@@ -543,7 +545,8 @@ const MAX_LINE_CHARS: usize = 4096;
 ///   scanned ([`Self::chars_scanned`]), however many `\r` follow a line.
 /// - **Emissions.** Each is the result of such a scan, so a redraw that leaves
 ///   the line as it was, or a bare `\r`, emits nothing; the daemon stores each
-///   emission as a session event.
+///   emission as a session event. What one emission holds is not yet bounded:
+///   a token resolves to a target for every indexed file with its basename.
 ///
 /// A redraw that rewrites only part of a line is therefore emitted at the next
 /// `\r` that completes a full redraw's worth of output, or at its newline.
