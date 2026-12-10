@@ -38,6 +38,17 @@
 //! directory back out of the launch home), nor the `MAVIS_ACCESS_TOKEN` and
 //! `MCODE_PROVIDER_API_KEY` credentials of the operator's own environment.
 //!
+//! ## Region
+//!
+//! `mcode` and its logins default to MiniMax's **China** services when not
+//! told otherwise, so every launch names its account's region
+//! ([`MinimaxRegion`]): the account's `region` companion (`global` or `cn`),
+//! carried to the launch as [`MINIMAX_ACCOUNT_REGION_ENV`] and `global` when
+//! absent. A run gets `MAVIS_REGION` (`en` or `cn`), set after the launch's
+//! own variables so nothing else can choose it; a login
+//! ([`MinimaxCodeAgent::prepare_login`]) also gets `--region global|cn`. An
+//! unknown region refuses the launch.
+//!
 //! ## Model endpoint
 //!
 //! When the launch names an LLM endpoint ([`AgentLaunchConfig::api_server`],
@@ -114,6 +125,89 @@ const MCODE_PROVIDER_API_KEY: &str = "MCODE_PROVIDER_API_KEY";
 /// the launch names none.
 pub const MINIMAX_ACCOUNT_REGION_ENV: &str = "AH_MINIMAX_REGION";
 
+/// The `MAVIS_REGION` value `mcode` reads to choose its region's services
+/// (`agent.minimax.io` for `en`, `agent.minimax.cn` for `cn`). Unset, it means
+/// China, whatever `MCODE_REGION` says (spec § "Measured behaviour", Hosts),
+/// so a launch always sets it from [`MinimaxRegion::for_launch`].
+pub const MAVIS_REGION_ENV: &str = "MAVIS_REGION";
+
+/// The region of the MiniMax account a launch runs for (spec § "Known issues
+/// and quirks"). MiniMax's international and China services keep separate
+/// accounts and keys, so every `mcode` run and login names the account's
+/// region rather than letting `mcode` fall back to China.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MinimaxRegion {
+    /// `global` (`minimax.io`), the account default.
+    #[default]
+    Global,
+    /// `cn` (`minimax.cn` / `minimaxi.com`).
+    China,
+}
+
+impl MinimaxRegion {
+    /// Parse an account `region` companion value. The values and their
+    /// spelling are the MiniMax recipe's (`ah_subscriptions::coding_plan`,
+    /// `MINIMAX_REGION_COMPANION`): `global` or `cn`, trimmed, in any case,
+    /// as `ah accounts add minimax --field region=…` accepts them. Any other
+    /// value is refused, as onboarding refuses it, rather than guessed.
+    pub fn parse(value: &str) -> AgentResult<Self> {
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("global") {
+            Ok(Self::Global)
+        } else if value.eq_ignore_ascii_case("cn") {
+            Ok(Self::China)
+        } else {
+            Err(AgentError::ConfigurationError(format!(
+                "unknown MiniMax account region {value:?} in {MINIMAX_ACCOUNT_REGION_ENV} \
+                 (expected `global` or `cn`)"
+            )))
+        }
+    }
+
+    /// The region of a launch: [`MINIMAX_ACCOUNT_REGION_ENV`] from the
+    /// launch's own `env_vars` (the last entry wins, as it would in the
+    /// child's environment), else from the environment this process
+    /// inherited (how the REST executor and `ah credentials` hand account
+    /// data to a nested launcher), else [`Self::Global`]. A blank value counts
+    /// as absent.
+    pub fn for_launch(config: &AgentLaunchConfig) -> AgentResult<Self> {
+        let launch = config
+            .env_vars
+            .iter()
+            .rev()
+            .find(|(key, _)| key == MINIMAX_ACCOUNT_REGION_ENV)
+            .map(|(_, value)| value.clone());
+        let inherited = std::env::var(MINIMAX_ACCOUNT_REGION_ENV).ok();
+        Self::from_sources(launch.as_deref(), inherited.as_deref())
+    }
+
+    /// [`Self::for_launch`]'s precedence over explicit values, so it can be
+    /// tested without touching the process environment.
+    pub fn from_sources(launch: Option<&str>, inherited: Option<&str>) -> AgentResult<Self> {
+        [launch, inherited]
+            .into_iter()
+            .flatten()
+            .find(|value| !value.trim().is_empty())
+            .map_or(Ok(Self::Global), Self::parse)
+    }
+
+    /// The `--region` value of `mcode login` and `mcode acp login`.
+    pub fn login_region(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::China => "cn",
+        }
+    }
+
+    /// The `MAVIS_REGION` value of every `mcode` run.
+    pub fn mavis_region(self) -> &'static str {
+        match self {
+            Self::Global => "en",
+            Self::China => "cn",
+        }
+    }
+}
+
 /// Agent Harbor's hook plugin, relative to the launch HOME (see the module
 /// docs). A plugin directory in the `local` marketplace is enabled as found.
 pub const AH_PLUGIN_DIR: &str = ".minimax/plugins/agent-harbor";
@@ -187,6 +281,16 @@ impl MinimaxCodeLaunchMode {
             Self::Tui { session: None }
         }
     }
+}
+
+/// Which of MiniMax Code's account login commands to start
+/// ([`MinimaxCodeAgent::prepare_login`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MinimaxCodeLoginSurface {
+    /// `mcode login`, the CLI's device-authorization login.
+    Cli,
+    /// `mcode acp login`, the same login for an ACP client, out of band.
+    Acp,
 }
 
 /// Executor for MiniMax's MiniMax Code CLI.
@@ -641,8 +745,11 @@ impl MinimaxCodeAgent {
     }
 
     /// The environment every MiniMax Code launch gets (see the module docs),
-    /// then the launch's own `env_vars` minus the location overrides.
-    fn apply_env(cmd: &mut Command, config: &AgentLaunchConfig) {
+    /// then the launch's own `env_vars` minus the location overrides, then
+    /// the account's `MAVIS_REGION`. The region is set last so that neither
+    /// the operator's environment nor a launch-level `MAVIS_REGION` can send
+    /// a run to the other region's services than its account's.
+    fn apply_env(cmd: &mut Command, config: &AgentLaunchConfig, region: MinimaxRegion) {
         let home = &config.home_dir;
         for name in STRIPPED_ENV {
             cmd.env_remove(name);
@@ -657,8 +764,16 @@ impl MinimaxCodeAgent {
                 debug!(variable = %key, "Not passing a MiniMax Code location override");
                 continue;
             }
+            if key == MAVIS_REGION_ENV {
+                debug!(
+                    variable = %key,
+                    "Not passing a launch-level MiniMax region; the account's region applies"
+                );
+                continue;
+            }
             cmd.env(key, value);
         }
+        cmd.env(MAVIS_REGION_ENV, region.mavis_region());
     }
 
     /// `--output-format` for a headless turn (spec § Output Options Mapping).
@@ -684,6 +799,9 @@ impl MinimaxCodeAgent {
                     .to_string(),
             ));
         }
+        // Resolved before the home is written, so an unknown region refuses
+        // the launch without leaving anything behind.
+        let region = MinimaxRegion::for_launch(&config)?;
         Self::prepare_home(&config).await?;
         // An endpoint launch selects its model through `defaultModel`; a
         // `--model` flag would override it with a built-in provider's model.
@@ -732,7 +850,31 @@ impl MinimaxCodeAgent {
                 crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
             }
         }
-        Self::apply_env(&mut cmd, &config);
+        Self::apply_env(&mut cmd, &config, region);
+        Ok(cmd)
+    }
+
+    /// Build the account login command for `surface` without spawning it:
+    /// `mcode login --region <r>` or `mcode acp login --region <r>`, where
+    /// `<r>` is the launch's account region ([`MinimaxRegion::for_launch`],
+    /// `global` by default). Both commands default to China without the flag
+    /// (spec § "Known issues and quirks"). The login runs in the launch's
+    /// data directory with the same environment as a run, `MAVIS_REGION`
+    /// included, so its device authorization goes to the region's account
+    /// host and its credential lands under `auth/<buildEnv>/<region>/`.
+    /// Nothing is written into the home: `mcode` creates its own login store.
+    pub fn prepare_login(
+        &self,
+        config: &AgentLaunchConfig,
+        surface: MinimaxCodeLoginSurface,
+    ) -> AgentResult<Command> {
+        let region = MinimaxRegion::for_launch(config)?;
+        let mut cmd = binary_resolver::agent_command(&self.binary_path);
+        if surface == MinimaxCodeLoginSurface::Acp {
+            cmd.arg("acp");
+        }
+        cmd.arg("login").arg("--region").arg(region.login_region());
+        Self::apply_env(&mut cmd, config, region);
         Ok(cmd)
     }
 
@@ -1543,8 +1685,12 @@ pub(crate) mod tests {
         let log = TestLog::new("minimax_code_every_launch_carries_the_accounts_mavis_region");
         let agent = MinimaxCodeAgent::with_binary("mcode");
         // (account region as the launch names it, the MAVIS_REGION expected)
-        let accounts: [(Option<&str>, &str); 4] =
-            [(None, "en"), (Some("global"), "en"), (Some(" CN "), "cn"), (Some("cn"), "cn")];
+        let accounts: [(Option<&str>, &str); 4] = [
+            (None, "en"),
+            (Some("global"), "en"),
+            (Some(" CN "), "cn"),
+            (Some("cn"), "cn"),
+        ];
         for (account_region, expected) in accounts {
             let surfaces: [(&str, Option<&str>, MinimaxCodeLaunchMode); 4] = [
                 ("tui", None, MinimaxCodeLaunchMode::Tui { session: None }),
@@ -1594,6 +1740,149 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    /// The account region's vocabulary is the MiniMax recipe's (`global`,
+    /// `cn`, trimmed, any case); a launch-level value wins over an inherited
+    /// one, a blank one counts as absent, and an absent one is `global`.
+    #[test]
+    fn minimax_region_parses_the_account_companion_and_its_precedence() {
+        use MinimaxRegion::{China, Global};
+        for (value, expected) in [
+            ("global", Global),
+            (" Global ", Global),
+            ("cn", China),
+            ("CN", China),
+        ] {
+            assert_eq!(
+                MinimaxRegion::parse(value).ok(),
+                Some(expected),
+                "{value:?}"
+            );
+        }
+        for value in ["en", "china", "us", "global,cn"] {
+            assert!(MinimaxRegion::parse(value).is_err(), "{value:?} is refused");
+        }
+        assert_eq!(MinimaxRegion::default(), Global);
+        let cases: [(Option<&str>, Option<&str>, MinimaxRegion); 6] = [
+            (None, None, Global),
+            (Some(""), None, Global),
+            (Some("  "), Some("cn"), China),
+            (None, Some("cn"), China),
+            (Some("global"), Some("cn"), Global),
+            (Some("cn"), Some("global"), China),
+        ];
+        for (launch, inherited, expected) in cases {
+            assert_eq!(
+                MinimaxRegion::from_sources(launch, inherited).ok(),
+                Some(expected),
+                "launch {launch:?}, inherited {inherited:?}"
+            );
+        }
+        assert!(MinimaxRegion::from_sources(Some("mars"), Some("cn")).is_err());
+        assert_eq!(
+            (Global.mavis_region(), Global.login_region()),
+            ("en", "global")
+        );
+        assert_eq!((China.mavis_region(), China.login_region()), ("cn", "cn"));
+
+        // The last launch-level entry wins, as it would in the child's
+        // environment.
+        let home = TempDir::new().unwrap();
+        let mut config = base_config(home.path(), home.path());
+        config.env_vars = vec![
+            (MINIMAX_ACCOUNT_REGION_ENV.to_string(), "global".to_string()),
+            (MINIMAX_ACCOUNT_REGION_ENV.to_string(), "cn".to_string()),
+        ];
+        assert_eq!(MinimaxRegion::for_launch(&config).ok(), Some(China));
+    }
+
+    /// `mcode login` and `mcode acp login` default to China without
+    /// `--region`, so both name the account's region, and run with its
+    /// `MAVIS_REGION` in the launch data directory.
+    #[test]
+    fn minimax_code_logins_pass_the_accounts_region() {
+        let log = TestLog::new("minimax_code_logins_pass_the_accounts_region");
+        let agent = MinimaxCodeAgent::with_binary("mcode");
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let surfaces = [
+            (MinimaxCodeLoginSurface::Cli, vec!["login"]),
+            (MinimaxCodeLoginSurface::Acp, vec!["acp", "login"]),
+        ];
+        let accounts: [(Option<&str>, &str, &str); 3] = [
+            (None, "global", "en"),
+            (Some("global"), "global", "en"),
+            (Some("cn"), "cn", "cn"),
+        ];
+        for (surface, words) in &surfaces {
+            for (account_region, flag, mavis) in accounts {
+                let mut config = base_config(home.path(), work.path());
+                if let Some(region) = account_region {
+                    config.env_vars =
+                        vec![(MINIMAX_ACCOUNT_REGION_ENV.to_string(), region.to_string())];
+                }
+                let cmd = agent
+                    .prepare_login(&config, *surface)
+                    .unwrap_or_else(|err| log.fail(&format!("prepare {surface:?}: {err}")));
+                let argv = args(&cmd);
+                let env = envs(&cmd);
+                log.record(
+                    &format!("{surface:?}, account region {account_region:?}"),
+                    &format!("{argv:?}\n{env:?}"),
+                );
+                let mut expected: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+                expected.extend(["--region".to_string(), flag.to_string()]);
+                log.check(argv == expected, &format!("{surface:?} argv {argv:?}"));
+                log.check(
+                    env.get(MAVIS_REGION_ENV) == Some(&Some(mavis.to_string())),
+                    &format!("{surface:?}: MAVIS_REGION {mavis}"),
+                );
+                log.check(
+                    env.get("MINIMAX_DATA_DIR")
+                        == Some(&Some(
+                            home.path().join(MINIMAX_ROOT).to_string_lossy().into_owned(),
+                        )),
+                    &format!("{surface:?}: the login runs in the launch data dir"),
+                );
+            }
+        }
+        log.check(
+            std::fs::read_dir(home.path()).unwrap().next().is_none(),
+            "preparing a login writes nothing into the home",
+        );
+    }
+
+    /// A region other than `global` or `cn` refuses the launch and the login
+    /// before anything is written, as onboarding refuses it.
+    #[tokio::test]
+    async fn minimax_code_unknown_account_region_is_refused() {
+        let agent = MinimaxCodeAgent::with_binary("mcode");
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let mut config = base_config(home.path(), work.path())
+            .prompt("hello")
+            .api_server("http://127.0.0.1:4141");
+        config.env_vars = vec![(MINIMAX_ACCOUNT_REGION_ENV.to_string(), "en".to_string())];
+        let launch = agent
+            .prepare_launch_mode(
+                config.clone(),
+                MinimaxCodeLaunchMode::Exec { session: None },
+            )
+            .await;
+        assert!(
+            matches!(&launch, Err(AgentError::ConfigurationError(msg)) if msg.contains("\"en\"")),
+            "an unknown region refuses the launch: {:?}",
+            launch.as_ref().err()
+        );
+        assert!(
+            agent.prepare_login(&config, MinimaxCodeLoginSurface::Cli).is_err(),
+            "an unknown region refuses the login"
+        );
+        assert!(
+            !home.path().join(CONFIG_FILE).exists(),
+            "a refused launch writes no config.yaml"
+        );
     }
 
     /// The caller's own home is never written to: an endpoint or MCP servers
