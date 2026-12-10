@@ -6147,7 +6147,10 @@ async fn breaker_scenario() -> anyhow::Result<BreakerScenario> {
     let server = Box::pin(start_server(temp.path())).await?;
     let db_path = temp.path().join("rest.sqlite");
     let capped = create_catalog_workspace(&server, "zero-overspend").await?;
-    let (config, ceiling_usd) = template_workspace_config("solo-full-company")?;
+    let (mut config, ceiling_usd) = template_workspace_config("solo-full-company")?;
+    // A capped workspace resolves only with someone its trip can page.
+    config["org"]["people"] =
+        json!([{ "id": "zahary", "roles": ["founder_owner"], "ah-user-ids": [FOUNDER_ACCOUNT] }]);
     put_workspace_layer(&db_path, &capped, config).await?;
     let uncapped = create_catalog_workspace(&server, "no-template").await?;
     let task_id = Box::pin(create_workspace_task(
@@ -6499,9 +6502,10 @@ async fn trip_scenario() -> anyhow::Result<TripScenario> {
 /// escalation page, addressed to the `spend.approve` chain's people in chain
 /// order and delivered to the first of them with an account. Three more
 /// turns and dispatches after the trip, and a server restart, create none; a
-/// trip in the next window creates one more. A `zero-human` workspace with no
-/// `spend.approve` or `default` chain is refused when its configuration is
-/// resolved, rather than tripping with nobody to page.
+/// trip in the next window creates one more. A workspace with a ceiling and
+/// nobody reachable on its `spend.approve` (or `default`) chain is refused
+/// when its configuration is resolved, rather than tripping with nobody to
+/// page.
 ///
 /// "A further turn" is a settled ledger turn followed by a dispatch: the
 /// breaker is measured at dispatch (M6, Spec Changes D), so a turn alone
@@ -6645,45 +6649,63 @@ async fn further_turns_page_nothing(s: &TripScenario) -> anyhow::Result<()> {
     assert_trip_pages_stay(&s.db_path, 1, "three turns after the trip").await
 }
 
-/// Negative control: a `zero-human` workspace with no `spend.approve` or
-/// `default` chain is refused when its configuration is resolved: its
-/// org-chart answers 422 and a dispatch into it 500, so its breaker, which
-/// the organization's spend has passed, records nothing and pages nobody.
+/// Negative control: a workspace with a breaker ceiling and nobody reachable
+/// on its `spend.approve` (else `default`) chain is refused when its
+/// configuration is resolved, whatever its autonomy mode: its org-chart
+/// answers 422 and a dispatch into it 500, so its breaker, which the
+/// organization's spend has passed, records nothing and pages nobody. Two such
+/// workspaces: a `zero-human` one with no chain, and a `department-owner` one
+/// whose chain's people are bound to no account (Spend Circuit-Breakers
+/// M7-2 (a)).
 async fn a_workspace_without_a_chain_is_refused_at_configuration(
     s: &TripScenario,
 ) -> anyhow::Result<()> {
-    let workspace = create_catalog_workspace(&s.server, "nobody-to-page").await?;
-    let (mut config, _) = m7_workspace_config()?;
-    config["workspace_template"]["autonomy_mode"] = json!("zero-human");
-    config["org"]["escalation"] = json!({});
-    assert!(
-        ah_org_context::OrgContext::from_workspace_config(&config).is_err(),
-        "the zero-human rule refuses the configuration"
+    let (mut no_chain, _) = m7_workspace_config()?;
+    no_chain["workspace_template"]["autonomy_mode"] = json!("zero-human");
+    no_chain["org"]["escalation"] = json!({});
+    let (mut unbound, _) = m7_workspace_config()?;
+    assert_eq!(
+        unbound["workspace_template"]["autonomy_mode"],
+        "department-owner"
     );
-    put_workspace_layer(&s.db_path, &workspace, config).await?;
-    let chart = Client::new()
-        .get(s.server.api_url(&format!("/workspaces/{workspace}/org-chart")))
-        .send()
+    for person in unbound["org"]["people"].as_array_mut().expect("people") {
+        person.as_object_mut().expect("person").remove("ah-user-ids");
+    }
+    for (name, config) in [("nobody-to-page", no_chain), ("nobody-bound", unbound)] {
+        assert!(
+            matches!(
+                ah_org_context::OrgContext::from_workspace_config(&config),
+                Err(ah_org_context::OrgContextError::Governance { ref key, .. })
+                    if key == "org.escalation.spend.approve"
+            ),
+            "{name}: the configuration is refused for its spend.approve chain"
+        );
+        let workspace = create_catalog_workspace(&s.server, name).await?;
+        put_workspace_layer(&s.db_path, &workspace, config).await?;
+        let chart = Client::new()
+            .get(s.server.api_url(&format!("/workspaces/{workspace}/org-chart")))
+            .send()
+            .await?;
+        assert_eq!(chart.status(), StatusCode::UNPROCESSABLE_ENTITY, "{name}");
+        let task_id = Box::pin(create_workspace_task(
+            &s.server,
+            &s.temp.path().join(name),
+            &workspace,
+        ))
         .await?;
-    assert_eq!(chart.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    let task_id = Box::pin(create_workspace_task(
-        &s.server,
-        &s.temp.path().join("nobody"),
-        &workspace,
-    ))
-    .await?;
-    let (status, body) = Box::pin(spawn_implementation(
-        &s.server,
-        &s.server.manager_token(&task_id),
-        &task_id,
-        "Implement it.",
-    ))
-    .await?;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
-    assert!(
-        recorded_breaker(&s.db_path, &workspace).await?.is_empty(),
-        "an unresolved configuration measures no breaker"
-    );
+        let (status, body) = Box::pin(spawn_implementation(
+            &s.server,
+            &s.server.manager_token(&task_id),
+            &task_id,
+            "Implement it.",
+        ))
+        .await?;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{name}: {body}");
+        assert!(
+            recorded_breaker(&s.db_path, &workspace).await?.is_empty(),
+            "{name}: an unresolved configuration measures no breaker"
+        );
+    }
     assert_trip_pages_stay(&s.db_path, 1, "a workspace with nobody to page").await
 }
 
