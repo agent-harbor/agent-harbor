@@ -48,7 +48,11 @@ fi
 # IMPORTANT: We deliberately ignore AH_FS_SNAPSHOTS_DAEMON_SOCKET here because
 # that env var may point to the system-wide (systemd socket-activated) daemon.
 # These dev scripts must only target the worktree-specific dev daemon.
-if [ -x "$CLI_BIN" ]; then
+# AH_ITERATION_SOCKET_PATH: the worktree socket pinned by the root-owned copy's
+# wrapper (see start-ah-fs-snapshots-daemon.sh).
+if [ -n "${AH_ITERATION_SOCKET_PATH:-}" ]; then
+  SOCKET_PATH="$AH_ITERATION_SOCKET_PATH"
+elif [ -x "$CLI_BIN" ]; then
   SOCKET_PATH="$(env -u AH_FS_SNAPSHOTS_DAEMON_SOCKET "$CLI_BIN" print-socket-path)"
 else
   # Fallback if binary not built
@@ -126,7 +130,15 @@ transient_unit_candidates() {
   if [ -r "$SOCKET_PATH.unit" ]; then
     local recorded
     recorded="$(cat "$SOCKET_PATH.unit" 2>/dev/null || true)"
-    [ -n "$recorded" ] && units+=("$recorded")
+    # The record sits in the user's runtime directory, and this script may
+    # run as root (the root-owned copy the agent-iteration drop-in names): take
+    # only a name of the form the start script generates for this user, so the
+    # record cannot steer root's `systemctl stop/kill` at another unit.
+    if [[ "$recorded" =~ ^ah-fs-snapshots-daemon-${REAL_UID}-[0-9]+-[0-9]+\.service$ ]]; then
+      units+=("$recorded")
+    elif [ -n "$recorded" ]; then
+      echo "Ignoring unexpected unit name in $SOCKET_PATH.unit: $recorded" >&2
+    fi
   fi
   # Always also try the legacy fixed-name unit for backward compatibility.
   units+=("ah-fs-snapshots-daemon-$REAL_UID.service")

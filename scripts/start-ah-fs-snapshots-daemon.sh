@@ -178,7 +178,10 @@ fi
 # Previous runs of this script (before the "build as $SUDO_USER" fix) may have
 # left target/ artefacts owned by root, which would block the user-side cargo
 # build below.  Idempotently restore ownership when running as root via sudo.
-if [ "$(id -u)" = "0" ] && [ -n "${SUDO_USER:-}" ]; then
+# Only before a build: with --no-build the binaries may be the root-owned
+# copies scripts/manage-agent-iteration-sudoers.sh installs, which must stay
+# root's.
+if [ "$DO_BUILD" = "1" ] && [ "$(id -u)" = "0" ] && [ -n "${SUDO_USER:-}" ]; then
   TARGET_DIR="$TARGET_ROOT/$BUILD_MODE"
   if [ -d "$TARGET_DIR" ] && find "$TARGET_DIR" -user 0 -print -quit 2>/dev/null | grep -q .; then
     echo "Reclaiming root-owned artefacts under $TARGET_DIR for $SUDO_USER ..."
@@ -232,7 +235,15 @@ fi
 # IMPORTANT: We deliberately ignore AH_FS_SNAPSHOTS_DAEMON_SOCKET here because
 # that env var may point to the system-wide (systemd socket-activated) daemon.
 # These dev scripts must only target the worktree-specific dev daemon.
-SOCKET_PATH="$(env -u AH_FS_SNAPSHOTS_DAEMON_SOCKET "$CLI_BIN" print-socket-path)"
+# AH_ITERATION_SOCKET_PATH is that same worktree socket, computed by the
+# developer's daemonctl when scripts/manage-agent-iteration-sudoers.sh
+# installed the root-owned copy of this script; its wrapper sets it, so root
+# never derives the worktree from whatever directory sudo was run in.
+if [ -n "${AH_ITERATION_SOCKET_PATH:-}" ]; then
+  SOCKET_PATH="$AH_ITERATION_SOCKET_PATH"
+else
+  SOCKET_PATH="$(env -u AH_FS_SNAPSHOTS_DAEMON_SOCKET "$CLI_BIN" print-socket-path)"
+fi
 
 if [ -n "${AGENTHARBORFS_FUSE_RUNTIME_DIR:-}" ]; then
   FUSE_RUNTIME_DIR="$AGENTHARBORFS_FUSE_RUNTIME_DIR"

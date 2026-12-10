@@ -2,21 +2,35 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# Manage a per-worktree sudoers drop-in granting passwordless sudo on a
-# narrow set of BPF / kernel-tracing tools (`bpftrace`, `perf`, `bpftool`,
-# `bcc-tools`, `cat /proc/<pid>/...`) so an AI coding agent can attach
-# kernel probes to the running `agentharborfs-fuse-host` without the user
-# typing their password for every probe attach.
+# Manage a per-worktree sudoers drop-in that lets the developer (or a coding
+# agent acting for them) attach kprobes to the FUSE code paths of the running
+# `agentharborfs-fuse-host` and read the kernel log without typing a password.
+# Used by `just enable-bpf-debug-on-daemon` / `just disable-bpf-debug-on-daemon`.
 #
-# Mirrors `manage-agent-iteration-sudoers.sh` — same worktree-scoped
-# alias naming, same atomic visudo-validated install pattern.  Used
-# by `just enable-bpf-debug-on-daemon` / `just disable-bpf-debug-on-daemon`.
+#   enable     install the root-owned helper and the drop-in (asks for the password)
+#   disable    remove the drop-in, then the helper (alias: uninstall)
+#   render     print the drop-in `enable` would install; changes nothing
 #
-# This is *complementary* to the agent-iteration drop-in: that one lets
-# the agent restart the daemon, this one lets it inspect what the
-# kernel is doing to the daemon's FUSE host.  Enable both when actively
-# debugging the HostFs+passthrough EIO race
-# (see `docs/contributors/how-to-debug-fuse-passthrough.md`).
+# What it grants, and what it does not
+# ------------------------------------
+# - A root-owned copy of scripts/ah-tracefs-kprobe.sh, installed with a
+#   generated wrapper in /usr/local/libexec/agent-harbor/bpf-debug-<id>/
+#   (root:root, 0755, hashes in SHA256SUMS), for its subcommands only:
+#   `list`, `pipe`, `install`, `enable`, `disable`, `remove`. The helper
+#   accepts probes on an allowlist of FUSE functions only, and records only
+#   registers, return values and the task name; it cannot dereference memory.
+# - `dmesg` with no arguments, from a root-owned system directory.
+#
+# Nothing else. In particular no `cat` or `ls` (with open arguments they read
+# any file as root, /etc/shadow included) and no `bpftrace`, `perf`, `bpftool`
+# or `trace-cmd`: with open arguments each one runs commands as root (`perf
+# record -- /bin/sh`, `trace-cmd record <cmd>`), reads any file (bpftrace's
+# `cat()`) or loads arbitrary BPF programs, so a NOPASSWD rule for them is a
+# NOPASSWD root shell. Run them with an interactive `sudo` when an
+# investigation needs them. Nothing in the checkout runs as root through this
+# rule, and it keeps no environment variable. Complementary to the
+# agent-iteration drop-in (scripts/manage-agent-iteration-sudoers.sh), which
+# restarts the daemon; see docs/contributors/how-to-debug-fuse-passthrough.md.
 
 set -euo pipefail
 
@@ -25,14 +39,21 @@ set -euo pipefail
 # select it (specs/FS-Snapshots/FS-Snapshots-Overview.md § "Development Mode").
 export AH_DEV_MODE=1
 
-REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 ACTION="${1:-}"
 
-if [[ "$ACTION" != "enable" && "$ACTION" != "disable" ]]; then
-  echo "Usage: $0 {enable|disable}" >&2
+# shellcheck source=lib/root-owned-install.sh
+source "$SCRIPT_DIR/lib/root-owned-install.sh"
+
+case "$ACTION" in
+enable | disable | uninstall | render) ;;
+*)
+  echo "Usage: $0 {enable|disable|uninstall|render}" >&2
   exit 64
-fi
+  ;;
+esac
 
 # Locate daemonctl for workspace-identifier derivation.
 DAEMONCTL=""
@@ -48,148 +69,111 @@ if [[ -z "$DAEMONCTL" ]]; then
   exit 1
 fi
 
-SOCKET_PATH="$("$DAEMONCTL" print-socket-path)"
+SOCKET_PATH="$(env -u AH_FS_SNAPSHOTS_DAEMON_SOCKET "$DAEMONCTL" print-socket-path)"
 WORKSPACE_ID="$(basename "$(dirname "$SOCKET_PATH")")"
-if [[ -z "$WORKSPACE_ID" || "$WORKSPACE_ID" == "/" ]]; then
-  echo "ERROR: failed to derive workspace identifier from socket path: $SOCKET_PATH" >&2
+if ! ah_sudoers_word_ok "$WORKSPACE_ID"; then
+  echo "ERROR: cannot use workspace identifier '$WORKSPACE_ID' (from socket path $SOCKET_PATH) in a sudoers rule." >&2
+  exit 1
+fi
+
+# SUDO_USER is set by sudo itself; otherwise ask the kernel, not $USER.
+USER_NAME="${SUDO_USER:-$(id -un)}"
+if ! ah_sudoers_word_ok "$USER_NAME" || [ "$USER_NAME" = "root" ]; then
+  echo "ERROR: refusing to write a sudoers rule for user '$USER_NAME'." >&2
   exit 1
 fi
 
 DROP_IN="/etc/sudoers.d/ah-bpf-debug-$WORKSPACE_ID"
-USER_NAME="${SUDO_USER:-$USER}"
-WORKSPACE_ID_ALIAS="$(echo "$WORKSPACE_ID" | tr -c '[:alnum:]' '_' | tr '[:lower:]' '[:upper:]')"
+INSTALL_DIR="$AH_ROOT_INSTALL_PREFIX/bpf-debug-$WORKSPACE_ID"
+KPROBE="$INSTALL_DIR/ah-tracefs-kprobe"
+WORKSPACE_ID_ALIAS="$(printf '%s' "$WORKSPACE_ID" | tr -c '[:alnum:]' '_' | tr '[:lower:]' '[:upper:]')"
+ALIAS="AH_BPF_${WORKSPACE_ID_ALIAS}"
 
-# Resolve the absolute paths of the BPF tools currently on $PATH so the
-# sudoers rule lists concrete executables rather than relying on the
-# user's `$PATH` (which sudo strips by default anyway).  Tools that are
-# not installed are silently skipped — the rule simply won't grant
-# NOPASSWD for them.  The agent can detect that and ask for them.
-declare -a TOOL_PATHS=()
-for tool in bpftrace perf bpftool trace-cmd bcc bcc-tools; do
-  path="$(command -v "$tool" 2>/dev/null || true)"
-  if [[ -n "$path" ]]; then
-    real="$(readlink -f "$path" 2>/dev/null || echo "$path")"
-    # Include both the symlink and the real path so commands invoked by
-    # either name resolve under sudo.
-    TOOL_PATHS+=("$path")
-    if [[ "$path" != "$real" ]]; then
-      TOOL_PATHS+=("$real")
-    fi
+# dmesg from a root-owned system directory, or nothing when there is none.
+DMESG="$(ah_resolve_root_tool dmesg || true)"
+
+render_drop_in() {
+  local commands="$KPROBE list, $KPROBE pipe, $KPROBE install *, $KPROBE enable *, $KPROBE disable *, $KPROBE remove *"
+  if [ -n "$DMESG" ]; then
+    commands="$commands, $DMESG \"\""
   fi
-done
-
-# Also expose `cat /proc/<daemon-pid>/...` style introspection — the
-# agent needs to read environ, status, maps, cgroup, fd of the FUSE host
-# process to correlate userspace state with BPF traces.  We can't pin
-# this to a specific PID because the daemon respawns; instead grant
-# `cat /proc/*` and `ls /proc/*` (read-only, no side effects).
-TOOL_PATHS+=("/bin/cat" "/usr/bin/cat" "/run/current-system/sw/bin/cat")
-TOOL_PATHS+=("/bin/ls" "/usr/bin/ls" "/run/current-system/sw/bin/ls")
-TOOL_PATHS+=("/bin/dmesg" "/usr/bin/dmesg" "/run/current-system/sw/bin/dmesg")
-# A scoped helper that installs / lists / removes kprobes via
-# `/sys/kernel/tracing/kprobe_events` and toggles their `enable`
-# files.  The helper validates each argument against an allowlist so
-# granting NOPASSWD on it can't be used as a generic privilege
-# escalation primitive (unlike granting `sudo tee` or `sudo sh -c`).
-TOOL_PATHS+=("$REPO_ROOT/scripts/ah-tracefs-kprobe.sh")
-
-# De-duplicate while preserving order.
-declare -A SEEN
-declare -a UNIQ_TOOL_PATHS=()
-for p in "${TOOL_PATHS[@]}"; do
-  if [[ -n "${SEEN[$p]:-}" ]]; then continue; fi
-  SEEN[$p]=1
-  UNIQ_TOOL_PATHS+=("$p")
-done
-
-CMND_LIST=""
-for p in "${UNIQ_TOOL_PATHS[@]}"; do
-  if [[ -z "$CMND_LIST" ]]; then
-    CMND_LIST="$p"
-  else
-    CMND_LIST="$CMND_LIST, $p"
-  fi
-done
-
-case "$ACTION" in
-enable)
-  if [[ -z "$CMND_LIST" ]]; then
-    echo "ERROR: no BPF / introspection tools found on this host." >&2
-    echo "       Install at least one of: bpftrace, perf, bpftool, trace-cmd" >&2
-    exit 1
-  fi
-
-  TMP="$(mktemp)"
-  trap 'rm -f "$TMP"' EXIT
-  cat >"$TMP" <<EOF
+  cat <<EOF
 # Managed by 'just enable-bpf-debug-on-daemon' for worktree:
 #     $REPO_ROOT
 # Workspace identifier: $WORKSPACE_ID
 # Remove with 'just disable-bpf-debug-on-daemon'.
 #
-# Grants $USER_NAME passwordless sudo for a narrow set of BPF /
-# kernel-tracing tools so an AI coding agent can attach probes to the
-# running agentharborfs-fuse-host process without re-authenticating for
-# every probe attach.  The granted commands are limited to read-only
-# /proc inspection (cat, ls, dmesg) and BPF / tracing tools that
-# require root or CAP_BPF.  No general-purpose privilege escalation.
-Cmnd_Alias AH_BPF_${WORKSPACE_ID_ALIAS} = $CMND_LIST
-$USER_NAME ALL=(root) NOPASSWD: AH_BPF_${WORKSPACE_ID_ALIAS}
+# Grants $USER_NAME passwordless use of a root-owned kprobe helper
+# ($INSTALL_DIR, hashes in its SHA256SUMS), limited to its subcommands and to
+# probes on allowlisted FUSE functions that read no memory, and of dmesg
+# without arguments. No general-purpose tool (shell, interpreter, file reader,
+# bpftrace, perf, bpftool, trace-cmd) and no file in the checkout runs as root
+# through this rule, and no environment variable is kept.
+Cmnd_Alias $ALIAS = $commands
+$USER_NAME ALL=(root) NOPASSWD: $ALIAS
 EOF
+}
 
-  if ! visudo -cf "$TMP" >/dev/null; then
+render_wrapper() {
+  local root_bash="$1" root_path="$2"
+  printf '#!%s\n' "$root_bash"
+  cat <<'EOF'
+# Generated by scripts/manage-bpf-debug-sudoers.sh. Root-owned copy:
+# reinstall with `just enable-bpf-debug-on-daemon`, never edit in place.
+#
+# Runs the root-owned copy of ah-tracefs-kprobe.sh next to it with a fixed
+# PATH; the helper validates every argument.
+set -euo pipefail
+umask 022
+cd /
+EOF
+  printf 'PATH=%q\nexport PATH\n' "$root_path"
+  printf 'exec %q %q "$@"\n' "$root_bash" "$INSTALL_DIR/ah-tracefs-kprobe.sh"
+}
+
+enable() {
+  local root_bash root_path
+  root_bash="$(ah_resolve_root_tool bash)" || {
+    echo "ERROR: no root-owned bash on the system PATH ($AH_ROOT_PATH_CANDIDATES)." >&2
+    exit 1
+  }
+  root_path="$(ah_root_path)"
+  WRAPPER_TEXT="$(render_wrapper "$root_bash" "$root_path")"
+  DROP_IN_TEXT="$(render_drop_in)"
+
+  local check
+  check="$(mktemp)"
+  printf '%s\n' "$DROP_IN_TEXT" >"$check"
+  if ! visudo -cf "$check" >/dev/null; then
     echo "ERROR: generated sudoers fragment failed visudo validation. Contents:" >&2
-    cat "$TMP" >&2
+    cat "$check" >&2
+    rm -f "$check"
     exit 1
   fi
+  rm -f "$check"
 
-  sudo install -d -m 0750 -o root -g root /etc/sudoers.d
-  sudo install -m 0440 -o root -g root "$TMP" "$DROP_IN"
+  ah_uninstall_root_owned "$DROP_IN" "$INSTALL_DIR"
+  ah_install_root_owned_tree "$INSTALL_DIR" \
+    "ah-tracefs-kprobe.sh|0644|$SCRIPT_DIR/ah-tracefs-kprobe.sh" \
+    "ah-tracefs-kprobe|0755|var:WRAPPER_TEXT"
+  ah_install_sudoers_drop_in "$DROP_IN" "$DROP_IN_TEXT"
 
   echo
   echo "Installed: $DROP_IN"
+  echo "Root-owned copies: $INSTALL_DIR (hashes in SHA256SUMS)"
   echo
   echo "Granted commands (run these without password prompt):"
-  for p in "${UNIQ_TOOL_PATHS[@]}"; do
-    echo "  sudo $p ..."
-  done
+  echo "  sudo $KPROBE {list|pipe|install NAME DEF|enable NAME|disable NAME|remove NAME}"
+  [ -n "$DMESG" ] && echo "  sudo $DMESG"
   echo
+  echo "bpftrace, perf, bpftool and trace-cmd are not granted; run them with an"
+  echo "interactive sudo."
+  echo
+  ah_report_drop_in_loaded "$DROP_IN" "$KPROBE"
+}
 
-  rules="$(sudo -nll 2>/dev/null || true)"
-  # Pick any tool from the granted list to verify NOPASSWD landed.
-  PROBE="${UNIQ_TOOL_PATHS[0]}"
-  if echo "$rules" | grep -qF "Sudoers entry: $DROP_IN" &&
-    echo "$rules" | awk -v p="$PROBE" '
-            /^Sudoers entry:/ { in_block=0 }
-            $0 ~ "Sudoers entry: " p { next }
-            /Options:.*!authenticate/ { auth_off=1 }
-            $0 ~ p { in_block=1 }
-            END { exit !(auth_off && in_block) }
-         '; then
-    echo "Verified: drop-in is loaded by sudo and NOPASSWD applies."
-  else
-    echo "WARNING: drop-in installed but NOT picked up by sudo on this host."
-    echo
-    echo "  This usually means /etc/sudoers does not contain"
-    echo "      @includedir /etc/sudoers.d"
-    echo "  (or the older spelling \`#includedir\`).  On NixOS the file is"
-    echo "  generated from configuration.nix, so add this to your config:"
-    echo
-    echo "      security.sudo.extraConfig = ''"
-    echo "        @includedir /etc/sudoers.d"
-    echo "      '';"
-    echo
-    echo "  …then \`sudo nixos-rebuild switch\` and re-run this target."
-    echo "  Inspect live rules with: sudo -ll"
-    exit 1
-  fi
-  ;;
-disable)
-  if [[ -f "$DROP_IN" ]]; then
-    sudo rm -f "$DROP_IN"
-    echo "Removed: $DROP_IN"
-  else
-    echo "Nothing to remove at $DROP_IN"
-  fi
-  ;;
+case "$ACTION" in
+render) render_drop_in ;;
+enable) enable ;;
+disable | uninstall) ah_uninstall_root_owned "$DROP_IN" "$INSTALL_DIR" ;;
 esac

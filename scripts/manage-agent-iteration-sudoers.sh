@@ -2,19 +2,48 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# Manage a per-worktree sudoers drop-in granting passwordless sudo on the
-# AgentHarborFS daemon start/stop/restart scripts.  Used by
-# `just enable-agent-iteration-on-daemon` /
-# `just disable-agent-iteration-on-daemon` so an AI coding agent can
-# restart the daemon across iterations of a debugging loop without the
-# user having to type their password on every restart.
+# Manage a per-worktree sudoers drop-in that lets the developer (or a coding
+# agent acting for them) start, stop and restart this worktree's
+# AgentHarborFS test snapshots daemon without typing a password. Used by
+# `just enable-agent-iteration-on-daemon` / `just disable-agent-iteration-on-daemon`.
 #
-# The drop-in name embeds the worktree-specific workspace identifier
-# (the same one used in the daemon's socket path, e.g. `main-9bb84e3e`),
-# so multiple checkouts of the repo can co-exist with independent
-# drop-ins.  The granted commands are the absolute paths to the
-# scripts in *this* worktree — installing two worktrees never makes
-# either's drop-in apply to the other.
+#   enable     install root-owned copies and the drop-in (asks for the password)
+#   disable    remove the drop-in, then the root-owned copies (alias: uninstall)
+#   render     print the drop-in `enable` would install; changes nothing
+#   render-wrapper  print the wrapper `enable` would install; changes nothing
+#
+# What the drop-in may name
+# -------------------------
+# A NOPASSWD rule must never name a file the developer can write. The daemon
+# scripts and binaries in the checkout and its build directory are such files:
+# any process running as the developer could edit
+# scripts/start-ah-fs-snapshots-daemon.sh (or a library it sources, or the
+# daemon it launches) and then run it as root with `sudo -n`. So `enable`
+# copies what the lifecycle needs into a root-owned directory,
+#
+#   /usr/local/libexec/agent-harbor/iteration-<workspace-id>/
+#     ah-iteration-daemon      generated wrapper, the only command the rule names
+#     scripts/...              start/stop scripts and every file they source
+#     target/release/...       the daemon, daemonctl and FUSE host binaries
+#     SHA256SUMS               content hashes taken at install
+#
+# root:root, directories 0755, and the rule names that wrapper with exactly
+# one fixed argument each: `start`, `stop`, `restart`. The wrapper sets a fixed
+# root PATH, pins this worktree's socket, runtime and log paths, and runs the
+# copies with `--no-build`; sudo's env_reset drops the caller's environment
+# and the rule keeps none of it (no env_keep). Daemon settings
+# (AH_DAEMON_LOG_LEVEL, AGENTHARBORFS_FUSE_PASSTHROUGH, ...) are read from the
+# environment of `enable` and pinned in the wrapper.
+#
+# The cost: a rebuilt daemon reaches the root daemon only after `enable` runs
+# again, with a password (the approval of that build). This matches the
+# operator's decision on the daemon-development rule
+# (issues/2026-11-30-the-daemon-development-sudoers-rule-grants-passwordless-root-through-a-binary-path-the-developers-own-build-writes.org).
+#
+# The drop-in and install directory names embed the worktree identifier (the
+# one in the daemon's socket path, e.g. `main-9bb84e3e`), so worktrees keep
+# independent rules. scripts/check_sudoers_dropins.py checks what `render`
+# prints (scripts/test_check_sudoers_dropins.py).
 
 set -euo pipefail
 
@@ -23,17 +52,24 @@ set -euo pipefail
 # select it (specs/FS-Snapshots/FS-Snapshots-Overview.md § "Development Mode").
 export AH_DEV_MODE=1
 
-REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 ACTION="${1:-}"
 
-if [[ "$ACTION" != "enable" && "$ACTION" != "disable" ]]; then
-  echo "Usage: $0 {enable|disable}" >&2
-  exit 64
-fi
+# shellcheck source=lib/root-owned-install.sh
+source "$SCRIPT_DIR/lib/root-owned-install.sh"
 
-# Locate daemonctl for workspace-identifier derivation.  Built by the
-# Just target before invoking us, so it should exist by now.
+case "$ACTION" in
+enable | disable | uninstall | render | render-wrapper) ;;
+*)
+  echo "Usage: $0 {enable|disable|uninstall|render|render-wrapper}" >&2
+  exit 64
+  ;;
+esac
+
+# Locate daemonctl for workspace-identifier derivation. Built by the Just
+# target before invoking us, so it should exist by now.
 DAEMONCTL=""
 for candidate in "$TARGET_ROOT/release/ah-fs-snapshots-daemonctl" "$TARGET_ROOT/debug/ah-fs-snapshots-daemonctl"; do
   if [[ -x "$candidate" ]]; then
@@ -47,128 +83,211 @@ if [[ -z "$DAEMONCTL" ]]; then
   exit 1
 fi
 
-# Workspace identifier — extract from the daemon socket path so both we
-# and the daemon agree on the value.  Path looks like
-# /run/user/1000/agentharborfsd/<identifier>/ah-fs-snapshots-daemon; we want
-# the directory component just before the basename.
-SOCKET_PATH="$("$DAEMONCTL" print-socket-path)"
+# Workspace identifier: the directory component just before the socket's
+# basename (/run/user/1000/agentharborfsd/<identifier>/ah-fs-snapshots-daemon),
+# so we and the daemon agree on it. daemonctl runs as the developer here.
+SOCKET_PATH="$(env -u AH_FS_SNAPSHOTS_DAEMON_SOCKET "$DAEMONCTL" print-socket-path)"
 WORKSPACE_ID="$(basename "$(dirname "$SOCKET_PATH")")"
-if [[ -z "$WORKSPACE_ID" || "$WORKSPACE_ID" == "/" ]]; then
-  echo "ERROR: failed to derive workspace identifier from socket path: $SOCKET_PATH" >&2
+if ! ah_sudoers_word_ok "$WORKSPACE_ID"; then
+  echo "ERROR: cannot use workspace identifier '$WORKSPACE_ID' (from socket path $SOCKET_PATH) in a sudoers rule." >&2
+  exit 1
+fi
+
+# The account the rule is for. SUDO_USER is set by sudo itself; otherwise ask
+# the kernel, not $USER, which the caller's environment could set to ALL.
+USER_NAME="${SUDO_USER:-$(id -un)}"
+USER_UID="${SUDO_UID:-$(id -u)}"
+if ! ah_sudoers_word_ok "$USER_NAME" || [ "$USER_NAME" = "root" ]; then
+  echo "ERROR: refusing to write a sudoers rule for user '$USER_NAME'." >&2
   exit 1
 fi
 
 DROP_IN="/etc/sudoers.d/ah-agent-iteration-$WORKSPACE_ID"
-USER_NAME="${SUDO_USER:-$USER}"
+INSTALL_DIR="$AH_ROOT_INSTALL_PREFIX/iteration-$WORKSPACE_ID"
+WRAPPER="$INSTALL_DIR/ah-iteration-daemon"
 
-# Sudoers \`Cmnd_Alias\` identifiers must be all-caps alphanumerics +
-# underscore, starting with a letter.  The workspace identifier
-# (e.g. \`main-9bb84e3e\`) has a hyphen and lowercase chars, so build
-# a sanitized variant for use as the alias name.
-WORKSPACE_ID_ALIAS="$(echo "$WORKSPACE_ID" | tr -c '[:alnum:]' '_' | tr '[:lower:]' '[:upper:]')"
+# Sudoers `Cmnd_Alias` identifiers must be upper-case letters, digits and
+# underscores, starting with a letter.
+WORKSPACE_ID_ALIAS="$(printf '%s' "$WORKSPACE_ID" | tr -c '[:alnum:]' '_' | tr '[:lower:]' '[:upper:]')"
+ALIAS="AH_ITER_${WORKSPACE_ID_ALIAS}"
 
-case "$ACTION" in
-enable)
-  # Render the drop-in to a tempfile, validate via `visudo -c`, then
-  # install atomically as root.  visudo refuses to install if the
-  # syntax is wrong, which guards against bricking sudo access.
-  TMP="$(mktemp)"
-  trap 'rm -f "$TMP"' EXIT
-  cat >"$TMP" <<EOF
+render_drop_in() {
+  cat <<EOF
 # Managed by 'just enable-agent-iteration-on-daemon' for worktree:
 #     $REPO_ROOT
 # Workspace identifier: $WORKSPACE_ID
 # Remove with 'just disable-agent-iteration-on-daemon'.
 #
-# Grants $USER_NAME passwordless sudo for the three daemon-lifecycle
-# scripts in this worktree only.  The scripts internally invoke other
-# privileged commands (systemctl, systemd-run, mount, etc.); since
-# they're executed as root via this rule, those internal calls run
-# as root too and never re-prompt.
-#
-# Cmnd_Alias is required for per-command \`Defaults!\` overrides —
-# sudoers won't accept raw paths there.  The alias name embeds the
-# workspace identifier so multiple worktrees can co-exist without
-# alias collisions.
-Cmnd_Alias AH_ITER_${WORKSPACE_ID_ALIAS} = $REPO_ROOT/scripts/start-ah-fs-snapshots-daemon.sh, $REPO_ROOT/scripts/stop-ah-fs-snapshots-daemon.sh, $REPO_ROOT/scripts/restart-ah-fs-snapshots-daemon.sh
-# Preserve AH_DEV_MODE through sudo so the daemon binds its socket
-# at the worktree-suffixed path (\`/run/user/<uid>/agentharborfsd/<id>/\`)
-# that the user's daemonctl resolves to.  Without this, the daemon
-# would bind at the un-suffixed system-wide path while the user's
-# tools query the worktree-suffixed one — a silent split-brain.
-Defaults!AH_ITER_${WORKSPACE_ID_ALIAS} env_keep += "AH_DEV_MODE AH_DAEMON_LOG_LEVEL AH_DAEMON_RUST_LOG AGENTHARBORFS_FUSE_PASSTHROUGH AGENTHARBORFS_FUSE_PROFILE_OPS_FILE AGENTHARBORFS_FUSE_BACKSTORE AGENTHARBORFS_FUSE_HOSTFS_ROOT"
-$USER_NAME ALL=(root) NOPASSWD: AH_ITER_${WORKSPACE_ID_ALIAS}
+# Grants $USER_NAME passwordless start, stop and restart of this worktree's
+# test snapshots daemon through a root-owned wrapper and root-owned copies of
+# the lifecycle scripts and daemon binaries in $INSTALL_DIR
+# (hashes in its SHA256SUMS). Nothing in the checkout or its build directory
+# runs as root through this rule, each command takes exactly the one argument
+# listed, and no environment variable is kept.
+Cmnd_Alias $ALIAS = $WRAPPER start, $WRAPPER stop, $WRAPPER restart
+$USER_NAME ALL=(root) NOPASSWD: $ALIAS
 EOF
+}
 
-  # \`visudo -cf <file>\` validates syntax without requiring root —
-  # the file is just a regular tempfile in our own \$TMPDIR.  Avoiding
-  # \`sudo visudo\` here keeps validation independent of the NOPASSWD
-  # rule we're trying to install (which would create a chicken-and-egg
-  # problem on first install or after a sudo timestamp timeout).
-  if ! visudo -cf "$TMP" >/dev/null; then
+# The files the start and stop scripts source, relative to scripts/. They run
+# as root from the install directory, so every one of them is copied: none may
+# be read from the checkout.
+sourced_script_files() {
+  local script
+  for script in start-ah-fs-snapshots-daemon.sh stop-ah-fs-snapshots-daemon.sh; do
+    printf '%s\n' "$script"
+    grep -oE '^[[:space:]]*(source|\.) "\$SCRIPT_DIR/[A-Za-z0-9_./-]+"' "$SCRIPT_DIR/$script" |
+      sed -E 's/.*"\$SCRIPT_DIR\/([^"]+)"/\1/'
+  done | sort -u
+}
+
+# Daemon binaries the root daemon runs (the FUSE host and, on macOS, the
+# interpose daemon are its children).
+REQUIRED_BINARIES=(ah-fs-snapshots-daemon ah-fs-snapshots-daemonctl agentharborfs-fuse-host)
+OPTIONAL_BINARIES=(agentharborfs-daemon)
+
+# Settings the start script reads from the environment. sudo drops them, so the
+# values present when `enable` runs are pinned in the wrapper.
+PINNED_SETTINGS=(
+  AH_DAEMON_LOG_LEVEL AH_DAEMON_RUST_LOG AH_ZFS_NATIVE_PARENT
+  AGENTHARBORFS_FUSE_PASSTHROUGH AGENTHARBORFS_FUSE_PROFILE_OPS_FILE
+  AGENTHARBORFS_FUSE_BACKSTORE AGENTHARBORFS_HOSTFS_HANDLE_CACHE
+)
+
+render_wrapper() {
+  local root_bash="$1" root_path="$2"
+  local fuse_runtime_dir log_dir mount_point hostfs_root name
+  fuse_runtime_dir="$("$DAEMONCTL" print-fuse-runtime-dir)"
+  log_dir="$("$DAEMONCTL" print-log-dir)"
+  mount_point="$("$DAEMONCTL" print-mount-point)"
+  hostfs_root="${AGENTHARBORFS_FUSE_HOSTFS_ROOT:-$REPO_ROOT/tmp/agentharborfs-hostfs}"
+
+  printf '#!%s\n' "$root_bash"
+  cat <<'EOF'
+# Generated by scripts/manage-agent-iteration-sudoers.sh. Root-owned copy:
+# reinstall with `just enable-agent-iteration-on-daemon`, never edit in place.
+#
+# The only command the worktree's ah-agent-iteration sudoers drop-in names.
+# Runs the root-owned copies next to it with a fixed PATH and the worktree's
+# paths pinned below; nothing is taken from the caller's environment, PATH or
+# working directory.
+set -euo pipefail
+umask 022
+cd /
+EOF
+  printf 'PATH=%q\nexport PATH\n' "$root_path"
+  printf 'INSTALL_DIR=%q\n' "$INSTALL_DIR"
+  printf 'ROOT_BASH=%q\n' "$root_bash"
+  printf 'EXPECTED_SUDO_UID=%q\n' "$USER_UID"
+  cat <<'EOF'
+if [ -n "${SUDO_UID:-}" ] && [ "$SUDO_UID" != "$EXPECTED_SUDO_UID" ]; then
+  echo "ah-iteration-daemon: installed for uid $EXPECTED_SUDO_UID, invoked by uid $SUDO_UID" >&2
+  exit 1
+fi
+export CARGO_TARGET_DIR="$INSTALL_DIR/target"
+export AGENTHARBORFS_FUSE_HOST_BIN="$INSTALL_DIR/target/release/agentharborfs-fuse-host"
+export AGENTHARBORFS_INTERPOSE_DAEMON_BIN="$INSTALL_DIR/target/release/agentharborfs-daemon"
+EOF
+  printf 'export AH_ITERATION_SOCKET_PATH=%q\n' "$SOCKET_PATH"
+  printf 'export AGENTHARBORFS_FUSE_RUNTIME_DIR=%q\n' "$fuse_runtime_dir"
+  printf 'export AH_FS_SNAPSHOTS_LOG_DIR=%q\n' "$log_dir"
+  printf 'export AGENTHARBORFS_FUSE_MOUNT_POINT=%q\n' "$mount_point"
+  printf 'export AGENTHARBORFS_FUSE_HOSTFS_ROOT=%q\n' "$hostfs_root"
+  printf 'export AGENTHARBORFS_REPO_ROOT=%q\n' "$REPO_ROOT"
+  for name in "${PINNED_SETTINGS[@]}"; do
+    if [ -n "${!name:-}" ]; then
+      printf 'export %s=%q\n' "$name" "${!name}"
+    fi
+  done
+  cat <<'EOF'
+SCRIPTS="$INSTALL_DIR/scripts"
+case "$#:${1:-}" in
+1:start) exec "$ROOT_BASH" "$SCRIPTS/start-ah-fs-snapshots-daemon.sh" --no-build ;;
+1:stop) exec "$ROOT_BASH" "$SCRIPTS/stop-ah-fs-snapshots-daemon.sh" ;;
+1:restart)
+  "$ROOT_BASH" "$SCRIPTS/stop-ah-fs-snapshots-daemon.sh" || true
+  exec "$ROOT_BASH" "$SCRIPTS/start-ah-fs-snapshots-daemon.sh" --no-build
+  ;;
+*)
+  echo "Usage: $0 {start|stop|restart}" >&2
+  exit 64
+  ;;
+esac
+EOF
+}
+
+enable() {
+  local root_bash root_path rel bin src
+  root_bash="$(ah_resolve_root_tool bash)" || {
+    echo "ERROR: no root-owned bash on the system PATH ($AH_ROOT_PATH_CANDIDATES)." >&2
+    exit 1
+  }
+  root_path="$(ah_root_path)"
+
+  # What the install directory holds: "<destination>|<mode>|<source>".
+  local -a entries=()
+  while IFS= read -r rel; do
+    [ -f "$SCRIPT_DIR/$rel" ] || {
+      echo "ERROR: $SCRIPT_DIR/$rel (sourced by the daemon scripts) is missing." >&2
+      exit 1
+    }
+    entries+=("scripts/$rel|0644|$SCRIPT_DIR/$rel")
+  done < <(sourced_script_files)
+  for bin in "${REQUIRED_BINARIES[@]}" "${OPTIONAL_BINARIES[@]}"; do
+    src="$TARGET_ROOT/release/$bin"
+    if [ -x "$src" ]; then
+      entries+=("target/release/$bin|0755|$src")
+    elif [[ " ${REQUIRED_BINARIES[*]} " == *" $bin "* ]]; then
+      echo "ERROR: $src not found; 'just enable-agent-iteration-on-daemon' builds it first." >&2
+      exit 1
+    fi
+  done
+  WRAPPER_TEXT="$(render_wrapper "$root_bash" "$root_path")"
+  entries+=("ah-iteration-daemon|0755|var:WRAPPER_TEXT")
+  DROP_IN_TEXT="$(render_drop_in)"
+
+  # `visudo -cf <file>` validates syntax without root; root checks the
+  # installed copy again (ah_install_sudoers_drop_in).
+  local check
+  check="$(mktemp)"
+  printf '%s\n' "$DROP_IN_TEXT" >"$check"
+  if ! visudo -cf "$check" >/dev/null; then
     echo "ERROR: generated sudoers fragment failed visudo validation. Contents:" >&2
-    cat "$TMP" >&2
+    cat "$check" >&2
+    rm -f "$check"
     exit 1
   fi
+  rm -f "$check"
 
-  # /etc/sudoers.d/ may not exist (e.g. NixOS without the includedir
-  # directive in /etc/sudoers).  Create it and verify the system's
-  # sudoers actually includes it before claiming success.
-  sudo install -d -m 0750 -o root -g root /etc/sudoers.d
-  sudo install -m 0440 -o root -g root "$TMP" "$DROP_IN"
+  # Replace any earlier install: drop-in out first, copies next, drop-in last.
+  ah_uninstall_root_owned "$DROP_IN" "$INSTALL_DIR"
+  ah_install_root_owned_tree "$INSTALL_DIR" "${entries[@]}"
+  ah_install_sudoers_drop_in "$DROP_IN" "$DROP_IN_TEXT"
 
   echo
   echo "Installed: $DROP_IN"
+  echo "Root-owned copies: $INSTALL_DIR (hashes in SHA256SUMS)"
   echo
   echo "Granted commands (run these without password prompt):"
-  echo "  sudo $REPO_ROOT/scripts/start-ah-fs-snapshots-daemon.sh"
-  echo "  sudo $REPO_ROOT/scripts/stop-ah-fs-snapshots-daemon.sh"
-  echo "  sudo $REPO_ROOT/scripts/restart-ah-fs-snapshots-daemon.sh"
+  echo "  sudo $WRAPPER start"
+  echo "  sudo $WRAPPER stop"
+  echo "  sudo $WRAPPER restart"
   echo
+  echo "They run the daemon build installed now. After rebuilding the daemon,"
+  echo "run 'just enable-agent-iteration-on-daemon' again to install the new build."
+  echo
+  ah_report_drop_in_loaded "$DROP_IN" "$WRAPPER"
+}
 
-  # Verify the drop-in is actually being loaded.  A naive `sudo -nl
-  # <script>` check is fooled by broad rules like `(ALL : ALL)
-  # SETENV: ALL` (which permits the command but still requires a
-  # password); we need to confirm our specific drop-in file appears
-  # as a rule source AND that its options include `!authenticate`.
-  #
-  # `sudo -nll` prints a per-rule report with `Sudoers entry: <path>`
-  # headers.  If our drop-in is listed there, the system is reading
-  # it.  We pair that with a grep for `!authenticate` against the
-  # restart script to confirm the NOPASSWD tag survived.
-  rules="$(sudo -nll 2>/dev/null || true)"
-  if echo "$rules" | grep -qF "Sudoers entry: $DROP_IN" &&
-    echo "$rules" | awk -v p="$REPO_ROOT/scripts/restart-ah-fs-snapshots-daemon.sh" '
-            /^Sudoers entry:/ { in_block=0 }
-            $0 ~ "Sudoers entry: " p { next }
-            /Options:.*!authenticate/ { auth_off=1 }
-            $0 ~ p { in_block=1 }
-            END { exit !(auth_off && in_block) }
-         '; then
-    echo "Verified: drop-in is loaded by sudo and NOPASSWD applies."
-  else
-    echo "WARNING: drop-in installed but NOT picked up by sudo on this host."
-    echo
-    echo "  This usually means /etc/sudoers does not contain"
-    echo "      @includedir /etc/sudoers.d"
-    echo "  (or the older spelling \`#includedir\`).  On NixOS the file is"
-    echo "  generated from configuration.nix, so add this to your config:"
-    echo
-    echo "      security.sudo.extraConfig = ''"
-    echo "        @includedir /etc/sudoers.d"
-    echo "      '';"
-    echo
-    echo "  …then \`sudo nixos-rebuild switch\` and re-run this target."
-    echo "  Inspect live rules with: sudo -ll"
+case "$ACTION" in
+render) render_drop_in ;;
+render-wrapper)
+  ROOT_BASH="$(ah_resolve_root_tool bash)" || {
+    echo "ERROR: no root-owned bash on the system PATH ($AH_ROOT_PATH_CANDIDATES)." >&2
     exit 1
-  fi
+  }
+  render_wrapper "$ROOT_BASH" "$(ah_root_path)"
   ;;
-disable)
-  if [[ -f "$DROP_IN" ]]; then
-    sudo rm -f "$DROP_IN"
-    echo "Removed: $DROP_IN"
-  else
-    echo "Nothing to remove at $DROP_IN"
-  fi
-  ;;
+enable) enable ;;
+disable | uninstall) ah_uninstall_root_owned "$DROP_IN" "$INSTALL_DIR" ;;
 esac
