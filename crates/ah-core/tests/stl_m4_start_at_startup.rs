@@ -172,8 +172,9 @@ fn test_start_at_startup_off_removes_both_login_registrations() {
 /// active unit loaded after its file is removed, so the running process
 /// carries on until it exits by itself.
 ///
-/// Regression test for
-/// issues/2026-12-08-ah-server-autostart-disable-stops-the-running-daemon-unit-on-linux.org.
+/// Regression test for the issue recorded 2026-12-08, "`ah server autostart
+/// disable` stops the running daemon's unit on Linux" (its record was deleted
+/// with the fix).
 #[test]
 fn test_start_at_startup_off_on_linux_stops_no_running_unit() {
     let temp = tempfile::tempdir().unwrap();

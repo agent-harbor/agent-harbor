@@ -2195,6 +2195,14 @@ impl<'r> AutostartEngine<'r> {
 
     /// Deactivate the registration. Removing something that is not there is a
     /// success, not an error.
+    ///
+    /// It removes only the login registration and leaves a running service
+    /// alone: a running daemon idles out as any on-demand daemon does, and a
+    /// running tray keeps running until it quits
+    /// (specs/Auto-Daemonization.md § Toggling afterwards). On Linux no
+    /// `systemctl --user stop` is run; systemd keeps an active unit loaded
+    /// after its file is removed. macOS still boots the agent out of launchd
+    /// (`launchctl bootout`), which stops it.
     pub fn disable(&self, spec: &AutostartSpec) -> Result<AutostartOutcome, AutostartError> {
         self.guard_real_host("remove")?;
         if !self.platform.is_supported() {
@@ -2378,10 +2386,11 @@ impl<'r> AutostartEngine<'r> {
             unit_path.exists() || wants_paths.iter().any(|path| path.symlink_metadata().is_ok());
         let _ = before;
 
-        let _ = self.exec(&CommandSpec::new(
-            "systemctl",
-            ["--user", "stop", self.app.systemd_unit_name],
-        ));
+        // No `systemctl --user stop`: removing the registration leaves a
+        // running service alone (specs/Auto-Daemonization.md § Toggling
+        // afterwards). systemd keeps an active unit loaded after its file is
+        // removed and reloaded, so the running process carries on until it
+        // exits by itself (the daemon idles out, the tray quits).
         for wants_path in &wants_paths {
             remove_file_if_exists(wants_path)
                 .with_context(|| format!("remove {}", wants_path.display()))
