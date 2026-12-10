@@ -7,9 +7,12 @@
  * services (`stand-ins/auth.ts`), on a hosted deployment; the play functions
  * press Accept.
  *
- * States covered: ValidInvitation (ready to accept), Loading (the acceptance
- * in flight), ExpiredInvitation (the server refuses it), InvalidLink (no
- * token: an error and no Accept).
+ * States covered: ValidInvitation (the details and Accept), LoadingDetails
+ * (the details' skeleton), Loading (the acceptance in flight),
+ * ExpiredInvitation (the server refuses it), InvalidLink (no token: an error
+ * and no Accept), NoLongerValid (a token the server does not know),
+ * AlreadyUsed (an accepted invitation: "Sign in"), AnotherAccount (signed in
+ * as another email than the invited one).
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
@@ -18,7 +21,11 @@ import { userEvent, within } from 'storybook/test';
 import { InviteAcceptPageView } from '../../pages/auth/InviteAcceptPageView';
 import { createInviteAcceptPageVM } from '../../pages/auth/invite-accept-page-vm';
 import { standInServices } from '../../stand-ins';
-import { createStandInAuthPageServices, type StandInAuthOptions } from '../../stand-ins/auth';
+import {
+  STAND_IN_INVITATION,
+  createStandInAuthPageServices,
+  type StandInAuthOptions,
+} from '../../stand-ins/auth';
 import { AuthPageFrame } from './auth-page';
 
 function page(token: string, options: StandInAuthOptions = {}) {
@@ -50,8 +57,13 @@ async function pressAccept({ canvasElement }: { canvasElement: HTMLElement }) {
   await userEvent.click(await canvas.findByRole('button', { name: 'Accept invitation' }));
 }
 
-/** A valid invitation, ready to accept. */
+/** A valid invitation: who invited you, to which organization, as what; ready to accept. */
 export const ValidInvitation: Story = { render: () => page('invite-abc-123') };
+
+/** The invitation's details while they load: a skeleton of their lines, no Accept. */
+export const LoadingDetails: Story = {
+  render: () => page('invite-details-loading', { invitation: 'pending' }),
+};
 
 /** Accepting: the play function presses Accept; the request never answers. */
 export const Loading: Story = {
@@ -76,3 +88,30 @@ export const ExpiredInvitation: Story = {
 
 /** Invalid link: no token in the URL path. */
 export const InvalidLink: Story = { render: () => page('') };
+
+/** A token the server does not know (revoked or mistyped): no longer valid, no Accept. */
+export const NoLongerValid: Story = {
+  render: () => page('invite-revoked', { invitation: 'not-found' }),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    await within(canvasElement).findByText(/no longer valid/i);
+  },
+};
+
+/** An invitation already accepted: it says so and offers "Sign in", no Accept. */
+export const AlreadyUsed: Story = {
+  render: () => page('invite-used', { invitation: { ...STAND_IN_INVITATION, status: 'accepted' } }),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    await within(canvasElement).findByText(/already been used/i);
+  },
+};
+
+/**
+ * Signed in as bob@example.com, the invitation is for alice@example.com: the
+ * card names both and offers to sign in as the invited one.
+ */
+export const AnotherAccount: Story = {
+  render: () => page('invite-another-account', { signedInEmail: 'bob@example.com' }),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    await within(canvasElement).findByRole('button', { name: 'Sign in as alice@example.com' });
+  },
+};

@@ -42,6 +42,8 @@ export {
   InviteAcceptView,
   type InviteAcceptViewProps,
   type InviteAcceptViewState,
+  type InviteDetails,
+  type InviteLinkState,
 } from './InviteAcceptView.js';
 export {
   VerifyEmailView,
