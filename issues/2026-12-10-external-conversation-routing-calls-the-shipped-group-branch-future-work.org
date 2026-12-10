@@ -1,0 +1,45 @@
+#+TITLE: External-Conversation-Routing calls the group-chat branch future work, but it shipped
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: specs/External-Conversation-Routing.md
+  :kind: stale
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =specs/External-Conversation-Routing.md:87-90, :140-143@3f2dea326c= say
+  the group branch is future work; Telegram-Chat M7 is done and
+  =chat_room_bindings= (=crates/ah-bot-manager/src/room_bindings.rs=) and
+  Flows A/B exist.
+
+  Severity: low. The spec contradicts the shipped code.
+
+* Expected
+
+  Update the text.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only.
+
+* Related
+
+  - =issues/2026-12-10-group-chat-connect-flow-b-always-answers-no-workspaces-available-in-production.org= (Flow B shipped but is not wired in production).
+  - =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, finding ECR-5.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate this: it is documentation text the code
+  has moved past. It is confirmed by an independent reader re-checking the
+  quotes in * Observed against the cited code at the current tip, and
+  closed by the edit to the document.

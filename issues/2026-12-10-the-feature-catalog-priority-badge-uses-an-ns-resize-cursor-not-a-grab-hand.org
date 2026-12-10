@@ -1,0 +1,31 @@
+#+TITLE: The feature catalog's priority badge uses an ns-resize cursor, not the grab hand
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/shared/src/components/task-details/FeatureCatalog.tsx= (=PriorityBadge=)
+  :spec: =specs/Design-System/WebUI/dashboard.md= DASH-42
+  :severity: low -- cursor differs from two specs
+  :END:
+
+* Observed
+
+  =props.editable ? 'cursor-ns-resize touch-none' : 'cursor-default'= (=webui/shared/src/components/task-details/FeatureCatalog.tsx:260@0abed1535a=).
+
+* Expected
+
+  specs/Design-System/WebUI/dashboard.md:275-276@0abed1535a (DASH-42): "priority badge draggable with a grab cursor"; specs/Feature-Catalog-WebUI.md:46: "The cursor changes to a grab hand."
+
+* Evidence
+
+  Read of FeatureCatalog.tsx:255-270@0abed1535a. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  Either amend both specs to ns-resize (it reads as vertical scrubbing) or change the class.
+
+* Related
+
+  —

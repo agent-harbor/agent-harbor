@@ -1,0 +1,97 @@
+#+TITLE: Desktop automation scripts get no ah global, so the ah.requestHumanAttention and ah.desktop.pacing APIs Computer-Use.md promises do not exist, while M8.b and M9 are marked completed
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: crates/ah-cli/src/use_cmd/desktop/script_runner.rs (=generate_desktop_wrapper=), crates/ah-cli/src/use_cmd/desktop/substrate_runner.rs (the GuiAssert script prelude), crates/ah-notification-routing/src/request_attention.rs (=desktop_request_human_attention=), milestones/Computer-Use/Computer-Use.milestones.org (M8.b, M9)
+  :spec: specs/Computer-Use/Computer-Use.md § Tier 2.5: Human-Cadence Options (idle pacing helper), § Human-attention handoff API
+  :kind: gap
+  :severity: medium
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  A script run by =ah desktop run-script= (or =desktop_run_script=) is wrapped in a generated
+  prelude that defines one global, =desktop=. On the native runner (=generate_desktop_wrapper=)
+  it has =getTree=, =findElements=, =doAction=, =type=, =key=, =click=, =screenshot= and =sleep=;
+  on the GuiAssert runner (the Linux default) the same set plus =getElement=, =getText= and
+  =focus=. Neither prelude defines =ah=. A desktop script that calls
+  =await ah.requestHumanAttention({...})= or =ah.desktop.pacing.wait_for_natural_send_window()=
+  therefore stops with =ReferenceError: ah is not defined=.
+
+  The Rust half of the handoff exists as a library function only:
+  =desktop_request_human_attention= and the =DesktopHandoffUrlResolver= trait in
+  =ah-notification-routing= are re-exported by that crate and called by nothing else in the
+  workspace, so no desktop process publishes a handoff or fills =visual_handoff_url= from a
+  RustDesk or VNC surface.
+
+  The milestone file marks both pieces of work =completed= (2026-06-09) while recording their
+  script-facing deliverables as deferred: M8.b "[-] JS binding inside the Electron-hosted
+  scripting runtime (deferred; no Electron host in tree yet)" and M9 "[-] =ah.requestHumanAttention=
+  JS API in the desktop runtime (deferred; gated on the Electron-hosted scripting host that is
+  not yet in tree)". The host they wait for is no longer the plan: the desktop script host is
+  =ah desktop run-script= (M2.c, done), and Computer-Use.md § Electron Node.js Runtime now says
+  scripts never run Electron as Node.js and run on =node= (Linux, Windows) or =ah-node=
+  (macOS). With both milestones closed, nothing schedules the binding.
+
+* Expected
+
+  Computer-Use.md § Tier 2.5: "The idle pacing helper (=ah.pacing.wait_for_natural_send_window=)
+  is available from desktop automation scripts as =ah.desktop.pacing.wait_for_natural_send_window=
+  with identical semantics; it is implemented by the same =ah-automation-pacing= crate."
+
+  § Human-attention handoff API: "Desktop automation scripts call the same
+  =ah.requestHumanAttention(opts)= API that =ah browser= exposes; the host populates the
+  =visual_handoff_url= field of the resulting =Notification= from the active RustDesk session (or
+  VNC fallback) ... The session's idle TTL is paused while awaiting the response.", with a desktop
+  script example that awaits it. The browser side has this global (Browser-Command.md § The
+  injected =ah= global).
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  At agents 3ea0520f, inferred from reading; nothing was run:
+  - =specs/Computer-Use/Computer-Use.md=: line 280 (pacing helper), lines 1061-1080 (handoff API
+    and example), lines 1115-1120 (§ Electron Node.js Runtime).
+  - =crates/ah-cli/src/use_cmd/desktop/script_runner.rs=: lines 97-423 (=generate_desktop_wrapper=;
+    =const desktop= at 286, no =ah=).
+  - =crates/ah-cli/src/use_cmd/desktop/substrate_runner.rs=: lines 512-557 (the GuiAssert
+    prelude's =const desktop=, no =ah=).
+  - =crates/ah-notification-routing/src/request_attention.rs=: lines 560 and 583
+    (=DesktopHandoffUrlResolver=, =desktop_request_human_attention=); its only reference outside
+    the file is the re-export in =crates/ah-notification-routing/src/lib.rs:215= (searched
+    =crates/= for both names).
+  - =milestones/Computer-Use/Computer-Use.milestones.org= (object store): lines 5271-5314 (M8.b,
+    =status: completed=, the binding =[-]= at 5301), 5316-5386 (M9, =status: completed=, the JS
+    API =[-]= at 5363).
+  - =specs/Browser-Automation/Browser-Command.md=: lines 450-470 (the browser's injected =ah=).
+
+* Suggested direction
+
+  Inject an =ah= object into both desktop preludes, with =requestHumanAttention= going over the
+  same host bridge =ah browser run-script= uses (and a =DesktopHandoffUrlResolver= backed by the
+  session's remote-view registry) and =desktop.pacing.wait_for_natural_send_window= delegating to
+  =ah-automation-pacing=. Reopen M8.b and M9 (or open a follow-up milestone) so the work has a
+  home; alternatively mark both spec passages as planned.
+
+* Related
+
+  - =issues/2026-12-10-the-run-script-desktop-api-lacks-launch-and-wait-and-reports-success-for-actions-it-does-not-perform.org=:
+    other gaps in the same script API.
+  - =issues/2026-12-10-computer-use-makes-rustdesk-the-webui-intervention-path-and-novnc-a-diagnostic-while-interactive-login-requests-serves-logins-through-novnc.org=:
+    which surface the handoff URL would name.
+
+* Confirmation
+
+  Not yet confirmed. A run-script test on the Linux fixture session (beside the existing
+  run-script e2e): run a script whose body is =console.log(typeof ah)=; today it prints
+  =undefined= on both substrates (=--substrate native= and the default), and a script calling
+  =ah.requestHumanAttention({...})= fails with =ReferenceError: ah is not defined=. With the
+  binding, a script calling =ah.requestHumanAttention({kind: 'two_factor', ...,
+  expect_response: true})= against a test notification router publishes one =Notification=
+  whose =payload.extras.visual_handoff_url= names the session's remote-view surface, and resolves
+  with the posted response. Negative control: =typeof desktop= is ="object"= in the same run.

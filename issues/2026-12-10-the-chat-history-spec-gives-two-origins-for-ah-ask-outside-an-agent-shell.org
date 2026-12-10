@@ -1,0 +1,59 @@
+#+TITLE: Encrypted-Chat-History-Database gives =ah ask= outside an agent shell two different origins (=human= vs =agent_ask=)
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: specs/Encrypted-Chat-History-Database.md, crates/ah-local-db/src/chat_history.rs
+  :kind: contradiction
+  :severity: medium
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  §1 :186@3f2dea326c says =human=; §5.2 :934 says =agent_ask=.
+  =ChatOrigin::from_ask_env=
+  (=crates/ah-local-db/src/chat_history.rs:813-847=) returns
+  =Human{Cli}=.
+
+  Severity: medium. The origin decides sidebar visibility and =source:=
+  search.
+
+* Expected
+
+  One origin; it decides whether such chats appear in the default
+  =HumanOnly= sidebar and in hub =source:= search, which planned HSS6 work
+  depends on.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only.
+
+* Related
+
+  - =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, finding ECHD-6.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate this: two statements in the project's
+  documents disagree. It is confirmed by an independent reader re-checking
+  the quotes in * Observed against both sections at the current tip, and
+  closed by the edit that makes them agree. If §5.2 wins, a unit test of
+  =ChatOrigin::from_ask_env= with =IN_AGENT_SHELL= unset expects
+  =AgentAsk { in_agent_shell: false, .. }= (fails today); with it set,
+  =AgentAsk { in_agent_shell: true, .. }= (control).
+
+* Decision needed
+
+  Is an =ah ask= outside an agent shell a human chat (§1, and the code
+  today) or an agent consultation with =in_agent_shell = 0= (§5.2)? The
+  first keeps such chats in the default human sidebar; the second hides
+  them by default and changes their =source:= in hub search, which HSS6
+  plans on. The answer edits the other section, and =from_ask_env= if §5.2
+  wins.

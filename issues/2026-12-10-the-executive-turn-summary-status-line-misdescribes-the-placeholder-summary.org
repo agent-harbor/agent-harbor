@@ -1,0 +1,44 @@
+#+TITLE: Executive-Turn-Summary's status line says the placeholder writes closing prose; it builds a facts-only summary
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: specs/Executive-Turn-Summary.md
+  :kind: stale
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =specs/Executive-Turn-Summary.md:8-9@3f2dea326c= (the status line) says
+  "the turn's own closing prose stands for the summary"; =summarize()=
+  (=webui/shared/src/lib/activity-feed/gui-styles.ts:272@3f2dea326c=)
+  builds a facts-only summary ("Facts only — it never quotes the agent's
+  own prose").
+
+* Expected
+
+  The status line describes what is built.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only. Audit item ETS-6 in
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate this: it is documentation text the code
+  has moved past. It is confirmed by an independent reader re-checking the
+  quotes in * Observed against the cited code at the current tip, and
+  closed by the edit to the document.

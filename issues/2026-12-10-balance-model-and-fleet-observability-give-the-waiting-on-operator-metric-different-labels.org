@@ -1,0 +1,50 @@
+#+TITLE: Balance-Model and Fleet-Observability give the ah_fleet_balance_waiting_on_operator metric different labels
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: specs only (no balance metric is exported yet; FBAL-M4)
+  :spec: specs/Fleet-Balance/Balance-Model.md § Interfaces (Metrics); specs/Fleet-Observability.md § 5.2
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-fb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Balance-Model.md line 496 lists =ah_fleet_balance_waiting_on_operator{pool}=
+  (gauge). Fleet-Observability.md § 5.2, line 700, lists the same metric with
+  the labels =pool= and =kind= (=specs=, =plans=, =initiatives=, =inbox=,
+  =issues=). Balance-Model.md lines 499-502 call § 5.2 "the full table ...
+  with types, labels, units and HELP text", so the two specs disagree on a
+  label set that dashboards and alerts query. No code exports the metric yet
+  (=git grep ah_fleet_balance_ 3ea0520f05 -- crates= finds none).
+
+* Expected
+
+  One label set in both specs. The per-kind split of § 5.2 matches the
+  snapshot's =waiting_on_operator= object.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - =specs/Fleet-Balance/Balance-Model.md=: lines 493-502
+  - =specs/Fleet-Observability.md=: line 700 (=ah_fleet_balance_waiting_on_operator=, labels =pool=, =kind=)
+  - =milestones/2026-11-18-Fleet-Balance-Feed.milestones.org=: FBAL-M4 ("The metrics listed in Balance-Model.md Interfaces")
+
+* Related
+
+  None found (searched issues/ for ah_fleet_balance, waiting_on_operator metric).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A documentation check now. When FBAL-M4 exports the balance metrics, an
+  exposition test asserts that =ah_fleet_balance_waiting_on_operator= carries
+  exactly the labels the one spec names. Negative control:
+  =ah_fleet_balance_sessions{pool,resource}=, on which both specs agree.

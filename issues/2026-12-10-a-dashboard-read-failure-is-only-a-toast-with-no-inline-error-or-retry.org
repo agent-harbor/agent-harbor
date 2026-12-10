@@ -1,0 +1,35 @@
+#+TITLE: A dashboard read failure is only a toast, with no inline error line or Retry above the grid
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/contexts/SessionContext.tsx= (=refreshSessions=), =webui/app/src/pages/dashboard/DashboardPageView.tsx=
+  :spec: =specs/Design-System/WebUI/dashboard.md= DASH-29, § 2.5 Dashboard states
+  :severity: medium -- a failed read has no persistent, recoverable state on the page
+  :END:
+
+* Observed
+
+  A failed session refresh logs and raises a toast: =addToast('error', 'Failed to refresh session list.
+  Please try again.')= (=webui/app/src/contexts/SessionContext.tsx:239-241@0abed1535a=). The page view
+  and its VM (=dashboard-page-vm.ts:35-36=, =ready= only tests that every read returned) have no error
+  state, no inline line and no Retry control; =grep -n "Retry" webui/app/src/pages/dashboard/*
+  webui/app/src/components/task-feed -r= finds none.
+
+* Expected
+
+  specs/Design-System/WebUI/dashboard.md:203-205@0abed1535a (DASH-29): "a one-line inline error above the grid with Retry; the last good list stays".
+
+* Evidence
+
+  Reads named above. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  Story =pages-dashboard--load-error= (missing in § 9) with a failing read: expect a =role=alert= line above the grid with a Retry button and the previous cards still listed.
+
+* Related
+
+  TDP-AREQ12; spec-audit.md HOME-23..27/DASH-27..29.

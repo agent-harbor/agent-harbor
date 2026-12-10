@@ -1,10 +1,13 @@
 #+TITLE: The ZCode session writer copies a live WAL-mode store file by file instead of with the SQLite backup API
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents 0abed1535a29 (read, not run)
+  :observed_in: agent-harbor agents @ 0abed1535a29 (spec-vs-implementation audit, code reading; not run)
   :area: =specs/3rd-Party-Agents/Zai-ZCode.md= (§ Session storage); =with_staged_store= in =crates/ah-agents/src/zcode_session/session_writer.rs=
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-3p-c, spec-vs-implementation audit, 2026-12-10
   :END:
 
 * Observed
@@ -27,14 +30,21 @@
 
 * Evidence
 
+  Inferred from reading at 0abed1535a29 (re-checked at 70a2eb2caeb7); nothing was run.
+
   - =grep -n -A25 'fn with_staged_store' crates/ah-agents/src/zcode_session/session_writer.rs=
-  - Test idea: stage from a store while a thread keeps inserting parts and
-    checkpointing, then run =PRAGMA integrity_check= and compare row counts
-    on the staged copy.
 
   Severity: low to medium (a corrupt or inconsistent fork seed under
   concurrent writes).
 
 * Related
 
-  - Audit ledger =Measurements/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+  - Audit ledger =docs/audits/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: stage from a store while a thread keeps inserting parts and
+  checkpointing, then run =PRAGMA integrity_check= and compare row counts
+  on the staged copy.

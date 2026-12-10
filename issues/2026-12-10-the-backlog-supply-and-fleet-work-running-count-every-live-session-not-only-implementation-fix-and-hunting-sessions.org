@@ -1,0 +1,63 @@
+#+TITLE: The backlog supply and fleet.work.running count every live session, not only implementation, fix and hunting sessions
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-rest-server/src/fleet_balance/gather.rs (=gather_inputs=, =LIVE_STATUSES=), crates/ah-fleet-balance/src/balance.rs (=PoolAcc::work=, =compute=)
+  :spec: specs/Fleet-Balance/Balance-Model.md § Backlog supply B (=running_work=), § Snapshot additions (=fleet.work=)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-fb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =gather_inputs= reads every session of the organization and counts as
+  running work each one whose status is =provisioning=, =running= or
+  =resuming= and that is not waiting in the inbox (=LIVE_STATUSES=), whatever
+  the session is for. A Manager session (task label =ah.manager.role=), a
+  planning, dreaming or interview session, or an acquisition review counts the
+  same as an implementation session. The count is =ClassWork::running=, which
+  the model adds into the backlog supply =B = running + ready=
+  (=PoolAcc::work=, =Supplies::backlog=) and reports as =fleet.work.running=.
+
+  Compute and inference rightly count every running session, since each one
+  uses both; the backlog supply, though, grows with sessions that are not work
+  from the backlog, which can hide a backlog deficit and inflates the popup's
+  running count.
+
+* Expected
+
+  Balance-Model.md lines 220-225: "=B = running_work + ready_work= ...
+  =running_work= is the live implementation, fix and hunting sessions." The
+  schema's =fleet.work.running= ("running_work: live implementation, fix and
+  hunting sessions, excluding sessions blocked in the inbox") and the contract
+  type's doc comment say the same.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - =specs/Fleet-Balance/Balance-Model.md=: lines 220-225, 709-711
+  - =specs/Schemas/fleet-balance-snapshot.v1.schema.json=: line 477 (=fleet.work.running=)
+  - =crates/ah-rest-api-contract/src/fleet_balance.rs=: line 513 (=FleetWork::running= doc)
+  - =crates/ah-rest-server/src/fleet_balance/gather.rs=: lines 66-73 (=LIVE_STATUSES=), lines 139-158 (every live session of the organization, no filter by purpose)
+  - =crates/ah-fleet-balance/src/balance.rs=: lines 190-192 (=PoolAcc::work=), line 347 (=backlog=), line 408 (=fleet.work.running=)
+
+* Related
+
+  None found (searched issues/ for running work, running_work, manager session).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  In =crates/ah-rest-server/tests/fleet_balance_live.rs= (as
+  =test_fleet_work_counts_running_and_waiting_from_placements_and_the_inbox=
+  builds live sessions): two live sessions, one a Manager session (task label
+  =ah.manager.role=) and one an implementation task, and no ready work: expect
+  =fleet.work.running == 1= and pool =any='s =backlog == 1=; today both are 2.
+  Negative control: two implementation sessions give 2 and 2 before and after.

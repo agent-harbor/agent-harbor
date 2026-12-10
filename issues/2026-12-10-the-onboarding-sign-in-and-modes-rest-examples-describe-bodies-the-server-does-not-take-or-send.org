@@ -1,0 +1,104 @@
+#+TITLE: The REST examples for =POST /api/onboard/sign-in=, =sign-in/status= and =POST /api/onboard/modes= describe bodies the server neither takes nor sends
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f0
+  :area: specs/User-Onboarding.md § REST API Endpoints → Action Endpoints; crates/ah-rest-server/src/handlers/onboard.rs (=SignInRequest=, =SignInPromptBody=, =sign_in_status=, =SetModeRequest=, =ResidentModesBody=, =ModeStatusBody=)
+  :spec: specs/User-Onboarding.md § REST API Endpoints, § GUI Step 2 Flow, § GUI Step 4 Behavior
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The server's wire contract (=crates/ah-rest-server/src/handlers/onboard.rs@3ea0520f0=),
+  which the Electron wizard follows:
+
+  - =POST /api/onboard/sign-in= takes ={ "server"?: string }= only
+    (=SignInRequest=, =:477-480=, camelCase). There is no =mode= and no
+    =device_name=; extra fields are ignored. The flow is always the device grant,
+    and the device name always comes from =ah_device_id::resolve_device_name(None)=
+    (=crates/ah-cli/src/onboard/backend.rs:518-530@3ea0520f0=). The answer is
+    ={ "verificationUri"?, "verificationUriComplete"?, "userCode"? }=
+    (=SignInPromptBody=, =:490-497=): no =flow_id=, no =mode=, no =expires_in=,
+    and camelCase keys.
+  - =GET /api/onboard/sign-in/status= takes no query parameter
+    (=sign_in_status=, =:662-670=). It reports the machine's platform connection,
+    not the state of a flow; a failed or expired grant is not reported at all
+    (the spawned task returns on error without writing anything,
+    =backend.rs:523-534=).
+  - =POST /api/onboard/modes= switches ONE mode per call:
+    ={ "mode": "autostart" | "accept-remote-tasks", "enabled": bool }=
+    (=SetModeRequest=, =:502-506=; anything else is 400 "unknown resident mode",
+    =:691-698=). The answer is camelCase
+    ={ "autostart", "acceptRemoteTasks", "quickLaunchShortcuts", "alwaysOnVoice" }=,
+    each ={ "enabled", "available", "reason"? }= (=ResidentModesBody=,
+    =ModeStatusBody=, =:434-461=): a human sentence instead of the
+    =unavailable_reason= variant, and no =registration=. The GUI posts once per
+    available toggle (=modesToPost=,
+    =electron-app/src/main/onboarding-wizard/fleet-steps.ts:92-107@3ea0520f0=).
+
+  A client written from the spec sends ={ "autostart": true, "accept_remote_tasks": true }=
+  and gets 422 (missing =mode= / =enabled=); reads =verification_uri=,
+  =user_code=, =flow_id= and =expires_in= and finds none of them; and reads
+  =accept_remote_tasks.unavailable_reason= and =autostart.registration= and
+  finds neither.
+
+* Expected
+
+  =specs/User-Onboarding.md:491-543@3ea0520f0=:
+
+  #+begin_example
+  // POST /api/onboard/sign-in
+  { "server": "https://agent-harbor.com", "mode": "browser", "device_name": "alice-mbp" }
+  // Response
+  { "flow_id": "01JB…", "mode": "device-code", "verification_uri": "…",
+    "user_code": "WXYZ-1234", "expires_in": 900 }
+  // GET /api/onboard/sign-in/status?flow_id=01JB…
+  // POST /api/onboard/modes
+  // Request (omitted modes are left unchanged):
+  { "autostart": true, "accept_remote_tasks": true }
+  // Response — the resolved state of every mode, not an echo of the request:
+  { "autostart": { "enabled": true, "unavailable_reason": null,
+                   "registration": "/Users/alice/Library/LaunchAgents/…" },
+    "accept_remote_tasks": { "enabled": true, "unavailable_reason": null }, … }
+  #+end_example
+
+  =specs/User-Onboarding.md:1615@3ea0520f0= (GUI Step 4): "'Continue' posts the
+  resolved mode set once to =POST /api/onboard/modes=."
+  =specs/User-Onboarding.md:1472-1476@3ea0520f0= (GUI Step 2): "In =browser=
+  mode the main process opens a dedicated provider-auth =BrowserWindow= on the
+  platform sign-in page ...; in =device-code= mode the wizard displays the
+  verification URL and user code".
+
+  The spec also contradicts itself: the same GUI Step 2 says "The prompt carries
+  no expiry, so the wizard bounds the wait at 10 minutes"
+  (=specs/User-Onboarding.md:1479-1480@3ea0520f0=), which matches the server and
+  not the =expires_in: 900= of the example.
+
+* Evidence
+
+  Found by reading code at 3ea0520f0; nothing was run.
+
+  - Code read: the structs and handlers above, =backend.rs:495-562=,
+    =fleet-steps.ts=, =wizard-api-client.ts:247-285= (the GUI's calls).
+  - Either the examples (and the GUI Step 4 sentence and the =browser= mode)
+    are amended to the M6 wire contract, or the server grows the documented
+    one. The wire contract is the one the shipped Electron wizard depends on.
+
+* Related
+
+  - issues/2026-11-07-onboarding-status-examples-show-an-executor-id-the-body-must-not-carry.org (the same drift for the =platformConnection= / =sign-in/status= enrollment block)
+  - issues/2026-11-05-mode-unavailable-unmanaged-is-in-the-code-but-not-in-the-specs-list.org (the =ModeUnavailable= list)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: a contract test in =crates/ah-rest-server/tests/onboard_api_test.rs=
+  that posts the spec's example bodies and checks the answers against the
+  spec's examples; today the modes request fails with 422 and the sign-in
+  answer has none of the five keys.

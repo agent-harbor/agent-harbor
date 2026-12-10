@@ -1,0 +1,73 @@
+#+TITLE: =POST /api/v1/agentharborfs/branches/<bid>/prefetch= blocks until every blob is fetched, aborts on the first failed blob, and warms =node_modules/= and =target/= through its recent-files set
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/ah-rest-server/src/agentharborfs_snapshots.rs= (=ImportedBranchRuntime::prefetch=, =prefetch_entries=, =is_default_prefetch_excluded=); =crates/ah-rest-server/src/handlers/agentharborfs.rs= (=prefetch_branch=)
+  :spec: =specs/AgentHarborFS/Cross-Machine-Branch-Sharing.md= (§Prefetch and warm-up; §Daemon API =POST .../prefetch=; §Risks, warming =node_modules=/=target/=)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - The handler awaits the whole prefetch before answering
+    (=handlers/agentharborfs.rs:359-373@3ea0520f05=: =spawn_blocking(... prefetch_branch ...).await=).
+    =prefetch= fetches each selected blob in turn and returns =?= on the first error,
+    so the counts gathered so far are lost (=agentharborfs_snapshots.rs:3833-3857@3ea0520f05=, line 3846).
+  - =prefetch_entries= selects files that are not default-excluded, then adds "the
+    200 most recent" files with no exclusion test (=3859-3901=):
+    #+begin_src rust
+    let mut recent = self.manifest.entries.iter()
+        .filter(|entry| entry.kind == AgentHarborFsManifestEntryKind::File)
+        .filter(|entry| !filters_present || entry_matches_prefetch_filters(entry, request))
+    ...
+    for entry in recent.into_iter().take(200) { selected.insert(entry.path.clone(), entry); }
+    #+end_src
+    Files under =node_modules/=, =target/= or =.git/= with recent mtimes are
+    therefore prefetched.
+  - "Not in =.gitignore=" is approximated by a fixed name list
+    (=.git node_modules target dist build .next .cache=, =4258-4265=).
+  - =limit= truncates the set in path order (=3899-3900=), not by likelihood.
+
+  Severity: the warm-up the editors call on focus holds the request open for the
+  whole transfer. One bad blob fails the request and discards the progress
+  report, and the warm-up downloads the directories the spec says it must not.
+
+* Expected
+
+  - Spec line 241: =POST /api/v1/agentharborfs/branches/<bid>/prefetch → kicks off background fetch=,
+    with progress read from =GET .../status= (line 242).
+  - Line 229: the "likely to be opened soon" set is "all files that are not in
+    =.gitignore=, plus the top 200 most-recently-modified files", so that the first
+    open feels responsive "without warming up node_modules or build artifacts".
+  - Line 364 (Risks): "The lazy-fetch path treats blobs in default-excluded dirs as
+    'fetch only on explicit read', not prefetch."
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  - The two spec passages disagree on whether the top-200 set may include excluded
+    directories. The Risks row is the explicit rule.
+  - Today the "most recent" ordering is not a real recency signal at all: every
+    manifest mtime is the snapshot's export time. See
+    =2026-12-10-rest-snapshot-content-is-materialized-without-modes-or-mtimes-so-imports-lose-executable-bits-and-identical-trees-get-new-ids.org=.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  1. Import a branch whose manifest has a recently modified =node_modules/x.js=, and
+     prefetch with an empty body. Today =x.js= is fetched; the =requestedBlobs= count
+     and the source request log show it. Expected: not fetched.
+  2. Make one source blob return 500. Today the prefetch call returns 500 and the
+     other blobs' progress is reported nowhere. Expected: =202=, background progress,
+     and the error recorded in status evidence.

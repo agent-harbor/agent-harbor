@@ -1,0 +1,77 @@
+#+TITLE: An interposed fsync never reaches the core, so a persistent store does not commit on it and a file fsynced under interpose can vanish in a crash
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/agentharborfs-interpose-shim/src/unix/mod.rs=; =crates/agentharborfs-proto/src/messages.rs=; =crates/agentharborfs-core/src/vfs.rs= (=fsync=), =crates/agentharborfs-core/src/persistence.rs=
+  :spec: =specs/AgentHarborFS/AgentHarborFS-Persistence.md= (§ Transactions and durability; § Summary "every transport gets it unchanged")
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - On a persistent core, =FsCore::fsync= syncs the blob and then commits
+    the metadata: "On a persistent core an fsync also commits the
+    metadata, so the file's size and name survive a crash too"
+    (=crates/agentharborfs-core/src/vfs.rs:12069-12074@3ea0520f05=). FUSE
+    reaches that through its =fsync= callback.
+  - Under interpose, the process gets a real descriptor onto the blob
+    (=fd_open_from_store=, =vfs.rs:9606-9690=). Its =fsync(2)= and
+    =fdatasync(2)= go straight to the kernel. The Unix shim hooks neither
+    (=rg -i "fsync|fdatasync" crates/agentharborfs-interpose-shim/src/unix/mod.rs=:
+    no match), and the interpose protocol has no fsync request
+    (=rg -i fsync crates/agentharborfs-proto/src/messages.rs=: no match).
+    The core therefore never learns of the fsync. The blob's bytes become
+    durable, but the transaction that names the file (its directory entry,
+    node and stream) waits for the background committer
+    (=crates/agentharborfs-core/src/persistence.rs:32=, =:162-182=,
+    =COMMIT_INTERVAL= 1 s).
+  - If the daemon is killed, or the machine loses power, inside that
+    window, the reopened store has no node for the file. =recover= then
+    deletes its blob as unreferenced (=vfs.rs:993-1005=), so the fsynced
+    data is gone too.
+
+  Severity: durability break: =fsync= returns success, but the file's creation,
+  name and size are committed only by the next timed commit (≤ 1 s later), and a
+  crash or power loss in between loses the file.
+
+* Expected
+
+  - =specs/AgentHarborFS/AgentHarborFS-Persistence.md:288-292@3ea0520f05=:
+    "A transaction is committed at the latest after a bounded interval
+    (default 1 s), and immediately on =fsync=, =fdatasync=, ..."
+  - =:19-23=: persistence is implemented once in the core, and "every
+    transport gets it unchanged: FUSE, WinFsp, FSKit and interpose".
+  - =:70-71= (Non-goals) exempts only "Durability of an individual write
+    before its transaction commits, other than through =fsync=". Through
+    =fsync= it is a goal.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  - Fix: hook =fsync=/=fdatasync=/=syncfs= (and =msync(MS_SYNC)=) on
+    forwarded descriptors in the shim. Forward a commit request for the
+    descriptor's branch, or let the kernel call through and then ask the
+    daemon to commit before returning. Windows has the same gap for
+    =FlushFileBuffers= on a forwarded handle (not checked).
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =agentharborfs-e2e-tests= =interpose_persistence=-style test on a
+  persistent store: a shim-preloaded child creates =/ws/f=, writes, calls
+  =fsync=, prints "synced", and the test =SIGKILL=s =agentharborfs-daemon=
+  immediately on reading that line. Restart on the same store and open
+  =/ws/f= in the branch. Expected: present with its content. Predicted:
+  =ENOENT= in most runs (it survives only when a timed commit happened to
+  land between the create and the kill).

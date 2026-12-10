@@ -1,0 +1,80 @@
+#+TITLE: The channel router ignores routing preferences and urgency defaults, and no code reads the =[communication]= TOML
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a29
+  :area: crates/ah-core/src/communication.rs (ChannelRouter::route), crates/ah-core/src/status_reporter.rs, crates/ah-cli/src/manager.rs; specs/Communication-Channels.md § Channel Router, § Configuration
+  :kind: gap
+  :severity: medium
+  :source: audit-ah-top-2, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =ChannelRouter::route= (=crates/ah-core/src/communication.rs:788@0abed1535a29=)
+  takes only the message and the connected channels:
+
+  #+begin_example
+  if message.urgency == Urgency::Critical { /* send to ALL connected */ }
+  else { connected[0].send(message) }   // first connected channel
+  #+end_example
+
+  It has no preference rules, ignores the message's category, has no
+  primary channel or fallback channel, and does not queue =low= messages. The
+  only caller that filters anything is =StatusReporter=
+  (=crates/ah-core/src/status_reporter.rs:13-30@0abed1535a29=). It uses
+  =NotificationPreferences { min_urgency, categories, quiet_hours }=, which
+  suppresses messages but selects no channel. Its one production use is
+  =StatusReporter::with_router(router)= (=crates/ah-cli/src/manager.rs:1111@0abed1535a29=),
+  which always passes default preferences.
+
+  No crate parses =[communication]=, =[communication.preferences]=
+  (=primary_channel=, =fallback_channel=), =[communication.routing]=
+  (=category = "channel:urgency_threshold"=) or =[communication.channels.*]=.
+  =rg -w communication crates --type rust= finds only module paths and prose,
+  and the only place the Rust code mentions =primary_channel= is the
+  Notification-Routing reach target.
+
+  Severity: user routing configuration that the spec documents is silently
+  ignored.
+
+* Expected
+
+  =specs/Communication-Channels.md:979-992@0abed1535a29= § Routing Algorithm
+  sets out these steps. First, find the preference rules that match
+  (category, urgency). Second, keep only the channels that are available.
+  When no rule matches, fall back on the urgency defaults: "critical → all
+  available channels; high → primary channel + fallback; medium → primary
+  channel only; low → queue for next session (no push notification)".
+  § Notification Preferences (lines 994-1025) gives the
+  =[communication.preferences]= and =[communication.routing]= TOML as "the
+  *bootstrap default*". specs/Notification-Routing.md § TOML Bootstrap
+  Preferences says that "the existing =[communication.routing]= TOML section
+  continues to be parsed by the AH binary at startup". § Configuration
+  (lines 1158-1187) gives the =[communication]= / =[communication.channels.*]=
+  keys.
+
+* Evidence
+
+  Found by reading code at 0abed1535a29; nothing was run. Re-checked unchanged
+  at 3ea0520f0533.
+
+  I read =ChannelRouter= in full, together with =StatusReporter= and its
+  callers. I grepped every crate for the TOML key names and found no
+  deserializer for them. No program was run.
+
+* Related
+
+  - specs/Notification-Routing.md § TOML Bootstrap Preferences.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: build a =ChannelRouter= with CLI and Slack channels and
+  =task_failure = "slack:low"=. A =Normal= =task_failure= message should
+  reach Slack. Today it reaches whichever channel is first in the list.
+  A second test: an =ah= config file with =[communication.routing]= should
+  produce routes that the router consults.

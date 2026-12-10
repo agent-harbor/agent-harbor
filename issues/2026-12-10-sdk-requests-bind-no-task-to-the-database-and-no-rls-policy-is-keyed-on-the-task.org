@@ -1,0 +1,84 @@
+#+TITLE: SDK requests bind no task id to the database, and no RLS policy is keyed on the task (the database layer of SDK task isolation is missing)
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f0
+  :area: crates/ah-rest-server/src/sdk_auth.rs (sdk_auth_middleware), crates/ah-migrate/src/lib.rs (hosted RLS policy convergence)
+  :spec: specs/Task-Orchestration-SDK.md § Authentication and scope
+  :kind: gap
+  :severity: medium
+  :class: security
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =sdk_auth_middleware= (=crates/ah-rest-server/src/sdk_auth.rs:733-787@3ea0520f0=)
+  validates the token, builds a =TenantContext= from the =tenantId= claim,
+  refuses a token whose task is terminal, and runs =authorize_sdk_request=
+  (=:833-870=). That function compares a =/tasks/{id}= path to
+  =claims.task_id= and checks that a =/sessions/{id}= session belongs to the
+  task. Then it inserts the tenant context and an =SdkAuthContext= into the
+  request. That is the only task scoping there is: the handler and path layer.
+
+  Nothing binds the task to the database transaction.
+  =rg -n "ah\.task_id" crates/= finds nothing, in any language. The hosted
+  row-level security that =ah-migrate= converges is keyed on the organization
+  only. The isolation predicate is
+  ="{tenant_column}::text = {security_schema}.current_org_id()"=
+  (=crates/ah-migrate/src/lib.rs:1654=), applied by =converge_forced_floor=
+  (=:1697-1715=). No policy names a task. So within one organization, the
+  database returns any task's rows that an SDK request's query asks for. A
+  handler or a
+  future route that forgets the explicit task check (or the routes that the
+  middleware lets through unscoped and leaves to the handler, such as
+  =/approval-requests= and =/email/threads=, =authorize_unscoped_sdk_path=
+  at =:933-960=) has no second layer under it.
+
+  Severity: security finding (defense in depth: cross-task isolation inside one
+  tenant rests on the handler checks alone).
+
+* Expected
+
+  =specs/Task-Orchestration-SDK.md:1099-1112@3ea0520f0=: "every SDK handler MUST
+  explicitly authorize the target against the token's `taskId` claim ... —
+  and the middleware MUST additionally `SET LOCAL ah.task_id` to the token's
+  claim, with the SDK-accessible tables' RLS policies keyed on `ah.task_id`
+  so the database itself drops any cross-task row. Task-scoping is enforced
+  at both the handler and the RLS layer, not left to org-level RLS."
+
+  The paragraph is not marked planned.
+
+* Evidence
+
+  Found by reading code at 3ea0520f0; nothing was run.
+
+  - Code read as cited. Searches: =rg -n "ah\.task_id" crates/=,
+    =rg -n "current_setting|CREATE POLICY" crates/ah-migrate/src/lib.rs= (only
+    org, vault-owner, history-owner, maintenance and badge predicates), and
+    =rg -n -i 'set_config|SET LOCAL' crates/ah-local-db/src= (no task GUC).
+  - The =platform= submodule (=ah_platform_api::security::set_org_context=) is
+    not in this checkout. It may set other GUCs. But no policy in =ah-migrate=
+    reads a task GUC, so setting one would not drop any row.
+  - This is inferred from the code. It was not measured.
+  - The handler-level half exists and is not in question here
+    (=authorize_sdk_request=, =session_belongs_to_task=).
+
+* Related
+
+  - issues/2026-12-04-no-production-path-mints-a-sub-session-its-own-sdk-token-so-the-role-gate-admits-every-sub-session-as-the-manager.org
+  - issues/2026-11-16-no-product-path-gives-a-rest-launched-agent-session-sdk-access.org
+    (=AH_SDK_SOCK= not implemented; plaintext =AH_SDK_TOKEN=)
+  - platform/specs/Platform-Threat-Model.md (RLS)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea, on a hosted PostgreSQL fixture: create tasks T1 and T2 in one
+  organization, open a request-role transaction with the org context of that
+  organization and a task context of T1, and count the =sessions= (or
+  loop-state, milestone, memory) rows of T2. The spec expects 0. Today I expect
+  T2's rows to be visible.

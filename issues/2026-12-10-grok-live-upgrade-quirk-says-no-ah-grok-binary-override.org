@@ -1,0 +1,43 @@
+#+TITLE: Grok's live-upgrade declaration says there is no AH_GROK_BINARY override; launches and the pending-upgrade check both honour it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (spec-vs-implementation audit ah-3p-b, code reading)
+  :area: =crates/ah-recovery-capability/src/registry.rs= (Grok =LiveUpgradeDeclaration.quirks=); =crates/ah-agents/src/binary_resolver.rs= (=launch_resolution=)
+  :spec: =specs/3rd-Party-Agents/Grok-Build.md= § Live-upgrade declaration, =quirks= row
+  :severity: low -- stale declaration in the spec and in the registry that mirrors it; no wrong behaviour
+  :classification: DIFFERS
+  :END:
+
+* Observed
+  =launch_resolution= (crates/ah-agents/src/binary_resolver.rs:634@0abed1535a) maps Grok to
+  =preferred("grok", "AH_GROK_BINARY")=. Its doc comment (:594-600) says every executor resolves
+  through this table "and a daemon can ask what a new launch would resolve now"; the agent record
+  carries =override_env_var= and its value (crates/ah-agents/src/agent_record.rs:148, :168), which is
+  the input of the pending-upgrade check. =GrokAgent::new= resolves through =resolve_agent_binary=
+  (grok.rs:63), and the adapter's own tests set =AH_GROK_BINARY= (grok.rs:1232,
+  =test_grok_login_env_overrides_are_applied=).
+
+  The registry still declares =quirks: declared("no AH_GROK_BINARY override")=
+  (crates/ah-recovery-capability/src/registry.rs:1938).
+
+* Expected
+  Grok-Build.md:1603@0abed1535a: "`quirks` | no `AH_GROK_BINARY` override, so the pending-upgrade check
+  resolves it from the search path only." The code honours =AH_GROK_BINARY= in both places, so the
+  row (and the registry string) should say so or be dropped.
+
+* Evidence
+  Inferred from code reading, not executed.
+  - =rg -n 'AH_GROK_BINARY' crates/ah-agents/src/binary_resolver.rs crates/ah-recovery-capability/src/registry.rs crates/ah-agents/src/grok.rs=
+  - =sed -n 594,640p crates/ah-agents/src/binary_resolver.rs=
+
+* Reproduction / test idea
+  In crates/ah-agents/src/agent_record.rs tests: with =AH_GROK_BINARY= set to a fixture path, assert
+  the Grok record's =resolution.override_env_var= is =AH_GROK_BINARY= and its resolved path is the
+  fixture (as the existing Claude assertion at agent_record.rs:530 does).
+
+* Related
+  Same stale pattern drafted by sibling audits for Amp (=AH_AMP_BINARY=, area 3p-a) and OpenCode
+  (=AH_OPENCODE_BINARY=, area ah-3p-b); specs/Live-Upgrades.md § Detecting a pending upgrade.

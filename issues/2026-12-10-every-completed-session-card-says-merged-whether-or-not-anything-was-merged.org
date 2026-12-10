@@ -1,0 +1,33 @@
+#+TITLE: Every completed session card says "✓ merged" whether or not anything was merged
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/shared/src/components/task-feed/session/SessionCardView.tsx= (=SessionCardView=)
+  :spec: =specs/Design-System/WebUI/dashboard.md= DASH-11, DASH-18
+  :severity: medium -- the card asserts a delivery outcome the session data does not carry
+  :END:
+
+* Observed
+
+  =webui/shared/src/components/task-feed/session/SessionCardView.tsx:557-561@0abed1535a=: =<Show when={props.sessionStatus === 'completed'}> ... <span class="text-status-success-text">✓ merged</span>=.
+  The condition is the status alone; =session-card-vm.ts= has no merged/delivered field
+  (=grep -n -i merged webui/shared/src/viewmodel/session-card-vm.ts= finds none).
+
+* Expected
+
+  specs/Design-System/WebUI/dashboard.md:126@0abed1535a (DASH-11): "A field with no data is absent (no "—", no empty pill, no invented milestone)." DASH-18 (specs/Design-System/WebUI/dashboard.md:157-158@0abed1535a) lists "Completed / merged" as two states.
+
+* Evidence
+
+  git blame: line 560 last changed in af6386c5ade (2026-11-24). Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  vitest: a completed session with no delivery record renders no "merged" text; one whose delivery says merged does.
+
+* Related
+
+  WebUI-PRD.md § Task Feed Cards ("delivery" on line 3 of the active card).

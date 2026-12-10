@@ -1,0 +1,73 @@
+#+TITLE: Configuration.md gives `[sandbox] debug`, `containers` and `vm` a default of `false` ("security"); the code and the Linux sandbox and CLI specs default them to `true`
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a29
+  :area: crates/ah-config-types/src/sandbox.rs (SandboxConfig::effective_debug/effective_containers/effective_vm), sandbox_profiles.rs (built-in local profile), specs/Configuration.md §Sandbox Configuration
+  :kind: contradiction
+  :severity: medium
+  :source: audit-ah-top-2, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =crates/ah-config-types/src/sandbox.rs:437-454@0abed1535a29=:
+  #+begin_src rust
+  pub fn effective_debug(&self) -> bool { self.debug.unwrap_or(true) }
+  pub fn effective_containers(&self) -> bool { self.containers.unwrap_or(true) }
+  pub fn effective_vm(&self) -> bool { self.vm.unwrap_or(true) }
+  #+end_src
+  The built-in profile's defaults use these values (=sandbox_profiles.rs:764-766=), and so do
+  =ah sandbox= (=crates/ah-cli/src/sandbox.rs:1770-1774=) and the agent terminal executor
+  (=crates/ah-agents/src/terminal_executor.rs:703-711=). The unit test
+  =test_sandbox_config_effective_values= (=sandbox.rs:871-878=) asserts all three are =true= as the
+  "documented default values". =policy_floor.rs:492= and =:720-736= record it too
+  ("=effective_debug()= defaults to TRUE"; =AbsentFloor::LowerScopeStands=), so a repository's
+  =debug = true= is not clamped when no trusted scope sets the key.
+
+  Severity: a security-relevant default is stated two ways; operators reading
+  Configuration.md believe ptrace inside the sandbox is off unless opted in.
+
+* Expected
+
+  =specs/Configuration.md:5569-5572@0abed1535a29= (§"Sandbox Configuration", example):
+  =debug = false # ... (default: false — see security note)=, =containers = false # ... (default: false)=,
+  =vm = false # ... (default: false)=. At =:5604=: "**=debug= defaults to =false= (security).** ...
+  =debug = true= is opt-in for local development only."
+
+  Other specs say the opposite, which matches the code:
+  - =specs/Sandboxing/Local-Sandboxing-on-Linux.md:436=: "**Debugging enabled by default**"; =:493=:
+    containers "allowed by default".
+  - =specs/CLI/sandbox.md:276=: "Defaults to the profile's =debug= (=true= for the built-in =local=)".
+  - =specs/CLI/server.md:2324=, =specs/CLI/direct-launchers.md:239=: =--allow-containers= "default: yes".
+
+* Evidence
+
+  Found by reading code at 0abed1535a29; nothing was run. Re-checked unchanged
+  at 3ea0520f0533.
+
+  - Read the =effective_*= accessors and their callers (=rg 'effective_debug\(\)|effective_containers\(\)|effective_vm\(\)' crates=).
+  - The contradiction matters for the monotonic floor. =Configuration.md:785-790= ("a repo
+    =.agents/config.toml= that requests ... =debug = true= ... MUST resolve ... to no-weaker-than
+    the user/system value") reads very differently under each default. With a =true= default and
+    no trusted value, a repository's =debug = true= stands.
+  - Not a code bug unless the spec owner picks =false=. Decide which default is intended, then fix
+    the other side. If =false=: change the three accessors, set =AbsentFloor::SafeValueIsTheDefault=
+    for these keys, and update =test_sandbox_config_effective_values=. If =true=: correct
+    Configuration.md's example and security note.
+
+* Related
+
+  - issues/2026-12-09-ah-cli-never-compiles-its-seccomp-setup-so-debug-no-and-dynamic-mode-install-no-filter.org (debug=no not enforced on Linux local)
+  - specs/Sandboxing/Sandbox-Profile-Catalog.md (built-in =local= profile)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate this: it is documentation text the code has
+  moved past. It is confirmed by an independent reader re-checking the quotes
+  in * Observed against the cited code at the current tip, and closed by the
+  edit to the document.

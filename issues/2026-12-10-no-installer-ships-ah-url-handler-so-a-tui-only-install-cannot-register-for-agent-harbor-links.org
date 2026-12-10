@@ -57,6 +57,8 @@
 
 * Confirmation
 
+  Not yet confirmed.
+
   Install the current deb (or the Nix CLI package, or the macOS app) on a
   clean host and run =command -v ah-url-handler= and =ls $(dirname $(command -v ah))=.
   Check: the binary is absent. Negative control: =cargo build -p ah-url-handler=
