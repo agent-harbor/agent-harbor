@@ -1,0 +1,62 @@
+#+TITLE: EXTRAS=nix/direnv/cachix always fails: ExtrasInstaller still runs install/install-<component> scripts that were deleted
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a29
+  :area: common-pre-setup, bin/install-extras, legacy/ruby/lib/extras_installer.rb, legacy/ruby/Rakefile.extras
+  :kind: gap
+  :severity: medium
+  :source: audit-ah-top-2, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =ExtrasInstaller#install_component= (=legacy/ruby/lib/extras_installer.rb:79@0abed1535a29=) resolves
+  =install_script = File.join(INSTALL_DIR, "install-#{component}")= with =INSTALL_DIR = <repo>/install=
+  (line 24) and raises =InstallationError, "Install script not found: ..."= (line 84) when it is absent.
+  Commit 0d89a6852 ("remove legacy standalone install scripts") deleted =install/install-nix=,
+  =install/install-direnv= and =install/install-cachix=; =install/= now holds only =install.sh=,
+  =install-native.sh=, =install.ps1=, =posix-entry.sh=, =lib/=. So every valid component
+  (=VALID_COMPONENTS = %w[nix direnv cachix]=, line 17) fails. =common-pre-setup:13@0abed1535a29=
+  runs =bin/install-extras= without checking its exit status, so =codex-setup= (and the other
+  =*-setup= scripts that source =common-pre-setup=) print "ERROR: Install script not found" and
+  continue without Nix/direnv/cachix. =NIX=1= takes the same path.
+
+  The unit test =test_install_all_direct_with_valid_components= (=legacy/ruby/test/test_extras_installer.rb:137=)
+  stubs =File.exist?= and =system= to true, so it never notices the scripts are gone.
+
+  Severity: every documented EXTRAS component fails at cloud-environment setup;
+  the failure is swallowed by the setup scripts.
+
+* Expected
+
+  =specs/Cloud-Setup-Mixins.md:13-24@0abed1535a29= (Quick Start): =EXTRAS="nix" bash common-pre-setup=
+  installs Nix; the component table (lines 28-32) lists =nix=, =direnv=, =cachix=; "Legacy compatibility:
+  =NIX=1= is still supported" (line 39); "Files: =install/install-*= - Individual component installation
+  scripts" (line 73); "Adding New Components: 1. Create an install script in =install/install-<component>=" (line 62).
+
+* Evidence
+
+  Found by reading code at 0abed1535a29; nothing was run. Re-checked unchanged
+  at 3ea0520f0533.
+
+  - =ls install/= at 0abed1535a29; =git show --stat 0d89a6852= shows the three scripts deleted
+    ("superseded by bin/install-extras" — but bin/install-extras itself delegates to them).
+  - Read =extras_installer.rb= =install_component=, =cli.rb= =install_extras=, =common-pre-setup=.
+  - Fix direction: either route components to =install/lib/common.sh= (=install_nix=) / restore the
+    scripts, or retire the EXTRAS framework and this spec, and make =common-pre-setup= fail loudly.
+
+* Related
+
+  specs/Cloud-Setup-Mixins.md; specs/Repository-Layout.md; docs/Claude-Code-Cloud-Setup.md;
+  issues/2026-11-19-packaging-md-and-user-onboarding-md-cite-a-nonexistent-scripts-test-install-nix-sh.org (different missing script).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Reproduction (inferred, not run): =EXTRAS=nix TEST_MODE=1 ./bin/install-extras; echo $?= prints
+  =ERROR: Install script not found: .../install/install-nix= and exits 1. A test that runs
+  =install_all_direct= without stubbing =File.exist?= would fail today.

@@ -1,0 +1,78 @@
+#+TITLE: The dynamic-mode seccomp notify filter does not intercept openat2, statx or faccessat2, so its read gate can be bypassed
+# cspell:words openat statx faccessat newfstatat execveat
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/sandbox-seccomp/src/filter.rs (=FilterBuilder::block_filesystem_operations=, =SeccompFilter::new=); crates/sandbox-seccomp/src/lib.rs (=install_filters=)
+  :spec: specs/Sandboxing/Local-Sandboxing-on-Linux.md § 18 Dynamic read allow‑list — implementation, § 5.3 Dynamic read allow‑list
+  :kind: divergence
+  :severity: medium
+  :class: security
+  :source: audit-ah-sandboxing, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The dynamic read allow-list gates file access by sending selected syscalls
+  to the supervisor (=SCMP_ACT_NOTIFY=). =install_filters= builds the filter
+  from =block_filesystem_operations= and =allow_basic_operations= on a filter
+  whose default action is =SCMP_ACT_ALLOW= (=SeccompFilter::new=).
+  =block_filesystem_operations= notifies =openat=, =fstat=, =newfstatat=,
+  =faccessat=, =execve= and =execveat=, plus =open=, =stat=, =lstat= and
+  =access= on x86_64.
+
+  =openat2=, =statx= and =faccessat2= are not in the list, so the default
+  action allows them without asking. A workload can open any path with
+  =openat2(2)= (=syscall(SYS_openat2, …)=), and read metadata with =statx(2)=,
+  which Rust's standard library and coreutils use for =stat=. The gate is
+  then advisory for any program that uses those calls.
+
+  The dynamic supervisor is =🚧= in the spec's Implementation Status, and
+  ah-cli does not compile its seccomp setup today (the related issue), so no
+  launch installs this filter yet. When it is wired, the gap ships with it.
+
+* Expected
+
+  specs/Sandboxing/Local-Sandboxing-on-Linux.md § 18: "Intercepted syscalls
+  (notify): =open, openat, openat2, stat, statx, fstatat, access, faccessat2,
+  execve, execveat= (plus optional =linkat/renameat= when reads imply
+  metadata traversals)."
+
+  § 5.3: "First access to a non‑allowed path *blocks*; the supervisor prompts
+  the human to approve/deny."
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - crates/sandbox-seccomp/src/filter.rs:185-217
+    (=block_filesystem_operations=; the common list at 187-194, the x86_64
+    list at 204-209); 28 (=seccomp_init(SCMP_ACT_ALLOW)=).
+  - crates/sandbox-seccomp/src/lib.rs:94-102 (=install_filters=).
+  - No =SYS_openat2=, =SYS_statx= or =faccessat2= rule anywhere in
+    crates/sandbox-seccomp/src (=openat2= appears only in the supervisor's own
+    path resolver, =path_resolver.rs=).
+  - specs/Sandboxing/Local-Sandboxing-on-Linux.md:9, 132-134, 698.
+
+* Related
+
+  - issues/2026-12-09-ah-cli-never-compiles-its-seccomp-setup-so-debug-no-and-dynamic-mode-install-no-filter.org
+  - The supervisor wire-format divergence filed the same day
+    (=the-linux-sandbox-spec-documents-a-supervisor-wire-format-…=).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A =sandbox-seccomp= test that installs the dynamic filter with a supervisor
+  that denies every request, then in the filtered child calls
+  =syscall(SYS_openat2, AT_FDCWD, "/etc/hostname", &how, sizeof how)= and
+  =statx(AT_FDCWD, "/etc/hostname", 0, STATX_BASIC_STATS, &st)=. Check: both
+  fail (=EACCES=) and the supervisor saw one request each. By the reading
+  above both succeed and the supervisor sees nothing. Negative control:
+  =openat(AT_FDCWD, "/etc/hostname", O_RDONLY)= in the same child is denied
+  and reaches the supervisor.

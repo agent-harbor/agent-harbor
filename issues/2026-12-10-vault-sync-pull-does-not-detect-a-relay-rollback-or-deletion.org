@@ -1,0 +1,77 @@
+#+TITLE: Vault sync pull treats a relay's version rollback as "unchanged" and never notices a deleted object (threat-model control 8)
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a29
+  :area: crates/ah-vault-sync-client/src/client.rs (pull), the blind relay's integrity
+  :kind: gap
+  :severity: medium
+  :class: security
+  :source: audit-ah-top-2, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =VaultSyncClient::pull= (=crates/ah-vault-sync-client/src/client.rs:463@0abed1535a29=) lists
+  the relay's objects. For each one it compares the remote version with the version recorded in
+  the local sync-state ledger (=local_version=, =client.rs:133=):
+
+  #+begin_src rust
+  if (summary.version as u64) <= local_version && local_version != 0 {
+      if !report.pushed.contains(&id) && !report.pulled.contains(&id) {
+          report.unchanged.push(id.clone());
+      }
+      continue;
+  }
+  #+end_src
+
+  - When the relay serves a version older than one this device already acknowledged (a
+    rollback), the object goes into =report.unchanged=, exactly like a real no-op. Nothing warns
+    and nothing errors. The device keeps its newer local copy, so it is not itself rolled back;
+    what is missing is the detection control 8 asks for.
+  - The loop only visits objects the relay lists. An object in the local ledger that the relay
+    no longer lists (deleted) is never examined. The client cannot see that it is gone.
+
+  No other code in =ah-vault-sync-client= or =crates/ah-cli/src/credentials/sync.rs= compares
+  the ledger against the relay listing for regressions or absences. Searched with
+  =rg -i 'rollback|regress|stale version'=: the only hits are the 409 stale-write path, which
+  deals with concurrent writers, not with a relay that went backwards.
+
+  Severity: security finding; a compromised hub (T6) can serve an older version
+  or stop listing an object, and no device reports it. Devices that already
+  hold the newer copy keep it; a device that has not yet pulled the object
+  would take what the relay serves (inferred, not run).
+
+* Expected
+
+  =specs/Credential-Threat-Model.md:115@0abed1535a29=, § 3 "Controls the product provides or
+  must provide", control 8: "**Relay integrity:** clients detect version rollback or deletion of
+  vault objects (T6)." T6 (=:107=) names the threat: through the relay "an attacker ... can
+  delete or roll back objects".
+
+* Evidence
+
+  Found by reading code at 0abed1535a29; nothing was run. Re-checked unchanged
+  at 3ea0520f0533.
+
+  - Read =pull=, =local_version= and the module docs ("Versioning", "Conflict resolution") of
+    =client.rs=.
+  - No milestone or issue tracks control 8. Searched with
+    =rg -i 'relay integrity|rollback' milestones/ issues/=, and none of the hits concern the
+    vault relay.
+
+* Related
+
+  - specs/Credential-Threat-Model.md T6, control 8
+  - specs/Credential-Minting-and-Sync.md (blind relay)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea (fails today): in ah-vault-sync-client, push object X twice (version 2), then
+  have the mock transport list X at version 1. Assert that =pull= reports a rollback (an
+  error, or a =report.integrity= entry) rather than =unchanged=. In a second case the mock
+  transport drops X from =list_objects=, and the test asserts that =pull= reports a deletion.

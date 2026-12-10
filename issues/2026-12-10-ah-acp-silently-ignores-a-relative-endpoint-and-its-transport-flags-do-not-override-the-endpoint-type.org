@@ -1,0 +1,88 @@
+#+TITLE: =ah acp= silently ignores a relative =--endpoint= (and =acp.socket-path=), and =--uds= / =--ws= do not override the endpoint type as documented
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/acp.rs= (=AcpServerArgs::resolve_transport=)
+  :spec: =specs/CLI/completion.md= § "ah acp" (OPTIONS =--ws=, =--uds=; BEHAVIOR "Endpoint resolution order")
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-a, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  crates/ah-cli/src/acp.rs:302-328@0abed1535a, =AcpServerArgs::resolve_transport=:
+
+  #+begin_src rust
+  if let Some(endpoint) = &self.endpoint {
+      if self.ws || endpoint.starts_with("ws://") || endpoint.starts_with("wss://") {
+          return Ok(ResolvedTransport::WebSocket(endpoint.clone()));
+      }
+      if self.uds || Path::new(endpoint).is_absolute() {
+          return Ok(ResolvedTransport::Unix(PathBuf::from(endpoint)));
+      }
+      if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
+          return Ok(ResolvedTransport::RestBridge(endpoint.clone()));
+      }
+  }
+  // Default: platform-specific UDS path.
+  Ok(ResolvedTransport::Unix(default_uds_path()))
+  #+end_src
+
+  Three consequences:
+
+  1. A relative socket path (=--endpoint run/acp.sock=, or the same value in
+     =acp.socket-path=, which =AcpConfigDefaults::from_sources= copies into
+     =endpoint=, acp.rs:62-80@0abed1535a) matches none of the branches and
+     falls through to =default_uds_path()=. The user's endpoint is dropped
+     without an error or a warning, and =ah acp= connects to (or, with
+     =--daemonize=auto=, spawns a daemon on) a different socket.
+  2. =--uds= does not override the endpoint type: =--uds --endpoint ws://h/x=
+     takes the first branch and connects over WebSocket.
+  3. =--ws= / =--uds= without =--endpoint= have no effect at all (=--ws= alone
+     connects to the default UDS).
+
+  Separately, =--remote-server= is checked before =--endpoint= (acp.rs:304-311),
+  a precedence the documented order does not mention.
+
+* Expected
+
+  specs/CLI/completion.md:178-179@0abed1535a:
+
+  #+begin_example
+  --ws                       Force WebSocket transport (overrides endpoint type)
+  --uds                      Force Unix socket transport (overrides endpoint type)
+  #+end_example
+
+  specs/CLI/completion.md:189@0abed1535a: "Endpoint resolution order: explicit
+  transport flags → =--endpoint= → config keys (=acp.socket-path= / =acp.ws-url=)
+  → platform default UDS path." A given =--endpoint= (=<URL|PATH>=) is never
+  documented to be discarded; specs/Configuration.md:1691 says
+  =acp.socket-path= "overrides platform default".
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading, not measured. The tests in acp.rs
+  (=default_autodiscovers_uds= and its neighbours) cover the default and the
+  absolute / =ws://= cases; =grep -n 'is_absolute\|relative' crates/ah-cli/src/acp.rs=
+  shows no handling or refusal of a relative path.
+
+* Related
+
+  - 2026-12-10-ah-acp-requires-a-server-or-client-subcommand-that-its-cli-spec-does-not-document.org
+    (the same options live under =ah acp server=).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Unit test beside =default_autodiscovers_uds=: build =AcpServerArgs= with
+  =endpoint: Some("rel/acp.sock".into())= and assert =resolve_transport()=
+  yields =Unix("rel/acp.sock")= (or an error) — today it yields the default
+  socket. A second: =uds: true, endpoint: Some("ws://h/x")= and assert
+  =Unix= — today =WebSocket=.

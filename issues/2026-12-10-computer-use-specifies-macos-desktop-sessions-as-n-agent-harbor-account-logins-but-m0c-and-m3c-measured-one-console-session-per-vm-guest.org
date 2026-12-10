@@ -1,0 +1,118 @@
+#+TITLE: Computer-Use.md specifies macOS desktop sessions as N concurrent agent-harbor-N account logins created through SkyLight, but M0.c and M3.c measured and built one console auto-login session per VM guest
+
+* Issue
+  :PROPERTIES:
+  :status: provisional (awaiting decision)
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: specs/Computer-Use/Computer-Use.md (§ Session Management, § macOS: Managed Executor Sessions, § Resolved Questions), specs/Automation-Session-Lifecycle.md, crates/ah-cli/src/use_cmd/desktop/macos_isolated.rs, crates/ah-cli/src/use_cmd/desktop/session.rs (=DesktopSessionBackend::from_env=)
+  :spec: specs/Computer-Use/Computer-Use.md § Session Management (binding table, Platform session limits), § macOS: Managed Executor Sessions (Session Creation Primitive, First-Use Experience), § Resolved Questions; specs/Automation-Session-Lifecycle.md (desktop binding)
+  :kind: contradiction
+  :severity: medium
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The macOS session model the specs state is not the one the milestones measured, nor the one
+  the code builds.
+
+  Measured (milestones/Computer-Use/Computer-Use.milestones.org):
+  - M0.c Stage B: the SkyLight create "is a uid-0 /loginwindow/ session with no =gui/<uid>= for
+    anyone, so items (1)-(4) and (6) were measured against an Aqua session obtained by console
+    auto-login instead".
+  - M3.c Implementation Details: "M0.c Stage B established that the private SkyLight create
+    yields a uid-0 =loginwindow= session with no =gui/<uid>= for anybody ... Console auto-login
+    for the executor account is the only mechanism that produces a working Aqua session
+    headlessly, and a guest admits exactly one. So the managed image gives that single session
+    to =agent-harbor=, and isolation from the operator comes from the VM boundary rather than
+    from a second session on the same machine."
+
+  Built: =macos_isolated.rs= (module documentation) says the same and gates the isolated route
+  on the managed image's manifest. =DesktopSessionBackend::from_env= maps every value but
+  =mock= to =Local= on macOS, so =ah desktop session new= registers a current-user session on
+  the login desktop (with its own Appium port). There is no account pool, no per-account lock,
+  and no =EX_TEMPFAIL= path: neither =crates/ah-cli/src/use_cmd/desktop/= nor
+  =crates/ah-automation-sessions/= contains =TEMPFAIL= or an exit status 75.
+
+  The M0.c deliverable "Record pass/fail ... Update spec with selected primary and fallback
+  paths" is checked with "Selected primary = (a)" (SkyLight), which was written before Stage B
+  found that the session (a) creates cannot be automated. The milestone's process rule is that
+  the spec is updated "to reflect what actually works" before dependent milestones proceed; M3.c
+  is =completed=, and the spec was not updated.
+
+* Expected
+
+  The specs say:
+  - Computer-Use.md § Session Management: sessions are "an =agent-harbor-N= account-bound login
+    on macOS/Windows"; concurrency "macOS/Windows: capped by the count of pre-provisioned
+    executor accounts (one session per =agent-harbor-N= account); =--new= returns =EX_TEMPFAIL=
+    (75) when all accounts are in use"; "| macOS | N (account-limited) | Each session uses a
+    separate =agent-harbor-N= account |".
+  - § macOS: Managed Executor Sessions: "1. Private SkyLight API (experimental, first
+    candidate) ... This is the only known path to fully unattended zero-touch session creation";
+    First-Use Experience: "If private API probe succeeds: Fully automated zero-touch on any
+    macOS machine".
+  - § Resolved Questions: "macOS background sessions: Resolved with a tiered approach. The
+    private =SLSCreateLoginSession= API (SkyLight.framework) is the first experimental candidate".
+  - Automation-Session-Lifecycle.md: "account-bound desktop on macOS/Windows"; "macOS/Windows:
+    capped by the count of pre-provisioned executor accounts"; =ah desktop screenshot= with no
+    session creates one with "macOS/Windows first available executor account"; the =--new= lock
+    is "the executor account record on macOS/Windows".
+
+  These cannot both hold with the measurements above: a macOS guest admits one console
+  auto-login session, and the SkyLight session is not an automatable desktop. What the specs
+  should say instead (one isolated session per managed guest, with concurrency coming from the
+  number of guests, or something else) is the owner's decision; see Decision needed.
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  At agents 3ea0520f, inferred from reading; nothing was run:
+  - =specs/Computer-Use/Computer-Use.md=: lines 110, 121, 156-162, 821, 883-921, 1323.
+  - =specs/Automation-Session-Lifecycle.md=: lines 10, 206, 228, 236.
+  - =milestones/Computer-Use/Computer-Use.milestones.org= (object store): line 30 (process
+    rule), 266-292 (M0.c Stage B), 296-316 (approach (a) selected; (b)-(d) to be evaluated
+    only if (a) fails Stage B; the spec-update deliverable), 3312-3324 (M3.c Implementation
+    Details), 1155 (M1.a2 outstanding task restating the account-limited model).
+  - =crates/ah-cli/src/use_cmd/desktop/macos_isolated.rs=: lines 6-22.
+  - =crates/ah-cli/src/use_cmd/desktop/session.rs=: lines 311-320 (=from_env=), 1393-1420 (the
+    macOS session is the current user's), 1578-1594 (a private Appium port per macOS session).
+
+* Suggested direction
+
+  Restate the macOS rows from the measurements: one isolated Aqua session per managed executor
+  guest (console auto-login of =agent-harbor=, isolation by the VM boundary), current-user
+  sessions on any Mac, and the concurrency rule that follows (per guest, or per host for
+  current-user sessions). Keep SkyLight as a recorded negative result rather than as the first
+  candidate. The Windows rows are unmeasured (M0.e is planned) and are not part of this issue.
+
+* Related
+
+  - =issues/2026-11-02-desktop-input-run-by-the-ah-cli-cannot-hold-a-stable-macos-grant-inside-tmux.org=:
+    a different macOS defect in the same spec section family.
+  - Computer-Use.md § Agent Harbor Account Setup and § AgentHarborFS Access describe one
+    =agent-harbor= account sharing the host's AgentHarborFS through a group; with the account in a
+    separate guest that design needs the same restatement.
+
+* Confirmation
+
+  Not yet confirmed. No program can detect the disagreement between the specs and the milestone
+  measurements; it is upheld by reading only (no independent reader was used: this audit does
+  not start sub-agents). Once the decision is made, a live check on the managed macOS image
+  confirms the resulting rule: two =ah desktop session new= with the isolated backend in one
+  guest either get the documented refusal (exit 75, if the account model is kept and built) or
+  are documented as sharing the one session. Negative control: on Linux, two =session new= give
+  two independent sessions.
+
+* Decision needed
+
+  What is the macOS desktop-session concurrency model? (a) One isolated session per managed
+  guest, more sessions by more guests (what M3.c built; the specs' account-pool rows and
+  =EX_TEMPFAIL= rule are removed). (b) Keep N =agent-harbor-N= accounts per host as a goal (the
+  specs stand, and a new feasibility milestone is needed, since M0.c Stage B found no mechanism
+  for a second automatable session). The project's order of authority does not settle it: the
+  spec text is design, and the milestones record measurements, not a decision. (a) changes
+  Computer-Use.md, Automation-Session-Lifecycle.md and M1.a2's outstanding task; (b) changes
+  the plan only.

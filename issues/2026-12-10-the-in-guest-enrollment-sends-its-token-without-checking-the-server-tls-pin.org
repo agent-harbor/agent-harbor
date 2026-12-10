@@ -1,0 +1,72 @@
+#+TITLE: SECURITY: the in-guest jwt_token enrollment sends its single-use token without checking server_tls_pin_sha256
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a29
+  :area: crates/ah-cli/src/server/enrollment_pool.rs (redeem_bootstrap_jwt, enrollment_http_client); crates/ah-cli/src/server/bootstrap_from_carrier.rs (registry seeding)
+  :kind: divergence
+  :severity: high
+  :class: security
+  :source: audit-ah-top-2, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Bootstrap seeds the enrollment registry with =remote_server: payload.enrollment.server_url=
+  (=bootstrap_from_carrier.rs:1608@0abed1535a29=). The enrollment daemon then calls
+  =redeem_bootstrap_jwt= (=enrollment_pool.rs:4410@0abed1535a29=, called at line 3855). It reads
+  =/enrollment/token= and =/vm_id= from the staged =bootstrap.json= and POSTs
+  ={"method":"jwt_token","proof":{"token":…}}= to ={remote_server}/api/v1/executors/enroll= with
+  =enrollment_http_client= (line 4392): =ah_rest_client::trust::client_builder(server)= — system roots
+  plus the catalog CA, no pin. =enrollment.server_tls_pin_sha256= is never read on this path
+  (=rg server_tls_pin_sha256 crates/ah-cli/src/server/= finds only a staged-vs-transient field
+  comparison at bootstrap_from_carrier.rs:658 and test fixtures). The comment at 4447 says the URL is
+  "=http(s)://host:port=", and the client does not refuse =http://=, so the token can also go in clear.
+
+  The only pinned client is =ah_cloud_bootstrap::pickup_client= (second-stage fetch), which AWS never
+  uses (Bootstrap-Wire §3 operator decision). The NSP9 test
+  =crates/ah-cli/tests/nsp9_cloud_callbacks.rs= proves the "guest-side check" only through
+  =fetch_bootstrap_payload=, i.e. the pickup client, not the enrollment POST.
+
+  Severity: security finding; an attacker controlling DNS/path to the server can
+  capture the enrollment JWT and enroll as the VM; the pin the launcher insists
+  on is never used on this path.
+
+* Expected
+
+  - =specs/Cloud-VM-Bootstrap-Wire.md:139-142@0abed1535a29= (§2 field rules):
+    "=enrollment.server_tls_pin_sha256= pins the server's TLS leaf-cert SHA-256; the in-guest enroller
+    validates the server cert against this pin BEFORE sending the enrollment token. Defends against an
+    attacker who controls DNS or the path to the server."
+  - =specs/Cloud-VM-Adapters.md:648-650@0abed1535a29= (§ "Guest callbacks and the server TLS pin"):
+    "The guest checks the server against the pin before it sends its enrollment token, so a wrong pin
+    fails the enrollment closed."
+  Note a spec tension to resolve with the fix: Cloud-VM-Adapters.md:641-643 says the pin is the *fleet
+  listener's* certificate, while the token is POSTed to the *REST* URL (=server_url=). Either the
+  enrollment POST moves to a listener the pin covers, or the payload carries a pin for the REST endpoint.
+
+* Evidence
+
+  Found by reading code at 0abed1535a29; nothing was run. Re-checked unchanged
+  at 3ea0520f0533.
+
+  Read =redeem_bootstrap_jwt=, =enrollment_http_client=, the Spiffe branch of the pool connector
+  (~3832-3870), =bootstrap_from_carrier.rs= seeding, =nsp9_cloud_callbacks.rs=.
+
+* Related
+
+  specs/Cloud-VM-Bootstrap-Wire.md §2, §9 Phase 2; specs/Cloud-VM-Adapters.md § "Guest callbacks and the server TLS pin";
+  issues/2026-11-23-the-second-stage-pickup-pin-does-not-verify-handshake-signatures.org (pickup client, distinct defect).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea (fails today): stage a =bootstrap.json= whose =server_tls_pin_sha256= is the pin of
+  certificate A, serve =/api/v1/executors/enroll= over TLS with certificate B trusted by the catalog CA
+  (or over plain =http://=); call =redeem_bootstrap_jwt=; assert it errors with a pin mismatch and the
+  server's request log is empty (the token never left the guest).
+  Inferred, not run: the attack needs DNS/path control and a certificate the guest's roots accept for an
+  =https= URL, or nothing at all for an =http= URL.

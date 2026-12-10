@@ -1,0 +1,82 @@
+#+TITLE: The fleet summary gives the tray's deep links into the fleet dialog in two incompatible forms, and the WebUI's parser reads only one
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: specs/Fleet-Balance/Fleet-Summary.md, specs/Fleet-Balance/Fleet-Popup.md; crates/ah-background/src/fleet_popup/view_model.rs (=PopupTarget::link=), webui/app/src/components/fleet-pulse/fleet-pulse-vm.ts (=parseFleetPath=)
+  :spec: specs/Fleet-Balance/Fleet-Summary.md § Tray presentation (Indicators; The tree stays in the app), § The tree of details (Memory and deep links); Fleet-Popup.md § Balance (Factors drill down)
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-fb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The spec gives a tray indicator's link in two forms:
+  - Tray presentation, Indicators: a click "opens the app's dialog with that
+    indicator in focus (~agent-harbor://fleet?focus=<sessions|burn|cpu>~)".
+    The design-status row repeats it.
+  - Tray presentation, "The tree stays in the app": "every row that is a
+    node in the dialog opens the app's dialog at that node,
+    =agent-harbor://fleet/<path>= (an indicator: =sessions=, =burn=, =cpu=;
+    a capacity: =capacity/factor:<factor>=)".
+  The two mean different things:
+  - =?focus=burn= is the strip-tile behaviour: the root, the tile
+    highlighted, its details closed so the verdict stays above the fold
+    (lines 1507-1509, 1710-1714);
+  - =fleet/burn= opens the burn node's area.
+
+  Fleet-Popup.md § Balance still gives the old capacity form
+  =agent-harbor://fleet/<factor>=. Fleet-Summary's log (lines 245-249)
+  says that form was replaced. The design-status row for the indicators
+  (line 48) is cut off mid-link: its cell ends at
+  "~agent-harbor://fleet?focus=<sessions~", because the =|= inside the code
+  span split the Markdown table.
+
+  The code:
+  - the tray emits ~agent-harbor://fleet?focus=<indicator>~ for indicators
+    and =agent-harbor://fleet/capacity/factor:<factor>= for capacities
+    (=PopupTarget::link=);
+  - the WebUI's =parseFleetPath= reads only the path form. Given
+    ~agent-harbor://fleet?focus=burn~, its regex returns the one segment
+    ="?focus=burn"=, an unknown node.
+  No app handler exists for either form yet (☐, built with the tray popup).
+
+* Expected
+
+  One link form per target, stated once. For example: =fleet/<path>= for
+  nodes, plus a =focus= query that =parseFleetPath= also reads for the
+  "came from this tile" highlight. Fleet-Popup.md § Balance should then
+  carry the current capacity form, and the table cell should be repaired
+  (escape the =|=).
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - =specs/Fleet-Balance/Fleet-Summary.md=: line 48 (truncated cell), 245-249 (log: the capacity form changed), 1093-1095 (=?focus== form), 1118-1122 (=fleet/<path>= form for indicators), 1124-1126 (☐ app handling), 1504-1509 (=parseFleetPath=, tile click highlights)
+  - =specs/Fleet-Balance/Fleet-Popup.md=: lines 271-276 (=agent-harbor://fleet/<factor>=)
+  - =crates/ah-background/src/fleet_popup/view_model.rs=: lines 170-178 (=PopupTarget::link=)
+  - =webui/app/src/components/fleet-pulse/fleet-pulse-vm.ts=: lines 302-309 (=parseFleetPath=)
+  - =electron-app/src/main/protocol-handler.ts=: no =fleet= route (the handler is still planned)
+
+* Related
+
+  None found (searched issues/ for "focus=", "agent-harbor://fleet",
+  "parseFleetPath"; audit-claim check on =fleet-pulse-vm.ts=).
+  STL-M13 (=milestones/2026-11-18-Slint-Tray-and-Launcher.milestones.org=)
+  will act on these links.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A unit test of =parseFleetPath= (or of its successor that also returns
+  the focus): ~agent-harbor://fleet?focus=burn~ yields the root with focus
+  =burn=. It fails today, giving =['?focus=burn']=. A tray test pins the
+  same form for every =PopupTarget::Indicator=. Negative control:
+  =agent-harbor://fleet/capacity/factor:compute= still parses to
+  =['capacity', 'factor:compute']=.

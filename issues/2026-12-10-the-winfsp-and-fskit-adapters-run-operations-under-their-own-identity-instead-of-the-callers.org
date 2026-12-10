@@ -1,0 +1,92 @@
+#+TITLE: The WinFsp and FSKit adapters run operations under their own identity instead of the caller's, and the core answers a caller with no identity EACCES instead of EPERM
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/agentharborfs-winfsp-host/src/main.rs= (=get_client_pid=); =adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension/AgentHarborFsVolume.swift= (=getCallingProcessIdentity=, =getRegisteredPid=); =crates/agentharborfs-core/src/vfs.rs= (=resolve_path_impl=)
+  :spec: =specs/AgentHarborFS/AgentHarborFS-Permissions.md= (§ Terminology, process identity); =specs/AgentHarborFS/AgentHarborFS.md= (§ Metadata Initialization in Overlay Mode)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - *WinFsp.* Every request is registered as the host process itself, as
+    root: =get_client_pid= returns
+    =self.core.register_process_identity_simple(std::process::id(), 0, 0)=
+    (=crates/agentharborfs-winfsp-host/src/main.rs:2357-2360@3ea0520f05=). It
+    has 36 callers in the file. The caller's identity is never used. The
+    core gives created objects the registered identity
+    (=crates/agentharborfs-core/src/vfs.rs:8950-8957=), so every object a
+    Windows process creates through the mount is =uid 0=, =gid 0=.
+  - *FSKit.* When the caller's audit token cannot be resolved, the
+    extension uses its own identity:
+    =return ProcessIdentity(pid: getpid(), pidVersion: 0, uid: getuid(), gid: getgid())=
+    (=adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension/AgentHarborFsVolume.swift:510-515=).
+    When =af_register_process= fails, it "Fall[s] back to the raw host pid
+    for THIS call only — core-side identity is absent" (=:540-555=).
+    Registration passes =&[gid]= only (via =FsCore::register_process=), so
+    a registered FSKit caller has no supplementary groups either.
+  - *Core.* A path operation from a pid with no registered identity fails
+    =AccessDenied= (=EACCES=) when permissions are enforced
+    (=crates/agentharborfs-core/src/vfs.rs:4236-4239=:
+    "Enforce that a process must be registered when permission checks are
+    enabled"). =ensure_search_permission= and =check_path_access= do the
+    same (=:3590-3592=, =:9515-9517=).
+
+  Severity: neither adapter enforces POSIX permissions in the core today, so the
+  visible effect is ownership: new objects are owned by uid 0 (WinFsp) or by the
+  extension's user (FSKit fallback). The rule the spec states for every adapter
+  does not hold.
+
+* Expected
+
+  =specs/AgentHarborFS/AgentHarborFS-Permissions.md:8@3ea0520f05=: "The
+  identity is the caller's at the time of the operation ... When it cannot
+  read a process's groups, the identity carries the primary =gid= only ...
+  An operation whose outcome depends on its caller's identity, for which the
+  adapter can establish no such identity or the core refuses to register it,
+  fails with =EPERM=: it never runs under the adapter's own identity or under
+  a =PID= the core has not registered."
+  =specs/AgentHarborFS/AgentHarborFS.md:276=: "For newly created paths (no
+  lower entry), initialize =owner_uid/gid= from the caller identity".
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  - The FSKit half is already planned as the open item M-Review.7 in
+    =milestones/AgentHarborFS/AgentHarborFS.review.status.md= (the extension
+    falls back to its own identity, and a failed registration falls back to
+    the raw host pid). This issue adds the WinFsp half, which no record
+    covers, and the EACCES-vs-EPERM refusal code; fix the FSKit side under
+    M-Review.7.
+  - The FUSE adapter does follow the rule. It registers the request's
+    pid/uid/gid and reads the groups from =/proc= (a synthetic pid for
+    kernel-originated requests). Its group caching is a separately recorded
+    issue (issues/2026-11-30-the-fuse-adapter-reuses-a-processs-supplementary-groups-forever-so-a-dropped-group-or-a-reused-pid-keeps-authorizing.org).
+  - If WinFsp is meant to have no POSIX identity, say so in
+    Permissions.md (Windows has its own access checks on the security
+    descriptor).
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - WinFsp: create a file through the mount from a non-administrator
+    process and read its POSIX owner from the core (=FsCore::getattr=, or
+    the adapter's debug counters). Today it is =0/0=. Expected: the caller's
+    mapped identity, or a refusal.
+  - FSKit: unit-test =getCallingProcessIdentity= with an unresolvable
+    audit token. Expected: the operation fails =EPERM=. Today it runs as
+    the extension.
+  - Core: =register_process= nothing for pid 77, enable
+    =enforce_posix_permissions=, and =mkdir(&PID::new(77), "/a", 0o755)=.
+    Expected =OperationNotPermitted=. Today it is =AccessDenied=.

@@ -1,0 +1,87 @@
+#+TITLE: Fleet-Popup.md and Fleet-Summary.md name different fixture sets for the popup's screenshot tests, and the popup renders only one of them
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-background/src/fleet_popup/reads.rs (=fixtures_root=, =FLEET_FIXTURE_SCENARIOS=, =FLEET_DERIVED_CASES=, =fleet_popup_case=), crates/ah-background/src/fleet_popup/mod.rs (=capture_fleet_popup=); specs/Fleet-Balance/Fleet-Popup.md, specs/Fleet-Balance/Fleet-Summary.md, fixtures/fleet-balance/README.md
+  :spec: specs/Fleet-Balance/Fleet-Popup.md § Testing Strategy (Rendering); specs/Fleet-Balance/Fleet-Summary.md § Testing Strategy (Tray)
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-fb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The specs disagree on the fixtures:
+  - Fleet-Popup.md § Testing Strategy (amended 2026-11-25): "the fixtures
+    are =fixtures/fleet-balance/= (=scenarios.json= names each case, its
+    snapshot, its remedies and its render time), shared with the daemon's
+    contract test". =fixtures/fleet-balance/README.md= lists "the tray
+    popup's Slint screenshot tests (STL-M12 …)" among that set's consumers.
+  - Fleet-Summary.md § Testing Strategy: "Tray: Fleet-Popup.md's testing
+    strategy, rendering every scenario of the fixtures", linking the
+    WebUI's simulated-fleet set =specs/Fleet-Balance/fixtures/=.
+  - STL-M12 chose the latter.
+
+  The popup renders only =specs/Fleet-Balance/fixtures/=
+  (=fixtures_root=), with eight scenarios plus seven cases derived in code.
+  It never reads =fixtures/fleet-balance/scenarios.json=; one unit test
+  deserializes =backlog-unknown.json=. So no popup capture covers the
+  contract set's cases:
+  - =compute-binding= (twelve machines, =fleet.machines.executors= =null=);
+  - =inference-binding= with an account needing a login;
+  - =operator-away-binding= (=operator.away_until=);
+  - =three-binding=;
+  - =perishable-surplus=, where the largest entry does not qualify and the
+    popup must show the second;
+  - =unknown= by unchecked accounts;
+  - =backlog-unknown=;
+  - =backlog-binding='s other pool (see the related draft);
+  - =stale=, =daemon-asleep= and =daemon-asleep-no-snapshot= at their
+    scripted =now=.
+  The README's promise that "the daemon, the tray popup and the WebUI are
+  tested against the same numbers" does not hold for the popup.
+
+* Expected
+
+  One fixture set per test named in both specs. Either the popup's capture
+  and its accessibility test also render every =scenarios.json= case (each
+  pairs a snapshot, remedies, a clock and the daemon's state, which
+  =PopupInput= already models). Or Fleet-Popup.md and the contract
+  fixtures' README drop the popup from that set's consumers.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - =specs/Fleet-Balance/Fleet-Popup.md=: lines 410-417
+  - =specs/Fleet-Balance/Fleet-Summary.md=: lines 54, 2030-2032
+  - =fixtures/fleet-balance/README.md=: lines 7-21 (consumers, "tested against the same numbers"), 55-61 (what the scenarios cover); =fixtures/fleet-balance/scenarios.json=
+  - =crates/ah-background/src/fleet_popup/reads.rs=: lines 494-519 (case lists), 601-604 (=fixtures_root=: =specs/Fleet-Balance/fixtures=)
+  - =crates/ah-background/src/fleet_popup/mod.rs=: lines 336-352 (=capture_fleet_popup=)
+  - =crates/ah-background/src/fleet_popup/tests.rs=: lines 885-899 (the one read of =fixtures/fleet-balance=)
+  - =milestones/2026-11-18-Slint-Tray-and-Launcher.milestones.org=: STL-M12 deliverables ("screenshot tests from the shared fixtures =specs/Fleet-Balance/fixtures/=")
+
+* Related
+
+  =issues/2026-11-27-the-fleet-popup-renders-unknown-backlog-and-ready-work.org=
+  partly overlaps. It leaves open, among other things, "whether the
+  =backlog-unknown= scenario joins [the popup's] own scenario list and
+  screenshot cases"; this draft is the broader spec contradiction. Also
+  =2026-12-10-the-tray-popup-shows-no-other-pool-in-deficit-and-the-two-specs-disagree-on-whether-it-should.org=
+  (same audit).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A test in =stl_m12_fleet_popup.rs= that iterates
+  =fixtures/fleet-balance/scenarios.json= and opens the popup on each
+  case. Each case gets its snapshot, remedies, =now= and daemon state, and
+  A1/A4 from a fixed frame. The test asserts that a verdict and four
+  capacity rows are in the accessibility tree. It cannot run today:
+  =fleet_popup_case= knows none of those names. Negative control: the
+  existing =specs/Fleet-Balance/fixtures= cases still pass.

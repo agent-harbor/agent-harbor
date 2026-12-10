@@ -1,0 +1,42 @@
+#+TITLE: Command-Execution-Tracing § Runtime Modes says the shim drops =AH_CMDTRACE_PASSTHROUGH= at initialization; the shim drops it at the first exec, and never in allowlist or remote-routing mode
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a29
+  :area: crates/ah-command-trace-shim/src/passthrough.rs, crates/ah-command-trace-shim/src/posix.rs
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-2, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =PassthroughConfig::from_env_impl= (=crates/ah-command-trace-shim/src/passthrough.rs:133@0abed1535a29=) is called from the exec/spawn hooks, not the constructor, and removes the marker only
+  : if consume_marker && allowlist_env.is_none() { crate::fork_window::remove_var(ENV_PASSTHROUGH); }
+  (=passthrough.rs:185-186=). In allowlist mode (=AH_CMDTRACE_ALLOWLIST_SOCKET= set) the marker deliberately "persists across all of the agent's execs" (comment at :147-159), and =passthrough_config_for_spawn= (=crates/ah-command-trace-shim/src/posix.rs:1080@0abed1535a29=) keeps it under SSH remote routing (=AH_REMOTE_COMMAND_EXEC_SOCKET=, =from_env_keep_marker=). Process starts before the first exec/spawn hook therefore still carry it.
+
+  Severity: stale normative text; readers relying on it mis-predict which
+  descendants get rewritten.
+
+* Expected
+
+  =specs/Command-Execution-Tracing.md:320@0abed1535a29= (§ Runtime Modes): "On initialization it immediately removes =AH_CMDTRACE_PASSTHROUGH= from the environment to avoid leaking passthrough mode into indirect children; descendants therefore run in capture-only mode." The exceptions are specified elsewhere (specs/Proxy-Driven-Command-Routing.md; specs/SSH-Remote-Sessions.md §4.5, cited in =posix.rs=), so this spec contradicts them.
+
+* Evidence
+
+  Found by reading code at 0abed1535a29; nothing was run. Re-checked unchanged
+  at 3ea0520f0533.
+
+  Read the functions named above. Fix is to the spec (state lazy consumption and the two exceptions with links), unless the init-time removal is still wanted.
+
+* Related
+
+  specs/Proxy-Driven-Command-Routing.md; specs/SSH-Remote-Sessions.md §4.5.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: none needed for code; a doc lint could check § Runtime Modes cites the allowlist and remote-routing exceptions.
