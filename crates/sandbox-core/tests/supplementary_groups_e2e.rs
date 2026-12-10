@@ -13,8 +13,10 @@
 //! access. The root snapshots daemon (`ah-fs-snapshots-daemon`) may leave
 //! `setgroups` allowed when it writes the maps, and it maps only the caller's
 //! uid and primary gid, so the sandbox drops the other groups and nothing in
-//! it can take one back. Without the daemon the launch maps as before and
-//! says, in a warning, that the groups stay.
+//! it can take one back. Without the daemon the launch maps as before, so the
+//! groups stay: it refuses to start when one of them is sensitive, unless it
+//! opted out (`SupplementaryGroupsPolicy`), and otherwise says, in a
+//! warning, that they stay.
 //!
 //! These tests need root, for the two parts no unprivileged test can play:
 //! the daemon, served in this process by `ah_fs_snapshots_daemon::server` (the
@@ -24,8 +26,11 @@
 //! groups [`EXTRA_GROUPS`]; it runs the same test function, which sees
 //! [`ROLE_ENV`] and plays the caller instead ([`play_caller_if_asked`]). The
 //! caller connects to the daemon's socket like any client, so the daemon
-//! authorises it by its real socket credentials. Without root, or where the
-//! caller cannot create a user namespace, a test records a tracked skip.
+//! authorises it by its real socket credentials. The tests are `#[ignore]`d
+//! in the ordinary suite, which does not run as root;
+//! `just test-sandbox-supplementary-groups` runs them, as root. They fail,
+//! never skip, without root or where the caller cannot create a user
+//! namespace.
 //!
 //! The requests the daemon must refuse are written on the wire by hand
 //! ([`map_request_frame`]), as an attacker would, rather than through a client
@@ -48,7 +53,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ah_fs_snapshots_daemon::server::{DaemonServer, DaemonState};
-use sandbox_core::{NamespaceConfig, ProcessConfig, ProcessManager};
+use sandbox_core::{NamespaceConfig, ProcessConfig, ProcessManager, SupplementaryGroupsPolicy};
 use scratch_user_env::ScratchUserEnv;
 
 /// The unprivileged caller's uid. No account needs to exist for it.
@@ -76,6 +81,11 @@ const RESPONSE_ERROR: u8 = 4;
 
 /// What the launch logs when it maps the namespace without the daemon.
 const FALLBACK_WARNING: &str = "keeps the caller's supplementary groups";
+/// What a launch says when it refuses to keep a sensitive group.
+const SENSITIVE_REFUSAL: &str =
+    "refusing to start a sandbox that would keep the caller's sensitive supplementary groups";
+/// What the warning of a launch that opted out of that refusal names.
+const OPT_OUT: &str = "keep_sensitive_groups";
 
 /// How long a caller may take before the test gives up on it.
 const CALLER_TIMEOUT: Duration = Duration::from_secs(120);
@@ -91,6 +101,7 @@ static SERIAL: Mutex<()> = Mutex::new(());
 /// A sandbox whose user namespace the daemon mapped keeps only the caller's
 /// primary gid: `getgroups(2)` in the workload returns that gid alone.
 #[test]
+#[ignore = "needs root: run by `just test-sandbox-supplementary-groups`"]
 fn supplementary_groups_dropped_in_a_daemon_mapped_sandbox() {
     const NAME: &str = "supplementary_groups_dropped_in_a_daemon_mapped_sandbox";
     if play_caller_if_asked() {
@@ -98,11 +109,9 @@ fn supplementary_groups_dropped_in_a_daemon_mapped_sandbox() {
     }
     let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let _user_env = ScratchUserEnv::new();
-    let Some(harness) = Harness::new(NAME) else {
-        return;
-    };
+    let harness = Harness::new(NAME);
     let daemon = harness.serve_daemon();
-    let report = harness.run_caller(NAME, &Role::Launch, &daemon.socket);
+    let report = harness.run_caller(NAME, &Role::Launch(Launch::OwnMaps), &daemon.socket);
 
     harness.check_eq(
         &report.get("exit"),
@@ -121,6 +130,7 @@ fn supplementary_groups_dropped_in_a_daemon_mapped_sandbox() {
 /// the overflow gid, `setgroups` denied), and the launch logs a warning that
 /// says so.
 #[test]
+#[ignore = "needs root: run by `just test-sandbox-supplementary-groups`"]
 fn supplementary_groups_kept_with_a_warning_without_the_daemon() {
     const NAME: &str = "supplementary_groups_kept_with_a_warning_without_the_daemon";
     if play_caller_if_asked() {
@@ -128,12 +138,10 @@ fn supplementary_groups_kept_with_a_warning_without_the_daemon() {
     }
     let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let _user_env = ScratchUserEnv::new();
-    let Some(harness) = Harness::new(NAME) else {
-        return;
-    };
+    let harness = Harness::new(NAME);
     // A socket path in a directory the caller owns, with nothing listening.
     let socket = harness.caller_dir("no-daemon").join("ah-fs-snapshots-daemon");
-    let report = harness.run_caller(NAME, &Role::Launch, &socket);
+    let report = harness.run_caller(NAME, &Role::Launch(Launch::OwnMaps), &socket);
 
     harness.check_eq(
         &report.get("exit"),
@@ -159,10 +167,123 @@ fn supplementary_groups_kept_with_a_warning_without_the_daemon() {
     );
 }
 
+/// Production's launcher (`sbx-helper`) gives no maps, and the launch then
+/// maps the caller's own ids: the daemon maps that namespace as well, and the
+/// sandbox keeps only the primary gid.
+#[test]
+#[ignore = "needs root: run by `just test-sandbox-supplementary-groups`"]
+fn supplementary_groups_dropped_in_a_daemon_mapped_sandbox_without_maps() {
+    const NAME: &str = "supplementary_groups_dropped_in_a_daemon_mapped_sandbox_without_maps";
+    if play_caller_if_asked() {
+        return;
+    }
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _user_env = ScratchUserEnv::new();
+    let harness = Harness::new(NAME);
+    let daemon = harness.serve_daemon();
+    let report = harness.run_caller(NAME, &Role::Launch(Launch::DefaultMaps), &daemon.socket);
+
+    harness.check_eq(
+        &report.get("exit"),
+        &Some("0"),
+        "the sandboxed command's exit",
+    );
+    harness.check_eq(
+        &report.workload_groups(),
+        &vec![CALLER_GID],
+        "getgroups(2) in the daemon-mapped sandbox launched without maps",
+    );
+    harness.check_eq(
+        &report.get("workload_gid_map"),
+        &Some(format!("{CALLER_GID} {CALLER_GID} 1").as_str()),
+        "the gid_map of the sandbox launched without maps",
+    );
+}
+
+/// Without the daemon, a launch whose caller holds a sensitive group (here
+/// the first of [`EXTRA_GROUPS`], which the launch's policy names) refuses to
+/// start: its command never runs, and the refusal names the group.
+#[test]
+#[ignore = "needs root: run by `just test-sandbox-supplementary-groups`"]
+fn supplementary_groups_sensitive_refused_without_the_daemon() {
+    const NAME: &str = "supplementary_groups_sensitive_refused_without_the_daemon";
+    if play_caller_if_asked() {
+        return;
+    }
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _user_env = ScratchUserEnv::new();
+    let harness = Harness::new(NAME);
+    let socket = harness.caller_dir("no-daemon").join("ah-fs-snapshots-daemon");
+    let report = harness.run_caller(NAME, &Role::Launch(Launch::SensitiveGroup), &socket);
+
+    harness.check(
+        report.get("exit").is_some_and(|exit| exit != "0"),
+        &format!("the launch did not fail: exit {:?}", report.get("exit")),
+    );
+    harness.check_eq(
+        &report.get("workload_Groups"),
+        &None,
+        "the command ran although the launch was to refuse",
+    );
+    let said = format!(
+        "{} {}",
+        report.get("exit").unwrap_or_default(),
+        report.get("warnings").unwrap_or_default()
+    );
+    harness.check(
+        said.contains(SENSITIVE_REFUSAL) && said.contains(&format!("gid {}", EXTRA_GROUPS[0])),
+        &format!(
+            "the launch did not say {SENSITIVE_REFUSAL:?}, naming gid {}",
+            EXTRA_GROUPS[0]
+        ),
+    );
+}
+
+/// The explicit opt-out starts that sandbox: the groups stay, as without
+/// the policy, and the warning names the sensitive group and the opt-out.
+#[test]
+#[ignore = "needs root: run by `just test-sandbox-supplementary-groups`"]
+fn supplementary_groups_sensitive_kept_with_the_opt_out() {
+    const NAME: &str = "supplementary_groups_sensitive_kept_with_the_opt_out";
+    if play_caller_if_asked() {
+        return;
+    }
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _user_env = ScratchUserEnv::new();
+    let harness = Harness::new(NAME);
+    let socket = harness.caller_dir("no-daemon").join("ah-fs-snapshots-daemon");
+    let report = harness.run_caller(NAME, &Role::Launch(Launch::SensitiveGroupOptedOut), &socket);
+
+    harness.check_eq(
+        &report.get("exit"),
+        &Some("0"),
+        "the sandboxed command's exit (the opt-out must start it)",
+    );
+    let overflow = overflow_gid();
+    harness.check_eq(
+        &report.workload_groups(),
+        &vec![CALLER_GID, overflow, overflow],
+        "the groups of the opted-out sandbox",
+    );
+    harness.check(
+        report.get("warnings").is_some_and(|warnings| {
+            warnings.contains(FALLBACK_WARNING)
+                && warnings.contains(OPT_OUT)
+                && warnings.contains(&format!("gid {}", EXTRA_GROUPS[0]))
+        }),
+        &format!(
+            "the opted-out launch logged no warning containing {FALLBACK_WARNING:?}, \
+             {OPT_OUT:?} and gid {}",
+            EXTRA_GROUPS[0]
+        ),
+    );
+}
+
 /// The daemon maps the caller's own uid and its primary gid, each alone
 /// (one line, a count of one), and leaves `setgroups` allowed: no other
 /// group exists in the namespace for anything in it to take.
 #[test]
+#[ignore = "needs root: run by `just test-sandbox-supplementary-groups`"]
 fn supplementary_groups_daemon_maps_only_the_primary_gid() {
     const NAME: &str = "supplementary_groups_daemon_maps_only_the_primary_gid";
     if play_caller_if_asked() {
@@ -170,9 +291,7 @@ fn supplementary_groups_daemon_maps_only_the_primary_gid() {
     }
     let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let _user_env = ScratchUserEnv::new();
-    let Some(harness) = Harness::new(NAME) else {
-        return;
-    };
+    let harness = Harness::new(NAME);
     let daemon = harness.serve_daemon();
     let report = harness.run_caller(
         NAME,
@@ -204,6 +323,7 @@ fn supplementary_groups_daemon_maps_only_the_primary_gid() {
 /// The daemon refuses to map a uid other than the caller's own, and writes
 /// nothing.
 #[test]
+#[ignore = "needs root: run by `just test-sandbox-supplementary-groups`"]
 fn supplementary_groups_daemon_refuses_another_uid() {
     const NAME: &str = "supplementary_groups_daemon_refuses_another_uid";
     if play_caller_if_asked() {
@@ -211,9 +331,7 @@ fn supplementary_groups_daemon_refuses_another_uid() {
     }
     let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let _user_env = ScratchUserEnv::new();
-    let Some(harness) = Harness::new(NAME) else {
-        return;
-    };
+    let harness = Harness::new(NAME);
     let daemon = harness.serve_daemon();
     let other_uid = CALLER_UID + 1;
     let report = harness.run_caller(
@@ -247,6 +365,7 @@ fn supplementary_groups_daemon_refuses_another_uid() {
 /// supplementary group the caller holds: mapped, that group would be the one
 /// the sandbox could keep.
 #[test]
+#[ignore = "needs root: run by `just test-sandbox-supplementary-groups`"]
 fn supplementary_groups_daemon_refuses_another_gid() {
     const NAME: &str = "supplementary_groups_daemon_refuses_another_gid";
     if play_caller_if_asked() {
@@ -254,9 +373,7 @@ fn supplementary_groups_daemon_refuses_another_gid() {
     }
     let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let _user_env = ScratchUserEnv::new();
-    let Some(harness) = Harness::new(NAME) else {
-        return;
-    };
+    let harness = Harness::new(NAME);
     let daemon = harness.serve_daemon();
     let held_gid = EXTRA_GROUPS[0];
     let report = harness.run_caller(
@@ -295,10 +412,9 @@ fn supplementary_groups_daemon_refuses_another_gid() {
 
 /// The part the re-executed caller plays.
 enum Role {
-    /// Launch a sandbox with a user namespace and the production maps (the
-    /// caller's own ids, as `ah sandbox` asks for them), and report what its
-    /// command sees and what the launch logged.
-    Launch,
+    /// Launch a sandbox with a user namespace, as [`Launch`] says, and
+    /// report what its command sees and what the launch logged.
+    Launch(Launch),
     /// Start a child in a user namespace of its own, maps unwritten (what the
     /// sandbox's first child is when the launch asks the daemon), ask the
     /// daemon to map `uid` and `gid` for it, and report the answer and the
@@ -306,17 +422,48 @@ enum Role {
     MapRequest { uid: u32, gid: u32 },
 }
 
+/// How a [`Role::Launch`] caller launches its sandbox.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Launch {
+    /// With maps of the caller's own ids, as `ah sandbox` asks for them,
+    /// and the default policy.
+    OwnMaps,
+    /// With no maps, as production's `sbx-helper` launches, and the default
+    /// policy.
+    DefaultMaps,
+    /// With the caller's own maps and a policy that names the first of
+    /// [`EXTRA_GROUPS`] sensitive.
+    SensitiveGroup,
+    /// The same, opted out of refusing the sensitive group.
+    SensitiveGroupOptedOut,
+}
+
+impl Launch {
+    const ALL: [(Launch, &'static str); 4] = [
+        (Launch::OwnMaps, "own-maps"),
+        (Launch::DefaultMaps, "default-maps"),
+        (Launch::SensitiveGroup, "sensitive"),
+        (Launch::SensitiveGroupOptedOut, "sensitive-opted-out"),
+    ];
+}
+
 impl Role {
     fn encode(&self) -> String {
         match self {
-            Self::Launch => "launch".to_string(),
+            Self::Launch(launch) => {
+                let name =
+                    Launch::ALL.iter().find(|(known, _)| known == launch).map(|(_, name)| *name);
+                format!("launch:{}", name.expect("a known launch"))
+            }
             Self::MapRequest { uid, gid } => format!("map:{uid}:{gid}"),
         }
     }
 
     fn decode(text: &str) -> Self {
-        if text == "launch" {
-            return Self::Launch;
+        if let Some(name) = text.strip_prefix("launch:") {
+            let launch =
+                Launch::ALL.iter().find(|(_, known)| *known == name).map(|(launch, _)| *launch);
+            return Self::Launch(launch.expect("a known launch"));
         }
         let mut parts = text.strip_prefix("map:").expect("a known role").split(':');
         let mut next =
@@ -338,14 +485,14 @@ fn play_caller_if_asked() -> bool {
     let report = PathBuf::from(std::env::var_os(REPORT_ENV).expect("report path"));
     let socket = PathBuf::from(std::env::var_os(DAEMON_SOCKET_ENV).expect("daemon socket"));
     let lines = match role {
-        Role::Launch => launch_and_report(&report),
+        Role::Launch(launch) => launch_and_report(&report, launch),
         Role::MapRequest { uid, gid } => map_request_and_report(&socket, uid, gid),
     };
     std::fs::write(&report, lines).expect("write the caller's report");
     true
 }
 
-/// The command the [`Role::Launch`] sandbox runs: it reports its groups,
+/// The command a [`Role::Launch`] sandbox runs: it reports its groups,
 /// its gids, its namespace's `setgroups` and `gid_map` to `$REPORT`.
 const WORKLOAD: &str = r#"{
   grep -E '^(Groups|Gid):' /proc/self/status
@@ -355,9 +502,24 @@ const WORKLOAD: &str = r#"{
   done < /proc/self/gid_map
 } > "$REPORT""#;
 
-fn launch_and_report(report: &Path) -> String {
+fn launch_and_report(report: &Path, launch: Launch) -> String {
     let uid = nix::unistd::getuid().as_raw();
     let gid = nix::unistd::getgid().as_raw();
+    let (uid_map, gid_map) = match launch {
+        Launch::DefaultMaps => (None, None),
+        _ => (
+            Some(format!("{uid} {uid} 1")),
+            Some(format!("{gid} {gid} 1")),
+        ),
+    };
+    let policy = match launch {
+        Launch::SensitiveGroup | Launch::SensitiveGroupOptedOut => {
+            SupplementaryGroupsPolicy::default()
+                .with_sensitive_groups([EXTRA_GROUPS[0].to_string()])
+                .keep_sensitive_groups(launch == Launch::SensitiveGroupOptedOut)
+        }
+        Launch::OwnMaps | Launch::DefaultMaps => SupplementaryGroupsPolicy::default(),
+    };
     let workload_report = report.with_extension("workload");
     // Every warning of the launch, whatever thread logs it.
     let warnings = WarningCapture::default();
@@ -369,10 +531,11 @@ fn launch_and_report(report: &Path) -> String {
     })
     .with_namespace_config(NamespaceConfig {
         user_ns: true,
-        uid_map: Some(format!("{uid} {uid} 1")),
-        gid_map: Some(format!("{gid} {gid} 1")),
+        uid_map,
+        gid_map,
         ..NamespaceConfig::default()
     })
+    .with_supplementary_groups_policy(policy)
     .exec_as_pid1_status();
     let workload = std::fs::read_to_string(&workload_report).unwrap_or_default();
     let exit = match &status {
@@ -533,25 +696,20 @@ struct Harness {
 }
 
 impl Harness {
-    /// The harness, or `None` (after recording a tracked skip) where the test
-    /// cannot run: without root, or where the caller cannot create a user
-    /// namespace.
-    fn new(name: &str) -> Option<Self> {
+    /// The harness. Fails the test where it cannot run: without root, or
+    /// where the caller cannot create a user namespace.
+    fn new(name: &str) -> Self {
         let log = TestLog::new(name);
         if !nix::unistd::geteuid().is_root() {
-            skip(
-                &log,
-                "needs root: to serve the root daemon in-process and to start an \
-                 unprivileged caller that holds supplementary groups",
+            log.fail(
+                "needs root, to serve the root daemon in-process and to start an unprivileged \
+                 caller that holds supplementary groups (just test-sandbox-supplementary-groups)",
             );
-            return None;
         }
         if let Err(reason) = caller_can_create_a_user_namespace() {
-            skip(
-                &log,
-                &format!("the unprivileged caller cannot create a user namespace: {reason}"),
-            );
-            return None;
+            log.fail(&format!(
+                "the unprivileged caller cannot create a user namespace: {reason}"
+            ));
         }
         let dir = tempfile::Builder::new()
             .prefix("sandbox-core-groups-")
@@ -559,7 +717,7 @@ impl Harness {
             .expect("scratch directory");
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755))
             .expect("open the scratch directory to the caller");
-        Some(Self { dir, log })
+        Self { dir, log }
     }
 
     /// A directory in the scratch directory that the caller owns (mode 0700).
@@ -600,7 +758,15 @@ impl Harness {
         ));
         let mut command = Command::new(std::env::current_exe().expect("this test binary"));
         command
-            .args(["--exact", test_name, "--nocapture", "--test-threads", "1"])
+            // The tests are `#[ignore]`d: run this one although it is.
+            .args([
+                "--exact",
+                test_name,
+                "--include-ignored",
+                "--nocapture",
+                "--test-threads",
+                "1",
+            ])
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", &home)
@@ -645,8 +811,7 @@ impl Harness {
     }
 
     fn fail(&self, what: &str) -> ! {
-        self.log.note(format!("FAILED: {what}"));
-        panic!("{what}; {}", self.log.describe());
+        self.log.fail(what)
     }
 }
 
@@ -697,12 +862,6 @@ fn overflow_gid() -> u32 {
         .ok()
         .and_then(|text| text.trim().parse().ok())
         .unwrap_or(65_534)
-}
-
-fn skip(log: &TestLog, reason: &str) {
-    log.note(format!("SKIPPED: {reason}"));
-    let _ = writeln!(std::io::stderr().lock(), "skipping: {reason}");
-    ci_skip_tracker::record_skipped_test(&ci_skip_tracker::current_test_name(), reason);
 }
 
 /// The daemon, served by a runtime of its own until dropped.
@@ -802,5 +961,11 @@ impl TestLog {
     fn describe(&self) -> String {
         let size = std::fs::metadata(&self.path).map_or(0, |m| m.len());
         format!("log: {} ({size} bytes)", self.path.display())
+    }
+
+    /// Fail the test: note `what` in the log, and name the log.
+    fn fail(&self, what: &str) -> ! {
+        self.note(format!("FAILED: {what}"));
+        panic!("{what}; {}", self.describe());
     }
 }

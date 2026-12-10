@@ -72,6 +72,9 @@ mod pinned;
 /// The root snapshots daemon maps the sandbox's user namespace with
 /// `setgroups` allowed, so the sandbox drops the caller's supplementary groups.
 mod privileged_id_map;
+pub use privileged_id_map::{
+    DEFAULT_SENSITIVE_GROUPS, KEEP_SENSITIVE_GROUPS_ENV, SupplementaryGroupsPolicy,
+};
 /// The sandbox setup in a freshly executed, single-threaded helper process
 /// (the fork-safety boundary of [`ProcessManager`]).
 mod setup_helper;
@@ -202,6 +205,9 @@ struct LaunchOptions {
     /// namespace and a writable `cgroup2` mount, so a sandbox can run inside
     /// it (see [`ProcessManager::with_nested_cgroup_delegation`]).
     nested_cgroup: Option<NestedCgroupPlacement>,
+    /// What the launch does when the caller's supplementary groups stay in
+    /// the sandbox (see [`ProcessManager::with_supplementary_groups_policy`]).
+    supplementary_groups: SupplementaryGroupsPolicy,
 }
 
 /// Everything computed in the parent before forking that the children need.
@@ -1652,6 +1658,17 @@ impl ProcessManager {
         self
     }
 
+    /// Choose what the launch does when the caller's supplementary groups
+    /// would stay in the sandbox, its user namespace mapped without the root
+    /// snapshots daemon: refuse to start when a sensitive one would (the
+    /// default, [`DEFAULT_SENSITIVE_GROUPS`]), or start with a warning. See
+    /// [`SupplementaryGroupsPolicy`]; [`KEEP_SENSITIVE_GROUPS_ENV`] in the
+    /// launcher's environment opts out as well.
+    pub fn with_supplementary_groups_policy(mut self, policy: SupplementaryGroupsPolicy) -> Self {
+        self.launch_options.supplementary_groups = policy;
+        self
+    }
+
     /// Set namespace configuration for the sandboxed process
     ///
     /// When set, namespaces will be created in the forked child process,
@@ -2096,16 +2113,32 @@ impl ProcessManager {
         // ([`privileged_id_map`]). Decided before forking: the daemon's
         // socket is resolved from the environment
         // (`AH_FS_SNAPSHOTS_DAEMON_SOCKET`, else this installation's socket).
+        let caller_groups = privileged_id_map::caller_groups();
         let privileged_mapping = match self.namespace_config.as_ref() {
             Some(ns_config) if ns_config.user_ns => privileged_id_map::Plan::for_launch(
                 ns_config.uid_map.as_deref(),
                 ns_config.gid_map.as_deref(),
                 uid,
                 gid,
-                privileged_id_map::caller_groups().as_deref(),
+                caller_groups.as_deref(),
                 ah_domain_types::get_default_socket_path,
             ),
             _ => privileged_id_map::Plan::NothingToDrop,
+        };
+        // What the launch does if the groups stay after all: refuse to start
+        // when a sensitive one does, unless it opted out. Group names are
+        // resolved here, before forking.
+        let groups_fallback = privileged_id_map::Fallback::for_launch(
+            &self.launch_options.supplementary_groups,
+            privileged_id_map::opt_out_requested(
+                std::env::var_os(KEEP_SENSITIVE_GROUPS_ENV).as_deref(),
+            ),
+            gid,
+            caller_groups.as_deref(),
+        );
+        let groups_mapping = privileged_id_map::GroupsMapping {
+            plan: privileged_mapping,
+            fallback: groups_fallback,
         };
         // Our own PID, for the parent-death race check in the first child.
         let supervisor_pid = nix::unistd::getpid();
@@ -2310,7 +2343,7 @@ impl ProcessManager {
                             uid,
                             gid,
                             host.user.as_deref(),
-                            &privileged_mapping,
+                            &groups_mapping,
                         ) {
                             Ok(mapping) => mapping,
                             Err(e) => {
@@ -2465,8 +2498,10 @@ impl ProcessManager {
     ///
     /// Where the launch writes a map itself, it must deny `setgroups` first,
     /// and the sandbox then keeps the caller's supplementary groups; the root
-    /// daemon is asked first, as `privileged` says ([`privileged_id_map`]).
-    /// The result says how the namespace was mapped.
+    /// daemon is asked first, as `groups.plan` says ([`privileged_id_map`]).
+    /// Where the groups stay, `groups.fallback` decides whether the launch
+    /// refuses (an `Err`) or warns. The result says how the namespace was
+    /// mapped.
     fn write_child_mappings(
         &self,
         child_pid: Pid,
@@ -2474,35 +2509,38 @@ impl ProcessManager {
         parent_uid: u32,
         parent_gid: u32,
         username: Option<&str>,
-        privileged: &privileged_id_map::Plan,
+        groups: &privileged_id_map::GroupsMapping,
     ) -> Result<ChildIdMapping> {
         let proc_path = format!("/proc/{}", child_pid);
         // Captured before forking: reading the environment here would hold
         // std's environment lock while sibling launches fork (see ChildEnv).
         let username = username.unwrap_or("nobody");
+        // The caller's groups stay in the sandbox, for `reason`: refuse or warn.
+        let groups_stay =
+            |reason: &str| groups.fallback.groups_stay(reason).map_err(Error::Namespace);
         // Ask the root daemon to map the namespace, with `setgroups` allowed.
-        let map_through_the_daemon = || {
+        let map_through_the_daemon = || -> Result<bool> {
             let pid = u32::try_from(child_pid.as_raw()).unwrap_or(0);
-            match privileged.map(pid, parent_uid, parent_gid) {
+            match groups.plan.map(pid, parent_uid, parent_gid) {
                 privileged_id_map::Outcome::Mapped => {
                     info!(
                         "The root snapshots daemon mapped the sandbox's user namespace \
                          (uid {parent_uid}, gid {parent_gid}); the sandbox drops the caller's \
                          supplementary groups"
                     );
-                    true
+                    Ok(true)
                 }
-                privileged_id_map::Outcome::NotAsked => false,
+                privileged_id_map::Outcome::NotAsked => Ok(false),
                 privileged_id_map::Outcome::Refused(reason) => {
-                    warn!(reason = %reason, "{}", privileged_id_map::FALLBACK_WARNING);
-                    false
+                    groups_stay(&reason)?;
+                    Ok(false)
                 }
             }
         };
 
         // Check if user-provided custom mappings are configured
         if config.uid_map.is_some() || config.gid_map.is_some() {
-            if map_through_the_daemon() {
+            if map_through_the_daemon()? {
                 return Ok(ChildIdMapping::DaemonMapped);
             }
             // For direct writes, we must deny setgroups first (required since Linux 3.19)
@@ -2590,6 +2628,19 @@ impl ProcessManager {
                 (Ok(uid_out), Ok(gid_out))
                     if uid_out.status.success() && gid_out.status.success() =>
                 {
+                    // `newgidmap` leaves `setgroups` allowed where it maps a
+                    // subordinate range, and the first child then keeps only
+                    // the caller's gid (`drop_to_real_identity`); where it
+                    // denied it, the caller's groups stay.
+                    // See https://man7.org/linux/man-pages/man1/newgidmap.1.html
+                    let setgroups = std::fs::read_to_string(format!("{proc_path}/setgroups"))
+                        .unwrap_or_default();
+                    if setgroups.trim() != "allow" {
+                        groups_stay(&format!(
+                            "newgidmap mapped it, and setgroups there is {:?}",
+                            setgroups.trim()
+                        ))?;
+                    }
                     info!(
                         "Successfully set up devcontainer-like UID mapping for child {} \
                          (UID 0→{}, UID {}→{}, GID 0→{}, GID {}→{})",
@@ -2639,7 +2690,7 @@ impl ProcessManager {
         // the caller as root while retaining the kernel's user-namespace
         // isolation. Privilege dropping is unnecessary with this mapping.
         // The root daemon writes the same maps with `setgroups` allowed.
-        if map_through_the_daemon() {
+        if map_through_the_daemon()? {
             return Ok(ChildIdMapping::DaemonMapped);
         }
         debug!(

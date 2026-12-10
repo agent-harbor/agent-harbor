@@ -24,8 +24,11 @@
 //! The daemon is optional. Where it is not installed or not reachable (the
 //! caller is not in its access group), where it predates this request, or
 //! where it refuses (the caller is itself in a user namespace, say), the
-//! launch maps the namespace as before and logs a warning that the groups
-//! stay ([`FALLBACK_WARNING`]).
+//! launch maps the namespace as before, and the groups stay. What it then
+//! does is the launch's [`SupplementaryGroupsPolicy`] ([`Fallback`]): it
+//! refuses to start when one of the groups that stay is sensitive
+//! ([`DEFAULT_SENSITIVE_GROUPS`]), unless the launch opted out, and
+//! otherwise logs a warning that the groups stay ([`FALLBACK_WARNING`]).
 //!
 //! The daemon's protocol is a big-endian `u32` length and an SSZ union per
 //! message, one request per connection. The request is written here by hand
@@ -33,15 +36,246 @@
 //! on most of the workspace; `ah_fs_snapshots_daemon`'s
 //! `request_ssz_map_sandbox_user_namespace_layout` test pins the same bytes.
 
+use std::ffi::OsStr;
 use std::io::{Read as _, Write as _};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use tracing::warn;
+
 /// What a launch logs when it maps the namespace without the daemon, before
 /// the reason.
 pub(crate) const FALLBACK_WARNING: &str = "The sandbox keeps the caller's supplementary groups: \
      its user namespace is mapped without the root snapshots daemon, with setgroups denied";
+
+/// The supplementary groups a sandbox refuses to keep unless its launch
+/// opts out ([`SupplementaryGroupsPolicy`]): on a typical host each lets its
+/// members out of a sandbox or up to root (a container engine's or a
+/// hypervisor's socket or device, `sudo`, raw disks, every log, Agent
+/// Harbor's own daemons).
+pub const DEFAULT_SENSITIVE_GROUPS: [&str; 12] = [
+    "agent-harbor",
+    "docker",
+    "podman",
+    "libvirt",
+    "kvm",
+    "wheel",
+    "sudo",
+    "adm",
+    "disk",
+    "systemd-journal",
+    "lxd",
+    "incus-admin",
+];
+
+/// Set to `1` or `true` in a launcher's environment, it opts the launch out
+/// of refusing to keep sensitive groups, like
+/// [`SupplementaryGroupsPolicy::keep_sensitive_groups`]; the launch says so
+/// in its warning.
+pub const KEEP_SENSITIVE_GROUPS_ENV: &str = "AH_SANDBOX_KEEP_SENSITIVE_GROUPS";
+
+/// What a launch does with the caller's supplementary groups when its user
+/// namespace is mapped without the root snapshots daemon, so that they stay
+/// in the sandbox (the module documentation says why).
+///
+/// By default it refuses to start when one of them is sensitive (any of
+/// [`DEFAULT_SENSITIVE_GROUPS`]) and otherwise starts with a warning. The
+/// caller's primary gid is its identity, mapped in every sandbox, and never
+/// counts.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SupplementaryGroupsPolicy {
+    /// Group names or numeric gids.
+    sensitive_groups: Vec<String>,
+    /// Start a sandbox that keeps sensitive groups, with a warning that
+    /// names them, rather than refuse.
+    keep_sensitive_groups: bool,
+}
+
+impl Default for SupplementaryGroupsPolicy {
+    fn default() -> Self {
+        Self {
+            sensitive_groups: DEFAULT_SENSITIVE_GROUPS
+                .iter()
+                .map(|&group| group.to_string())
+                .collect(),
+            keep_sensitive_groups: false,
+        }
+    }
+}
+
+impl SupplementaryGroupsPolicy {
+    /// Replace the sensitive groups: names, resolved through the host's
+    /// group database when the sandbox starts (a name the host does not
+    /// know is no group the caller can hold), or numeric gids.
+    pub fn with_sensitive_groups<I, S>(mut self, groups: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.sensitive_groups = groups.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Opt out (`true`) of refusing to start a sandbox that keeps sensitive
+    /// groups: it starts, and the warning names them and the opt-out.
+    pub fn keep_sensitive_groups(mut self, keep: bool) -> Self {
+        self.keep_sensitive_groups = keep;
+        self
+    }
+
+    /// The sensitive groups, as given.
+    pub fn sensitive_groups(&self) -> &[String] {
+        &self.sensitive_groups
+    }
+
+    /// Whether the launch opted out of refusing sensitive groups.
+    pub fn keeps_sensitive_groups(&self) -> bool {
+        self.keep_sensitive_groups
+    }
+}
+
+/// Whether a [`KEEP_SENSITIVE_GROUPS_ENV`] value opts out.
+pub(crate) fn opt_out_requested(value: Option<&OsStr>) -> bool {
+    value
+        .and_then(OsStr::to_str)
+        .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+}
+
+/// How a caller whose launch refused to keep its sensitive groups starts
+/// one (the end of the refusal).
+const REFUSAL_HINT: &str = "start the root snapshots daemon (ah-fs-snapshots-daemon), or \
+     update it, and join its access group, so it maps the sandbox's user namespace; or leave \
+     those groups; or opt out, which keeps them (SupplementaryGroupsPolicy::\
+     keep_sensitive_groups, or AH_SANDBOX_KEEP_SENSITIVE_GROUPS=1)";
+
+/// What a launch does when the caller's supplementary groups stay in its
+/// sandbox (the daemon did not map its namespace), decided before it forks
+/// from the launch's [`SupplementaryGroupsPolicy`] ([`Fallback::for_launch`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Fallback {
+    held: Held,
+    keep_sensitive_groups: bool,
+}
+
+/// The caller's supplementary groups other than its primary gid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Held {
+    /// None: nothing stays.
+    Nothing,
+    /// Some, and these of them are sensitive (`docker (gid 996)`,
+    /// `gid 61235`, ...).
+    Groups { sensitive: Vec<String> },
+    /// Unknown: the groups, or a sensitive group's gid, could not be read;
+    /// the reason.
+    Unknown(String),
+}
+
+impl Fallback {
+    /// The fallback for a caller with primary `gid` and supplementary
+    /// `groups` (`None`: unreadable), under `policy`. `opted_out_by_env` is
+    /// the [`KEEP_SENSITIVE_GROUPS_ENV`] opt-out. Names are resolved through
+    /// the host's group database.
+    pub(crate) fn for_launch(
+        policy: &SupplementaryGroupsPolicy,
+        opted_out_by_env: bool,
+        gid: u32,
+        groups: Option<&[u32]>,
+    ) -> Self {
+        Self::resolved(policy, opted_out_by_env, gid, groups, |name| {
+            nix::unistd::Group::from_name(name)
+                .map(|group| group.map(|group| group.gid.as_raw()))
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    /// [`Fallback::for_launch`], with `resolve` turning a group name into
+    /// its gid (`Ok(None)`: no such group).
+    fn resolved(
+        policy: &SupplementaryGroupsPolicy,
+        opted_out_by_env: bool,
+        gid: u32,
+        groups: Option<&[u32]>,
+        resolve: impl Fn(&str) -> Result<Option<u32>, String>,
+    ) -> Self {
+        let keep_sensitive_groups = policy.keep_sensitive_groups || opted_out_by_env;
+        let held = match groups {
+            None => Held::Unknown("the caller's supplementary groups could not be read".into()),
+            Some(groups) => {
+                let others: Vec<u32> =
+                    groups.iter().copied().filter(|&group| group != gid).collect();
+                if others.is_empty() {
+                    Held::Nothing
+                } else {
+                    sensitive_among(&others, &policy.sensitive_groups, resolve)
+                }
+            }
+        };
+        Self {
+            held,
+            keep_sensitive_groups,
+        }
+    }
+
+    /// The caller's supplementary groups stay in the sandbox, for `reason`.
+    /// `Err` (the launch must refuse to start) when a sensitive one stays,
+    /// or one may, and the launch did not opt out; otherwise a warning says
+    /// that they stay, and names the sensitive ones a launch that opted out
+    /// keeps.
+    pub(crate) fn groups_stay(&self, reason: &str) -> Result<(), String> {
+        let sensitive = match &self.held {
+            Held::Nothing => return Ok(()),
+            Held::Groups { sensitive } if sensitive.is_empty() => {
+                warn!(reason = %reason, "{FALLBACK_WARNING}");
+                return Ok(());
+            }
+            Held::Groups { sensitive } => sensitive.join(", "),
+            Held::Unknown(why) => format!("unknown: {why}"),
+        };
+        if !self.keep_sensitive_groups {
+            return Err(format!(
+                "refusing to start a sandbox that would keep the caller's sensitive \
+                 supplementary groups ({sensitive}): its user namespace would be mapped without \
+                 the root snapshots daemon ({reason}); {REFUSAL_HINT}"
+            ));
+        }
+        warn!(
+            reason = %reason,
+            sensitive_groups = %sensitive,
+            "{FALLBACK_WARNING}, the sensitive ones too: the launch opted out of refusing them \
+             (keep_sensitive_groups)"
+        );
+        Ok(())
+    }
+}
+
+/// The sensitive groups (`sensitive`, names or gids) among `others`, the
+/// caller's supplementary groups but its primary gid.
+fn sensitive_among(
+    others: &[u32],
+    sensitive: &[String],
+    resolve: impl Fn(&str) -> Result<Option<u32>, String>,
+) -> Held {
+    let mut held = Vec::new();
+    for entry in sensitive {
+        let entry = entry.trim();
+        let (gid, label) = match entry.parse::<u32>() {
+            Ok(gid) => (gid, format!("gid {gid}")),
+            Err(_) => match resolve(entry) {
+                Ok(Some(gid)) => (gid, format!("{entry} (gid {gid})")),
+                // Not a group of this host: nobody holds it.
+                Ok(None) => continue,
+                Err(e) => {
+                    return Held::Unknown(format!("cannot resolve the group {entry:?}: {e}"));
+                }
+            },
+        };
+        if others.contains(&gid) && !held.contains(&label) {
+            held.push(label);
+        }
+    }
+    Held::Groups { sensitive: held }
+}
 
 /// `Request::MapSandboxUserNamespace`'s union selector.
 const MAP_REQUEST_SELECTOR: u8 = 37;
@@ -70,6 +304,16 @@ pub(crate) enum Plan {
     /// The maps the launch was asked for are not the daemon's to write
     /// ([`single_id_maps`]): the launch writes them itself.
     Unsupported,
+}
+
+/// What a launch does about the caller's supplementary groups when it maps
+/// its user namespace, decided before it forks: whether it asks the daemon to
+/// map the namespace ([`Plan`]), and what it does where the groups stay
+/// ([`Fallback`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GroupsMapping {
+    pub(crate) plan: Plan,
+    pub(crate) fallback: Fallback,
 }
 
 /// What came of [`Plan::map`].
@@ -428,6 +672,105 @@ mod tests {
             Outcome::Refused(reason) if reason.contains("all the daemon maps")
         ));
         assert_eq!(Plan::NothingToDrop.map(1, 1000, 100), Outcome::NotAsked);
+    }
+
+    /// The default sensitive groups are the reviewed list, and a launch
+    /// refuses to keep one of them unless it opted out.
+    #[test]
+    fn a_launch_refuses_to_keep_sensitive_groups_unless_it_opts_out() {
+        assert_eq!(
+            SupplementaryGroupsPolicy::default().sensitive_groups(),
+            [
+                "agent-harbor",
+                "docker",
+                "podman",
+                "libvirt",
+                "kvm",
+                "wheel",
+                "sudo",
+                "adm",
+                "disk",
+                "systemd-journal",
+                "lxd",
+                "incus-admin",
+            ]
+        );
+        assert!(!SupplementaryGroupsPolicy::default().keeps_sensitive_groups());
+        // This host's group database, as the tests see it.
+        let resolve = |name: &str| -> Result<Option<u32>, String> {
+            Ok(match name {
+                "docker" => Some(996),
+                "wheel" => Some(10),
+                _ => None,
+            })
+        };
+        let default = SupplementaryGroupsPolicy::default();
+        let fallback = |policy: &SupplementaryGroupsPolicy, env: bool, gid: u32, groups: &[u32]| {
+            Fallback::resolved(policy, env, gid, Some(groups), resolve)
+        };
+
+        let refusal = fallback(&default, false, 100, &[100, 996, 61235])
+            .groups_stay("no daemon")
+            .expect_err("docker stays");
+        assert!(
+            refusal.contains("refusing to start")
+                && refusal.contains("docker (gid 996)")
+                && refusal.contains("no daemon")
+                && refusal.contains(KEEP_SENSITIVE_GROUPS_ENV),
+            "{refusal}"
+        );
+        // The opt-out, by the policy or by the environment.
+        let opted_out = default.clone().keep_sensitive_groups(true);
+        assert!(opted_out.keeps_sensitive_groups());
+        assert_eq!(
+            fallback(&opted_out, false, 100, &[100, 996]).groups_stay("no daemon"),
+            Ok(())
+        );
+        assert_eq!(
+            fallback(&default, true, 100, &[100, 996]).groups_stay("no daemon"),
+            Ok(())
+        );
+        // Groups that are not sensitive stay with a warning.
+        assert_eq!(
+            fallback(&default, false, 100, &[100, 61235]).groups_stay("no daemon"),
+            Ok(())
+        );
+        // The primary gid never counts, nor a caller with no other group.
+        assert_eq!(
+            fallback(&default, false, 996, &[996, 61235]).groups_stay("no daemon"),
+            Ok(())
+        );
+        assert_eq!(fallback(&default, false, 100, &[100]).held, Held::Nothing);
+        // A numeric entry is a gid.
+        let numeric = SupplementaryGroupsPolicy::default().with_sensitive_groups(["61235"]);
+        let refusal = fallback(&numeric, false, 100, &[100, 996, 61235])
+            .groups_stay("no daemon")
+            .expect_err("gid 61235 stays");
+        assert!(
+            refusal.contains("(gid 61235)") && !refusal.contains("docker"),
+            "{refusal}"
+        );
+        // Groups that cannot be read, or a sensitive group that cannot be
+        // resolved, may be sensitive: refused.
+        let unknown = Fallback::resolved(&default, false, 100, None, resolve);
+        assert!(unknown.groups_stay("no daemon").is_err());
+        let broken = Fallback::resolved(&default, false, 100, Some(&[100, 61235]), |_| {
+            Err("NSS is down".to_string())
+        });
+        let refusal = broken.groups_stay("no daemon").expect_err("unresolved");
+        assert!(refusal.contains("NSS is down"), "{refusal}");
+    }
+
+    /// Only `1` and `true` in the environment opt out.
+    #[test]
+    fn only_an_explicit_value_opts_out_of_refusing_sensitive_groups() {
+        for value in ["1", "true", "TRUE"] {
+            assert!(opt_out_requested(Some(OsStr::new(value))), "{value}");
+        }
+        for value in ["", "0", "false", "yes", " 1"] {
+            assert!(!opt_out_requested(Some(OsStr::new(value))), "{value:?}");
+        }
+        assert!(!opt_out_requested(None));
     }
 
     /// A socket that is missing, or that another user could have planted,

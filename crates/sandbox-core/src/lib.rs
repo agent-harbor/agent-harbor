@@ -24,8 +24,9 @@ mod scratch_user_env;
 
 pub use namespaces::{NamespaceConfig, NamespaceManager};
 pub use process::{
-    AgentHarborFsOverlayConfig, EgressNetwork, MountNamespaceScope, PinnedDirectory, ProcessConfig,
-    ProcessEnvironmentPolicy, ProcessManager, SLIRP_HOST_ADDR, SandboxOutput, SandboxedChild,
+    AgentHarborFsOverlayConfig, DEFAULT_SENSITIVE_GROUPS, EgressNetwork, KEEP_SENSITIVE_GROUPS_ENV,
+    MountNamespaceScope, PinnedDirectory, ProcessConfig, ProcessEnvironmentPolicy, ProcessManager,
+    SLIRP_HOST_ADDR, SandboxOutput, SandboxedChild, SupplementaryGroupsPolicy,
     exit_code_for_exec_failure,
 };
 pub use session::{

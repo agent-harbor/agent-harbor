@@ -198,13 +198,13 @@ pub struct PeerCred {
     pub uid: u32,
     /// The peer's effective (primary) gid.
     pub gid: u32,
+    /// The peer's process id as the kernel recorded it when the peer
+    /// connected (Linux `SO_PEERCRED`, macOS `LOCAL_PEERPID`), or `None`
+    /// when it reported none usable (see [`reported_peer_pid`]).
+    pub pid: Option<u32>,
     /// The peer's supplementary groups, where the platform reports them
     /// (Linux `SO_PEERGROUPS`); empty otherwise.
     pub supplementary_gids: PeerGroups,
-    /// The peer's process id when it connected, where the platform reports
-    /// one (Linux `SO_PEERCRED`); `None` otherwise. A request that names a
-    /// child of the peer (`MapSandboxUserNamespace`) needs it.
-    pub pid: Option<i32>,
 }
 
 impl PeerCred {
@@ -213,15 +213,15 @@ impl PeerCred {
         Self {
             uid,
             gid,
-            supplementary_gids: PeerGroups::EMPTY,
             pid: None,
+            supplementary_gids: PeerGroups::EMPTY,
         }
     }
 
-    /// The same peer, known to run as process `pid`. A pid the kernel could
-    /// not express in the daemon's namespace (zero) leaves it unknown.
-    pub fn with_pid(mut self, pid: i32) -> Self {
-        self.pid = (pid > 0).then_some(pid);
+    /// The same peer, known to be the process `pid` (`None`: the platform
+    /// reported no pid for it).
+    pub fn with_pid(mut self, pid: Option<u32>) -> Self {
+        self.pid = pid;
         self
     }
 
@@ -337,6 +337,19 @@ fn peer_supplementary_groups(fd: std::os::unix::io::RawFd) -> Option<PeerGroups>
     }
     let count = (all_len as usize / std::mem::size_of::<libc::gid_t>()).min(all.len());
     Some(PeerGroups::from_slice(&all[..count]))
+}
+
+/// The pid the kernel reported for a socket peer, or `None` when the report
+/// names no process: Linux reports 0 for a peer in a pid namespace the
+/// daemon cannot see (`pid_namespaces(7)`,
+/// <https://man7.org/linux/man-pages/man7/pid_namespaces.7.html>), and no
+/// process has pid 0 or a negative one. A peer without a pid can map no
+/// sandbox user namespace (`user_namespace_map`).
+// Only Linux reads the peer pid from the socket; elsewhere only the tests
+// call it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn reported_peer_pid(raw: libc::pid_t) -> Option<u32> {
+    u32::try_from(raw).ok().filter(|&pid| pid != 0)
 }
 
 /// Whether the daemon process itself holds `gid`, as its effective gid or a
@@ -1508,7 +1521,10 @@ async fn handle_client(
                     "Captured peer credentials from socket"
                 );
                 use std::os::unix::io::AsRawFd;
-                let peer = PeerCred::new(cred.uid(), cred.gid()).with_pid(cred.pid());
+                // The pid names the peer's own children, the only processes
+                // whose user namespace it may have mapped (`user_namespace_map`).
+                let peer =
+                    PeerCred::new(cred.uid(), cred.gid()).with_pid(reported_peer_pid(cred.pid()));
                 // Without the supplementary groups only the primary gid
                 // authorises a group, which refuses more, never less.
                 Some(match peer_supplementary_groups(socket.as_raw_fd()) {

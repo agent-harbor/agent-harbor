@@ -726,6 +726,17 @@ test-server-container-form-docker:
     @docker image inspect debian:bookworm >/dev/null 2>&1 || { echo "test-server-container-form-docker: debian:bookworm is not present locally (docker pull debian:bookworm)" >&2; exit 1; }
     "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --locked -p ah-cli --test server_container_form --run-ignored only
 
+# The sandbox's supplementary-groups tests (sandbox-core
+# `supplementary_groups_e2e`): the root snapshots daemon served in-process maps
+# a sandbox's user namespace for an unprivileged caller that holds extra
+# groups, which the sandbox then drops; without the daemon the launch refuses a
+# sensitive group, or warns. They need root, so they are `#[ignore]`d in the
+# ordinary suite; this recipe runs only them (`--run-ignored only`) and FAILS,
+# never passes, without root.
+test-sandbox-supplementary-groups:
+    @test "$(id -u)" -eq 0 || { echo "test-sandbox-supplementary-groups: needs root (the tests serve the root daemon and start an unprivileged caller); this test cannot be skipped" >&2; exit 1; }
+    "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --locked -p sandbox-core --test supplementary_groups_e2e --run-ignored only
+
 # Run the nix-darwin N -> N+1 switch-flow integration test on a prepared
 # macOS guest over SSH, or on an explicitly approved dedicated local Darwin host.
 test-nix-darwin-switch:

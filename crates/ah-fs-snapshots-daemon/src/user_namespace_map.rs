@@ -125,7 +125,7 @@ pub(crate) fn authorize(
             "{REQUEST} refused: the peer's credentials are unknown"
         ));
     };
-    let Some(parent_pid) = peer.pid else {
+    let Some(parent_pid) = peer.pid.and_then(|pid| i32::try_from(pid).ok()) else {
         return Err(format!(
             "{REQUEST} refused: the peer's process id is unknown"
         ));
@@ -403,7 +403,9 @@ mod tests {
     /// A peer with uid 1000, primary gid 1000, the supplementary groups 27
     /// (`sudo`) and 998 (`docker`), connected from pid 1234.
     fn peer() -> PeerCred {
-        PeerCred::new(1000, 1000).with_supplementary_gids(&[27, 998]).with_pid(1234)
+        PeerCred::new(1000, 1000)
+            .with_supplementary_gids(&[27, 998])
+            .with_pid(Some(1234))
     }
 
     /// The maps hold the peer's uid and its primary gid, each alone, and
@@ -431,7 +433,7 @@ mod tests {
     fn another_uid_is_refused_root_peer_included() {
         let refusal = authorize(&request(1001, 1000), Some(peer())).expect_err("refused");
         assert!(refusal.contains("cannot map uid 1001"), "{refusal}");
-        let root = PeerCred::new(0, 0).with_pid(1);
+        let root = PeerCred::new(0, 0).with_pid(Some(1));
         let refusal = authorize(&request(1000, 0), Some(root)).expect_err("refused");
         assert!(refusal.contains("cannot map uid 1000"), "{refusal}");
     }

@@ -1228,8 +1228,10 @@ fn drop_to_real_identity(real_uid: u32, real_gid: u32) {
             // A parent that wrote its maps directly had to deny setgroups
             // for this namespace (`/proc/<pid>/setgroups`, Linux 3.19+), and
             // then nobody in it can change the supplementary groups: they
-            // stay the caller's own, which grants nothing it lacked. Any
-            // other failure is unexpected.
+            // stay the caller's own. The parent already applied the
+            // launch's supplementary-groups policy to that (it refused to
+            // start, or warned: `privileged_id_map::Fallback`). Any other
+            // failure is unexpected.
             // See https://man7.org/linux/man-pages/man7/user_namespaces.7.html
             let denied = std::fs::read_to_string("/proc/self/setgroups")
                 .is_ok_and(|state| state.trim() == "deny");
