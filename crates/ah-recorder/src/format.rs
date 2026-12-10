@@ -175,6 +175,51 @@ pub fn session_event_kind_tag(event: &ah_rest_api_contract::SessionEvent) -> u8 
 /// snapshot of a file over 1 GiB states more than this.
 pub const MAX_STATED_LEN: u64 = 1 << 30;
 
+/// The most bytes of records a writer puts in one block (1 GiB less 1 MiB):
+/// [`MAX_STATED_LEN`] less room for Brotli's worst-case expansion of input it
+/// cannot compress (a few bytes per 16 KiB), so the block's `compressed_len`
+/// is within the limit too. A record larger than this is refused by the
+/// writer (specs/ah-agent-record.md §5.1.4).
+pub const MAX_BLOCK_RECORDS_LEN: u64 = MAX_STATED_LEN - (1 << 20);
+
+/// The most bytes one snapshot-payload reading decodes in total, across all
+/// its blocks and compressed blobs (1 GiB), unless the reader is given
+/// another budget or [`PAYLOAD_DECODE_BUDGET_ENV`] sets one
+/// (specs/ah-agent-record.md §5.1.4). See [`DecodeBudget`].
+///
+/// `AhrSnapshotPayloadReader::read_payload` keeps every blob it decodes, and
+/// it reads files other hosts send (a snapshot import), so each length within
+/// [`MAX_STATED_LEN`] would otherwise add up to as many gigabytes as a file of
+/// a few KiB per Brotli bomb states. The default lets one reading hold the
+/// most one field may state; a writer of snapshot payloads refuses a payload
+/// over it (`SnapshotPayloadWriter`).
+///
+/// Recording readers (`AhrReader`) have no budget unless given one: honest
+/// recordings decode to many gigabytes, and their readers hold one block at a
+/// time or read a recording their own host wrote.
+pub const DEFAULT_PAYLOAD_DECODE_BUDGET: u64 = 1 << 30;
+
+/// The environment variable that sets the decode budget of the snapshot
+/// payload readers and writers a process creates, as a decimal byte count, in
+/// place of [`DEFAULT_PAYLOAD_DECODE_BUDGET`]. One given a budget in code
+/// keeps it.
+pub const PAYLOAD_DECODE_BUDGET_ENV: &str = "AH_AHR_PAYLOAD_DECODE_BUDGET";
+
+/// The most columns a `RESIZE` record may state (specs/ah-agent-record.md
+/// §5.1.4).
+pub const MAX_TERMINAL_COLS: u16 = 4096;
+
+/// The most rows a `RESIZE` record may state.
+pub const MAX_TERMINAL_ROWS: u16 = 1024;
+
+/// The most cells (columns times rows) a `RESIZE` record may state: 1 Mi, a
+/// grid of 1024 x 1024. Replay sizes its terminal grid from these (vt100
+/// keeps 32 bytes a cell, in a main and an alternate grid), so they bound the
+/// grid at 64 MiB whatever the stream states. They do not bound the
+/// scrollback replay keeps, which costs a row of the width for each line it
+/// holds (specs/ah-agent-record.md §5.1.4).
+pub const MAX_TERMINAL_CELLS: u32 = 1 << 20;
+
 /// The bytes a record header takes on the wire: its tag, padding and
 /// timestamp. No record is shorter, so a block holds at most its length
 /// divided by this many records.
@@ -194,8 +239,9 @@ const FIRST_RESERVE: usize = 1 << 20;
 /// list grows as items actually arrive, each of which takes input.
 pub(crate) const FIRST_ITEMS: usize = 1024;
 
-/// A length an AHR stream states that a reader refused, before allocating
-/// anything for it.
+/// A length, count or terminal size an AHR stream states that a reader
+/// refused, before allocating anything for it (specs/ah-agent-record.md
+/// §5.1.4).
 ///
 /// Readers return it inside an [`io::Error`] (see [`AhrLengthError::of`]), so
 /// every caller keeps its `io::Result` and the error kinds it handles:
@@ -252,6 +298,32 @@ pub enum AhrLengthError {
     /// Memory for a length within the limit could not be reserved.
     #[error("AHR {field}: could not reserve memory for the {stated} bytes it states")]
     AllocationFailed { field: &'static str, stated: u64 },
+    /// Decoding the payload would take this reading of the stream past its
+    /// decode budget ([`DecodeBudget`]).
+    #[error(
+        "AHR {field} states {stated} bytes to decode, past the {budget}-byte decode budget \
+         ({used} bytes decoded so far)"
+    )]
+    OverBudget {
+        field: &'static str,
+        stated: u64,
+        /// The bytes this reading decoded before it.
+        used: u64,
+        /// The reading's decode budget.
+        budget: u64,
+    },
+    /// A `RESIZE` record states a terminal without columns or rows.
+    #[error(
+        "AHR RESIZE states a {cols}x{rows} terminal; a terminal has at least one column and one row"
+    )]
+    TerminalSizeZero { cols: u16, rows: u16 },
+    /// A `RESIZE` record states a terminal over [`MAX_TERMINAL_COLS`],
+    /// [`MAX_TERMINAL_ROWS`] or [`MAX_TERMINAL_CELLS`].
+    #[error(
+        "AHR RESIZE states a {cols}x{rows} terminal, over the limit of {MAX_TERMINAL_COLS} \
+         columns, {MAX_TERMINAL_ROWS} rows and {MAX_TERMINAL_CELLS} cells"
+    )]
+    TerminalSizeOverLimit { cols: u16, rows: u16 },
 }
 
 impl AhrLengthError {
@@ -260,9 +332,12 @@ impl AhrLengthError {
         match self {
             Self::PastInput { .. } | Self::CountPastInput { .. } => io::ErrorKind::UnexpectedEof,
             Self::AllocationFailed { .. } => io::ErrorKind::OutOfMemory,
-            Self::OverLimit { .. } | Self::DecodesPastStated { .. } | Self::DecodesShort { .. } => {
-                io::ErrorKind::InvalidData
-            }
+            Self::OverLimit { .. }
+            | Self::DecodesPastStated { .. }
+            | Self::DecodesShort { .. }
+            | Self::OverBudget { .. }
+            | Self::TerminalSizeZero { .. }
+            | Self::TerminalSizeOverLimit { .. } => io::ErrorKind::InvalidData,
         }
     }
 
@@ -278,6 +353,108 @@ impl From<AhrLengthError> for io::Error {
     fn from(error: AhrLengthError) -> Self {
         io::Error::new(error.kind(), error)
     }
+}
+
+/// What one reading of an AHR stream may still decode (specs/ah-agent-record.md
+/// §5.1.4).
+///
+/// Each decode is charged the length it states before it starts, and a
+/// decode stops at that length ([`decompress_stated`]), so a reading never
+/// decodes past its budget: the decode that would is refused with
+/// [`AhrLengthError::OverBudget`] instead, whatever was decoded before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodeBudget {
+    limit: u64,
+    used: u64,
+}
+
+impl DecodeBudget {
+    /// A budget of `limit` bytes, none of them used.
+    pub const fn new(limit: u64) -> Self {
+        Self { limit, used: 0 }
+    }
+
+    /// A budget that refuses nothing: for a reading that keeps nothing it
+    /// decodes and reads a stream its own process wrote, as the writer's
+    /// reopen scan does.
+    pub const fn unlimited() -> Self {
+        Self::new(u64::MAX)
+    }
+
+    /// The limit a new snapshot-payload reader or writer takes:
+    /// [`PAYLOAD_DECODE_BUDGET_ENV`] when it holds a byte count,
+    /// [`DEFAULT_PAYLOAD_DECODE_BUDGET`] otherwise.
+    pub fn payload_limit() -> u64 {
+        Self::limit_from(std::env::var_os(PAYLOAD_DECODE_BUDGET_ENV).as_deref())
+    }
+
+    /// The limit `value` of [`PAYLOAD_DECODE_BUDGET_ENV`] sets: a decimal
+    /// byte count, or [`DEFAULT_PAYLOAD_DECODE_BUDGET`] when it is unset or
+    /// not one.
+    fn limit_from(value: Option<&std::ffi::OsStr>) -> u64 {
+        let Some(value) = value else {
+            return DEFAULT_PAYLOAD_DECODE_BUDGET;
+        };
+        match value.to_str().and_then(|value| value.trim().parse::<u64>().ok()) {
+            Some(limit) => limit,
+            None => {
+                tracing::warn!(
+                    variable = PAYLOAD_DECODE_BUDGET_ENV,
+                    ?value,
+                    default = DEFAULT_PAYLOAD_DECODE_BUDGET,
+                    "ignoring an AHR decode budget that is not a byte count"
+                );
+                DEFAULT_PAYLOAD_DECODE_BUDGET
+            }
+        }
+    }
+
+    /// The bytes this budget allows in all.
+    pub const fn limit(&self) -> u64 {
+        self.limit
+    }
+
+    /// The bytes charged so far.
+    pub const fn used(&self) -> u64 {
+        self.used
+    }
+
+    /// Charges a decode of the `stated` bytes `field` announces, before it
+    /// starts, or refuses it when it would pass the budget.
+    pub fn charge(&mut self, field: &'static str, stated: u64) -> io::Result<()> {
+        match self.used.checked_add(stated) {
+            Some(total) if total <= self.limit => {
+                self.used = total;
+                Ok(())
+            }
+            _ => Err(AhrLengthError::OverBudget {
+                field,
+                stated,
+                used: self.used,
+                budget: self.limit,
+            }
+            .into()),
+        }
+    }
+}
+
+/// Refuses a terminal size outside the bounds `RESIZE` records keep to
+/// (specs/ah-agent-record.md §5.1.4): no axis of 0, no more than
+/// [`MAX_TERMINAL_COLS`] columns or [`MAX_TERMINAL_ROWS`] rows, and no more
+/// than [`MAX_TERMINAL_CELLS`] cells. Replay sizes its terminal grid from a
+/// recording's sizes, so readers check them as they parse a record, and the
+/// writer before it writes one.
+pub fn check_terminal_size(cols: u16, rows: u16) -> io::Result<()> {
+    if cols == 0 || rows == 0 {
+        return Err(AhrLengthError::TerminalSizeZero { cols, rows }.into());
+    }
+    if cols > MAX_TERMINAL_COLS
+        || rows > MAX_TERMINAL_ROWS
+        || u32::from(cols) * u32::from(rows) > MAX_TERMINAL_CELLS
+    {
+        return Err(AhrLengthError::TerminalSizeOverLimit { cols, rows }.into());
+    }
+    Ok(())
 }
 
 /// `stated`, refused over [`MAX_STATED_LEN`], as a `usize`.
@@ -350,19 +527,23 @@ pub fn read_stated<R: Read + ?Sized>(
     Ok(bytes)
 }
 
-/// The `stated` bytes the Brotli payload `compressed` decodes to.
+/// The `stated` bytes the Brotli payload `compressed` decodes to, charged to
+/// `budget`.
 ///
-/// Refuses `stated` over [`MAX_STATED_LEN`] before decoding. Memory follows
-/// the decoder's output, as for any read here, and decoding stops one byte past
-/// `stated`, so a payload that decodes to gigabytes (a "Brotli bomb") costs
-/// what its length states: [`AhrLengthError::DecodesPastStated`], and
-/// [`AhrLengthError::DecodesShort`] for one that decodes to less.
+/// Refuses `stated` over [`MAX_STATED_LEN`], and then `stated` past what
+/// `budget` has left ([`AhrLengthError::OverBudget`]), before decoding. Memory
+/// follows the decoder's output, as for any read here, and decoding stops one
+/// byte past `stated`, so a payload that decodes to gigabytes (a "Brotli
+/// bomb") costs what its length states: [`AhrLengthError::DecodesPastStated`],
+/// and [`AhrLengthError::DecodesShort`] for one that decodes to less.
 pub fn decompress_stated(
     compressed: &[u8],
     field: &'static str,
     stated: u64,
+    budget: &mut DecodeBudget,
 ) -> io::Result<Vec<u8>> {
     let len = checked_stated_len(field, stated)?;
+    budget.charge(field, stated)?;
     let mut decoder = brotli::Decompressor::new(compressed, 4096);
     let decoded = read_up_to(&mut decoder, len, field, stated)?;
     if decoded.len() < len {
@@ -650,6 +831,9 @@ impl RecResize {
     pub fn read_from<R: Read>(mut r: R, header: RecHeader) -> io::Result<Self> {
         let cols = r.read_u16::<LittleEndian>()?;
         let rows = r.read_u16::<LittleEndian>()?;
+        // Replay sizes its terminal grid from these: refused outside the
+        // bounds of specs/ah-agent-record.md §5.1.4 as the record parses.
+        check_terminal_size(cols, rows)?;
         Ok(Self { header, cols, rows })
     }
 }
@@ -1154,6 +1338,104 @@ pub enum Record {
 }
 
 impl Record {
+    /// The bytes this record takes on the wire, its header included.
+    pub fn wire_len(&self) -> u64 {
+        let body = match self {
+            Record::Data(r) => 8 + 4 + r.bytes.len(),
+            Record::Resize(_) => 4,
+            Record::Input(r) => 4 + r.bytes.len(),
+            Record::Mark(_) => 8,
+            // snapshot_id, anchor_byte, the two event indices, label_len.
+            Record::Snapshot(r) => 8 + 8 + 4 + 4 + 2 + r.label.len(),
+            // event_idx, kind tag, payload_len.
+            Record::AgentEvent(r) => 4 + 1 + 4 + r.payload.len(),
+            Record::SnapshotManifest(r) => 4 + r.json.len(),
+            // alg_len, hash_len, compressed, the two sizes.
+            Record::SnapshotBlob(r) => {
+                1 + 2 + 1 + 8 + 8 + r.algorithm.len() + r.hash.len() + r.bytes.len()
+            }
+            Record::SnapshotIndex(r) => {
+                4 + r.entries.iter().map(|entry| 2 + 8 + 4 + entry.hash.len()).sum::<usize>()
+            }
+        };
+        (REC_HEADER_WIRE_LEN as u64).saturating_add(body as u64)
+    }
+
+    /// Refuses a record no reader would read back as written
+    /// (specs/ah-agent-record.md §5.1.4), before a writer takes it: one over
+    /// [`MAX_BLOCK_RECORDS_LEN`] (a block holding it would state a length
+    /// over [`MAX_STATED_LEN`]), a length its wire field cannot hold (the
+    /// writer would truncate it and corrupt the stream), a length that
+    /// disagrees with the bytes after it, a `SNAPSHOT_BLOB` size over
+    /// [`MAX_STATED_LEN`], and a `RESIZE` outside [`check_terminal_size`].
+    pub fn check_writable(&self) -> io::Result<()> {
+        fn fits(field: &'static str, len: usize, limit: u64) -> io::Result<()> {
+            if len as u64 > limit {
+                return Err(AhrLengthError::OverLimit {
+                    field,
+                    stated: len as u64,
+                    limit,
+                }
+                .into());
+            }
+            Ok(())
+        }
+        fn agrees(field: &'static str, stated: u64, actual: usize) -> io::Result<()> {
+            if stated != actual as u64 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("AHR {field} is {stated} but {actual} bytes follow it"),
+                ));
+            }
+            Ok(())
+        }
+
+        let wire_len = self.wire_len();
+        if wire_len > MAX_BLOCK_RECORDS_LEN {
+            return Err(AhrLengthError::OverLimit {
+                field: "record",
+                stated: wire_len,
+                limit: MAX_BLOCK_RECORDS_LEN,
+            }
+            .into());
+        }
+        match self {
+            Record::Data(r) => agrees("DATA len", u64::from(r.len), r.bytes.len()),
+            Record::Input(r) => agrees("INPUT len", u64::from(r.len), r.bytes.len()),
+            Record::Resize(r) => check_terminal_size(r.cols, r.rows),
+            Record::Snapshot(r) => fits("SNAPSHOT label", r.label.len(), u64::from(u16::MAX)),
+            Record::SnapshotManifest(r) => {
+                agrees("SNAPSHOT_MANIFEST len", u64::from(r.len), r.json.len())
+            }
+            Record::SnapshotBlob(r) => {
+                fits(
+                    "SNAPSHOT_BLOB algorithm",
+                    r.algorithm.len(),
+                    u64::from(u8::MAX),
+                )?;
+                fits("SNAPSHOT_BLOB hash", r.hash.len(), u64::from(u16::MAX))?;
+                agrees(
+                    "SNAPSHOT_BLOB compressed_size",
+                    r.compressed_size,
+                    r.bytes.len(),
+                )?;
+                checked_stated_len("SNAPSHOT_BLOB uncompressed_size", r.uncompressed_size)?;
+                if !r.compressed {
+                    agrees(
+                        "SNAPSHOT_BLOB uncompressed_size",
+                        r.uncompressed_size,
+                        r.bytes.len(),
+                    )?;
+                }
+                Ok(())
+            }
+            Record::SnapshotIndex(r) => r.entries.iter().try_for_each(|entry| {
+                fits("SNAPSHOT_INDEX hash", entry.hash.len(), u64::from(u16::MAX))
+            }),
+            Record::Mark(_) | Record::AgentEvent(_) => Ok(()),
+        }
+    }
+
     /// Get the timestamp of this record
     pub fn ts_ns(&self) -> u64 {
         match self {
@@ -1744,9 +2026,13 @@ mod tests {
         let text = b"a block of records ".repeat(100);
         let compressed = brotli_of(&text);
         let len = text.len() as u64;
-        assert_eq!(decompress_stated(&compressed, "f", len).unwrap(), text);
+        assert_eq!(
+            decompress_stated(&compressed, "f", len, &mut DecodeBudget::unlimited()).unwrap(),
+            text
+        );
 
-        let error = decompress_stated(&compressed, "f", len - 1).unwrap_err();
+        let error = decompress_stated(&compressed, "f", len - 1, &mut DecodeBudget::unlimited())
+            .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert_eq!(
             refusal(&error),
@@ -1755,7 +2041,8 @@ mod tests {
                 stated: len - 1,
             }
         );
-        let error = decompress_stated(&compressed, "f", 0).unwrap_err();
+        let error =
+            decompress_stated(&compressed, "f", 0, &mut DecodeBudget::unlimited()).unwrap_err();
         assert_eq!(
             refusal(&error),
             &AhrLengthError::DecodesPastStated {
@@ -1764,7 +2051,8 @@ mod tests {
             }
         );
 
-        let error = decompress_stated(&compressed, "f", len + 1).unwrap_err();
+        let error = decompress_stated(&compressed, "f", len + 1, &mut DecodeBudget::unlimited())
+            .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert_eq!(
             refusal(&error),
@@ -1775,7 +2063,13 @@ mod tests {
             }
         );
 
-        let error = decompress_stated(&compressed, "f", MAX_STATED_LEN + 1).unwrap_err();
+        let error = decompress_stated(
+            &compressed,
+            "f",
+            MAX_STATED_LEN + 1,
+            &mut DecodeBudget::unlimited(),
+        )
+        .unwrap_err();
         assert_eq!(
             refusal(&error),
             &AhrLengthError::OverLimit {
@@ -1972,5 +2266,207 @@ mod tests {
             push_counted(&mut list, item, "f", 5000).unwrap();
         }
         assert_eq!(list, (0..5000u64).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_decode_budget_keeps_a_running_total_and_refuses_past_it() {
+        let mut budget = DecodeBudget::new(10);
+        budget.charge("a", 4).unwrap();
+        budget.charge("b", 6).unwrap();
+        assert_eq!(budget.used(), 10, "the charges add up");
+        let error = budget.charge("c", 1).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(matches!(
+            AhrLengthError::of(&error),
+            Some(AhrLengthError::OverBudget {
+                field: "c",
+                stated: 1,
+                used: 10,
+                budget: 10
+            })
+        ));
+        assert_eq!(budget.used(), 10, "a refused charge takes nothing");
+        assert!(
+            budget.charge("d", 0).is_ok(),
+            "nothing more fits a full budget"
+        );
+
+        let mut budget = DecodeBudget::new(u64::MAX - 1);
+        budget.charge("e", u64::MAX - 1).unwrap();
+        assert!(
+            budget.charge("f", 2).is_err(),
+            "a total past u64 is refused"
+        );
+        assert!(DecodeBudget::unlimited().charge("g", MAX_STATED_LEN).is_ok());
+    }
+
+    #[test]
+    fn decompress_stated_charges_the_budget_before_it_decodes() {
+        let text = vec![7u8; 4096];
+        let compressed = brotli_of(&text);
+        let mut budget = DecodeBudget::new(6000);
+        assert_eq!(
+            decompress_stated(&compressed, "f", 4096, &mut budget).unwrap(),
+            text
+        );
+        assert_eq!(budget.used(), 4096);
+        let error = decompress_stated(&compressed, "f", 4096, &mut budget).unwrap_err();
+        assert!(matches!(
+            AhrLengthError::of(&error),
+            Some(AhrLengthError::OverBudget {
+                used: 4096,
+                budget: 6000,
+                ..
+            })
+        ));
+        assert_eq!(budget.used(), 4096, "the refused decode was not charged");
+    }
+
+    #[test]
+    fn the_payload_budget_comes_from_its_environment_variable() {
+        assert_eq!(PAYLOAD_DECODE_BUDGET_ENV, "AH_AHR_PAYLOAD_DECODE_BUDGET");
+        let limit = |value: Option<&str>| DecodeBudget::limit_from(value.map(std::ffi::OsStr::new));
+        assert_eq!(limit(None), DEFAULT_PAYLOAD_DECODE_BUDGET);
+        assert_eq!(limit(Some("16777216")), 16 << 20);
+        assert_eq!(limit(Some(" 42 ")), 42);
+        assert_eq!(
+            limit(Some("lots")),
+            DEFAULT_PAYLOAD_DECODE_BUDGET,
+            "not a byte count"
+        );
+        assert_eq!(
+            limit(Some("-1")),
+            DEFAULT_PAYLOAD_DECODE_BUDGET,
+            "not a byte count"
+        );
+    }
+
+    #[test]
+    fn terminal_sizes_keep_to_their_axis_and_cell_limits() {
+        for (cols, rows) in [
+            (1, 1),
+            (80, 24),
+            (MAX_TERMINAL_COLS, 256),
+            (1024, MAX_TERMINAL_ROWS),
+        ] {
+            assert!(check_terminal_size(cols, rows).is_ok(), "{cols}x{rows}");
+        }
+        for (cols, rows) in [(0, 0), (0, 24), (80, 0)] {
+            let error = check_terminal_size(cols, rows).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(
+                AhrLengthError::of(&error),
+                Some(&AhrLengthError::TerminalSizeZero { cols, rows })
+            );
+        }
+        for (cols, rows) in [
+            (MAX_TERMINAL_COLS + 1, 1),
+            (1, MAX_TERMINAL_ROWS + 1),
+            (u16::MAX, u16::MAX),
+            (MAX_TERMINAL_COLS, MAX_TERMINAL_ROWS),
+            (1025, 1024),
+        ] {
+            let error = check_terminal_size(cols, rows).unwrap_err();
+            assert_eq!(
+                AhrLengthError::of(&error),
+                Some(&AhrLengthError::TerminalSizeOverLimit { cols, rows }),
+                "{cols}x{rows}"
+            );
+        }
+    }
+
+    fn every_kind_of_record() -> Vec<Record> {
+        vec![
+            Record::Data(RecData::new(1, 0, b"out".to_vec())),
+            Record::Resize(RecResize::new(2, 80, 24)),
+            Record::Input(RecInput::new(3, b"in".to_vec())),
+            Record::Mark(RecMark::new(4, 1, 2)),
+            Record::Snapshot(RecSnapshot::new(5, 7, 16, Some(3), 4, "label".to_string())),
+            Record::AgentEvent(RecAgentEvent::new(
+                6,
+                0,
+                EVENT_TAG_TOOL_EXECUTION,
+                b"{}".to_vec(),
+            )),
+            Record::SnapshotManifest(RecSnapshotManifest::new(7, b"{}".to_vec())),
+            Record::SnapshotBlob(RecSnapshotBlob::new(
+                8,
+                "b3".to_string(),
+                "abc".to_string(),
+                false,
+                5,
+                5,
+                b"hello".to_vec(),
+            )),
+            Record::SnapshotIndex(RecSnapshotIndex::new(
+                9,
+                vec![SnapshotIndexEntry {
+                    hash: "abc".to_string(),
+                    block_offset: 44,
+                    record_index: 0,
+                }],
+            )),
+        ]
+    }
+
+    #[test]
+    fn a_records_wire_len_is_what_it_writes() {
+        for record in every_kind_of_record() {
+            let mut bytes = Vec::new();
+            record.write_to(&mut bytes).unwrap();
+            assert_eq!(record.wire_len(), bytes.len() as u64, "{record:?}");
+            assert!(record.check_writable().is_ok(), "{record:?}");
+        }
+    }
+
+    #[test]
+    fn records_no_reader_reads_back_are_not_writable() {
+        // Over the most a block holds: a sparse allocation, never touched.
+        let huge = Record::Data(RecData::new(1, 0, vec![0; MAX_BLOCK_RECORDS_LEN as usize]));
+        let error = huge.check_writable().unwrap_err();
+        assert!(matches!(
+            AhrLengthError::of(&error),
+            Some(AhrLengthError::OverLimit {
+                field: "record",
+                limit: MAX_BLOCK_RECORDS_LEN,
+                ..
+            })
+        ));
+
+        let mut data = RecData::new(1, 0, b"abc".to_vec());
+        data.len = 4;
+        assert_eq!(
+            Record::Data(data).check_writable().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let label = Record::Snapshot(RecSnapshot::new(1, 1, 0, None, 0, "x".repeat(70_000)));
+        assert!(matches!(
+            AhrLengthError::of(&label.check_writable().unwrap_err()),
+            Some(AhrLengthError::OverLimit {
+                field: "SNAPSHOT label",
+                ..
+            })
+        ));
+        let blob = Record::SnapshotBlob(RecSnapshotBlob::new(
+            1,
+            "b3".to_string(),
+            "abc".to_string(),
+            true,
+            5,
+            MAX_STATED_LEN + 1,
+            b"hello".to_vec(),
+        ));
+        assert!(matches!(
+            AhrLengthError::of(&blob.check_writable().unwrap_err()),
+            Some(AhrLengthError::OverLimit {
+                field: "SNAPSHOT_BLOB uncompressed_size",
+                ..
+            })
+        ));
+        let resize = Record::Resize(RecResize::new(1, 0, 24));
+        assert!(matches!(
+            AhrLengthError::of(&resize.check_writable().unwrap_err()),
+            Some(AhrLengthError::TerminalSizeZero { cols: 0, rows: 24 })
+        ));
     }
 }

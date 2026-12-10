@@ -7,13 +7,14 @@
 // when size or time thresholds are exceeded.
 
 use crate::format::{
-    AhrBlockHeader, AhrLengthError, BLOCK_HEADER_SIZE, Record, decompress_stated, read_stated,
+    AhrBlockHeader, AhrLengthError, BLOCK_HEADER_SIZE, DecodeBudget, MAX_BLOCK_RECORDS_LEN,
+    MAX_STATED_LEN, Record, decompress_stated, read_stated,
 };
 use crate::tail_hint::{TailHint, file_identity, tail_hint_path};
 use anyhow::{Context, Result};
 use brotli::enc::BrotliEncoderParams;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, trace, warn};
@@ -285,6 +286,21 @@ impl AhrWriter {
             anyhow::bail!("Cannot append to finalized writer");
         }
 
+        // Refuse, before the record changes any state, what no reader would
+        // read back as written (specs/ah-agent-record.md §5.1.4).
+        record.check_writable()?;
+        let record_size = usize::try_from(record.wire_len())
+            .context("AHR record is larger than this host can address")?;
+
+        // A block holds at most MAX_BLOCK_RECORDS_LEN bytes of records, so
+        // the lengths its header states stay within what readers accept:
+        // flush what is pending before a record that would pass that.
+        if !self.current_records.is_empty()
+            && (self.current_size as u64).saturating_add(record_size as u64) > MAX_BLOCK_RECORDS_LEN
+        {
+            self.flush_block(false)?;
+        }
+
         // A block's time budget starts with its first record, not when the
         // writer was constructed or the previous block was flushed. Otherwise
         // a writer that sits idle before receiving data immediately flushes a
@@ -302,23 +318,6 @@ impl AhrWriter {
         if self.current_start_ts.is_none() {
             self.current_start_ts = Some(record.ts_ns());
         }
-
-        // Estimate serialized size (conservative)
-        let record_size = match &record {
-            Record::Data(r) => 12 + 8 + 4 + r.bytes.len(),
-            Record::Resize(_) => 12 + 4,
-            Record::Input(r) => 12 + 4 + r.bytes.len(),
-            Record::Mark(_) => 12 + 8,
-            Record::Snapshot(r) => 12 + 8 + 8 + 4 + 4 + 2 + r.label.len(), // header + snapshot_id + anchor_byte + event indices + label_len + label bytes
-            Record::AgentEvent(r) => 12 + 4 + 1 + 4 + r.payload.len(), // header + event_idx + kind_tag + payload_len + payload
-            Record::SnapshotManifest(r) => 12 + 4 + r.json.len(),
-            Record::SnapshotBlob(r) => {
-                12 + 1 + 2 + 1 + 8 + 8 + r.algorithm.len() + r.hash.len() + r.bytes.len()
-            }
-            Record::SnapshotIndex(r) => {
-                12 + 4 + r.entries.iter().map(|entry| 2 + 8 + 4 + entry.hash.len()).sum::<usize>()
-            }
-        };
 
         self.current_records.push(record);
         self.current_size += record_size;
@@ -455,6 +454,24 @@ impl AhrWriter {
             .context("Brotli compression failed")?;
 
         let compressed_len = compressed.len();
+
+        // The block may state no length a reader refuses
+        // (specs/ah-agent-record.md §5.1.4). append_record keeps the records
+        // within MAX_BLOCK_RECORDS_LEN, which leaves room for Brotli's
+        // expansion, so this is a backstop that writes nothing.
+        for (field, len) in [
+            ("block uncompressed_len", uncompressed_len),
+            ("block compressed_len", compressed_len),
+        ] {
+            if len as u64 > MAX_STATED_LEN {
+                return Err(io::Error::from(AhrLengthError::OverLimit {
+                    field,
+                    stated: len as u64,
+                    limit: MAX_STATED_LEN,
+                })
+                .into());
+            }
+        }
 
         // Build and write block header
         let mut header =
@@ -781,10 +798,13 @@ fn scan_block(file: &mut File, position: u64, file_len: u64) -> Result<BlockScan
     // payload that decodes to more or to less, or not at all, is the block's
     // damage; a length over the limit, or memory the host could not give,
     // stops the reopen as above.
+    // The reopen scan keeps nothing it decodes, one block at a time, of a
+    // file this writer is about to extend: it needs no decode budget.
     let decompressed = match decompress_stated(
         &compressed,
         "block uncompressed_len",
         u64::from(header.uncompressed_len),
+        &mut DecodeBudget::unlimited(),
     ) {
         Ok(decompressed) => decompressed,
         Err(err)

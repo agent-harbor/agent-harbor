@@ -22,34 +22,35 @@
 //! output goes to a log file whose path a failure prints.
 //!
 //! The binary's allocator refuses any single allocation above
-//! [`ALLOCATION_LIMIT`], as a host without that much memory would, so a case
+//! [`capped_alloc::ALLOCATION_LIMIT`], as a host without that much memory would, so a case
 //! fails the same way on every host whatever its overcommit policy. It also
 //! counts the bytes allocated, and each crafted case holds the readers to
 //! [`READ_BUDGET`] of heap growth: a reader whose memory follows its input
 //! stays far below it, whatever the stream states.
 
-use std::alloc::{GlobalAlloc, Layout, System};
 use std::fs::File;
 use std::io::{self, Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ah_process_output::ReliableOutput;
 use ah_recorder::format::{
     EVENT_TAG_TOOL_EXECUTION, RecAgentEvent, RecHeader, RecInput, RecMark, Record,
 };
 use ah_recorder::{
-    AhrBlockHeader, AhrEvent, AhrReader, AhrSnapshotPayloadReader, AhrWriter, REC_SNAPSHOT_INDEX,
-    RecData, RecResize, RecSnapshot, RecSnapshotBlob, RecSnapshotManifest, SnapshotBlobPayload,
-    WriterConfig, append_snapshot_payload, keyframes, replay_ahr_file,
+    AhrBlockHeader, AhrEvent, AhrReader, AhrSnapshotPayloadReader, AhrWriter, MAX_STATED_LEN,
+    REC_SNAPSHOT_INDEX, RecData, RecResize, RecSnapshot, RecSnapshotBlob, RecSnapshotManifest,
+    SnapshotBlobPayload, SnapshotPayloadWriter, WriterConfig, append_snapshot_payload, keyframes,
+    replay_ahr_file,
 };
 use ah_rest_api_contract::{
     AgentHarborFsManifestEntry, AgentHarborFsManifestEntryKind, AgentHarborFsManifestResponse,
 };
 
-/// The largest single allocation this binary's allocator grants: 1 GiB.
-const ALLOCATION_LIMIT: usize = 1 << 30;
+#[path = "common/capped_alloc.rs"]
+mod capped_alloc;
+
+use capped_alloc::heap_growth;
 
 /// The most a crafted case lets the readers' heap grow while they read it.
 /// The crafted streams are a few hundred bytes (the bombs a few KiB); the
@@ -57,90 +58,20 @@ const ALLOCATION_LIMIT: usize = 1 << 30;
 /// read chunk) fit many times over.
 const READ_BUDGET: usize = 16 << 20;
 
-/// The system allocator, refusing any single allocation above
-/// [`ALLOCATION_LIMIT`] and counting the bytes allocated now ([`LIVE`]) and
-/// the most since the last [`reset_peak`] ([`PEAK`]).
-struct Capped;
-
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-
-fn grew(by: usize) {
-    let live = LIVE.fetch_add(by, Ordering::SeqCst) + by;
-    PEAK.fetch_max(live, Ordering::SeqCst);
-}
-
-// SAFETY: every call it grants goes to `System` unchanged; a refusal returns
-// null, which `GlobalAlloc` allows for any request (the caller then reports
-// the failure, as it would for a host out of memory).
-unsafe impl GlobalAlloc for Capped {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if layout.size() > ALLOCATION_LIMIT {
-            return std::ptr::null_mut();
-        }
-        // SAFETY: the caller's contract is `System.alloc`'s.
-        let ptr = unsafe { System.alloc(layout) };
-        if !ptr.is_null() {
-            grew(layout.size());
-        }
-        ptr
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        if layout.size() > ALLOCATION_LIMIT {
-            return std::ptr::null_mut();
-        }
-        // SAFETY: the caller's contract is `System.alloc_zeroed`'s.
-        let ptr = unsafe { System.alloc_zeroed(layout) };
-        if !ptr.is_null() {
-            grew(layout.size());
-        }
-        ptr
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: the caller's contract is `System.dealloc`'s.
-        unsafe { System.dealloc(ptr, layout) };
-        LIVE.fetch_sub(layout.size(), Ordering::SeqCst);
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if new_size > ALLOCATION_LIMIT {
-            return std::ptr::null_mut();
-        }
-        // SAFETY: the caller's contract is `System.realloc`'s.
-        let new = unsafe { System.realloc(ptr, layout, new_size) };
-        if !new.is_null() {
-            if new_size >= layout.size() {
-                grew(new_size - layout.size());
-            } else {
-                LIVE.fetch_sub(layout.size() - new_size, Ordering::SeqCst);
-            }
-        }
-        new
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: Capped = Capped;
-
-/// Starts a measurement: the peak becomes what is allocated now.
-fn reset_peak() -> usize {
-    let live = LIVE.load(Ordering::SeqCst);
-    PEAK.store(live, Ordering::SeqCst);
-    live
-}
-
 /// Runs `read` and fails the case when the heap grew past [`READ_BUDGET`]
 /// while it ran.
 fn within_budget<T>(what: &str, read: impl FnOnce() -> T) -> T {
-    let before = reset_peak();
-    let value = read();
-    let growth = PEAK.load(Ordering::SeqCst).saturating_sub(before);
+    within_heap(what, READ_BUDGET, read)
+}
+
+/// Runs `read` and fails the case when the heap grew past `limit` while it
+/// ran.
+fn within_heap<T>(what: &str, limit: usize, read: impl FnOnce() -> T) -> T {
+    let (value, growth) = heap_growth(read);
     assert!(
-        growth <= READ_BUDGET,
+        growth <= limit,
         "{what}: the heap grew {growth} bytes while reading a crafted stream; \
-         the budget is {READ_BUDGET}"
+         the budget is {limit}"
     );
     value
 }
@@ -184,6 +115,15 @@ fn run_case(case: &str, dir: &Path) -> String {
         "block_record_count_u32_max" => block_record_count_refused(dir),
         "decompression_bombs" => decompression_bombs_refused(dir),
         "writer_reopen" => writer_reopen_refused(dir),
+        "payload_blob_bombs_over_budget" => payload_bombs_refused(dir, BombKind::Blob),
+        "payload_block_bombs_over_budget" => payload_bombs_refused(dir, BombKind::Block),
+        "payload_under_budget" => payload_under_budget_reads(dir),
+        "resize_zero" => resizes_refused(dir, &[(0, 0), (0, 24), (80, 0)]),
+        "resize_over_axis" => resizes_refused(dir, &[(u16::MAX, u16::MAX), (4097, 24), (80, 1025)]),
+        "resize_over_cells" => resizes_refused(dir, &[(4096, 1024), (1025, 1024), (2048, 513)]),
+        "resize_within_bounds" => resizes_read(dir),
+        "writer_refuses_unreadable_records" => writer_refuses_unreadable_records(dir),
+        "payload_writer_over_budget" => payload_writer_refused(dir),
         "valid" => valid_ahr_parses(dir),
         other => panic!("no crafted AHR case named {other:?}"),
     }
@@ -196,6 +136,11 @@ fn run_case(case: &str, dir: &Path) -> String {
 /// Runs `case` in a child process and fails unless the child ran it to the
 /// end and exited normally.
 fn in_child(case: &str) {
+    in_child_with(case, &[]);
+}
+
+/// [`in_child`], with `envs` set in the child's environment.
+fn in_child_with(case: &str, envs: &[(&str, &str)]) {
     let logs = Path::new(env!("CARGO_TARGET_TMPDIR")).join("format_crafted_lengths");
     std::fs::create_dir_all(&logs).expect("create the log directory");
     let stem = format!("{case}-{}", std::process::id());
@@ -214,6 +159,7 @@ fn in_child(case: &str) {
         ])
         .env(CASE_ENV, case)
         .env(OUTCOME_ENV, &outcome_path)
+        .envs(envs.iter().copied())
         .reliable_output()
         .expect("run the test binary as a child");
     let outcome = std::fs::read_to_string(&outcome_path).ok();
@@ -387,6 +333,73 @@ fn format_crafted_valid_ahr_still_parses() {
     in_child("valid");
 }
 
+/// Many compressed snapshot blobs, each an honest Brotli bomb of
+/// [`BOMB_ITEM`] bytes, far under the per-field limit, that add up to more
+/// than the payload reader's decode budget ([`BUDGET_CASE_LIMIT`], set in the
+/// child through `AH_AHR_PAYLOAD_DECODE_BUDGET`): the reader refuses the
+/// payload before it holds more than the budget. Each blob alone passed every
+/// per-field check, so a reader without the running total decoded them all.
+#[test]
+fn format_crafted_payload_blob_bombs_over_the_decode_budget_are_refused() {
+    in_child_with("payload_blob_bombs_over_budget", BUDGET_CASE_ENV);
+}
+
+/// The same with the bombs in the blocks: each block an honest Brotli bomb
+/// of one uncompressed blob.
+#[test]
+fn format_crafted_payload_block_bombs_over_the_decode_budget_are_refused() {
+    in_child_with("payload_block_bombs_over_budget", BUDGET_CASE_ENV);
+}
+
+/// The control: a payload under the same budget reads whole.
+#[test]
+fn format_crafted_payload_under_the_decode_budget_still_reads() {
+    in_child_with("payload_under_budget", BUDGET_CASE_ENV);
+}
+
+/// `RESIZE` records stating a zero axis: refused as malformed, with no
+/// panic, by every reader that decodes them (replay sizes its terminal from
+/// them).
+#[test]
+fn format_crafted_resize_with_a_zero_axis_is_refused() {
+    in_child("resize_zero");
+}
+
+/// `RESIZE` records stating an axis over its limit (4096 columns, 1024
+/// rows): refused.
+#[test]
+fn format_crafted_resize_over_an_axis_limit_is_refused() {
+    in_child("resize_over_axis");
+}
+
+/// `RESIZE` records whose axes are within their limits but whose grid is
+/// over 1 Mi cells (the largest, 4096 x 1024, among them): refused.
+#[test]
+fn format_crafted_resize_over_the_cell_limit_is_refused() {
+    in_child("resize_over_cells");
+}
+
+/// The control: a normal resize, and the largest grid the limits allow,
+/// read and replay.
+#[test]
+fn format_crafted_resize_within_the_limits_still_reads() {
+    in_child("resize_within_bounds");
+}
+
+/// The writer refuses each record a reader would refuse, or read back other
+/// than written, before it changes the stream, and goes on writing after.
+#[test]
+fn format_crafted_writer_refuses_records_readers_refuse() {
+    in_child("writer_refuses_unreadable_records");
+}
+
+/// The snapshot-payload writer refuses a blob that would take the payload
+/// past the decode budget its readers keep to, and what it wrote reads back.
+#[test]
+fn format_crafted_payload_writer_refuses_a_payload_over_the_decode_budget() {
+    in_child_with("payload_writer_over_budget", WRITER_BUDGET_CASE_ENV);
+}
+
 // ---------------------------------------------------------------------------
 // Building crafted streams
 // ---------------------------------------------------------------------------
@@ -414,9 +427,19 @@ fn block_with(
     record_count: u32,
     craft: impl FnOnce(&mut AhrBlockHeader),
 ) -> Vec<u8> {
-    let compressed = brotli(segment);
+    block_from(segment.len(), brotli(segment), record_count, craft)
+}
+
+/// One block whose payload is `compressed`, a segment of `segment_len`
+/// bytes, under a header changed by `craft` before it is written.
+fn block_from(
+    segment_len: usize,
+    compressed: Vec<u8>,
+    record_count: u32,
+    craft: impl FnOnce(&mut AhrBlockHeader),
+) -> Vec<u8> {
     let mut header = AhrBlockHeader::new(1_000, 0);
-    header.uncompressed_len = u32::try_from(segment.len()).expect("a small segment");
+    header.uncompressed_len = u32::try_from(segment_len).expect("a small segment");
     header.compressed_len = u32::try_from(compressed.len()).expect("a small payload");
     header.record_count = record_count;
     craft(&mut header);
@@ -818,6 +841,325 @@ fn writer_reopen_refused(dir: &Path) -> String {
         );
     }
     outcomes.join(" ")
+}
+
+// ---------------------------------------------------------------------------
+// The decode budget, terminal sizes and the writer
+// ---------------------------------------------------------------------------
+
+/// The payload decode budget the budget cases set in the child: 16 MiB.
+const BUDGET_CASE_LIMIT: usize = 16 << 20;
+
+/// What the budget cases set in the child: `AH_AHR_PAYLOAD_DECODE_BUDGET`
+/// (`ah_recorder::PAYLOAD_DECODE_BUDGET_ENV`) of [`BUDGET_CASE_LIMIT`].
+const BUDGET_CASE_ENV: &[(&str, &str)] = &[("AH_AHR_PAYLOAD_DECODE_BUDGET", "16777216")];
+
+/// What the payload-writer case sets in the child: a budget of 1 MiB.
+const WRITER_BUDGET_CASE_ENV: &[(&str, &str)] = &[("AH_AHR_PAYLOAD_DECODE_BUDGET", "1048576")];
+
+/// Each bomb decodes to 4 MiB: a quarter of the budget, a 256th of the
+/// per-field limit.
+const BOMB_ITEM: usize = 4 << 20;
+
+/// Twelve bombs: 48 MiB in all, three times the budget.
+const BOMB_ITEMS: usize = 12;
+
+/// Where a payload's bombs are: in its blobs (each blob compressed), or in
+/// its blocks (each block holding one uncompressed blob).
+#[derive(Clone, Copy)]
+enum BombKind {
+    Blob,
+    Block,
+}
+
+/// Brotli at quality 1, which compresses megabytes of zeros quickly.
+fn brotli_fast(bytes: &[u8]) -> Vec<u8> {
+    let mut compressed = Vec::new();
+    {
+        let mut writer = brotli::CompressorWriter::new(&mut compressed, 1 << 16, 1, 16);
+        writer.write_all(bytes).expect("compress");
+    }
+    compressed
+}
+
+/// A manifest, then `items` blobs of [`BOMB_ITEM`] zeros, each in a block of
+/// its own and under a hash of its own, every length honest.
+fn bomb_payload(kind: BombKind, items: usize) -> Vec<u8> {
+    let mut payload = block(&manifest_record(), 1);
+    let bomb = brotli_fast(&vec![0u8; BOMB_ITEM]);
+    for item in 0..items {
+        let (compressed, bytes) = match kind {
+            BombKind::Blob => (true, bomb.clone()),
+            BombKind::Block => (false, vec![0u8; BOMB_ITEM]),
+        };
+        let record = record_bytes(&Record::SnapshotBlob(RecSnapshotBlob::new(
+            2_000 + item as u64,
+            "b3".to_string(),
+            format!("bomb-{item}"),
+            compressed,
+            bytes.len() as u64,
+            BOMB_ITEM as u64,
+            bytes,
+        )));
+        payload.extend_from_slice(&block_from(record.len(), brotli_fast(&record), 1, |_| {}));
+    }
+    payload
+}
+
+/// [`BOMB_ITEMS`] bombs of `kind`, three times the budget in all: the
+/// payload reader refuses them, holding no more than the budget (and the
+/// slack every case allows) while it does.
+fn payload_bombs_refused(dir: &Path, kind: BombKind) -> String {
+    let path = write_file(dir, "bombs.ahr", &bomb_payload(kind, BOMB_ITEMS));
+    let result = within_heap("read_payload", BUDGET_CASE_LIMIT + READ_BUDGET, || {
+        AhrSnapshotPayloadReader::new(&path).read_payload().map(drop)
+    });
+    let outcome = refused_anyhow("read_payload", result);
+    assert!(
+        outcome.ends_with("Some(InvalidData)"),
+        "the payload is refused as malformed, not cut short: {outcome}"
+    );
+    outcome
+}
+
+/// Two of the block bombs, half the budget: the payload reads whole.
+fn payload_under_budget_reads(dir: &Path) -> String {
+    let path = write_file(dir, "under.ahr", &bomb_payload(BombKind::Block, 2));
+    let payload = within_heap("read_payload", BUDGET_CASE_LIMIT + READ_BUDGET, || {
+        AhrSnapshotPayloadReader::new(&path).read_payload()
+    })
+    .expect("a payload under the budget reads")
+    .expect("the file holds a payload");
+    assert_eq!(payload.blobs.len(), 2, "both blobs");
+    assert!(
+        payload.blobs.values().all(|blob| blob.bytes.len() == BOMB_ITEM),
+        "each blob whole"
+    );
+    format!("read_payload=Ok({} blobs)", payload.blobs.len())
+}
+
+fn resize_record(cols: u16, rows: u16) -> Vec<u8> {
+    record_bytes(&Record::Resize(RecResize::new(1_100, cols, rows)))
+}
+
+/// A recording of some output, then a resize to `cols` x `rows`.
+fn resize_recording(dir: &Path, cols: u16, rows: u16) -> PathBuf {
+    let mut segment = record_bytes(&Record::Data(RecData::new(
+        1_000,
+        0,
+        b"before\r\n".to_vec(),
+    )));
+    segment.extend_from_slice(&resize_record(cols, rows));
+    write_file(
+        dir,
+        &format!("resize-{cols}x{rows}.ahr"),
+        &block(&segment, 2),
+    )
+}
+
+/// A refusal of a `RESIZE` record: malformed input that names the record.
+fn refused_resize<T>(what: &str, result: io::Result<T>) -> String {
+    match result {
+        Ok(_) => panic!("{what} accepted a crafted RESIZE"),
+        Err(error) => {
+            assert!(
+                error.kind() == io::ErrorKind::InvalidData && error.to_string().contains("RESIZE"),
+                "{what} refused a crafted RESIZE other than as a malformed RESIZE \
+                 ({:?}): {error}",
+                error.kind()
+            );
+            format!("{what}=InvalidData")
+        }
+    }
+}
+
+/// A recording with each of `sizes` in a `RESIZE` record: every reader
+/// refuses it, the record parsers too, and with no panic: replay sized its
+/// terminal from it, and vt100 panics on a zero axis and allocates the grid a
+/// size states.
+fn resizes_refused(dir: &Path, sizes: &[(u16, u16)]) -> String {
+    let mut outcomes = Vec::new();
+    for &(cols, rows) in sizes {
+        let path = resize_recording(dir, cols, rows);
+        let open = || AhrReader::new(&path).expect("open the crafted stream");
+        let mut judge = |what: &str, result: io::Result<()>| {
+            outcomes.push(format!("{cols}x{rows}:{}", refused_resize(what, result)));
+        };
+        judge(
+            "read_all_records",
+            within_budget("read_all_records", || open().read_all_records().map(drop)),
+        );
+        judge(
+            "read_all_events",
+            within_budget("read_all_events", || open().read_all_events().map(drop)),
+        );
+        judge(
+            "read_next_block",
+            within_budget("read_next_block", || open().read_next_block().map(drop)),
+        );
+        judge(
+            "visit_agent_event_records",
+            within_budget("visit_agent_event_records", || {
+                open().visit_agent_event_records(|_, _, _, _| Ok(())).map(drop)
+            }),
+        );
+        judge(
+            "replay_ahr_file",
+            within_budget("replay_ahr_file", || replay_ahr_file(&path).map(drop)),
+        );
+        judge(
+            "keyframes::read_blocks_from",
+            within_budget("keyframes::read_blocks_from", || {
+                keyframes::read_blocks_from(File::open(&path)?, 0).map(drop)
+            }),
+        );
+        let record = resize_record(cols, rows);
+        judge(
+            "Record::parse_from_bytes",
+            Record::parse_from_bytes(&record).map(drop),
+        );
+        judge(
+            "Record::read_from",
+            Record::read_from(Cursor::new(&record)).map(drop),
+        );
+    }
+    outcomes.join(" ")
+}
+
+/// A normal resize and the largest grids the limits allow (1024 x 1024 and
+/// 4096 x 256, 1 Mi cells each) read as written; the normal one replays.
+fn resizes_read(dir: &Path) -> String {
+    for (cols, rows) in [(80, 24), (1024, 1024), (4096, 256)] {
+        let path = resize_recording(dir, cols, rows);
+        let records = AhrReader::new(&path).expect("open").read_all_records().expect("read");
+        assert!(
+            matches!(&records[..], [Record::Data(_), Record::Resize(resize)]
+                if (resize.cols, resize.rows) == (cols, rows)),
+            "{cols}x{rows} reads as written: {records:?}"
+        );
+        let record = resize_record(cols, rows);
+        let (parsed, consumed) = Record::parse_from_bytes(&record).expect("parse");
+        assert_eq!(consumed, record.len());
+        assert!(
+            matches!(parsed, Record::Resize(resize) if (resize.cols, resize.rows) == (cols, rows))
+        );
+    }
+    let path = resize_recording(dir, 80, 24);
+    let replayed = within_budget("replay_ahr_file", || replay_ahr_file(&path)).expect("replay");
+    assert_eq!(
+        (replayed.initial_cols, replayed.initial_rows),
+        (80, 24),
+        "the replay takes the recorded size"
+    );
+    "80x24, 1024x1024 and 4096x256 read; 80x24 replays".to_string()
+}
+
+/// `AhrWriter::append_record` refuses each record a reader refuses, or would
+/// read back other than written, before the stream changes: it writes the
+/// record after them, and only that.
+fn writer_refuses_unreadable_records(dir: &Path) -> String {
+    let blob = |compressed: bool, compressed_size: u64, uncompressed_size: u64| {
+        Record::SnapshotBlob(RecSnapshotBlob::new(
+            150,
+            "b3".to_string(),
+            "abc123".to_string(),
+            compressed,
+            compressed_size,
+            uncompressed_size,
+            b"hello".to_vec(),
+        ))
+    };
+    let unreadable = [
+        ("RESIZE 0x0", Record::Resize(RecResize::new(100, 0, 0))),
+        ("RESIZE 80x0", Record::Resize(RecResize::new(100, 80, 0))),
+        (
+            "RESIZE 65535x65535",
+            Record::Resize(RecResize::new(100, u16::MAX, u16::MAX)),
+        ),
+        (
+            "RESIZE 4096x1024",
+            Record::Resize(RecResize::new(100, 4096, 1024)),
+        ),
+        (
+            "SNAPSHOT_BLOB uncompressed_size over the limit",
+            blob(true, 5, MAX_STATED_LEN + 1),
+        ),
+        (
+            "SNAPSHOT_BLOB compressed_size u64::MAX",
+            blob(false, u64::MAX, 5),
+        ),
+        (
+            "SNAPSHOT_BLOB compressed_size not its bytes",
+            blob(false, 6, 5),
+        ),
+        (
+            "SNAPSHOT label over its u16 length",
+            Record::Snapshot(RecSnapshot::new(160, 1, 0, None, 0, "x".repeat(70_000))),
+        ),
+    ];
+    let path = dir.join("writer.ahr");
+    let mut writer = AhrWriter::create(&path, WriterConfig::default()).expect("create");
+    let mut outcomes = Vec::new();
+    for (what, record) in unreadable {
+        match writer.append_record(record) {
+            Ok(()) => panic!("the writer took a record no reader reads back: {what}"),
+            Err(error) => {
+                let kind = io_error_kind(&error);
+                assert!(
+                    matches!(
+                        kind,
+                        Some(io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput)
+                    ),
+                    "{what}: refused without the io::Error that says why: {error:#}"
+                );
+                outcomes.push(format!("{what}={kind:?}"));
+            }
+        }
+    }
+    let written = Record::Data(RecData::new(200, 0, b"after\r\n".to_vec()));
+    writer.append_record(written.clone()).expect("the writer goes on");
+    writer.finalize().expect("finalize");
+    let records = AhrReader::new(&path).expect("open").read_all_records().expect("read back");
+    assert_eq!(records, vec![written], "only the record the writer took");
+    outcomes.join(" ")
+}
+
+/// `SnapshotPayloadWriter` under a 1 MiB budget refuses the blob that would
+/// take the payload past it, and what it wrote reads back under the same
+/// budget.
+fn payload_writer_refused(dir: &Path) -> String {
+    let path = dir.join("payload.ahr");
+    let mut writer = SnapshotPayloadWriter::create(&path).expect("create");
+    writer.append_manifest(&manifest()).expect("the manifest");
+    let mut written = 0;
+    let refusal = loop {
+        assert!(
+            written < 8,
+            "the writer took 2 MiB of blobs under a budget of 1 MiB"
+        );
+        let blob = SnapshotBlobPayload {
+            algorithm: "b3".to_string(),
+            hash: format!("blob-{written}"),
+            bytes: vec![b'x'; 256 << 10],
+        };
+        match writer.append_blob(blob) {
+            Ok(_) => written += 1,
+            Err(error) => break error,
+        }
+    };
+    let kind = io_error_kind(&refusal);
+    assert_eq!(
+        (written, kind),
+        (3, Some(io::ErrorKind::InvalidData)),
+        "three blobs of 256 KiB fit the budget and the fourth is refused as over it: {refusal:#}"
+    );
+    drop(writer);
+    let payload = AhrSnapshotPayloadReader::new(&path)
+        .read_payload()
+        .expect("what the writer wrote reads back")
+        .expect("a payload");
+    assert_eq!(payload.blobs.len(), written, "every blob the writer took");
+    format!("append_blob#{written}={kind:?} read_payload=Ok({written} blobs)")
 }
 
 // ---------------------------------------------------------------------------

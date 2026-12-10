@@ -401,6 +401,27 @@ struct RecSnapshot {
 - Blocks typically rotate at ~256–512 KiB uncompressed or ~250 ms, whichever comes first; this bounds replay latency and loss on crash.
 - Brotli preset default: **q=4**, `lgwin` auto.
 
+#### 5.1.4 Length limits
+
+Every length in an AHR stream is stated by the stream itself, so readers hold
+each one to a limit before they read or allocate it, and writers refuse what
+readers refuse. A stream that passes a limit is malformed: the reader returns
+`AhrLengthError` (`ah_recorder::format`, inside an `io::Error` of kind
+`InvalidData`; `UnexpectedEof` when a length passes the end of the input,
+which tail readers treat as a torn final block; `OutOfMemory` when an
+allocation within the limits fails). No limit is enforced by aborting or
+panicking.
+
+| Limit | Value | What it holds |
+| --- | --- | --- |
+| Per-field (`MAX_STATED_LEN`) | 1 GiB | Each stated length: a block's `compressed_len` and `uncompressed_len`, each record's payload length, a `SNAPSHOT_BLOB`'s `compressed_size` and `uncompressed_size`. Readers allocate what the input already holds, never more than the input backs, and decode a Brotli payload to its stated length and no further. |
+| Counts | the input | A block's `record_count` and a `SNAPSHOT_INDEX`'s entry `count` allocate no more than the entries the input can hold (one record header, 12 bytes, or one index entry, 14 bytes, each). |
+| Block records (`MAX_BLOCK_RECORDS_LEN`) | 1 GiB − 1 MiB | The records a writer puts in one block, so the block's lengths stay within the per-field limit after Brotli's worst-case expansion. A writer flushes before a record that would pass it and refuses a record larger than it. |
+| Snapshot-payload decode budget (`DEFAULT_PAYLOAD_DECODE_BUDGET`) | 1 GiB | The total one `AhrSnapshotPayloadReader::read_payload` decodes, across its blocks and compressed blobs. Each decode is charged its stated length before it starts; the decode that would pass the budget is refused (`OverBudget`). A block the payload's first pass decoded is charged once, so an honest payload is charged about its size; further decodes of one block (index entries naming one block) are charged each time. The budget is set per reader (`with_decode_budget`) or per process (`AH_AHR_PAYLOAD_DECODE_BUDGET`, a decimal byte count). `SnapshotPayloadWriter` refuses a blob that would take its payload past the same budget. |
+| Recording decode budget | none by default | `AhrReader` decodes recordings without a total budget unless its caller sets one (`with_decode_budget`), charged per reading call. Honest recordings decode to many gigabytes and their readers hold one block at a time, so the per-field limit is what bounds them. |
+| Terminal size (`RESIZE`) | 1–4096 columns, 1–1024 rows, at most 1 Mi (2^20) cells | Replay sizes its terminal grid from `RESIZE` records. A zero axis is refused (`TerminalSizeZero`); a size over an axis or the cell limit is refused (`TerminalSizeOverLimit`). Readers check each `RESIZE` as they parse it, replay checks sizes it is handed in memory, and the recorder refuses a live resize outside the limits before it changes the PTY. The cell limit bounds the grid (vt100 keeps 32 bytes a cell, in a main and an alternate grid: 64 MiB); it does not bound replay scrollback, which costs a row of the terminal's width for each line held. |
+| Wire fields | their width | A writer refuses a `SNAPSHOT` label over 65535 bytes, a `SNAPSHOT_BLOB` algorithm over 255 or hash over 65535 bytes, a `SNAPSHOT_INDEX` hash over 65535 bytes, and a record whose stated length disagrees with the bytes it carries: written, each would be truncated and corrupt the stream. |
+
 ### 5.2 Snapshots file: `session.snapshots.jsonl`
 
 Append-only NDJSON; each line is a single object written atomically.

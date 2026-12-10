@@ -130,7 +130,12 @@ impl KeyframeBuilder {
     pub fn feed<'a>(&mut self, events: impl IntoIterator<Item = &'a AhrEvent>) {
         for event in events {
             match event {
-                AhrEvent::Resize { cols, rows, .. } if *cols > 0 && *rows > 0 => {
+                // A size no recording may state (specs/ah-agent-record.md
+                // §5.1.4) is skipped, as a zero one always was: readers refuse
+                // it, and events built in memory are not checked otherwise.
+                AhrEvent::Resize { cols, rows, .. }
+                    if crate::format::check_terminal_size(*cols, *rows).is_ok() =>
+                {
                     self.screen.parser.screen_mut().set_size(*rows, *cols);
                 }
                 AhrEvent::Data {

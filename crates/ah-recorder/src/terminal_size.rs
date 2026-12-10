@@ -26,9 +26,12 @@ impl fmt::Display for InvalidTerminalDimensions {
             (true, true) => "columns and rows must both be greater than zero",
             (true, false) => "columns must be greater than zero",
             (false, true) => "rows must be greater than zero",
-            // The fields are public for straightforward diagnostics and
-            // serialization by downstream callers. Keep formatting total even
-            // if a caller constructs this error directly with valid values.
+            // Both axes are non-zero: the size is over the limits AHR
+            // recordings keep to (specs/ah-agent-record.md §5.1.4), or a
+            // caller built this error directly with valid values.
+            (false, false) if crate::format::check_terminal_size(self.cols, self.rows).is_err() => {
+                "the size is over the limit of 4096 columns, 1024 rows and 1048576 cells"
+            }
             (false, false) => "dimensions are valid",
         };
         write!(
@@ -42,12 +45,16 @@ impl fmt::Display for InvalidTerminalDimensions {
 impl std::error::Error for InvalidTerminalDimensions {}
 
 /// Validate dimensions before allocating or resizing a PTY or constructing
-/// terminal-emulation state.
+/// terminal-emulation state: no axis of zero, and no size over the limits an
+/// AHR recording keeps to ([`crate::format::check_terminal_size`],
+/// specs/ah-agent-record.md §5.1.4). A live resize the recording could not
+/// hold is refused before it changes the PTY or the terminal state, so the
+/// two never disagree.
 pub fn validate_terminal_dimensions(
     cols: u16,
     rows: u16,
 ) -> Result<(u16, u16), InvalidTerminalDimensions> {
-    if cols == 0 || rows == 0 {
+    if crate::format::check_terminal_size(cols, rows).is_err() {
         Err(InvalidTerminalDimensions { cols, rows })
     } else {
         Ok((cols, rows))
@@ -185,6 +192,44 @@ mod tests {
         assert_eq!(
             zero_both.to_string(),
             "invalid terminal dimensions 0x0: columns and rows must both be greater than zero",
+            "{}",
+            failure_hint(&log_path)
+        );
+    }
+
+    #[test]
+    fn validation_refuses_sizes_over_the_recording_limits() {
+        let over_axis = validate_terminal_dimensions(4097, 24).expect_err("too wide");
+        let over_cells = validate_terminal_dimensions(4096, 1024).expect_err("too many cells");
+        let log_path = write_test_log(
+            "validation-refuses-sizes-over-the-recording-limits",
+            &format!("over_axis={over_axis}\nover_cells={over_cells}\n"),
+        );
+        assert_eq!(
+            over_axis.to_string(),
+            "invalid terminal dimensions 4097x24: the size is over the limit of 4096 columns, \
+             1024 rows and 1048576 cells",
+            "{}",
+            failure_hint(&log_path)
+        );
+        assert_eq!(
+            over_cells,
+            InvalidTerminalDimensions {
+                cols: 4096,
+                rows: 1024
+            },
+            "{}",
+            failure_hint(&log_path)
+        );
+        assert_eq!(
+            validate_terminal_dimensions(4096, 256),
+            Ok((4096, 256)),
+            "{}",
+            failure_hint(&log_path)
+        );
+        assert_eq!(
+            usable_terminal_dimensions(Ok::<_, ()>((u16::MAX, u16::MAX))),
+            None,
             "{}",
             failure_hint(&log_path)
         );

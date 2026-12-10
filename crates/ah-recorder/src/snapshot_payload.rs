@@ -10,15 +10,15 @@
 use crate::{
     AhrBlockHeader, AhrWriter, Record, SnapshotIndexEntry, WriterConfig,
     format::{
-        RecSnapshotBlob, RecSnapshotIndex, RecSnapshotManifest, decompress_stated, push_counted,
-        read_stated,
+        DecodeBudget, REC_HEADER_WIRE_LEN, RecSnapshotBlob, RecSnapshotIndex, RecSnapshotManifest,
+        decompress_stated, push_counted, read_stated,
     },
     now_ns,
 };
 use ah_rest_api_contract::AgentHarborFsManifestResponse;
 use anyhow::{Context, Result, bail};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs::File,
     io::{self, BufReader, Read, Seek, SeekFrom},
     path::Path,
@@ -62,30 +62,74 @@ pub struct SnapshotPayloadReadEvidence {
 /// payload bytes are consumed one blob at a time, and the final
 /// `SNAPSHOT_INDEX` is built from block offsets captured as each blob is
 /// appended.
+///
+/// A reader decodes each of those blocks, and holds each blob, within its
+/// decode budget ([`crate::format::DEFAULT_PAYLOAD_DECODE_BUDGET`] unless
+/// configured), so the writer refuses a record that would take the records it
+/// wrote past the same budget (specs/ah-agent-record.md §5.1.4): what it
+/// writes, a reader with the same budget reads.
 pub struct SnapshotPayloadWriter {
     writer: AhrWriter,
     ts_ns: u64,
     index_entries: Vec<SnapshotIndexEntry>,
     manifest_written: bool,
+    /// The bytes of records this writer wrote, against the budget a reader
+    /// decodes them within. The index this writer appends last is kept room
+    /// for as each blob is charged.
+    budget: DecodeBudget,
 }
 
 impl SnapshotPayloadWriter {
     pub fn create(path: impl AsRef<Path>) -> Result<Self> {
-        Ok(Self {
-            writer: AhrWriter::create(path, WriterConfig::default())?,
-            ts_ns: now_ns(),
-            index_entries: Vec::new(),
-            manifest_written: false,
-        })
+        Ok(Self::over(AhrWriter::create(
+            path,
+            WriterConfig::default(),
+        )?))
     }
 
+    /// A writer that appends a payload to an existing file. Its budget
+    /// counts the records it adds, not those the file holds already.
     pub fn open_append(path: impl AsRef<Path>) -> Result<Self> {
-        Ok(Self {
-            writer: AhrWriter::open_append(path, WriterConfig::default())?,
+        Ok(Self::over(AhrWriter::open_append(
+            path,
+            WriterConfig::default(),
+        )?))
+    }
+
+    fn over(writer: AhrWriter) -> Self {
+        Self {
+            writer,
             ts_ns: now_ns(),
             index_entries: Vec::new(),
             manifest_written: false,
-        })
+            budget: DecodeBudget::new(DecodeBudget::payload_limit()),
+        }
+    }
+
+    /// This writer with a budget of `limit` bytes, for a payload its reader
+    /// reads with [`AhrSnapshotPayloadReader::with_decode_budget`]`(limit)`.
+    pub fn with_decode_budget(mut self, limit: u64) -> Self {
+        self.budget = DecodeBudget::new(limit);
+        self
+    }
+
+    /// Charges `record` to the budget, with room for the index entry a blob
+    /// adds (`index_entry`), or refuses it with
+    /// [`crate::format::AhrLengthError::OverBudget`] before it is written.
+    fn charge(&mut self, record: &Record, index_entry: Option<&SnapshotIndexEntry>) -> Result<()> {
+        record.check_writable()?;
+        // The index is written last, in a block of its own: its header and
+        // count now, and each entry as its blob is charged.
+        let index_room = match index_entry {
+            Some(entry) => 2 + 8 + 4 + entry.hash.len() as u64,
+            None if self.budget.used() == 0 => REC_HEADER_WIRE_LEN as u64 + 4,
+            None => 0,
+        };
+        self.budget.charge(
+            "snapshot payload records",
+            record.wire_len().saturating_add(index_room),
+        )?;
+        Ok(())
     }
 
     pub fn append_manifest(&mut self, manifest: &AgentHarborFsManifestResponse) -> Result<()> {
@@ -94,11 +138,9 @@ impl SnapshotPayloadWriter {
         }
         let manifest_json = serde_json::to_vec(manifest)
             .context("failed to encode AgentHarborFS manifest for AHR")?;
-        self.writer
-            .append_record_sync(Record::SnapshotManifest(RecSnapshotManifest::new(
-                self.ts_ns,
-                manifest_json,
-            )))?;
+        let record = Record::SnapshotManifest(RecSnapshotManifest::new(self.ts_ns, manifest_json));
+        self.charge(&record, None)?;
+        self.writer.append_record_sync(record)?;
         self.manifest_written = true;
         Ok(())
     }
@@ -117,6 +159,14 @@ impl SnapshotPayloadWriter {
             blob.bytes.len() as u64,
             blob.bytes,
         ));
+        self.charge(
+            &record,
+            Some(&SnapshotIndexEntry {
+                hash: hash.clone(),
+                block_offset: 0,
+                record_index: 0,
+            }),
+        )?;
         let block_offset = self.writer.append_record_sync_with_location(record)?;
         let entry = SnapshotIndexEntry {
             hash,
@@ -194,21 +244,86 @@ where
 /// Read snapshot-carrying records from an AHR file.
 pub struct AhrSnapshotPayloadReader {
     path: std::path::PathBuf,
+    /// What one [`Self::read_payload`] may decode in all, its blocks and
+    /// compressed blobs (specs/ah-agent-record.md §5.1.4).
+    decode_budget: u64,
+}
+
+/// The decode budget of one [`AhrSnapshotPayloadReader::read_payload`], and
+/// the blocks its scan decoded.
+///
+/// The scan decodes every block once, to find the manifest and the index;
+/// the blob pass then decodes the blocks that carry blobs again. A block is
+/// charged once: when the scan decodes it, and not for its first decode in
+/// the blob pass. Any further decode of it (index entries that point at one
+/// block), a block the scan never decoded, and every compressed blob are
+/// charged as they come.
+struct PayloadDecoding {
+    budget: DecodeBudget,
+    scanned: HashSet<u64>,
+    reloaded: HashSet<u64>,
+}
+
+impl PayloadDecoding {
+    fn new(limit: u64) -> Self {
+        Self {
+            budget: DecodeBudget::new(limit),
+            scanned: HashSet::new(),
+            reloaded: HashSet::new(),
+        }
+    }
+
+    /// Decodes the block at `offset` with `decode`, charged as described
+    /// above.
+    fn decode_block<T>(
+        &mut self,
+        offset: u64,
+        scan: bool,
+        decode: impl FnOnce(&mut DecodeBudget) -> T,
+    ) -> T {
+        let already_charged = if scan {
+            !self.scanned.insert(offset)
+        } else {
+            self.scanned.contains(&offset) && self.reloaded.insert(offset)
+        };
+        if already_charged {
+            decode(&mut DecodeBudget::unlimited())
+        } else {
+            decode(&mut self.budget)
+        }
+    }
 }
 
 impl AhrSnapshotPayloadReader {
     pub fn new(path: impl AsRef<Path>) -> Self {
         Self {
             path: path.as_ref().to_path_buf(),
+            decode_budget: DecodeBudget::payload_limit(),
         }
     }
 
+    /// This reader with a decode budget of `limit` bytes for each
+    /// [`Self::read_payload`], in place of
+    /// [`crate::format::DEFAULT_PAYLOAD_DECODE_BUDGET`] (or what
+    /// [`crate::format::PAYLOAD_DECODE_BUDGET_ENV`] sets).
+    pub fn with_decode_budget(mut self, limit: u64) -> Self {
+        self.decode_budget = limit;
+        self
+    }
+
+    /// The manifest, blobs and index the file carries, decoded within the
+    /// reader's decode budget: a payload whose blocks and compressed blobs
+    /// state more than it is refused with
+    /// [`crate::format::AhrLengthError::OverBudget`] before the decode that
+    /// would pass it, so memory never holds more than the budget of decoded
+    /// bytes.
     pub fn read_payload(&self) -> Result<Option<AhrSnapshotPayload>> {
         let file = File::open(&self.path)
             .with_context(|| format!("failed to open AHR file '{}'", self.path.display()))?;
         let mut reader = BufReader::new(file);
         let mut manifest = None;
         let mut index = SnapshotPayloadIndex::default();
+        let mut decoding = PayloadDecoding::new(self.decode_budget);
 
         loop {
             let block_offset =
@@ -218,7 +333,10 @@ impl AhrSnapshotPayloadReader {
                 Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => break,
                 Err(err) => return Err(err).context("failed to read AHR block header"),
             };
-            let records = read_block_records(&mut reader, &header)
+            let records = decoding
+                .decode_block(block_offset, true, |budget| {
+                    read_block_records(&mut reader, &header, budget)
+                })
                 .with_context(|| format!("failed to read AHR block at offset {block_offset}"))?;
             for record in records {
                 match record {
@@ -250,7 +368,7 @@ impl AhrSnapshotPayloadReader {
             return Ok(None);
         };
         let (blobs, read_evidence) = if index.entries.is_empty() {
-            let blobs = self.read_blobs_linear()?;
+            let blobs = self.read_blobs_linear(&mut decoding)?;
             let read_evidence = SnapshotPayloadReadEvidence {
                 used_index: false,
                 index_entries: 0,
@@ -261,7 +379,7 @@ impl AhrSnapshotPayloadReader {
         } else {
             let mut blobs = BTreeMap::new();
             for entry in index.entries.values() {
-                let blob = self.read_indexed_blob(entry)?;
+                let blob = self.read_indexed_blob(entry, &mut decoding)?;
                 blobs.insert(blob.hash.clone(), blob);
             }
             let read_evidence = SnapshotPayloadReadEvidence {
@@ -280,7 +398,11 @@ impl AhrSnapshotPayloadReader {
         }))
     }
 
-    fn read_indexed_blob(&self, entry: &SnapshotIndexEntry) -> Result<SnapshotBlobPayload> {
+    fn read_indexed_blob(
+        &self,
+        entry: &SnapshotIndexEntry,
+        decoding: &mut PayloadDecoding,
+    ) -> Result<SnapshotBlobPayload> {
         let mut file = File::open(&self.path)
             .with_context(|| format!("failed to open AHR file '{}'", self.path.display()))?;
         file.seek(SeekFrom::Start(entry.block_offset)).with_context(|| {
@@ -289,23 +411,27 @@ impl AhrSnapshotPayloadReader {
         let header = AhrBlockHeader::read_from(&mut file).with_context(|| {
             format!("failed to read indexed AHR block at {}", entry.block_offset)
         })?;
-        let records = read_block_records(&mut file, &header).with_context(|| {
-            format!(
-                "failed to decode indexed AHR block at {}",
-                entry.block_offset
-            )
-        })?;
+        let records = decoding
+            .decode_block(entry.block_offset, false, |budget| {
+                read_block_records(&mut file, &header, budget)
+            })
+            .with_context(|| {
+                format!(
+                    "failed to decode indexed AHR block at {}",
+                    entry.block_offset
+                )
+            })?;
 
         if let Some(Record::SnapshotBlob(record)) = records.get(entry.record_index as usize) {
             if record.hash == entry.hash {
-                return decode_blob_record(record.clone());
+                return decode_blob_record(record.clone(), &mut decoding.budget);
             }
         }
 
         for record in records {
             if let Record::SnapshotBlob(record) = record {
                 if record.hash == entry.hash {
-                    return decode_blob_record(record);
+                    return decode_blob_record(record, &mut decoding.budget);
                 }
             }
         }
@@ -316,7 +442,10 @@ impl AhrSnapshotPayloadReader {
         )
     }
 
-    fn read_blobs_linear(&self) -> Result<BTreeMap<String, SnapshotBlobPayload>> {
+    fn read_blobs_linear(
+        &self,
+        decoding: &mut PayloadDecoding,
+    ) -> Result<BTreeMap<String, SnapshotBlobPayload>> {
         let file = File::open(&self.path)
             .with_context(|| format!("failed to open AHR file '{}'", self.path.display()))?;
         let mut reader = BufReader::new(file);
@@ -329,11 +458,14 @@ impl AhrSnapshotPayloadReader {
                 Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => break,
                 Err(err) => return Err(err).context("failed to read AHR block header"),
             };
-            let records = read_block_records(&mut reader, &header)
+            let records = decoding
+                .decode_block(block_offset, false, |budget| {
+                    read_block_records(&mut reader, &header, budget)
+                })
                 .with_context(|| format!("failed to read AHR block at offset {block_offset}"))?;
             for record in records {
                 if let Record::SnapshotBlob(record) = record {
-                    let blob = decode_blob_record(record)?;
+                    let blob = decode_blob_record(record, &mut decoding.budget)?;
                     blobs.insert(blob.hash.clone(), blob);
                 }
             }
@@ -345,8 +477,13 @@ impl AhrSnapshotPayloadReader {
 /// The records of the block whose `header` was just read from `reader`. The
 /// payload is read and decoded within the lengths the header states, with
 /// memory following the bytes that arrive and the decoder produces
-/// (`format::read_stated`, `format::decompress_stated`), never the header.
-fn read_block_records<R: Read>(reader: &mut R, header: &AhrBlockHeader) -> io::Result<Vec<Record>> {
+/// (`format::read_stated`, `format::decompress_stated`), never the header,
+/// and the decode charged to `budget` before it starts.
+fn read_block_records<R: Read>(
+    reader: &mut R,
+    header: &AhrBlockHeader,
+    budget: &mut DecodeBudget,
+) -> io::Result<Vec<Record>> {
     let compressed = read_stated(
         reader,
         "block compressed_len",
@@ -356,6 +493,7 @@ fn read_block_records<R: Read>(reader: &mut R, header: &AhrBlockHeader) -> io::R
         &compressed,
         "block uncompressed_len",
         u64::from(header.uncompressed_len),
+        budget,
     )?;
     drop(compressed);
 
@@ -374,15 +512,20 @@ fn read_block_records<R: Read>(reader: &mut R, header: &AhrBlockHeader) -> io::R
     Ok(records)
 }
 
-fn decode_blob_record(record: RecSnapshotBlob) -> Result<SnapshotBlobPayload> {
+fn decode_blob_record(
+    record: RecSnapshotBlob,
+    budget: &mut DecodeBudget,
+) -> Result<SnapshotBlobPayload> {
     let bytes = if record.compressed {
         // Decoded to the `uncompressed_size` the record states and no
-        // further: a payload that decodes to more is refused once it passes
-        // that, not after it decoded in full.
+        // further, charged to the reading's budget before it starts: a
+        // payload that decodes to more is refused once it passes that, not
+        // after it decoded in full.
         decompress_stated(
             &record.bytes,
             "SNAPSHOT_BLOB uncompressed_size",
             record.uncompressed_size,
+            budget,
         )
         .with_context(|| {
             format!(

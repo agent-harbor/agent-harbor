@@ -103,10 +103,12 @@ pub use filesystem_sandbox::{
     FilesystemSandboxProbe, SandboxProbeOutcome, session_is_sandboxed, session_sandbox_status,
 };
 pub use format::{
-    AhrBlockHeader, AhrLengthError, MAX_STATED_LEN, REC_DATA, REC_RESIZE, REC_SNAPSHOT,
+    AhrBlockHeader, AhrLengthError, DEFAULT_PAYLOAD_DECODE_BUDGET, DecodeBudget,
+    MAX_BLOCK_RECORDS_LEN, MAX_STATED_LEN, MAX_TERMINAL_CELLS, MAX_TERMINAL_COLS,
+    MAX_TERMINAL_ROWS, PAYLOAD_DECODE_BUDGET_ENV, REC_DATA, REC_RESIZE, REC_SNAPSHOT,
     REC_SNAPSHOT_BLOB, REC_SNAPSHOT_INDEX, REC_SNAPSHOT_MANIFEST, RecData, RecResize, RecSnapshot,
     RecSnapshotBlob, RecSnapshotIndex, RecSnapshotManifest, Record, SNAPSHOT_NO_EXPECTED_EVENT,
-    SnapshotIndexEntry,
+    SnapshotIndexEntry, check_terminal_size,
 };
 pub use ipc::{
     IpcClient, IpcCommand, IpcServer, IpcServerConfig, Request as IpcRequest,

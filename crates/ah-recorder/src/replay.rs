@@ -140,6 +140,10 @@ pub fn replay_ahr_events(events: Vec<crate::AhrEvent>) -> io::Result<ReplayResul
                     .push(crate::AhrEvent::Snapshot(snapshot));
             }
             crate::AhrEvent::Resize { ts_ns, cols, rows } => {
+                // Events a reader parsed were checked as it parsed them; events
+                // built in memory were not, and replay sizes its terminals
+                // from these (specs/ah-agent-record.md §5.1.4).
+                crate::format::check_terminal_size(cols, rows)?;
                 // Preserve the established metadata behavior: the last resize
                 // supplies the dimensions used to initialize replay terminals.
                 initial_cols = cols;
