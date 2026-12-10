@@ -837,8 +837,7 @@ impl ProcessManager {
                             // can widen it live.
                             let dynamic = !self.config.egress_allowlist_hosts.is_empty()
                                 || self.config.resolver_control_fd.is_some();
-                            let static_ip =
-                                !dynamic && !self.config.egress_allowlist_ips.is_empty();
+                            let static_ip = !dynamic && self.has_static_egress_allowlist();
                             let outcome = if dynamic {
                                 self.setup_dynamic_egress_firewall()
                             } else if static_ip {

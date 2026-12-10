@@ -11055,7 +11055,7 @@ impl AgentStartArgs {
         // posture to the coarse clamp instead of faking per-host enforcement.
         #[cfg(target_os = "linux")]
         let (extras_effective_allow_network, extras_egress_allowlist_hosts) =
-            self.resolve_extras_egress(&extras_sandbox_posture);
+            self.resolve_extras_egress(&extras_sandbox_posture)?;
         // macOS and Windows consume the coarse "any-network" clamp: neither has
         // a per-host egress primitive (macOS SBPL `network-outbound` is
         // IP-literal with no SNI; the Windows interpose hooks in
@@ -12423,7 +12423,26 @@ impl AgentStartArgs {
                     &self.sandbox_overlay_paths(),
                     Some(&config.working_dir),
                     &ipc_endpoint_dirs,
-                    &hidden_paths,
+                    // The directory exposure's and the host-home projection's
+                    // hidden paths (`hidden_paths`), plus what the spec's
+                    // host view hides (`sandbox_hidden_paths`, which already
+                    // starts from the directory exposure's).
+                    &{
+                        let mut hidden = self.sandbox_hidden_paths(&[
+                            std::slice::from_ref(&config.working_dir),
+                            &extended_mount_rw,
+                            &ipc_endpoint_dirs,
+                            &read_only_paths,
+                        ])?;
+                        hidden.extend(
+                            hidden_paths
+                                .iter()
+                                .filter(|path| !hidden.contains(path))
+                                .cloned()
+                                .collect::<Vec<_>>(),
+                        );
+                        hidden
+                    },
                     &read_only_paths,
                     &self.sandbox_blacklist(),
                     delegated_cgroup_root,
@@ -12759,6 +12778,8 @@ impl AgentStartArgs {
                 // Taken now, while the plan is whole: its allowlists are moved
                 // into the process config below.
                 let failure_context = sandbox_agent_execution_context(&egress_plan);
+                // The spec allowlist's address ranges (the hosts are above).
+                let spec_networks = self.spec_egress_networks(&extras_sandbox_posture)?;
 
                 let process_config = ProcessConfig {
                     command: full_cmd,
@@ -12768,7 +12789,7 @@ impl AgentStartArgs {
                     net_isolation: true, // Network isolation enabled by default
                     // Restricted sessions also use slirp, but only when an
                     // enforceable deny-by-default LLM/broker policy is present.
-                    allow_internet: egress_plan.allow_internet,
+                    allow_internet: egress_plan.allow_internet || !spec_networks.is_empty(),
                     agentharborfs_overlay: None, // AgentHarborFS bind-mount not configured for agent start
                     agentharborfs_interpose_runtime_dir: None,
                     allow_containers: false, // Container workloads not configured for agent start
@@ -12821,7 +12842,8 @@ impl AgentStartArgs {
                     .with_process_config(process_config)
                     .with_process_environment_policy(ProcessEnvironmentPolicy::Clear)
                     .with_host_loopback_ports(host_loopback_ports)
-                    .with_egress_port_restrictions(egress_port_restrictions);
+                    .with_egress_port_restrictions(egress_port_restrictions)
+                    .with_egress_allowlist_networks(spec_networks);
 
                 tracing::info!(
                     "Linux sandbox: starting sandboxed process execution (network_isolated={}, working_dir={:?})",
