@@ -38,7 +38,7 @@ pub const LOGIN: &str = "login";
 pub const GITHUB: &str = "github";
 /// The repository-access check.
 pub const REPO_ACCESS: &str = "repo-access";
-/// The canary push-and-delete check.
+/// The canary check: the session pushes, the launch host deletes.
 pub const CANARY: &str = "canary";
 /// The usage-headroom check.
 pub const HEADROOM: &str = "headroom";
@@ -48,20 +48,24 @@ pub const CHECKS: [&str; 5] = [LOGIN, GITHUB, REPO_ACCESS, CANARY, HEADROOM];
 /// What one check found: `Ok(detail)` passes, `Err(detail)` fails.
 pub type CheckOutcome = Result<String, String>;
 
-/// The branch the canary of `account` pushes and deletes.
+/// The branch the canary of `account` pushes (and the launch host deletes).
 pub fn canary_branch(account: &str) -> String {
     format!("claude/canary-{account}")
 }
 
-/// The canary session's task (spec § `ah cloud preflight`, `canary`).
+/// The canary session's task (spec § `ah cloud preflight`, `canary`). The
+/// session only pushes: cloud sessions cannot delete branches or push tags
+/// (their GitHub proxy refuses both; measured in the November 2026 manual
+/// run), so the launch host deletes the branch afterwards.
 pub fn canary_prompt(account: &str) -> String {
     let branch = canary_branch(account);
     format!(
         "This is an Agent Harbor preflight canary; change no file. Run exactly these steps \
          and nothing else: (1) `git fetch origin` and find the remote's default branch; \
          (2) `git push origin refs/remotes/origin/<default branch>:refs/heads/{branch}` to \
-         push that branch's tip under the name {branch}; (3) `git push origin --delete {branch}`; \
-         (4) reply with one line: CANARY DONE, or CANARY FAILED and the reason."
+         push that branch's tip under the name {branch}; (3) reply with one line: CANARY \
+         DONE, or CANARY FAILED and the reason. Do not delete the branch: Agent Harbor \
+         deletes it."
     )
 }
 
@@ -142,7 +146,20 @@ pub fn evaluate_repo_access(
     }
 }
 
-/// What the canary session ended as.
+/// What the canary session ended as (the half the session reports).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CanarySession {
+    /// The session id, when one was created.
+    pub session_id: Option<String>,
+    /// The state it stopped in, `None` when it did not stop in time.
+    pub state: Option<CloudState>,
+    /// `current_branches` names the canary branch.
+    pub branch_recorded: bool,
+    /// Its events show a successful push of the canary branch.
+    pub push_seen: bool,
+}
+
+/// What the canary found: the session's half and the launch host's.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CanaryRun {
     /// The session id, when one was created.
@@ -153,15 +170,147 @@ pub struct CanaryRun {
     pub branch_recorded: bool,
     /// Its events show a successful push of the canary branch.
     pub push_seen: bool,
-    /// `git ls-remote` still lists the canary branch.
+    /// `git ls-remote` listed the canary branch after the session stopped.
+    pub branch_listed: bool,
+    /// The launch host's deletion of the branch: `None` when it was not
+    /// attempted (the branch was not listed), `Err` names why it failed.
+    pub host_delete: Option<Result<(), String>>,
+    /// `git ls-remote` still lists the branch after the host's deletion.
     pub branch_still_listed: bool,
 }
 
-/// `canary`: `launch` is the launch's outcome (`Err` names why it failed or
-/// was refused), `run` what followed.
+/// The canary repository as the launch host reaches it, with the host's own
+/// git credentials (never a session's).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanaryRemote {
+    url: String,
+}
+
+impl CanaryRemote {
+    /// The remote at `url` (`https://github.com/<owner>/<name>`, or a path
+    /// in tests). A URL that git would read as an option is refused.
+    pub fn new(url: impl Into<String>) -> Result<Self, String> {
+        let url = url.into();
+        if url.trim().is_empty() || url.starts_with('-') {
+            return Err(format!("{url:?} is not a canary repository URL"));
+        }
+        Ok(Self { url })
+    }
+
+    /// Whether `git ls-remote --heads <url> refs/heads/<branch>` lists the
+    /// branch.
+    pub fn listed(&self, branch: &str) -> Result<bool, String> {
+        let output = host_git(
+            None,
+            &[
+                "ls-remote",
+                "--heads",
+                "--",
+                &self.url,
+                &format!("refs/heads/{branch}"),
+            ],
+        )?;
+        Ok(!output.trim().is_empty())
+    }
+
+    /// Deletes `refs/heads/<branch>` from the remote (`git push <url>
+    /// :refs/heads/<branch>`). `git push` needs a repository to run in, so
+    /// it runs in an empty scratch repository that is removed afterwards.
+    pub fn delete(&self, branch: &str) -> Result<(), String> {
+        let scratch = tempfile::Builder::new()
+            .prefix("ah-canary-")
+            .tempdir()
+            .map_err(|e| format!("cannot create a scratch repository: {}", e.kind()))?;
+        host_git(Some(scratch.path()), &["init", "-q", "--bare"])?;
+        host_git(
+            Some(scratch.path()),
+            &[
+                "push",
+                "--quiet",
+                &self.url,
+                &format!(":refs/heads/{branch}"),
+            ],
+        )
+        .map(|_| ())
+    }
+}
+
+/// Runs `git <args>` (in `dir` when given) with no terminal prompt; answers
+/// stdout, or the last three lines of stderr with URLs redacted (a refused
+/// push ends with "failed to push some refs"; the server's reason, such as
+/// `! [remote rejected]` and its `remote:` lines, comes before it).
+fn host_git(dir: Option<&std::path::Path>, args: &[&str]) -> Result<String, String> {
+    use ah_process_output::ReliableOutput as _;
+    let mut command = std::process::Command::new("git");
+    if let Some(dir) = dir {
+        command.arg("-C").arg(dir);
+    }
+    let output = command
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .reliable_output()
+        .map_err(|e| format!("git could not be run: {e}"))?;
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let lines: Vec<&str> = stderr.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let tail = lines[lines.len().saturating_sub(3)..].join("; ");
+    Err(format!(
+        "git {} failed: {}",
+        args.first().copied().unwrap_or(""),
+        crate::repo_url::redact_urls_in(&tail)
+    ))
+}
+
+/// The canary of `branch` in `remote` (spec § `ah cloud preflight`,
+/// `canary`): the launch host deletes a leftover branch of that name first
+/// (so a listing afterwards can only be the session's push), `session`
+/// launches the session and follows it to its end, then the host lists the
+/// branch and, when it is there, deletes it and lists it again. `Err` when
+/// the canary could not run: the leftover could not be deleted, the session
+/// could not be launched, or a listing failed.
+pub async fn run_canary<F, Fut>(
+    remote: &CanaryRemote,
+    branch: &str,
+    session: F,
+) -> Result<CanaryRun, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<CanarySession, String>>,
+{
+    if remote.listed(branch)? {
+        remote
+            .delete(branch)
+            .map_err(|why| format!("the leftover {branch} could not be deleted: {why}"))?;
+    }
+    let session = session().await?;
+    let branch_listed = remote.listed(branch)?;
+    let (host_delete, branch_still_listed) = if branch_listed {
+        let deleted = remote.delete(branch);
+        let still = remote.listed(branch)?;
+        (Some(deleted), still)
+    } else {
+        (None, false)
+    };
+    Ok(CanaryRun {
+        session_id: session.session_id,
+        state: session.state,
+        branch_recorded: session.branch_recorded,
+        push_seen: session.push_seen,
+        branch_listed,
+        host_delete,
+        branch_still_listed,
+    })
+}
+
+/// `canary`: `run` is what [`run_canary`] found (`Err` names why the canary
+/// could not run). It passes when the session stopped `finished` or `idle`,
+/// recorded or showed the push, the remote listed the branch, and the
+/// launch host deleted it.
 pub fn evaluate_canary(account: &str, run: Result<&CanaryRun, &str>) -> CheckOutcome {
     let branch = canary_branch(account);
-    let run = run.map_err(|why| format!("the canary launch failed: {why}"))?;
+    let run = run.map_err(|why| format!("the canary could not run: {why}"))?;
     let id = run.session_id.as_deref().unwrap_or("(no session)");
     match run.state {
         None => return Err(format!("the canary session {id} did not stop in time")),
@@ -175,15 +324,34 @@ pub fn evaluate_canary(account: &str, run: Result<&CanaryRun, &str>) -> CheckOut
             return Err(format!("the canary session {id} ended {}", other.as_str()));
         }
     }
-    if !(run.branch_recorded || run.push_seen) {
-        return Err(format!("the canary session {id} did not push {branch}"));
-    }
-    if run.branch_still_listed {
+    if !run.branch_listed {
         return Err(format!(
-            "the canary session {id} pushed {branch} but did not delete it"
+            "the canary session {id} did not push {branch} (git ls-remote does not list it)"
         ));
     }
-    Ok(format!("session {id} pushed and deleted {branch}"))
+    if !(run.branch_recorded || run.push_seen) {
+        return Err(format!(
+            "{branch} is listed, but the canary session {id} records no push of it"
+        ));
+    }
+    match &run.host_delete {
+        Some(Ok(())) if !run.branch_still_listed => {}
+        Some(Err(why)) => {
+            return Err(format!(
+                "the canary session {id} pushed {branch}, but the launch host could not delete \
+                 it: {why}"
+            ));
+        }
+        _ => {
+            return Err(format!(
+                "the canary session {id} pushed {branch}, but it is still listed after the \
+                 launch host deleted it"
+            ));
+        }
+    }
+    Ok(format!(
+        "session {id} pushed {branch}; the launch host deleted it"
+    ))
 }
 
 /// Whether `events` show a successful push of `branch`: a tool call whose
@@ -592,35 +760,51 @@ mod tests {
     }
 
     #[test]
-    fn the_canary_must_stop_push_and_delete() {
-        let run = |state, recorded, listed| CanaryRun {
+    fn the_canary_must_stop_and_push_and_the_host_must_delete() {
+        let pushed = CanaryRun {
             session_id: Some("session_1".into()),
-            state,
-            branch_recorded: recorded,
+            state: Some(CloudState::Finished),
+            branch_recorded: true,
             push_seen: false,
-            branch_still_listed: listed,
+            branch_listed: true,
+            host_delete: Some(Ok(())),
+            branch_still_listed: false,
         };
-        assert!(evaluate_canary("a", Ok(&run(Some(CloudState::Finished), true, false))).is_ok());
+        let with = |f: &dyn Fn(&mut CanaryRun)| {
+            let mut run = pushed.clone();
+            f(&mut run);
+            evaluate_canary("a", Ok(&run))
+        };
+        assert!(with(&|_| {}).unwrap().contains("the launch host deleted it"));
+        assert!(with(&|r| r.state = Some(CloudState::Idle)).is_ok());
         assert!(
-            evaluate_canary("a", Ok(&run(Some(CloudState::WaitingGithub), false, false)))
+            with(&|r| {
+                r.branch_recorded = false;
+                r.push_seen = true;
+            })
+            .is_ok()
+        );
+        assert!(
+            with(&|r| r.state = Some(CloudState::WaitingGithub))
                 .unwrap_err()
                 .contains("repository-attach")
         );
+        assert!(with(&|r| r.state = None).unwrap_err().contains("in time"));
         assert!(
-            evaluate_canary("a", Ok(&run(None, true, false)))
-                .unwrap_err()
-                .contains("in time")
+            with(&|r| {
+                r.branch_listed = false;
+                r.host_delete = None;
+            })
+            .unwrap_err()
+            .contains("did not push")
         );
+        assert!(with(&|r| r.branch_recorded = false).unwrap_err().contains("records no push"));
+        let failed = with(&|r| r.host_delete = Some(Err("remote rejected".into()))).unwrap_err();
         assert!(
-            evaluate_canary("a", Ok(&run(Some(CloudState::Idle), false, false)))
-                .unwrap_err()
-                .contains("did not push")
+            failed.contains("could not delete") && failed.contains("claude/canary-a"),
+            "{failed}"
         );
-        assert!(
-            evaluate_canary("a", Ok(&run(Some(CloudState::Finished), true, true)))
-                .unwrap_err()
-                .contains("did not delete")
-        );
+        assert!(with(&|r| r.branch_still_listed = true).unwrap_err().contains("still listed"));
         assert!(
             evaluate_canary("a", Err("no canary repository is configured"))
                 .unwrap_err()

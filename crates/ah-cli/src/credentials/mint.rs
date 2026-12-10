@@ -320,6 +320,11 @@ pub struct FullLoginSettings {
     /// The authorize page (default `https://claude.com/cai/oauth/authorize`).
     #[arg(long, env = "AH_CLAUDE_OAUTH_AUTHORIZE_URL", value_name = "URL")]
     pub authorize_url: Option<String>,
+    /// The second origin the consent page may be served from: the authorize
+    /// endpoint redirects there (default `https://claude.ai`; with an
+    /// overridden authorize page, that page's own origin).
+    #[arg(long, env = "AH_CLAUDE_AI_ORIGIN", value_name = "URL")]
+    pub claude_ai_origin: Option<String>,
     /// The token endpoint (default `https://platform.claude.com/v1/oauth/token`);
     /// the held refresh uses the same host.
     #[arg(long, env = "AH_CLAUDE_OAUTH_TOKEN_URL", value_name = "URL")]
@@ -929,6 +934,15 @@ pub(crate) async fn store_minted_account(
     Ok((account, key_path))
 }
 
+/// The name a person knows a profile by: the managed profile's name, or the
+/// directory.
+fn profile_label(source: &crate::credentials::cdp_consent::ProfileSource) -> String {
+    match source {
+        crate::credentials::cdp_consent::ProfileSource::Managed(name) => name.clone(),
+        crate::credentials::cdp_consent::ProfileSource::Dir(dir) => dir.display().to_string(),
+    }
+}
+
 /// `ah credentials mint --provider claude --full-login --browser-profile
 /// <NAME>` (Cloud Sessions CLD-M1, `specs/Credential-Minting-and-Sync.md` §
 /// "Full-Login Consent Mint and Custody (CLD-M1)"): drive Claude Code's own
@@ -974,15 +988,15 @@ async fn run_full_login_mint(
         full.endpoints.token_url.as_deref(),
         full.endpoints.profile_url.as_deref(),
     )
+    .and_then(|e| e.with_claude_ai_origin(full.endpoints.claude_ai_origin.as_deref()))
     .map_err(|e| anyhow::anyhow!("{e}"))?;
     // Refuse before a browser is driven: only an enrolled vault device can
-    // hold the login.
-    if ah_credentials::held::this_host_device_id(config).is_none() {
-        bail!(
-            "{}",
-            ah_credentials::claude_full_login::FullLoginError::NoVaultDevice
-        );
-    }
+    // hold the login, and only into an account that can hold one (not a
+    // setup-token account, not one held elsewhere). Consent spent on a
+    // login that cannot be stored would only be thrown away.
+    ah_credentials::claude_full_login::check_full_login_target(config, &args.account)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e} [{}]", e.code()))?;
 
     let executable =
         crate::credentials::cdp_consent::browser_executable(cdp.settings.browser_bin.as_deref())?;
@@ -994,6 +1008,10 @@ async fn run_full_login_mint(
         transport.page_timeout = std::time::Duration::from_secs(secs);
         transport.callback_timeout = std::time::Duration::from_secs(secs);
     }
+    transport.approver = crate::credentials::cdp_consent::full_login_approver(
+        &cdp.settings,
+        &profile_label(&cdp.source),
+    )?;
     let mut request = FullLoginRequest::new(endpoints);
     request.expected_account = full.expect_account_fingerprint.clone();
     let minted = mint_full_login(&mut transport, &request).await;

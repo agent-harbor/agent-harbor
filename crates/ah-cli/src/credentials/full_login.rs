@@ -142,6 +142,8 @@ impl ReloginDriver for ProfileReloginDriver<'_> {
             transport.page_timeout = Duration::from_secs(secs);
             transport.callback_timeout = Duration::from_secs(secs);
         }
+        transport.approver =
+            super::cdp_consent::full_login_approver(&self.cdp, &self.profile).map_err(browser)?;
         let minted = mint_full_login(&mut transport, request).await;
         // The browser has ended; the profile is free for the next step.
         drop(profile);
@@ -220,6 +222,7 @@ fn endpoints_of(settings: &FullLoginSettings) -> Result<FullLoginEndpoints> {
         settings.token_url.as_deref(),
         settings.profile_url.as_deref(),
     )
+    .and_then(|e| e.with_claude_ai_origin(settings.claude_ai_origin.as_deref()))
     .map_err(|e| anyhow!("{e} [{}]", e.code()))
 }
 

@@ -498,7 +498,7 @@ Each account's login material lives in a per-account Claude config dir, never th
 - `scopes` and `expires_at_ms`: read from `.credentials.json` → `claudeAiOauth` (the token itself is never read by the trait);
 - `organization_uuid`: `oauthAccount.organizationUuid` of the dir's `.claude.json`, which the GitHub calls below need.
 
-Until CLD-M1 lands the vault-held full login, the implementation is `ConfigDirLogins`: the dir is `cloud.accounts.<label>.claude-config-dir`, else `<state dir>/cloud-accounts/<label>`, where the state dir is Agent Harbor's (`AH_HOME`, else `~/.local/state/agent-harbor` on Linux). CLD-M1 replaces it with an implementation that first materialises the vault's login into that same dir under the held-login lock; nothing else changes. Tests use an in-memory implementation.
+The implementation is `ConfigDirLogins`: the dir is `cloud.accounts.<label>.claude-config-dir`, else `<state dir>/cloud-accounts/<label>`, where the state dir is Agent Harbor's (`AH_HOME`, else `~/.local/state/agent-harbor` on Linux). Before `ah cloud preflight` checks an account, and before `ah cloud launch` (and its probes) launch on one, the CLI materializes the account's held full login into that dir under the held-login lock when the credential registry holds a Claude account named by the label (§ Design: live full login, canary and held logins (CLD-M6)); without one, the dir is the operator's and is read as it is. Tests use an in-memory implementation.
 
 `cloud.accounts.<label>.limits-account` (optional) names the account in `ah account-limits` (`claude:<name>`), the second source of usage readings (below).
 
@@ -603,6 +603,38 @@ Preflight results and usage readings go through the registry of CLD-M2 (decision
 | ---- | ---------------------------------------------------------------- |
 | 12   | `preflight_failed`: at least one account failed a check          |
 | 13   | `launch_refused`: a gate refused the launch (`refusal` names it) |
+
+## Design: live full login, canary and held logins (CLD-M6)
+
+How the first live run is unblocked: the full-login mint against the live authorize page, the canary under the cloud sessions' GitHub proxy, and the held logins behind `AccountLogins`. The CLD-M6 driver wrote this section on 2026-12-10. A point it does not settle is marked **open**, and the answer goes to `cloud-mgr`.
+
+### The mint against the live site (CLD-AREQ6)
+
+`https://claude.com/cai/oauth/authorize` answers `307` to `https://claude.ai/oauth/authorize?…` for everyone, and Claude Code 2.1.322 declares `CLAUDE_AI_ORIGIN: "https://claude.ai"` beside that URL. The mint of 0.6.22 accepted only the authorize URL's origin and stopped on the hop ("the page moved to <https://claude.ai> instead of <https://claude.com> [not-signed-in]"). The consent page is now recognised on either **consent origin**, and claude.ai's sign-in page on a consent origin (`/login?reauth=1&from=logout&returnTo=/oauth/authorize…`) is `reauth-required`, never consent ([Credential-Minting-and-Sync.md § Full-Login Consent Mint and Custody](../Credential-Minting-and-Sync.md#full-login-consent-mint-and-custody-cld-m1), step 2). The re-login (CLD-M8) answers `reauth-required` with a forced email sign-in, because claude.ai's home may look signed in while the authorize step still asks to sign in; live, an imported session always lands there, so the email sign-in precedes every consent.
+
+**A person clicks Authorize.** claude.ai's Authorize mints an hCaptcha-backed attestation that automation does not get (live, 2026-12-10), and Agent Harbor does not work around it. The mint therefore hands the recognised consent page to a person in the visible window and waits for their click (`--consent-by person`, the default; [Credential-Minting-and-Sync.md](../Credential-Minting-and-Sync.md#full-login-consent-mint-and-custody-cld-m1) step 2). That click is the "interactive login once per account" of CLD-AREQ6, and a re-login needs it again; the sign-in before it and the exchange, custody, refresh and materialization after it stay automated. Routing the request to the person as a fleet-attention item is **open**; today the mint names the window on stderr.
+
+**Labels (decision D1 of `cloud-mgr`, 2026-12-10).** Every hub Claude account holds a `claude setup-token`, which the remote LLM proxy serves. A full login is minted under the parallel label `<label>-cloud` (`ah credentials mint --provider claude --full-login --account <label>-cloud --browser-profile <profile>`), which is also the cloud account's label, linked to the hub account by `cloud.accounts.<label>-cloud.limits-account = "claude:<label>"`. A mint that names a setup-token account is refused before any browser starts (`setup-token-account`), naming that remedy.
+
+### The canary (CLD-AREQ5)
+
+The session's prompt asks it to push `claude/canary-<account>` at the default branch's tip and not to delete it. The launch host's half (`ah_claude_cloud::preflight::run_canary`), with the host's own git credentials (its credential helper; `GIT_TERMINAL_PROMPT=0`, so a host without credentials fails rather than prompts):
+
+1. `git ls-remote --heads <canary repository> refs/heads/claude/canary-<account>`; a listed branch is a leftover of an earlier run whose delete failed, and is deleted first, so a later listing can only be this session's push. A leftover that cannot be deleted stops the canary before any session is launched.
+2. The session is launched and followed to its end (as before).
+3. The branch is listed again. When it is listed, the host deletes it (`git push <canary repository> :refs/heads/claude/canary-<account>`, run in an empty scratch repository that is removed afterwards) and lists it once more.
+
+The check passes when the session stopped `finished` or `idle`, the remote lists the branch after the session, the session recorded the push (`current_branches` names the branch, or its events show a successful push tool result naming it), and the host's delete succeeded and the branch is no longer listed. A failed delete fails the check, naming the branch and git's reason. Requiring the push in the session's own record as well as on the remote ties the branch to this session; `current_branches` alone is not required because whether a push to a branch the session never checked out appears there is **unverified live**.
+
+### Held logins behind `AccountLogins`
+
+`ah cloud preflight` materializes each account's login before its checks run, `ah cloud launch` before the launch and before each probe, and `ah cloud watch` before each pass (below) (`ah_credentials::claude_full_login::materialize_cloud_login`): the Claude account of the credential registry named by the label, refreshed under the held-login lock when its access token expires within the 30-minute launch margin, written with the placeholder refresh token, and with `oauthAccount.accountUuid` and `oauthAccount.organizationUuid` seeded in `.claude.json` from the profile endpoint (the preflight's GitHub calls need the organization, and the held login records only fingerprints). The profile's account must be the one the held login records. A login that cannot be materialized fails the preflight's `login` check, or refuses the launch as `no_login`, naming the credential store's code; a login that needs a new sign-in names `ah credentials relogin <label>`. Materialization runs only on the login's holder (`not-held` elsewhere), so these commands run there. On macOS, Claude Code reads a Keychain item before the file (`Claude Code-credentials-<sha256(dir)[:8]>` for a `CLAUDE_CONFIG_DIR`); the item must be absent for a launch to use the materialized login, which the live run on m1-mini checks.
+
+**`ah cloud watch`.** Given `--account <label>` and no `--claude-config-dir`, when the credential registry holds a Claude account named by the label, the watch materializes that login the same way before every pass and builds the pass's client from it, so a watch never outlives its access token. A materialization that fails at the start ends the watch as `login_missing`; one that fails at a later pass is reported and retried at the next (`login_unavailable`). Otherwise the watch reads the login it is given, as before, and never refreshes it. The read commands (`list`, `status`, `log`, `send`) do not materialize; one watcher over every account is CLD-M12's.
+
+### Tests
+
+Hermetic, against `ah-cred-test-server`'s simulated provider and real Chromium, real git and real files: `full_login_consent_is_handed_to_a_person` (the driver does not click; the test plays the person through the provider and the browser's redirect), `consent_follows_the_claude_com_redirect_to_claude_ai` (a real cross-origin `307` from `127.0.0.1` to `localhost`; without the second origin it fails as 0.6.22 did), `claude_ai_login_page_after_redirect_is_not_signed_in`, `setup_token_target_refused_before_the_browser` (the browser is a script that records each start), `canary_passes_on_push_and_the_launch_host_deletes_it` (a local bare repository whose `pre-receive` hook refuses the session's deletions, as the proxy does) and `account_logins_materialize_the_held_login` (a preflight and a watch pass, each refreshing the held login under the lock; the launch shares the preflight's code path). The live checks run on m1-mini, operator-observed: the mint of one account, its consent page's locators, `ah cloud list` with the materialized login, and the absence of the Keychain item.
 
 ## Related documents
 

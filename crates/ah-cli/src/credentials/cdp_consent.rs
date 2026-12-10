@@ -59,6 +59,72 @@ pub struct CdpMintSettings {
     /// issued token to appear after the approval (default: 30 each).
     #[arg(long, value_name = "SECS")]
     pub page_timeout: Option<u64>,
+    /// Who approves a Claude full login's consent page (`--full-login`,
+    /// `relogin`, `materialize --relogin`): `person` (default) hands the
+    /// recognised page to whoever watches the browser window and waits for
+    /// their click, because claude.ai's Authorize requires an hCaptcha
+    /// attestation that automation does not get; `click` has the driver click
+    /// it (the simulated provider of the tests).
+    #[arg(long, value_enum, env = "AH_CLAUDE_CONSENT_BY", default_value_t = ConsentBy::Person)]
+    pub consent_by: ConsentBy,
+    /// Minutes a person has to click Authorize (default 10).
+    #[arg(long, value_name = "MINUTES")]
+    pub consent_wait_minutes: Option<u64>,
+}
+
+/// Who approves a Claude full login's consent page ([`CdpMintSettings::consent_by`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum ConsentBy {
+    /// A person, in the visible browser window.
+    #[default]
+    Person,
+    /// The driver, with trusted input.
+    Click,
+}
+
+/// The default time a person has to click Authorize.
+const DEFAULT_CONSENT_WAIT_MINUTES: u64 = 10;
+
+/// The consent approver of a Claude full login with these settings, in the
+/// window of the browser profile `profile`. A person is told on stderr which
+/// window to use and what to check; no account, address or token is printed.
+pub(crate) fn full_login_approver(
+    settings: &CdpMintSettings,
+    profile: &str,
+) -> Result<ah_credentials::claude_full_login::ConsentApprover> {
+    use ah_credentials::claude_full_login::ConsentApprover;
+    match settings.consent_by {
+        ConsentBy::Click => Ok(ConsentApprover::Click),
+        ConsentBy::Person => {
+            if settings.headless {
+                bail!(
+                    "--headless cannot be combined with --consent-by person: a person approves \
+                     the consent page in the browser window"
+                );
+            }
+            let minutes = settings.consent_wait_minutes.unwrap_or(DEFAULT_CONSENT_WAIT_MINUTES);
+            if minutes == 0 {
+                bail!("--consent-wait-minutes must be at least 1");
+            }
+            let profile = profile.to_string();
+            Ok(ConsentApprover::Person {
+                wait: std::time::Duration::from_secs(minutes.saturating_mul(60)),
+                notify: std::sync::Arc::new(move |handoff| {
+                    use std::io::Write as _;
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "ACTION NEEDED: Claude asks a person to approve this login. In the browser \
+                         window of profile '{profile}' ({}), check that the page says \
+                         \"Logged in as\" the account you mean, then click Authorize within {} \
+                         minutes. Agent Harbor does not click it: the page requires a human \
+                         check.",
+                        handoff.origin,
+                        handoff.wait.as_secs().div_ceil(60),
+                    );
+                }),
+            })
+        }
+    }
 }
 
 /// Which signed-in profile to attach to.

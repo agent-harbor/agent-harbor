@@ -22,9 +22,11 @@
 //! * the canary and the usage probe, which are launches followed by reads of
 //!   the session.
 //!
-//! The account's login comes through [`AccountLogins`]
-//! ([`ConfigDirLogins`] until CLD-M1's vault-backed implementation): a
-//! per-account `CLAUDE_CONFIG_DIR`, never the default `~/.claude`.
+//! The account's login comes through [`HeldLogins`]: a per-account
+//! `CLAUDE_CONFIG_DIR`, never the default `~/.claude`, into which the
+//! account's held full login is materialized first when the credential
+//! registry holds one under the account's label (read then through
+//! [`ConfigDirLogins`]).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -40,8 +42,9 @@ use ah_claude_cloud::launcher::{
 use ah_claude_cloud::login::{AccountLogin, AccountLogins, ConfigDirLogins, LoginError};
 use ah_claude_cloud::multi_repo::{AttachSupport, plan_launch};
 use ah_claude_cloud::preflight::{
-    CanaryRun, PROBE_PROMPT, PreflightEnv, PreflightRequest, canary_branch, canary_prompt,
-    canary_push_seen, launch_gate, newest_rate_limit, run_preflight,
+    CanaryRemote, CanaryRun, CanarySession, PROBE_PROMPT, PreflightEnv, PreflightRequest,
+    canary_branch, canary_prompt, canary_push_seen, launch_gate, newest_rate_limit, run_canary,
+    run_preflight,
 };
 use ah_claude_cloud::repo_url::redact_url;
 use ah_claude_cloud::state::{CloudState, EventFacts};
@@ -282,7 +285,13 @@ impl Settings {
         })
     }
 
-    fn logins(&self) -> ConfigDirLogins {
+    fn logins(&self) -> HeldLogins {
+        HeldLogins {
+            dirs: self.config_dir_logins(),
+        }
+    }
+
+    fn config_dir_logins(&self) -> ConfigDirLogins {
         let configured = self
             .accounts
             .iter()
@@ -319,6 +328,67 @@ impl Settings {
     }
 }
 
+/// The logins of `ah cloud preflight`, `ah cloud launch` and `ah cloud
+/// watch` (spec § "Accounts and their logins").
+pub(super) struct HeldLogins {
+    dirs: ConfigDirLogins,
+}
+
+impl HeldLogins {
+    /// The logins of the `[cloud]` configuration of `ctx`.
+    pub(super) fn of(ctx: &Ctx) -> CmdResult<Self> {
+        Ok(settings(ctx)?.logins())
+    }
+
+    /// The held login of `account`, materialized into the account's config
+    /// dir as [`Self::login`] does; `Ok(None)` when the credential registry
+    /// holds no Claude account named `account`.
+    pub(super) async fn held(&self, account: &str) -> Result<Option<AccountLogin>, LoginError> {
+        match self.materialize(account).await? {
+            true => self.dirs.login(account).map(Some),
+            false => Ok(None),
+        }
+    }
+
+    /// The login of `account`. When the credential registry holds a Claude
+    /// account named `account`, its held full login is materialized into the
+    /// account's config dir first, under the held-login lock (refreshed when
+    /// it expires within the launch margin, its identity seeded in
+    /// `.claude.json`); a login that cannot be is
+    /// [`LoginError::Unavailable`]. Without such an account the dir is the
+    /// operator's, read as it is.
+    async fn login(&self, account: &str) -> Result<AccountLogin, LoginError> {
+        self.materialize(account).await?;
+        self.dirs.login(account)
+    }
+
+    /// Materializes the held login of `account` into its config dir;
+    /// `Ok(false)` when the credential registry holds none.
+    async fn materialize(&self, account: &str) -> Result<bool, LoginError> {
+        use ah_credentials::claude_full_login::{FullLoginEndpoints, materialize_cloud_login};
+        let dir = self.dirs.usable_dir(account)?;
+        let unavailable = |detail: String| LoginError::Unavailable {
+            account: account.to_owned(),
+            detail,
+        };
+        let credentials = crate::agent::repo_llm_policy::process_credentials_config()
+            .map_err(|e| unavailable(format!("{e:#}")))?;
+        let endpoints = FullLoginEndpoints::from_env()
+            .map_err(|e| unavailable(format!("{e} [{}]", e.code())))?;
+        let materialized = materialize_cloud_login(&credentials, account, &dir, &endpoints)
+            .await
+            .map_err(|e| {
+            let hint = if ah_credentials::claude_full_relogin::needs_relogin(&e) {
+                format!("; run `ah credentials relogin {account}`")
+            } else {
+                String::new()
+            };
+            unavailable(format!("{e} [{}]{hint}", e.code()))
+        })?;
+        Ok(materialized.is_some())
+    }
+}
+
 fn settings(ctx: &Ctx) -> CmdResult<Settings> {
     let config = super::registry::configured_cloud_section(&ctx.access.user_config_path)
         .map(Option::unwrap_or_default)
@@ -332,7 +402,7 @@ fn now_ms() -> i64 {
 
 /// An API client reading the token of `login`'s config dir (never the
 /// ambient `CLAUDE_CODE_OAUTH_TOKEN`).
-fn client_of(ctx: &Ctx, login: &AccountLogin) -> Result<CloudClient, CloudError> {
+pub(super) fn client_of(ctx: &Ctx, login: &AccountLogin) -> Result<CloudClient, CloudError> {
     let base = base_url_from_override(ctx.env.base_url.as_deref())?;
     CloudClient::new(
         base,
@@ -792,26 +862,6 @@ async fn follow(
     }
 }
 
-/// Whether `git ls-remote --heads <repo> <branch>` lists the branch.
-async fn branch_listed(repo: &str, branch: &str) -> Result<bool, String> {
-    let output = tokio::process::Command::new("git")
-        .args([
-            "ls-remote",
-            "--heads",
-            "--",
-            repo,
-            &format!("refs/heads/{branch}"),
-        ])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .await
-        .map_err(|e| format!("git ls-remote could not be run: {e}"))?;
-    if !output.status.success() {
-        return Err(format!("git ls-remote {} failed", redact_url(repo)));
-    }
-    Ok(!String::from_utf8_lossy(&output.stdout).trim().is_empty())
-}
-
 // ---------------------------------------------------------------------------
 // ah cloud preflight
 
@@ -819,7 +869,9 @@ struct CliPreflightEnv<'a> {
     ctx: &'a Ctx,
     s: &'a Settings,
     registry: &'a Registry,
-    logins: ConfigDirLogins,
+    /// The login of the account this preflight checks, materialized before
+    /// the checks run.
+    login: Result<AccountLogin, LoginError>,
     poll: Duration,
 }
 
@@ -829,7 +881,13 @@ impl PreflightEnv for CliPreflightEnv<'_> {
     }
 
     fn login(&self, account: &str) -> Result<AccountLogin, LoginError> {
-        self.logins.login(account)
+        match &self.login {
+            Ok(login) if login.account != account => Err(LoginError::Missing {
+                account: account.to_owned(),
+                detail: format!("this preflight checks {}", login.account),
+            }),
+            other => other.clone(),
+        }
     }
 
     fn client(&self, login: &AccountLogin) -> Result<CloudClient, CloudError> {
@@ -838,7 +896,29 @@ impl PreflightEnv for CliPreflightEnv<'_> {
 
     async fn canary(&self, login: &AccountLogin) -> Result<CanaryRun, String> {
         let canary_repository = self.s.canary_repository.clone()?;
-        let repos = vec![canary_repository.clone()];
+        let remote = CanaryRemote::new(canary_repository.clone())?;
+        let branch = canary_branch(&login.account);
+        // The session pushes; the host lists and deletes with its own git
+        // credentials (spec § `ah cloud preflight`, `canary`).
+        run_canary(&remote, &branch, || {
+            self.canary_session(login, canary_repository.clone())
+        })
+        .await
+    }
+
+    async fn reading(&self, account: &str) -> Option<CloudAccountUsageRecord> {
+        account_reading(self.s, self.registry, account).await
+    }
+}
+
+impl CliPreflightEnv<'_> {
+    /// Launches the canary session and follows it to its end.
+    async fn canary_session(
+        &self,
+        login: &AccountLogin,
+        canary_repository: String,
+    ) -> Result<CanarySession, String> {
+        let repos = vec![canary_repository];
         let launched = launch_one(
             self.s,
             self.registry,
@@ -875,18 +955,12 @@ impl PreflightEnv for CliPreflightEnv<'_> {
             Some(_) => client.events_since(&launched.session_id, None).await.unwrap_or_default(),
             None => Vec::new(),
         };
-        let listed = branch_listed(&canary_repository, &branch).await?;
-        Ok(CanaryRun {
+        Ok(CanarySession {
             session_id: Some(launched.session_id),
             state,
             branch_recorded: branches.contains(&branch),
             push_seen: canary_push_seen(&events, &branch),
-            branch_still_listed: listed,
         })
-    }
-
-    async fn reading(&self, account: &str) -> Option<CloudAccountUsageRecord> {
-        account_reading(self.s, self.registry, account).await
     }
 }
 
@@ -902,13 +976,7 @@ pub(super) async fn preflight(ctx: &Ctx, args: &PreflightArgs) -> CmdResult<()> 
     }
     let s = settings(ctx)?;
     let registry = ctx.registry().await?;
-    let env = CliPreflightEnv {
-        ctx,
-        s: &s,
-        registry: &registry,
-        logins: s.logins(),
-        poll: Duration::from_millis(args.poll_interval_ms),
-    };
+    let logins = s.logins();
     let batch_size = args
         .batch_size
         .unwrap_or_else(|| u32::try_from(args.repos.len()).unwrap_or(u32::MAX));
@@ -922,6 +990,13 @@ pub(super) async fn preflight(ctx: &Ctx, args: &PreflightArgs) -> CmdResult<()> 
             batch_size,
             floor: s.floor_of(account),
             share: session_share(&s, &registry, account).await,
+        };
+        let env = CliPreflightEnv {
+            ctx,
+            s: &s,
+            registry: &registry,
+            login: logins.login(account).await,
+            poll: Duration::from_millis(args.poll_interval_ms),
         };
         let record = run_preflight(&env, &request).await;
         all_passed &= record.passed;
@@ -1159,6 +1234,7 @@ pub(super) async fn launch(ctx: &Ctx, args: &LaunchArgs) -> CmdResult<()> {
                     for label in &stale {
                         let login = logins
                             .login(label)
+                            .await
                             .map_err(|e| refuse(ctx, "probe_failed", e.to_string()))?;
                         probe(ctx, &s, &registry, &login, poll)
                             .await
@@ -1211,7 +1287,10 @@ pub(super) async fn launch(ctx: &Ctx, args: &LaunchArgs) -> CmdResult<()> {
     if let Err(refusal) = launch_gate(&preflights, &args.repos, now_ms(), s.preflight_max_age_ms) {
         return Err(refuse(ctx, refusal.code, refusal.message));
     }
-    let login = logins.login(&account).map_err(|e| refuse(ctx, "no_login", e.to_string()))?;
+    let login = logins
+        .login(&account)
+        .await
+        .map_err(|e| refuse(ctx, "no_login", e.to_string()))?;
     let launched = launch_one(
         &s,
         &registry,

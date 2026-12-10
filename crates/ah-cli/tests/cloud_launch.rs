@@ -123,7 +123,10 @@ fn git(dir: &Path, args: &[&str]) -> String {
 
 /// The fake `claude`: refuses without a terminal, logs what it was given,
 /// and prints the three lines with `session_01Canary` on its first call and
-/// `session_01Launch<n>` after.
+/// `session_01Launch<n>` after. Given the canary's prompt, it pushes the
+/// canary branch from its working directory (the shared clone) as the cloud
+/// session would, and never deletes it: cloud sessions cannot delete
+/// branches (CLD-M6), so the launch host does.
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 if [ ! -t 1 ]; then echo "Error: --cloud requires an interactive terminal." >&2; exit 1; fi
 count_file="$FAKE_CLAUDE_HOME/claude-count"
@@ -138,6 +141,8 @@ echo "$n" > "$count_file"
   echo "prompt=$2"
   echo "--end--"
 } >> "$FAKE_CLAUDE_HOME/claude-calls.log"
+branch=$(printf '%s' "$2" | sed -n 's/.*under the name \(claude\/canary-[^;]*\);.*/\1/p')
+if [ -n "$branch" ]; then git push -q origin "HEAD:refs/heads/$branch" >/dev/null 2>&1 || exit 3; fi
 if [ "$n" = 1 ]; then id=session_01Canary; else id="session_01Launch$n"; fi
 printf 'Created cloud session: Task %s\r\n' "$n"
 printf 'View: https://claude.ai/code/%s?from=cli&m=0\r\n' "$id"
@@ -465,6 +470,21 @@ async fn preflight_then_launch_records_the_session_and_gates_the_next() {
         calls[0].contains(&format!("claude/canary-{ACCOUNT}")),
         "{}",
         calls[0]
+    );
+    // The session pushed the canary branch; the launch host deleted it.
+    let canary_check = &account["checks"][3];
+    assert!(
+        canary_check["detail"].as_str().unwrap().contains("the launch host deleted it"),
+        "{canary_check}"
+    );
+    let canary_bare = env.home.path().join("github/example-org/cloud-canary");
+    assert!(
+        git(
+            &canary_bare,
+            &["branch", "--list", &format!("claude/canary-{ACCOUNT}")]
+        )
+        .is_empty(),
+        "the canary branch is deleted"
     );
 
     // The preflight and the reading are in the registry.
