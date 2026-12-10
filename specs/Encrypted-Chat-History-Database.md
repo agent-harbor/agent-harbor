@@ -56,13 +56,16 @@ well as the recorder; its issue lists the work.
    recording (`ah agent record`, the daemon's `events.ahr` writers, imports)
    writes a plain `AHRC` block stream. Brotli is compression, not protection:
    anyone who can read the file decodes its transcript and tool output with
-   the public reader, no key needed. Neither `AHRE` library of §3.2 has a
-   production caller, and no production code provisions a key a writer could
-   seal to. Until a writer seals, §2.1 lists recordings as not defended. A
-   recording is protected only by file-system permissions (the writer applies
-   none of its own: it creates files with the process umask) and, against
-   sandboxed agents, by the sandbox's hiding of `recordings/`
-   ([Sensitive-Data-Sources.md](Sensitive-Data-Sources.md#current-state)).
+   the public reader, no key needed. Nothing seals with either `AHRE`
+   library of §3.2 (the one non-test reader of either,
+   `ah_recorder::coding_transcript` through `open_recording`, is not wired),
+   and no production code provisions a key meant for recordings. Until a
+   writer seals, §2.1 lists recordings as not defended. A recording is
+   protected only by file-system permissions (the writer applies none of its
+   own: it creates files with the process umask) and, against sandboxed
+   agents, by the sandbox's hiding of `recordings/`
+   ([Sensitive-Data-Sources.md](Sensitive-Data-Sources.md#current-state)),
+   which has gaps the issue lists.
    See [the issue](../issues/2026-12-10-the-chat-history-threat-model-says-ahr-recordings-are-sealed-at-rest-but-nothing-seals-them.org).
 
 ---
@@ -190,7 +193,7 @@ Agent Harbor unifies **coding sessions** (`.ahr` terminal/event recordings and s
 
 1. **Coding Sessions (`session_kind = "coding"`):**
    - Supervised Agent Harbor coding tasks and `.ahr` session recordings (`events.ahr` / `recording.ahr`).
-   - `.ahr` files are Brotli-compressed block streams (`AHRC` magic). ☐ They are **not sealed at rest**: the `AHRE` envelope of §3.2 exists only as library code and no writer calls it, so anyone who can read a recording can read the transcript and tool output it holds ([Known Defects](#known-defects) 6). Readers already pass a plain `AHRC` file through, so recordings written today stay readable once sealing lands.
+   - `.ahr` files are Brotli-compressed block streams (`AHRC` magic). ☐ They are **not sealed at rest**: the `AHRE` envelope of §3.2 exists only as library code and no writer calls it, so anyone who can read a recording can read the transcript and tool output it holds ([Known Defects](#known-defects) 6). Every reader reads plain `AHRC`, and both envelope libraries pass a plain `AHRC` file through, so recordings written today can stay readable once sealing lands.
    - Normalized prompts, assistant turns, and command/event summaries extracted from coding sessions are indexed into the exact same encrypted `chat_sessions` + `chat_blind_index` tables with `session_kind = "coding"`.
    - ✓ Every recorded session of a server, live or imported from a native store ([`Fleet-Session-Archive.md`](./Fleet-Session-Archive.md) §4, FSA5), has one coding-session entry here: its whole `events.ahr`, tool calls and bounded tool output included, rebuilt when its upload is finalized, extended when a live session's recording is appended, and brought up to date before a search. FSA5 gave `chat_sessions` and `chat_blind_index` a tenant column (`org_id`) and `chat_sessions` the recording sequence an entry covers (`index_source_seq`), and created the three tables the index uses by migration `20261028000100_chat_history_session_index` in both database dialects; each session is indexed under its tenant and searched only by it (`GET /api/v1/search/sessions`). The session index's entries, ranking and bounds are specified there.
 2. **Human-facing interactive chat surfaces (`session_kind = "chat"`, `origin_kind = "human"`):**
@@ -579,7 +582,7 @@ approved identity
    - **`.ahr` Recording Archive Root Subkey (`K_ahr`) & Per-Session `.ahr` DEK (`K_ahr_dek`):**
      `K_ahr = HKDF-SHA256(salt = db_salt, ikm = M_chat, info = "AH/chat-history/ahr-archive/v1")`
      `K_ahr_dek = HKDF-SHA256(salt = session_id_bytes, ikm = K_ahr, info = "AH/chat-history/ahr-dek/v1")`
-     ☐ Derived (`ChatHistoryKeyHierarchy` in `crates/ah-local-db/src/chat_history.rs`) but unused: no recording is sealed under it (§3.2). A recorder may not hold it either, because [Sensitive-Store-Key-Custody.md KC-AREQ2](Sensitive-Store-Key-Custody.md#kc-areq2-writing-never-needs-the-read-key) gives every writer only a public key; SDS4 therefore plans to seal recordings to a recipient key ([Lockable history key](#lockable-history-key)).
+     ☐ Derived (`ChatHistoryKeyHierarchy` in `crates/ah-local-db/src/chat_history.rs`) but unused: no recording is sealed under it (§3.2). A recorder should not hold it either: [Sensitive-Store-Key-Custody.md KC-AREQ2](Sensitive-Store-Key-Custody.md#kc-areq2-writing-never-needs-the-read-key) (proposed) gives every writer only a public key; SDS4 therefore plans to seal recordings to a recipient key ([Lockable history key](#lockable-history-key)).
 
 ---
 
@@ -4281,11 +4284,13 @@ continue while history is locked.
 - `.ahr` recordings are sealed the same way, wiring the `AHRE` envelope into
   the recorder with a recipient key instead of a symmetric one, so the recorder
   never holds a key that could decrypt past recordings.
-  ☐ Not wired ([Known Defects](#known-defects) 6). As planned, the key pair
-  exists only while history is locked (`lock_history_key` mints it), so a
-  history that is not locked would still record unsealed. The recorder also
-  appends blocks that the daemon reads while the session runs, which a seal
-  over the whole stream cannot serve.
+  ☐ Not wired ([Known Defects](#known-defects) 6). As built, the key pair is
+  minted only when a passphrase lock is set (`lock_history_key`), and nothing
+  in the history path sets one, so a history without a lock has no key to
+  seal to. As planned, recordings are sealed only while history is locked, so
+  one made while history is unlocked would still be written unsealed. The
+  recorder also appends blocks that the daemon reads while the session runs,
+  which a seal over the whole stream cannot serve.
 
 ### Residual leakage, accepted
 

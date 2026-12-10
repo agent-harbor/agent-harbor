@@ -13,7 +13,7 @@
 Every sensitive store is to be encrypted at rest. `.ahr` recordings are not
 yet: they are written unsealed
 ([Encrypted-Chat-History-Database.md § Known Defects](Encrypted-Chat-History-Database.md#known-defects)
-6). The open question is who may obtain the key that reads it. Today the
+6). The open question is who may obtain the key that reads a store. Today the
 answer is "the OS store, which on macOS releases it only to the signed Agent
 Harbor binaries". That is a strong answer on macOS because the OS attests the
 requester's code identity. This spec asks how far that model ports to Windows
