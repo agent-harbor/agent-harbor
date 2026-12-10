@@ -147,9 +147,12 @@ summary, with no header, footer, note id or prose around it:
 <harness-warning>thinking.stall: no workspace change for 10m</harness-warning>
 ```
 
-A replacement or a withdrawal is one such element too. Text from a model, a
-tool, a file or an event still cannot become a message Agent Harbor treats as
-its own, and an event quoting an outside source stays marked untrusted.
+A replacement or a withdrawal is one such element too. The idle backstop's
+element (ANC-AREQ7) alone carries one attribute, the event's id, so the agent
+can pair it with the same event on its `ah agent notifications` stream. Text
+from a model, a tool, a file or an event still cannot become a message Agent
+Harbor treats as its own, and an event quoting an outside source stays marked
+untrusted.
 
 Rationale: ANC-AREQ4's prompt explains the messages once, so each carries only
 its event.
@@ -217,16 +220,26 @@ _Approved 2026-12-09 by ZK (relayed by agent-upgrades)._
   `proxy-inject` (§ "Tiers"). TUI injection (`inject-next-turn`) is not an
   active channel: it is the fallback below. One function answers this
   question for every caller.
-- **A channel that cannot wake the agent has a backstop** (amendment
-  approved 2026-12-09 by ZK, relayed by agent-upgrades). `native-hook` delivers at
-  the agent's next tool call or model step, and `proxy-inject` at its next
-  request, so neither reaches an agent idle at its prompt. Only the session's
-  own `ah agent notifications` and TUI injection start a turn by themselves.
-  On those two tiers, a `session.messaged` event that none of the session's
-  delivering readers has passed when the agent reaches its prompt is typed
-  there by TUI injection. It claims the event through the shared reader
-  cursors (`agent_session_reader_cursors`), as the proxy note and the monitor
-  do, so the agent receives it once.
+- **Every channel has an idle backstop** (amendment approved 2026-12-10 by
+  ZK, relayed by agent-upgrades; it replaces the backstop approved
+  2026-12-09). `native-hook` delivers at the agent's next tool call or model
+  step, and `proxy-inject` at its next request, so neither reaches an agent
+  idle at its prompt; an attached `ah agent notifications` reaches it only
+  when its harness runs it under a tool that starts a turn on output.
+  An attached `ah agent notifications` is an active channel whether or not
+  its harness wakes the agent on its output; an idle agent is reached by the
+  backstop either way. When a session is idle at its prompt and no turn has
+  started since a `session.messaged` event was appended, for
+  `notifications.idle-backstop` (default 10 seconds), TUI injection types
+  the event once. It types through the same gate as the fallback: only into
+  an empty composer, never over the operator's typing. The typed text
+  carries the event's id (ANC-AREQ5's `id` attribute). A monitor that already wrote the event shows it
+  again on the agent's next read, with the same id, so the agent can tell it
+  is one message. A session with no recorder has no TUI injection and so no
+  backstop; the channel diagnostic (M18) lists it as a session whose channel
+  cannot wake its agent. Limit: a turn that starts for another reason ends
+  the wait, so an event a non-waking monitor wrote, which that turn did not
+  surface, is not retyped; the diagnostic (M18) flags such sessions.
 - **The channel is the primary route for messages between agents**
   (amendment approved 2026-12-09 by ZK, relayed by agent-upgrades, after the operator's words
   "the primary inter-agent delivery mechanism"). A message addressed to a
@@ -309,9 +322,9 @@ says; not typed by the operator]`. Nothing checks it; it is worded as
     fallback, like the fleet tooling, guarantees who the first line names,
     not the text; the forged-marker guarantee above belongs to the channel's
     framed event.
-  - The backstop's typing of a channel event on an idle `native-hook` or
-    `proxy-inject` session is not this fallback: it types the event in the
-    channel's own frame, with no tag.
+  - The backstop's typing of a channel event on an idle session is not this
+    fallback: it types the event in the channel's own frame, with its id and
+    no tag.
 - **The sender sees whether the message arrived.** `accepted` when Agent
   Harbor has recorded the message. `delivered` when the session's reader has
   written the event into the agent, or the fallback's submit was verified.
@@ -335,9 +348,11 @@ Observed when it holds:
   arrives as one `session.messaged` element, with no keystrokes typed into
   its terminal.
 - A human's prompt to the same session is typed and submitted as a turn.
-- An agent's message to a `native-hook` or `proxy-inject` session idle at its
-  prompt is typed there once, as the event, and starts a turn; one the hook
-  delivered first is not typed.
+- An agent's message to a session idle at its prompt, on any channel
+  (`native-hook`, `proxy-inject`, or an attached `ah agent notifications`
+  that does not wake the agent), is typed there once after
+  `notifications.idle-backstop`, as the event with its id, and starts a
+  turn. A turn that starts before the wait ends cancels the typing.
 - A message from another session arrives with its text inline, inside a
   frame that names the sending session's id, name and host. A text that
   contains a forged header or end marker stays inside the frame, prefixed.
@@ -3018,6 +3033,16 @@ elements (§ "TUI injection"), rendered by the same function
   own summary, which names a queue event id the elements never show. A
   replacement is an ordinary element: its condition still holds, and its
   summary restates it (§ "The sink").
+- An element has no attributes, except the one TUI injection types as the
+  idle backstop (ANC-AREQ7): it carries `id="<event id>"`, the same id as the
+  `"id"` of that event's line on the `ah agent notifications` stream, so the
+  agent can tell the two are one message. The id is digits only, so it cannot
+  end the tag. The note and next-turn injection carry no id.
+
+  ```text
+  <harness-info id="42">session.messaged (untrusted): …</harness-info>
+  ```
+
 - The source and the follow-up command are not shown. Events beyond the batch
   arrive with a later response, in the same form, so the note does not count
   them.
