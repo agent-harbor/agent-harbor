@@ -68,11 +68,17 @@ pub enum SyncError {
     /// **Relay integrity alert** (`specs/Credential-Threat-Model.md` control
     /// 8, threat T6): the relay contradicted a version it acknowledged
     /// earlier. It presented an object below that version (a rollback) or no
-    /// longer holds it (a deletion). The answer was refused before anything
-    /// from it was written: the local copies and their ledger entries are as
-    /// they were. A legitimate deletion never looks like this (it is a sealed
-    /// tombstone at a higher version); a relay that really lost data is
-    /// accepted only by explicit user action
+    /// longer holds it (a deletion). A sync pass refuses each such object and
+    /// records the alert in
+    /// [`SyncReport::relay_integrity`](crate::SyncReport::relay_integrity);
+    /// this error is how a caller that fails closed reports them
+    /// ([`SyncReport::ensure_relay_integrity`](crate::SyncReport::ensure_relay_integrity)),
+    /// and how a pass stops when nothing else stands between such an answer
+    /// and the ledger. Either way nothing from the contradicting answer was
+    /// written: the local copies and their ledger entries are as they were. A
+    /// legitimate deletion never looks like this (it is a sealed tombstone at
+    /// a higher version); a relay that really lost data is accepted only by
+    /// explicit user action
     /// ([`accept_relay_loss`](crate::integrity::accept_relay_loss)).
     #[error(
         "vault-sync relay integrity alert: {}; refused, the local copies were kept \

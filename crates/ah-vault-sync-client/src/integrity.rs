@@ -23,12 +23,24 @@
 //!   refuses as stale) shows that the relay had dropped or rolled back the
 //!   object; the write restored the copy, and the loss is still reported.
 //!
-//! Each is refused with [`SyncError::RelayIntegrity`], and each violation is
-//! logged as a `tracing` error under [`ALERT_TARGET`]. Nothing from a
-//! contradicting answer is written: the local copy and its ledger entry stay
-//! as they are (in the last case the only write was this device's own put of
-//! that same copy). The client never lowers a floor on the relay's word: every
-//! version it records passes the same check.
+//! Each is refused **per object**, the way a shared object whose provenance
+//! fails is ([`SyncReport::rejected`](crate::SyncReport::rejected)): nothing
+//! from the contradicting answer is installed, no upload papers over it, and
+//! the local copy and its ledger entry stay as they are (in the last case the
+//! only write was this device's own put of that same copy). The refusal is
+//! recorded as a typed alert, [`RelayIntegrityViolation`], in
+//! [`SyncReport::relay_integrity`](crate::SyncReport::relay_integrity), and
+//! logged as a `tracing` error under [`ALERT_TARGET`]; the pass goes on with
+//! the other objects. A caller that fails closed turns the alerts into
+//! [`SyncError::RelayIntegrity`] with
+//! [`SyncReport::ensure_relay_integrity`](crate::SyncReport::ensure_relay_integrity).
+//! The client never lowers a floor on the relay's word: every version it
+//! records passes the same check, and a write acknowledgement below the floor
+//! fails the pass with that error.
+//!
+//! Each answer is judged against the floor as it was when the relay was asked
+//! (read before the request), so a floor that another pass of the same vault
+//! records meanwhile is not mistaken for the relay's contradiction.
 //!
 //! An object the ledger never saw acknowledged (`synced_version` absent: never
 //! synced, or a ledger written before the field existed) has no floor, and is
@@ -56,6 +68,7 @@ use std::fmt;
 
 use ah_vault::{SyncState, Vault, validate_object_id};
 
+use crate::client::SyncReport;
 use crate::error::{Result, SyncError};
 use crate::wire::ObjectSummary;
 
@@ -175,13 +188,14 @@ fn missing_check(
 }
 
 /// The contradiction, if any, of the relay presenting `object_id` at
-/// `presented` (`None`: the relay no longer holds it) against `state`.
+/// `presented` (`None`: the relay no longer holds it) while the version it
+/// acknowledged for it is `floor`.
 pub(crate) fn presented_violation(
-    state: &SyncState,
     object_id: &str,
+    floor: Option<u64>,
     presented: Option<i64>,
 ) -> Option<RelayIntegrityViolation> {
-    let acknowledged = floor_of(state, object_id)?;
+    let acknowledged = floor?;
     match presented {
         None => missing_check(object_id, acknowledged, false),
         Some(version) => rollback_check(object_id, acknowledged, version),
@@ -218,8 +232,8 @@ pub(crate) fn listing_violations(
     for entry in listing {
         listed.insert(entry.object_id.as_str());
         violations.extend(presented_violation(
-            state,
             &entry.object_id,
+            floor_of(state, &entry.object_id),
             Some(entry.version),
         ));
     }
@@ -238,22 +252,62 @@ pub(crate) fn listing_violations(
     violations
 }
 
+/// Log one violation as an alert under [`ALERT_TARGET`].
+fn alert(violation: &RelayIntegrityViolation) {
+    tracing::error!(
+        target: ALERT_TARGET,
+        object_id = violation.object_id(),
+        acknowledged = violation.acknowledged(),
+        "vault relay integrity alert: {violation}"
+    );
+}
+
+/// Refuse the objects of `violations` **per object**: record each new one as
+/// an alert in [`SyncReport::relay_integrity`] (kept ordered by object id)
+/// and log it under [`ALERT_TARGET`]. Returns whether there was any
+/// violation, recorded before or not, so that the caller refuses the object
+/// the relay answered about.
+pub(crate) fn record(
+    report: &mut SyncReport,
+    violations: impl IntoIterator<Item = RelayIntegrityViolation>,
+) -> bool {
+    let mut any = false;
+    for violation in violations {
+        any = true;
+        if !report.relay_integrity.contains(&violation) {
+            alert(&violation);
+            report.relay_integrity.push(violation);
+        }
+    }
+    report.relay_integrity.sort_by(|a, b| a.object_id().cmp(b.object_id()));
+    any
+}
+
+/// Record every contradiction between a relay `listing` and the floors of
+/// `state` (read before the listing was asked for), and return the ids of the
+/// objects to refuse: those listed below their floor, and those the listing
+/// left out.
+pub(crate) fn record_listing(
+    report: &mut SyncReport,
+    state: &SyncState,
+    listing: &[ObjectSummary],
+) -> BTreeSet<String> {
+    let violations = listing_violations(state, listing);
+    let refused = violations.iter().map(|violation| violation.object_id().to_string()).collect();
+    record(report, violations);
+    refused
+}
+
 /// `Ok` when there is nothing to refuse; otherwise log every violation as an
 /// alert under [`ALERT_TARGET`] and return [`SyncError::RelayIntegrity`] with
-/// them, ordered by object id.
+/// them, ordered by object id: the hard refusal, for an answer that must fail
+/// the pass rather than one object.
 pub(crate) fn refuse(mut violations: Vec<RelayIntegrityViolation>) -> Result<()> {
     if violations.is_empty() {
         return Ok(());
     }
     violations.sort_by(|a, b| a.object_id().cmp(b.object_id()));
-    for violation in &violations {
-        tracing::error!(
-            target: ALERT_TARGET,
-            object_id = violation.object_id(),
-            acknowledged = violation.acknowledged(),
-            "vault relay integrity alert: {violation}"
-        );
-    }
+    violations.iter().for_each(alert);
     Err(SyncError::RelayIntegrity { violations })
 }
 
@@ -381,10 +435,12 @@ mod tests {
     #[test]
     fn a_served_version_is_checked_against_the_floor() {
         let state = ledger(&[("acked", 3, Some(3)), ("fresh", 1, None)]);
-        assert_eq!(presented_violation(&state, "acked", Some(3)), None);
-        assert_eq!(presented_violation(&state, "acked", Some(9)), None);
+        let acked = floor_of(&state, "acked");
+        assert_eq!(acked, Some(3));
+        assert_eq!(presented_violation("acked", acked, Some(3)), None);
+        assert_eq!(presented_violation("acked", acked, Some(9)), None);
         assert_eq!(
-            presented_violation(&state, "acked", Some(2)),
+            presented_violation("acked", acked, Some(2)),
             Some(RelayIntegrityViolation::Rollback {
                 object_id: "acked".into(),
                 acknowledged: 3,
@@ -392,19 +448,73 @@ mod tests {
             })
         );
         assert!(matches!(
-            presented_violation(&state, "acked", Some(-1)),
+            presented_violation("acked", acked, Some(-1)),
             Some(RelayIntegrityViolation::Rollback { presented: -1, .. })
         ));
         assert_eq!(
-            presented_violation(&state, "acked", None),
+            presented_violation("acked", acked, None),
             Some(RelayIntegrityViolation::Missing {
                 object_id: "acked".into(),
                 acknowledged: 3,
             })
         );
-        assert_eq!(presented_violation(&state, "fresh", None), None);
-        assert_eq!(presented_violation(&state, "fresh", Some(1)), None);
-        assert_eq!(presented_violation(&state, "absent", None), None);
+        for unfloored in ["fresh", "absent"] {
+            let floor = floor_of(&state, unfloored);
+            assert_eq!(floor, None);
+            assert_eq!(presented_violation(unfloored, floor, None), None);
+            assert_eq!(presented_violation(unfloored, floor, Some(1)), None);
+        }
+    }
+
+    /// Recording keeps each distinct alert once, ordered by object id, and
+    /// tells the caller to refuse the object even when the alert was already
+    /// recorded; a listing's alerts name the objects to refuse.
+    #[test]
+    fn alerts_are_recorded_once_per_violation_and_name_the_refused_objects() {
+        let state = ledger(&[
+            ("b_rolled", 4, Some(4)),
+            ("a_gone", 2, Some(2)),
+            ("c_ok", 1, Some(1)),
+        ]);
+        let mut report = SyncReport::default();
+        let refused = record_listing(
+            &mut report,
+            &state,
+            &listed(&[("b_rolled", 3), ("c_ok", 1)]),
+        );
+        assert_eq!(
+            refused,
+            BTreeSet::from(["a_gone".to_string(), "b_rolled".to_string()])
+        );
+        let first = vec![
+            RelayIntegrityViolation::Missing {
+                object_id: "a_gone".into(),
+                acknowledged: 2,
+            },
+            RelayIntegrityViolation::Rollback {
+                object_id: "b_rolled".into(),
+                acknowledged: 4,
+                presented: 3,
+            },
+        ];
+        assert_eq!(report.relay_integrity, first);
+        assert!(record(
+            &mut report,
+            presented_violation("a_gone", floor_of(&state, "a_gone"), None)
+        ));
+        assert_eq!(
+            report.relay_integrity, first,
+            "an alert already recorded is not repeated"
+        );
+        assert!(!record(
+            &mut report,
+            presented_violation("c_ok", Some(1), Some(1))
+        ));
+        let Err(SyncError::RelayIntegrity { violations }) = report.ensure_relay_integrity() else {
+            panic!("a report with alerts must fail closed on request");
+        };
+        assert_eq!(violations, first);
+        assert!(SyncReport::default().ensure_relay_integrity().is_ok());
     }
 
     /// A write the relay stored over a base below the floor shows a lost

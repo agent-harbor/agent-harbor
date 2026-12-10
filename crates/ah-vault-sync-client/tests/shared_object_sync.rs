@@ -500,14 +500,20 @@ async fn test_an_unchanged_object_is_not_pushed_again() {
     // version 1), then stored at version 1 by the conflict path. A rare
     // case, worth two requests once.
     mock.state.objects.lock().expect("lock").clear();
-    let refused = client.sync_once(&mut vault, SyncDirection::Both).await;
+    let refused = client
+        .sync_once(&mut vault, SyncDirection::Both)
+        .await
+        .expect("a pass refuses the lost object and goes on");
+    assert!(
+        refused.relay_integrity.len() == 1 && refused.relay_integrity[0].object_id() == id,
+        "a reset relay is an alert until the loss is accepted: {refused:?}"
+    );
     assert!(
         matches!(
-            &refused,
-            Err(SyncError::RelayIntegrity { violations })
-                if violations.len() == 1 && violations[0].object_id() == id
+            refused.ensure_relay_integrity(),
+            Err(SyncError::RelayIntegrity { violations }) if violations == refused.relay_integrity
         ),
-        "a reset relay is an alert until the loss is accepted: {refused:?}"
+        "a caller that fails closed gets the alert as an error: {refused:?}"
     );
     assert_eq!(mock.puts(), 2, "nothing is uploaded over the alert");
     let accepted =

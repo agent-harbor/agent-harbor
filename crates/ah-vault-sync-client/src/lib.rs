@@ -32,10 +32,11 @@
 //!   backoff when the stream drops (M14).
 //! - [`interval`] — a reusable background-sync interval driver for the daemon.
 //! - [`integrity`] — the relay-integrity floor: every push, pull and preview
-//!   refuses a relay that rolled an object back below, or dropped an object
-//!   at, the version it acknowledged (`specs/Credential-Threat-Model.md`
-//!   control 8), and [`accept_relay_loss`] is the explicit user action that
-//!   accepts a relay which really lost data.
+//!   refuses each object the relay rolled back below, or dropped at, the
+//!   version it acknowledged (`specs/Credential-Threat-Model.md` control 8),
+//!   recording a typed alert ([`RelayIntegrityViolation`]) in
+//!   [`SyncReport::relay_integrity`], and [`accept_relay_loss`] is the
+//!   explicit user action that accepts a relay which really lost data.
 //!
 //! See `specs/Platform-Login-and-Credential-Sync.md` (§"Sync Protocol").
 
