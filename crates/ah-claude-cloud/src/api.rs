@@ -71,6 +71,13 @@ pub struct Session {
         skip_serializing_if = "Option::is_none"
     )]
     pub environment_kind: Option<String>,
+    /// The environment the session runs in (`env_…`; seen live on
+    /// 2026-12-10 in `GET /v1/code/sessions/{id}`).
+    #[serde(
+        deserialize_with = "lenient_opt_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub environment_id: Option<String>,
     /// RFC 3339; see [`timestamp_ms`].
     #[serde(
         deserialize_with = "lenient_opt_string",
