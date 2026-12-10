@@ -246,4 +246,40 @@ describe('workspace index page', () => {
     expect(screen.getByTestId('workspace-index-count').textContent).toBe('');
     expect(screen.queryByText(/or move with j and k/)).toBeNull();
   });
+
+  // WSI-13: the index holds at most 5,000 files of each kind; a truncated
+  // list answer says so in the count and in a notice under the toolbar.
+  it.fails('a_truncated_issue_list_shows_the_index_limit', async () => {
+    const api = standInWorkspaceIndexApi();
+    renderPageWith({
+      ...api,
+      listIssues: async id => ({ ...(await api.listIssues(id)), truncated: true }),
+    });
+    await waitFor(() => expect(rows().length).toBeGreaterThan(0));
+    expect(screen.getByTestId('workspace-index-count').textContent).toMatch(
+      /^\d+ of the first 5,000 indexed issues$/,
+    );
+    const notice = screen.getByTestId('workspace-index-truncated');
+    expect(notice.textContent).toMatch(/other files are not indexed/);
+    // It sits under the toolbar, above the listing.
+    expect(
+      notice.compareDocumentPosition(screen.getByTestId('workspace-index-filter-input')) &
+        Node.DOCUMENT_POSITION_PRECEDING,
+    ).toBeTruthy();
+    expect(
+      notice.compareDocumentPosition(screen.getByTestId('workspace-index-list')) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
+  it('an_untruncated_issue_list_shows_n_of_m_and_no_index_limit_notice', async () => {
+    const api = standInWorkspaceIndexApi();
+    renderPageWith({
+      ...api,
+      listIssues: async id => ({ ...(await api.listIssues(id)), truncated: false }),
+    });
+    await waitFor(() => expect(rows().length).toBeGreaterThan(0));
+    expect(screen.getByTestId('workspace-index-count').textContent).toMatch(/^\d+ of \d+ issues$/);
+    expect(screen.queryByTestId('workspace-index-truncated')).toBeNull();
+  });
 });
