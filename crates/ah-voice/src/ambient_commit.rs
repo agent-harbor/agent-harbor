@@ -289,8 +289,9 @@ pub enum InputOrigin {
     /// The platform marks the event as injected or synthesized, or a process
     /// of the session or of the fleet produced it (an agent driving the
     /// desktop, a remote-control or automation tool): XTEST input, a `CGEvent`
-    /// that a process posted, Windows input flagged `LLMHF_INJECTED`, an
-    /// accessibility action. It never confirms; the read-back stays pending.
+    /// that a process posted, Windows keyboard or mouse input flagged
+    /// `LLKHF_INJECTED` or `LLMHF_INJECTED`, an accessibility action. It never
+    /// confirms; the read-back stays pending.
     Injected,
     /// The platform cannot tell a person's input from injected input: a
     /// Wayland session, where `uinput` devices look physical, or a tray menu
