@@ -3319,7 +3319,9 @@ under load. The tables read as follows:
     On such a hub they never open the file. A SQLite host is unchanged: there
     they still read the file. So is a sandboxed process.
   - With no daemon answering, a read fails at once. Its caller then takes the
-    path it already has for a launch outside any registry.
+    path it already has for a launch outside any registry. The exception is
+    a session's cost lineage: it is shown as unavailable, never as a local
+    or an empty lineage (amended 2026-12-10, hub-ha's review of R3).
   - Only the records nothing waits on queue behind the session's
     registration, in the handle's ordered queue above: its workspace facts
     and its account notices. They queue with the same deadlines, and are
