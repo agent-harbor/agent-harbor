@@ -1,0 +1,54 @@
+#+TITLE: Cancelling a scheduled run leaves the schedule's last run state at Running
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 77812d49b (read while fixing 2026-11-13-a-scheduled-run-ended-by-a-cancel-still-records-its-tasks-failed-as-the-schedules-last-run-state)
+  :area: crates/ah-scheduled-tasks-tools/src/lib.rs (ScheduledTaskTools::cancel_run); crates/ah-rest-server/src/handlers/scheduled_tasks.rs (the cancel-run handler); crates/ah-rest-server/src/practice_resources/schedules.rs (retire with OnRetire::Cancel)
+  :END:
+
+* Observed
+
+  Every path that cancels a run flips only the run's row, with
+  =ScheduledTasksStore::update_run_state(.., RunState::Cancelled, ..)=:
+  =manager.scheduled_task.cancel_run= (=ScheduledTaskTools::cancel_run=),
+  the REST cancel-run handler, and a practice schedule retired with
+  =OnRetire::Cancel=. None of them calls =set_last_run_state=. The
+  schedule's =last_run_state= therefore keeps the =Running= that
+  =record_fire= wrote when the run was dispatched, for a run whose own
+  row says =Cancelled=. Since the fix of
+  2026-11-13-a-scheduled-run-ended-by-a-cancel-still-records-its-tasks-failed-as-the-schedules-last-run-state,
+  =Runner::track_running_runs= leaves that value alone when the cancelled
+  task later reports an outcome, so nothing corrects it.
+
+* Expected
+
+  =last_run_state= is the "State of the most recent run"
+  (specs/Scheduled-Tasks.md); after a cancel of the most recent run it
+  reads =Cancelled=.
+
+* Notes
+
+  - This sits next to the =Replace= trigger work in
+    =ah-scheduled-tasks-tools= (iss-16): a =Replace= that ends an in-flight
+    run (=mark_run_replaced=) should be checked for the same gap, and the
+    two fixes kept consistent.
+  - =set_last_run_state= writes only while the task's =last_fire_at= is
+    the run's =fire_at=, so cancelling an older run does not overwrite a
+    newer fire's state; the cancel paths can call it unconditionally.
+  - The regression test of the 2026-11-13 fix
+    (=a_run_cancelled_before_its_task_fails_keeps_the_last_run_state= in
+    crates/ah-scheduled-tasks-runtime/tests/scheduler_defects_integration.rs)
+    asserts =last_run_state= is unchanged after the cancel, because the
+    cancel it simulates (=update_run_state=) writes nothing to the task.
+    It stays as is; the fix for this issue adds its own tests at each
+    cancel path.
+
+* Fix
+
+  Have each cancel path record =Cancelled= with
+  =set_last_run_state(org, task, run.fire_at, Cancelled)= after flipping
+  the run (ideally through one store helper that does both in one
+  transaction), with a test per path that reads the task's
+  =last_run_state= after the cancel.
