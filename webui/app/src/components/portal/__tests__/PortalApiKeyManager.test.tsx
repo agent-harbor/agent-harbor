@@ -169,7 +169,7 @@ function rowOf(prefix: string): HTMLElement {
 }
 
 describe('PortalApiKeyManager create (PORT-14)', () => {
-  it.fails('a_create_with_no_answer_reloads_the_list_and_warns', async () => {
+  it('a_create_with_no_answer_reloads_the_list_and_warns', async () => {
     const server = stubPortalServer([EXISTING_KEY], 'no-answer');
     mountManager();
     await screen.findByText('ah_prod_');
@@ -229,7 +229,7 @@ describe('PortalApiKeyManager create (PORT-14)', () => {
 });
 
 describe('PortalApiKeyManager status (PORT-11)', () => {
-  it.fails('an_expired_key_is_dimmed_like_a_revoked_one_and_has_no_revoke', async () => {
+  it('an_expired_key_is_dimmed_like_a_revoked_one_and_has_no_revoke', async () => {
     stubPortalServer(
       [
         { ...EXISTING_KEY, expires_at: '2999-01-01T00:00:00Z' },

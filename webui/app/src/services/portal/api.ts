@@ -52,6 +52,24 @@ export class PortalApiError extends Error {
 }
 
 /**
+ * A request that got no answer from the server.
+ *
+ * `fetch` rejects only when no response arrived: the connection failed or
+ * was lost (a `TypeError`), or the request was aborted or timed out (an
+ * `AbortError` or `TimeoutError` `DOMException`); see
+ * https://fetch.spec.whatwg.org/#fetch-method. Such a request may still have
+ * reached the server and taken effect, so a caller must not treat it as
+ * refused: a create whose answer was lost may have created its key
+ * (specs/Design-System/WebUI/portal-and-admin.md PORT-14).
+ */
+export class PortalNoAnswerError extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : 'The server did not answer.', { cause });
+    this.name = 'PortalNoAnswerError';
+  }
+}
+
+/**
  * Portal API client configuration.
  */
 export interface PortalApiClientConfig {
@@ -123,7 +141,14 @@ export function createPortalApiClient(config: PortalApiClientConfig = {}) {
       fetchOptions.body = JSON.stringify(options.body);
     }
 
-    const response = await fetch(url.toString(), fetchOptions);
+    // A rejected fetch means no response arrived; tell it apart from an
+    // answer the server gave (PortalApiError) — see PortalNoAnswerError.
+    let response: Response;
+    try {
+      response = await fetch(url.toString(), fetchOptions);
+    } catch (err) {
+      throw new PortalNoAnswerError(err);
+    }
 
     // Handle no-content responses (e.g., DELETE)
     if (response.status === 204) {

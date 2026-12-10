@@ -18,9 +18,27 @@ import type {
   PortalApiKeyListResponse,
   PortalCreateApiKeyResponse,
 } from '~/services/portal/types';
-import { PortalApiError } from '~/services/portal/api';
+import { PortalApiError, PortalNoAnswerError } from '~/services/portal/api';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 import { usePortalApi } from '~/services/portal/context';
+
+/**
+ * The error banner after a create whose answer was lost: the server may have
+ * created the key, and its plaintext can never be shown again
+ * (specs/Design-System/WebUI/portal-and-admin.md PORT-14).
+ */
+const KEY_MAY_HAVE_BEEN_CREATED =
+  'The key may have been created. Check the list and revoke any key you did not get.';
+
+/** A key's state in the Status column (PORT-11). */
+type KeyStatus = 'active' | 'expired' | 'revoked';
+
+/** The status chip of each {@link KeyStatus}. */
+const KEY_STATUS_CHIP: Record<KeyStatus, { label: string; tone: string }> = {
+  active: { label: 'Active', tone: 'chip-success' },
+  expired: { label: 'Expired', tone: 'chip-warning' },
+  revoked: { label: 'Revoked', tone: 'chip-error' },
+};
 
 export interface PortalApiKeyManagerProps {
   /** Initial API keys data (for SSR) */
@@ -93,7 +111,24 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
         request.expires_at = exp;
       }
 
-      const response = await api.createApiKey(request);
+      let response: PortalCreateApiKeyResponse;
+      try {
+        response = await api.createApiKey(request);
+      } catch (err) {
+        if (!(err instanceof PortalNoAnswerError)) throw err;
+        // No answer: the key may exist, but its plaintext is lost. Close the
+        // modal, reload the table so such a key shows, and warn (PORT-14).
+        console.error('Create API key got no answer:', err);
+        closeCreateForm();
+        await fetchKeys();
+        // Set after the reload, which clears the banner; a reload that
+        // failed keeps its own message after the warning.
+        const loadError = error();
+        setError(
+          loadError ? `${KEY_MAY_HAVE_BEEN_CREATED} ${loadError}` : KEY_MAY_HAVE_BEEN_CREATED,
+        );
+        return;
+      }
 
       // Show the new key (only shown once!)
       setNewKey(response);
@@ -102,10 +137,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
       // Refresh the keys list
       void fetchKeys();
 
-      // Reset form
-      setDescription('');
-      setExpiresAt('');
-      setShowCreateForm(false);
+      closeCreateForm();
     } catch (err) {
       console.error('Failed to create API key:', err);
       if (err instanceof PortalApiError) {
@@ -116,6 +148,13 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
     } finally {
       setCreating(false);
     }
+  }
+
+  /** Close the create modal and clear its fields. */
+  function closeCreateForm() {
+    setDescription('');
+    setExpiresAt('');
+    setShowCreateForm(false);
   }
 
   /**
@@ -199,6 +238,15 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
   function isExpired(expiresAt?: string): boolean {
     if (!expiresAt) return false;
     return new Date(expiresAt) < new Date();
+  }
+
+  /**
+   * The key's status. An expired key no longer authenticates, so, like a
+   * revoked one, it is dimmed and offers no Revoke (PORT-11, PORT-12).
+   */
+  function keyStatus(key: PortalApiKey): KeyStatus {
+    if (!key.is_active) return 'revoked';
+    return isExpired(key.expires_at) ? 'expired' : 'active';
   }
 
   return (
@@ -472,7 +520,10 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
             <tbody class="divide-y divide-bdr-subtle bg-surface-overlay">
               <For each={keys()}>
                 {key => (
-                  <tr class={!key.is_active ? 'bg-surface-hover/50' : ''}>
+                  <tr
+                    data-key-status={keyStatus(key)}
+                    class={keyStatus(key) === 'active' ? '' : 'bg-surface-hover/50'}
+                  >
                     <td class="whitespace-nowrap px-6 py-4">
                       <code class="rounded bg-surface-hover px-2 py-1 font-mono text-sm">
                         {key.key_prefix}
@@ -482,17 +533,9 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
                       {key.description || '-'}
                     </td>
                     <td class="whitespace-nowrap px-6 py-4">
-                      <Show
-                        when={key.is_active}
-                        fallback={<span class="chip chip-error">Revoked</span>}
-                      >
-                        <Show
-                          when={!isExpired(key.expires_at)}
-                          fallback={<span class="chip chip-warning">Expired</span>}
-                        >
-                          <span class="chip chip-success">Active</span>
-                        </Show>
-                      </Show>
+                      <span class={`chip ${KEY_STATUS_CHIP[keyStatus(key)].tone}`}>
+                        {KEY_STATUS_CHIP[keyStatus(key)].label}
+                      </span>
                     </td>
                     <td class="whitespace-nowrap px-6 py-4 text-sm text-muted">
                       {formatDate(key.created_at)}
@@ -501,7 +544,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
                       {key.last_used_at ? formatDate(key.last_used_at) : 'Never'}
                     </td>
                     <td class="whitespace-nowrap px-6 py-4 text-right text-sm font-medium">
-                      <Show when={key.is_active}>
+                      <Show when={keyStatus(key) === 'active'}>
                         <button
                           onClick={() => setKeyToRevoke(key.id)}
                           type="button"
