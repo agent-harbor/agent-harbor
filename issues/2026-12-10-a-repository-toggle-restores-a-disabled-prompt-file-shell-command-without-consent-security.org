@@ -2,9 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: provisional
+  :status: resolved (2026-12-10) by this branch, landing held for the operator; see Resolution and Open
   :recorded: 2026-12-10
-  :observed_in: agent-harbor @ 3ea0520f
+  :observed_in: agent-harbor @ 3ea0520f; confirmed at agents 1fc91cf349 (see Confirmation)
   :area: crates/ah-config-types/src/agent_config/resolve.rs (=command_critical=, =apply_named=), crates/ah-agents/src/agent_config/commands.rs (=collect=, =decide_inner=)
   :spec: specs/Shared-Agent-Configuration/README.md § Security
   :kind: divergence
@@ -81,7 +81,18 @@
 
 * Confirmation
 
-  Not yet confirmed. A unit test beside
+  Confirmed 2026-12-10 at agents 1fc91cf349 by
+  =a_repository_toggle_re_enabling_a_prompt_file_command_needs_consent=
+  (=crates/ah-config-types/src/agent_config/resolve.rs=), run before the fix: a user layer
+  defines =commands.sync= with =prompt-file = "sync.md"= and =enabled = false=, a =repo= layer
+  (=ConfigScopeTier::Untrusted=) sets only =enabled = true=, and the resolution with a lookup
+  that consents to nothing holds =sync=, =defined_by= the user layer and =toggled_by= the
+  repository layer, with no consent question. =commands::collect= hands the launch that item
+  with the user layer as its source, so =decide_inner= asks nothing; that last step is code
+  reading (the launch path was not run here). The planner-level test proposed below was not
+  written: after the fix the resolution no longer holds the command, so the launch never sees it.
+
+  The audit's proposed test, as recorded: a unit test beside
   =a_repository_prompt_file_with_shell_needs_consent_for_its_text= in
   =crates/ah-agents/src/agent_config/commands.rs=: a user layer (with an origin file) defining
   =commands.deploy= with a =prompt-file= whose template holds =!{echo hi}= and
@@ -90,3 +101,78 @@
   =withheld= and nothing is placed; today it is =delivered=. Negative controls: the same
   restoring toggle from a user-tier layer delivers the command, and an inline-=prompt= =!{…}=
   command restored by the repository layer is withheld today.
+
+* Resolution
+
+  Fixed in the resolver, on the commands path only: =apply_command= and
+  =prompt_file_restore_critical= in =crates/ah-config-types/src/agent_config/resolve.rs=
+  (=apply_named=, =Resolver::toggle_admitted=, =Resolver::gate= and the hook path are unchanged).
+  A toggle =enabled = true= from a repository or workspace layer that restores a command a lower
+  layer disabled, and whose definition takes its template from a =prompt-file=, is gated as the
+  restore of an inline =!{…}= template is: the consent key is =agent-config.commands.<name>.prompt=,
+  the class =AgentConfigCommandShellTemplate=, the scope the toggling layer's. Until the user
+  consents the command stays removed (=removed= still names the trusted layer's removal), the
+  value is listed as withheld, and under a third-party grant the restore is refused whatever the
+  consent. Consented, the trusted definition is restored whole, =toggled_by= the repository layer.
+
+  The resolver does not read files, so it cannot tell whether the file runs a shell command; it
+  gates the restore whatever the file holds (fail-closed). The consent text is therefore the
+  definition the toggle restores, as canonical JSON without =enabled= (the =prompt-file= reference
+  among its fields), not the file's template that Expected proposes; a changed definition, such
+  as another =prompt-file=, is a new question.
+
+  Tests, in =resolve.rs=: =a_repository_toggle_re_enabling_a_prompt_file_command_needs_consent=
+  (the defect, both ways a trusted layer turns the command off, consent, the grant, a changed
+  definition) and its control =a_repository_layers_own_commands_keep_their_consent_rule= (a
+  repository's own =prompt-file= command is kept for the launch to classify and asks nothing, its
+  own inline =!{git status}= is withheld for its template, a restored inline template without
+  =!{…}=, a =false= toggle and a toggle over a command in effect apply at once, and the invoking
+  user's toggle restores a =prompt-file= command without consent).
+
+* Why not the suggested direction
+
+  Classifying at launch (=decide_inner= against =toggled_by=) would bind consent to the file's
+  text, as Expected says, and ask only when the file runs a shell command. But
+  =ResolvedItem::toggled_by= is also set by a toggle =enabled = true= over a definition that was
+  never disabled (the last toggle wins in =finish_slot=), so the launch cannot tell a restore from
+  a no-op toggle without a new field in the resolver's shared =Slot= and =ResolvedItem=, which the
+  hook-removal fix
+  (=issues/2026-12-10-a-repository-layer-can-switch-off-a-trusted-layers-hook-with-enabled-false-without-consent.org=)
+  edits too. It would also leave the resolution and =ah config --explain-security= showing the
+  command in effect while the launch withholds it.
+
+* Open
+
+  - A restore of a =prompt-file= command whose file has no =!{…}= now needs consent too, because
+    the resolver cannot tell; README § Security names only hooks, MCP servers and =!{…}= commands.
+    So does the restore of an =ah-lib://= or =ah-db://= reference, which the launch does not
+    resolve yet (=read_file_reference=). The owner decides whether that cost stands, or whether
+    the launch-time classification above (with the extra resolver field) replaces it.
+  - The consent text is the restored definition, so the terminal question (=ah-cli=
+    =prompt_for_consent=) shows the =prompt-file= reference, not the =!{…}= the file runs nor the
+    directory it resolves against (the defining layer's), and a later edit of that file is not a
+    new question, where README § Security asks again "whenever their text changes".
+  - The consent store keys a grant on the key, the text's hash and the scope tag
+    (=ah-local-db= =hook_consent=), not on the repository, so one consent admits the same restore
+    from every repository; hook, MCP server and inline-template restores share this.
+  - A command a repository layer defines (disabled) and another repository or workspace layer
+    restores is asked about twice: the restore at resolution, the file's text at launch. An
+    inline template is asked about twice the same way, once per scope.
+  - README § Security has no table row for this consent value (key
+    =agent-config.commands.<name>.prompt=, text the restored definition); the spec is not amended
+    by this change.
+  - Merge note: =apply_command= is a second direct caller of =Resolver::toggle_admitted=, which the
+    hook-removal fix may change; whatever it changes there has to hold for this call too.
+  - Inherited, not changed (the function is shared with the hook path): =toggle_admitted= gates
+    only untrusted layers, so under a third-party grant a toggle from the invoking user's own
+    scopes restores any disabled item without the grant's floor (=ConfiguredScopesOnly=), which
+    =Resolver::state_of= applies to their definitions.
+  - Seen in passing, by code reading only, not tested: =AgentConfigInputs= carries no session
+    policy, so =decide_inner= consents a repository layer's own =prompt-file= =!{…}= template from
+    the consent store alone, without the third-party grant's floor the resolver applies to an
+    inline one.
+  - Seen in passing, by code reading only, not tested, and not touched by this change: an
+    enrolled root workspace file is =Configured= when its bytes are the enrolled commit's
+    (=config-core= =WorkspaceFileLayer::trust_tier=), but its origin is the working-tree path, so
+    =read_file_reference= reads its relative =prompt-file= from the working tree, uncommitted edits
+    included, and =decide_inner= never classifies it, because the defining layer is trusted.

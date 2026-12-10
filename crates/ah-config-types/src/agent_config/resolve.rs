@@ -765,7 +765,7 @@ impl<'a> Resolver<'a> {
     fn apply(&mut self, layer: &LayerRef, mut section: AgentConfigSection) {
         let section_promoted = Promoted::take(&mut section);
         for (name, entry) in section.commands {
-            apply_named(self, Kind::Commands, name, entry, layer, command_critical);
+            apply_command(self, name, entry, layer);
         }
         for (name, entry) in section.rules {
             apply_named(self, Kind::Rules, name, entry, layer, never_critical);
@@ -2152,6 +2152,41 @@ fn apply_named<'a, T: NamedEntry>(
     slot.toggle = None;
 }
 
+/// Read one layer's definition or toggle of a command: [`apply_named`] with
+/// [`command_critical`], after the one check commands need beyond it.
+///
+/// A `prompt-file` template is classified only when the launch reads the
+/// file, and only against the layer that *defined* the command
+/// (`ah_agents::agent_config::commands`), so the layer of a toggle
+/// `enabled = true` that restores such a command a lower layer disabled is
+/// never asked about there. The resolver does not read files and cannot tell
+/// whether the template runs a shell command (`!{…}`), so it gates that
+/// restore from a repository or workspace layer whatever the file holds
+/// ([`prompt_file_restore_critical`]), fail-closed, as the restore of an
+/// inline `!{…}` template is gated: until consented, the command stays
+/// removed (README § Security). An inline template's restore is left to
+/// [`apply_named`], so no restore is asked about twice.
+fn apply_command(resolver: &mut Resolver<'_>, name: String, entry: CommandEntry, layer: &LayerRef) {
+    if entry.is_toggle() && entry.is_enabled() {
+        let critical = resolver
+            .commands
+            .get(&name)
+            .and_then(Slot::disabled_definition)
+            .and_then(|definition| prompt_file_restore_critical(&name, definition));
+        if !resolver.toggle_admitted(critical, layer) {
+            return;
+        }
+    }
+    apply_named(
+        resolver,
+        Kind::Commands,
+        name,
+        entry,
+        layer,
+        command_critical,
+    );
+}
+
 fn finish_named<T: NamedEntry>(
     out: &mut AgentConfigResolution,
     kind: Kind,
@@ -2235,7 +2270,9 @@ fn hook_critical(id: &str, entry: &HookEntry) -> Critical {
 
 /// A command is security-critical when its inline template runs a shell
 /// command (`!{…}`). A `prompt-file` template is classified when the file is
-/// read at launch (SAC-M2), with the same consent key.
+/// read at launch (SAC-M2), with the same consent key, against the layer that
+/// defined the command; a toggle restoring one is gated by the resolver
+/// instead ([`apply_command`], [`prompt_file_restore_critical`]).
 fn command_critical(name: &str, entry: &CommandEntry) -> Option<Critical> {
     let prompt = entry.prompt.as_ref()?;
     let arguments = entry.arguments.clone().unwrap_or_default();
@@ -2247,6 +2284,25 @@ fn command_critical(name: &str, entry: &CommandEntry) -> Option<Critical> {
             prompt.clone(),
         )
     })
+}
+
+/// What a toggle `enabled = true` restoring the command definition `entry`
+/// turns on when its template is a `prompt-file` ([`apply_command`]): a
+/// template that may run a shell command, so the class and key of
+/// [`command_critical`]'s. The resolver never reads the file, so the consent
+/// text is the definition the toggle restores, as canonical JSON without its
+/// `enabled` (its `prompt-file` reference among its fields): a changed
+/// definition is a new question. `None` for an inline template, which
+/// [`command_critical`] classifies.
+fn prompt_file_restore_critical(name: &str, entry: &CommandEntry) -> Option<Critical> {
+    if entry.prompt.is_some() || entry.prompt_file.is_none() {
+        return None;
+    }
+    Some((
+        SecurityCriticalKey::AgentConfigCommandShellTemplate,
+        format!("{AGENT_CONFIG_SECTION}.commands.{name}.prompt"),
+        canonical(&entry.without_enabled()),
+    ))
 }
 
 /// An MCP server is security-critical when it names a command to run or a URL
@@ -2755,6 +2811,210 @@ mod tests {
             "{:#?}",
             config.security
         );
+    }
+
+    /// Regression (security; `issues/2026-12-10-a-repository-toggle-restores-
+    /// a-disabled-prompt-file-shell-command-without-consent-security.org`): a
+    /// command whose template is a `prompt-file` is classified only when the
+    /// launch reads the file, and only against the layer that *defined* it.
+    /// A repository toggle `enabled = true` that restored such a command a
+    /// trusted layer disabled was applied at once, so the launch saw a
+    /// trusted definition and delivered its `!{…}` without asking. The
+    /// resolver does not read files, so it gates that restore whatever the
+    /// file holds: the command stays removed, a consent question for its
+    /// template names it, and that consent restores the trusted definition.
+    #[test]
+    fn a_repository_toggle_re_enabling_a_prompt_file_command_needs_consent() {
+        // `sync.md`, beside the trusted layer's file, holds
+        // `Push: !{git push --force-with-lease}`; the resolver never reads it.
+        let definition = "[agent-config.commands.sync]\ndescription = \"Push the branch\"\n\
+                          prompt-file = \"sync.md\"\n";
+        let restore = repo("[agent-config.commands.sync]\nenabled = true\n");
+        // The question is the template's key and the definition the toggle
+        // restores, without its `enabled`: the same whichever way the trusted
+        // layer turned the command off.
+        let query = ConsentQuery {
+            key: "agent-config.commands.sync.prompt".to_string(),
+            text: canonical(&CommandEntry {
+                description: Some("Push the branch".to_string()),
+                prompt_file: Some("sync.md".to_string()),
+                ..CommandEntry::default()
+            }),
+            scope: "repo".to_string(),
+        };
+        assert!(
+            query.text.contains("\"prompt-file\":\"sync.md\""),
+            "the question names the file: {}",
+            query.text
+        );
+        // A trusted layer turns it off with its own `enabled = false`, or
+        // with a toggle over a lower trusted layer's definition.
+        for (disabled, defined_by) in [
+            (
+                vec![user(&format!("{definition}enabled = false\n"))],
+                "user",
+            ),
+            (
+                vec![
+                    layer("system", ConfigScopeTier::Configured, definition),
+                    user("[agent-config.commands.sync]\nenabled = false\n"),
+                ],
+                "system",
+            ),
+        ] {
+            let layers: Vec<_> = disabled.into_iter().chain([restore.clone()]).collect();
+
+            let config = resolve(&layers);
+            assert!(
+                config.commands.is_empty(),
+                "a restore nobody consented to stays removed: {:#?}",
+                config.commands
+            );
+            let removed: Vec<_> = config
+                .removed
+                .iter()
+                .map(|removed| (removed.key.as_str(), removed.removed_by.scope.tag.as_str()))
+                .collect();
+            assert_eq!(
+                removed,
+                [("agent-config.commands.sync", "user")],
+                "the user's removal stands"
+            );
+            let pending: Vec<_> = config.pending_consent().cloned().collect();
+            assert_eq!(
+                pending,
+                std::slice::from_ref(&query),
+                "{:#?}",
+                config.security
+            );
+            assert_eq!(config.consent_candidates, std::slice::from_ref(&query));
+            let withheld: Vec<_> = config
+                .withheld()
+                .map(|value| (value.key, value.layer.scope.tag.as_str()))
+                .collect();
+            assert_eq!(
+                withheld,
+                [(SecurityCriticalKey::AgentConfigCommandShellTemplate, "repo")]
+            );
+
+            // Consented, the toggle restores the trusted definition, whole.
+            let consent = HashSet::from([query.clone()]);
+            let config = resolve_agent_config(&layers, SessionPolicy::UNRESTRICTED, &consent);
+            let sync = &config.commands["sync"];
+            assert_eq!(sync.defined_by.scope.tag, defined_by);
+            assert_eq!(
+                sync.toggled_by.as_ref().map(|layer| layer.scope.tag.as_str()),
+                Some("repo")
+            );
+            assert_eq!(sync.entry.prompt_file.as_deref(), Some("sync.md"));
+            assert_eq!(config.pending_consent().count(), 0);
+
+            // Under a third-party grant the restore is refused, and consent
+            // cannot admit it.
+            let config = resolve_agent_config(&layers, SessionPolicy::THIRD_PARTY, &consent);
+            assert!(config.commands.is_empty(), "{:#?}", config.commands);
+            let states: Vec<_> = config.withheld().map(|value| value.state.clone()).collect();
+            assert!(
+                matches!(states[..], [SecurityState::RefusedByGrant { .. }]),
+                "{states:?}"
+            );
+        }
+
+        // Consent binds the definition: pointed at another file, the same
+        // repository toggle is a new question.
+        let layers = [
+            user(
+                "[agent-config.commands.sync]\ndescription = \"Push the branch\"\n\
+                 prompt-file = \"force-sync.md\"\nenabled = false\n",
+            ),
+            restore,
+        ];
+        let config = resolve_agent_config(
+            &layers,
+            SessionPolicy::UNRESTRICTED,
+            &HashSet::from([query]),
+        );
+        assert!(config.commands.is_empty(), "{:#?}", config.commands);
+        let pending: Vec<_> = config.pending_consent().map(|query| query.key.as_str()).collect();
+        assert_eq!(pending, ["agent-config.commands.sync.prompt"]);
+    }
+
+    /// The control of the test above: what gating a `prompt-file` restore
+    /// leaves as it was. A repository layer's own `prompt-file` command is
+    /// classified when the launch reads its file, so the resolution keeps it
+    /// and asks nothing; its own inline `!{…}` command is withheld for its
+    /// template; a repository toggle restoring an inline template without
+    /// `!{…}`, a `false` toggle (narrowing) and a toggle over a command already
+    /// in effect apply at once and ask nothing; and a trusted layer's toggle
+    /// restores a `prompt-file` command without consent.
+    #[test]
+    fn a_repository_layers_own_commands_keep_their_consent_rule() {
+        let layers = [
+            user(
+                "[agent-config.commands.sync]\ndescription = \"d\"\nprompt-file = \"sync.md\"\n\
+                 [agent-config.commands.lint]\ndescription = \"d\"\nprompt-file = \"lint.md\"\n\
+                 [agent-config.commands.hello]\ndescription = \"d\"\n\
+                 prompt = \"Hello $ARGUMENTS\"\nenabled = false\n",
+            ),
+            repo(
+                "[agent-config.commands.deploy]\ndescription = \"d\"\nprompt-file = \"deploy.md\"\n\
+                 [agent-config.commands.status]\ndescription = \"d\"\nprompt = \"!{git status}\"\n\
+                 [agent-config.commands.sync]\nenabled = true\n\
+                 [agent-config.commands.lint]\nenabled = false\n\
+                 [agent-config.commands.hello]\nenabled = true\n",
+            ),
+        ];
+        let config = resolve(&layers);
+        let names: Vec<_> = config.commands.keys().map(String::as_str).collect();
+        assert_eq!(names, ["deploy", "hello", "sync"]);
+        assert_eq!(config.commands["deploy"].defined_by.scope.tag, "repo");
+        assert_eq!(
+            config.commands["hello"]
+                .toggled_by
+                .as_ref()
+                .map(|layer| layer.scope.tag.as_str()),
+            Some("repo")
+        );
+        assert_eq!(config.commands["sync"].defined_by.scope.tag, "user");
+        let pending: Vec<_> = config.pending_consent().cloned().collect();
+        assert_eq!(
+            pending,
+            [ConsentQuery {
+                key: "agent-config.commands.status.prompt".to_string(),
+                text: "!{git status}".to_string(),
+                scope: "repo".to_string(),
+            }],
+            "only the repository's own inline `!{{…}}` template asks: {:#?}",
+            config.security
+        );
+        let removed: Vec<_> = config
+            .removed
+            .iter()
+            .map(|removed| (removed.key.as_str(), removed.removed_by.scope.tag.as_str()))
+            .collect();
+        assert_eq!(removed, [("agent-config.commands.lint", "repo")]);
+
+        // The invoking user's own toggle needs no consent.
+        let layers = [
+            user(
+                "[agent-config.commands.sync]\ndescription = \"d\"\nprompt-file = \"sync.md\"\n\
+                 enabled = false\n",
+            ),
+            layer(
+                "command-line",
+                ConfigScopeTier::InvokingUser,
+                "[agent-config.commands.sync]\nenabled = true\n",
+            ),
+        ];
+        let config = resolve(&layers);
+        assert_eq!(
+            config.commands["sync"]
+                .toggled_by
+                .as_ref()
+                .map(|layer| layer.scope.tag.as_str()),
+            Some("command-line")
+        );
+        assert!(config.security.is_empty(), "{:#?}", config.security);
     }
 
     #[test]

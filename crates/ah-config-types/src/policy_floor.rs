@@ -1945,7 +1945,10 @@ security_critical_keys! {
     /// `agent-config.commands.<name>.prompt`: security-critical when the
     /// template runs a shell command (`!{…}`). The key is classified whole,
     /// so a repository layer cannot pin any command template; the consent
-    /// gate asks only about templates that use `!{…}`.
+    /// gate asks about templates that use `!{…}`, and about a repository or
+    /// workspace toggle restoring a disabled command whose template is a
+    /// `prompt-file`, which the resolver does not read
+    /// (`crate::agent_config::resolve`).
     AgentConfigCommandShellTemplate => "agent-config.commands.*.prompt",
         Monotonicity::Unordered,
         // absent floor: no ordering over templates.
