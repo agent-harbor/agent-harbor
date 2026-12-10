@@ -1163,7 +1163,10 @@ enroll`, `join_vault`, `vault_fingerprint` and `device_name`; every
   `[enrollment]` key and `network.quic-handshake-timeout`;
   `cloud.public-address` and `cloud.aws`; every `[fleet-balance]` key; every
   `[credentials.account-limits]` key; the `[inbox]` ordering keys (not
-  `default-priority`); the `[supervision]` runner keys (not `launch`). The
+  `default-priority`); the `[supervision]` runner keys (not `launch`); every
+  `[sudo]` key, which the launchers read for each launch but only from host
+  files and their own process input
+  ([`[sudo]` Section](#sudo-section); approval: pending). The
   complete table is
   [configuration-keys-inventory.md § Key scopes](configuration-keys-inventory.md#key-scopes).
   `llm-proxy.allow-plain-http` is `task`: every launch through a remote
@@ -5858,6 +5861,19 @@ so a profile's revision is the same on every host while the resolved
 Per-session sudo broker (`SudoConfig`, `crates/ah-config-types/src/sudo.rs`).
 Available at the top level (`[sudo]`) and embedded under `[sandbox.sudo]`. Setting
 `allow-dynamic` or `allowed-commands` arms the broker.
+
+The top-level section is `host` scope with process input admitted
+([Key scopes](#key-scopes-daemon-wide-and-task-scoped-keys)). Its reader,
+`ah agent start` (the daemon's launches included), loads it from the system,
+managed and user files and its own `--config` file, never from a workspace
+file at any revision, a database layer or a repository's files, and applies
+its sudo flags and the `AH_SUDO_<KEY>` variables of its environment over it.
+An armed broker runs an agent's commands with elevated privileges (root by
+default), and a repository may not relax a security control
+([Security-critical keys and the monotonic policy floor](#security-critical-keys-and-the-monotonic-policy-floor)).
+The embedded `[sandbox.sudo]` table is still `task` scope (open).
+(approval: pending: `[sudo]` as a `host` key admitting process input;
+[Sudo-Broker.md § Configuration](Sandboxing/Sudo-Broker.md#configuration).)
 
 | Key                     | Type    | Purpose                                                              | Default |
 | ----------------------- | ------- | -------------------------------------------------------------------- | ------- |

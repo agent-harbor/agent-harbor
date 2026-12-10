@@ -123,9 +123,13 @@ Configuration keys (under the `[sudo]` section):
   - **Env**: `AH_SUDO_KEEPALIVE_SECS`
   - **Sources**: Sudo-Broker.md ("Configuration")
 
-Precedence: CLI flags > env vars > config file (system/user/repo/...). Either
-`allow-dynamic` or a non-empty `allowed-commands` arms the broker; supplying
-neither leaves `sudo` unavailable (the default, unchanged behavior).
+Precedence: CLI flags > env vars > `--config` file > user/managed/system
+config. The section is `host` scope with process input admitted
+([Key scopes](#key-scopes)): a repository's files, the workspace file and the
+database layers cannot set it (approval: pending; Sudo-Broker.md
+"Configuration"). Either `allow-dynamic` or a non-empty `allowed-commands`
+arms the broker; supplying neither leaves `sudo` unavailable (the default,
+unchanged behavior).
 
 **Subsystem Config Type**: `SudoConfig`
 
@@ -1048,6 +1052,7 @@ and every security-critical key matches a row (tested by `config-core`'s
 | `servers.*.enroll`                                  | `host`            | not admitted                                    | —           | —          |
 | `servers.*.join_vault`                              | `host`            | not admitted                                    | —           | —          |
 | `servers.*.vault_fingerprint`                       | `host`            | not admitted                                    | —           | —          |
+| `sudo`                                              | `host`            | admitted: `--config`, flags, `AH_SUDO_<KEY>`    | —           | —          |
 | `supervision`                                       | `host`            | not admitted                                    | —           | —          |
 | `user-config-location`                              | `host`            | admitted: AH_USER_CONFIG_LOCATION               | —           | —          |
 | `vcs-activity-metrics`                              | `host`            | not admitted                                    | —           | —          |
@@ -1112,7 +1117,6 @@ and every security-critical key matches a row (tested by `config-core`'s
 | `spend`                                             | `task`            | —                                               | —           | —          |
 | `starting-points`                                   | `task`            | —                                               | —           | —          |
 | `step-up`                                           | `task`            | —                                               | —           | —          |
-| `sudo`                                              | `task`            | —                                               | —           | —          |
 | `supervision.launch`                                | `task`            | —                                               | —           | —          |
 | `task`                                              | `task`            | —                                               | —           | —          |
 | `telemetry`                                         | `task`            | —                                               | —           | —          |
