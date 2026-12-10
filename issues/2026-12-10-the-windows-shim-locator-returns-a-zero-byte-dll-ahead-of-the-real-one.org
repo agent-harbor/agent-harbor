@@ -2,26 +2,31 @@
 
 * Issue
   :PROPERTIES:
-  :status: open -- low: fails closed (the child dies, it does not run unhooked), but with no diagnostic
+  :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor @ e7c6710207 (=agents=), read, not run
-  :area: =crates/ah-cli/src/sandbox.rs= (=find_shim_library=, =find_shim_library_in_dir=; callers =find_agentharborfs_interpose_shim=, =find_sandbox_interpose_shim=)
-  :spec: codetracer-pm =spec/Architecture/Hooking-Cygwin-Binaries-On-Windows.md= §4.4 (names this function as its reference implementation); =specs/Command-Execution-Tracing.md= "Shim availability" (zero-byte cdylib copies are a known hazard here)
-  :found_by: spec-vs-implementation audit ct-arch (2026-12-10), section S14
+  :observed_in: agent-harbor @ e7c6710207
+  :area: crates/ah-cli/src/sandbox.rs
+  :kind: divergence
+  :severity: low
+  :source: ct-arch spec-vs-implementation audit of codetracer-pm =spec/Architecture/Hooking-Cygwin-Binaries-On-Windows.md=, section S14, 2026-12-10
   :END:
 
 * Observed
 
-  Both Windows injector locators accept a candidate DLL if it is a file,
-  whatever its size.
+  The interpose-shim locator in =crates/ah-cli/src/sandbox.rs= accepts a
+  candidate library if it is a file, whatever its size. It is shared by
+  every platform. This record is about its Windows use, where the result
+  goes to Detours.
 
-  - =find_shim_library= (=sandbox.rs:8004@e7c67102=) returns the
+  - =find_shim_library= (=sandbox.rs:8004@e7c6710207=) returns the
     =$AGENTHARBORFS_INTERPOSE_SHIM_PATH= / =$AH_SANDBOX_INTERPOSE_SHIM_PATH=
     override on =path.is_file()= alone.
-  - It then calls =find_shim_library_in_dir= (=:7973=). That function returns
-    the uplifted =<target>/<profile>/<crate>.dll= on =direct.is_file()=, and
-    only if that is missing does it scan =deps/=. There it takes the first
-    name match on =path.is_file()=:
+  - Otherwise it calls =find_shim_library_in_dir= (=:7973=) on each search
+    directory in turn, ending with every workspace profile root and its
+    =deps/= (=:8050-8056=). =find_shim_library_in_dir= returns the
+    uplifted =<root>/<crate>.dll= on =direct.is_file()=. It scans the
+    directory only if that is missing, and there it takes the first name
+    match on =path.is_file()=:
 
     #+begin_src rust
     let direct = dir.join(format!("{prefix}{suffix}"));
@@ -34,57 +39,135 @@
     }
     #+end_src
 
-  - No length check exists anywhere on this path. The callers
-    (=sandbox.rs:2139=, =:3007=, =:3498=, =:3554=) hand the result to the Detours
-    launch, which passes it unchecked to =DetourCreateProcessWithDllsW=
-    (=crates/ah-sandbox-windows/src/lib.rs:879-930@e7c67102=).
+  - No length check exists anywhere on this path. A search of
+    =sandbox.rs= at =e7c6710207= for =len()= and =metadata= in
+    =find_shim_library= and =find_shim_library_in_dir= finds none.
+  - On Windows, two call sites push the result into the Detours DLL list:
+    =find_agentharborfs_interpose_shim()= at =sandbox.rs:3498= and
+    =find_sandbox_interpose_shim()= (=#[cfg(target_os = "windows")]=, the
+    network-policy shim) at =:3554=. =run_in_job_object_with_dlls= passes
+    each path unchecked to =DetourCreateProcessWithDllsW=
+    (=crates/ah-sandbox-windows/src/lib.rs:879-930@e7c6710207=).
 
   So a stale zero-byte =agentharborfs_interpose_shim.dll= or
-  =ah_sandbox_interpose_shim.dll= at the uplift location is chosen ahead of
-  the real DLL in =deps/= and injected.
+  =ah_sandbox_interpose_shim.dll= at an uplift location is chosen ahead of
+  the real DLL in =deps/= and injected. Per the codetracer-pm document
+  cited under =* Expected=, the child then dies at section creation with
+  =0xC0000020= and no diagnostic. That is a failure that stops the child,
+  not one that lets it run without the shim.
 
 * Expected
 
-  codetracer-pm =spec/Architecture/Hooking-Cygwin-Binaries-On-Windows.md= §4.4
+  codetracer-pm =spec/Architecture/Hooking-Cygwin-Binaries-On-Windows.md=
+  § 4.4 "Reject zero-byte injector DLLs at find-time"
   (=:441-450@2407a415=): "The injector-locator function must reject
-  zero-byte candidates before returning them" (=m.is_file() && m.len() > 0=).
-  §4.4 names this agent-harbor function as the reference implementation
-  (=:456-457=). Per §4.4, injecting a zero-byte DLL kills the child at
-  section creation (=0xC0000020=) with no diagnostic.
+  zero-byte candidates before returning them", with =is_usable= checking
+  =m.is_file() && m.len() > 0=, and "The stale zero-byte file can stay on
+  disk — the guard just picks the next candidate (typically the real DLL
+  in =target/<profile>/deps/=)". § 4.4 names an agent-harbor function as
+  its reference implementation (=:456-457=). The name it gives,
+  =find_agentfs_interpose_shim=, is the predecessor of
+  =find_agentharborfs_interpose_shim=, which delegates to
+  =find_shim_library=.
 
-  agent-harbor's own =specs/Command-Execution-Tracing.md= ("Key Challenges"
-  item 2 and "Deterministic Artifact Placement") records that parallel test
-  runs produced zero-byte cdylib copies at exactly this kind of uplift path.
-  That record is for the Linux command-trace shim, so the hazard is known
-  in this repository.
+  agent-harbor's own =specs/Command-Execution-Tracing.md= § "Key
+  Challenges" item 2 and § "3. Deterministic Artifact Placement" record
+  that parallel test runs produced zero-byte cdylib copies at an uplift
+  path. That record is about the Linux command-trace shim, which is now
+  located in =deps/= to avoid it. The hazard is therefore known in this
+  repository.
 
 * Evidence
 
-  Inferred from reading code; nothing was built or run.
+  The Windows claims were inferred from reading code. Nothing was built or
+  run on Windows. Commits read: agent-harbor =e7c6710207= (=agents=) and
+  codetracer-pm =2407a415=.
 
   #+begin_src sh
-  git show e7c6710207:crates/ah-cli/src/sandbox.rs | sed -n '7973,8015p'
-  git grep -n 'find_shim_library\|DetourCreateProcessWithDllsW' e7c6710207 -- crates/ah-cli/src/sandbox.rs
+  git show e7c6710207:crates/ah-cli/src/sandbox.rs | sed -n '7973,8060p'
+  git grep -n 'find_shim_library\|find_agentharborfs_interpose_shim\|find_sandbox_interpose_shim' \
+    e7c6710207 -- crates/
+  git show e7c6710207:crates/ah-sandbox-windows/src/lib.rs | sed -n '879,930p'
   #+end_src
 
-  Test idea (unit, any OS, because the locator is plain filesystem logic):
-  create =<tmp>/debug/agentharborfs_interpose_shim.dll= with zero bytes, next
-  to a non-empty =<tmp>/debug/deps/agentharborfs_interpose_shim-<hash>.dll=.
-  =find_shim_library_in_dir(<tmp>/debug, "agentharborfs_interpose_shim")=
-  should return the =deps/= path. Today it returns the zero-byte one. Add the
-  same arm for the environment override, which should be refused or skipped
-  when empty.
+  An independent review checked the record on 2026-12-10, against
+  =e7c6710207= and codetracer-pm =2407a415=, and changed it as follows:
+
+  - It no longer says that the callers at =sandbox.rs:2139= and =:3007=
+    use Detours. Both are =LD_PRELOAD= / =DYLD_INSERT_LIBRARIES= paths
+    and are not compiled on Windows. The Windows call sites are =:3498=
+    and =:3554=.
+  - It now gives the function name that § 4.4 actually uses.
+  - It now says that the codetracer-pm record under =* Related= is not
+    on that repository's mainline.
+
+  *Scope.* The same locator also feeds =LD_PRELOAD= on Linux, at
+  =sandbox.rs:2139=, =agent/start.rs:10327=, =branch_interpose.rs:58= and
+  =server/in_vm_local_services.rs:2422=. That case does not fail closed.
+  A probe of the loader itself, not of =ah=, preloaded a zero-byte
+  library into =sh -c 'echo child-ran'= on a glibc Linux host. It printed
+  =ERROR: ld.so: object '…/libempty.so' from LD_PRELOAD cannot be
+  preloaded (file too short): ignored.= and then =child-ran=, with exit
+  status 0. A zero-byte =libagentharborfs_interpose_shim.so= at an uplift
+  path would therefore start the child without the shim. That path is
+  not claimed here: whether it loses isolation depends on the launch
+  path, and it needs its own expectation. The fix suggested below covers
+  it anyway.
+
+  The suggestion that an untrusted party could plant a DLL was weighed
+  and rejected as a security finding. A zero-byte file carries no code.
+  Anyone who can write to a search location can already plant a working
+  library, and the locator accepts that library whatever the length check
+  says.
 
 * Suggested direction
 
-  Require =metadata.len() > 0= at all three acceptance points (the override,
-  the uplift and the =deps/= scan), and skip, rather than return, a
-  zero-byte candidate. For the override, an error naming the empty file is
-  more useful than silently falling through. The alternative, fixing the
-  codetracer-pm spec instead, would be wrong: the spec states the guard
-  because of a measured crash.
+  Require =metadata.len() > 0= at all three acceptance points (the
+  override, the uplift and the directory scan), and skip, rather than
+  return, a zero-byte candidate. For the override, an error that names the
+  empty file is more useful than falling through without a word. Changing
+  the codetracer-pm document instead would be wrong, because that document
+  states the guard as the fix for a measured crash.
 
 * Related
 
-  - codetracer-pm =issues/2026-12-10-cygwin-hooking-reference-implementation-pointers-name-code-agent-harbor-does-not-have.md=
-    (the same spec's other pointers into agent-harbor).
+  - codetracer-pm
+    =issues/2026-12-10-cygwin-hooking-reference-implementation-pointers-name-code-agent-harbor-does-not-have.md=,
+    on codetracer-pm branch =audit/ct-arch-1210= at =597576f3f= and not
+    yet on its mainline. It covers the other pointers from the same
+    document into agent-harbor, and its § 4.4 bullet is this finding seen
+    from the document's side.
+  - =specs/Command-Execution-Tracing.md= § "Key Challenges" item 2.
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: unit tests next to
+  =agentharborfs_interpose_shim_lookup_accepts_package_lib_dir= in the
+  =tests= module of =crates/ah-cli/src/sandbox.rs=. They are plain
+  filesystem logic, so they run on every platform and need no Windows
+  host. They should build names with =shim_library_parts= so that the
+  same test covers =.dll=, =.so= and =.dylib=. All comparisons are exact
+  path equality.
+
+  - *Uplift.* Make =<tmp>/debug/<prefix><suffix>= a zero-byte file and
+    =<tmp>/debug/deps/<prefix>-0123abcd<suffix>= a non-empty one. Assert
+    that =find_shim_library_in_dir(<tmp>/debug, stem)= returns =None=,
+    rather than the zero-byte path, and that
+    =find_shim_library_in_dir(<tmp>/debug/deps, stem)= returns the
+    =deps/= path. Today the first call returns the zero-byte path.
+  - *Scan.* In one directory with no uplifted file, make one zero-byte and
+    one non-empty =<prefix>-<hash><suffix>=. Assert that the non-empty
+    one is returned, whatever order =read_dir= yields. Today the result
+    depends on that order.
+  - *Override.* Point =AGENTHARBORFS_INTERPOSE_SHIM_PATH= at a zero-byte
+    file, under =#[serial_test::serial(env)]=, and assert that
+    =find_agentharborfs_interpose_shim()= does not return that path.
+    Today it does.
+  - *Control.* Write a non-empty uplifted file and assert that it is
+    returned. This passes today.
+
+  Run the =stem= cases for both =agentharborfs_interpose_shim= and
+  =ah_sandbox_interpose_shim=. An end-to-end check that the Windows child
+  dies with =0xC0000020= is not needed to demonstrate the locator's
+  divergence. If one is wanted, it needs a Windows runner, gated the way
+  the existing Windows sandbox tests in =crates/ah-cli= are gated.
