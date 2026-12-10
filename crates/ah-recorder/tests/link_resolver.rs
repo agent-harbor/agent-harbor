@@ -170,3 +170,101 @@ fn test_source_map_strips_line_col_and_rejects_non_paths() {
     assert!(r.resolve("--verbose").is_empty());
     assert!(r.resolve("plainword").is_empty());
 }
+
+/// The link targets of every span in each emission, with its line and anchor.
+fn emitted(emissions: &[ah_recorder::link_resolver::LineSpans]) -> Vec<(u32, u64, Vec<String>)> {
+    emissions
+        .iter()
+        .map(|line| {
+            let targets = line.spans.iter().flat_map(|span| target_paths(&span.targets)).collect();
+            (line.line_index, line.anchor_byte, targets)
+        })
+        .collect()
+}
+
+/// A line drawn with a link, then the bytes of a flood repeated after it: the
+/// resolver's work stays linear in the output, however many carriage returns
+/// follow however long a line (specs/Process-Memory-Bounds.md, "The terminal
+/// link scanner's line"). The old scanner re-scanned the whole line at every
+/// `\r`, so a 1 MiB line and 10 000 `\r` cost ten billion characters scanned.
+#[test]
+fn test_carriage_return_floods_cost_linear_scan_work() {
+    let linked_line = |chars: usize| {
+        let mut line = b"edit src/foo.rs ".to_vec();
+        line.resize(chars, b'x');
+        line
+    };
+    let cases: [(&str, Vec<u8>, &[&str]); 3] = [
+        (
+            "a 1 MiB line, then 10 000 `\\r`",
+            linked_line(1 << 20),
+            &["\r"],
+        ),
+        (
+            "a 4000-character line, then 10 000 `\\r`",
+            linked_line(4000),
+            &["\r"],
+        ),
+        (
+            "a 4000-character line, then 10 000 one-character rewrites",
+            linked_line(4000),
+            &["a\r", "b\r"],
+        ),
+    ];
+    for (case, line, flood) in cases {
+        let mut scanner = TerminalLinkScanner::new(resolver(&["src/foo.rs"], None, &[]));
+        scanner.push(&line);
+        let mut fed = line.len() as u64;
+        for unit in flood.iter().cycle().take(10_000) {
+            scanner.push(unit.as_bytes());
+            fed += unit.len() as u64;
+            // Every character fed pays for at most two scanned: once when its
+            // line ends, once in a re-scan at a `\r`.
+            assert!(
+                scanner.chars_scanned() <= 2 * fed,
+                "{case}: the resolver scanned {} characters after {fed} were fed",
+                scanner.chars_scanned()
+            );
+        }
+    }
+}
+
+/// Redraws that leave a line as it was emit nothing: one emission for the line,
+/// however many `\r`-terminated redraws and bare `\r` follow, and none at its
+/// newline. The old scanner emitted at every `\r`, and the daemon writes each
+/// emission to the session store.
+#[test]
+fn test_redraws_that_change_nothing_emit_nothing() {
+    let mut scanner = TerminalLinkScanner::new(resolver(&["src/foo.rs"], None, &[]));
+    let mut emissions = scanner.push(b"edit src/foo.rs");
+    for _ in 0..10_000 {
+        emissions.extend(scanner.push(b"\redit src/foo.rs"));
+    }
+    for _ in 0..10_000 {
+        emissions.extend(scanner.push(b"\r"));
+    }
+    emissions.extend(scanner.push(b"\n"));
+    assert_eq!(
+        emitted(&emissions),
+        vec![(0, 0, vec!["src/foo.rs".to_string()])],
+        "one emission for the unchanged line"
+    );
+}
+
+/// The control: a redraw that changes a line re-emits its links, and the next
+/// line's links are found at its own line and byte offset.
+#[test]
+fn test_redraws_that_change_a_line_reemit_its_links() {
+    let mut scanner = TerminalLinkScanner::new(resolver(&["src/foo.rs", "lib/bar.rs"], None, &[]));
+    let mut emissions = scanner.push(b"edit src/foo.rs\r");
+    emissions.extend(scanner.push(b"move lib/bar.rs\r"));
+    emissions.extend(scanner.push(b"edit src/foo.rs\n"));
+    emissions.extend(scanner.push(b"see lib/bar.rs\n"));
+    let foo = || vec!["src/foo.rs".to_string()];
+    let bar = || vec!["lib/bar.rs".to_string()];
+    assert_eq!(
+        emitted(&emissions),
+        vec![(0, 0, foo()), (0, 0, bar()), (0, 0, foo()), (1, 48, bar())],
+        "each redraw that changed the line, then the next line"
+    );
+}

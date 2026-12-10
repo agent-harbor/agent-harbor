@@ -511,6 +511,13 @@ pub struct LineSpans {
     pub spans: Vec<LinkSpan>,
 }
 
+/// The most characters of one line a [`TerminalLinkScanner`] keeps: 4096,
+/// 16 KiB as `char`s, far wider than any terminal a session is drawn in. A line
+/// that outgrows it is dropped: the scanner keeps and scans none of it, and
+/// emits nothing for it, until its newline (specs/Process-Memory-Bounds.md,
+/// PMB-AREQ1, "The terminal link scanner's line").
+const MAX_LINE_CHARS: usize = 4096;
+
 /// A lightweight terminal-line link scanner.
 ///
 /// Consumes PTY bytes and tracks the current line under a simplified overwrite
@@ -520,13 +527,45 @@ pub struct LineSpans {
 /// (re-)emitted against the live content, anchored to the live line index /
 /// `anchor_byte` — mirroring how snapshot associations track the active line
 /// (see `specs/ah-agent-record.md` §7).
+///
+/// The recorder and the daemon's executor run every byte of a session's output
+/// through a scanner, outside the sandbox's memory limit, so what the output
+/// can make it hold and do is bounded (specs/Process-Memory-Bounds.md,
+/// PMB-AREQ1, "The terminal link scanner's line"):
+///
+/// - **Memory.** It keeps at most [`MAX_LINE_CHARS`] characters of a line; a
+///   longer line is dropped until its newline. Byte offsets and line indices
+///   keep counting through it.
+/// - **Work.** A line is scanned only when it changed since its last scan: at
+///   its newline, and at a `\r` once at least as many characters were written
+///   since its last scan as it holds, so a re-scan is paid for by the output
+///   that redrew the line. Each character of output thus pays for at most two
+///   scanned ([`Self::chars_scanned`]), however many `\r` follow a line.
+/// - **Emissions.** Each is the result of such a scan, so a redraw that leaves
+///   the line as it was, or a bare `\r`, emits nothing; the daemon stores each
+///   emission as a session event.
+///
+/// A redraw that rewrites only part of a line is therefore emitted at the next
+/// `\r` that completes a full redraw's worth of output, or at its newline.
 pub struct TerminalLinkScanner {
     resolver: LinkResolver,
+    /// The line being written, one `char` per column: at most
+    /// [`MAX_LINE_CHARS`].
     grid: Vec<char>,
     col: usize,
     line_index: u32,
     anchor_byte: u64,
     global_byte: u64,
+    /// The line outgrew [`MAX_LINE_CHARS`]: none of it is kept or scanned
+    /// until its newline.
+    overlong: bool,
+    /// The line changed since it was last scanned.
+    changed: bool,
+    /// The characters written into the line since it was last scanned, which
+    /// pay for a re-scan at a `\r`.
+    written: usize,
+    /// The characters handed to the resolver so far.
+    chars_scanned: u64,
 }
 
 impl TerminalLinkScanner {
@@ -539,14 +578,28 @@ impl TerminalLinkScanner {
             line_index: 0,
             anchor_byte: 0,
             global_byte: 0,
+            overlong: false,
+            changed: false,
+            written: 0,
+            chars_scanned: 0,
         }
+    }
+
+    /// The characters the scanner has handed to its resolver so far: at most
+    /// twice the characters it was fed.
+    pub fn chars_scanned(&self) -> u64 {
+        self.chars_scanned
     }
 
     fn current_line(&self) -> String {
         self.grid.iter().collect()
     }
 
-    fn emit_current(&self) -> Option<LineSpans> {
+    /// Scan the line as it now stands, returning its spans if it has any.
+    fn scan_line(&mut self) -> Option<LineSpans> {
+        self.changed = false;
+        self.written = 0;
+        self.chars_scanned += self.grid.len() as u64;
         let content = self.current_line();
         let spans =
             self.resolver.resolve_terminal_line(&content, self.line_index, self.anchor_byte);
@@ -561,6 +614,31 @@ impl TerminalLinkScanner {
         }
     }
 
+    /// Write one character at the cursor, unless the line is being dropped.
+    fn write(&mut self, c: char) {
+        if self.overlong {
+            return;
+        }
+        if self.col < self.grid.len() {
+            if self.grid[self.col] != c {
+                self.grid[self.col] = c;
+                self.changed = true;
+            }
+        } else if self.grid.len() < MAX_LINE_CHARS {
+            self.grid.push(c);
+            self.changed = true;
+        } else {
+            // The line outgrew the cap: drop it until its newline. What it
+            // emitted before stays emitted, as for any overwrite.
+            self.overlong = true;
+            self.changed = false;
+            self.grid.clear();
+            return;
+        }
+        self.col += 1;
+        self.written = self.written.saturating_add(1);
+    }
+
     /// Feed PTY bytes, returning any link-span emissions produced at line
     /// boundaries or overwrites.
     pub fn push(&mut self, bytes: &[u8]) -> Vec<LineSpans> {
@@ -570,31 +648,33 @@ impl TerminalLinkScanner {
             let ch_len = ch.len_utf8() as u64;
             match ch {
                 '\n' => {
-                    if let Some(e) = self.emit_current() {
-                        emissions.push(e);
+                    // The line is finalized: emit it unless its last scan
+                    // already saw it as it stands.
+                    if self.changed {
+                        emissions.extend(self.scan_line());
                     }
                     self.global_byte += ch_len;
                     self.grid.clear();
                     self.col = 0;
-                    self.line_index += 1;
+                    self.line_index = self.line_index.saturating_add(1);
                     self.anchor_byte = self.global_byte;
+                    self.overlong = false;
+                    self.changed = false;
+                    self.written = 0;
                 }
                 '\r' => {
                     // Overwrite point: re-emit the line as it currently stands,
-                    // then move the cursor back to column 0.
-                    if let Some(e) = self.emit_current() {
-                        emissions.push(e);
+                    // then move the cursor back to column 0. Only a line that
+                    // changed is re-scanned, and only once the output since its
+                    // last scan has paid for it (see the type's documentation).
+                    if self.changed && self.written >= self.grid.len() {
+                        emissions.extend(self.scan_line());
                     }
                     self.global_byte += ch_len;
                     self.col = 0;
                 }
                 c => {
-                    if self.col < self.grid.len() {
-                        self.grid[self.col] = c;
-                    } else {
-                        self.grid.push(c);
-                    }
-                    self.col += 1;
+                    self.write(c);
                     self.global_byte += ch_len;
                 }
             }
@@ -602,8 +682,9 @@ impl TerminalLinkScanner {
         emissions
     }
 
-    /// Flush the current (unterminated) line, emitting its spans if any.
+    /// Flush the current (unterminated) line, emitting its spans if any and
+    /// if its last scan did not already see it as it stands.
     pub fn flush(&mut self) -> Option<LineSpans> {
-        self.emit_current()
+        if self.changed { self.scan_line() } else { None }
     }
 }
