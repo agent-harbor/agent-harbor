@@ -8,7 +8,9 @@
 > § [Escalation of the recorder](#escalation-of-the-recorder-pmb-areq6) ☐
 > not implemented yet.
 > Design: § [Bounded structures](#bounded-structures) ✓ terminal parser OSC
-> limit, ☐ per-command sets; § [The memory guard](#the-memory-guard) ✓
+> limit, ☐ per-command sets, ☐ § [A session's history read for a
+> request](#a-sessions-history-read-for-a-request) proposed on 2026-12-10
+> (pin13, for agent-upgrades), not approved; § [The memory guard](#the-memory-guard) ✓
 > implemented for the agent wrappers, `ah agent record` and the daemon;
 > § [The allocator's arenas](#the-allocators-arenas) ✓ implemented.
 
@@ -221,6 +223,112 @@ once on different threads. RSS rose in 2–3 GB steps to 10.2 GB in 30 min. The
 estimate itself reads one history per session at a time
 (`CacheWarmthTracker::session_warmth`): a caller that finds a read under way
 answers without an estimate rather than starting another.
+
+### A session's history read for a request
+
+> **Proposed** 2026-12-10, not approved. Nothing below is implemented; the
+> registration's part ([The daemon's upload of a session's
+> recording](#the-daemons-upload-of-a-sessions-recording), "The session's
+> description") is.
+
+A server answers many requests about one session by decoding the session's
+whole recording, `events.ahr`, into one `Vec<SessionEvent>`
+(`load_session_events`, `crates/ah-rest-server/src/handlers/session_history.rs`).
+Some need the history: the events view, `ah session logs`, the replay that
+opens a session's event stream, a topic's catch-up, the LLM traffic view.
+Most only check one fact in it:
+
+- whether the stored session's row agrees with its recording (status, start,
+  end, agent): `require_tenant_session`, caller `tenant_session_check`, ahead
+  of almost every session route, `ah session show`, `files`, `diff` and the
+  participant routes among them;
+- the roster, who joined and who left: `sharing_join`, `sharing_drive`,
+  `suggestion_delivery`, `participants`, `participant_remove`,
+  `participant_downgrade` (the participant routes decode it twice, once in
+  `require_tenant_session` and again for the roster);
+- whether the session disabled filesystem snapshots (the last
+  `session_metadata` `fs_snapshots` selector): `fs_snapshots`.
+
+A decode holds the whole history at once, about twice the recording's size
+(a 913 MB recording took about 2 GB per decode on bare-001, 2026-11-25). A
+recording grows without limit while its session runs: on 2026-12-09 one
+session on gpu-server-002 had recorded 6.06 GB, and each decode of it grew the
+daemon by about 300 MB/min until the memory guard stopped the daemon at its
+6 GB cap, every 13–25 minutes (`issues/2026-12-09-a-daemon-decodes-a-sessions-whole-recording-to-register-it-and-a-timed-out-decode-keeps-running.org`).
+That path was the registration, which now reads no history; the others above
+still decode the whole recording on every request, and one request for such a
+session stops the daemon the same way.
+
+**(1) A check reads the fold, never the history.** A single-user server keeps
+each recording's fold as the recording is written (`recording_summaries`,
+[Session-Activity-States.md](Session-Activity-States.md) § "Recording
+summaries are kept as recordings are written"). The fold also keeps:
+
+- the roster: each participant's last transition, as `SessionRoster` derives
+  it from the events, so its size grows with the participants, not with the
+  recording;
+- the last `fs_snapshots` selector of a `session_metadata` event.
+
+`FOLD_VERSION` rises, and the backfill folds every recording again. A check
+reads the session's fold and folds what the recording appended since the
+fold's position (`SessionEventsTail::resume`, at most the blocks written since
+the last fold), so a check made just after a join sees the join.
+`require_tenant_session` reconciles the row with that fold, as the
+registration does now (`require_tenant_session_without_history`), and returns
+no events; a route that needs the events asks for them. A session with no
+fold yet is read as stored, as the list shows it.
+
+A multi-user server (the hub) keeps no folds: there the events are rows of its
+database, and the same facts are to be kept on write, beside the session's row.
+Which store holds them there is left open by this proposal.
+
+**(2) A whole-history read has a size limit.** A read that still needs the
+whole history decodes at most `[server] history-load-max-bytes` of the
+recording, 512 MiB by default (`0`: no limit). Of a longer recording it
+decodes the last whole blocks that fit, found from the block index without
+decoding the blocks before them, and its answer says so:
+
+- a view that shows the history (the events view, `ah session logs`, the
+  replay before the live stream, a topic's catch-up) shows that tail, marked
+  as truncated, with the number of bytes left out and the time of the first
+  event shown; the process logs one WARN `history_load_truncated` per session
+  and caller, naming the session, the caller, the recording's size and the
+  limit;
+- a request whose answer a tail would get wrong (finding an event by its id
+  or anchor before the tail, totals over the whole session such as the LLM
+  traffic view's) fails with the problem `history-too-large`, naming the
+  recording's size and the limit, instead of answering from part of it.
+
+A read that holds one block at a time (the daemon's upload, an export written
+as it is read) has no such limit: it holds nothing in proportion to the
+recording.
+
+**(3) Each caller's history reads are measured in bytes.** Beside
+`ah_hub_history_loads_total{source,caller}` (reads) and
+`ah_hub_history_load_events_total` (events), the server counts
+`ah_hub_history_load_bytes_total{source,caller}`, the recording bytes each
+caller's reads decoded, and `ah_hub_history_load_truncated_total{caller}`.
+A read of more than 64 MiB also logs one INFO `history_load_large` with the
+caller, the session, the bytes and the time it took, so a daemon whose
+metrics nobody scrapes still shows which caller read what.
+
+**What a viewer of a 6 GB session sees.** Today the request does not answer:
+the daemon decodes the recording until its memory guard stops it (about
+20 minutes for 6 GB), the request fails when the daemon goes, and every other
+session that daemon serves goes offline with it. Under this proposal:
+
+- the session list, the session's page and `ah session show`: unchanged and
+  complete (status, agent, model, prompt, start, end, wait state), from the
+  session's row and its fold;
+- the participants: the whole roster, from the fold;
+- the events view and `ah session logs`: the last 512 MiB of the recording,
+  about the last twelfth of a 6 GB one, under a notice that the session's
+  recording is 6.1 GB and earlier events are not shown; the live events after
+  it stream as before;
+- a link to an event before that tail, and the LLM traffic view: a
+  `history-too-large` error naming the 6.1 GB recording and the 512 MiB limit;
+- the daemon: at most one tail's decode per request (about 1 GB of memory at
+  the default limit), released when the request ends or is abandoned.
 
 ### Other structures
 
