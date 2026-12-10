@@ -26,9 +26,9 @@
 //! vault id, object id and tombstone flag. A relay that relabels an object, by
 //! serving an old ciphertext under a newer version, moving it to another id or
 //! vault, or replaying a tombstone, gets it refused. When the version or the KEK
-//! changes but the content does not (a Team Key rewrap, a UMK rotation, a `409`
-//! retry), [`rebind_object_dek`] re-wraps the DEK and leaves the payload as it
-//! is. [`migrate_object`] re-seals a format-1 object at rest in format 2.
+//! changes but the content does not (a Team Key rewrap, a `409` retry),
+//! [`rebind_object_dek`] re-wraps the DEK and leaves the payload as it is.
+//! [`migrate_object`] re-seals a format-1 object at rest in format 2.
 //!
 //! The format-1 functions ([`seal_secret`], [`open_secret`], [`wrap_dek`],
 //! [`unwrap_dek`], [`seal_with_envelope`], [`open_envelope`]) bind only constant
@@ -46,7 +46,7 @@ use crate::aead::{
 use crate::binding::ObjectBinding;
 use crate::error::{CryptoError, Result};
 use crate::key::{KEY_LEN, SymmetricKey};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// AAD tag distinguishing a wrapped-DEK blob from a sealed-secret blob.
 const AAD_DEK_WRAP: &[u8] = b"AH/vault/dek-wrap/v1";
@@ -92,7 +92,10 @@ fn dek_from_bytes(bytes: Vec<u8>) -> Result<SymmetricKey> {
     }
     let mut arr = [0u8; KEY_LEN];
     arr.copy_from_slice(&bytes);
-    Ok(SymmetricKey::from_bytes(arr))
+    let dek = SymmetricKey::from_bytes(arr);
+    // `[u8; KEY_LEN]` is `Copy`, so the key holds its own copy: wipe this one.
+    arr.zeroize();
+    Ok(dek)
 }
 
 /// Convenience: a full envelope. Seal `plaintext` under a fresh DEK, then wrap
@@ -171,27 +174,48 @@ pub fn seal_object_with(
 
 /// Open a format-2 vault object under the binding the reader expects: its own
 /// vault id, the object id and version the relay served the object under (or
-/// the ledger's version for an object at rest), and a tombstone flag.
+/// the version its file records, for an object at rest), and a tombstone flag.
 ///
 /// Every mismatch (another version, id, vault or tombstone flag, a wrong KEK,
-/// a tampered byte) fails as [`CryptoError::Decryption`]. A format-1 object
-/// fails as [`CryptoError::LegacyFormat`] and is never opened without its
-/// binding. The tombstone flag travels only inside the ciphertext, so a reader
-/// that does not know it opens as live first and then as a tombstone, and
-/// checks that the payload agrees with the flag it opened under.
+/// a tampered byte) fails as [`CryptoError::Decryption`], and so does an
+/// object whose two blobs carry different `FORMAT` bytes, which is never
+/// written. An object whose two blobs are both in format 1 is never opened as
+/// a current object. If it opens under `kek` with the format-1 associated
+/// data, it fails as [`CryptoError::LegacyFormat`] (it needs
+/// [`migrate_object`]); otherwise it fails as [`CryptoError::Decryption`]. The
+/// legacy verdict is thus authenticated: a relay that turns the `FORMAT` bytes
+/// of a format-2 object back to `0x01` gets an integrity failure, not a
+/// legacy object. A blob that is not a well-formed AEAD blob fails as
+/// [`CryptoError::MalformedInput`] or [`CryptoError::UnsupportedAlgorithm`].
+///
+/// The tombstone flag travels only inside the ciphertext, so a reader that
+/// does not know it opens as live first and then as a tombstone, and checks
+/// that the payload agrees with the flag it opened under.
 pub fn open_object(
     kek: &SymmetricKey,
     wrapped_dek: &[u8],
     sealed_secret: &[u8],
     binding: &ObjectBinding<'_>,
 ) -> Result<Vec<u8>> {
-    let dek = unwrap_object_dek(kek, wrapped_dek, binding)?;
-    open_as(
-        WireFormat::ObjectBound,
-        &dek,
-        sealed_secret,
-        &binding.payload_ad()?,
-    )
+    match (wire_format(wrapped_dek)?, wire_format(sealed_secret)?) {
+        (WireFormat::ObjectBound, WireFormat::ObjectBound) => {
+            let dek = unwrap_object_dek(kek, wrapped_dek, binding)?;
+            open_as(
+                WireFormat::ObjectBound,
+                &dek,
+                sealed_secret,
+                &binding.payload_ad()?,
+            )
+        }
+        (WireFormat::Generic, WireFormat::Generic) => {
+            // Authenticate the object as format 1 before calling it one. The
+            // plaintext is checked only, never returned, and wiped on drop.
+            let dek = unwrap_dek(kek, wrapped_dek)?;
+            let _checked = Zeroizing::new(open_secret(&dek, sealed_secret)?);
+            Err(CryptoError::LegacyFormat)
+        }
+        _ => Err(CryptoError::Decryption),
+    }
 }
 
 /// Unwrap a format-2 DEK wrap under `binding`.
@@ -209,9 +233,9 @@ fn unwrap_object_dek(
 }
 
 /// Re-wrap a format-2 object's DEK from `(old_kek, from)` to `(new_kek, to)`
-/// without touching its payload: a Team Key rewrap after a member removal, a
-/// UMK rotation, or a write retried at a new version after a `409`. Returns the
-/// new DEK wrap; the payload (`sealed_secret`) stays byte-for-byte as it is.
+/// without touching its payload: a Team Key rewrap after a member removal, or a
+/// write retried at a new version after a `409`. Returns the new DEK wrap; the
+/// payload (`sealed_secret`) stays byte-for-byte as it is.
 ///
 /// `to` must bind the same vault id, object id and tombstone flag as `from`
 /// ([`ObjectBinding::binds_same_payload`]), because the payload is bound to
@@ -257,24 +281,29 @@ pub enum Migration {
 ///   Each ordinary [`open_object`] checks the object under the binding its
 ///   reader expects.
 /// - Both blobs in format 1: the object is opened with the format-1 associated
-///   data, `binding_for` is called once with the plaintext and returns the
-///   binding to seal it under, and the plaintext is sealed afresh with
-///   [`seal_object_with`]: a fresh DEK wrapped to the same `kek`, and the
-///   payload's own AEAD backend. The vault passes the vault id, the object id,
-///   the ledger version + 1 and the payload's tombstone flag. The plaintext is
-///   zeroized afterwards.
-/// - One blob in each format: [`CryptoError::MalformedInput`].
+///   data, and `binding_for` is called once with the (authenticated)
+///   plaintext. It returns the binding to seal the object under, or an error,
+///   which the migration returns without sealing anything. The vault checks
+///   there that the payload names this object, and returns the vault id, the
+///   object id, the payload's tombstone flag and the version: the ledger's
+///   version + 1 for an object the ledger holds, 0 for one it does not. The
+///   plaintext is then sealed afresh with [`seal_object_with`] (a fresh DEK
+///   wrapped to the same `kek`, and the payload's own AEAD backend), and
+///   zeroized.
+/// - One blob in each format: [`CryptoError::Decryption`], as in
+///   [`open_object`]; no object is written that way.
 ///
-/// The migration trusts the binding it is given, so it is only for the vault's
-/// own objects at rest. An object received from the relay is opened with
-/// [`open_object`], which refuses format 1: re-sealing a relay's format-1
-/// ciphertext would let the relay pick the version that ciphertext ends up
-/// bound to.
+/// The migration certifies what it is given: a format-1 object carries no
+/// labels to check, so it ends up bound to whatever `binding_for` returns. It
+/// is for the vault's own objects at rest, and for a format-1 object its user
+/// explicitly adopts from the relay. [`open_object`] refuses every other
+/// format-1 object, because re-sealing it would let the relay pick the version
+/// that ciphertext ends up bound to.
 pub fn migrate_object<'b>(
     kek: &SymmetricKey,
     wrapped_dek: &[u8],
     sealed_secret: &[u8],
-    binding_for: impl FnOnce(&[u8]) -> ObjectBinding<'b>,
+    binding_for: impl FnOnce(&[u8]) -> Result<ObjectBinding<'b>>,
 ) -> Result<Migration> {
     match (wire_format(wrapped_dek)?, wire_format(sealed_secret)?) {
         (WireFormat::ObjectBound, WireFormat::ObjectBound) => Ok(Migration::Current),
@@ -282,14 +311,12 @@ pub fn migrate_object<'b>(
             let alg = blob_alg(sealed_secret)?;
             let dek = unwrap_dek(kek, wrapped_dek)?;
             let plaintext = Zeroizing::new(open_secret(&dek, sealed_secret)?);
-            let binding = binding_for(&plaintext);
+            let binding = binding_for(&plaintext)?;
             Ok(Migration::Resealed(seal_object_with(
                 alg, kek, &plaintext, &binding,
             )?))
         }
-        _ => Err(CryptoError::MalformedInput(
-            "vault object mixes format 1 and format 2",
-        )),
+        _ => Err(CryptoError::Decryption),
     }
 }
 

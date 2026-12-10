@@ -14,11 +14,15 @@
 //! - a ciphertext moved from another object id, and from another vault;
 //! - a tombstone replayed over an object created again after it;
 //! - a tombstone presented as a live object, and the reverse (the flag
-//!   flipped).
+//!   flipped);
+//! - a stale payload spliced under the current version's DEK wrap;
+//! - a blob whose `FORMAT` byte was turned to the other format.
 //!
 //! The controls show that honest objects still seal and open, that a version
-//! or KEK change re-wraps only the DEK, and that a format-1 object migrated by
-//! [`migrate_object`] opens under its binding.
+//! or KEK change re-wraps only the DEK, that a format-1 object is called one
+//! only once it opens, and that a format-1 object migrated by
+//! [`migrate_object`] opens under its binding (unless the vault refuses its
+//! payload).
 
 mod support;
 
@@ -27,11 +31,11 @@ use std::io::Write;
 
 use ah_vault_crypto::CryptoError;
 use ah_vault_crypto::SymmetricKey;
-use ah_vault_crypto::aead::{AeadAlg, WireFormat, wire_format};
+use ah_vault_crypto::aead::{self, AeadAlg, DEFAULT_ALG, WireFormat, wire_format};
 use ah_vault_crypto::binding::ObjectBinding;
 use ah_vault_crypto::envelope::{
-    Migration, ObjectEnvelope, migrate_object, open_object, rebind_object_dek, seal_object,
-    seal_object_with, seal_secret_with, seal_with_envelope, wrap_dek,
+    Migration, ObjectEnvelope, migrate_object, open_object, open_secret, rebind_object_dek,
+    seal_object, seal_object_with, seal_secret_with, seal_with_envelope, unwrap_dek, wrap_dek,
 };
 use proptest::prelude::*;
 
@@ -422,7 +426,7 @@ fn object_binding_control_migration_reseals_legacy_objects_which_then_open() {
         let mut classified = Vec::new();
         let migrated = match migrate_object(&umk, &legacy_wrap, &legacy_payload, |plaintext| {
             classified.push(plaintext.to_vec());
-            at_4
+            Ok(at_4)
         })
         .unwrap()
         {
@@ -476,10 +480,10 @@ fn object_binding_control_migration_reseals_legacy_objects_which_then_open() {
             migrate_object(&umk, &gcm_wrap, &gcm_payload, |plaintext| {
                 // The vault reads the flag from the payload it owns.
                 let is_tombstone = plaintext.windows(16).any(|w| w == b"\"tombstone\":true");
-                ObjectBinding {
+                Ok(ObjectBinding {
                     tombstone: is_tombstone,
                     ..ObjectBinding::live(VAULT_A, ACCOUNT_HOME, 6)
-                }
+                })
             })
             .unwrap()
         else {
@@ -504,19 +508,24 @@ fn object_binding_control_migration_reseals_legacy_objects_which_then_open() {
         // A wrong KEK cannot migrate (nothing is re-sealed without the key).
         let stranger = SymmetricKey::generate();
         assert!(matches!(
-            migrate_object(&stranger, &legacy_wrap, &legacy_payload, |_| at_4),
+            migrate_object(&stranger, &legacy_wrap, &legacy_payload, |_| Ok(at_4)),
             Err(CryptoError::Decryption)
         ));
-        // An object whose halves are in different formats is malformed.
+        // No object is written with its halves in different formats: one that
+        // has them was tampered with, in either direction.
         assert!(matches!(
-            migrate_object(&umk, &migrated.wrapped_dek, &legacy_payload, |_| at_4),
-            Err(CryptoError::MalformedInput(_))
+            migrate_object(&umk, &migrated.wrapped_dek, &legacy_payload, |_| Ok(at_4)),
+            Err(CryptoError::Decryption)
+        ));
+        assert!(matches!(
+            migrate_object(&umk, &legacy_wrap, &migrated.sealed_secret, |_| Ok(at_4)),
+            Err(CryptoError::Decryption)
         ));
     });
 }
 
-/// Downgrade: a format-2 blob whose `FORMAT` byte the relay turned back to
-/// `0x01` opens neither on the format-2 path nor as a format-1 object.
+/// Downgrade: a format-2 object whose `FORMAT` bytes the relay turned back to
+/// `0x01` is an integrity failure, not a legacy object, and opens nowhere.
 #[test]
 fn object_binding_refuses_a_format_2_object_downgraded_to_format_1() {
     logged("downgraded_format_byte", |log| {
@@ -527,19 +536,260 @@ fn object_binding_refuses_a_format_2_object_downgraded_to_format_1() {
         downgraded.wrapped_dek[2] = 0x01;
         downgraded.sealed_secret[2] = 0x01;
 
-        let bound = served(&umk, &downgraded, &labels);
-        writeln!(log, "bound open: {:?}", bound.as_ref().map(|p| p.len())).unwrap();
-        assert!(matches!(bound, Err(CryptoError::LegacyFormat)), "{bound:?}");
-        // The migration would try it as format 1: the header is authenticated,
-        // so the downgraded blob fails there too and nothing is re-sealed.
+        // Both bytes say format 1, but the object does not open as one, so the
+        // reader reports a decryption failure (a relay integrity alert), not an
+        // object held at a legacy format.
+        assert_refused(log, "downgraded object", &umk, &downgraded, &labels);
+        // The header is part of the AEAD's associated data: the downgraded DEK
+        // wrap fails even under the very associated data it was sealed with.
+        let header_only = aead::open(
+            &umk,
+            &downgraded.wrapped_dek,
+            &labels.dek_wrap_ad().unwrap(),
+        );
+        writeln!(
+            log,
+            "downgraded wrap under its own ad: {:?}",
+            header_only.as_ref().map(|p| p.len())
+        )
+        .unwrap();
+        assert!(
+            matches!(header_only, Err(CryptoError::Decryption)),
+            "the FORMAT byte is not authenticated: {header_only:?}"
+        );
+        // The migration tries it as format 1, fails, and re-seals nothing.
         let migrated = migrate_object(
             &umk,
             &downgraded.wrapped_dek,
             &downgraded.sealed_secret,
-            |_| labels,
+            |_| Ok(labels),
         );
         writeln!(log, "migration: {:?}", migrated.as_ref().map(|_| ())).unwrap();
         assert!(matches!(migrated, Err(CryptoError::Decryption)));
+    });
+}
+
+/// Upgrade: blobs sealed in the generic format with the binding encodings as
+/// their associated data, whose `FORMAT` bytes are then turned to `0x02`. Only
+/// the authenticated header tells them from a format-2 object, and it does.
+#[test]
+fn object_binding_refuses_a_format_1_blob_relabelled_as_format_2() {
+    logged("upgraded_format_byte", |log| {
+        let umk = SymmetricKey::generate();
+        let labels = ObjectBinding::live(VAULT_A, ACCOUNT_WORK, 3);
+        let dek = SymmetricKey::generate();
+        let wrap = aead::seal(
+            DEFAULT_ALG,
+            &umk,
+            dek.as_bytes(),
+            &labels.dek_wrap_ad().unwrap(),
+        )
+        .unwrap();
+        let payload = aead::seal(
+            DEFAULT_ALG,
+            &dek,
+            LIVE_PAYLOAD,
+            &labels.payload_ad().unwrap(),
+        )
+        .unwrap();
+        // Control: in the format they were sealed in, both open.
+        assert_eq!(
+            aead::open(&umk, &wrap, &labels.dek_wrap_ad().unwrap()).unwrap(),
+            dek.as_bytes()
+        );
+        assert_eq!(
+            aead::open(&dek, &payload, &labels.payload_ad().unwrap()).unwrap(),
+            LIVE_PAYLOAD
+        );
+
+        let mut upgraded = ObjectEnvelope {
+            wrapped_dek: wrap,
+            sealed_secret: payload,
+        };
+        upgraded.wrapped_dek[2] = 0x02;
+        upgraded.sealed_secret[2] = 0x02;
+        assert_refused(
+            log,
+            "format-1 blobs relabelled 0x02",
+            &umk,
+            &upgraded,
+            &labels,
+        );
+    });
+}
+
+/// A relay serves the current version's DEK wrap with an older version's
+/// payload, or the reverse. Each DEK wrap yields its own version's DEK, so
+/// neither splice opens: the version binding of the DEK wrap reaches the
+/// payload only because every content write uses a fresh DEK.
+#[test]
+fn object_binding_refuses_a_stale_payload_under_a_current_dek_wrap() {
+    logged("stale_payload_splice", |log| {
+        let umk = SymmetricKey::generate();
+        let v3 = ObjectBinding::live(VAULT_A, ACCOUNT_WORK, 3);
+        let v5 = ObjectBinding::live(VAULT_A, ACCOUNT_WORK, 5);
+        let old = seal_object(&umk, LIVE_PAYLOAD, &v3).unwrap();
+        let current = seal_object(&umk, RECREATED_PAYLOAD, &v5).unwrap();
+
+        // Control: each version opens whole.
+        assert_eq!(served(&umk, &old, &v3).unwrap(), LIVE_PAYLOAD);
+        assert_eq!(served(&umk, &current, &v5).unwrap(), RECREATED_PAYLOAD);
+
+        let stale_under_current = ObjectEnvelope {
+            wrapped_dek: current.wrapped_dek.clone(),
+            sealed_secret: old.sealed_secret.clone(),
+        };
+        assert_refused(
+            log,
+            "v5 wrap + v3 payload served as v5",
+            &umk,
+            &stale_under_current,
+            &v5,
+        );
+        let current_under_old = ObjectEnvelope {
+            wrapped_dek: old.wrapped_dek.clone(),
+            sealed_secret: current.sealed_secret.clone(),
+        };
+        assert_refused(
+            log,
+            "v3 wrap + v5 payload served as v3",
+            &umk,
+            &current_under_old,
+            &v3,
+        );
+    });
+}
+
+/// A format-1 object is reported as one only once it opens under the KEK; a
+/// format-2 blob is refused by every format-1 path.
+#[test]
+fn object_binding_control_format_1_is_reported_only_once_it_opens() {
+    logged("legacy_verdict", |log| {
+        let umk = SymmetricKey::generate();
+        let at_4 = ObjectBinding::live(VAULT_A, ACCOUNT_WORK, 4);
+        let (legacy_wrap, legacy_payload) = seal_with_envelope(&umk, LIVE_PAYLOAD).unwrap();
+        let current = seal_object(&umk, LIVE_PAYLOAD, &at_4).unwrap();
+
+        // A genuine format-1 object of this vault: held at a legacy format.
+        let legacy = ObjectEnvelope {
+            wrapped_dek: legacy_wrap.clone(),
+            sealed_secret: legacy_payload.clone(),
+        };
+        let verdict = served(&umk, &legacy, &at_4);
+        writeln!(
+            log,
+            "genuine format 1: {:?}",
+            verdict.as_ref().map(|p| p.len())
+        )
+        .unwrap();
+        assert!(
+            matches!(verdict, Err(CryptoError::LegacyFormat)),
+            "{verdict:?}"
+        );
+        // The same object under another vault's KEK does not open as format 1
+        // either: a decryption failure.
+        assert_refused(
+            log,
+            "format 1 under another KEK",
+            &SymmetricKey::generate(),
+            &legacy,
+            &at_4,
+        );
+        // A format-1 payload with another object's format-1 DEK wrap.
+        let (other_wrap, _) = seal_with_envelope(&umk, RECREATED_PAYLOAD).unwrap();
+        let spliced = ObjectEnvelope {
+            wrapped_dek: other_wrap,
+            sealed_secret: legacy_payload.clone(),
+        };
+        assert_refused(log, "format-1 splice", &umk, &spliced, &at_4);
+
+        // Halves in different formats, in both directions.
+        let new_wrap_old_payload = ObjectEnvelope {
+            wrapped_dek: current.wrapped_dek.clone(),
+            sealed_secret: legacy_payload.clone(),
+        };
+        assert_refused(
+            log,
+            "format-2 wrap + format-1 payload",
+            &umk,
+            &new_wrap_old_payload,
+            &at_4,
+        );
+        let old_wrap_new_payload = ObjectEnvelope {
+            wrapped_dek: legacy_wrap.clone(),
+            sealed_secret: current.sealed_secret.clone(),
+        };
+        assert_refused(
+            log,
+            "format-1 wrap + format-2 payload",
+            &umk,
+            &old_wrap_new_payload,
+            &at_4,
+        );
+
+        // The format-1 paths refuse format-2 blobs before decrypting anything.
+        for (what, outcome) in [
+            (
+                "aead::open of a format-2 wrap",
+                aead::open(&umk, &current.wrapped_dek, &at_4.dek_wrap_ad().unwrap()).map(|_| ()),
+            ),
+            (
+                "unwrap_dek of a format-2 wrap",
+                unwrap_dek(&umk, &current.wrapped_dek).map(|_| ()),
+            ),
+        ] {
+            writeln!(log, "{what}: {outcome:?}").unwrap();
+            assert!(
+                matches!(outcome, Err(CryptoError::MalformedInput(_))),
+                "{what}: {outcome:?}"
+            );
+        }
+        // Whatever DEK a format-1 path might hold, a format-2 payload is not
+        // opened as format 1.
+        let any_dek = SymmetricKey::generate();
+        assert!(matches!(
+            open_secret(&any_dek, &current.sealed_secret),
+            Err(CryptoError::MalformedInput(_))
+        ));
+    });
+}
+
+/// The vault refuses to migrate a payload that does not belong to the object
+/// (another account's payload under this id): the migration returns its error
+/// and re-seals nothing. The vault decides only on authenticated plaintext.
+#[test]
+fn object_binding_control_migration_seals_nothing_the_vault_refuses() {
+    logged("migration_refused", |log| {
+        let umk = SymmetricKey::generate();
+        let (legacy_wrap, legacy_payload) = seal_with_envelope(&umk, LIVE_PAYLOAD).unwrap();
+        let mut seen = Vec::new();
+        let outcome = migrate_object(&umk, &legacy_wrap, &legacy_payload, |plaintext| {
+            seen.push(plaintext.to_vec());
+            Err(CryptoError::InvalidParameter(
+                "the payload names another object",
+            ))
+        });
+        writeln!(log, "refused payload: {outcome:?}").unwrap();
+        assert!(
+            matches!(
+                outcome,
+                Err(CryptoError::InvalidParameter(
+                    "the payload names another object"
+                ))
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(seen, vec![LIVE_PAYLOAD.to_vec()]);
+
+        // A tampered format-1 object never reaches the vault's check.
+        let mut tampered = legacy_payload.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        let outcome = migrate_object(&umk, &legacy_wrap, &tampered, |_| {
+            panic!("the migration showed the vault a tampered payload")
+        });
+        writeln!(log, "tampered payload: {:?}", outcome.as_ref().map(|_| ())).unwrap();
+        assert!(matches!(outcome, Err(CryptoError::Decryption)));
     });
 }
 
@@ -620,6 +870,49 @@ fn binding_strategy() -> impl Strategy<Value = (Vec<u8>, Vec<u8>, u64, bool)> {
     )
 }
 
+/// One change to a binding: a single field, or one byte moved across the
+/// boundary between the vault id and the object id (both change, their
+/// concatenation does not).
+#[derive(Clone, Debug)]
+enum OneChange {
+    VaultId(Vec<u8>),
+    ObjectId(Vec<u8>),
+    Version(u64),
+    Tombstone,
+    BoundaryShift,
+}
+
+fn one_change_strategy() -> impl Strategy<Value = OneChange> {
+    prop_oneof![
+        prop::collection::vec(any::<u8>(), 1..12).prop_map(OneChange::VaultId),
+        prop::collection::vec(any::<u8>(), 1..12).prop_map(OneChange::ObjectId),
+        prop_oneof![Just(0u64), 1u64..10, Just(u64::MAX), any::<u64>()]
+            .prop_map(OneChange::Version),
+        Just(OneChange::Tombstone),
+        Just(OneChange::BoundaryShift),
+    ]
+}
+
+/// Apply `change` to `(vault id, object id, version, tombstone)`, or `None`
+/// when it would not change anything (or leave an id empty).
+fn changed(
+    sealed: &(Vec<u8>, Vec<u8>, u64, bool),
+    change: &OneChange,
+) -> Option<(Vec<u8>, Vec<u8>, u64, bool)> {
+    let mut served = sealed.clone();
+    match change {
+        OneChange::VaultId(id) => served.0 = id.clone(),
+        OneChange::ObjectId(id) => served.1 = id.clone(),
+        OneChange::Version(version) => served.2 = *version,
+        OneChange::Tombstone => served.3 = !served.3,
+        OneChange::BoundaryShift => {
+            let byte = served.0.pop()?;
+            served.1.insert(0, byte);
+        }
+    }
+    (served != *sealed && !served.0.is_empty()).then_some(served)
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
 
@@ -647,5 +940,37 @@ proptest! {
         if (&sealed_as.0, &sealed_as.1, sealed_as.3) != (&served_as.0, &served_as.1, served_as.3) {
             prop_assert!(sealed_binding.payload_ad().unwrap() != served_binding.payload_ad().unwrap());
         }
+    }
+
+    /// Changing exactly one bound value (or moving the vault id / object id
+    /// boundary) changes the encoding and refuses the object, whichever value
+    /// it is.
+    #[test]
+    fn proptest_object_binding_refuses_any_single_changed_value(
+        sealed_as in binding_strategy(),
+        change in one_change_strategy(),
+        plaintext in prop::collection::vec(any::<u8>(), 0..64),
+    ) {
+        let served_as = changed(&sealed_as, &change);
+        prop_assume!(served_as.is_some());
+        let served_as = served_as.unwrap();
+        let sealed_binding = ObjectBinding {
+            vault_id: &sealed_as.0, object_id: &sealed_as.1, version: sealed_as.2, tombstone: sealed_as.3,
+        };
+        let served_binding = ObjectBinding {
+            vault_id: &served_as.0, object_id: &served_as.1, version: served_as.2, tombstone: served_as.3,
+        };
+        let kek = SymmetricKey::from_bytes([0xa5; 32]);
+        let object = seal_object(&kek, &plaintext, &sealed_binding).unwrap();
+        prop_assert_eq!(served(&kek, &object, &sealed_binding).unwrap(), plaintext);
+        prop_assert!(sealed_binding.dek_wrap_ad().unwrap() != served_binding.dek_wrap_ad().unwrap());
+        if !matches!(change, OneChange::Version(_)) {
+            prop_assert!(sealed_binding.payload_ad().unwrap() != served_binding.payload_ad().unwrap());
+        }
+        let outcome = served(&kek, &object, &served_binding);
+        prop_assert!(
+            matches!(outcome, Err(CryptoError::Decryption)),
+            "{:?} opened under {:?}: {:?}", change, served_binding, outcome.map(|p| p.len())
+        );
     }
 }

@@ -39,15 +39,18 @@
 //! ## Why the version is bound by the DEK wrap only
 //!
 //! An object's version advances without its content changing: a Team Key
-//! rewrap leaves the payload byte-for-byte unchanged, a UMK rotation re-wraps
-//! every DEK, and a write refused with `409` is written again at the stored
-//! version + 1. Each needs the KEK but not the plaintext and rewrites only the
-//! DEK wrap ([`crate::envelope::rebind_object_dek`]), so the DEK wrap carries
-//! the version and the payload carries the three values that never change for
-//! one payload. Every content write uses a fresh DEK, so the DEK wrap bound to a
+//! rewrap leaves the payload byte-for-byte unchanged, and a write refused with
+//! `409` is written again at the stored version + 1. Each needs the KEK but not
+//! the plaintext and rewrites only the DEK wrap
+//! ([`crate::envelope::rebind_object_dek`]), so the DEK wrap carries the
+//! version and the payload carries the three values that never change for one
+//! payload. Every content write uses a fresh DEK, so the DEK wrap bound to a
 //! version yields the one DEK that version's payload is sealed under, and key
 //! commitment ([`crate::aead`]) keeps every other payload from opening under
-//! it.
+//! it. That holds against everyone who does not know the DEK: a party that
+//! does (a member removed from a team before its objects are re-encrypted) can
+//! seal another payload under it, and that payload opens under the object's
+//! DEK wrap.
 //!
 //! Spec: `specs/Platform-Login-and-Credential-Sync.md` § "Object binding",
 //! which also defines the vault id (`personal:` followed by the vault

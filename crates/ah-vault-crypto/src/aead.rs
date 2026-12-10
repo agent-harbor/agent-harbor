@@ -74,6 +74,7 @@ const COMMIT_LEN: usize = 32;
 
 /// The wire format of a blob, serialized as its `FORMAT` header byte.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum WireFormat {
     /// `0x01`: the associated data is the caller's own. Also the format of a
     /// vault object sealed in format 1, which binds no object labels.
