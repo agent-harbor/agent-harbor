@@ -6,6 +6,8 @@
   :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
   :area: =specs/Milestones-Files.md= §"Milestone ID Format"; =crates/ah-cli/src/milestone.rs= (=is_milestone_id=); =ah-lib/specs/milestones-file.schema.toml= (=document.current-milestone=, =milestone.recommended=)
   :severity: low
+  :spec_refs: specs/Milestones-Files.md:548@18049258 specs/Milestones-Files.md:309@18049258
+  :code_refs: crates/ah-cli/src/milestone.rs:1999@18049258 ah-lib/specs/milestones-file.schema.toml:127@18049258
   :END:
 
 * Observed

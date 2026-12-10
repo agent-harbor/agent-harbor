@@ -6,6 +6,8 @@
   :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
   :area: =crates/ah-rest-server/src/error.rs= (=ServerError::FleetRequirementsUnmet= → =ProblemDetails=), =crates/ah-rest-api-contract/src/fleet.rs= (=FleetRequirementsError=, =UnmetRequirement=)
   :severity: medium
+  :spec_refs: specs/Multi-OS-Testing.md:143@18049258 specs/REST-Service/API.md:1364@18049258
+  :code_refs: crates/ah-rest-server/src/error.rs:860@18049258 crates/ah-rest-server/src/error.rs:988@18049258 crates/ah-rest-api-contract/src/fleet.rs:536@18049258 crates/ah-rest-api-contract/src/fleet.rs:553@18049258
   :END:
 
 * Observed

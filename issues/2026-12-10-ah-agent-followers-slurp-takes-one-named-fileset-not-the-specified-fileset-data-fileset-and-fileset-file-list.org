@@ -6,6 +6,8 @@
   :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
   :area: =crates/ah-cli/src/agent/followers.rs= (=FollowersSlurpArgs=, =FilesetDefinition=)
   :severity: medium
+  :spec_refs: specs/Multi-OS-Testing.md:177@18049258
+  :code_refs: crates/ah-cli/src/agent/followers.rs:298@18049258 crates/ah-cli/src/agent/followers.rs:340@18049258
   :END:
 
 * Observed

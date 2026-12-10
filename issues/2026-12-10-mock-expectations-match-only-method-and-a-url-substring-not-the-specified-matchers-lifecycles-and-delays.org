@@ -6,6 +6,8 @@
   :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
   :area: =crates/ah-rest-server/src/mock_control.rs= (=RequestMatcher=, =MockResponse=, =expectation_matches=, =match_mock_expectation=)
   :severity: low
+  :spec_refs: specs/Mock-Server-Design.md:28@18049258 specs/Mock-Server-Design.md:68@18049258
+  :code_refs: crates/ah-rest-server/src/mock_control.rs:497@18049258 crates/ah-rest-server/src/mock_control.rs:812@18049258 crates/ah-rest-server/src/mock_control.rs:859@18049258
   :END:
 
 * Observed

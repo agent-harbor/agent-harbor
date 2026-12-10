@@ -6,6 +6,8 @@
   :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
   :area: =ah-lib/specs/milestones-file.schema.toml= (rule =document.last-updated=)
   :severity: low
+  :spec_refs: specs/Milestones-Files.md:1223@18049258
+  :code_refs: ah-lib/specs/milestones-file.schema.toml:116@18049258
   :END:
 
 * Observed

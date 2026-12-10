@@ -6,6 +6,8 @@
   :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
   :area: =specs/Milestones-Files.md= (Mandatory Properties tables vs Structure Validation); =ah-lib/specs/milestones-file.schema.toml=; =crates/ah-cli/src/milestone.rs= (=ah milestone create=)
   :severity: low
+  :spec_refs: specs/Milestones-Files.md:381@18049258 specs/Milestones-Files.md:397@18049258 specs/Milestones-Files.md:1177@18049258
+  :code_refs: ah-lib/specs/milestones-file.schema.toml:108@18049258 crates/ah-cli/src/milestone.rs:216@18049258
   :END:
 
 * Observed

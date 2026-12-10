@@ -6,6 +6,8 @@
   :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
   :area: =crates/ah-rest-api-contract/src/types.rs= (=Participant::role_label=, =Participant::attribution_header=); =crates/ah-rest-api-contract/src/cross_agent_messaging.rs= (=human_reply_sender=)
   :severity: medium
+  :spec_refs: specs/Multi-Participant-Sessions.md:411@18049258 specs/Multi-Participant-Sessions.md:288@18049258
+  :code_refs: crates/ah-rest-api-contract/src/types.rs:966@18049258 crates/ah-rest-api-contract/src/cross_agent_messaging.rs:680@18049258 crates/ah-rest-server/tests/cross_agent_human_m3.rs:187@18049258
   :END:
 
 * Observed

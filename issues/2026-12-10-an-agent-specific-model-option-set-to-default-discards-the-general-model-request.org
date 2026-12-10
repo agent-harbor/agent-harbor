@@ -6,6 +6,8 @@
   :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
   :area: =crates/ah-cli/src/agent/start.rs= (the per-agent model precedence in the launch-config builder)
   :severity: low
+  :spec_refs: specs/Model-Selection.md:39@18049258
+  :code_refs: crates/ah-cli/src/agent/start.rs:15264@18049258 crates/ah-cli/src/agent/start.rs:15304@18049258
   :END:
 
 * Observed

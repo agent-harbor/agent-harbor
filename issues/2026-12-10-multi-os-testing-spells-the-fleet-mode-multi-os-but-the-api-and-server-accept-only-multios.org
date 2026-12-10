@@ -6,6 +6,8 @@
   :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
   :area: =specs/Multi-OS-Testing.md= §"Fleet Shape Specification"; =crates/ah-rest-api-contract/src/fleet.rs= (=FleetMode=)
   :severity: low
+  :spec_refs: specs/Multi-OS-Testing.md:100@18049258 specs/Multi-OS-Testing.md:114@18049258 specs/REST-Service/API.md:1279@18049258
+  :code_refs: crates/ah-rest-api-contract/src/fleet.rs:44@18049258
   :END:
 
 * Observed

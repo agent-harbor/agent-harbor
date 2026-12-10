@@ -6,6 +6,8 @@
   :observed_in: agent-harbor agents @ 18049258 (read from source and schema; the lint was not run)
   :area: =crates/ah-cli/src/milestone.rs= (=create_milestone_wiki= detail template); =ah-lib/specs/milestones-file.schema.toml= (rule =document.properties=)
   :severity: medium
+  :spec_refs: specs/Milestones-Files.md:256@18049258 specs/Milestones-Files.md:350@18049258
+  :code_refs: crates/ah-cli/src/milestone.rs:307@18049258 ah-lib/specs/milestones-file.schema.toml:108@18049258
   :END:
 
 * Observed

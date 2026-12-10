@@ -6,6 +6,8 @@
   :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
   :area: =specs/Mock-Server-Design.md=, =specs/WebUI-Testing-Architecture.md= §mock server; =crates/ah-rest-server/src/mock_control.rs=
   :severity: medium
+  :spec_refs: specs/Mock-Server-Design.md:159@18049258 specs/Mock-Server-Design.md:522@18049258 specs/WebUI-Testing-Architecture.md:1077@18049258
+  :code_refs: crates/ah-rest-server/src/mock_control.rs:520@18049258 crates/ah-rest-server/src/mock_control.rs:604@18049258 crates/ah-rest-server/src/mock_control.rs:1415@18049258
   :END:
 
 * Observed

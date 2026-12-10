@@ -6,6 +6,8 @@
   :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
   :area: =crates/ah-cli/src/lint.rs= (=milestones_schema()=, the per-file loop, =--status-gate=)
   :severity: low
+  :spec_refs: specs/Milestones-Files.md:1164@18049258
+  :code_refs: crates/ah-cli/src/lint.rs:148@18049258 crates/ah-cli/src/lint.rs:278@18049258
   :END:
 
 * Observed

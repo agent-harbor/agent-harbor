@@ -6,6 +6,8 @@
   :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
   :area: =crates/ah-cli/src/milestone.rs= (=complete_milestone= gate 1, =check_milestone=); =crates/ah-cli/src/lint.rs= (=run_with_context=)
   :severity: medium
+  :spec_refs: specs/Milestones-Files.md:1239@18049258 specs/Milestones-Files.md:245@18049258
+  :code_refs: crates/ah-cli/src/milestone.rs:601@18049258 crates/ah-cli/src/milestone.rs:402@18049258 crates/ah-cli/src/lint.rs:229@18049258
   :END:
 
 * Observed

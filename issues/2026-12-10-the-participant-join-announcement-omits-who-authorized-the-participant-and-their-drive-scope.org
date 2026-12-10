@@ -6,6 +6,8 @@
   :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
   :area: =crates/ah-rest-api-contract/src/types.rs= (=render_join_announcement=)
   :severity: low
+  :spec_refs: specs/Multi-Participant-Sessions.md:190@18049258
+  :code_refs: crates/ah-rest-api-contract/src/types.rs:1223@18049258 crates/ah-rest-api-contract/src/types.rs:876@18049258
   :END:
 
 * Observed

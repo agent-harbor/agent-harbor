@@ -6,6 +6,8 @@
   :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
   :area: =js-libs/milestones-file/src/oq.ts= (=OqNotFoundError=)
   :severity: low
+  :spec_refs: specs/Milestones-Files.md:1153@18049258
+  :code_refs: js-libs/milestones-file/src/oq.ts:75@18049258
   :END:
 
 * Observed

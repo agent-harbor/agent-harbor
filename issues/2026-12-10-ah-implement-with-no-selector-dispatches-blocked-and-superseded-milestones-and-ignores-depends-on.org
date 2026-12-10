@@ -6,6 +6,8 @@
   :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
   :area: =packages/workflow-sdk/src/milestones.ts= (=selectMilestones=, =isMilestoneComplete=), =ah-lib/loops/milestone-execution.ts= (=implementContextFromArgs=), =crates/ah-cli/src/implement.rs= (native default selection)
   :severity: high
+  :spec_refs: specs/Milestones-Files.md:312@18049258 specs/Milestones-Files.md:417@18049258
+  :code_refs: packages/workflow-sdk/src/milestones.ts:11@18049258 packages/workflow-sdk/src/milestones.ts:55@18049258 crates/ah-cli/src/implement.rs:1428@18049258 js-libs/milestones-file/src/parser.ts:1149@18049258
   :END:
 
 * Observed

@@ -6,6 +6,8 @@
   :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
   :area: =crates/ah-cli/src/lint/rules.rs= (=check_verification_entry=); =ah-lib/specs/milestones-file.schema.toml= (=verification.entry=)
   :severity: low
+  :spec_refs: specs/Milestones-Files.md:1205@18049258 specs/Milestones-Files.md:1190@18049258
+  :code_refs: crates/ah-cli/src/lint/rules.rs:457@18049258
   :END:
 
 * Observed

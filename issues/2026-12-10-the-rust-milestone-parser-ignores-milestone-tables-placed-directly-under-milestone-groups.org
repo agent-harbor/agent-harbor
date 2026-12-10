@@ -6,6 +6,8 @@
   :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
   :area: =crates/ah-cli/src/milestone.rs= (=milestone_group_tables=, =parse_milestone_groups_from_file=, =resolve_milestone_detail_page=)
   :severity: medium
+  :spec_refs: specs/Milestones-Files.md:193@18049258 specs/Milestones-Files.md:281@18049258
+  :code_refs: crates/ah-cli/src/milestone.rs:2217@18049258 js-libs/milestones-file/src/parser.ts:258@18049258
   :END:
 
 * Observed

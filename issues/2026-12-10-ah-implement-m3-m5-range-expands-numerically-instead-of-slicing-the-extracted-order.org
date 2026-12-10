@@ -6,6 +6,8 @@
   :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
   :area: =packages/workflow-sdk/src/milestones.ts= (=expandMilestoneSelector=, =selectMilestones=); =crates/ah-cli/src/implement.rs= (=select_milestones=)
   :severity: medium
+  :spec_refs: specs/Milestones-Files.md:310@18049258
+  :code_refs: packages/workflow-sdk/src/milestones.ts:23@18049258 packages/workflow-sdk/src/milestones.ts:55@18049258 crates/ah-cli/src/implement.rs:1441@18049258
   :END:
 
 * Observed
