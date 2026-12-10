@@ -134,20 +134,31 @@
    :END:
 
 *** Deliverables
-    - [ ] =humanAuthor= (=webui/shared/src/lib/activity-feed/feed-items.ts=) makes a =user_input= =self= only by the viewer's account id, or, with no account id, while the session has no other human participant; otherwise the row is an =operator= named by its =userName=, or "Unknown" with the initials =?= ([[file:../specs/Design-System/WebUI/activity-feed-gui.md][activity-feed-gui.md]] FST-1). A display name equal to the viewer's, or one of =SELF_NAMES=, no longer makes a row =self=.
-    - [ ] The feed knows the session's human participants (the session's owner and the account ids of its =user_input= events).
+    - [X] =humanAuthor= (=webui/shared/src/lib/activity-feed/feed-items.ts=) makes a =user_input= =self= only by the viewer's account id, or, with no account id, while the session has no other human participant; otherwise the row is an =operator= named by its =userName=, or "Unknown" with the initials =?= ([[file:../specs/Design-System/WebUI/activity-feed-gui.md][activity-feed-gui.md]] FST-1). A display name equal to the viewer's, or one of =SELF_NAMES=, no longer makes a row =self=.
+    - [X] The feed knows the session's human participants (the session's owner and the account ids of its =user_input= events).
 
 *** Verification
     - test_name: is not the viewer in a session another operator has joined
       file: webui/app/src/components/activity-feed/__tests__/feed-authors.test.ts
       description: A session with inputs from the viewer's account id and from another account id, plus one =user_input= with no =user_id= and no =user_name=; the third row is an =operator= labelled Unknown, not You. Control: the same unattributed input in a session with no other participant is =self=.
-      status: failing (expected): committed as =it.fails=; on 2026-12-01 the body failed with roles =[self, operator, self]=, expected =[self, operator, operator]=. The fix flips it to =it=.
+      status: passing 2026-12-10 on 20f0587487 (vitest, =feed-authors.test.ts=: 5 passed; =src/components/activity-feed/=, =src/components/task-details/= and =conversation-events.test.ts=: every loadable test passed; type-check and lint exit 0). Before the fix, on the =feed-items.ts= of =agents= (re-run 2026-12-10), the body failed with roles =[self, operator, self]=, expected =[self, operator, operator]=. The fix flips it to =it=.
+
+*** Implementation Details
+    - =humanAuthor=: an account id decides (the viewer's is =self=, any other an =operator=); without one, the row is =self= only while no participant but the viewer is known; otherwise an =operator= named by =user_name=, or "Unknown" with the initials =?= (one colour key for all unnamed rows). =SELF_NAMES= is gone: =you= and =native-session= are names like any other.
+    - The participants are =FeedOptions.owner= (the session owner's account id) and the =user_id= of every =user_input=; =ActivityFeed= passes an =owner= prop through. With the viewer unknown (no =self.id=), any participant id counts as another human.
+    - Added beside the Verification test: the owner as a participant (with its control), names never making a row =self= in a shared session, and an attributed row being =self= by account id only. On the =feed-items.ts= of =agents= the four fail.
+    - The multi-author fixture (=authors-and-models=) still reads the viewer as You and the two other accounts as operators; its =native-session= notifications are not human rows.
+    - Not run here: =gui-styles.test.ts=, =pipe-bytes.test.tsx=, =activity-feed-recordings.test.tsx= and =halts-popup-cross-surface.test.tsx= load fixtures recorded with =ah=, which is not on =PATH= in the cloud session.
 
 *** Key Source Files
-    - webui/shared/src/lib/activity-feed/feed-items.ts - =humanAuthor=, =SELF_NAMES=.
+    - webui/shared/src/lib/activity-feed/feed-items.ts - =humanAuthor=, =humanParticipants=, =FeedOptions.owner=.
+    - webui/app/src/components/task-details/ActivityFeed.tsx - the =owner= prop.
+    - webui/app/src/components/activity-feed/__tests__/feed-authors.test.ts - the Verification test.
 
 *** Outstanding Tasks
-    - [ ] Make the test above pass and change its =it.fails= to =it=.
+    - [X] Make the test above pass and change its =it.fails= to =it=.
+    - [ ] Question for the spec owner: the REST =Session= serves no owner account id, and no page passes the viewer (=self=) or the owner to =ActivityFeed= yet, so in the app the participants are the inputs' account ids alone. Which field should carry the owner (and the viewer's account id) to the task page?
+    - [ ] Run the =ah=-recorded feed suites named above on a fleet host.
 
 ** WBG-M7: Rows after a pending fork keep readable text
    :PROPERTIES:
@@ -334,24 +345,28 @@
     - test_name: a_workspace_index_page_names_its_own_workspace_in_the_crumb
       file: webui/app/src/pages/workspace-index/__tests__/workspace-index-page.test.tsx
       description: Selected workspace A; the page for workspace B renders; the crumb's workspace item names B and its counters are B's, the switcher's selected workspace is still A, and the counters link to B's pages. Variants: the page opened in a fresh tab (no prior selection change), after Back from B to A's page, and with B's index answering 404. Control: the page for the selected workspace A names A.
-      status: passing 2026-12-10 on 73a95fed83 (vitest, =src/pages/workspace-index/__tests__/=: 15 passed; fix a44527f2b5, type-check and lint exit 0). Written first at 23054eb8b7 as =it.fails=; on bd126e7560 (the components as on =agents=) the body failed with the crumb's name =agent-harbor=, expected =platform=. The fix flips it to =it=.
+      status: passing 2026-12-10 on 5e7232b9b5 (vitest, =src/pages/workspace-index/__tests__/=, =src/components/layout/__tests__/= and =src/viewmodel/__tests__/=: every loadable test passed; fix a44527f2b5 and, after review, 5e7232b9b5; type-check and lint exit 0). Written first at 23054eb8b7 as =it.fails=; on bd126e7560 (the components as on =agents=) the body failed with the crumb's name =agent-harbor=, expected =platform=. The fix flips it to =it=.
 
 *** Implementation Details
-    - =pageWorkspace(listed, id)= (=viewmodel/workspace-switcher-services.ts=) is the page's workspace: the switcher's entry for =:id=, or one named by its id when the switcher does not list it (a fresh tab on the live services, which list no workspaces; a workspace the operator cannot read). The page's =workspaceName()= uses it too, so the crumb and the unavailable notice name the same workspace.
-    - =WorkspaceSwitcher= takes =crumbWorkspace=: the trigger's initials, name, tooltip, accessible name and counters are its; the counts are asked for when it changes. The popup's current row and =onSwitch= stay on =currentWorkspace=, so nothing on the page changes the selection.
-    - =PageWorkspaceSwitcher=, =PageTitleCrumbs= and =BrowsePageFrame= take an optional =workspaceId=; the workspace index page passes its own. The inbox and notes pages, which are not about one workspace, pass none.
+    - =pageWorkspace(listed, id, found)= (=viewmodel/workspace-switcher-services.ts=) is the page's workspace: the switcher's entry for =:id=, else the one read by id (=WorkspaceSwitcherServices.loadWorkspace=, =GET /api/v1/workspaces/{id}= in the live services, which list no workspaces), else one named by its id (while the read is pending, or when it fails: a workspace the operator cannot read). The page's ViewModel resolves it once (=pageWorkspace()=, the read a signal fed by an effect so it never suspends the page); the crumb and the unavailable notice name the same workspace.
+    - =WorkspaceSwitcher= takes =crumbWorkspace=: the trigger's initials, name, tooltip, accessible name and counters are its; the counts are keyed on a memo of its id, so they are asked for when that workspace changes and kept across a selection change. The popup's current row and =onSwitch= stay on =currentWorkspace=, so nothing on the page changes the selection.
+    - =PageWorkspaceSwitcher=, =PageTitleCrumbs= and =BrowsePageFrame= take an optional =workspace=; the workspace index page passes its own. The inbox and notes pages, which are not about one workspace, pass none.
+    - Also added: =wsix_areq8_the_crumb_names_its_page_workspace_and_keeps_its_counts_across_a_switch= (=WorkspaceSwitcher-counters.test.tsx=; red without the memo, the loader called twice).
     - The =Pages/Workspace Index= stories no longer fake the selection with the page's workspace: the selection stays the default one, and the =NotHosted= story's crumb names Client Projects (WSI-47). Their screenshots were not captured here.
     - The cloud session ran the page, switcher, browse-page and viewmodel suites; =app-frame-status-bar=, =app-shell-layout=, =app-shell-rings=, =task-details-top-bar=, =shell-top-bar-stories= and the inbox page tests could not load here (their fixtures are recorded with =ah=, which is not on =PATH=).
 
 *** Key Source Files
     - webui/app/src/viewmodel/workspace-switcher-services.ts - =pageWorkspace=.
     - webui/app/src/components/layout/WorkspaceSwitcher.tsx - =crumbWorkspace=.
+    - webui/app/src/pages/workspace-index/workspace-index-page-vm.ts - =pageWorkspace()=.
+    - webui/app/src/lib/workspace-switcher-live.ts - =loadWorkspace=.
     - webui/app/src/components/browse-page/BrowsePageFrame.tsx - the crumbs from =shell.workspaceSwitcher=.
     - webui/app/src/components/layout/PageWorkspaceSwitcher.tsx - =PageTitleCrumbs=.
     - webui/app/src/pages/workspace-index/WorkspaceIndexPageView.tsx - passes the page's workspace.
 
 *** Outstanding Tasks
     - [X] Write the test above first; it fails on today's page, whose crumb names the selected workspace.
+    - [ ] Question for the spec owner (WSIX-AREQ8 is silent): on B's page the popup's current row is A, and choosing it does nothing (it is already selected), so the popup offers no way back to A's index; the counters of A's row do link there. Should choosing the current row on another workspace's page go to that workspace's index?
     - [ ] Capture the =Pages/Workspace Index= stories and run the =ah=-recorded suites named above on a fleet host (not run in the cloud session).
 
 ** WBG-M15: The status bar holds no page chip but the inbox strip
