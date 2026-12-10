@@ -22,12 +22,21 @@
 //!   Manager-driven continuation does not close a turn, so a turn may span
 //!   several Manager exchanges.
 //! - A session paused by a spend budget is **idle** from its
-//!   `BudgetCircuitBreakerTripped` to the next `SessionResumed`, whoever
-//!   delivers it (the approval's `human` resume, or the `system` resume of a
-//!   window that rolled over; `specs/Spend-Circuit-Breakers.md`). The trip
-//!   closes the open turn, as a human-resolved wait does, and the resume opens
-//!   the next one. A pause still standing at `SessionEnded` is dropped like an
-//!   unanswered question.
+//!   `BudgetCircuitBreakerTripped` until it is released: the approval's
+//!   `BudgetOverrideApproved`, or the `BudgetConstraintExpired` of a window
+//!   that rolled over, and then the `SessionResumed` that follows it
+//!   (deliverer `human` or `system`; `specs/Spend-Circuit-Breakers.md`). The
+//!   trip closes the open turn, as a human-resolved wait does, and that resume
+//!   opens the next one. A resume before the release (a Manager or a person
+//!   answering a question while the session is held) does not end the pause.
+//!   A recording made before the release events existed has no release to
+//!   wait for; there the first `human` or `system` resume ends the pause, and
+//!   a `manager` or `unknown` one never does.
+//! - A question or a pause still pending at `SessionEnded` is idle up to the
+//!   end: the session sat waiting "however long that takes". (Human response
+//!   time still counts the question as a non-response; see
+//!   [`crate::feedback`].) A recording cut off without `SessionEnded` has no
+//!   end, so its pending wait is not counted.
 //! - `TurnComplete` is an *LLM* turn, not the human-input turn modelled here,
 //!   and is deliberately ignored by this reconstruction.
 //!
@@ -56,6 +65,14 @@ pub fn event_timestamp_ms(timestamp: u64) -> u64 {
     } else {
         timestamp
     }
+}
+
+/// A session event's timestamp as a time, read with [`event_timestamp_ms`];
+/// `None` only for a time chrono cannot represent.
+#[must_use]
+pub fn event_datetime(timestamp: u64) -> Option<chrono::DateTime<chrono::Utc>> {
+    let ms = i64::try_from(event_timestamp_ms(timestamp)).ok()?;
+    chrono::DateTime::from_timestamp_millis(ms)
 }
 
 /// A reconstructed interval of session activity.
@@ -92,8 +109,8 @@ impl Interval {
 pub struct SessionActivity {
     /// Turns: non-idle spans of one round of work.
     pub turns: Vec<Interval>,
-    /// Idle intervals: waits ended by a human (or still open at session end are
-    /// dropped as non-responses — see [`crate::feedback`]).
+    /// Idle intervals: waits ended by a human, budget pauses, and waits still
+    /// pending at session end (up to the end).
     pub idle: Vec<Interval>,
     /// Non-idle intervals (union of turns; a Manager-resolved wait is absorbed
     /// into the enclosing turn, so this equals `turns`).
@@ -121,7 +138,7 @@ impl SessionActivity {
 ///
 /// Non-lifecycle events (`TurnComplete`, `LlmRequest`, tool events, …) are
 /// ignored — only the four canonical lifecycle transitions and the budget trip
-/// drive the model. `events` need not be pre-sorted; they are sorted here by
+/// and release drive the model. `events` need not be pre-sorted; they are sorted here by
 /// their timestamps normalised to milliseconds ([`event_timestamp_ms`]).
 pub fn reconstruct(events: &[SessionEvent]) -> SessionActivity {
     // Extract only the lifecycle transitions, sorted by timestamp.
@@ -131,14 +148,22 @@ pub fn reconstruct(events: &[SessionEvent]) -> SessionActivity {
 
     let mut activity = SessionActivity::default();
 
+    // A recording whose producers emit the release events ends a pause only
+    // after one; an older recording ends it at the first resume a release
+    // could have sent (see the module docs).
+    let stream_has_releases =
+        transitions.iter().any(|t| matches!(t, Transition::BudgetReleased(_)));
+
     // All instants below are Unix milliseconds. `turn_start` is Some while a
     // turn is open. `awaiting_since` is Some while the session has requested
     // input and we do not yet know whether the resume will be human (idle) or
     // Manager (non-idle, turn stays open). `paused_since` is Some while a
-    // spend budget holds the session: whoever resumes it, the pause was idle.
+    // spend budget holds the session (idle, whoever resumes it), and
+    // `pause_released` once its release was recorded.
     let mut turn_start: Option<u64> = None;
     let mut awaiting_since: Option<u64> = None;
     let mut paused_since: Option<u64> = None;
+    let mut pause_released = false;
 
     for t in &transitions {
         match t {
@@ -155,17 +180,42 @@ pub fn reconstruct(events: &[SessionEvent]) -> SessionActivity {
                 // while already paused does not move it.
                 paused_since.get_or_insert(*ts);
             }
+            Transition::BudgetReleased(_) => {
+                // The next resume ends the pause. A release with no pause
+                // open (a trip the recording lacks) changes nothing.
+                pause_released = paused_since.is_some();
+            }
             Transition::Resumed {
                 deliverer,
                 timestamp,
             } => {
                 let awaited = awaiting_since.take();
-                if let Some(pause_ts) = paused_since.take() {
-                    // A budget pause is idle until its release, whatever
-                    // delivers the resume. If the session was already waiting
-                    // on a question when the cap tripped, it went idle there.
-                    let idle_from = awaited.map_or(pause_ts, |a| a.min(pause_ts));
-                    close_turn_into_idle(&mut activity, &mut turn_start, idle_from, *timestamp);
+                if let Some(pause_ts) = paused_since {
+                    let ends_pause = pause_released
+                        || (!stream_has_releases
+                            && matches!(
+                                deliverer,
+                                SessionDeliverer::Human | SessionDeliverer::System
+                            ));
+                    // If the session was already waiting on a question when
+                    // the cap tripped, it went idle there, unless a Manager
+                    // or loop driver answers it (never idle, as below).
+                    let idle_from = match (awaited, deliverer) {
+                        (Some(a), SessionDeliverer::Human | SessionDeliverer::Unknown) => {
+                            a.min(pause_ts)
+                        }
+                        _ => pause_ts,
+                    };
+                    if ends_pause {
+                        paused_since = None;
+                        pause_released = false;
+                        close_turn_into_idle(&mut activity, &mut turn_start, idle_from, *timestamp);
+                    } else {
+                        // The resume answered a question, but the budget
+                        // still holds the session: the pause goes on, from
+                        // wherever the session went idle.
+                        paused_since = Some(idle_from);
+                    }
                     continue;
                 }
                 match (awaited, deliverer) {
@@ -192,14 +242,17 @@ pub fn reconstruct(events: &[SessionEvent]) -> SessionActivity {
                 }
             }
             Transition::Ended(ts) => {
-                // Close any open turn at session end. An await or a budget
-                // pause that was never resumed (still pending at end) is a
-                // non-response, not idle time, so we drop it (do not push an
-                // idle interval); the turn closes where work stopped.
-                let close_at =
-                    stopped_at(awaiting_since.take(), paused_since.take()).unwrap_or(*ts);
+                // Close any open turn at session end, where work stopped. A
+                // question or a budget pause still pending was idle from
+                // where the session stopped up to the end.
+                let stopped = stopped_at(awaiting_since.take(), paused_since.take());
+                pause_released = false;
+                let close_at = stopped.unwrap_or(*ts);
                 if let Some(start) = turn_start.take() {
                     push_turn(&mut activity, Interval::from_ms(start, close_at));
+                }
+                if let Some(idle_from) = stopped {
+                    activity.idle.push(Interval::from_ms(idle_from, (*ts).max(idle_from)));
                 }
             }
         }
@@ -207,7 +260,8 @@ pub fn reconstruct(events: &[SessionEvent]) -> SessionActivity {
 
     // If the stream ended without a SessionEnded (live/truncated), close the
     // open turn at the last observed transition timestamp, or where work
-    // stopped if the session is waiting or paused.
+    // stopped if the session is waiting or paused. With no end, a pending
+    // wait has no length yet and is not counted.
     if let (Some(start), Some(last)) = (turn_start, transitions.last()) {
         let end = stopped_at(awaiting_since, paused_since).unwrap_or_else(|| last.timestamp());
         if end >= start {
@@ -255,6 +309,8 @@ enum Transition {
     Started(u64),
     AwaitingInput(u64),
     BudgetTripped(u64),
+    /// `BudgetOverrideApproved` or `BudgetConstraintExpired`.
+    BudgetReleased(u64),
     Resumed {
         deliverer: SessionDeliverer,
         timestamp: u64,
@@ -273,6 +329,12 @@ impl Transition {
             SessionEvent::BudgetCircuitBreakerTripped(e) => {
                 Some(Transition::BudgetTripped(ms(e.timestamp)))
             }
+            SessionEvent::BudgetOverrideApproved(e) => {
+                Some(Transition::BudgetReleased(ms(e.timestamp)))
+            }
+            SessionEvent::BudgetConstraintExpired(e) => {
+                Some(Transition::BudgetReleased(ms(e.timestamp)))
+            }
             SessionEvent::SessionResumed(e) => Some(Transition::Resumed {
                 deliverer: e.deliverer,
                 timestamp: ms(e.timestamp),
@@ -287,6 +349,7 @@ impl Transition {
             Transition::Started(ts)
             | Transition::AwaitingInput(ts)
             | Transition::BudgetTripped(ts)
+            | Transition::BudgetReleased(ts)
             | Transition::Ended(ts) => *ts,
             Transition::Resumed { timestamp, .. } => *timestamp,
         }

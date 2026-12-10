@@ -146,6 +146,14 @@ pub fn totals<'a>(timings: impl IntoIterator<Item = &'a RequestTiming>) -> WaitB
         proxy_wait_ms: 0,
         model_wait_ms: 0,
     };
+    // Two assumptions place each request's waits in time; the owner accepted
+    // both (2026-12-10):
+    // 1. The proxy's recovery comes first: its credential and rate-limit waits
+    //    open the request, and the model's share is the rest of the latency
+    //    ([`wait_intervals_ns`]). Only the order inside one request rests on
+    //    this; each category's length per request is exactly [`decompose`]'s.
+    // 2. A request with no captured start cannot be placed, so its waits are
+    //    added as though they overlapped nothing (the plain sum, as before).
     for t in timings {
         if t.request_started_at_ns == 0 {
             let b = decompose(t);

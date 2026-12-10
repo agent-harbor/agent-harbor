@@ -74,7 +74,7 @@ pub enum AnalyticsError {
     Serde(#[from] serde_json::Error),
 }
 
-pub use activity::{Interval, SessionActivity, event_timestamp_ms, reconstruct};
+pub use activity::{Interval, SessionActivity, event_datetime, event_timestamp_ms, reconstruct};
 pub use badge::{
     BadgeObservations, BadgeOpenPullRequest, BadgePullRequestBase, DeepResearchDerivation,
     GitThroughputDerivation, ledger_observations, open_pull_requests,

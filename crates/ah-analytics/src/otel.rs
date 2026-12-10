@@ -219,9 +219,8 @@ impl SessionMetricsBridge {
         // Priced on the request's own date, as the session cost report does
         // (`crate::cost::session_cost_report`); an unpriced model exports no
         // cost at all.
-        let date =
-            chrono::DateTime::from_timestamp(i64::try_from(request.timestamp).unwrap_or(0), 0)
-                .map(|at| at.date_naive());
+        // Milliseconds from current producers, seconds from older builds.
+        let date = crate::activity::event_datetime(request.timestamp).map(|at| at.date_naive());
         let cost = self
             .prices
             .as_ref()

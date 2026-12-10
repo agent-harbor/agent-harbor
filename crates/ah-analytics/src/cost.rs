@@ -137,8 +137,9 @@ pub fn session_cost_report(
 
     for (position, request) in llm_requests(events).enumerate() {
         let index = position + 1;
-        let timestamp = DateTime::from_timestamp(i64::try_from(request.timestamp).unwrap_or(0), 0)
-            .unwrap_or_default();
+        // Current producers stamp requests in milliseconds, older builds in
+        // seconds; the price row and the cache lifetimes need the real time.
+        let timestamp = crate::activity::event_datetime(request.timestamp).unwrap_or_default();
         let model = String::from_utf8_lossy(&request.model).to_string();
         let tokens = request
             .usage
