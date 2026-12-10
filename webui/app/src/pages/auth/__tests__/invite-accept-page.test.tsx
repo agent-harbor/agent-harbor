@@ -357,6 +357,43 @@ describe('the invitation page (auth.md § 2.5)', () => {
     });
   });
 
+  it('a sign-out that ends after the new token was read shows nobody signed in', async () => {
+    const log = testLog('sign-out-after-read');
+    let signedOut!: (done: boolean) => void;
+    let accountReads = 0;
+    const [token, setToken] = createSignal('tok-a');
+    await createRoot(async dispose => {
+      const { vm, visits } = setup({ invitation: ALICE }, token, s => {
+        // bob until the sign-out ends; nobody after it.
+        s.signedInEmail = async () => {
+          accountReads += 1;
+          return accountReads <= 2 ? 'bob@example.com' : null;
+        };
+        s.signOut = () => new Promise(done => (signedOut = done));
+      });
+      await settle();
+      void vm.switchAccount();
+      // tok-b is read completely, as bob, while the sign-out is still in flight.
+      setToken('tok-b');
+      await settle();
+      log.add(`tok-b read: link=${vm.link()} signedIn=${String(vm.signedInEmail())}`);
+      expect(vm.link(), log.path).toBe('another-account');
+      expect(vm.signedInEmail(), log.path).toBe('bob@example.com');
+
+      // The session ends: the page reads the account again and shows its answer.
+      signedOut(true);
+      await settle();
+      log.add(
+        `after sign-out: link=${vm.link()} signedIn=${String(vm.signedInEmail())}`,
+        `accountReads=${accountReads} visits=${JSON.stringify(visits)}`,
+      );
+      expect(vm.signedInEmail(), log.path).toBeNull();
+      expect(vm.link(), log.path).toBe('ready');
+      expect(visits, log.path).toEqual([]);
+      dispose();
+    });
+  });
+
   it('a refused acceptance moves focus to its message', async () => {
     const log = testLog('accept-refused');
     renderPage({

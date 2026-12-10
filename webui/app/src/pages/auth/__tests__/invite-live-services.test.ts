@@ -119,7 +119,9 @@ describe('the invitation page reads the platform', () => {
     ]);
     expect(timeout.mock.calls, log).toEqual([[15_000], [15_000]]);
     // Each read carries the signal its time-out made.
-    expect(asked.signals, log).toEqual(timeout.mock.results.map(result => result.value));
+    const made = timeout.mock.results.map(result => result.value as AbortSignal);
+    expect(asked.signals.length, log).toBe(made.length);
+    asked.signals.forEach((signal, index) => expect(signal, log).toBe(made[index]));
   });
 
   it("the signed-in email is /user/me's, and null when signed out", async () => {

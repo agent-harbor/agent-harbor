@@ -8,9 +8,9 @@
  * skeleton of those lines while they load (AUTH-41). A link without a token,
  * or one the server does not know, says so and offers no Accept (AUTH-43); so
  * does an expired invitation (AUTH-44) and one already used, which offers
- * the plain "Sign in", or the dashboard to the invited account (AUTH-47). An invitation for another email than the
- * signed-in account's names both and offers to sign in as the invited one
- * (AUTH-46). A refused acceptance shows the server's reason and no Accept or
+ * the plain "Sign in", or the dashboard to the invited account (AUTH-47). An
+ * invitation for another email than the signed-in account's names both and
+ * offers to sign in as the invited one (AUTH-46). A refused acceptance shows the server's reason and no Accept or
  * retry, only the way back (AUTH-44). A pure View: the route owns the
  * requests.
  */
