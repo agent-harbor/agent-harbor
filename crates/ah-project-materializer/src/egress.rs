@@ -115,6 +115,14 @@ const BLOCKED_V4: &[(Ipv4Addr, u32, &str)] = &[
 ///   (<https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instancedata-data-retrieval.html>).
 /// - `fd20:ce::254` is the Google Cloud metadata server's IPv6 address
 ///   (<https://cloud.google.com/compute/docs/metadata/querying-metadata>).
+/// - `fd00:c1::a9fe:a9fe` is the Oracle Cloud Infrastructure
+///   instance-metadata service's IPv6 address, as cloud-init's Oracle
+///   datasource reaches it
+///   (<https://sources.debian.org/src/cloud-init/25.3-2/cloudinit/sources/DataSourceOracle.py>).
+/// - `fd00:a9fe:a9fe::1` is the Akamai (Linode) metadata service's IPv6
+///   address (<https://techdocs.akamai.com/cloud-computing/docs/metadata-service-api>).
+/// - `fd00:42::42` is the Scaleway instance-metadata service's IPv6 address
+///   (<https://docs.cloud-init.io/en/26.1/reference/datasources/scaleway.html>).
 const BLOCKED_V6: &[(Ipv6Addr, u32, &str)] = &[
     (
         Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0),
@@ -130,6 +138,21 @@ const BLOCKED_V6: &[(Ipv6Addr, u32, &str)] = &[
         Ipv6Addr::new(0xfd20, 0x00ce, 0, 0, 0, 0, 0, 0x0254),
         128,
         "the Google Cloud instance-metadata address",
+    ),
+    (
+        Ipv6Addr::new(0xfd00, 0x00c1, 0, 0, 0, 0, 0xa9fe, 0xa9fe),
+        128,
+        "the Oracle Cloud instance-metadata address",
+    ),
+    (
+        Ipv6Addr::new(0xfd00, 0xa9fe, 0xa9fe, 0, 0, 0, 0, 0x0001),
+        128,
+        "the Akamai (Linode) instance-metadata address",
+    ),
+    (
+        Ipv6Addr::new(0xfd00, 0x0042, 0, 0, 0, 0, 0, 0x0042),
+        128,
+        "the Scaleway instance-metadata address",
     ),
 ];
 
@@ -1057,6 +1080,9 @@ mod metadata_tests {
             "fd00:ec2::254",
             "fd00:ec2::23",
             "fd20:ce::254",
+            "fd00:c1::a9fe:a9fe",
+            "fd00:a9fe:a9fe::1",
+            "fd00:42::42",
             "fe80::1",
             "febf:ffff::1",
             "::ffff:169.254.169.254",
@@ -1084,6 +1110,9 @@ mod metadata_tests {
             "::1",
             "fec0::1",
             "fd00:ec3::254",
+            "fd00:c1::a9fe:a9ff",
+            "fd00:a9fe:a9fe::2",
+            "fd00:42::43",
             "2606:50c0:8000::153",
             "::ffff:140.82.112.3",
         ];
