@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Finish M3: alias the legacy [[server]] array into the [servers.<name>] catalog (or retire it from Configuration.md) and add test_legacy_server_array_aliases_to_servers_catalog
-  :last_updated: 2026-10-29
+  :next_steps: Close M3: the operator's approval of its Spec Changes and answers to its Outstanding Tasks decisions, a rerun of the four ah-cli Verification tests, then ah milestone complete after landing
+  :last_updated: 2026-12-10
   :current_milestone: M3
-  :executive_summary: M1 (--api-base-url / AH_API_BASE_URL thin-client bypass), M2 (OSS user attribution through [auth.api_keys] and X-User-Id) and M4 (multi-server tray aggregation, fed since Federated-Remote-Daemon M1 by the daemon's connection pool) are implemented and tested. M3's [servers.<name>] catalog and ah servers add/list/remove with the daemon reload are implemented; its legacy [[server]] aliasing is not. Status recorded on 2026-10-29 from the code, after the milestones had shipped without this file being updated.
+  :executive_summary: M1 (--api-base-url / AH_API_BASE_URL thin-client bypass), M2 (OSS user attribution through [auth.api_keys] and X-User-Id) and M4 (multi-server tray aggregation, fed since Federated-Remote-Daemon M1 by the daemon's connection pool) are implemented and tested. M3's [servers.<name>] catalog and ah servers add/list/remove with the daemon reload are implemented, and since 2026-12-10 the legacy [[server]] array is read as that catalog (spec change pending approval). Status recorded on 2026-10-29 from the code, after the milestones had shipped without this file being updated.
   :status: active
   :END:
 
@@ -146,12 +146,24 @@
 
 *** Deliverables
     - [x] Add [servers.<name>] schema to ah-config-types (crates/ah-config-types/src/server.rs) with named server entries, explicitly distinguishing connected REST API servers from [remote] SSH worker targets. As built the fields are url, auth_mode (api_key / header / oauth2), api_key, api_key_file, user_id and enabled; there is no auth_token or default field (the stored ah login session replaces a token, and a default server is startup.remote_server).
-    - [ ] Support backward-compatible deserialization aliasing legacy [[server]] array-of-tables to [servers.<name>] during config resolution. Not implemented: the legacy ah_config_types::server::Server type is parsed by nothing, and only Configuration.md mentions the array.
+    - [x] Support backward-compatible deserialization aliasing legacy [[server]] array-of-tables to [servers.<name>] during config resolution. As built: every layer is aliased as it loads (config_core::loader::parse_layer calls ah_config_types::server::alias_legacy_server_array before the schema check), and parse_servers_catalog reads the same entries for ah servers and the daemon's servers reload; an entry with no auth_mode reads as the one ah servers add records for the same keys.
     - [x] Add ah servers CLI subcommand structure in crates/ah-cli/src/server_catalog.rs.
     - [x] Implement ah servers add, validating URL format and persisting the entry.
     - [x] Implement ah servers list, formatting configured servers into a clean terminal table with URL and auth mode.
     - [x] Implement ah servers remove, deleting the table entry cleanly.
     - [x] Add notification to running local daemon via /api/v1/config/reload with subsystem: "servers".
+
+*** Spec Changes
+    - spec: specs/Configuration.md
+      sections: Configuration Mapping (the [[server]] bullet); Keys (remote-server); Servers, Fleets, and Sandboxes — Connected Server Catalog
+      summary: The legacy [[server]] array-of-tables is read as the [servers.<name>] catalog in every layer and by ah servers and the daemon's servers reload: an entry with a non-blank name and a url is [servers.<name>] with its other keys as they are, a missing auth_mode reads as api_key with a key or key file and header otherwise (what ah servers add records), a keyed table of the same name in the same file wins, the first legacy entry of a name is read, and an entry with no name or url is admitted and read as nothing; remote-server names a catalog entry in either spelling.
+      commits: 41adc49c5 (feat(config): read the legacy [[server]] array as the [servers.<name>] catalog (Remote-Mode M3))
+      approval: pending
+    - spec: specs/Remote-Mode.md
+      sections: 6. Planned Changes & Implementation Roadmap (the [servers] Configuration row)
+      summary: The [servers] Configuration row is done, the legacy [[server]] array read as the catalog.
+      commits: 41adc49c5
+      approval: pending
 
 *** Verification
     - test_name: test_servers_add_persists_server_entry_atomically
@@ -170,8 +182,9 @@
       status: passing
 
     - test_name: test_legacy_server_array_aliases_to_servers_catalog
-      description: Verifies configuration loading aliases legacy [[server]] array entries into the [servers] catalog map without schema rejection
-      status: pending
+      file: crates/config-core/tests/legacy_server_array.rs
+      description: Verifies configuration loading aliases legacy [[server]] array entries into the [servers] catalog map without schema rejection (the alias rules themselves: crates/ah-config-types/tests/server_catalog_legacy.rs)
+      status: passing 2026-12-10 on 41adc49c5 (cargo test -p config-core: 166 passed, 0 failed; seen failing on c8c26f326 before the change)
 
     - test_name: test_servers_mutations_signal_daemon_reload
       file: crates/ah-cli/src/server_catalog.rs
@@ -181,7 +194,8 @@
 *** Implementation Details
     - Delivered in commit 9430a3a3f, extended since: api_key_file and ah login from catalog entries (Self-Hosted-Fleet M1), compare-and-swap catalog writes (Self-Hosted-Fleet M9, edit_config_cas), ah servers status (Federated-Remote-Daemon M1) and ah servers proxy.
     - ServerEntry::validate, resolve_api_key, ServersFile and parse_servers_catalog in ah-config-types; run_add / run_remove / format_servers_table / signal_servers_reload in server_catalog.rs, writing through toml_edit with mode 0600; the daemon side is handlers/config_reload.rs SERVERS_SUBSYSTEM (test_servers_subsystem_reload_reads_catalog, test_servers_subsystem_reload_notifies_the_catalog_observer).
-    - Open: the legacy [[server]] aliasing deliverable and its test.
+    - Legacy [[server]] alias (2026-12-10, 41adc49c5): ah_config_types::server::legacy_server_entry keys an entry by its non-blank string name and needs a string url; its other keys go through unchanged and a missing auth_mode becomes api_key (with an api_key or api_key_file in either spelling) or header, as ah servers add records them. alias_legacy_server_array moves the aliasable entries of a document into servers; a name the keyed table declares keeps its table, the first legacy entry of a name wins, and unkeyable entries stay under server, still admitted by the schema. parse_servers_catalog applies the same rules (legacy_aliases is shared) and refuses a malformed legacy entry by position without quoting a value. The schema's [[server]] item description says how it is read.
+    - Not rerun here: the four ah-cli tests above (ah-cli does not build in the cloud VM this step ran in); the ah-cli code is unchanged by this step.
 
 *** Modules to Study & Entry Points
     - crates/ah-config-types/src/lib.rs - Configuration model definitions
@@ -189,9 +203,18 @@
     - crates/ah-cli/src/server_catalog.rs - CLI command handlers for servers subcommand
 
 *** Key Source Files
-    - crates/ah-config-types/src/server.rs - Server catalog configuration types
+    - crates/ah-config-types/src/server.rs - Server catalog configuration types, the legacy [[server]] alias and parse_servers_catalog
+    - crates/config-core/src/loader.rs - parse_layer, which aliases each layer's legacy [[server]] array before the schema check
+    - crates/config-core/tests/legacy_server_array.rs - test_legacy_server_array_aliases_to_servers_catalog
+    - crates/ah-config-types/tests/server_catalog_legacy.rs - the alias rules
     - crates/ah-cli/src/server_catalog.rs - ah servers subcommand implementation
     - crates/ah-cli/src/config.rs - TOML config editing and file writing routines
+
+*** Outstanding Tasks
+    - [ ] Operator approval of the two Spec Changes entries above (Configuration.md alias rules, Remote-Mode.md status row).
+    - [ ] Decision: the alias rules the spec did not state and this step chose — a missing auth_mode reads as ah servers add's default for the same keys (header, or api_key with a key); within one file a keyed [servers.<name>] wins over a legacy entry of that name, and the first legacy entry of a name wins; an entry with no name or url is ignored rather than refused. Because the alias runs per layer, a user-file legacy entry for a name a system or managed file declares keyed overrides that entry's auth_mode with the synthesized one in the merge. Keep these, or choose others?
+    - [ ] Decision: ah servers remove <name> deletes only a [servers.<name>] table; for a name declared as a legacy [[server]] entry it leaves the entry, so the server stays listed. Likewise the inline-key migration (RMODE-AREQ1, server_catalog.rs migrate_inline_api_keys) reads only [servers.<name>] tables, so a legacy entry's inline api_key is used but never moved to keys/<name>.apikey. Should ah servers remove/add and the migration rewrite a legacy entry (ah-cli work), or should Configuration.md retire [[server]] instead of aliasing it?
+    - [ ] Rerun the four ah-cli Verification tests on a host that builds ah-cli (not rerun in this step's VM).
 
 ** M4: Local Daemon Multi-Server Desktop Tray Aggregator
    :PROPERTIES:
