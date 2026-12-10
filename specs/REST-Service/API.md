@@ -1952,7 +1952,11 @@ notifications`, and the full
   timeout counted from the hand-back, after which the deadline rule of
   "After a hand-back" applies.
 - `GET /api/v1/sessions/{id}/commands/{commandId}/pty` is the command's PTY
-  stream, the item's `command.pty`. Read-only; the keys route types.
+  stream, the item's `command.pty`. Read-only; the keys route types. Watching
+  never blocks typing: the recorder serves at most 16 streams per session and
+  counts them apart from the other routes, so open streams never take the
+  capacity the keys, kill and hand-back routes use (`503 too_many_watchers`
+  below).
 
 Both ids are single percent-encoded path segments. `{id}` takes a handle, as
 every `/sessions/{id}/…` route does. `{commandId}` is the `cmd-…` id of the
@@ -1980,6 +1984,13 @@ it.
 - `409 no_terminal`: the command has no pseudo-terminal to stream (`pty`).
 - `400 bad_request`: the keys body is not `{"data": "<base64>"}` with 1 to
   16384 bytes.
+- `503 too_many_watchers` (`pty`): the recorder already streams 16 terminals
+  of the session's commands, the limit it keeps for streams; `message` says
+  so. The stream is refused at once rather than queued. It opens again once
+  another stream of the session ends: its client goes away (the recorder
+  notices within a keep-alive, 5 seconds) or its command's terminal closes.
+  Streams are counted apart from every other request, so open streams never
+  make keys, kill or hand-back fail.
 - `503 recorder_unreachable`: no recorder of the session answers on this
   server's host: the session has not started a recorder or has ended, or it
   runs on another machine (an enrolled executor, a connected server). Also
@@ -7495,7 +7506,7 @@ _Approved 2026-11-27 by ZK (the phone proposal, rough notes)._
 - `POST /api/v1/voice/inbox-mode/next`, `/back` and `/skip` — the inbox voice mode's commands ([Voice-Channel.md → Moving between items](../Voice-Channel.md#moving-between-items)), from any of the call's surfaces, naming it.
 - `POST /api/v1/voice/calls/{callId}/display` — `{ "surface": "<id>" }`: show the call on that surface as its companion display; the surface's page opens `/calls/{callId}?display=large` ([Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities)). ☐ The hub tells the surface with a `display` event on the user's ring stream (`callId`, `title`, `surface`). A page subscribed as that surface (`?surface=<id>`) opens the call; every other page ignores it, and a surface that is not subscribed when it is sent does not get it later. Refused: `404` for an unknown call or one that is over; `422` for a surface the hub does not know, one declared with `screen: "none"`, or the surface that carries the call's audio. The response is `202`, since the hub cannot know that the page opened. _Approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 5)._
 - `PUT /api/v1/voice/surfaces/{surfaceId}` — declare or correct a surface (`label`, capabilities); a capability left out keeps the one declared before, and a body `id` other than the path's is `422`, as is a `kind`, `screen` or input outside the lists of [Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities). `GET /api/v1/voice/surfaces` lists the user's, the one seen last first, each with `lastSeenAt`. A response to a ring declares its surface the same way.
-- `GET /api/v1/voice/call-records?since=…` — the user's calls, call requests and urgent calls alike, with their outcomes, durations, decisions and verdict states, from the records the hub keeps across restarts.
+- `GET /api/v1/voice/call-records?since=…` — the user's calls, call requests and urgent calls alike, with their outcomes, durations, decisions and verdict states, from the records the hub keeps across restarts. ☐ `{ "records": [...] }`, newest first, at most 500, each with `recordId` (the call request's or urgent call's id), `kind` (`call_request` or `urgent_call`), `title`, `callId` (the call an answer opened), `outcome` (as `ring_ended`'s; null while it rings), `answeredOn` (the label of the surface that gave it), `endReason` (why the answered call ended), `origin`, `decisions` (as the call's `decision` events), `verdicts` (`n`, `state`), and `rangAt`, `answeredAt` and `endedAt` (RFC 3339; a duration is the difference). `since` (RFC 3339) keeps the records that rang at or after it. A verdict answered after the hub forgot its call is not recorded.
 - `POST /api/v1/manager/urgent-calls/{callId}/mark` — the user's "was this urgent?" mark, yes or no.
 - `GET /api/v1/manager/urgent-calls?since=…` — the urgent-call records.
 
