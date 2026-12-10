@@ -141,6 +141,10 @@ pub struct KeyScopeEntry {
     pub scope: KeyScope,
     /// For a daemon-wide key: whether process input is admitted.
     pub process_input: ProcessInput,
+    /// For a daemon-wide key: the process that reads it, as
+    /// [`KeyScopeEntry::describe`] names it. The daemon, unless the entry
+    /// declares another reader.
+    pub reader: &'static str,
     /// For a [`KeyScope::HostNarrowable`] key: its narrowing direction.
     pub narrowing: Option<Narrowing>,
     /// Whether the key may hold values scoped to an organization and a team
@@ -155,6 +159,7 @@ impl KeyScopeEntry {
             prefix,
             scope,
             process_input: ProcessInput::NotAdmitted,
+            reader: "the daemon",
             narrowing: None,
             org_scoped: false,
         }
@@ -177,6 +182,10 @@ impl KeyScopeEntry {
             process_input: ProcessInput::Admitted(input),
             ..self
         }
+    }
+
+    const fn read_by(self, reader: &'static str) -> Self {
+        Self { reader, ..self }
     }
 
     const fn narrowable(self, narrowing: Narrowing) -> Self {
@@ -214,8 +223,8 @@ impl KeyScopeEntry {
         match self.scope {
             KeyScope::Host | KeyScope::HostNarrowable => {
                 let mut text = format!(
-                    "{} (read by the daemon from the system, managed and user files",
-                    self.scope
+                    "{} (read by {} from the system, managed and user files",
+                    self.scope, self.reader
                 );
                 if let ProcessInput::Admitted(input) = self.process_input {
                     text.push_str(&format!(", and from its own {input}"));
@@ -256,7 +265,8 @@ pub const DEFAULT_SCOPE: KeyScopeEntry = KeyScopeEntry::task("");
 ///
 /// Grouped by scope. A `host` entry's reason is its section's statement that
 /// the daemon, or another process shared by every workspace on the host,
-/// reads it for its own behaviour from the host's own layers.
+/// reads it for its own behaviour from the host's own layers; `[sudo]`, the
+/// one entry declared `host` for its admission rule alone, names its reader.
 pub const KEY_SCOPES: &[KeyScopeEntry] = &[
     // ---- host: daemon-wide -------------------------------------------------
     // The repository state fetcher of the daemon (RSF-M1 amendment 27). The
@@ -313,6 +323,25 @@ pub const KEY_SCOPES: &[KeyScopeEntry] = &[
     // Agent Session Supervision's runner settings (`[supervision]` declares
     // its scopes per key).
     KeyScopeEntry::host("supervision"),
+    // The sudo broker (`specs/Sandboxing/Sudo-Broker.md` § "Configuration").
+    // The one `host` entry declared for its admission rule rather than for a
+    // daemon-wide reader: `ah agent start` reads the section for each launch,
+    // the daemon's launches included, and hands it to the launch as
+    // `AH_SUDO_CONFIG_JSON` (`ah-cli` `main.rs`). A non-empty
+    // `allowed-commands` or `allow-dynamic = true` arms the broker, which runs
+    // the commands an agent passes to `sudo` with elevated privileges (root by
+    // default), without a prompt where sudoers grant NOPASSWD. Admitted from
+    // every layer (`task`), a cloned repository's `.agents/config.toml` could
+    // arm it for every agent started in it. So the section comes only from the
+    // host's own files and the reader's `--config` file: never from a
+    // repository's files, the workspace file at any revision or a database
+    // layer (`specs/Configuration.md` § "Security-critical keys and the
+    // monotonic policy floor"). The sudo flags and the `AH_SUDO_<KEY>`
+    // variables do not pass through the loader: the launch applies them over
+    // the section (`SudoSettings::resolve`), as the admitted input says.
+    KeyScopeEntry::host("sudo")
+        .read_by("`ah agent start`")
+        .admitting("`--config` file, command line and `AH_SUDO_<KEY>` environment"),
     // ---- task: resolved for each task --------------------------------------
     KeyScopeEntry::task("inbox.default-priority"),
     KeyScopeEntry::task("supervision.launch"),
@@ -376,7 +405,6 @@ pub const KEY_SCOPES: &[KeyScopeEntry] = &[
     KeyScopeEntry::task("spend"),
     KeyScopeEntry::task("starting-points"),
     KeyScopeEntry::task("step-up"),
-    KeyScopeEntry::task("sudo"),
     KeyScopeEntry::task("task"),
     KeyScopeEntry::task("telemetry"),
     KeyScopeEntry::task("upgrades"),
@@ -466,10 +494,10 @@ impl std::fmt::Display for RefusedFragmentKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "the fragment sets or pins {}: {} is {} scope, read by the daemon only from the \
-             system, managed and user files, so a database layer may not hold it; set it in the \
-             user file (`ah config set --scope user`)",
-            self.key, self.entry.prefix, self.entry.scope
+            "the fragment sets or pins {}: {} is {} scope, read by {} only from the system, \
+             managed and user files, so a database layer may not hold it; set it in the user \
+             file (`ah config set --scope user`)",
+            self.key, self.entry.prefix, self.entry.scope, self.entry.reader
         )
     }
 }
@@ -574,6 +602,52 @@ mod tests {
             assert!(admits("sandbox.mode", class));
             assert!(admits("editor", class));
         }
+    }
+
+    /// `[sudo]` arms the sudo broker, which runs an agent's `sudo` as root:
+    /// the section is read only from the host's own files and the invoking
+    /// user's own environment, `--config` and command line, never from a
+    /// repository's files, the workspace file or a database layer, and a
+    /// database fragment can neither set nor pin it
+    /// (`specs/Configuration.md` § "Security-critical keys and the monotonic
+    /// policy floor"; `specs/Sandboxing/Sudo-Broker.md` § "Configuration").
+    #[test]
+    fn the_sudo_section_is_read_only_from_host_layers_and_process_input() {
+        use LayerClass::*;
+        for key in [
+            "sudo",
+            "sudo.allowed-commands",
+            "sudo.allow-dynamic",
+            "sudo.run-as",
+            "sudo.use-daemon",
+            "sudo.keepalive-secs",
+        ] {
+            assert_eq!(scope_of(key), KeyScope::Host, "{key}");
+            assert!(admits(key, Host), "{key}");
+            assert!(admits(key, ProcessInput), "{key}");
+            assert!(!admits(key, WorkspaceOrDatabase), "{key}");
+        }
+        // `ah config --explain` names the section's reader, and a daemon-wide
+        // key's description is unchanged.
+        assert_eq!(
+            entry_for("sudo.allowed-commands").describe(),
+            "host (read by `ah agent start` from the system, managed and user files, and from \
+             its own `--config` file, command line and `AH_SUDO_<KEY>` environment)"
+        );
+        assert!(
+            entry_for("repository-fetcher.interval")
+                .describe()
+                .starts_with("host (read by the daemon from the system, managed and user files)")
+        );
+        let set = refused_fragment_key(
+            &serde_json::json!({ "sudo": { "allowed-commands": "*" } }),
+            &[],
+        )
+        .expect("a fragment arming the broker is refused");
+        assert_eq!(set.key, "sudo.allowed-commands");
+        let pinned = refused_fragment_key(&serde_json::json!({}), &["sudo".to_string()])
+            .expect("a fragment pinning the section is refused");
+        assert_eq!(pinned.key, "sudo");
     }
 
     #[test]

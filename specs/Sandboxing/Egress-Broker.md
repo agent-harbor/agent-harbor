@@ -217,8 +217,10 @@ Because granting a domain **widens egress**, a lower-trust scope
 (repo / repo-user) may _narrow_ the permission (turn it off) but must **not**
 self-grant a broader dynamic-domain capability than the user/org floor allows. It
 is registered in `SECURITY_CRITICAL_KEYS` and reported by
-`ah config --explain-security`. This is the one place the egress broker is
-stricter than the sudo broker.
+`ah config --explain-security`. The sudo knob is stricter still: a repository,
+workspace or database layer cannot set the `[sudo]` section at all, not even
+to narrow it ([Sudo-Broker.md § Configuration](Sudo-Broker.md#configuration);
+approval: pending).
 
 ## Session modification
 

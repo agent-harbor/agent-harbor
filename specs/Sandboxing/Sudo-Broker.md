@@ -671,8 +671,13 @@ requests take the same path
 
 ## Configuration
 
-A new `[sudo]` section, following the standard precedence (CLI > `--config` >
-env > repo-user > repo > user > system) and dash/`AH_`-underscore mapping:
+A new `[sudo]` section, with the dash/`AH_`-underscore mapping. The section is
+**user/system-only**: `ah agent start` loads it from the system, managed and
+user files and its own `--config` file, never from a repository's
+`.agents/config.toml` or `.agents/config.user.toml`, the workspace file at any
+revision, or a database (organization, team, workspace or repository) layer,
+and applies the `AH_SUDO_<KEY>` variables and its flags over it (CLI > env >
+`--config` > user > managed > system):
 
 ```toml
 [sudo]
@@ -685,8 +690,35 @@ keepalive-secs  = 60                    # AH_SUDO_KEEPALIVE_SECS
 
 These are added to `configuration-keys-inventory.md` and the config JSON schema.
 
+_**Proposed** amendment, 2026-12-10 (approval: pending)._ The section used to
+be loaded from every configuration layer (repo-user > repo > user > system
+among the files), so a cloned repository's `.agents/config.toml` holding
+`[sudo] allowed-commands = "*"` armed the broker for every agent started in
+it, and the agent's `sudo` commands then ran as root, without a prompt on a
+host whose sudoers grant NOPASSWD. Arming the broker relaxes a
+security control, and a repository is untrusted input that may not relax one
+([Configuration.md § Security-critical keys and the monotonic policy floor](../Configuration.md#security-critical-keys-and-the-monotonic-policy-floor)).
+So `ah_config_types::key_scopes` declares the whole section `host` scope with
+process input admitted
+([Configuration.md § Key scopes](../Configuration.md#key-scopes-daemon-wide-and-task-scoped-keys)):
+the loader removes a value any other layer sets before the merge, and warns,
+naming the key and the layer, never the value. A repository that needs
+privileged commands names them for its users; each user who agrees puts them
+in their own user file or passes `--allowed-sudo-commands`. The
+`[sandbox.sudo]` table, which embeds the same keys
+([Configuration.md § `[sudo]` Section](../Configuration.md#sudo-section)), is
+still `task` scope; whether it follows is open. An execution profile's `sudo`,
+refused only from untrusted tiers ([Execution-Profiles.md](../Execution-Profiles.md)),
+and a task request's `sudo` are separate inputs that this amendment does not
+change.
+
 ## Security considerations
 
+- **Configuration source** (proposed with the amendment in
+  [Configuration](#configuration)): a repository, a workspace or a database
+  layer cannot arm the broker or set any of its keys; only the user's and the
+  system's own configuration and the invoking user's flags, `--config` file
+  and environment can.
 - **Bypass resistance**: PATH shim + interpose fallback close the
   absolute-path and direct-API gaps. The policy engine canonicalizes the
   program path itself.

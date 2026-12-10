@@ -24,14 +24,25 @@
 //! broker**; supplying neither leaves `sudo` unavailable (the default, unchanged
 //! behavior).
 //!
-//! # Precedence
+//! # Scope and precedence
 //!
-//! Resolved with the standard precedence (highest first):
+//! Arming the broker lets an agent run commands with elevated privileges
+//! (root by default), so the section is not settable from a repository or a
+//! task's workspace and database layers: it is `host` scope with the invoking
+//! user's process input admitted ([`crate::key_scopes`]). The loader takes it
+//! from the system, managed and user files and the `--config` file, and
+//! `ah agent start` applies the `AH_SUDO_*` variables and its sudo flags over
+//! it, so the precedence is (highest first):
 //!
 //! 1. CLI flags (e.g. `--allow-dynamic-sudo`)
 //! 2. Environment variables (e.g. `AH_SUDO_ALLOW_DYNAMIC`)
 //! 3. CLI config file (via `--config`)
-//! 4. Repo-user config / repo config / user config / system config
+//! 4. User config / managed config / system config
+//!
+//! A value in a repository's `.agents/config.toml` or `.agents/config.user.toml`,
+//! the workspace file or a database layer is removed at load and reported as
+//! a warning naming the key and the layer (`specs/Configuration.md` §
+//! "Enforcement at load").
 
 use serde::{Deserialize, Serialize};
 
