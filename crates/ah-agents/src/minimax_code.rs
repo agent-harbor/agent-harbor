@@ -108,6 +108,12 @@ const PLACEHOLDER_API_KEY: &str = "agent-harbor-placeholder";
 /// ([`MINIMAX_CODE_API_KEY_ROLE`]).
 const MCODE_PROVIDER_API_KEY: &str = "MCODE_PROVIDER_API_KEY";
 
+/// The variable that carries the session account's MiniMax region to a
+/// launch: the account's `region` companion (`global` or `cn`,
+/// `ah_subscriptions::coding_plan::MINIMAX_REGION_COMPANION`), `global` when
+/// the launch names none.
+pub const MINIMAX_ACCOUNT_REGION_ENV: &str = "AH_MINIMAX_REGION";
+
 /// Agent Harbor's hook plugin, relative to the launch HOME (see the module
 /// docs). A plugin directory in the `local` marketplace is enabled as found.
 pub const AH_PLUGIN_DIR: &str = ".minimax/plugins/agent-harbor";
@@ -1522,6 +1528,72 @@ pub(crate) mod tests {
             MinimaxCodeAgent::model_flag(Some("  ")).is_none(),
             "a blank model names none",
         );
+    }
+
+    /// `issues/2026-11-30-the-minimax-code-adapter-never-sets-mavis-region-…`:
+    /// `mcode` picks its region from `MAVIS_REGION` and falls back to China
+    /// when it is unset (spec § "Measured behaviour", Hosts), so every launch
+    /// surface carries the account's region: `en` for a `global` account (the
+    /// default when the launch names none), `cn` for a `cn` one. A region the
+    /// launch's own `env_vars` spell as `MAVIS_REGION` does not displace the
+    /// account's. `MINIMAX_DATA_DIR` is the control: it is set on every launch
+    /// whatever the region.
+    #[tokio::test]
+    async fn minimax_code_every_launch_carries_the_accounts_mavis_region() {
+        let log = TestLog::new("minimax_code_every_launch_carries_the_accounts_mavis_region");
+        let agent = MinimaxCodeAgent::with_binary("mcode");
+        // (account region as the launch names it, the MAVIS_REGION expected)
+        let accounts: [(Option<&str>, &str); 4] =
+            [(None, "en"), (Some("global"), "en"), (Some(" CN "), "cn"), (Some("cn"), "cn")];
+        for (account_region, expected) in accounts {
+            let surfaces: [(&str, Option<&str>, MinimaxCodeLaunchMode); 4] = [
+                ("tui", None, MinimaxCodeLaunchMode::Tui { session: None }),
+                ("exec", None, MinimaxCodeLaunchMode::Exec { session: None }),
+                (
+                    "exec at an endpoint",
+                    Some("http://127.0.0.1:4141"),
+                    MinimaxCodeLaunchMode::Exec { session: None },
+                ),
+                ("acp", None, MinimaxCodeLaunchMode::Acp),
+            ];
+            for (surface, endpoint, mode) in surfaces {
+                let home = TempDir::new().unwrap();
+                let work = TempDir::new().unwrap();
+                let mut config = base_config(home.path(), work.path()).prompt("hello");
+                if let Some(endpoint) = endpoint {
+                    config = config.api_server(endpoint);
+                }
+                // A stray launch-level MAVIS_REGION naming the other region.
+                let stray = if expected == "en" { "cn" } else { "en" };
+                config.env_vars = vec![("MAVIS_REGION".to_string(), stray.to_string())];
+                if let Some(region) = account_region {
+                    config
+                        .env_vars
+                        .push((MINIMAX_ACCOUNT_REGION_ENV.to_string(), region.to_string()));
+                }
+                let cmd = agent
+                    .prepare_launch_mode(config, mode)
+                    .await
+                    .unwrap_or_else(|err| log.fail(&format!("prepare {surface}: {err}")));
+                let env = envs(&cmd);
+                log.record(
+                    &format!("{surface}, account region {account_region:?}"),
+                    &format!("{env:?}"),
+                );
+                log.check(
+                    env.get("MINIMAX_DATA_DIR").is_some_and(Option::is_some),
+                    &format!("{surface}: MINIMAX_DATA_DIR is set (control)"),
+                );
+                log.check(
+                    env.get("MAVIS_REGION") == Some(&Some(expected.to_string())),
+                    &format!(
+                        "{surface}, account region {account_region:?}: MAVIS_REGION is \
+                         {expected}, got {:?}",
+                        env.get("MAVIS_REGION")
+                    ),
+                );
+            }
+        }
     }
 
     /// The caller's own home is never written to: an endpoint or MCP servers
