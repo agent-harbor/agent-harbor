@@ -1530,6 +1530,50 @@ impl<'a> ScheduledTasksStore<'a> {
         Ok(result.rows_affected() == 1)
     }
 
+    /// Give an `Enabled` task stored with no `next_fire_at` the one computed
+    /// for it: the Runner's start-up repair of rows written by builds that
+    /// stored none (issue
+    /// `2026-11-08-scheduled-tasks-created-before-the-next-fire-fix-never-fire-after-an-upgrade`;
+    /// `specs/Scheduled-Tasks.md` § "Scheduled tasks (CRUD)").
+    ///
+    /// Only `next_fire_at` and `updated_at` are written, and only while the
+    /// row is still `Enabled`, not retired, has no `next_fire_at` and keeps
+    /// `task`'s schedule (the one `next_fire_at` was computed from). A
+    /// concurrent `PATCH`, pause or retirement from another host therefore
+    /// stands, and a second Runner's pass is a no-op. Returns whether the row
+    /// was written.
+    pub async fn set_missing_next_fire_at(
+        &self,
+        task: &ScheduledTask,
+        next_fire_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<bool, DbError> {
+        let mut tx = self.begin_tenant_operation(&task.org_id).await?;
+        let schedule_json = serde_json::to_string(&task.schedule)?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            r#"
+            UPDATE scheduled_tasks
+            SET next_fire_at = ?, updated_at = ?
+            WHERE id = ? AND org_id = ?
+              AND status = 'Enabled'
+              AND retired_at IS NULL
+              AND next_fire_at IS NULL
+              AND schedule_spec_json = ?
+            "#,
+        );
+        let result = sqlx::query(&sql)
+            .bind(next_fire_at.to_rfc3339())
+            .bind(now.to_rfc3339())
+            .bind(&task.id)
+            .bind(&task.org_id)
+            .bind(schedule_json)
+            .execute(tx.as_mut())
+            .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     /// The earliest `paused_until` after `now` among held tasks (`Paused` or
     /// `Enabled`), across tenants: the runner wakes for it.
     pub async fn earliest_hold_end(

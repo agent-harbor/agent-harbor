@@ -281,6 +281,12 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
     pub async fn run(mut self) -> Result<(), RunnerError> {
         let tag = self.log_tag().to_string();
         info!(target: "ah_scheduled_tasks_runtime", tag = %tag, "Runner started");
+        // Give every `Enabled` task stored with no `next_fire_at` (by a
+        // build before the next-fire fix) its next fire, before anything
+        // reads `next_fire_at`: `misfire_reconcile` and `due_now` skip such
+        // rows, so without it they never fire.
+        let now = self.clock.now();
+        self.repair_missing_next_fires(now).await;
         // S.5: reconcile missed fires before entering the main loop.
         // Per-row failures are logged but don't abort startup --
         // catastrophic store errors propagate via `?`.
@@ -1007,6 +1013,60 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
             info!(target: "ah_scheduled_tasks_runtime", tag = %tag, deleted, "history reaper pruned run rows");
         }
         deleted
+    }
+
+    /// Start-up repair of `Enabled` tasks that have no `next_fire_at`.
+    ///
+    /// Builds before the next-fire fix stored REST-created tasks with
+    /// `next_fire_at = NULL`; [`ScheduledTasksStore::due_now`] and
+    /// [`Self::misfire_reconcile`] skip such rows, so they never fire (issue
+    /// `2026-11-08-scheduled-tasks-created-before-the-next-fire-fix-never-fire-after-an-upgrade`).
+    /// `specs/Scheduled-Tasks.md` has `next_fire_at` null on an `Enabled`
+    /// task only once its rule is exhausted, so each such row gets
+    /// [`scheduled_next_fire_at`] from `now`, as `resume` computes it: fires
+    /// missed while the row had none are not caught up.
+    ///
+    /// An exhausted schedule computes `None` and is left as it is, and one
+    /// that does not evaluate is logged and left, so the pass is idempotent.
+    /// The write is conditional
+    /// ([`ScheduledTasksStore::set_missing_next_fire_at`]): a concurrent edit,
+    /// pause or another Runner's repair stands. Errors are logged, never
+    /// propagated. Returns how many tasks were given a next fire.
+    pub async fn repair_missing_next_fires(&self, now: DateTime<Utc>) -> usize {
+        let tag = self.log_tag().to_string();
+        let store = ScheduledTasksStore::new(&self.pool);
+        let tasks = match store.list_all_enabled_tasks().await {
+            Ok(tasks) => tasks,
+            Err(e) => {
+                warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, error = %e, "listing enabled tasks for the next-fire repair failed");
+                return 0;
+            }
+        };
+        let mut repaired = 0;
+        for task in tasks.iter().filter(|task| task.next_fire_at.is_none()) {
+            let next = match scheduled_next_fire_at(task, now) {
+                Ok(Some(next)) => next,
+                // Exhausted: `NULL` is its correct `next_fire_at`.
+                Ok(None) => continue,
+                Err(e) => {
+                    warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, error = %e, "an enabled task has no next fire and its schedule does not evaluate; left as it is");
+                    continue;
+                }
+            };
+            match store.set_missing_next_fire_at(task, next, now).await {
+                Ok(true) => {
+                    info!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, next_fire_at = %next, "gave an enabled task with no next fire its next fire");
+                    repaired += 1;
+                }
+                Ok(false) => {
+                    debug!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, "next-fire repair skipped: the task changed since it was read");
+                }
+                Err(e) => {
+                    warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, error = %e, "failed to store the repaired next fire");
+                }
+            }
+        }
+        repaired
     }
 
     /// S.5 misfire reconciler.  Runs once at Runner startup.  For each

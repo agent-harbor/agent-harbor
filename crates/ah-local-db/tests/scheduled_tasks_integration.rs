@@ -467,3 +467,89 @@ async fn has_in_flight_run_false_when_all_finished() {
         .unwrap();
     assert!(!store.has_in_flight_run(TENANT_A, &task.id).await.unwrap());
 }
+
+/// `set_missing_next_fire_at` (the Runner's start-up repair of an `Enabled`
+/// task stored with no `next_fire_at`) writes `next_fire_at` only on a row
+/// that is still `Enabled`, has none and keeps the schedule it was computed
+/// from; a row that already has one, is no longer `Enabled`, or whose
+/// schedule was edited is left untouched, so a concurrent edit stands
+/// (`2026-11-08-scheduled-tasks-created-before-the-next-fire-fix-never-fire-after-an-upgrade`).
+#[tokio::test]
+async fn set_missing_next_fire_at_writes_only_an_enabled_row_without_one() {
+    let (db, _dir) = fresh_db().await;
+    let store = ScheduledTasksStore::new(db.pool());
+    let now = t0();
+    let next = now + Duration::minutes(5);
+
+    // An `Enabled` row with no next fire: repaired.
+    let mut legacy = sample_task(TENANT_A, "legacy");
+    legacy.next_fire_at = None;
+    store.create_task(&legacy).await.unwrap();
+    assert!(store.set_missing_next_fire_at(&legacy, next, now).await.unwrap());
+    let row = store.get_task(TENANT_A, &legacy.id).await.unwrap().unwrap();
+    assert_eq!(row.next_fire_at, Some(next));
+    assert_eq!(row.updated_at, now);
+    assert_eq!(row.status, ScheduledTaskStatus::Enabled);
+    // Only `next_fire_at` and `updated_at` change.
+    assert_eq!(
+        ScheduledTask {
+            next_fire_at: None,
+            updated_at: legacy.updated_at,
+            ..row
+        },
+        legacy
+    );
+    // A second write (another host's pass) finds it repaired.
+    assert!(
+        !store
+            .set_missing_next_fire_at(&legacy, next + Duration::minutes(1), now)
+            .await
+            .unwrap()
+    );
+    let row = store.get_task(TENANT_A, &legacy.id).await.unwrap().unwrap();
+    assert_eq!(row.next_fire_at, Some(next));
+
+    // A row that already has a next fire: untouched.
+    let scheduled = sample_task(TENANT_A, "scheduled");
+    store.create_task(&scheduled).await.unwrap();
+    assert!(!store.set_missing_next_fire_at(&scheduled, next, now).await.unwrap());
+    let row = store.get_task(TENANT_A, &scheduled.id).await.unwrap().unwrap();
+    assert_eq!(row, scheduled);
+
+    // A row read `Enabled` but paused since: untouched.
+    let mut paused = sample_task(TENANT_A, "paused");
+    paused.next_fire_at = None;
+    store.create_task(&paused).await.unwrap();
+    store
+        .update_task(&ScheduledTask {
+            status: ScheduledTaskStatus::Paused,
+            ..paused.clone()
+        })
+        .await
+        .unwrap();
+    assert!(!store.set_missing_next_fire_at(&paused, next, now).await.unwrap());
+    let row = store.get_task(TENANT_A, &paused.id).await.unwrap().unwrap();
+    assert_eq!(row.status, ScheduledTaskStatus::Paused);
+    assert_eq!(row.next_fire_at, None);
+
+    // A row whose schedule was edited since it was read: untouched.
+    let mut edited = sample_task(TENANT_A, "edited");
+    edited.next_fire_at = None;
+    store.create_task(&edited).await.unwrap();
+    let mut stale = edited.clone();
+    stale.schedule.trigger = ScheduleTrigger::Cron {
+        expression: "0 10 * * *".into(),
+    };
+    assert!(!store.set_missing_next_fire_at(&stale, next, now).await.unwrap());
+    let row = store.get_task(TENANT_A, &edited.id).await.unwrap().unwrap();
+    assert_eq!(row, edited);
+
+    // A cross-tenant write is a no-op.
+    let mut other_tenant = legacy.clone();
+    other_tenant.id = edited.id.clone();
+    other_tenant.org_id = TENANT_B.to_string();
+    other_tenant.schedule = edited.schedule.clone();
+    assert!(!store.set_missing_next_fire_at(&other_tenant, next, now).await.unwrap());
+    let row = store.get_task(TENANT_A, &edited.id).await.unwrap().unwrap();
+    assert_eq!(row.next_fire_at, None);
+}

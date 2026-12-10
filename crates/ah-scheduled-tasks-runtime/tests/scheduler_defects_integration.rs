@@ -16,7 +16,10 @@
 //! - a task paused until an instant resumes then, without a catch-up
 //!   (`2026-10-11-a-paused-scheduled-task-never-resumes-at-paused-until`);
 //! - the history reaper runs at startup and daily on the Runner's clock
-//!   (`2026-10-11-scheduled-task-run-history-is-never-reaped`).
+//!   (`2026-10-11-scheduled-task-run-history-is-never-reaped`);
+//! - an `Enabled` task stored with no `next_fire_at` by a build before the
+//!   next-fire fix gets one at Runner start-up and fires
+//!   (`2026-11-08-scheduled-tasks-created-before-the-next-fire-fix-never-fire-after-an-upgrade`).
 //!
 //! # Stand-ins
 //!
@@ -574,7 +577,10 @@ async fn insert_terminal_runs(
 async fn the_history_reaper_runs_at_startup_and_daily() {
     let (db, _dir) = fresh_db().await;
     let store = ScheduledTasksStore::new(db.pool());
+    // `Paused`, so it never fires and only the reaper changes its run count
+    // (an `Enabled` task with no `next_fire_at` is given one at start-up).
     let task = ScheduledTask {
+        status: ScheduledTaskStatus::Paused,
         history_retention: HistoryRetention {
             max_runs: Some(2),
             max_age_days: None,
@@ -625,6 +631,72 @@ async fn the_history_reaper_runs_at_startup_and_daily() {
         store.list_runs(TENANT, &task.id, 10).await.unwrap().len() == 2
     })
     .await;
+
+    let _ = handle.shutdown_tx.send(());
+    let _ = tokio::time::timeout(StdDuration::from_secs(2), join).await;
+}
+
+/// An `Enabled` task stored with no `next_fire_at` — as every REST-created
+/// task was before the next-fire fix — gets one when the Runner starts, from
+/// the Runner's clock (no fire it missed is caught up), and then fires on it;
+/// a task that is not `Enabled` keeps none
+/// (`2026-11-08-scheduled-tasks-created-before-the-next-fire-fix-never-fire-after-an-upgrade`).
+#[tokio::test]
+#[file_serial(scheduled_tasks_runtime)]
+async fn an_enabled_task_left_without_a_next_fire_fires_after_a_runner_start() {
+    let (db, _dir) = fresh_db().await;
+    let store = ScheduledTasksStore::new(db.pool());
+    let legacy = every_minute_task("legacy", None);
+    store.create_task(&legacy).await.unwrap();
+    let paused = ScheduledTask {
+        status: ScheduledTaskStatus::Paused,
+        ..every_minute_task("paused-legacy", None)
+    };
+    store.create_task(&paused).await.unwrap();
+    let clock = StubClock::new(t0());
+    let dispatcher = TrackingDispatcher::default();
+    let (runner, handle) = Runner::new(
+        db.pool().clone(),
+        clock.clone(),
+        dispatcher.clone(),
+        config(),
+    );
+    let join = tokio::spawn(runner.run());
+
+    // The start-up pass computes the next fire from the Runner's clock (no
+    // fire missed while the row had none is caught up): one minute on.
+    wait_for("the start-up repair of the legacy task", || async {
+        let row = store.get_task(TENANT, &legacy.id).await.unwrap().unwrap();
+        row.next_fire_at.is_some()
+    })
+    .await;
+    let row = store.get_task(TENANT, &legacy.id).await.unwrap().unwrap();
+    assert_eq!(
+        row.next_fire_at,
+        Some(t0() + ChronoDuration::seconds(60)),
+        "{row:?}"
+    );
+    assert!(dispatcher.launched().is_empty(), "fired before it was due");
+
+    clock.set(t0() + ChronoDuration::seconds(61));
+    wait_for("the legacy task to be dispatched", || async {
+        dispatcher.launched().len() == 1
+    })
+    .await;
+    let row = store.get_task(TENANT, &legacy.id).await.unwrap().unwrap();
+    assert_eq!(row.status, ScheduledTaskStatus::Enabled);
+    assert_eq!(
+        row.next_fire_at,
+        Some(t0() + ChronoDuration::seconds(120)),
+        "the fired task carries its following fire: {row:?}"
+    );
+    let runs = store.list_runs(TENANT, &legacy.id, 10).await.unwrap();
+    assert_eq!(runs.len(), 1, "one fire, no catch-up: {runs:?}");
+
+    let row = store.get_task(TENANT, &paused.id).await.unwrap().unwrap();
+    assert_eq!(row.status, ScheduledTaskStatus::Paused);
+    assert_eq!(row.next_fire_at, None, "a paused task gets no next fire");
+    assert!(store.list_runs(TENANT, &paused.id, 10).await.unwrap().is_empty());
 
     let _ = handle.shutdown_tx.send(());
     let _ = tokio::time::timeout(StdDuration::from_secs(2), join).await;
