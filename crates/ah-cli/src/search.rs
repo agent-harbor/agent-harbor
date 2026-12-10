@@ -36,7 +36,9 @@ use std::sync::Arc;
 
 use crate::config::ConfigResult;
 use crate::rest_cli::RestTargetArgs;
-use crate::session_search_cmd::{SessionOutput, run_session_search};
+use crate::session_search_cmd::{
+    SessionOutput, SessionSearchExit, SessionSearchRequest, SessionView, run_session_search,
+};
 
 #[derive(Args)]
 pub struct SearchArgs {
@@ -70,9 +72,25 @@ pub struct SearchArgs {
     pub sessions: bool,
 
     /// With `--sessions`: only sessions of this agent (`claude-code`,
-    /// `codex`, …).
+    /// `codex`, …). A shorthand for the operator `agent:<AGENT>`, which is
+    /// appended to the query.
     #[arg(long, value_name = "AGENT", requires = "sessions")]
     pub agent: Option<String>,
+
+    /// With `--sessions`: print only the number of hits (at most `--limit`,
+    /// which defaults to the hub's maximum of 100 here).
+    #[arg(long, requires = "sessions", conflicts_with = "ids_only")]
+    pub count: bool,
+
+    /// With `--sessions`: print only the session id of each hit, one per
+    /// line.
+    #[arg(long = "ids-only", requires = "sessions")]
+    pub ids_only: bool,
+
+    /// Print the session-search query language (its keys, from the key
+    /// catalogue, and examples) and what the hub serves of it today.
+    #[arg(long = "help-query")]
+    pub help_query: bool,
 
     /// The server a `--sessions` search asks.
     #[command(flatten)]
@@ -88,7 +106,10 @@ pub struct SearchArgs {
     #[arg(long)]
     pub limit: Option<usize>,
 
-    /// Output format
+    /// Output format. With `--sessions`, `json` and `jsonl` are the
+    /// versioned machine-readable forms of `specs/CLI/search.md`, and the
+    /// exit status is 0 with hits, 3 with none, 2 for a refused query and 1
+    /// for a failed request.
     #[arg(long, value_enum, default_value = "text")]
     pub format: OutputFormat,
 }
@@ -128,6 +149,9 @@ pub enum OutputFormat {
     /// One row per hit (`--sessions`); for documents the same as `text`.
     Table,
     Json,
+    /// One JSON object per line: for `--sessions` one per hit and a summary
+    /// last; for documents one per result.
+    Jsonl,
 }
 
 /// The `[semantic-index]` settings of `config`: every layer's section, lowest
@@ -154,21 +178,51 @@ pub fn search_settings(config: &ConfigResult) -> anyhow::Result<SearchSettings> 
 
 /// Execute the search command.
 pub async fn run(args: &SearchArgs, repo_root: &Path, config: &ConfigResult) -> anyhow::Result<()> {
+    if args.help_query {
+        print!("{}", session_query_help());
+        return Ok(());
+    }
     if args.sessions {
         if args.command.is_some() || args.query.is_empty() {
-            anyhow::bail!("Usage: ah search --sessions [--server <NAME>] <QUERY>");
+            return Err(SessionSearchExit {
+                status: crate::session_search_cmd::EXIT_USAGE,
+                message: Some(
+                    "Usage: ah search --sessions [--server <NAME>] <QUERY> (ah search --help-query for the language)"
+                        .to_string(),
+                ),
+            }
+            .into());
         }
         let output = match args.format {
             OutputFormat::Json => SessionOutput::Json,
+            OutputFormat::Jsonl => SessionOutput::Jsonl,
             OutputFormat::Text | OutputFormat::Table => SessionOutput::Table,
         };
+        let view = if args.count {
+            SessionView::Count
+        } else if args.ids_only {
+            SessionView::Ids
+        } else {
+            SessionView::Hits
+        };
+        // A count asks for as many hits as the hub returns, unless a limit
+        // is given: it counts what one request returns.
+        let default_limit = if args.count {
+            ah_rest_api_contract::SESSION_SEARCH_MAX_LIMIT
+        } else {
+            ah_semantic_index::settings::DEFAULT_MAX_RESULTS
+        };
+        let query = args.query.join(" ");
         return run_session_search(
             &args.rest,
             &config.config,
-            &args.query.join(" "),
-            args.limit.unwrap_or(ah_semantic_index::settings::DEFAULT_MAX_RESULTS),
-            args.agent.as_deref(),
-            output,
+            &SessionSearchRequest {
+                query: &query,
+                agent: args.agent.as_deref(),
+                limit: args.limit.unwrap_or(default_limit),
+                output,
+                view,
+            },
         )
         .await;
     }
@@ -518,6 +572,7 @@ async fn run_search(
                 Ok(())
             }
             OutputFormat::Json => print_json(&report.results),
+            OutputFormat::Jsonl => print_jsonl(&report.results),
         };
     }
 
@@ -546,6 +601,7 @@ async fn run_search(
             Ok(())
         }
         OutputFormat::Json => print_json(&report.results),
+        OutputFormat::Jsonl => print_jsonl(&report.results),
     }
 }
 
@@ -614,6 +670,36 @@ fn coverage_note(vectors: &VectorCoverage) -> Option<String> {
     Some(note)
 }
 
+/// What `ah search --help-query` prints: the language, generated from the
+/// key catalogue ([`ah_search_query::help::language_help`]), then what
+/// today's hub serves of it ([`crate::session_search_query::SEARCH_ENDPOINT`])
+/// and how the CLI reports a query.
+pub fn session_query_help() -> String {
+    use crate::session_search_query::SEARCH_ENDPOINT;
+    let mut out = ah_search_query::help::language_help();
+    let served: Vec<String> =
+        SEARCH_ENDPOINT.filter_keys.iter().map(|key| format!("{key}:")).collect();
+    out.push_str(&format!(
+        "\nSERVED BY THE HUB TODAY (ah search --sessions)\n  \
+         Plain words and URLs, and {} with one value. Every other operator parses, but the\n  \
+         command refuses it (not_served, exit 2) until the hub reads the language;\n  \
+         it is never dropped or filtered on this side. An exclusion (-word) is refused\n  \
+         too: the hub would read it as the word it excludes. ah session show --around\n  \
+         takes plain words.\n",
+        served.join(", ")
+    ));
+    out.push_str(
+        "\nERRORS\n  \
+         A refused query is printed with a caret under each operator at fault\n  \
+         (--format json|jsonl: an object with code, operator, position, start,\n  \
+         end, message; positions count characters from 0). The hub is not asked.\n\n\
+         FLAGS\n  \
+         --agent <a> is agent:<a>. --count, --ids-only, --format table|json|jsonl.\n  \
+         Exit status: 0 hits, 3 no hits, 2 refused query, 1 failed request.\n",
+    );
+    out
+}
+
 /// Each result as `<n>. <location> (<score>%) [<type>]`, its title and
 /// snippet. The location is `path#anchor` of the section (SI-AREQ3), with
 /// the repository in front in a workspace (SI-AREQ4).
@@ -650,6 +736,14 @@ fn print_text_results<'a>(
 /// `repository`.
 fn print_json<T: serde::Serialize>(results: &[T]) -> anyhow::Result<()> {
     println!("{}", serde_json::to_string_pretty(results)?);
+    Ok(())
+}
+
+/// The results as JSON Lines: one compact object per line, in rank order.
+fn print_jsonl<T: serde::Serialize>(results: &[T]) -> anyhow::Result<()> {
+    for result in results {
+        println!("{}", serde_json::to_string(result)?);
+    }
     Ok(())
 }
 

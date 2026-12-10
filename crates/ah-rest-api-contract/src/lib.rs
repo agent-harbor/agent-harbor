@@ -7,6 +7,7 @@
 //! as specified in REST-Service.md. These types are shared between
 //! the mock server, production server, and REST client implementations.
 
+pub mod account_handoff;
 pub mod account_limits;
 pub mod account_picker;
 pub mod account_switch;
@@ -17,6 +18,7 @@ pub mod budget_approval;
 pub mod capability_policy;
 pub mod channels;
 pub mod client_attention;
+pub mod completion_criteria;
 pub mod composer_autocomplete;
 pub mod compute_orders;
 pub mod connector_catalog;
@@ -48,6 +50,9 @@ pub mod proposals;
 pub mod recording;
 pub mod redaction;
 pub mod related_options;
+/// The session-driving routes the published contract declares.
+#[cfg(feature = "utoipa")]
+pub mod routes;
 pub mod sandbox_jobs;
 pub mod session_handles;
 pub mod session_lifecycle;
@@ -68,6 +73,7 @@ pub mod workflow_graph;
 pub mod workflow_run;
 pub mod workspace_index;
 
+pub use account_handoff::{AccountHandoffRefresh, AccountHandoffWrites};
 pub use account_limits::*;
 pub use account_picker::*;
 pub use account_switch::*;
@@ -77,12 +83,17 @@ pub use ah_domain_types::{
 pub use approvals::*;
 pub use bindings::*;
 pub use budget_approval::{
-    ApproveBudgetRequest, ApproveBudgetResponse, BudgetAncestorLevel, BudgetAncestorTopUp,
-    BudgetDeltaError, BudgetRaisedAncestor, BudgetResumedSession, BudgetTopUpFlagError,
-    BudgetTopUpMode, BudgetTopUpUnit, SpendApprovalErrorBody, SpendNextApprover, SpendTopUpGap,
+    ApproveBudgetRequest, ApproveBudgetResponse, ApproveWorkspaceBreakerRequest,
+    ApproveWorkspaceBreakerResponse, BudgetAncestorLevel, BudgetAncestorTopUp, BudgetDeltaError,
+    BudgetRaisedAncestor, BudgetResumedSession, BudgetTopUpFlagError, BudgetTopUpMode,
+    BudgetTopUpUnit, SpendApprovalErrorBody, SpendNextApprover, SpendTopUpGap,
 };
 pub use capability_policy::*;
 pub use channels::*;
+pub use completion_criteria::{
+    CompletionCriteria, CompletionCriteriaError, CompletionLimits, CompletionValidator,
+    ExhaustedOutcome, is_absolute_path,
+};
 pub use compute_orders::*;
 pub use connector_catalog::*;
 pub use context_breakdown::*;
@@ -147,8 +158,22 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
         servers(
             (url = "http://localhost:3000", description = "Local Agent Harbor server (`ah server`)")
         ),
-        paths(),
+        paths(
+            routes::create_task,
+            routes::list_sessions,
+            routes::get_session,
+            routes::stream_session_events,
+            routes::get_session_events_history,
+            routes::prompt_session,
+            routes::respond_to_session_question,
+            routes::stop_session,
+            routes::stream_session_lifecycle,
+            routes::get_inbox,
+            routes::get_prevented_halt_leaves,
+        ),
         components(schemas(
+            SessionLifecycleEvent,
+            SessionLifecycleKind,
             SessionStatus,
             RepoMode,
             RuntimeType,
@@ -179,6 +204,10 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             ListContextFilesResponse,
             AppendContextFileRequest,
             CreateTaskRequest,
+            CompletionCriteria,
+            CompletionLimits,
+            CompletionValidator,
+            ExhaustedOutcome,
             WebhookConfig,
             SessionPromptRequest,
             SessionPromptResponse,
@@ -263,19 +292,29 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionEndedEvent,
             SessionProxyCredentialRotatedEvent,
             SessionProxyRateLimitAbsorbedEvent,
+            SessionProxyRateLimitAbsorbedReasonEvent,
+            ProxyHoldReason,
+            SessionResumedKindEvent,
             SessionDispatcherRestartedEvent,
             SessionAntiHaltingResumeConfirmedEvent,
             SessionPreventedHaltsEvent,
+            SessionPreventedHaltLeafCount,
             SessionLeadershipMigratedEvent,
             SessionWaitingForRateLimitResetEvent,
             SessionRateLimitWaitCompletedEvent,
             SessionAccountSwitchedEvent,
+            SessionAccountHandoffEvent,
             SessionAgentQuestionKind,
             SessionAgentQuestionOption,
             PermissionOptionKind,
             SessionAgentQuestionEvent,
             SessionLoginRequiredEvent,
             SessionApprovalRequiredEvent,
+            SessionHandedOverCommand,
+            SessionCommandHandedToPersonEvent,
+            CommandReturnOutcome,
+            SessionCommandReturnedEvent,
+            SessionSupervisionEvent,
             SessionPriorityChangedEvent,
             SessionLlmTrafficEvent,
             SessionLlmTrafficCapReachedEvent,
@@ -293,6 +332,15 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             InboxBoost,
             InboxSessionSummary,
             InboxItem,
+            InboxManagerComposing,
+            InboxSecurityGate,
+            InboxSecurityApproval,
+            InboxAreqApproval,
+            InboxCallVerdict,
+            InboxNote,
+            InboxInteractiveCommand,
+            ManagerDispositionKind,
+            InboxManagerDisposition,
             InboxBudgetApproval,
             InboxBudgetSpend,
             BudgetTokenBreakdown,
@@ -484,6 +532,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             FeedbackType,
             FeedbackStatus,
             CreateFeedbackRequest,
+            FeedbackReframes,
             FeedbackOption,
             FeedbackQuestion,
             FeedbackQuestionOption,
@@ -570,6 +619,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             org::CircuitBreakerStatus,
             org::CircuitBreakerStateNode,
             org::BreakerWindowStatus,
+            org::RoleSpendNode,
             org::OrgChartLiveSources,
             org::OrgAutonomyMode,
             suggestions::BatchFailure,
@@ -595,6 +645,10 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             ApprovalVerdict,
             ApprovalDecisionRequest,
             WithdrawApprovalRequest,
+            DecisionChallenge,
+            EnrolApprovalFrontEnd,
+            ApprovalFrontEnd,
+            ApprovalFrontEndList,
             ApprovalRequestList,
             ApprovalListQuery,
             PendingGrant,
@@ -801,6 +855,10 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             AnalyticsCounter,
             AnalyticsSample,
             AnalyticsRollup,
+            // Session-Analytics M7 — the prevented-halt leaf names
+            PreventedHaltLeafTable,
+            PreventedHaltLeafName,
+            PreventedHaltLeafGroup,
             CreateSessionMomentRequest,
             SessionSeekRequest,
             SessionSeekResponse,

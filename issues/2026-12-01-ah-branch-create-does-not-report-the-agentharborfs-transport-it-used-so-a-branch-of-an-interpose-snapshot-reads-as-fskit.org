@@ -1,0 +1,70 @@
+#+TITLE: =ah branch create= does not report the AgentHarborFS transport it used, so on macOS a branch made from an interpose snapshot is recorded as =fskit=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-01
+  :observed_in: agent-harbor @ tui-session-run (TUI Workspace Tools M2, uncommitted), by reading the code; not reproduced at run time (the hosts that run this suite are Linux).
+  :area: =crates/ah-domain-types/src/fs_snapshots.rs= (=WorkspacePrepareOutput=); =crates/ah-fs-snapshots/src/agentharborfs.rs= (=AgentHarborFsProvider::branch_from_snapshot=); =crates/ah-cli/src/run_sessions.rs= (=agentharborfs_transport=)
+  :END:
+
+* Observed
+
+  A launch that prepares an AgentHarborFS workspace records the transport its
+  branch was made through in the workspace's provider metadata
+  (=specs/CLI/README.md= § "Session Workspace Recording": =fuse=, FUSE-T
+  included; =fskit=; =winfsp=; =interpose=). Consumers that label the
+  session's snapshots, or report whether they capture content, read it. An
+  interpose branch's snapshots are metadata-only.
+
+  The launch runs =ah branch create=, which picks the transport. Its JSON
+  output (=WorkspacePrepareOutput=) names the provider, the working copy, the
+  exec path, the cleanup token and the branch id, but not the transport. So
+  =run_sessions::agentharborfs_transport= works the transport out from the
+  shape of the cleanup token:
+  - =agentharborfs:interpose…= is interpose;
+  - =agentharborfs:fuse:= is the kernel transport;
+  - on macOS, any other non-empty token is taken to be FSKit, whose sessions
+    use an opaque id.
+
+  That last step is wrong for one case. On macOS, a branch made from a
+  snapshot of an interpose session gets its cleanup token from
+  =generate_unique_id()= (=AgentHarborFsProvider::branch_from_snapshot=, the
+  =AgentHarborFsSession= it registers). That token is also opaque, so the
+  branch is recorded with =transport: fskit=. Its snapshots are then labelled
+  =agentharborfs= and reported as capturing content, when they are
+  metadata-only and not reportable.
+
+* Reproduction (by reading; needs a macOS host)
+
+  1. On macOS, prepare an interpose workspace and take a snapshot of it.
+  2. Run =ah branch create= from that snapshot, through a launch that
+     records its workspace (=--fs-snapshots agentharborfs-interpose=, from the
+     snapshot).
+  3. Read the session row's =runtime_config.workspace.transport=. Expected
+     =interpose=, observed =fskit=.
+
+* Expected
+
+  The transport a branch was made through is reported by what made it.
+  =ah branch create --json= should carry it, for example a =transport= field
+  in =WorkspacePrepareOutput= that older readers ignore. The launcher should
+  record that value and not infer one from the token. Every provider path
+  sets it, including =branch_from_snapshot= and the reconstructed-session
+  paths.
+
+* Suggested direction
+
+  1. Add an optional =transport= to =WorkspacePrepareOutput=, set by each
+     =AgentHarborFsProvider= path from the session kind it registers
+     (=FuseSession=, =FSKitSession=, =AgentHarborFsSession= interpose, the
+     Windows interpose-direct session).
+  2. Have =AgentStartArgs::prepare_isolated_workspace= keep it, and have
+     =agentharborfs_transport= prefer it, keeping the token shape only as a
+     fallback for an older =ah= on the other end.
+  3. Pin it with a unit test of the interpose-snapshot branch's output.
+
+* Cross-references
+  - =milestones/2026-11-17-TUI-Workspace-Tools.milestones.org= M2 (the
+    =transport= metadata; this limit is accepted there as a follow-up)
+  - =issues/2026-11-30-no-end-to-end-test-covers-a-direct-fskit-agentharborfs-launch-recording-its-workspace-and-transport.org=

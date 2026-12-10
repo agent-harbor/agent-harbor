@@ -278,6 +278,12 @@ pub struct ResumeOutcome {
     pub handle: SharedRunningAgent,
     /// Empty when the agent was resumed from its own session.
     pub restore_events: Vec<RestSessionEvent>,
+    /// The workspace the resumed process runs in, when the resume branched a
+    /// new one from the dormant session's own: it is the session's workspace
+    /// from now on, which the next resume branches from and the session's
+    /// completion criteria are evaluated in (`specs/Task-Completion-Criteria.md`
+    /// TCC-AREQ3). `None` when the process runs in the workspace it had.
+    pub workspace_path: Option<PathBuf>,
 }
 
 /// The single mocked boundary (see module docs): materialize a live
@@ -1056,6 +1062,59 @@ impl ProductionResumeMachinery {
         Ok(self.resume_reserved_with_restore(ctx, reservation).await?.handle)
     }
 
+    /// Resume a session whose agent is a generic ACP agent: relaunch it with
+    /// `AH_ACP_LOAD_SESSION` set to the session id it reported it can load,
+    /// so its ACP client opens that session with `session/load`, and the queued
+    /// messages, in order, as the turn it takes. An agent that never reported a
+    /// loadable session is refused with `NotSupported` before anything is
+    /// launched, so the prompt reads `resume_unsupported`, not uncertain.
+    async fn resume_generic_acp(&self, ctx: ResumeContext) -> RunningAgentResult<ResumeOutcome> {
+        let Some(native) = acp_loadable_session(&ctx.history) else {
+            return Err(RunningAgentError::not_supported(
+                "resume_unsupported: the session's ACP agent did not advertise loadSession, \
+                 so its conversation cannot be resumed",
+            ));
+        };
+        // The loaded session already holds the conversation, so the queued
+        // messages are the next turn, in order. No vendor resume arguments
+        // apply (`resume_mode` false): the session id travels in the
+        // environment, and the ACP client loads it.
+        let pending = (!ctx.queued_messages.is_empty()).then(|| ctx.queued_messages.join("\n\n"));
+        let launch_config = AgentLaunchConfig {
+            agent_type: ctx.agent_type.clone(),
+            workspace_path: ctx.workspace_path.clone(),
+            session_file_path: None,
+            resume_identifier: Some(native.clone()),
+            resume_mode: false,
+            replay_turns: Vec::new(),
+            pending_turn: pending,
+            extra_args: Vec::new(),
+            env_vars: vec![(
+                ah_agents::acp_session::ACP_LOAD_SESSION_ENV.to_string(),
+                native,
+            )],
+            recover_from_cwd: None,
+        };
+        let handle = self
+            .launcher
+            .launch(&ctx.session_id, &launch_config)
+            .await
+            .map_err(|error| RunningAgentError::Transport(format!("{error}")))?;
+        if handle.session_id() != ctx.session_id {
+            let actual = handle.session_id().to_string();
+            let _ = handle.stop().await;
+            return Err(RunningAgentError::Transport(format!(
+                "resumed handle identity mismatch: expected {}, got {actual}",
+                ctx.session_id
+            )));
+        }
+        Ok(ResumeOutcome {
+            handle,
+            restore_events: Vec::new(),
+            workspace_path: None,
+        })
+    }
+
     /// [`Self::resume_reserved`], also returning the events that record how
     /// the agent's context was restored. An agent that cannot resume is
     /// restored by prompt replay; its warning, logged by the forker, is
@@ -1065,6 +1124,14 @@ impl ProductionResumeMachinery {
         mut ctx: ResumeContext,
         _reservation: crate::dependencies::ResumeTaskReservation,
     ) -> RunningAgentResult<ResumeOutcome> {
+        // A generic ACP agent has no session file this recipe could rebuild:
+        // it is resumed by opening its own session with `session/load`, or
+        // refused (`specs/REST-Service/API.md` § Send Prompt to Existing
+        // Session, the proposed amendment of 2026-12-02).
+        if ctx.agent_name.as_deref() == Some("acp") {
+            return self.resume_generic_acp(ctx).await;
+        }
+
         // 0. A surviving-but-unmounted ZFS clone is durable state; re-mount it
         //    before resolving the provider against its path.
         ctx.workspace_path = self.remount_unmounted_clone(ctx.workspace_path).await?;
@@ -1182,8 +1249,23 @@ impl ProductionResumeMachinery {
         Ok(ResumeOutcome {
             handle,
             restore_events,
+            workspace_path: Some(forked.launch_config.workspace_path.clone()),
         })
     }
+}
+
+/// The agent's own session id that a generic ACP agent reported it can open
+/// again (`AgentSessionReport` with source `acp-load-session`), the latest;
+/// `None` when it never reported one.
+fn acp_loadable_session(history: &[RestSessionEvent]) -> Option<String> {
+    history.iter().rev().find_map(|event| match event {
+        RestSessionEvent::AgentSessionReport(report) if report.source == b"acp-load-session" => {
+            String::from_utf8(report.native_session_id.clone())
+                .ok()
+                .filter(|id| !id.is_empty())
+        }
+        _ => None,
+    })
 }
 
 /// Export the fork's regenerated native session file into a session archive and
@@ -1806,6 +1888,116 @@ mod tests {
         ) -> RunningAgentResult<SharedRunningAgent> {
             unreachable!("the remount tests never launch")
         }
+    }
+
+    /// A launcher that records the launch it was asked for and fails it, so a
+    /// test reads the launch without running an agent.
+    #[derive(Default)]
+    struct RecordsLaunch {
+        launched: Mutex<Vec<AgentLaunchConfig>>,
+    }
+
+    #[async_trait]
+    impl ResumeLauncher for RecordsLaunch {
+        async fn launch(
+            &self,
+            _session_id: &str,
+            launch_config: &AgentLaunchConfig,
+        ) -> RunningAgentResult<SharedRunningAgent> {
+            self.launched.lock().expect("launched").push(launch_config.clone());
+            Err(RunningAgentError::Transport(
+                "recorded, not launched".into(),
+            ))
+        }
+    }
+
+    fn acp_context(history: Vec<RestSessionEvent>, queued: &[&str]) -> ResumeContext {
+        ResumeContext {
+            session_id: "acp-follow-up".into(),
+            resume_generation: "1".into(),
+            agent_type: AgentType::for_software(ah_domain_types::AgentSoftware::Acp),
+            agent_name: Some("acp".into()),
+            workspace_path: PathBuf::from("/nonexistent/acp-workspace"),
+            workspace_provider: None,
+            history,
+            observed_timeline: None,
+            queued_messages: queued.iter().map(|message| message.to_string()).collect(),
+        }
+    }
+
+    fn acp_report(native: &str, source: &str) -> RestSessionEvent {
+        RestSessionEvent::AgentSessionReport(
+            ah_rest_api_contract::SessionAgentSessionReportEvent::from(
+                &ah_domain_types::AgentSessionReport {
+                    agent: "acp".into(),
+                    native_session_id: native.into(),
+                    total_cost_usd: None,
+                    resumed: false,
+                    reported_at_ms: 1,
+                    source: source.into(),
+                },
+            ),
+        )
+    }
+
+    /// Note 743, finding (2): a session whose agent is a generic ACP agent is
+    /// resumed by opening the agent's own session with `session/load`: the
+    /// launch carries `AH_ACP_LOAD_SESSION` with the latest session id the
+    /// agent reported it can load, no vendor resume arguments, and the queued
+    /// messages, in order, as its turn. Without such a report the resume is
+    /// refused as `resume_unsupported` (`NotSupported`) before anything is
+    /// launched (control), never sent to the forker, which has no session
+    /// format for it.
+    ///
+    /// @tag ah-rest-server resume
+    /// @spec specs/REST-Service/API.md#send-prompt-to-existing-session
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_generic_acp_agent_is_resumed_with_session_load_or_refused() {
+        let launcher = Arc::new(RecordsLaunch::default());
+        let machinery = ProductionResumeMachinery::new(
+            Arc::new(|_: &Path| unreachable!("a generic ACP resume never builds a forker")),
+            launcher.clone(),
+        );
+
+        let history = vec![
+            acp_report("agent-session-old", "acp-load-session"),
+            acp_report("agent-session-7", "acp-load-session"),
+        ];
+        let resumed =
+            machinery.resume_with_restore(acp_context(history, &["first", "second"])).await;
+        assert!(
+            matches!(resumed, Err(RunningAgentError::Transport(ref message)) if message.contains("recorded")),
+            "the resume reached the launcher"
+        );
+        let launched = launcher.launched.lock().expect("launched").clone();
+        assert_eq!(launched.len(), 1);
+        let config = &launched[0];
+        assert_eq!(
+            config.env_vars,
+            vec![(
+                ah_agents::acp_session::ACP_LOAD_SESSION_ENV.to_string(),
+                "agent-session-7".to_string()
+            )]
+        );
+        assert!(!config.resume_mode, "no vendor resume arguments");
+        assert_eq!(config.launch_prompt().as_deref(), Some("first\n\nsecond"));
+
+        let refused = machinery
+            .resume_with_restore(acp_context(
+                vec![acp_report("agent-session-x", "acp")],
+                &["hello"],
+            ))
+            .await;
+        assert!(
+            matches!(refused, Err(RunningAgentError::NotSupported(ref message)) if message.contains("resume_unsupported")),
+            "control: an agent that cannot load its session is refused as unsupported"
+        );
+        assert_eq!(
+            launcher.launched.lock().expect("launched").len(),
+            1,
+            "the refused resume launched nothing"
+        );
     }
 
     fn machinery_with_remounter(remounter: Arc<FakeRemounter>) -> ProductionResumeMachinery {

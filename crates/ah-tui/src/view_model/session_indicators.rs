@@ -6,8 +6,10 @@
 //!
 //! Two health indicators replace the former raw snapshot count:
 //! - **N halts prevented** — running count of prevented halts for the session
-//!   (see `specs/Prevented-Halts-Metric.md`). Activating it deep-links
-//!   into the Analytics session view (destination screen lands in SA M5).
+//!   (see `specs/Prevented-Halts-Metric.md`). Clicking it opens the halts
+//!   popup (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ19,
+//!   [`crate::view::halts_popup`]), whose `Open analytics` deep-links into
+//!   the Analytics session view.
 //! - **N changes recorded · S MB** — number of recorded changes (filesystem
 //!   snapshots, one per top-level tool execution) and the disk they consume
 //!   (see `specs/Session-Analytics.md`). Activating it opens the
@@ -75,6 +77,11 @@ impl FsSnapshotMode {
 pub struct SessionIndicatorsViewModel {
     /// Prevented-halts count for the session.
     pub halts_prevented: usize,
+    /// The non-zero leaves the count is made of, in the leaf table's order,
+    /// as the session's host published them (`specs/Prevented-Halts-Metric.md`
+    /// § "Publication of the leaves"): what the halts popup lists. Held as
+    /// received; nothing here derives them.
+    pub halts_leaves: Vec<ah_domain_types::PreventedHaltLeafCount>,
     /// Number of recorded changes (filesystem snapshots) the session holds.
     pub changes_recorded: usize,
     /// On-disk bytes the recorded changes consume.
@@ -94,10 +101,20 @@ impl SessionIndicatorsViewModel {
     ) -> Self {
         Self {
             halts_prevented,
+            halts_leaves: Vec::new(),
             changes_recorded,
             disk_bytes,
             snapshots,
         }
+    }
+
+    /// The indicators with the published leaves of the halts count.
+    pub fn with_halts_leaves(
+        mut self,
+        leaves: Vec<ah_domain_types::PreventedHaltLeafCount>,
+    ) -> Self {
+        self.halts_leaves = leaves;
+        self
     }
 
     /// Whether the row shows the changes segment: whenever the session takes

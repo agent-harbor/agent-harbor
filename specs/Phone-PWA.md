@@ -116,6 +116,9 @@ One worker at `/sw.js` (scope `/`, served `Cache-Control: no-cache`, `Service-Wo
 - **Push:** shows each push ([Push](#push)), and closes a shown notification on a retract.
 - **Click:** focuses an open window of the app or opens one at the push's `url`.
 - **Notes:** uploads queued notes when the network returns ([Voice Notes on the Phone](#voice-notes-on-the-phone)).
+  _Approved 2026-12-07 by ZK (mobile-pwa, Phone-PWA design from the plan)._ It registers a
+  Background Sync for the queue where the browser has one (Chromium), so the notes go up even
+  with the app closed; Safari has none, and the next launch uploads them.
 
 Reference: [W3C, Service Workers](https://www.w3.org/TR/service-workers/).
 
@@ -138,7 +141,7 @@ A hub without a VAPID key answers the key's route `503`, and the page says notif
 set up on that hub. The device id is a random id the browser keeps, and the label defaults to the
 phone's kind ("Android phone", "iPhone"). A single-user daemon authenticates no user, so the routes
 need one named: when the daemon answers that no user is known, the PWA names `operator`, the role
-the WebUI's notifications already address. _☐ Proposed 2026-12-01 (PHN-M2), approval pending._
+the WebUI's notifications already address. _Approved 2026-12-03 by ZK (PHN-M2, relayed by voice-mgr)._
 
 A push carries `{v, kind, id, tag, title, body, url, actions?, badge?}`, where `kind` is
 `notification`, `call` or `retract`. A push never carries secrets or session content beyond
@@ -178,6 +181,9 @@ the same `tag`, which is how a call answered elsewhere stops showing on the phon
   until the page is closed.
 - The microphone opens only while recording, on the user's tap.
 
+_The note queue's durability ("Noted" once the queue write commits, persistent storage, a failed
+queue write): approved 2026-12-04 by ZK (PHN-M4, relayed by voice-mgr)._
+
 ## Sign-In
 
 An installed app on iOS has its own storage, separate from Safari, so the user signs in once
@@ -199,6 +205,19 @@ a same-origin navigation, so the `SameSite=Strict` cookie is sent.
 - The microphone is Chromium's fake capture fed with a `say -o` WAV.
 - Real phones verify what emulation can't: the vendor push path, the install, and iOS audio when
   the screen locks.
+
+_Approved 2026-12-07 by ZK (mobile-pwa, Phone-PWA design from the plan)._
+
+- **A phone in the development loop.** A phone connected over USB to a developer's machine runs
+  the current build with no gated step: a development hub serves the CSR build from disk,
+  `adb reverse` forwards its port to the phone, and Playwright drives Chrome on the phone through
+  the forwarded adb server (`just phone-dev`).
+- **The real origin in development.** `localhost-app.agent-harbor.com` reaches that hub through
+  `adb reverse`, behind a local TLS front that holds the name's certificate. The certificate is
+  issued through an ACME DNS-01 challenge, since the name resolves to the loopback address and
+  no HTTP challenge can reach it.
+- **The owner approves each change to a phone.** Nothing is installed on a phone, and none of
+  its settings is changed, without its owner's approval of that step.
 
 ## The Native Shell (P2)
 
@@ -231,8 +250,7 @@ the screen turns off or the app leaves the foreground. iPhones are not supported
 _Approved 2026-11-27 by ZK (mobile-pwa question 2, Decision 1 and Decision 2; the
 text of question 2 § 7.2; relayed by voice-mgr)._
 
-☐ Proposed, approval pending (2026-11-27), from the operator's answers to question 2 (relayed by
-voice-mgr), which decided the points but not this wording:
+_Approved 2026-12-04 by ZK (mobile-pwa q2 points)._
 
 - The app is written in Kotlin, with no WebView in the audio path. A WebView may show the hub's
   endpoint page on a phone with a screen; it never owns the microphone.
@@ -258,6 +276,24 @@ From the operator's request that the terminal listen with the screen off (2026-1
 - **The screen is used for:** a pairing code, an error the terminal cannot report to the hub, and
   a deliberate wake.
 - **The service keeps the CPU awake** with a partial wake lock while it listens.
+
+_Approved 2026-12-07 by ZK (mobile-pwa, Phone-PWA design from the plan)._
+
+- **Provisioning.** The phone's owner removes its screen lock and its accounts (the apps that own
+  an account are uninstalled), and the app is installed and made Device Owner over USB
+  (`dpm set-device-owner`). No factory reset is needed.
+- **What the Device Owner sets.** Lock Task for the app alone, keeping only the power menu, so a
+  person can still switch the phone off; the app as the persistent Home activity; the app exempt
+  from battery optimisation; system updates installed only in a nightly window (03:00 to 05:00
+  by default); and the restrictions that keep a person at the phone from booting past the app or
+  wiping it: no safe boot, no factory reset and no system error dialogs.
+- **Boot.** Nothing starts the microphone service at boot. Boot brings up Home, and Home starts
+  the service while it is visible.
+- **The self-test.** The app restarts its audio pipeline when no frame has arrived for 30 s, or
+  when the level has stayed below a silence floor for 3 minutes while listening. That is
+  shorter than the 5 minutes after which the hub reports a terminal deaf
+  ([Voice-Apps.md](Voice-Apps.md#voice-endpoints)), so the app tries its own restart before the
+  operator is alerted.
 
 ## Cross-References
 

@@ -5,7 +5,7 @@
 //! reaches the parent", end to end: a real `ah <agent> --detach` launch, the
 //! real recorder, a deterministic stand-in agent pinned through the production
 //! `AH_CLAUDE_BINARY` / `AH_CODEX_BINARY` seams, and `ah session report`,
-//! `ah session list` and `ah agent monitor` read as separate processes.
+//! `ah session list` and `ah agent notifications` read as separate processes.
 //!
 //! What each test pins:
 //!
@@ -319,6 +319,7 @@ for line in sys.stdin:
                         prompt: "supervise the child".into(),
                         workspace_path: &self.repo,
                         workspace_provider: None,
+                        continuous_snapshots: None,
                         agent: None,
                         workers: &[],
                         priority: Default::default(),
@@ -874,7 +875,7 @@ fn the_reported_outcome_is_surfaced_in_session_finished_and_session_list() {
 /// The settlement layer: `LaunchSettlement` driven in-process, with the
 /// detached log each launch mode leaves, a report file at the shared
 /// resolver's path, a real git working copy, a real database and notification
-/// queue, and `ah session report` / `ah agent monitor` read as processes.
+/// queue, and `ah session report` / `ah agent notifications` read as processes.
 ///
 /// Serial: the settlement resolves its run directory, report store, recordings
 /// root and recipient from the process environment, which is the production
@@ -984,6 +985,7 @@ mod settlement {
                     prompt: "do the task".into(),
                     workspace_path: &repo,
                     workspace_provider: None,
+                    continuous_snapshots: None,
                     agent: None,
                     workers: &[],
                     priority: Default::default(),
@@ -1092,7 +1094,7 @@ mod settlement {
             String::from_utf8_lossy(&output.stdout).into_owned()
         }
 
-        /// The `session.finished` event `ah agent monitor` reads for it.
+        /// The `session.finished` event `ah agent notifications` reads for it.
         fn finished_event(&self) -> serde_json::Value {
             let events = self.ah(&["agent", "monitor", "--session", &self.id]);
             events

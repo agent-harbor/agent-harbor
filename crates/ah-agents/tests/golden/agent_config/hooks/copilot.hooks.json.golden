@@ -1,0 +1,20 @@
+=== <ROOT>/home/.copilot/hooks/agent-harbor-hooks-5e55a1d2.json
+{
+  "hooks": {
+    "preToolUse": [
+      {
+        "bash": "/opt/agent-harbor/bin/ah agent-hook run --session <ROOT>/sessions/5e55a1d2-0000-4000-8000-000000000001/hooks/session.json --digest sha256:<HASH> guard",
+        "timeoutSec": 60,
+        "type": "command"
+      }
+    ],
+    "sessionEnd": [
+      {
+        "bash": "/opt/agent-harbor/bin/ah agent-hook run --session <ROOT>/sessions/5e55a1d2-0000-4000-8000-000000000001/hooks/session.json --digest sha256:<HASH> bye",
+        "timeoutSec": 10,
+        "type": "command"
+      }
+    ]
+  },
+  "version": 1
+}

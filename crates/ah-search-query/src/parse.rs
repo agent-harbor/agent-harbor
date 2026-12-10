@@ -7,9 +7,9 @@
 
 use crate::catalogue::{Bound, Catalogue, KeySpec, ValueKind, catalogue};
 use crate::lex::{Desugared, RawTerm, desugar, filter_prefix, split_terms};
-use crate::text::classify;
+use crate::text::{classify, is_url_shaped};
 use crate::values::{DateValue, ValueError, is_pull_request, parse_values};
-use crate::{ErrorCode, QueryError, Span, TextTerm};
+use crate::{ErrorCode, QueryError, Span, TextKind, TextTerm};
 
 /// One term of a query.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +28,12 @@ pub enum TermKind {
     Pending,
     /// Free text.
     Text(TextTerm),
+    /// An exclusion: `-` and a text term (`-draft`, `-"a phrase"`,
+    /// `-prefix*`, `-https://…`). The term matches as it would without the
+    /// `-`, and a session it matches anywhere is dropped with all its hits
+    /// (`specs/Hub-Synced-Session-Search.md`, "Exclusion"). Its canonical
+    /// form is the term as typed.
+    Exclusion(TextTerm),
     /// A scope key, alone or with a text term searched in it.
     Scope {
         /// The scope key (`title`).
@@ -78,14 +84,92 @@ impl ParsedQuery {
 pub fn parse(input: &str) -> ParsedQuery {
     let catalogue = catalogue();
     let mut bounds = BoundsSeen::default();
-    let terms = split_terms(input)
+    let mut terms: Vec<Term> = split_terms(input)
         .into_iter()
         .map(|raw| Term {
             span: raw.span,
             kind: parse_term(catalogue, raw, &mut bounds),
         })
         .collect();
+    refuse_exclusions_alone(&mut terms);
     ParsedQuery { terms }
+}
+
+/// An exclusion narrows what the rest of the query selects; it selects
+/// nothing itself. When no valid term selects (no positive text, scope or
+/// filter), every exclusion is an `exclusion_only` error at its `-`
+/// (`specs/Hub-Synced-Session-Search.md`, "Exclusion").
+fn refuse_exclusions_alone(terms: &mut [Term]) {
+    let selects = terms.iter().any(|term| {
+        matches!(
+            term.kind,
+            TermKind::Text(_) | TermKind::Scope { .. } | TermKind::Filter { .. }
+        )
+    });
+    if selects {
+        return;
+    }
+    for term in terms.iter_mut() {
+        if let TermKind::Exclusion(text) = &term.kind {
+            let message = format!(
+                "-{} only excludes; add a word to search for, a scope or a filter",
+                display_text(text)
+            );
+            term.kind = TermKind::Invalid(QueryError {
+                code: ErrorCode::ExclusionOnly,
+                operator: "-".to_string(),
+                position: term.span.start,
+                span: term.span,
+                message,
+            });
+        }
+    }
+}
+
+/// A text term as it is written (a phrase quoted, a prefix with its star),
+/// for messages.
+fn display_text(text: &TextTerm) -> String {
+    match text.kind {
+        TextKind::Phrase => format!("\"{}\"", text.text),
+        TextKind::Prefix => format!("{}*", text.text),
+        TextKind::Word | TextKind::Url => text.text.clone(),
+    }
+}
+
+/// An exclusion term: `raw` starts with `-`, and the rest is read as a free
+/// text term. A bare `-` is `missing_value`; `--…` is `invalid_value` (one
+/// `-` excludes; quote text that starts with `-`); the rest's own errors
+/// keep their operator, at their position in the query.
+fn exclusion(
+    raw: RawTerm<'_>,
+    invalid: impl Fn(ErrorCode, &str, usize, String) -> TermKind,
+) -> TermKind {
+    let rest = &raw.text[1..];
+    if rest.is_empty() {
+        return invalid(
+            ErrorCode::MissingValue,
+            "-",
+            raw.span.start,
+            "- needs a term to exclude: -word drops the sessions that hold the word".to_string(),
+        );
+    }
+    if rest.starts_with('-') {
+        return invalid(
+            ErrorCode::InvalidValue,
+            "--",
+            raw.span.start,
+            "One - excludes a term; quote text that starts with - to search for it".to_string(),
+        );
+    }
+    match classify(rest) {
+        Ok(term) => TermKind::Exclusion(term),
+        Err(error) => invalid(
+            error.code,
+            &error.operator,
+            raw.span.start + 1 + error.offset,
+            error.message,
+        ),
+    }
 }
 
 /// The time bounds already set by earlier terms: one of each per query.
@@ -105,6 +189,23 @@ fn parse_term(catalogue: &Catalogue, raw: RawTerm<'_>, bounds: &mut BoundsSeen) 
             message,
         })
     };
+    // A URL-shaped term is literal text before anything else reads it: its
+    // scheme is not a key (`https://…` is not the key `https`), and `-` and a
+    // URL is the URL's exclusion, not the key `-https:`.
+    if raw.text.strip_prefix('-').is_some_and(is_url_shaped) {
+        return exclusion(raw, invalid);
+    }
+    if is_url_shaped(raw.text) {
+        return match classify(raw.text) {
+            Ok(term) => TermKind::Text(term),
+            Err(error) => invalid(
+                error.code,
+                &error.operator,
+                raw.span.start + error.offset,
+                error.message,
+            ),
+        };
+    }
     let (text, typed_prefix_len, prefix) = match desugar(raw.text, |sigil| {
         catalogue.sigil(sigil).map(|spec| spec.key.clone())
     }) {
@@ -116,7 +217,11 @@ fn parse_term(catalogue: &Catalogue, raw: RawTerm<'_>, bounds: &mut BoundsSeen) 
         } => (text, typed_prefix_len, prefix),
     };
     let Some((match_len, negated, typed_key)) = filter_prefix(&text) else {
-        // Not a filter, so no shortcut either: `text` is the typed term.
+        // Not a filter, so no shortcut either: `text` is the typed term. A
+        // leading `-` excludes the text term after it.
+        if raw.text.starts_with('-') {
+            return exclusion(raw, invalid);
+        }
         return match classify(raw.text) {
             Ok(term) => TermKind::Text(term),
             Err(error) => invalid(
@@ -175,6 +280,18 @@ fn parse_term(catalogue: &Catalogue, raw: RawTerm<'_>, bounds: &mut BoundsSeen) 
                 text: None,
                 canonical,
             };
+        }
+        // A scope's term cannot be excluded: an exclusion drops a session
+        // that holds the term anywhere, so it is written outside the scope.
+        if value_text.starts_with('-') {
+            return invalid(
+                ErrorCode::NegationUnsupported,
+                "-",
+                value_start,
+                format!(
+                    "{key}:-… is not supported: write -term outside the scope; it drops the sessions that hold the term anywhere"
+                ),
+            );
         }
         return match classify(value_text) {
             Ok(term) => TermKind::Scope {

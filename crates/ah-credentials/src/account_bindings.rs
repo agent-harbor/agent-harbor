@@ -10,7 +10,7 @@
 //! It is a file of the proxy host's store, like the account health file
 //! ([`crate::account_health`]). The remote proxy uploads each account's record
 //! to the hub with its limit batches until the hub acknowledges it (milestone
-//! EWS10, `llm_api_proxy::account_limits::IngestBufferSink::with_binding_store`).
+//! EWS10, `llm_api_proxy::remote::limit_outbox::LimitObservationOutbox`).
 //! Only the decision reason (a closed vocabulary), the flag and the time are
 //! recorded, keyed by `<agent>:<name>`.
 

@@ -6,9 +6,10 @@
 //! (`specs/Hub-Synced-Session-Search.md`, "Text operators" and "Regular
 //! expressions are rejected").
 //!
-//! `OR`, `AND`, `NOT`, `NEAR`, parentheses and a leading `-` are not
-//! operators: the store reads them as words (SDS30), and so does this
-//! language.
+//! `OR`, `AND`, `NOT`, `NEAR` and parentheses are not operators: the store
+//! reads them as words (SDS30), and so does this language. A leading `-` is
+//! the exclusion, which the parser reads before it classifies the rest here
+//! (`crate::parse`, "Exclusion" in the spec).
 
 use serde::Serialize;
 
@@ -28,6 +29,29 @@ pub enum TextKind {
     Phrase,
     /// A word prefix (`flak*`), held without the star.
     Prefix,
+    /// A URL-shaped token (`https://github.com/o/r/pull/1`, see
+    /// [`is_url_shaped`]): literal text, held as typed.
+    Url,
+}
+
+/// Whether `term` is URL-shaped: a scheme (an ASCII letter, then ASCII
+/// letters, digits, `+`, `.` or `-`; RFC 3986 §3.1,
+/// <https://www.rfc-editor.org/rfc/rfc3986#section-3.1>), then `://`, then
+/// at least one character, none of them a double quote. Such a term is a
+/// literal free-text term, never a key: it is not split on `:` and not
+/// checked for regular expressions (`specs/Hub-Synced-Session-Search.md`,
+/// "URLs are text"). A term is whitespace-free outside quotes, so the rest
+/// holds no whitespace either.
+pub fn is_url_shaped(term: &str) -> bool {
+    let Some(separator) = term.find("://") else {
+        return false;
+    };
+    let (scheme, rest) = (&term[..separator], &term[separator + 3..]);
+    let mut scheme_chars = scheme.chars();
+    scheme_chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && scheme_chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+        && !rest.is_empty()
+        && !rest.contains('"')
 }
 
 /// One text term.
@@ -55,6 +79,12 @@ const QUOTE_HINT: &str = "quote the term to search for it as text";
 
 /// Reads one text term (free text, or a scope key's term).
 pub(crate) fn classify(term: &str) -> Result<TextTerm, TextError> {
+    if is_url_shaped(term) {
+        return Ok(TextTerm {
+            kind: TextKind::Url,
+            text: term.to_string(),
+        });
+    }
     if let Some(body) = term.strip_prefix('"') {
         return phrase(body);
     }
@@ -238,6 +268,41 @@ fn quantifier(chars: &[(usize, char)], open: usize) -> Option<usize> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn url_shaped_terms_are_exactly_scheme_colon_slash_slash_and_more() {
+        for url in [
+            "https://github.com/o/r/pull/1",
+            "http://github.com/o/r/pull/1",
+            "https://example.com/a?b=1&c=[2]#frag",
+            "git+ssh://host/repo.git",
+            "a://x",
+        ] {
+            assert!(is_url_shaped(url), "{url}");
+            assert_eq!(
+                classify(url),
+                Ok(TextTerm {
+                    kind: TextKind::Url,
+                    text: url.to_string()
+                }),
+                "{url}"
+            );
+        }
+        for near in [
+            "https:",
+            "https://",
+            "https:/x",
+            "1http://x",
+            "ht_tp://x",
+            "url:https://x",
+            "-https://x",
+            "?https://x",
+            "https://x\"y",
+            "://x",
+        ] {
+            assert!(!is_url_shaped(near), "{near}");
+        }
+    }
+
     fn word(text: &str) -> TextTerm {
         TextTerm {
             kind: TextKind::Word,
@@ -294,9 +359,7 @@ mod tests {
 
     #[test]
     fn boolean_words_are_literal() {
-        for term in [
-            "OR", "AND", "NOT", "NEAR", "-draft", "(a", "b)", "*", "C++", "what?",
-        ] {
+        for term in ["OR", "AND", "NOT", "NEAR", "(a", "b)", "*", "C++", "what?"] {
             assert_eq!(classify(term), Ok(word(term)), "{term}");
         }
     }

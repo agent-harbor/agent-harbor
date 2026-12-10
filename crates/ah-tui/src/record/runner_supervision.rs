@@ -30,6 +30,19 @@ pub struct RunnerSupervisionArgs {
     #[arg(long = "execution-epoch", value_name = "EPOCH", hide = true)]
     pub execution_epoch: Option<u64>,
 
+    /// The execution id of the supervised launch's allocation, written to
+    /// the runner manifest beside the epoch (Agent Session Supervision §4
+    /// step 3: a daemon that restarts validates the runner against it).
+    #[arg(long = "execution-id", value_name = "ID", hide = true)]
+    pub execution_id: Option<String>,
+
+    /// The launching daemon's stable task-manager socket, whose path does
+    /// not depend on the daemon's process: the control link reconnects to it
+    /// once the socket it was handed no longer answers (Agent Session
+    /// Supervision §4, operator decision 2026-12-06, requirement 2).
+    #[arg(long = "daemon-socket", value_name = "PATH", hide = true)]
+    pub daemon_socket: Option<PathBuf>,
+
     /// Spool the runner's reports to disk while no daemon takes them
     /// (`supervision.report-spool`).
     #[arg(long = "report-spool", hide = true)]
@@ -64,6 +77,20 @@ impl RunnerSupervisionArgs {
     /// runner's identity (macOS and Windows, milestones M4m and M4w).
     pub(crate) fn serves_supervised_launch(&self) -> bool {
         self.execution_epoch.is_some()
+    }
+
+    /// The address the control link of a runner serving a supervised launch
+    /// reconnects to once the socket it was handed (its daemon's task
+    /// executor's, gone with that daemon's process) no longer answers: the
+    /// daemon's stable task-manager socket the launch passed as
+    /// `--daemon-socket` (`RecorderControlLink::spawn_supervised`). Empty for
+    /// any other runner, and for a supervised one given no address.
+    pub(crate) fn daemon_sockets(&self) -> Vec<PathBuf> {
+        if self.serves_supervised_launch() {
+            self.daemon_socket.iter().cloned().collect()
+        } else {
+            Vec::new()
+        }
     }
 
     /// The settings these flags give (`ah_session_supervision::runner_settings`).
@@ -141,11 +168,13 @@ impl BridgeReportChannel {
         settings: &RunnerSupervisionSettings,
         manifest: Option<&Path>,
         session_id: &str,
+        daemon_sockets: Vec<PathBuf>,
     ) -> Option<crate::passthrough_control_bridge::BridgeReports> {
         let reports = self.receiver.take()?;
         Some(crate::passthrough_control_bridge::BridgeReports {
             spool: report_spool(settings, manifest, session_id),
             reports,
+            daemon_sockets,
         })
     }
 

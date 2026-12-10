@@ -85,6 +85,13 @@ impl ProvisionerStore for LoggingStore {
         self.inner.load(name)
     }
 
+    // Rotation never enumerates the store; delegated so the wrapper is a
+    // complete store (AWP2 added the method for finding the credential by
+    // kind).
+    fn names_of_kind(&self) -> Result<Vec<String>, ProvisionerError> {
+        self.inner.names_of_kind()
+    }
+
     fn replace(&self, credential: &AwsProvisionerCredential) -> Result<(), ProvisionerError> {
         push_event(
             &self.events,

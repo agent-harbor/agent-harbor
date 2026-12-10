@@ -759,14 +759,29 @@ fn child_path(env_vars: &[String]) -> Option<std::ffi::OsString> {
 /// knowing, and every way of not knowing parks. `--no-sandbox` anywhere on
 /// the line settles it the other way whatever else it says.
 fn sandbox_requested_on_command_line(command: &str, args: &[String]) -> bool {
-    let words = std::iter::once(command).chain(args.iter().map(String::as_str));
+    let words: Vec<&str> =
+        std::iter::once(command).chain(args.iter().map(String::as_str)).collect();
     let mut requested = false;
-    for word in words {
+    for (index, word) in words.iter().enumerate() {
         // A `--flag=value` spelling carries its value in the same word.
-        let name = word.split_once('=').map_or(word, |(name, _)| name);
+        let (name, inline) = word.split_once('=').map_or((*word, None), |(n, v)| (n, Some(v)));
+        // The profile a selection flag names: inline, or the next word.
+        let named = || inline.or_else(|| words.get(index + 1).copied());
+        let disabled = |value: Option<&str>| matches!(value, Some("disabled" | "none"));
         match name {
             "--no-sandbox" => return false,
-            "--sandbox" | "--sandbox-type" | "--sandbox-mode" => requested = true,
+            // `--sandbox=NAME` names a profile only inline (`--sandbox` alone
+            // asks for the default one).
+            "--sandbox" if disabled(inline) => return false,
+            "--sandbox-profile" | "--sandbox-type" if disabled(named()) => return false,
+            // The hidden flag a parent hands its resolved spec with: Agent
+            // Harbor wrote this line, and the spec is the request.
+            "--sandbox"
+            | "--sandbox-profile"
+            | "--sandbox-type"
+            | "--sandbox-mode"
+            | "--mode"
+            | "--resolved-sandbox-spec" => requested = true,
             _ => {}
         }
     }
@@ -1514,6 +1529,21 @@ mod tests {
             vec!["ah", "agent", "start", "--sandbox", "claude"],
             vec!["ah", "agent", "start", "--sandbox-type", "local"],
             vec!["ah", "agent", "start", "--sandbox-mode=static"],
+            vec![
+                "ah",
+                "agent",
+                "start",
+                "--sandbox-profile",
+                "default-tight",
+                "claude",
+            ],
+            vec![
+                "ah",
+                "agent",
+                "start",
+                "--resolved-sandbox-spec",
+                "/s/sandbox-spec.json",
+            ],
         ] {
             let args = argv(&words[1..]);
             assert!(
@@ -1527,6 +1557,16 @@ mod tests {
             // for: the line Agent Harbor wrote does not say so.
             vec!["ah", "agent", "start", "claude"],
             vec!["bash", "-lc", "claude"],
+            // A selection of the unsandboxed profile.
+            vec![
+                "ah",
+                "agent",
+                "start",
+                "--sandbox-profile",
+                "disabled",
+                "claude",
+            ],
+            vec!["ah", "agent", "start", "--sandbox=none", "claude"],
             // Said, then unsaid.
             vec![
                 "ah",

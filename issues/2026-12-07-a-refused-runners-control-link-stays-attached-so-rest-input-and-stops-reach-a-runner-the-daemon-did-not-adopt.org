@@ -1,0 +1,51 @@
+#+TITLE: A refused runner's control link stays attached, so REST input and stops reach a runner the daemon did not adopt
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-07
+  :observed_in: agent-harbor sup-core-m4-rehydrate (cut from agents e3d7f3c605), read of crates/ah-server/src/recorder.rs while reviewing the M4 rehydration
+  :area: crates/ah-server/src/recorder.rs (RecordingAggregator::serve_recorder_control, admit_runner), crates/ah-rest-server/src/executor.rs (TaskExecutor::attach_recorder_control)
+  :planned_in: milestones/Agent-Session-Supervision.milestones.org (M4 Outstanding Tasks, "Found by the M4 rehydration"; fencing a refused runner is M5)
+  :found_by: M4 deliverable 7 (rehydrate projections from an adopted runner)
+  :END:
+
+* Observed
+
+  When a runner's recorder control link registers,
+  =RecordingAggregator::serve_recorder_control= attaches it to the task
+  controller (=TaskExecutor::attach_recorder_control=) first, and only then
+  calls =admit_runner=, which validates a runner the daemon did not launch
+  against the obligation and its manifest
+  (=ah_session_supervision::runner_adoption=). When the runner is refused
+  (=RunnerAdmission::Refused=), its session is put in =unadopted_runners= so
+  its reports are not stored, but the link stays attached to the executor.
+  So REST input (=POST /sessions/{id}/input=), interrupts and the stop sent
+  over the link all reach a runner the daemon refused to treat as the
+  obligation's execution: a reused PID, a runner of another epoch or of a
+  later hand-over generation.
+
+  The M4 rehydration did not change this: only an adopted runner gets an
+  owner (=TaskController::adopt_runner=); a refused one gets none, as before.
+
+* Expected
+
+  =specs/Agent-Session-Supervision.md= §4 step 5: "Only the current claim
+  and epoch may launch, attach, publish results, snapshot, or inject recovery
+  input." §4 "Validating a reconnecting runner" says a refused runner's
+  reports are not stored (§3.3, "A daemon stores no report of a runner it
+  refused to adopt") and that "its connection is still served: fencing it is
+  the reconciliation's decision (milestone M5)". The specification does not
+  say whether "served" includes operator control (input, interrupt, stop)
+  reaching the refused runner through the executor. Under step 5 a refused
+  runner is not the current claim's execution, so operator input should not
+  be injected into it.
+
+  The specification owner decides one of:
+
+  - detach the refused runner's link from the executor (keep the connection
+    open for M5's fence, carry no operator control on it); or
+  - keep it attached until M5 fences it, and say so in §4.
+
+  Either way a test registers a runner the daemon refuses and observes what
+  a REST input and a stop do to it.

@@ -40,9 +40,10 @@
 //! capability its rule names (§ Legal and knowledge connector handlers,
 //! "Write tools"). `notion` has its write tier (`knowledge.write`, M6 S1),
 //! and `docusign-pandadoc` its PandaDoc writes (`contracts.draft` and
-//! `contracts.send`, M6 S2); the Google Workspace and DocuSign write tools
-//! are in no tier until their slices are built, so no handler lists them in
-//! any mode.
+//! `contracts.send`, M6 S2) and its DocuSign writes (the same capabilities,
+//! M6 S3a; an approved one sends nothing until the per-tenant host template
+//! gives DocuSign an API base); the Google Workspace write tool is in no tier
+//! until its slice is built, so no handler lists it in any mode.
 //!
 //! The marketing and CRM connectors follow the finance rules below, except
 //! that their write tools route to `publication.approve` and move no money,

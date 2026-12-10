@@ -533,6 +533,7 @@ pub(crate) fn event_tokens(event: &SessionEvent) -> u64 {
         | SessionEvent::SpendWarning(_)
         | SessionEvent::BudgetCircuitBreakerTripped(_)
         | SessionEvent::BudgetOverrideApproved(_)
+        | SessionEvent::BudgetConstraintExpired(_)
         | SessionEvent::DispatcherRestarted(_)
         | SessionEvent::AntiHaltingResumeConfirmed(_)
         | SessionEvent::SessionLeadershipMigrated(_)
@@ -552,6 +553,8 @@ pub(crate) fn event_tokens(event: &SessionEvent) -> u64 {
         | SessionEvent::InvestigationVerdict(_)
         | SessionEvent::SessionAwaitingInputKind(_)
         | SessionEvent::SessionActivityObservation(_)
+        | SessionEvent::ProxyRateLimitAbsorbedReason(_)
+        | SessionEvent::SessionResumedKind(_)
         | SessionEvent::SessionGitCommitAttributed(_)
         | SessionEvent::SessionPullRequestAttributed(_)
         | SessionEvent::SessionRepoInventorySample(_)
@@ -572,7 +575,14 @@ pub(crate) fn event_tokens(event: &SessionEvent) -> u64 {
         // The derived prevented-halts level (PHM-AREQ1) is a published number,
         // not activity the tray counts.
         | SessionEvent::PreventedHalts(_)
-        | SessionEvent::RunnerReport(_) => 0,
+        | SessionEvent::RunnerReport(_)
+        | SessionEvent::SessionAccountHandoff(_)
+        // A command handed to a person, and its return, is a wait on a person,
+        // not activity of the agent's (ICH1 D0).
+        | SessionEvent::CommandHandedToPerson(_)
+        | SessionEvent::CommandReturned(_)
+        // A supervision record (§10.1) is the supervisor's, not activity.
+        | SessionEvent::SessionSupervision(_) => 0,
     }
 }
 

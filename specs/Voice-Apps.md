@@ -144,7 +144,8 @@ endpoint (always-on, on the device)
                                                                │ hit (word, time, score)
                                                                ▼
   hub (the user's own server or inference host)
-  arbitration: the same hit from several endpoints within 1.5 s → one candidate
+  arbitration: the same hit from several endpoints within 1.5 s → one candidate;
+               different triggers in one utterance → the earliest verified onset, one session
         │
         ▼
   excerpt: from the trigger's segment start (at most context_before, default 10 s, max 30 s)
@@ -246,6 +247,14 @@ reports a hit only once its VAD has closed the segment, so the same utterance ca
 another room after the first endpoint's window would have ended. It verifies the excerpt with the
 highest spotter score, with signal level as the tie-break, and tells the other endpoints to drop
 theirs. _Found by VA-P3's arbitration test; approved 2026-11-30 by ZK (voice-apps q9)._
+
+Hits of different triggers within one utterance (one VAD segment) are one arbitration, and one
+utterance starts at most one session. The hub verifies the candidates in the order of their onsets;
+the first the verifier passes wins, and the others are dropped, their excerpts with them. A trigger
+word inside the winning excerpt is part of the request the winner receives. So "Vega, start the
+classroom game" goes to the Manager (`Vega`), which may start the classroom app under its own
+authority; the word `classroom` does not start that app directly. ☐ Not implemented: VA-I3 of
+[the Voice Apps plan](../milestones/2026-11-27-Voice-Apps.milestones.org).
 
 The output endpoint is chosen separately: the app's declared output endpoint if it is online,
 otherwise the endpoint that heard the trigger best. Room labels are informational: no gate or

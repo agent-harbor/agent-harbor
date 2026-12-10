@@ -1,0 +1,44 @@
+#+TITLE: The startup-reconciliation noisy-payload test misses its 3 s timeout on a loaded host
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-05
+  :observed_in: =gpu-server-002=, 2026-12-05 08:53Z to 09:00Z, at =4d9de51178= (branch =hub-perf-fanout-h=, G1 f2, on =agents= =57226f4d06=), load average 27 to 46
+  :area: =crates/ah-server/src/recorder.rs=, test =recorder::tests::startup_reconciliation_skips_noisy_non_session_payloads= (in the file since =52c38bb1af=)
+  :END:
+
+* Observed
+
+  - The test failed in G1 f3's regression run ("68 tests run: 67 passed,
+    1 failed") with =tokio::time::timeout(3 s, ...)= elapsed: "startup
+    reconciliation should not replay noisy non-session payloads: Elapsed(())".
+  - Run alone, it failed the same way on the base, without f3's change:
+    "1 test run: 0 passed, 1 failed" at 08:57:10Z, load average 38.07 / 46.02
+    / 42.22. It failed alone with f3 too: "1 test run: 0 passed, 1 failed" at
+    08:59:52Z, load average 27.05 / 38.31 / 39.96. f3 changes only where
+    =RegisterSession= marks a session owed; this test runs
+    =mark_stale_recordings_interrupted_for_tests= and registers nothing.
+  - The test writes 60 recordings, each holding a 64 KiB non-session JSON
+    payload in 8 KiB blocks (=write_noisy_running_events_ahr=), then requires
+    the restarted aggregator to mark all 60 interrupted within 3 s.
+  - Not yet timed on an idle host.
+
+* Expected
+
+  - The test exists to catch a startup reconciliation that replays (decodes)
+    the noisy payloads instead of skipping them. Skipping should finish well
+    inside 3 s.
+  - Whether the 3 s is missed only because the host is loaded, or because the
+    reconciliation is slow, is open. The second would matter for G1: every
+    daemon start pays this reconciliation before it is ready (on
+    =nixos-ci-bare-003= on 2026-12-05 the daemon restarted about every 20 to
+    30 minutes).
+
+* Notes
+
+  - To settle it: run the test alone on a quiet host (load below 10) and add
+    the result here:
+    =just test-rust-package-focused ah-server --lib recorder::tests::startup_reconciliation_skips_noisy_non_session_payloads=.
+  - G1 f3's gate excluded this test by name, with the base run above as the
+    proof. The bound is left unchanged.

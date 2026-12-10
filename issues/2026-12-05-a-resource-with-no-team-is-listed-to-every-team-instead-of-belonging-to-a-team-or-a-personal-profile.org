@@ -1,0 +1,121 @@
+#+TITLE: A resource with no team is listed to every team instead of belonging to a team or a personal profile
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-05
+  :observed_in: agent-harbor @ ccb1d310acf0 (agents)
+  :area: specs/Organizations-and-Teams.md § Resource Ownership; crates/ah-local-db/src/models.rs (list predicates, with_org_level_access); crates/ah-rest-server/src/handlers/sessions.rs (org_level_session_authorized), the create handlers; crates/ah-local-db/migrations
+  :kind: gap
+  :severity: high
+  :source: spec-review campaign, cluster platform-identity-access, finding "team scoping semantics do not define a complete object level authorization contract" (d064 F19); operator decision Q-1065 (2026-12-01)
+  :END:
+
+* Observed
+
+  The specs read =team_id IS NULL= three ways (visible to every team
+  through =OR team_id IS NULL=, visible to organization operators, and a
+  personal workspace visible to its own user only), and the code follows
+  the first for lists and the second for direct routes:
+
+  - =crates/ah-local-db/src/models.rs= lists add
+    =AND (team_id = ? OR team_id IS NULL)= (nine places, under * Evidence), so a
+    session, task, draft or repository with no team is in every team's
+    list;
+  - =with_org_level_access= (=models.rs:1285=) and
+    =org_level_session_authorized= (=handlers/sessions.rs:183=) admit an
+    operator role, or a principal who may mint a share, to a no-team row;
+  - no owned table has an owner column besides =team_id=: =sessions= and
+    =drafts= carry no creator, and creates stamp the active team or
+    nothing.
+
+* Expected
+
+  Decided by the operator on 2026-12-01 (Q-1065): "I think we want a model
+  that's similar to Github. You always pick where resources go, but you can
+  place them in your personal profile". =specs/Organizations-and-Teams.md=
+  § "Resource Ownership" owns the rule; REST-Service/API.md, Remote-Mode.md,
+  Fleet-Monitoring.md, Fleet-Session-Archive.md, CLI/session.md,
+  Workspace-Templates.md and the Glossary point to it:
+
+  - every working resource is owned by a team or by one member's personal
+    profile (=team_id= or =owner_user_id=, exactly one, unless
+    =placement_pending=); a create names its owner, and one naming neither
+    is refused =400=;
+  - a personal-profile resource is reached by its owner and by
+    organization operators; other members reach it only through a share;
+  - lists filter =AND (team_id = ? OR owner_user_id = ?)=; an operator sees
+    other members' personal rows only by asking for them;
+  - existing rows with no owner move to their creator's personal profile;
+    a row with no recorded creator is =placement_pending= for an
+    organization owner to place.
+
+  The operator access to personal-profile resources is today's rule,
+  confirmed: the direct-route code already admits organization operators,
+  and Schelling Point's own support access is a separate path (the
+  platform's support rules), unchanged here.
+
+* Plan
+
+  1. Schema (SQLite, PostgreSQL product, platform): =owner_user_id= and
+     =placement_pending= on the owned tables, with the =CHECK=; a forward
+     migration placing existing rows by creator (=tasks.created_by_user_id=
+     for a task and its sessions; the token's =owner_user_id= for imported
+     sessions) and marking the rest =placement_pending=.
+  2. Stores: replace the =OR team_id IS NULL= predicates and
+     =with_org_level_access= with the owner predicate; an explicit owner
+     filter for operators.
+  3. Creates: every create handler (sessions, tasks, drafts, workspaces,
+     repositories, starting points, scheduled tasks, imports) takes an
+     owner, refuses none (=400=) and an unusable team (=403=); derived
+     resources take their parent's owner.
+  4. Direct routes: =org_level_session_authorized= becomes the
+     personal-profile check (owner, or organization operator).
+  5. Clients: the TUI and WebUI create flows show the owner picker
+     (active team preselected), and lists show personal-profile rows with
+     the team's.
+  6. A transfer action (team ⇄ personal profile).
+
+* Tests
+
+  No strict expected-failure test is committed: the owning code is Rust
+  (no strict xfail marker) and the decisive test needs PostgreSQL. The
+  fix's tests, in =crates/ah-rest-server= on PostgreSQL with teams A and B:
+
+  - =a_personal_session_is_not_in_another_members_team_list=: a member of A
+    creates a session in their personal profile; a list, a search and a
+    direct read by another member of A each return nothing or =404=;
+    control: the same calls by the owner and by an organization operator
+    succeed.
+  - =a_create_that_names_no_owner_is_refused= (=400=), and one naming team
+    B by a member of A only (=403=).
+  - =the_ownership_migration_places_no_team_rows_by_creator=: a task with
+    =created_by_user_id= and its sessions move to that user's personal
+    profile; a draft with no creator becomes =placement_pending= and is
+    listed to an organization owner only.
+
+* Evidence
+
+  #+begin_src sh
+  git grep -n "team_id = ? OR team_id IS NULL" -- crates/ah-local-db/src/models.rs
+  git grep -n "fn with_org_level_access\|fn org_level_session_authorized" -- crates
+  #+end_src
+
+  #+begin_example
+  crates/ah-local-db/src/models.rs:240:            " AND (team_id = ? OR team_id IS NULL)"
+  crates/ah-local-db/src/models.rs:623:            sql.push_str(" AND (team_id = ? OR team_id IS NULL)");
+  crates/ah-local-db/src/models.rs:705:            " AND (team_id = ? OR team_id IS NULL)"
+  crates/ah-local-db/src/models.rs:801:            " AND (team_id = ? OR team_id IS NULL)"
+  crates/ah-local-db/src/models.rs:1532:            sql.push_str(" AND (team_id = ? OR team_id IS NULL)");
+  crates/ah-local-db/src/models.rs:2013:        sql.push_str(" AND (team_id = ? OR team_id IS NULL)");
+  crates/ah-local-db/src/models.rs:3587:            " AND (team_id = ? OR team_id IS NULL)"
+  crates/ah-local-db/src/models.rs:3634:            " AND (team_id = ? OR team_id IS NULL)"
+  crates/ah-local-db/src/models.rs:12850:            sql.push_str(" AND (team_id = ? OR team_id IS NULL)");
+  crates/ah-local-db/src/models.rs:1285:    pub fn with_org_level_access(mut self, include_org_level: bool) -> Self {
+  crates/ah-rest-server/src/handlers/sessions.rs:183:async fn org_level_session_authorized(
+  #+end_example
+
+* Related
+
+  - [[file:2026-11-29-an-imported-session-is-given-no-team-so-it-becomes-organization-level-and-visible-to-every-team.org][2026-11-29-an-imported-session-is-given-no-team-so-it-becomes-organization-level-and-visible-to-every-team]]
+    (decided by the same model)

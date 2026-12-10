@@ -43,6 +43,13 @@ pub struct SessionStatusRowFacts {
     /// Whether the session takes filesystem snapshots: the changes segment
     /// and the recorded-changes command follow it (SVSB-AREQ1).
     pub fs_snapshot_mode: crate::view_model::session_indicators::FsSnapshotMode,
+    /// The status-row facts the session's agent shows on its own screen, at
+    /// its version, from the capability model (`specs/Agent-Capability-Model.md`
+    /// ACM-AREQ2): the native views hide their widgets
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ16). Empty when the
+    /// agent shows none or has no record
+    /// ([`crate::view::status_bar::agent_screen_facts`]).
+    pub agent_screen_facts: &'static [ah_scenario_format::agent_question::ScreenFact],
 }
 
 /// Bundles all dependencies required to run an agent session loop.
@@ -69,6 +76,15 @@ pub struct AgentSessionDependencies {
     pub terminal_link_spans: Vec<ah_rest_api_contract::LinkSpan>,
     /// Workspace root, used to read files opened in-viewer via click-to-open.
     pub workspace_root: Option<std::path::PathBuf>,
+    /// The Agent Harbor session whose workspace tools (terminal, changes
+    /// viewer, editor) this viewer opens from its status row's chips, each
+    /// through `ah session run <id>` with [`Self::workspace_root`] as the
+    /// session's workspace (`specs/TUI-PRD.md` § Task Window and Workspace
+    /// Tools, TWT-AREQ2; `specs/Session-Viewer-Status-Bar.md` SVSB-AREQ13).
+    /// `Some` for the post-record viewer (the recorded session's id); `None`
+    /// (or no workspace root) leaves every tool unconfigured, so the row
+    /// shows no chip.
+    pub workspace_tools_session_id: Option<String>,
     /// REST-backed Share popup seam (Session-Sharing M12). When present
     /// (remote/REST session), the agent-activity loop drives the popup's
     /// mint / list / revoke against it LIVE; `None` for local / mock / ACP
@@ -169,6 +185,7 @@ impl Clone for AgentSessionDependencies {
             show_task_entry: self.show_task_entry,
             terminal_link_spans: self.terminal_link_spans.clone(),
             workspace_root: self.workspace_root.clone(),
+            workspace_tools_session_id: self.workspace_tools_session_id.clone(),
             session_share_api: self.session_share_api.clone(),
             session_id: self.session_id.clone(),
             agent_display_name: self.agent_display_name.clone(),
@@ -210,6 +227,7 @@ impl AgentSessionDependencies {
             show_task_entry: true,
             terminal_link_spans: Vec::new(),
             workspace_root: None,
+            workspace_tools_session_id: None,
             session_share_api: None,
             session_id: None,
             agent_display_name: None,
@@ -252,6 +270,7 @@ impl AgentSessionDependencies {
             show_task_entry: true,
             terminal_link_spans: Vec::new(),
             workspace_root: None,
+            workspace_tools_session_id: None,
             session_share_api: None,
             session_id: None,
             agent_display_name: None,

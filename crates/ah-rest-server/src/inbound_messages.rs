@@ -3,7 +3,8 @@
 
 //! The REST server's producers for **class 3** of the agent notification
 //! channel (`specs/Agent-Notification-Channel.md` § "3. Messages addressed to
-//! this agent"): `feedback.responded` and `manager.corrected`.
+//! this agent"): `feedback.responded`, `manager.corrected` and
+//! `session.messaged` (ANC-AREQ7).
 //!
 //! ## One detector for both: a delivery addressed to the agent was finalized
 //!
@@ -22,7 +23,8 @@
 //! | ------------------------------------------------------ | -------------------- |
 //! | `completion = feedback`                                | `feedback.responded` |
 //! | `completion = direct`, delivered by the Manager Agent  | `manager.corrected`  |
-//! | anything else (a human's prompt, a peer's message, …)  | nothing              |
+//! | `completion = direct`, delivered on the channel        | `session.messaged`   |
+//! | anything else (a human's prompt, a typed message, …)   | nothing              |
 //!
 //! Publishing at finalization, not at acceptance, is what makes the pointer
 //! resolve: the feedback row is `answered` (so `ah feedback show` returns the
@@ -44,7 +46,8 @@
 
 use ah_local_db::{SessionDeliveryCompletion, SessionDeliveryOperation};
 use ah_notification_routing::{
-    AgentSessionProgress, AnsweredFeedback, InboundPublishError, ManagerCorrection, Responder,
+    AgentSessionProgress, AnsweredFeedback, InboundPublishError, ManagerCorrection, MessageSender,
+    Responder, SessionMessage,
 };
 
 /// Who delivered a durable session delivery operation, as its recorded
@@ -104,6 +107,11 @@ pub fn delivery_sender(operation: &SessionDeliveryOperation) -> DeliverySender {
     if named("manager") {
         return DeliverySender::Manager;
     }
+    // A session the server authenticated by its own token (ANC-AREQ7): an
+    // agent, whatever the prompt route records beside it.
+    if identity.get("fromSession").is_some_and(serde_json::Value::is_object) {
+        return DeliverySender::System;
+    }
     // The deliverer and the participant kind outrank the history actor: a
     // peer agent's message is recorded with `historyActor = "user"` because
     // it enters the transcript as input, not because a human sent it.
@@ -130,6 +138,48 @@ pub fn delivery_sender(operation: &SessionDeliveryOperation) -> DeliverySender {
     DeliverySender::Unknown
 }
 
+/// The role a message delivered on a session's notification channel names its
+/// sender by, when it is a sender the channel carries (ANC-AREQ7): another
+/// agent or Agent Harbor itself. `None` for a human, the Manager Agent (whose
+/// correction keeps `manager.corrected`) and an unrecognised sender: their
+/// prompts stay turns.
+///
+/// Only roles the hub vouches for count: `deliverer` is recorded by the
+/// server's own route, and a non-owner `from.kind` is accepted only from a
+/// credential that may assert it (`authorize_prompt_from`). Neither is an
+/// identity the hub authenticated, so the message is a pointer.
+#[must_use]
+pub fn channel_sender(operation: &SessionDeliveryOperation) -> Option<MessageSender> {
+    if !matches!(operation.completion, SessionDeliveryCompletion::Direct)
+        || delivery_sender(operation) != DeliverySender::System
+    {
+        return None;
+    }
+    let identity = serde_json::from_str::<serde_json::Value>(&operation.idempotency_key).ok()?;
+    // The sender the server recorded from a session's own token: named by
+    // that record, and its words ride inline (ANC-AREQ7).
+    if let Some(session) = identity.get("fromSession").filter(|value| value.is_object()) {
+        let field =
+            |name: &str| session.get(name).and_then(serde_json::Value::as_str).map(str::to_string);
+        if let Some(session_id) = field("id") {
+            return Some(MessageSender::Session {
+                name: field("name").unwrap_or_else(|| session_id.clone()),
+                host: field("host"),
+                session_id,
+            });
+        }
+    }
+    let from_kind = identity
+        .get("from")
+        .and_then(|from| from.get("kind"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_ascii_lowercase);
+    Some(match from_kind.as_deref() {
+        Some("peer_agent" | "agent") => MessageSender::Agent,
+        _ => MessageSender::Automation,
+    })
+}
+
 /// What a finalized delivery publishes, before the feedback record is read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InboundMessage {
@@ -142,6 +192,11 @@ pub enum InboundMessage {
     },
     /// The Manager Agent corrected or redirected the session.
     ManagerCorrected,
+    /// A message was delivered on the session's notification channel.
+    SessionMessaged {
+        /// Who sent it.
+        sender: MessageSender,
+    },
 }
 
 /// The class-3 message `operation` is, if any. Only a **delivered** operation
@@ -164,6 +219,17 @@ pub fn classify(operation: &SessionDeliveryOperation) -> Option<InboundMessage> 
                 (None, _) => Responder::UnidentifiedHuman,
             },
         }),
+        SessionDeliveryCompletion::Direct
+            if operation.delivery_evidence.as_deref()
+                == Some(ah_local_db::DELIVERY_EVIDENCE_CHANNEL) =>
+        {
+            // Delivered on the channel and nowhere else: the pointer is the
+            // delivery. A sender the routing would not have chosen the
+            // channel for is still named, as unidentified.
+            Some(InboundMessage::SessionMessaged {
+                sender: channel_sender(operation).unwrap_or(MessageSender::Unidentified),
+            })
+        }
         SessionDeliveryCompletion::Direct => (delivery_sender(operation)
             == DeliverySender::Manager)
             .then_some(InboundMessage::ManagerCorrected),
@@ -232,6 +298,20 @@ where
                 .await
                 .map(Some)
         }
+        InboundMessage::SessionMessaged { sender } => publisher
+            .publish_session_messaged(
+                &operation.org_id,
+                &SessionMessage {
+                    session_id: &operation.session_id,
+                    operation_id: &operation.operation_id,
+                    // The words, without the attribution line the delivery
+                    // framed them with for typing.
+                    message: ah_rest_api_contract::attributed_message_body(&operation.message),
+                    sender,
+                },
+            )
+            .await
+            .map(Some),
         InboundMessage::ManagerCorrected => publisher
             .publish_manager_corrected(
                 &operation.org_id,
@@ -276,6 +356,8 @@ mod tests {
             last_error: None,
             reconciliation_outcome: None,
             projection_completed_at: None,
+            delivery_evidence: None,
+            processed_at: None,
         }
     }
 
@@ -400,5 +482,97 @@ mod tests {
                 responder: Responder::UnidentifiedHuman,
             })
         );
+    }
+
+    /// ANC-AREQ7: the channel carries another agent's or Agent Harbor's
+    /// message, named by the role the hub vouches for. A human's prompt (the
+    /// WebUI composer, an inbox reply, a chat channel), the Manager's
+    /// correction, a suggestion and a feedback answer are not channel
+    /// messages.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_channel_carries_agents_and_automations_and_no_human() {
+        let direct = |identity: serde_json::Value| {
+            operation(
+                identity,
+                SessionDeliveryCompletion::Direct,
+                SessionDeliveryState::Delivered,
+            )
+        };
+        let cases = [
+            (
+                serde_json::json!({"deliverer": "system", "from": {"kind": "peer_agent"}, "historyActor": "user"}),
+                Some(MessageSender::Agent),
+            ),
+            (
+                serde_json::json!({"prompt": "x", "from": {"kind": "agent"}}),
+                Some(MessageSender::Agent),
+            ),
+            (
+                serde_json::json!({"deliverer": "system", "historyActor": "system"}),
+                Some(MessageSender::Automation),
+            ),
+            (serde_json::json!({"prompt": "x"}), None),
+            (
+                serde_json::json!({"prompt": "x", "from": {"kind": "channel_participant"}}),
+                None,
+            ),
+            (
+                serde_json::json!({"deliverer": "human", "historyActor": "user"}),
+                None,
+            ),
+            (
+                serde_json::json!({"deliverer": "manager", "historyActor": "manager"}),
+                None,
+            ),
+            (serde_json::json!({}), None),
+        ];
+        for (identity, expected) in cases {
+            assert_eq!(
+                channel_sender(&direct(identity.clone())),
+                expected,
+                "{identity}"
+            );
+        }
+        assert_eq!(
+            channel_sender(&operation(
+                serde_json::json!({"deliverer": "system"}),
+                feedback(None),
+                SessionDeliveryState::Delivered,
+            )),
+            None,
+            "a feedback answer has its own kind"
+        );
+    }
+
+    /// An operation delivered on the channel is `session.messaged`, once it
+    /// is delivered; the same sender typed at the boundary publishes nothing
+    /// (it reached the agent as a turn).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_channel_delivery_is_a_session_message() {
+        let peer = serde_json::json!({"deliverer": "system", "from": {"kind": "peer_agent"}});
+        let mut on_channel = operation(
+            peer.clone(),
+            SessionDeliveryCompletion::Direct,
+            SessionDeliveryState::Delivered,
+        );
+        on_channel.delivery_evidence = Some(ah_local_db::DELIVERY_EVIDENCE_CHANNEL.to_string());
+        assert_eq!(
+            classify(&on_channel),
+            Some(InboundMessage::SessionMessaged {
+                sender: MessageSender::Agent
+            })
+        );
+        on_channel.state = SessionDeliveryState::Acknowledged;
+        assert_eq!(classify(&on_channel), None, "not yet delivered");
+
+        let mut typed = operation(
+            peer,
+            SessionDeliveryCompletion::Direct,
+            SessionDeliveryState::Delivered,
+        );
+        typed.delivery_evidence = Some(ah_local_db::DELIVERY_EVIDENCE_BOUNDARY.to_string());
+        assert_eq!(classify(&typed), None);
     }
 }

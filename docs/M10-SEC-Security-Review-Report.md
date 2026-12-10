@@ -5,6 +5,17 @@
 **Module:** `nix/nixos-modules/ah-load-balancer.nix`
 **Status:** PASS ✅
 
+> **Correction.** The rate-limit and sticky-session tests this review counts as
+> coverage (Test 4 and Test 6 of `nix/nixos-modules/tests/ah-load-balancer-test.nix`)
+> assert no rejection and no affinity, so they do not support the "Rate limiting
+> at proxy layer" gate item or the production approval. Open:
+> `issues/2026-11-30-the-load-balancers-rate-limit-test-asserts-no-rejection.org`.
+>
+> The header §2 credits as `Content-Security-Policy` is
+> `X-Content-Security-Policy`, which current browsers do not enforce, so the module
+> applies no content security policy. Open:
+> `issues/2026-12-05-the-load-balancer-sends-x-content-security-policy-which-no-current-browser-enforces.org`.
+
 ## Executive Summary
 
 This security review evaluates the NixOS module for Agent Harbor Load Balancer (nginx reverse proxy) with TLS termination, rate limiting, health checks, and monitoring. The module demonstrates **excellent security practices** overall with strong TLS configuration, comprehensive security headers, proper rate limiting, and good defaults for production deployment.
@@ -467,6 +478,14 @@ backends = [
 ```
 
 **✅ GOOD:** All tests use localhost backends
+
+> [!WARNING]
+> This check rests on the option's example and the tests' loopback backends.
+> The module enforces no backend transport: a backend on another host is
+> proxied over plain HTTP. The transports a backend may use are specified in
+> [`specs/Durable-Execution-State-and-HA.md` § 4](../specs/Durable-Execution-State-and-HA.md)
+> ("Load-balancer-to-replica transport"), and the module's enforcement in
+> [`nix/nixos-modules/README.md` § Backend Transport Options](../nix/nixos-modules/README.md#backend-transport-options).
 
 **Upstream Configuration (lines 40-56):**
 

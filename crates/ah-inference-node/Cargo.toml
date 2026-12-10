@@ -38,4 +38,8 @@ tracing-subscriber = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
+# IN2's end-to-end test (tests/voice_client.rs): ah-voice's server backend
+# against this node, and the WAV it sends.
+ah-voice = { workspace = true, features = ["openai-audio-http"] }
+hound = "3.5"
 tempfile = { workspace = true }

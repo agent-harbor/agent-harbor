@@ -197,6 +197,18 @@ const OVERLOAD_BODY_MARKERS: &[&str] = &[
     "server is temporarily limiting requests",
 ];
 
+/// Whether an upstream answer's `body` names a capacity overload (one of
+/// [`OVERLOAD_BODY_MARKERS`], case-insensitively). The proxy reads it to tell
+/// an absorbed overload from an absorbed rate limit.
+pub fn body_names_overload(body: &str) -> bool {
+    names_overload_lowercase(&body.to_ascii_lowercase())
+}
+
+/// [`body_names_overload`] of a body already in lower case.
+fn names_overload_lowercase(lower_body: &str) -> bool {
+    OVERLOAD_BODY_MARKERS.iter().any(|marker| lower_body.contains(marker))
+}
+
 /// Body phrases that make a 403 an account-level credential failure (the
 /// account is suspended, out of credit or not subscribed) rather than a
 /// request-level permission error.
@@ -256,7 +268,7 @@ fn classify_429(
         return UpstreamFault::TimeBoundedLimit(reset);
     }
     let usage_limit = USAGE_LIMIT_BODY_MARKERS.iter().any(|marker| lower_body.contains(marker));
-    let overload = OVERLOAD_BODY_MARKERS.iter().any(|marker| lower_body.contains(marker));
+    let overload = names_overload_lowercase(lower_body);
     let retry_after = retry_after(headers, now_ms);
     if overload && !usage_limit {
         return UpstreamFault::Overload { retry_after };

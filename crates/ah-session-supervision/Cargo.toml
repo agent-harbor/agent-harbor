@@ -27,6 +27,10 @@ rowan = "0.15"
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+# `runner_adoption`'s refusals.
+thiserror = { workspace = true }
+# `replacement_stop` runs the blocking stop off the async caller's thread.
+tokio = { workspace = true, features = ["rt"] }
 tracing = { workspace = true }
 uuid = { workspace = true }
 

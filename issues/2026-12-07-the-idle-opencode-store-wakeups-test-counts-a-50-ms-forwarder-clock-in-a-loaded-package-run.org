@@ -1,0 +1,60 @@
+#+TITLE: The idle OpenCode store wakeups test counts a 50 ms forwarder clock in a loaded package run
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-07
+  :observed_in: agent-harbor @ 1be067f2177 (agents) plus the SAC-M6 commits, which do not touch the session watchers; Linux x86_64 (nixos-ci-bare-003)
+  :area: crates/ah-agents/src/session_watchers/recorder_ingest.rs (tests::discovery_wakeups::an_idle_followed_opencode_store_costs_no_wakeups; forward_events)
+  :END:
+
+* Observed
+
+  In one =just test-rust-package ah-agents= run (2290 tests, inside the dev
+  shell through =heavy-slot=, =CARGO_BUILD_JOBS=4=) the test failed after
+  6.1 s:
+
+  #+begin_example
+  Error: an idle followed OpenCode store cost 0 watcher wakeups, 59 forwarder
+  wakeups, 0 discovery passes and Some(4) reads in 3s
+  #+end_example
+
+  Its log:
+
+  #+begin_example
+  first=Some("FIRST") idle: tail_wakeups=0 forwarder_wakeups=59
+  discovery_passes=0 read_syscalls=Some(4) second=Some("SECOND") after 154.576371ms
+  #+end_example
+
+  The store's watcher was idle (no tail wakeups, no discovery passes, four
+  reads) and the second turn was forwarded promptly; only the forwarder
+  ticked, 59 times in 3 s, which is =FORWARDER_TICK= (50 ms) running the
+  whole idle window. Run alone right after
+  (=just test-rust-package-focused ah-agents -E
+  'test(=session_watchers::recorder_ingest::tests::discovery_wakeups::an_idle_followed_opencode_store_costs_no_wakeups)'=)
+  it passed. Not checked on a clean =origin/agents=.
+
+* Expected
+
+  =specs/AHR-Event-Fusion.md= § "Tail wakeups": "a recording whose agent
+  waits for input costs nothing on a clock", and "A forwarder ticks
+  (=FORWARDER_TICK=, 50 ms) only for what no event announces: until its main
+  transcript is first read to its end, and while it drains a stopped
+  recording". The test waits =DISCOVERY_CONFIRM_WALK_DELAY= plus 1 s after
+  the first turn before it counts, so the main session should already be
+  marked followed and the forwarder should not tick. Under load either the
+  forwarder never marks it followed, or the test counts before it does; the
+  test should pass or fail the same way whatever runs beside it.
+
+* Suggestion
+
+  =forward_events= keeps ticking while =main_followed= is false, and sets it
+  only when the watcher is caught up, its own channel is empty and the
+  recorder's channel is at full capacity (=tx.capacity() ==
+  tx.max_capacity()=). The test reads events only up to ="FIRST"=; if any
+  event is still queued for it after that (or the check runs while one is in
+  flight), the flag is never set and the clock runs through the idle window.
+  Log =main_followed= and the recorder channel's length at the start of the
+  idle window to tell the two apart, then either wait in the test for the
+  flag (=DiscoveryStats= could expose it) or decide whether the forwarder
+  should require the recorder to have drained its channel.

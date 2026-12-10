@@ -89,6 +89,7 @@ pub fn ambient_names() -> Vec<String> {
 /// Every process whose command line names `root`, with what each of its
 /// threads waits in (`/proc/<pid>/task/<tid>/wchan`, readable without
 /// privileges), as `(pid, description)`.
+#[cfg(target_os = "linux")]
 pub fn processes_under(root: &Path) -> Vec<(u32, String)> {
     let needle = root.display().to_string();
     let mut found = Vec::new();
@@ -113,6 +114,34 @@ pub fn processes_under(root: &Path) -> Vec<(u32, String)> {
         found.push((pid, format!("{pid} waits={waits:?} {cmdline}")));
     }
     found
+}
+
+/// [`processes_under`] on macOS, which has no `/proc`: one listing of every
+/// process, `ps -A -ww -o pid=,wchan=,command=` (`ps(1)`: `-ww` keeps the
+/// command line whole, `wchan` is the process's wait channel or `-`), and
+/// the processes whose command line names `root`, as `(pid, description)`.
+/// The `ps` that lists them never names `root`, so it is not among them.
+#[cfg(target_os = "macos")]
+pub fn processes_under(root: &Path) -> Vec<(u32, String)> {
+    let needle = root.display().to_string();
+    let Ok(output) = Command::new(ah_test_process_tree::ps_program())
+        .args(["-A", "-ww", "-o", "pid=,wchan=,command="])
+        .reliable_output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (pid, rest) = line.trim_start().split_once(char::is_whitespace)?;
+            let pid = pid.parse::<u32>().ok()?;
+            let (wait, cmdline) = rest.trim_start().split_once(char::is_whitespace)?;
+            let cmdline = cmdline.trim_start();
+            cmdline
+                .contains(&needle)
+                .then(|| (pid, format!("{pid} waits=[{wait:?}] {cmdline}")))
+        })
+        .collect()
 }
 
 fn read_trimmed(path: &Path) -> Option<String> {

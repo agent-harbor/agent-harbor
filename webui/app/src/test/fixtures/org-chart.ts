@@ -17,7 +17,9 @@ import type {
 
 /**
  * A department-owner workspace whose scheduler and spend ledger WERE read:
- * live heartbeat state and a breaker with a spend reading.
+ * live heartbeat state, a breaker with a spend reading, and each role's spend
+ * this month (`periodSpend`, with its envelope share where it has a finite
+ * envelope).
  */
 export function departmentOwnerChart(): WorkspaceOrgChartResponse {
   return {
@@ -45,6 +47,7 @@ export function departmentOwnerChart(): WorkspaceOrgChartResponse {
         ],
         grantsAll: true,
         spendEnvelope: { unlimited: true },
+        periodSpend: { spentUsd: 0 },
       },
       {
         id: 'engineering_lead',
@@ -53,6 +56,7 @@ export function departmentOwnerChart(): WorkspaceOrgChartResponse {
         grants: ['task.create', 'task.steer', 'requirements.change'],
         grantsAll: false,
         spendEnvelope: { unlimited: false, monthlyUsd: 2500 },
+        periodSpend: { spentUsd: 412, envelopeUsedPercent: 16.48, envelopeRemainingPercent: 83.52 },
       },
       {
         id: 'marketing_lead',
@@ -60,8 +64,9 @@ export function departmentOwnerChart(): WorkspaceOrgChartResponse {
         department: 'marketing',
         grants: ['task.create', 'publication.approve'],
         grantsAll: false,
+        periodSpend: { spentUsd: 37.5 },
       },
-      { id: 'contractor', grants: [], grantsAll: false },
+      { id: 'contractor', grants: [], grantsAll: false, periodSpend: { spentUsd: 0 } },
     ],
     people: [
       {

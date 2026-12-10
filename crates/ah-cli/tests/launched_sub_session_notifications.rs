@@ -3,7 +3,7 @@
 
 //! A **launched sub-session** reaching the agent that launched it — through the
 //! real launcher, the real `ah agent issue confirmed`, and the real
-//! `ah agent monitor` (`specs/Agent-Notification-Channel.md` § "Whose queue a
+//! `ah agent notifications` (`specs/Agent-Notification-Channel.md` § "Whose queue a
 //! producer publishes to", milestone M6).
 //!
 //! ## Why this file exists rather than another arm on the M6 cell
@@ -494,7 +494,7 @@ printf '%s' "$?" > {status}
         assert_eq!(affected, 1, "the supervising session row must exist");
     }
 
-    /// Everything the real `ah agent monitor` streams for the supervisor.
+    /// Everything the real `ah agent notifications` streams for the supervisor.
     ///
     /// Through the reader rather than the table, because "it is in the database"
     /// and "the supervisor can read it" are different claims and this file is
@@ -507,7 +507,7 @@ printf '%s' "$?" > {status}
             .args(["agent", "monitor", "--session", SUPERVISOR])
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::null());
-        let mut child = command.spawn().expect("spawn ah agent monitor");
+        let mut child = command.spawn().expect("spawn ah agent notifications");
         let started = Instant::now();
         loop {
             match child.try_wait().expect("poll the monitor") {

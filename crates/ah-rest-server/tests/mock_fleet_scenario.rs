@@ -63,8 +63,13 @@ fn fleet_file(name: &str) -> PathBuf {
         .join(format!("{name}.yaml"))
 }
 
-/// The mock server, playing `scenario`, at its base URL.
+/// The mock server, playing `scenario` at [`SPEED`], at its base URL.
 async fn mock_server(scenario: PathBuf) -> (String, tokio::task::JoinHandle<()>) {
+    mock_server_at(scenario, SPEED).await
+}
+
+/// The mock server, playing `scenario` at `speed`, at its base URL.
+async fn mock_server_at(scenario: PathBuf, speed: f64) -> (String, tokio::task::JoinHandle<()>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr");
     drop(listener);
@@ -73,7 +78,7 @@ async fn mock_server(scenario: PathBuf) -> (String, tokio::task::JoinHandle<()>)
         ..Default::default()
     };
     let playback = ScenarioPlaybackOptions {
-        speed_multiplier: SPEED,
+        speed_multiplier: speed,
         ..ScenarioPlaybackOptions::with_files(vec![scenario])
     };
     let deps = MockServerDependencies::with_options(config.clone(), playback)
@@ -224,6 +229,105 @@ async fn test_mock_server_plays_fleet_scenario_onto_lifecycle_feed() {
     assert!(
         state["fleet"]["clockMs"].as_u64().expect("clockMs") >= 9000,
         "the fleet clock is behind its last event: {state}"
+    );
+    server.abort();
+}
+
+/// The sessions `GET /api/v1/inbox` lists an item for, with the item's id,
+/// sorted by session.
+async fn inbox_items(base: &str) -> Vec<(String, String)> {
+    let inbox: serde_json::Value = reqwest::get(format!("{base}/api/v1/inbox"))
+        .await
+        .expect("inbox")
+        .json()
+        .await
+        .expect("inbox json");
+    let mut items: Vec<(String, String)> = inbox["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|item| {
+            (
+                item["session"]["id"].as_str().expect("session id").to_string(),
+                item["id"].as_str().expect("item id").to_string(),
+            )
+        })
+        .collect();
+    items.sort();
+    items
+}
+
+/// Issue `issues/2026-11-28-a-fleet-scenarios-inboxitemanswered-leaves-the-question-waiting-in-the-mocks-inbox.org`:
+/// a fleet scenario's `inboxItemAnswered` answers the question its
+/// `inboxItem` asked, as a person's answer does. The item leaves
+/// `GET /api/v1/inbox`, and `GET /api/v1/inbox/events` names it as `left`.
+/// Before the fix the answer only set the session `running`, and a question
+/// outlives its agent's run, so the item stayed listed.
+///
+/// Vacuity guard: both questions are listed before the answer (played at
+/// 4 s, in real time). Control: the other session's question, which nobody
+/// answers, is still listed after it.
+///
+/// @tag front-end-surfaces
+/// @spec specs/Scenario-Format.md#fleet-scenarios-fes-m0
+#[tokio::test(flavor = "multi_thread")]
+async fn test_an_answered_fleet_question_leaves_the_mocks_inbox() {
+    let mut log = TestLog::new("answered_leaves");
+    let (base, server) = mock_server_at(fleet_file("two_questions_one_answered"), 1.0).await;
+    let api = RestClient::from_url(&base, AuthConfig::default()).expect("client");
+    let mut changes = api.open_event_stream("/api/v1/inbox/events").await.expect("inbox stream");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let both = loop {
+        let items = inbox_items(&base).await;
+        if items.len() == 2 {
+            break items;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the two questions were not both listed: {items:?}; log: {}",
+            log.path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    log.record(format!("before the answer: {both:?}"));
+    let sessions: Vec<&str> = both.iter().map(|(session, _)| session.as_str()).collect();
+    assert_eq!(
+        sessions,
+        ["s-answered", "s-asks"],
+        "vacuity guard: both questions wait before the answer"
+    );
+    let answered = both[0].1.clone();
+    let waiting = both[1].clone();
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let event = next_event(&mut changes).await;
+            log.record(format!("{:?}: {}", event.event, event.data));
+            let data: serde_json::Value = serde_json::from_str(&event.data).unwrap_or_default();
+            if event.event.as_deref() == Some("changed")
+                && data["left"]
+                    .as_array()
+                    .is_some_and(|left| left.iter().any(|item| item == answered.as_str()))
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "no `left` frame named the answered item within 15 s; log: {}",
+            log.path.display()
+        )
+    });
+
+    let after = inbox_items(&base).await;
+    log.record(format!("after the answer: {after:?}"));
+    assert_eq!(
+        after,
+        vec![waiting],
+        "the answered item is gone and the unanswered one stays"
     );
     server.abort();
 }

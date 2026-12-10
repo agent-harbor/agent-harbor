@@ -17,6 +17,7 @@ import {
   SESSION_SEARCH_SIGILS,
   canonicalSessionSearchQuery,
   computeSessionSearchCompletions,
+  isUrlShaped,
   parseSessionSearchQuery,
   type SessionSearchTerm,
 } from './session-search-query';
@@ -41,6 +42,8 @@ function normalizeTerm(input: string, term: SessionSearchTerm): Record<string, u
       return { type: 'pending', ...span };
     case 'text':
       return { type: 'text', ...span, kind: term.term.kind, text: term.term.text };
+    case 'exclusion':
+      return { type: 'exclusion', ...span, kind: term.term.kind, text: term.term.text };
     case 'scope':
       return {
         type: 'scope',
@@ -124,7 +127,7 @@ describe('the ? menu', () => {
 
   it('narrows by what follows the ?', () => {
     const labels = computeSessionSearchCompletions('?s', 2, {}, 100).items.map(i => i.label);
-    expect(labels).toEqual(['session:', 'source:', 'since:']);
+    expect(labels).toEqual(['session:', 'source:', 'since:', 'sort:']);
   });
 
   it('offers only negatable keys after -', () => {
@@ -201,6 +204,37 @@ describe('canonical form', () => {
   });
 });
 
+describe('exclusion (-term)', () => {
+  it('reads the term after - as a positive term would match, and keeps -key: a filter', () => {
+    const { terms, errors } = parseSessionSearchQuery('flaky -"wip commit" -migrat* -host:a');
+    expect(errors).toEqual([]);
+    expect(terms.map(t => t.type)).toEqual(['text', 'exclusion', 'exclusion', 'filter']);
+    expect(terms[1]).toMatchObject({ term: { kind: 'phrase', text: 'wip commit' } });
+    expect(terms[2]).toMatchObject({ term: { kind: 'prefix', text: 'migrat' } });
+    expect(terms[3]).toMatchObject({ key: 'host', negated: true });
+  });
+
+  it('round-trips in canonical form', () => {
+    expect(canonicalSessionSearchQuery('flaky -draft')).toBe('flaky -draft');
+    expect(canonicalSessionSearchQuery('@codex -draft ?')).toBe('agent:codex -draft');
+  });
+
+  it('refuses a query of exclusions alone, at each -', () => {
+    const { errors } = parseSessionSearchQuery('-draft -wip');
+    expect(errors.map(e => [e.code, e.operator, e.position])).toEqual([
+      ['exclusion_only', '-', 0],
+      ['exclusion_only', '-', 7],
+    ]);
+    expect(errors[0]?.message).toContain('-draft only excludes');
+  });
+
+  it('reports the error of the excluded term under the cursor', () => {
+    expect(computeSessionSearchCompletions('flaky -fix.*test', 10).error?.code).toBe(
+      'regex_unsupported',
+    );
+  });
+});
+
 describe('UTF-16 positions in the box', () => {
   it('counts code units for spans and positions', () => {
     const input = '😀 a.*';
@@ -210,5 +244,42 @@ describe('UTF-16 positions in the box', () => {
       expect(term.start).toBe(3);
       expect(term.error.position).toBe(4);
     }
+  });
+});
+
+describe('URLs are text', () => {
+  const pr = 'https://github.com/example-org/ledger/pull/4242';
+
+  it('reads a URL-shaped term as literal text, never a key or a regular expression', () => {
+    for (const url of [
+      pr,
+      'http://github.com/example-org/ledger/pull/4242',
+      'https://example.com/a.*b?x=[1-2]|y#$frag',
+      'git+ssh://host/repo.git',
+    ]) {
+      expect(isUrlShaped(url)).toBe(true);
+      const { terms, errors } = parseSessionSearchQuery(url);
+      expect(errors).toEqual([]);
+      expect(terms).toHaveLength(1);
+      expect(terms[0]).toMatchObject({ type: 'text', term: { kind: 'url', text: url } });
+    }
+    expect(canonicalSessionSearchQuery(`retry ${pr}`)).toBe(`retry ${pr}`);
+  });
+
+  it('keeps url: a key and the near misses keys', () => {
+    expect(parseSessionSearchQuery(`url:${pr}`).terms[0]).toMatchObject({
+      type: 'filter',
+      key: 'url',
+      values: [pr],
+    });
+    for (const near of ['https:', 'https:/x', 'https://', `-${pr}`, `?${pr}`, 'ht_tp://x']) {
+      expect(isUrlShaped(near)).toBe(false);
+    }
+    expect(parseSessionSearchQuery('https:').errors[0]?.code).toBe('unknown_key');
+  });
+
+  it('sends a URL beside a filter', () => {
+    const { terms } = parseSessionSearchQuery(`@codex ${pr}`);
+    expect(terms.map(t => t.type)).toEqual(['filter', 'text']);
   });
 });

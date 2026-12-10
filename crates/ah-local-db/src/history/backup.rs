@@ -186,11 +186,12 @@ async fn check_copy(
 
 /// One connection to `path`, keyed with `key` before anything else runs on
 /// it, statement logging off.
-async fn keyed_connection(
+pub(crate) async fn keyed_connection(
     path: &Path,
     key: &SymmetricKey,
     read_only: bool,
 ) -> HistoryBackupResult<sqlx::SqliteConnection> {
+    crate::db_status::ensure_registered();
     let options = sqlx::sqlite::SqliteConnectOptions::new()
         .filename(path)
         .read_only(read_only)
@@ -198,9 +199,12 @@ async fn keyed_connection(
         .busy_timeout(std::time::Duration::from_secs(30));
     let options = crate::sqlcipher::keyed_sqlite_connect_options(options, key)
         .map_err(|refusal| failure(refusal.to_string()))?;
-    sqlx::SqliteConnection::connect_with(&options)
+    let mut connection = sqlx::SqliteConnection::connect_with(&options)
         .await
-        .map_err(|error| failure(format!("opening {}: {error}", path.display())))
+        .map_err(|error| failure(format!("opening {}: {error}", path.display())))?;
+    // The backup's page-cache readings (`crate::db_status`).
+    crate::db_status::name_connection(&mut connection, crate::db_status::Pool::Backup).await;
+    Ok(connection)
 }
 
 /// How many schema objects the database holds: reading the schema is what
