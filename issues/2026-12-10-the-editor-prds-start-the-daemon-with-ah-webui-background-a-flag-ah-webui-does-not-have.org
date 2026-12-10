@@ -4,8 +4,8 @@
   :PROPERTIES:
   :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents @ 85225edc199b (spec deep review, read, not run)
-  :area: =specs/Editor-Support/VS-Code-Extension-PRD.md=, =specs/Editor-Support/Vim-Extension-PRD.md=, =specs/Editor-Support/Emacs-Extension-PRD.md= (daemon discovery and auto-start, settings tables, Layer-3 testing); =specs/CLI/webui.md=; =autoStartDaemon= in =ide-plugins/vscode/src/daemon-discovery.ts=
+  :observed_in: agent-harbor @ 85225edc199b
+  :area: specs/Editor-Support/VS-Code-Extension-PRD.md, specs/Editor-Support/Vim-Extension-PRD.md, specs/Editor-Support/Emacs-Extension-PRD.md, specs/CLI/webui.md, ide-plugins/vscode/src/daemon-discovery.ts
   :kind: mistake
   :severity: medium
   :source: review-ah-p1, spec deep review of specs/Editor-Support/, 2026-12-10
@@ -76,7 +76,10 @@
 
 * Evidence
 
-  Inferred from reading at 85225edc199b; nothing was run.
+  Inferred from reading at 85225edc199b; nothing was run. The editor
+  specs are =status: proposed=, but code exists for each: the VS Code
+  extension ships the =--background= call, and the Neovim and Emacs
+  daemon start-up code cited above exists at that commit.
 
   - =grep -n 'webui --background\|webui., .--background' specs/Editor-Support/*.md=
   - =grep -n 'background' crates/ah-cli/src/webui.rs= (no match)
@@ -96,6 +99,11 @@
 * Related
 
   - =issues/2026-12-10-the-editor-deep-link-contract-matches-neither-the-url-handler-spec-nor-the-extensions.org=
+  - =issues/2026-10-22-the-gui-treats-the-normal-exit-of-ah-webui-as-a-crash.org=
+    and
+    =issues/2026-10-22-the-gui-spec-still-describes-ah-webui-as-a-server-the-app-stops-on-quit.org=:
+    the same "long-running =ah webui= child" assumption in the Electron
+    app, which the editor PRDs' crash policy repeats.
 
 * Confirmation
 

@@ -4,8 +4,8 @@
   :PROPERTIES:
   :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents @ 85225edc199b (spec deep review, read, not run)
-  :area: =specs/Editor-Support/Editor-Support.md= (§ intro, § "Shared architecture", § "Workspace coupling"); =specs/Editor-Support/VS-Code-Extension-PRD.md= (§ "New Task", § "Task-to-Workspace Coupling"); =ide-plugins/vscode/src/webview-host.ts=, =ide-plugins/vscode/src/workspace-folders.ts=
+  :observed_in: agent-harbor @ 85225edc199b
+  :area: specs/Editor-Support/Editor-Support.md, specs/Editor-Support/VS-Code-Extension-PRD.md, ide-plugins/vscode/src/webview-host.ts, ide-plugins/vscode/src/workspace-folders.ts
   :kind: gap
   :severity: medium
   :source: review-ah-p1, spec deep review of specs/Editor-Support/, 2026-12-10
@@ -63,7 +63,9 @@
 
 * Evidence
 
-  Inferred from reading at 85225edc199b; nothing was run.
+  Inferred from reading at 85225edc199b; nothing was run. The editor
+  specs are =status: proposed=, but the VS Code extension's task focus
+  and branch resolution cited above are implemented at that commit.
 
   - =grep -n "its own AgentHarborFS branch\|Each task's filesystem branch" specs/Editor-Support/Editor-Support.md=
   - =grep -n -A3 'workingCopyMode' ide-plugins/vscode/package.json=

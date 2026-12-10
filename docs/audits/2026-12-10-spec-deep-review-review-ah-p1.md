@@ -1,8 +1,10 @@
 # Spec deep review: review-ah-p1 (specs/Editor-Support/), 2026-12-10
 
-Session `gpu-server-002:review-ah-p1@audit-mgr`. Reviewed at `origin/agents` =
+<!-- cspell:ignore Windsurf PRDs approver sidecar typings finders -->
+
+Run by the session `review-ah-p1`. Reviewed at `origin/agents` =
 `85225edc199bd793ca6ec6db4e1463d5612666dd` (cited `@85225edc199b`). Method:
-`~/dotfiles/docs/spec-review-improvement-loop.md` steps 3-4, in light mode. Two
+[Provisional-Issues.md](../../ah-lib/guides/Provisional-Issues.md) § "Check it before you file it", in light mode. Two
 finder sub-agents, then two independent confirmer sub-agents, each given only the
 claims and citations, not the finders' reasoning. Everything was read with `rg` and
 `git show` at the tip. Nothing was built or run, and the specs were not edited.
@@ -15,12 +17,12 @@ already built: `ide-plugins/vscode`, `ide-plugins/nvim` (with a Vim 9 fallback) 
 
 ## Specs reviewed
 
-| Spec | Lines | Read by |
-| --- | --- | --- |
-| specs/Editor-Support/Editor-Support.md | 266 | both finders |
-| specs/Editor-Support/VS-Code-Extension-PRD.md | 830 | finder 1 |
-| specs/Editor-Support/Vim-Extension-PRD.md | 790 | finder 2 |
-| specs/Editor-Support/Emacs-Extension-PRD.md | 736 | finder 2 |
+| Spec                                          | Lines | Read by      |
+| --------------------------------------------- | ----- | ------------ |
+| specs/Editor-Support/Editor-Support.md        | 266   | both finders |
+| specs/Editor-Support/VS-Code-Extension-PRD.md | 830   | finder 1     |
+| specs/Editor-Support/Vim-Extension-PRD.md     | 790   | finder 2     |
+| specs/Editor-Support/Emacs-Extension-PRD.md   | 736   | finder 2     |
 
 ## Totals
 
@@ -28,19 +30,20 @@ already built: `ide-plugins/vscode`, `ide-plugins/nvim` (with a Vim 9 fallback) 
 - 14 sent for confirmation, all 14 upheld (7 of them with corrections).
 - 6 issues filed as `provisional`. Two of them each merge two confirmed findings
   that describe the same defect in different PRDs, so 8 confirmed findings went
-  into the 6 issues.
+  into the 6 issues. Issue 4 waits on the owner's choice of write semantics and
+  is `provisional (awaiting decision)`, with a `* Decision needed` section.
 - Deferred: 6 confirmed findings over the cap, plus 8 not sent for confirmation.
 
 ## Filed (provisional)
 
-| # | Severity | Kind | Issue | Documents |
-| --- | --- | --- | --- | --- |
-| 1 | high | design | [The task-switch stash is keyed by file basename, so two same-named dirty buffers overwrite each other](../../issues/2026-12-10-the-task-switch-stash-is-keyed-by-file-basename-so-two-same-named-dirty-buffers-overwrite-each-other.org) | Vim PRD § Graceful refresh (line 359); Emacs PRD (line 344); API.md stash endpoints (lines 11945-11950) |
-| 2 | medium | mistake | [The editor PRDs start the daemon with `ah webui --background`, a flag `ah webui` does not have](../../issues/2026-12-10-the-editor-prds-start-the-daemon-with-ah-webui-background-a-flag-ah-webui-does-not-have.org) | VS Code PRD lines 261, 495, 520, 543, 760; Vim PRD 308, 445, 692-694; Emacs PRD 298, 427; CLI/webui.md |
-| 3 | medium | contradiction | [The editor deep-link contract matches neither the URL-handler spec nor the extensions](../../issues/2026-12-10-the-editor-deep-link-contract-matches-neither-the-url-handler-spec-nor-the-extensions.org) | VS Code PRD § URI Handler (526-531), use case 7; Vim PRD 431-433; Emacs PRD 416; overview 56, 266; Handling-AH-URL-Scheme.md |
-| 4 | medium | contradiction | [The editor specs promise editing of imported remote branches, but every import is read-only](../../issues/2026-12-10-the-editor-specs-promise-editing-of-imported-remote-branches-but-every-import-is-read-only.org) | overview 53, 56, 209-213, 233-235; VS Code PRD 282-286, 363, 398, 439, 799; API.md 6581; Cross-Machine-Branch-Sharing.md 30 |
-| 5 | medium | gap | [The editor specs never define a task's branch, and many tasks have none](../../issues/2026-12-10-the-editor-specs-never-define-a-tasks-branch-and-many-tasks-have-none.org) | overview 9, 52, 193-199; VS Code PRD 158; API.md 1676; CLI/README.md 185-200 |
-| 6 | medium | gap | [BranchFS saves in Vim and Emacs carry a branch-wide expected head that goes stale after a sibling save](../../issues/2026-12-10-branchfs-saves-in-vim-and-emacs-carry-a-branch-wide-expected-head-that-goes-stale-after-a-sibling-save.org) | Vim PRD 396-398; Emacs PRD 382-384; API.md 6559-6569 |
+| #   | Severity | Kind          | Issue                                                                                                                                                                                                                                        | Documents                                                                                                                    |
+| --- | -------- | ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| 1   | high     | design        | [The task-switch stash is keyed by file basename, so two same-named dirty buffers overwrite each other](../../issues/2026-12-10-the-task-switch-stash-is-keyed-by-file-basename-so-two-same-named-dirty-buffers-overwrite-each-other.org)    | Vim PRD § Graceful refresh (line 359); Emacs PRD (line 344); API.md stash endpoints (lines 11945-11950)                      |
+| 2   | medium   | mistake       | [The editor PRDs start the daemon with `ah webui --background`, a flag `ah webui` does not have](../../issues/2026-12-10-the-editor-prds-start-the-daemon-with-ah-webui-background-a-flag-ah-webui-does-not-have.org)                        | VS Code PRD lines 261, 495, 520, 543, 760; Vim PRD 308, 445, 692-694; Emacs PRD 298, 427; CLI/webui.md                       |
+| 3   | medium   | contradiction | [The editor deep-link contract matches neither the URL-handler spec nor the extensions](../../issues/2026-12-10-the-editor-deep-link-contract-matches-neither-the-url-handler-spec-nor-the-extensions.org)                                   | VS Code PRD § URI Handler (526-531), use case 7; Vim PRD 431-433; Emacs PRD 416; overview 56, 266; Handling-AH-URL-Scheme.md |
+| 4   | medium   | contradiction | [The editor specs promise editing of imported remote branches, but every import is read-only](../../issues/2026-12-10-the-editor-specs-promise-editing-of-imported-remote-branches-but-every-import-is-read-only.org)                        | overview 53, 56, 209-213, 233-235; VS Code PRD 282-286, 363, 398, 439, 799; API.md 6581; Cross-Machine-Branch-Sharing.md 30  |
+| 5   | medium   | gap           | [The editor specs never define a task's branch, and many tasks have none](../../issues/2026-12-10-the-editor-specs-never-define-a-tasks-branch-and-many-tasks-have-none.org)                                                                 | overview 9, 52, 193-199; VS Code PRD 158; API.md 1676; CLI/README.md 185-200                                                 |
+| 6   | medium   | gap           | [BranchFS saves in Vim and Emacs carry a branch-wide expected head that goes stale after a sibling save](../../issues/2026-12-10-branchfs-saves-in-vim-and-emacs-carry-a-branch-wide-expected-head-that-goes-stale-after-a-sibling-save.org) | Vim PRD 396-398; Emacs PRD 382-384; API.md 6559-6569                                                                         |
 
 Before filing, each one was checked for duplicates against `issues/` at the tip and
 against `audit-claim check`, and recorded with `audit-claim add` (area
@@ -76,13 +79,15 @@ against `audit-claim check`, and recorded with `audit-claim add` (area
    Line 221 omits the `--enable-proposed-api` flag. Selecting `chat-sessions` on a
    build without the API leaves no Agent Harbor UI. The engine floor is `^1.95.0`
    at line 779 but `^1.107.0` in the code.
+
 5. **low, stale.** Overview line 229 says the Linux/Windows retarget paths "remain
    characterization-gated power-user modes". The same overview says otherwise at
    lines 217 and 233-235, and so does VS Code PRD lines 288-291; M52 is completed and
    the endpoint returns an unconditional 410. Vim PRD line 329 and Emacs PRD line 320
    still describe the power-user mode. `ah editor launch --sandboxed` is a leftover.
    Issue `2026-12-10-the-retarget-behavior-reports-still-describe-a-live-probe-gated-rest-retarget-prototype-that-was-retired-in-may.org`
-   (audit-claim 1272) covers the sibling AgentHarborFS reports, not these lines.
+   (audit-claim 1272, filed by another review and not yet on `agents`) covers the
+   sibling AgentHarborFS reports, not these lines.
 6. **low, divergence/gap.** "Open in new instance":
    - Overview line 126 says the plugin calls `open_window(WindowOptions{...})`; the
      plugins shell out to `ah editor-mux open-new` and never pass `--placement`.
@@ -164,8 +169,10 @@ against `audit-claim check`, and recorded with `audit-claim add` (area
   `@types/vscode` 1.107.0 typings.
 - Whether agent filesystem writes (not only snapshots) move the BranchFS head. This
   decides how often issue 6 bites during supervision.
-- Whether the lazy FUSE import path is also read-only. Only static and full-AHR
-  materialization were read for issue 4.
+- The lazy FUSE import path was not read during the review. It was checked
+  afterwards and is read-only too: `create_lazy_import` registers the branch
+  under the same BranchFS mutation guard, and `ImportedBranchFs::open` refuses
+  writes with `EROFS`. Issue 4 says so.
 - Windows and macOS specifics of the plugins.
 - Whether the scenario library conforms to Scenario-Format.md, and the SSE card
   vocabulary.

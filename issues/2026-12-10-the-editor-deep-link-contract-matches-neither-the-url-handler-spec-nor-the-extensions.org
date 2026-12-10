@@ -4,8 +4,8 @@
   :PROPERTIES:
   :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents @ 85225edc199b (spec deep review, read, not run)
-  :area: =specs/Editor-Support/VS-Code-Extension-PRD.md= (§ "URI Handler", use case 7); =specs/Editor-Support/Vim-Extension-PRD.md= and =specs/Editor-Support/Emacs-Extension-PRD.md= (deep-link sections); =specs/Editor-Support/Editor-Support.md= (§ "Shared architecture", "Cross-machine URLs"; § "Related documents"); =specs/Handling-AH-URL-Scheme.md=; =ide-plugins/vscode/src/uri-handler.ts=; =crates/ah-cli/src/open.rs=
+  :observed_in: agent-harbor @ 85225edc199b
+  :area: specs/Editor-Support/VS-Code-Extension-PRD.md, specs/Editor-Support/Vim-Extension-PRD.md, specs/Editor-Support/Emacs-Extension-PRD.md, specs/Editor-Support/Editor-Support.md, specs/Handling-AH-URL-Scheme.md, ide-plugins/vscode/src/uri-handler.ts, crates/ah-cli/src/open.rs
   :kind: contradiction
   :severity: medium
   :source: review-ah-p1, spec deep review of specs/Editor-Support/, 2026-12-10
@@ -97,7 +97,10 @@
 
 * Evidence
 
-  Inferred from reading at 85225edc199b; nothing was run.
+  Inferred from reading at 85225edc199b; nothing was run. The editor
+  specs are =status: proposed=, but the extension's URI handler, the
+  Neovim and Emacs URI parsers and =ah open vim= cited above are
+  implemented at that commit.
 
   - =git grep -n 'agent-harbor\.agent-harbor/' 85225edc199b= (only the PRD)
   - =grep -n 'ah://' specs/Editor-Support/*.md=
@@ -125,18 +128,29 @@
 
 * Confirmation
 
-  Not yet confirmed. Repository: agent-harbor. Three assertions, one per
-  claim that a program can check:
+  Not yet confirmed. Repository: agent-harbor. The code follows the
+  documents that govern it (the 2026-12-04 operator decisions in
+  =Handling-AH-URL-Scheme.md=, the extension's =package.json=, the three
+  in-editor URI parsers); the defect is in the editor PRDs' text. A
+  behaviour test of the PRDs' link forms would encode the side this
+  record proposes to drop, so the checks are cross-reference lints over
+  =specs/Editor-Support/*.md=, each of which passes under either
+  resolution:
 
-  1. =ide-plugins/vscode= Vitest: =routeFromExtensionUri= on
-     =vscode://agent-harbor.agent-harbor/open?task=123= (the PRD's form)
-     returns a task route; today it throws "must include ?url=...". Control:
-     the =?url=agent-harbor://task/123= form returns the route.
-  2. =crates/ah-intents/tests/decision_table.rs=: =ah open= on
-     =agent-harbor://task/123= with an editor extension installed resolves
-     to an editor action, as the PRDs describe; today it resolves to the
-     app/WebUI (a spec-conformance test, exact comparison).
-  3. =ide-plugins/nvim/tests/=: =:AgentHarborGoto ah://task/123= opens the
-     task; today it errors with "unsupported URI scheme". Control: the
-     =agent-harbor://task/123= form.
-  Linux and macOS.
+  1. Every =vscode://<publisher>.<name>/= authority named in the VS Code
+     PRD equals the =publisher= and =name= of
+     =ide-plugins/vscode/package.json=. Fails today on
+     =agent-harbor.agent-harbor= (the extension is
+     =agent-harbor.agent-harbor-vscode-extension=), which shows the stated
+     reason. Exact comparison.
+  2. Every link scheme the editor specs use is one that
+     =Handling-AH-URL-Scheme.md= defines. Fails today on each =ah://= line
+     listed under =* Observed=.
+  3. The claims that the OS-level handler routes links into an editor
+     (VS Code PRD line 526, Vim PRD line 431, Emacs PRD line 416,
+     overview line 56) contradict text, not behaviour, and no program
+     can detect them. Two independent readers upheld them (=* Evidence=);
+     they are resolved by editing the PRDs, or by a =Proposed= amendment
+     to =Handling-AH-URL-Scheme.md=.
+
+  Platform-independent.

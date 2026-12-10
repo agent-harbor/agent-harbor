@@ -4,8 +4,8 @@
   :PROPERTIES:
   :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents @ 85225edc199b (spec deep review, read, not run)
-  :area: =specs/Editor-Support/Vim-Extension-PRD.md= and =specs/Editor-Support/Emacs-Extension-PRD.md= (§ "Graceful refresh", step 2 "Handle modified buffers"); =specs/REST-Service/API.md= (stash endpoints); =sanitize_stash_basename= in =crates/ah-rest-server/src/handlers/editor_support.rs=; =ide-plugins/nvim/lua/agent-harbor/workspace.lua=, =ide-plugins/emacs/agent-harbor-workspace.el=
+  :observed_in: agent-harbor @ 85225edc199b
+  :area: specs/Editor-Support/Vim-Extension-PRD.md, specs/Editor-Support/Emacs-Extension-PRD.md, specs/REST-Service/API.md, crates/ah-rest-server/src/handlers/editor_support.rs, ide-plugins/nvim/lua/agent-harbor/workspace.lua, ide-plugins/emacs/agent-harbor-workspace.el
   :kind: design
   :severity: high
   :source: review-ah-p1, spec deep review of specs/Editor-Support/, 2026-12-10
@@ -38,8 +38,11 @@
     516-537; =agent-harbor-workspace.el= lines 222-231, 313-323). Two
     recorded paths with the same basename get the same (last-written)
     bytes.
-  - The ah-rest-server stash test (=rest_api.rs= around lines 339-360)
-    asserts the basename-only key; the plugin tests stash a single file.
+  - The REST stash test (=e2e_rest_stash_round_trip= in
+    =tests/ide-e2e/harness/tests/rest_api.rs=, lines 333-364) asserts the
+    basename-only key; the plugin tests stash a single file
+    (=tests/ide-e2e/vim/tests/scenario_branch_switch.rs=,
+    =ide-plugins/emacs/tests/agent-harbor-workspace-test.el=).
 
   The two PRDs also disagree with =API.md= on where the stash lives (the
   editor's local cache in the PRDs; the daemon's task workspace in the API
@@ -59,7 +62,10 @@
 
 * Evidence
 
-  Inferred from reading at 85225edc199b; nothing was run.
+  Inferred from reading at 85225edc199b; nothing was run. The four
+  editor specs are =status: proposed=, but the behaviour is implemented:
+  the server endpoints and both plugins' stash paths cited above exist at
+  that commit.
 
   - =grep -n -A10 'fn sanitize_stash_basename' crates/ah-rest-server/src/handlers/editor_support.rs=
   - =grep -n 'sanitized-basename' specs/REST-Service/API.md=
@@ -75,7 +81,7 @@
   lines 367-368) and the server.
   The reader also found that the in-memory index is never cleared, so the
   stash is re-applied on every later focus, and that the Vim 9 fallback
-  ignores =stash= (=autoload/agent_harbor.vim= lines 1502-1512).
+  ignores =stash= (=ide-plugins/nvim/autoload/agent_harbor.vim= lines 1502-1512).
 
 * Related
 
@@ -85,15 +91,16 @@
 
   Not yet confirmed. Repository: agent-harbor. Two assertions:
 
-  1. Server: a test in =crates/ah-rest-server/tests/= (beside the existing
-     stash test in =rest_api.rs=) posts to
+  1. Server: a test beside =e2e_rest_stash_round_trip= in
+     =tests/ide-e2e/harness/tests/rest_api.rs= posts to
      =/api/v1/sessions/{id}/stash?editor_pid=1&path=crates/a/src/lib.rs=
      with body "A", then =path=crates/b/src/lib.rs= with body "B", then
      GETs =path=crates/a/src/lib.rs=. Expected "A"; today it returns "B",
      which shows the stated reason. Control: two paths with different
      basenames each return their own bytes.
-  2. Plugin: the Neovim plugin's headless test (=ide-plugins/nvim/tests/=)
-     opens two modified buffers at those paths under a branch root, runs
-     the task switch with =on_switch_modified = 'stash'=, switches back,
+  2. Plugin: a Neovim scenario beside the existing stash scenario in
+     =tests/ide-e2e/vim/tests/scenario_branch_switch.rs= opens two
+     modified buffers at those paths under a branch root, runs the task
+     switch with =on_switch_modified = 'stash'=, switches back,
      and asserts each buffer holds its own text. Same test for Emacs in
      =ide-plugins/emacs/tests/= with ERT. Platform-independent.

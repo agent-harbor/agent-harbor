@@ -2,10 +2,10 @@
 
 * Issue
   :PROPERTIES:
-  :status: provisional
+  :status: provisional (awaiting decision)
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents @ 85225edc199b (spec deep review, read, not run)
-  :area: =specs/Editor-Support/Editor-Support.md= (§ "Shared architecture", § "Workspace coupling: branch-first plus BranchFS protocol"); =specs/Editor-Support/VS-Code-Extension-PRD.md= (§ "Task-to-Workspace Coupling", Model B); =crates/ah-rest-server/src/agentharborfs_snapshots.rs=
+  :observed_in: agent-harbor @ 85225edc199b
+  :area: specs/Editor-Support/Editor-Support.md, specs/Editor-Support/VS-Code-Extension-PRD.md, crates/ah-rest-server/src/agentharborfs_snapshots.rs
   :kind: contradiction
   :severity: medium
   :source: review-ah-p1, spec deep review of specs/Editor-Support/, 2026-12-10
@@ -49,7 +49,10 @@
     =mutation_mode: "read-only-import"= (lines 3762-3763); the materialized
     files and directories are made read-only (lines 3352, 3383, 3477-3497).
     The guard covers full-AHR imports too (registered at line 2741), so the
-    "full editing" real path of PRD line 398 is read-only as well.
+    "full editing" real path of PRD line 398 is read-only as well, and it
+    covers lazy imports (registered at line 2572), whose FUSE mount also
+    refuses any open for writing with =EROFS= (=ImportedBranchFs::open=,
+    lines 4387-4389) and implements no write, create or rename operation.
   - The M49 plan (=milestones/Editor-Support/Editor-Support.milestones.org=
     lines 2925-2930) makes import writes conditional on "the share token
     grants write", but no such token exists: the M49 and M50 checks
@@ -66,7 +69,7 @@
 
 * Expected
 
-  Not specified which is right. Proposed: the editor documents state that
+  Not specified. Proposed: the editor documents state that
   imported branches are read-only today (as =API.md= does) and drop "full
   editing" for full-AHR imports; the write semantics of a write-capable
   import (write-through to the source, or a local fork as
@@ -76,7 +79,11 @@
 
 * Evidence
 
-  Inferred from reading at 85225edc199b; nothing was run.
+  Inferred from reading at 85225edc199b; nothing was run. The editor
+  specs are =status: proposed=, but imports, the BranchFS mutation guard
+  and the M49/M50 tests cited above are implemented at that commit. The
+  lazy-import paragraph under =* Observed= was added in review, from
+  =create_lazy_import= and =ImportedBranchFs= at the same commit.
 
   - =grep -n 'imported remote\|can be edited\|remote branch heads' specs/Editor-Support/Editor-Support.md=
   - =grep -n -B1 -A3 'read-only imported branch' crates/ah-rest-server/src/agentharborfs_snapshots.rs=
@@ -97,13 +104,47 @@
 
 * Confirmation
 
-  Not yet confirmed. Repository: agent-harbor. Entry point: the existing
-  two-daemon test =crates/ah-rest-server/tests/complete_editor_support_m49_branchfs_remote.rs=.
-  Sequence: share a branch from daemon A, import it on daemon B with
-  =materializationMode: "full-ahr"= and with the default mode, then write a
-  file through the BranchFS mutation endpoint on B. Assert that the write
-  returns 403 with the read-only-import Problem+JSON and that branch status
-  reports =writable: false= for both modes. That output is what shows the
-  stated reason: the behaviour the overview promises ("can be edited") is
-  refused. Exact comparison on status fields; Linux and macOS (Windows
-  imports return NotImplemented, which itself contradicts the Windows row).
+  Not yet confirmed. Repository: agent-harbor. Which statement governs
+  waits on the decision below, so no test can yet assert either side;
+  one that asserts the read-only behaviour would make the owner's choice.
+  What a program can show today is the code's side of the contradiction,
+  with the existing two-daemon test
+  =crates/ah-rest-server/tests/complete_editor_support_m49_branchfs_remote.rs=:
+  share a branch from daemon A, import it on daemon B once with
+  =materializationMode: "full-ahr"= and once with the default mode, then
+  write a file through the BranchFS mutation endpoint on B. Today the
+  write returns 403 with the read-only-import Problem+JSON and branch
+  status reports =writable: false= for both modes, against the overview's
+  "can be edited". Exact comparison on the status fields; Linux and macOS
+  (Windows imports return NotImplemented). Once the decision is recorded,
+  the same test asserts the chosen behaviour.
+
+* Decision needed
+
+  Are branches imported from another daemon editable through BranchFS,
+  and if so, with what write semantics?
+
+  - *Read-only.* =API.md= (=POST /api/v1/agentharborfs/imports=, "a
+    stable local read-only AgentHarborFS mount") and the code. Changes:
+    the overview's "Shared architecture", "Workspace coupling" and OS
+    table, and the VS Code PRD's Model B and milestone 13, say read-only;
+    the M49/M50 write checks are renamed; the plan's write-capable modes
+    are dropped or deferred.
+  - *Write-through to the source daemon.* The overview's daemon-owned
+    "branch-head updates" of an imported branch, and the first mode of
+    the M49 plan. Changes: a write-capable share token, a proxied
+    mutation path, and =Cross-Machine-Branch-Sharing.md= § "Non-Goals"
+    amended.
+  - *A labelled local writable fork.* =Cross-Machine-Branch-Sharing.md=
+    § "Non-Goals" ("divergent writes on the receiver create a new local
+    branch") and the second mode of the M49 plan. Changes: import status
+    reports the fork (=forkedFrom=), and the editor documents say that
+    edits stay local.
+
+  The project's order of authority does not settle it: =API.md= records
+  what is implemented today, the editor documents and
+  =Cross-Machine-Branch-Sharing.md= are =status: proposed=, the plan names
+  both write modes without choosing, and no dated decision by the owner
+  chooses between them. The proposal under =* Expected= documents
+  read-only as today's behaviour and leaves the write semantics to this
+  decision.
