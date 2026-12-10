@@ -105,6 +105,66 @@ mod tests {
         assert!(blocking.unwrap().starts_with(BLOCKING_PREFIX));
     }
 
+    /// GitHub #718: Tokio starts each worker by queueing it on the blocking
+    /// pool, and any pool thread takes the oldest queued job. Blocking work
+    /// queued right after `build()` used to start a thread named
+    /// `ah-blocking-*` that could take a worker's job while the thread named
+    /// for it was still starting, leaving the blocking work on an
+    /// `ah-worker-*` thread. Every round queues blocking and async work at
+    /// once, so the race gets many chances; no round may mix the names up.
+    #[test]
+    fn work_queued_right_after_build_runs_on_threads_named_for_its_kind() {
+        const WORKERS: usize = 4;
+        const ROUNDS: usize = 40;
+        const JOBS: usize = 16;
+        for round in 0..ROUNDS {
+            let runtime = multi_thread_builder(Some(WORKERS)).build().unwrap();
+            let (blocking, async_tasks) = runtime.block_on(async {
+                let blocking: Vec<_> = (0..JOBS)
+                    .map(|_| {
+                        tokio::task::spawn_blocking(|| {
+                            // Hold the thread a moment, so each job needs a
+                            // thread of its own and more of them start.
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                            std::thread::current().name().map(str::to_owned)
+                        })
+                    })
+                    .collect();
+                let async_tasks: Vec<_> = (0..JOBS)
+                    .map(|_| {
+                        tokio::spawn(async { std::thread::current().name().map(str::to_owned) })
+                    })
+                    .collect();
+                let mut blocking_names = Vec::new();
+                for job in blocking {
+                    blocking_names.push(job.await.unwrap());
+                }
+                let mut async_names = Vec::new();
+                for task in async_tasks {
+                    async_names.push(task.await.unwrap());
+                }
+                (blocking_names, async_names)
+            });
+            for name in &blocking {
+                assert!(
+                    name.as_deref().is_some_and(|name| name.starts_with(BLOCKING_PREFIX)),
+                    "round {round}: blocking work ran on {name:?}; all: {blocking:?}"
+                );
+            }
+            for name in &async_tasks {
+                let is_worker = name
+                    .as_deref()
+                    .and_then(|name| name.strip_prefix(WORKER_PREFIX))
+                    .and_then(|index| index.parse::<usize>().ok())
+                    .is_some_and(|index| index < WORKERS);
+                assert!(
+                    is_worker,
+                    "round {round}: async task ran on {name:?}; all: {async_tasks:?}"
+                );
+            }
+        }
+    }
+
     /// `TOKIO_WORKER_THREADS` wins over the size asked for in code (the
     /// operator's fallback); without it the request stands, and without a
     /// request the CPUs decide. Nothing yields zero workers.
