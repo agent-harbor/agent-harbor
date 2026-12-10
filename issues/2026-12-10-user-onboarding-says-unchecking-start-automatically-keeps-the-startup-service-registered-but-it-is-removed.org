@@ -1,0 +1,81 @@
+#+TITLE: User-Onboarding.md says unchecking "Start Agent Harbor automatically" keeps the startup service registered; the code and Auto-Daemonization.md remove the login registrations
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f0
+  :area: specs/User-Onboarding.md § Step 2 "Behavior — Start Agent Harbor automatically", § Configuration File Format (=[daemon] autostart= comment); crates/ah-cli/src/daemon/modes.rs (=run_autostart=); crates/ah-core/src/resident/start_at_startup.rs
+  :spec: specs/User-Onboarding.md § Step 2; specs/Auto-Daemonization.md § Toggling afterwards
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The wizard applies an unchecked "Start Agent Harbor automatically" with
+  =set_mode(Autostart, false)=, i.e. =run_autostart(ModeVerb::Disable, ...)=
+  (=crates/ah-cli/src/onboard/backend.rs:641-657@3ea0520f0=). Its documented and
+  implemented effect (=crates/ah-cli/src/daemon/modes.rs:244-266@3ea0520f0=):
+
+  #+begin_example
+  /// * `disable` writes `daemon.autostart = false` and removes the login
+  ///   registrations: the daemon's, and the Background Process's with it (one
+  ///   "Start at startup" toggle, operator 2026-11-18). ...
+  #+end_example
+
+  =set_start_at_startup(false, ...)= calls =targets.daemon.disable(...)= and
+  =background.disable(...)= (=crates/ah-core/src/resident/start_at_startup.rs:72-120@3ea0520f0=).
+  A registration owned by an installer is left alone; every other one is removed.
+
+  That follows specs/Auto-Daemonization.md § Toggling afterwards
+  (=specs/Auto-Daemonization.md:2672-2679@3ea0520f0=): "=ah server autostart disable=
+  sets =daemon.autostart = false= and removes the login registrations, the
+  daemon's and the Background Process's with it (the one "Start at startup"
+  toggle, operator, 2026-11-18, replacing the earlier rule that the daemon's
+  service stays registered and exits at login)."
+
+* Expected
+
+  =specs/User-Onboarding.md:855-865@3ea0520f0= still states the earlier rule:
+  "with it unchecked, =set_mode(Autostart, false)= (=ah server autostart disable=)
+  sets it to =false=. Either answer leaves the per-user startup service
+  (LaunchAgent / =systemd --user= unit / =HKCU\…\Run= entry) registered,
+  registering it first ... where the installer did not. The setting decides
+  whether that service starts a daemon at login (product-owner decision of
+  2026-11-04 ...)."
+
+  =specs/User-Onboarding.md:2726-2729@3ea0520f0= (Configuration File Format):
+  "the always-registered startup service starts a daemon at login only when this
+  is true".
+
+  The two specs disagree; the code follows the later decision in
+  Auto-Daemonization.md. (Auto-Daemonization.md itself still opens its section
+  with "The per-user startup service is always registered", =:2615=, a
+  sentence its own =disable= bullet supersedes.)
+
+* Evidence
+
+  Found by reading code at 3ea0520f0; nothing was run.
+
+  - Read: the two spec passages, =modes.rs:244-366=, =start_at_startup.rs:62-146=.
+  - Not a code defect as far as read: the behaviour matches the operator's
+    2026-11-18 decision. The fix is to amend User-Onboarding.md § Step 2 and
+    the =[daemon]= comment (and the stale sentence in Auto-Daemonization.md).
+  - Check after the amendment: =ah onboard= with the autostart box unchecked,
+    then =ah server autostart status= shows no daemon registration (outside an
+    installer-owned one).
+
+* Related
+
+  - issues/2026-11-04-no-settings-screen-toggles-run-at-startup.org
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate this: it is documentation text the code has
+  moved past. It is confirmed by an independent reader re-checking the quotes
+  in * Observed against the cited code at the current tip, and closed by the
+  edit to the document.

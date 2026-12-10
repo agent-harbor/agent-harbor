@@ -1,10 +1,13 @@
 #+TITLE: The Claude Code session writer drops thinking blocks that the forking spec says it writes
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents 0abed1535a29 (read, not run)
+  :observed_in: agent-harbor agents @ 0abed1535a29 (spec-vs-implementation audit, code reading; not run)
   :area: =specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md= (§ the Claude Code writer's entry list); =ClaudeCodeSessionWriter::generate_session_file= in =crates/ah-agents/src/claude_code/session_writer.rs=
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-3p-c, spec-vs-implementation audit, 2026-12-10
   :END:
 
 * Observed
@@ -31,14 +34,21 @@
 
 * Evidence
 
+  Inferred from reading at 0abed1535a29 (re-checked at 70a2eb2caeb7); nothing was run.
+
   - =grep -n 'thinking' specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md=
   - =grep -n -B2 -A8 'is_thinking' crates/ah-agents/src/claude_code/session_writer.rs=
-  - Test idea: =generate_session_file= over a timeline with an
-    =AgentMessage { is_thinking: true }= and assert a ="thinking"= content
-    block is present (it is absent today).
 
   Severity: low (a declared fidelity loss; the spec misdescribes it).
 
 * Related
 
-  - Audit ledger =Measurements/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+  - Audit ledger =docs/audits/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: =generate_session_file= over a timeline with an
+  =AgentMessage { is_thinking: true }= and assert a ="thinking"= content
+  block is present (it is absent today).

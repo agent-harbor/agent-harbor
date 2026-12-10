@@ -1,0 +1,42 @@
+#+TITLE: Gemini MCP setup replaces an unparseable settings.json with an empty object, discarding every existing setting
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (spec-vs-implementation audit ah-3p-b, code reading)
+  :area: =crates/ah-agents/src/gemini.rs= (=GeminiAgent::configure_mcp_servers=)
+  :spec: =specs/3rd-Party-Agents/Gemini-CLI.md= § How is the use of MCP servers configured?, item 2
+  :severity: high -- silent loss of the user's Gemini settings (auth type, MCP servers, hooks); in host-home mode this is the real ~/.gemini/settings.json
+  :classification: DIFFERS
+  :END:
+
+* Observed
+  gemini.rs:234-247@0abed1535a, =configure_mcp_servers=:
+  : serde_json::from_str(&content).unwrap_or_else(|e| {
+  :     warn!("Failed to parse existing settings.json: {}. Creating new settings.", e);
+  :     serde_json::json!({})
+  : })
+  Then it sets =settings["mcpServers"]= and calls =tokio::fs::write(&settings_path, ...)= (gemini.rs:326-334).
+  If the file is not strict JSON, it is overwritten with only the new servers. Strict-JSON failures include
+  comments or a trailing comma, if Gemini CLI tolerates those (not checked here).
+  The write is also not atomic, so an interrupted write truncates the file.
+  The hook installer in the same file refuses the same input instead. =merge_gemini_hook_settings=
+  (gemini.rs:710-725) returns =ConfigurationError("... is not valid JSON, so the {what} hook cannot be merged into it")=.
+
+* Expected
+  Gemini-CLI.md:114@0abed1535a: "Existing MCP servers in settings.json are preserved".
+  Gemini-CLI.md:113: servers "are appended to `~/.gemini/settings.json`". The spec says to append, not replace.
+
+* Evidence
+  Inferred from code reading, not executed.
+  : rg -n 'Failed to parse existing settings.json|is not valid JSON' crates/ah-agents/src/gemini.rs
+
+* Reproduction / test idea
+  Unit test in =crates/ah-agents/src/gemini.rs= next to =test_configure_mcp_servers_preserves_existing=.
+  Write =settings.json= with a =// comment= line plus ={"security":{"auth":{"selectedType":"oauth-personal"}}}=,
+  then call =configure_mcp_servers=. Expect an error, or a file that still holds =security=.
+  Today the file holds only =mcpServers=.
+
+* Related
+  - Draft 2026-12-10-host-home-gemini-launches-write-mcp-servers-into-the-operators-real-gemini-settings.org (same function; it widens the impact to the real home).

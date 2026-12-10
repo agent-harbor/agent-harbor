@@ -1,0 +1,64 @@
+#+TITLE: The monitoring-transport research doc still states limitations of our capture code that no longer hold (connectx, hostname rules, launcher off by default, Grok/Codex transport, NO_PROXY value)
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (spec-vs-implementation audit ah-3p-b, code reading)
+  :area: =crates/ah-command-trace-shim/src/net_redirect.rs= (=ENV_CONNECT_REDIRECT_HOSTS=, =connectx= hook); =crates/ah-cli/src/agent_launchers.rs= (=append_raw_mitm_proxy_child_env=, =--inject-codex-ca=); =scripts/mitmproxy_local_capture.py= (=merge_no_proxy=)
+  :spec: =specs/3rd-Party-Agents/Monitoring-Transport-Trust-and-Proxy-Research.md= §7 Initial defaults, §9 "Current limitations", "Limitations", "Implementation implications", mitmproxy local-capture launcher
+  :severity: low -- stale doc statements about our code; behaviour is ahead of the doc
+  :classification: DIFFERS
+  :END:
+
+* Observed
+  Code at 0abed1535a:
+  - =connectx(2)= is hooked: crates/ah-command-trace-shim/src/posix.rs:1829
+    (=unsafe fn connectx= → =my_connectx=); net_redirect.rs:29-31 "The shim
+    redirects both paths through the same literal socket-address rules".
+  - Hostname rules exist: net_redirect.rs:52-57 =ENV_CONNECT_REDIRECT_HOSTS=
+    ("=AH_CMDTRACE_CONNECT_REDIRECT_HOSTS=", =getaddrinfo(3)= interposed).
+  - Transparent capture is on by default for =ah <agent>= launches
+    (=--no-monitoring= opts out, crates/ah-cli/src/common_agent_flags.rs),
+    wrapping the child in =raw-tls-mitm-launch=.
+  - Grok is routed by proxy env, not only connect redirection:
+    agent_launchers.rs:2767-2784 "Grok and AntiGravity are static-pie linked
+    (Linux LD_PRELOAD cannot interpose their connect(2)); they honor proxy env
+    vars instead" → =append_raw_mitm_proxy_child_env= (=HTTPS_PROXY=… at :911-925).
+  - Codex gets a CA injection: agent_launchers.rs:2757 =(trust.codex_ca, "--inject-codex-ca")=,
+    plus proxy env (:2813-2817).
+  - =scripts/mitmproxy_local_capture.py:98-100= sets =NO_PROXY= and =no_proxy=
+    each to the merged value (=localhost,127.0.0.1,::1=).
+
+* Expected
+  The doc says (all @0abed1535a):
+  - :405-411 "Hostname/pattern matching needs a resolver or `getaddrinfo()`
+    interception layer and is intentionally out of scope" and "macOS
+    `connectx(2)` is not hooked yet".
+  - :463 "The launcher is not enabled by default for any agent launch path."
+  - :313-315 "Grok Build must stay on the native redirect path with
+    `SSL_CERT_FILE` and `CURL_CA_BUNDLE`"; §7 :178 Grok =transparent_redirect=.
+  - §7 :177 Codex trust injection "none until custom CA path is validated".
+  - :343 "Injects `NO_PROXY=no_proxy=localhost,127.0.0.1,::1`" (not a valid
+    description of either variable).
+  These are claims about Agent Harbor's code, presented without a
+  "superseded" marker; §9 (:474-477) says LLM-Request-Capture.md is canonical
+  but does not retract them.
+
+* Evidence
+  Inferred from code reading, not executed.
+  - =rg -n 'connectx' crates/ah-command-trace-shim/src=
+  - =rg -n 'ENV_CONNECT_REDIRECT_HOSTS' crates/ah-command-trace-shim/src/net_redirect.rs=
+  - =rg -n 'fn append_raw_mitm_proxy_child_env|inject-codex-ca|static-pie' crates/ah-cli/src/agent_launchers.rs=
+  - =rg -n 'no_proxy|NO_PROXY' scripts/mitmproxy_local_capture.py=
+
+* Reproduction / test idea
+  Doc fix: mark the dated "Current limitations"/"Limitations" lists and the
+  §7 defaults table as historical, pointing to specs/LLM-Request-Capture.md
+  for current per-agent transport and trust. A doc-lint check in
+  =scripts/= could flag "not hooked yet"/"not enabled by default" phrases in
+  specs whose named symbol exists (e.g. =rg 'my_connectx'=).
+
+* Related
+  - specs/LLM-Request-Capture.md (canonical capture design)
+  - specs/3rd-Party-Agents/Grok-Build.md, specs/3rd-Party-Agents/Codex.md (per-agent transport)

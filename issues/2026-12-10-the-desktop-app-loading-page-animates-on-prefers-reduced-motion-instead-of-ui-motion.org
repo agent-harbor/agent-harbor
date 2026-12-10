@@ -1,0 +1,50 @@
+#+TITLE: The Desktop App's loading page reads =prefers-reduced-motion= and a raw 2.4 s duration instead of following =ui.motion= / =ui.motionSpeed=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =electron-app/src/main/loading-page.ts= (=loadingPageHtml=)
+  :spec: =specs/Design-System/Design-System.md= (no id), § Motion ("One switch", "Other surfaces")
+  :severity: low -- a user who set Motion "Off" still sees the logo breathe while the app starts (and a user with OS reduced motion and Motion "On" sees it still)
+  :END:
+
+* Observed
+
+  electron-app/src/main/loading-page.ts:97-101@0abed1535a (=loadingPageHtml=):
+  #+begin_src css
+  .mark { animation: breathe 2.4s ease-in-out infinite; }
+  ...
+  @media (prefers-reduced-motion: reduce) { .mark { animation: none; } }
+  #+end_src
+  The page is a =data:= URL built in the main process; it has no =data-motion= /
+  =--motion-scale= and does not ask =ui:motion= (electron-app/src/main/ui-motion.ts), which the
+  onboarding wizard and Health page do. The motion guard does not scan it (it covers
+  electron-app/src/renderer only, Design-System.md:371-372).
+
+* Expected
+
+  specs/Design-System/Design-System.md:350@0abed1535a: "Nothing reads `prefers-reduced-motion` itself."
+  Design-System.md:352-353: "Every duration in the WebUI's CSS is one of these [tokens], or a
+  multiple of `cycle`". Design-System.md:426-429: "The rule covers every surface ... (the operator,
+  2026-11-25, asked whether \"everywhere\" includes them: it applies to all surfaces)."
+
+  Proposed: the main process resolves =ah.ui.motion= / =ah.ui.motionSpeed= as =ui-motion.ts=
+  does (falling back to =system= / =normal= on first run) and renders the page with
+  =data-motion= and a duration of =cycle × 2.4 × scale= (or no animation when off).
+
+* Evidence
+
+  =grep -rn 'prefers-reduced-motion' webui/app/src webui/shared/src electron-app/src= → the only
+  direct reader outside lib/motion-setting.ts is loading-page.ts:101. Inferred from code reading.
+
+* Reproduction / test idea
+
+  Unit test of =loadingPageHtml= given a motion choice ='off'=: the HTML has no running
+  animation (=animation: none= or =data-motion="off"=) and contains no raw =s= duration.
+
+* Related
+
+  issues/2026-11-28-the-title-bar-colour-and-the-loading-page-colour-disagree-on-agents.org (same page, colour);
+  Themes.md THM-5a (loading page colour).

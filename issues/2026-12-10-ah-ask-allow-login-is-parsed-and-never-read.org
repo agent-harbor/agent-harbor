@@ -1,0 +1,87 @@
+#+TITLE: =ah ask --allow-login= (and =[ask] allow-login=) is parsed and never read, so the documented gate on managed login acquisition does nothing
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/ask.rs= (=AskArgs::allow_login=, =AskArgs::run=), =crates/ah-cli/src/cloud_coding.rs= (the re-acquisition after an auth error)
+  :spec: =specs/CLI/ai-workflow.md= "ah ask" (DESCRIPTION, OPTIONS =--allow-login=, CONFIGURATION =allow-login=)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-a, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =AskArgs= declares the flag (crates/ah-cli/src/ask.rs:126-128@0abed1535a, =AskArgs::allow_login=):
+
+  #+begin_src rust
+  /// Allow using services without an authenticated browser profile.
+  #[arg(long)]
+  pub allow_login: bool,
+  #+end_src
+
+  Nothing in =AskArgs::run= (ask.rs:333-531@0abed1535a) reads =self.allow_login=,
+  and nothing reads =AskConfig::allow_login_enabled()=
+  (crates/ah-config-types/src/ask.rs:180@0abed1535a). The only other mention in
+  ask.rs is the hint text at ask.rs:427. Provider discovery takes no such
+  input (=provider_discovery::discover_chat_services(browser_profile)=,
+  ask.rs:393), and the query config passes =non_interactive: self.non_interactive=
+  (ask.rs:477), not the flag.
+
+  On an authentication error the browser query always runs the re-acquisition
+  (=ensure_authenticated(..., LoginAcquisitionTrigger::SessionExpired, non_interactive, ...)=,
+  crates/ah-cli/src/cloud_coding.rs:3621-3634@0abed1535a), gated only by
+  =--non-interactive=. So with or without =--allow-login=, the CLI does the
+  same thing.
+
+  The daemon/SDK ask path does honour it: =crates/ah-cli/src/ask_engine.rs:299@0abed1535a=
+  sets =non_interactive: !request.allow_login=. The CLI and the engine
+  therefore disagree on what the same flag means.
+
+* Expected
+
+  specs/CLI/ai-workflow.md:145-155@0abed1535a ("ah ask", DESCRIPTION):
+  "=--allow-login= permits selecting a browser-backed service even when its
+  profile is not already authenticated. On Linux, if a selected browser
+  service fails with an authentication error during the query, AH runs one
+  re-auth pass ..."
+
+  specs/CLI/ai-workflow.md:166-169@0abed1535a (OPTIONS): "=--allow-login= Allow
+  selecting services without authenticated profiles; on Linux this may surface
+  the managed interactive-login flow, and on macOS M8 it enables survey +
+  best-effort import before failing closed", and CONFIGURATION
+  =allow-login = false= (ai-workflow.md:200).
+
+  So without the flag (the default) the re-auth/import/interactive-login path
+  should not run, and the config key should set the default.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading, not measured.
+  =grep -rn "allow_login\|allow_login_enabled" crates/ah-cli/src= shows ask.rs:128
+  (declaration) and ask.rs:427 (help text) only for =ah ask=; the other hits
+  are =research_cmd.rs=, =plan.rs=, =spec.rs= forwarding their own flag to
+  the ah-lib loops, and =ask_engine.rs:299=.
+
+* Related
+
+  - issues/2026-11-03-ah-ask-non-interactive-raises-a-keychain-prompt-from-its-session-import-on-macos.org
+    (asks to "make the CLI text and =ensure_authenticated= agree"; this is the
+    root: the flag is not wired at all).
+  - specs/Configuration.md =[research] allow-login= (same semantics for the
+    research section).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Unit test in ask.rs: build the =QueryConfig= for =ah ask --service chatgpt q=
+  and for =ah ask --allow-login --service chatgpt q=; assert they differ in
+  whatever field gates re-acquisition. Today both are identical. An e2e
+  variant: a profile whose ChatGPT session is expired, =ah ask --service
+  chatgpt q= (no flag) must fail with =not_authenticated= without printing
+  =login acquisition [survey]= progress lines; today it runs the survey/import.

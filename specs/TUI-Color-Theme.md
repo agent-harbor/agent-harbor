@@ -128,7 +128,7 @@ Each spinner definition consists of:
   - **Inline Colors**: The text string supports inline semantic color tags in the format `{role}` (e.g., `{error}X{muted}Y`). These tags map to the corresponding theme colors.
 - **Interval**: The default duration (in milliseconds) for frames that do not specify their own duration.
 - **Color**: The default semantic color role used for the spinner if no inline color is specified. Must be a valid [Semantic Role](#color-palette-catppuccin-mocha).
-- **Alt**: A static string displayed when animations are disabled or in non-interactive modes. This is defined by the application and supports i18n.
+- **Alt**: A static string displayed when animations are disabled or in non-interactive modes. The application defines it as a message of the TUI's `tui` catalog, so it is localized ([Localization.md § TUI](Localization.md#tui)).
 
 ### Theme Overrides
 

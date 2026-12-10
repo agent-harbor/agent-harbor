@@ -1,0 +1,75 @@
+#+TITLE: A Windows sandboxed process starts a 32-bit child without the network and process hooks
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-sandbox-interpose-shim/src/hooks_proc.rs (=sandbox_cohort_CreateProcessW=)
+  :spec: specs/Sandboxing/Local-Sandboxing-on-Windows.md § 2.1 "Architecture (enforced, fail-closed)", § 1.2 "Refusal is the exception"
+  :kind: divergence
+  :severity: high
+  :class: security
+  :source: audit-ah-sandboxing, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The sandbox interpose DLL re-injects itself into each child from its
+  =CreateProcessW= hook with =DetourCreateProcessWithDllsW=. When that fails,
+  as it does for a child of another machine (a WOW64 x86 image cannot load
+  the x64 DLL), the hook does not refuse: it logs "child will run WITHOUT
+  sandbox hooks" and creates the child again with the real =CreateProcessW=,
+  un-injected. The child then has no network policy and no process filter,
+  and neither have its descendants.
+
+  The launchers check only the top-level program
+  (=sandbox_shim_injection_blocker=; the job launcher's
+  =confirm_child_is_confinable= checks only the process it starts). Where this
+  DLL is the only shim — every =ah <agent>= sandbox on Windows, and an
+  =ah sandbox= whose workspace is not an AgentHarborFS one — no other gate
+  runs. The AgentHarborFS shim has the fail-closed gate the spec describes
+  (=enforce_child_arch_gate=), but it is not loaded there. Every x64 Windows
+  ships 32-bit tools that reach the network, such as
+  =C:\Windows\SysWOW64\curl.exe= and the x86 PowerShell.
+
+* Expected
+
+  § 2.1: "The sandbox refuses to run any process it cannot inject into:
+  every creation path it controls creates the child suspended, checks its
+  machine with =IsWow64Process2=, and terminates + fails
+  (=ERROR_NOT_SUPPORTED=) anything that is not the shim's own machine." § 1.2
+  lists "children the shim cannot load into" among the refusals that fail
+  closed.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - crates/ah-sandbox-interpose-shim/src/hooks_proc.rs:403-446 (the
+    injection, and the fallback to =call_next!= at 425-445).
+  - crates/ah-cli/src/sandbox.rs:8154 (=sandbox_shim_injection_blocker=,
+    top-level program only); crates/ah-sandbox-windows/src/child_arch.rs:50
+    (=confirm_child_is_confinable=, called by the launcher for its own child).
+  - crates/ah-cli/src/agent/start.rs:13061 (=vec![shim]=: =ah <agent>=
+    injects this DLL alone).
+  - crates/agentharborfs-interpose-shim/src/windows/process_hooks.rs:392
+    (=enforce_child_arch_gate=, the gate this DLL lacks).
+  - specs/Sandboxing/Local-Sandboxing-on-Windows.md:319-321, 384.
+
+* Related
+
+  - The environment-controlled policy and the ConnectEx gap of the same DLL
+    (issues filed the same day).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  On Windows x64: =ah sandbox --fs-snapshots disable --allow-network no --
+  cmd /c C:\Windows\SysWOW64\curl.exe -sS -o NUL -w "%{http_code}" https://example.com=
+  (or the same inside a sandboxed =ah <agent>= session). Check: the child is
+  refused at creation (=ERROR_NOT_SUPPORTED=). Today, by the code, it prints
+  =200=. Negative control: =C:\Windows\System32\curl.exe= in the same
+  sandbox is refused (=WSAEACCES=).

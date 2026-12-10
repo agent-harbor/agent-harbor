@@ -1,0 +1,77 @@
+#+TITLE: The Linux sandbox spec says every brokered launch runs the egress broker, which Egress-Broker.md still marks planned
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-cli/src/sandbox.rs (=SandboxRunArgs= run path, =lowering.egress(false)=); crates/ah-sandbox/src/linux_local.rs (=LinuxLocalLowering::egress=); crates/ah-sandbox/src/spec_admission.rs (=linux_host_cell=); crates/ah-cli/src/agent/start.rs (broker arming)
+  :spec: specs/Sandboxing/Local-Sandboxing-on-Linux.md § 7 Networking requirements ("The spec's network"); specs/Sandboxing/Egress-Broker.md § Implementation Status, § Who arms the broker
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-sandboxing, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Local-Sandboxing-on-Linux § 7 describes =network = brokered= in the present
+  tense: every launch of a brokered spec runs the egress broker, its domain
+  requests go to the session's approval queue or to the terminal of a
+  standalone =ah sandbox=, "and a launch with neither is refused, naming
+  =network=".
+
+  Egress-Broker.md marks exactly that as not built: "Arming for a =brokered=
+  sandbox spec (§ Who arms the broker): =☐=", planned as SBP-M4 Q5 (a)-(c).
+
+  The code matches Egress-Broker.md:
+
+  - =ah sandbox= lowers a brokered spec with =lowering.egress(false)= ("=ah
+    sandbox= runs no egress broker, so a brokered sandbox has no route out"):
+    no uplink, no broker, no terminal prompt.
+  - =ah agent start= arms the broker only from =--allow-dynamic-domains=,
+    =AH_NET_ALLOW_DYNAMIC_DOMAINS= or =[network]=; nothing reads the spec's
+    =network = brokered= there. A brokered session without the knob gets no
+    =AH_SUDO_SOCKET= and no route out.
+  - Backend admission admits a brokered spec on Linux =local=
+    (=linux_host_cell=: =NetworkBrokered= is =Admitted=), so a brokered
+    launch with no session and no terminal is not refused.
+
+* Expected
+
+  The two specs agree. Either § 7 marks the brokered arming and the
+  no-approver refusal as planned (pointing at Egress-Broker § Who arms the
+  broker), or the code arms the broker for every brokered spec and refuses
+  a launch with nobody to approve, as § 7 states.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - specs/Sandboxing/Local-Sandboxing-on-Linux.md:479.
+  - specs/Sandboxing/Egress-Broker.md:11-15, 191-208.
+  - crates/ah-cli/src/sandbox.rs:2432-2435.
+  - crates/ah-sandbox/src/linux_local.rs:314-318 (=Brokered= gets an uplink
+    only with a broker channel).
+  - crates/ah-sandbox/src/spec_admission.rs:180-188 (=NetworkBrokered=
+    admitted), 576-578.
+  - crates/ah-cli/src/agent/start.rs:14359-14373 (=resolve_domain_settings=:
+    flag, env, =[network]= only); no =Brokered= reference in
+    crates/ah-cli/src/agent/start.rs or crates/ah-cli/src/agent/sudo.rs.
+
+* Related
+
+  - issues/2026-12-06-a-domain-request-from-a-cli-launched-session-reaches-no-approval-surface.org
+    (notes that =ah sandbox= never arms the broker).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  With a profile whose =network = "brokered"=, run
+  =ah sandbox --sandbox-profile <it> -- true < /dev/null= with no TTY and no
+  session. Check (§ 7): refused with exit 2 naming =network=. Today it runs.
+  Then =ah sandbox --sandbox-profile <it> -- sh -c 'echo $AH_SUDO_SOCKET'= in
+  a terminal: § 7 expects a broker socket; today it prints nothing. Negative
+  control: the same launch with =network = "none"= runs with loopback only,
+  as § 7 says.

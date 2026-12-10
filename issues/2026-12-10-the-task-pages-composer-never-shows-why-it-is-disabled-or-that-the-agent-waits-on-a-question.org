@@ -1,0 +1,43 @@
+#+TITLE: The task page's composer never shows a disabled reason or that the agent waits on a question
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/pages/task-details/TaskDetailsPageView.tsx= (=InstructionsCard= props)
+  :spec: =specs/Design-System/WebUI/instruction-card.md= CARD-34, CARD-35, § 2.6 States of the card
+  :severity: medium -- two numbered card states have no path from the page
+  :END:
+
+* Observed
+
+  =InstructionsCard= supports =disabled= and =disabledReason= (a lock and the reason,
+  webui/shared/src/components/task-details/InstructionsCard.tsx:510-532@0abed1535a), but the task page passes neither (webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1819-1843@0abed1535a): the card
+  stays enabled for an ended session or a view-only viewer. Nothing in the card mentions a
+  pending question either; the only placeholders the page sets are the fork's and the
+  Manager's (webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1829-1833@0abed1535a).
+
+* Expected
+
+  specs/Design-System/WebUI/instruction-card.md:306-312@0abed1535a: "**CARD-34 Disabled** (`--disabled`: the session ended or the viewer
+  has no write access): the text area and buttons are disabled with one short reason
+  visible in the card ("Session ended — branch to continue", "View only"), not only
+  greyed. **CARD-35 Blocked** (the agent waits on a question or approval): the card says
+  that the agent waits on a question and links to it (the question row at the top of the
+  column, TDP-AREQ22); sending a message stays possible."
+
+* Evidence
+
+  =grep -rn disabledReason webui/app/src= (excluding stories/tests) finds only settings and
+  AppShell uses; =grep -rn "waits on a question" webui/app/src webui/shared/src= finds nothing.
+
+* Reproduction / test idea
+
+  Page stories =pages-taskdetails--card-session-ended= and =--card-blocked-on-question=
+  (already listed as missing in the brief §9) with play assertions on
+  =instructions-disabled-reason= and a link to the question row.
+
+* Related
+
+  specs/Design-System/WebUI/spec-audit.md CARD-34, CARD-35 (spec gap: TDP-AREQ24 silent).

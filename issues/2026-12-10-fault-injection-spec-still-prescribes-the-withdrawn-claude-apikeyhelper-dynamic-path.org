@@ -1,0 +1,68 @@
+#+TITLE: Fault-Injection-and-Credential-Switching.md still prescribes the withdrawn Claude apiKeyHelper dynamic path in six places
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading in a spec-vs-implementation audit; not measured)
+  :area: specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md (Claude rows); code: crates/ah-agents/src/claude.rs prepare_launch
+  :spec: specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md § Agent Matrix (Claude Code row), § Productization Update, § LLM API Proxy Switching, § Required AH Implementation Work
+  :severity: low -- spec text only; the code already follows the withdrawal, but a reader of the Agent Matrix gets the opposite recommendation
+  :END:
+
+* Observed
+
+  The code has no Claude apiKeyHelper path. The launch test in
+  crates/ah-agents/src/claude.rs:6218-6247@0abed1535a asserts that a projected
+  OAuth credential goes out as ANTHROPIC_AUTH_TOKEN, that
+  CLAUDE_CODE_API_KEY_HELPER_TTL_MS is not set, that settings.json has no
+  apiKeyHelper, and that .claude/agent-harbor-auth-helper.sh does not exist:
+
+  : "the API-key helper must not be configured for an OAuth credential"
+  : "no helper script may be installed"
+
+  The environment variable AH_CLAUDE_DYNAMIC_CREDENTIAL_HELPER and the file
+  .claude/agent-harbor-auth-token occur nowhere in crates/ or scripts/.
+
+* Expected
+
+  The spec withdraws the helper:
+  - Fault-Injection-and-Credential-Switching.md:441-444@0abed1535a (§ Claude Code's
+    apiKeyHelper is API-key only): "the dynamic-helper strategy is withdrawn for
+    AH-projected credentials ... credential switching for Claude uses proxy-side
+    auth like the other closed-source agents."
+  - same file :180-183 and :560; Credential-Switching.md:242-245@0abed1535a;
+    Credentials-Management.md:7371@0abed1535a ("apiKeyHelper must not be used").
+
+  The same spec still prescribes it:
+  - :701 (§ Agent Matrix, Claude Code, Recommended AH strategy): "Use the
+    helper-backed dynamic path for Claude, with proxy-side auth as fallback. The
+    proxy should tolerate one stale retry or retry upstream until a fresh-helper
+    request is observed."
+  - :501-505 (§ Productization Update): AH "writes the current token to
+    .claude/agent-harbor-auth-token, points settings.json at
+    .claude/agent-harbor-auth-helper.sh, and sets CLAUDE_CODE_API_KEY_HELPER_TTL_MS=0
+    ... AH_CLAUDE_DYNAMIC_CREDENTIAL_HELPER=0 disables this dynamic helper path".
+  - :363 "Claude can use the helper path, but the proxy must still tolerate one
+    stale helper retry."
+  - :536 "The new Claude helper gives the running Claude process a documented
+    dynamic credential source".
+  - :636-637 "Dynamic credential-file rewriting is implemented only for Claude's
+    AH-managed helper."
+  - :679-680 "Claude has the first helper-backed projector".
+
+* Evidence
+
+  Code reading. grep for AH_CLAUDE_DYNAMIC_CREDENTIAL_HELPER and
+  agent-harbor-auth-token in crates/ and scripts/ finds only the negative test.
+  A spec fix: rewrite lines 363, 501-505, 525 ("Claude helper projection"),
+  536, 636-637, 679-680 and the Claude Code row at 701 to the proxy-side auth
+  strategy, and mark the 2026-05-21 helper bullet as history.
+
+* Related
+
+  - Credential-Switching.md § Selected strategy (ACS-AREQ1) is the authority this
+    spec defers to.
+  - Companion defect: issues-draft 2026-12-10-claude-credential-switching-capability-still-names-the-withdrawn-dynamic-credential-helper.org
+    (the code's capability record follows the stale text).
+  - Cross-check raised by the Credential-Switching auditor (same finding).

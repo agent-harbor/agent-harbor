@@ -526,11 +526,12 @@ pub fn classify_stacks(
         let stable = sleepers.iter().all(|(t, _)| t.dominant_share() >= 0.9);
         return if kind == Some(ActivityKind::Polling) && stable {
             verdict(
-                BlockedCategory::BusyLoop,
+                BlockedCategory::WaitingForEvent,
                 0.75,
                 vec![
                     "the same sleep call in every sample, waking up repeatedly with nothing else \
-                     changing: a polling loop whose condition never becomes true"
+                     changing: a polling wait whose condition never becomes true; it uses no \
+                     CPU, so it is not a busy loop"
                         .to_string(),
                 ],
             )

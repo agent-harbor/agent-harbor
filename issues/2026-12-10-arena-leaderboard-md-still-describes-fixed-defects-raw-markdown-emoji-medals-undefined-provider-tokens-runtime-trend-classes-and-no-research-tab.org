@@ -1,0 +1,43 @@
+#+TITLE: arena-leaderboard.md still describes fixed defects: raw markdown, emoji medals, undefined provider tokens, runtime trend classes, three control heights and no Research tab
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =specs/Design-System/WebUI/arena-leaderboard.md= (ARENA-1, ARENA-3, ARENA-5, ARENA-23, ARENA-25, ARENA-26, § 9)
+  :spec: =specs/Design-System/WebUI/arena-leaderboard.md= ARENA-1, ARENA-3, ARENA-5, ARENA-23, ARENA-25, ARENA-26, § 9 Review groups and captures
+  :severity: low -- stale "today" notes mislead the reviewer and the story-work list
+  :END:
+
+* Observed
+
+  At 0abed1535a:
+  - the tabs are in a =role="tablist"= nav (webui/app/src/pages/arena/ArenaPageView.tsx:143);
+  - the segmented control is =h-8=, =.btn= is 32 px and the shared select is =height: 2rem= (app.css:2152-2156, 2491-2497);
+  - answers render through =Markdown= in =text-primary= (ArenaPageView.tsx:127); the content cap is =max-w-6xl= (line 161), not =max-w-4xl=;
+  - ranks are digits in a tinted circle, no emoji (LeaderboardPageView.tsx:50-62);
+  - the provider cell is plain text with no dot (LeaderboardPageView.tsx:154);
+  - trend tones are a static =TREND_CLASS= map (LeaderboardPageView.tsx:37-42);
+  - =LEADERBOARD_CATEGORIES= includes ='research'= (webui/shared/src/viewmodel/leaderboard-vm.ts:45-50).
+
+* Expected
+
+  The spec still says (arena-leaderboard.md@0abed1535a): line 62 "today `role="tab"` items in a `nav` with no
+  `tablist`"; 76-77 "today the pills are ~28 px, the select ~30 px, the button 36 px"; 86-90 "today the answer is a
+  raw string, so `**TCP**` shows its asterisks: fails" and "the current `max-w-4xl`"; 135-136 "Today the ranks are
+  Unicode emoji medals"; 139-141 "Today the dot uses `var(--color-provider-…)` tokens that are not defined";
+  144-145 "Today the tone class is built at runtime"; 299-300 "the categories no Research tab yet". Proposed: drop
+  these clauses; keep the still-true parts (no arrow keys, no sort control, panes under 60 ch).
+
+* Evidence
+
+  Read of the cited code and spec lines. Inferred from code reading.
+
+* Reproduction / test idea
+
+  Spec edit; the =pages-leaderboard--research-leaderboard= story listed as waiting can be added now (the category exists).
+
+* Related
+
+  The open ARENA drafts of this audit (title, keyboard, panes, width, reveal).

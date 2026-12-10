@@ -47,7 +47,7 @@ Use `--yes` or `NO_CONFIRM=true` to explicitly skip all prompts.
 
 **Supported distributions:**
 
-- Ubuntu 22.04+, Debian 11+, Pop!\_OS, Linux Mint
+- Ubuntu 22.04+, Debian 12+, Pop!\_OS, Linux Mint
 - Fedora 39+, RHEL 8+, CentOS Stream, Rocky Linux, AlmaLinux
 - Amazon Linux 2023
 - Alpine Linux 3.19+
@@ -143,7 +143,6 @@ sudo pacman -S agent-harbor
 - Ubuntu 22.04 LTS (Jammy Jellyfish)
 - Ubuntu 24.04 LTS (Noble Numbat)
 - Debian 12 (Bookworm)
-- Debian 11 (Bullseye)
 
 ### YUM Repository
 

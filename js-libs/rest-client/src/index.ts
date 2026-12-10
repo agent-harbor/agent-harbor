@@ -1138,6 +1138,7 @@ export { VOICE_RING_SSE_EVENTS, parseVoiceRingEvent } from './voice-rings.js';
 export { readVoiceCallRecords } from './voice-call-records.js';
 export type {
   VoiceCallRecord,
+  VoiceCallRecordTurn,
   VoiceCallRecordVerdict,
   VoiceUrgentMark,
 } from './voice-call-records.js';

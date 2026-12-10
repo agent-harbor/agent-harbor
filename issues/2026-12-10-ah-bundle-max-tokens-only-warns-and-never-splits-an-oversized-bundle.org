@@ -1,0 +1,59 @@
+#+TITLE: =ah bundle --max-tokens= only warns about an oversized bundle and never splits it, while =ai-workflow.md= says "warn + split" and =Configuration.md= says "may split"
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/bundle.rs= (=pack_bundle=, =BundleArgs::write_output=)
+  :spec: =specs/CLI/ai-workflow.md= "ah bundle" OPTIONS =--max-tokens=, CONFIGURATION =max-tokens=
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-a, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Both budget checks only log and print a warning, then write the whole
+  pack as one artifact:
+  - =pack_bundle= (crates/ah-cli/src/bundle.rs:378-388@0abed1535a):
+    =warn!(bundle = name, estimated, budget, "Bundle exceeds max-tokens budget; consider splitting")=
+  - =BundleArgs::write_output= (bundle.rs:218-233@0abed1535a): the same
+    =warn!= plus =eprintln!("Warning: bundle {name:?} is ~{estimated_tokens} tokens (budget: {budget}); consider splitting or raising max-tokens.")=
+
+  There is no splitting code: =grep -n -i split crates/ah-cli/src/bundle.rs=
+  hits only the flag's doc comment (bundle.rs:93, "Warn + split above") and
+  the two warning strings.
+
+* Expected
+
+  specs/CLI/ai-workflow.md:65@0abed1535a ("ah bundle" OPTIONS):
+  "=--max-tokens <N>= Single-submission budget (overrides config); warn +
+  split above", and the CONFIGURATION example. The Spec-Writing milestone
+  checks it as done: milestones/Spec-Writing.milestones.org:113 "[x] Bundle
+  self-check: ... under the single-submission budget (warn + split otherwise)".
+
+  CONTRADICTS: specs/Configuration.md:2104-2105@0abed1535a says
+  "=bundles.<name>.max-tokens=: soft single-submission size budget. =ah bundle=
+  warns (and may split) when a produced pack exceeds it." — optional, where
+  ai-workflow.md makes it unconditional. (Configuration.md:2094's example
+  comment says "warn + split above" again.)
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading, not measured.
+
+* Related
+
+  - 2026-12-10-ah-bundle-list-shows-no-size.org
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Configure =[bundles.big] include = ["**/*.rs"]=, =max-tokens = 1000=; run
+  =ah bundle big --out-dir out/=. Spec (ai-workflow.md) expects more than one
+  part in =out/=; today one file =out/big.md= and a warning. Decide which spec
+  is normative first, then a unit test on =pack_bundle= over a small budget.

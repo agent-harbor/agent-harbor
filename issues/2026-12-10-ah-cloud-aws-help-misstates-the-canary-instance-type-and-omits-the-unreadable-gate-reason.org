@@ -1,0 +1,67 @@
+#+TITLE: =ah cloud aws doctor --help= says the canary is "the smallest allowed instance", and =ah agent start --help= omits the =unreadable= gate reason from =--aws-doctor-override=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (spec-vs-implementation audit, code reading)
+  :area: =crates/ah-cli/src/cloud/aws.rs= (=DoctorArgs::canary=, =AwsStartFlags::aws_doctor_override= doc comments)
+  :spec: =specs/CLI/cloud-aws.md= "ah cloud aws doctor" (=--canary=) and "The launch gate's override"
+  :severity: low
+  :END:
+
+* Observed
+
+  #+begin_src rust
+  // crates/ah-cli/src/cloud/aws.rs:106-111@0abed1535 (DoctorArgs::canary)
+  /// Also run the canary: the smallest allowed instance with a 15-minute
+  /// deadline and every layer of a contract launch ...
+  #[arg(long)]
+  pub canary: bool,
+  #+end_src
+
+  The canary actually launches the first configured type
+  (=crates/ah-cloud-vm/src/aws_doctor.rs:2294@0abed1535=, =flavor:
+  adapter.config().limits.instance_types.first().cloned()=), which is the
+  smallest only under the default list.
+
+  #+begin_src rust
+  // crates/ah-cli/src/cloud/aws.rs:44-47@0abed1535 (AwsStartFlags::aws_doctor_override)
+  /// ... naming every reason the gate gives (`missing`, `stale`,
+  /// `config-changed`, `recorded`, or a failed check's id such as
+  /// `credential-source`; comma-separated or repeated).
+  #+end_src
+
+  The gate also gives =unreadable=
+  (=crates/ah-cloud-vm/src/aws_doctor_gate.rs:163@0abed1535=,
+  =GateBlock::name=: =Self::Unreadable(_) => "unreadable"=).
+
+* Expected
+
+  - specs/CLI/cloud-aws.md:45-46@0abed1535 (=--canary=): "the first type
+    of [cloud.aws.limits] instance-types with a 15-minute deadline".
+  - specs/CLI/cloud-aws.md:65-67@0abed1535 ("The launch gate's
+    override"): "when the names cover every reason the gate gives
+    (=missing=, =unreadable=, =stale=, =config-changed=, =recorded=, or a
+    failed check's id)".
+
+  The two help texts should say the same; with a non-default
+  =instance-types= list whose first entry is not the smallest, the help
+  tells the operator a cheaper instance will be launched than the one
+  that is.
+
+* Evidence
+
+  Inferred from code reading at 0abed1535, not measured.
+
+* Reproduction or test idea
+
+  =ah cloud aws doctor --help | grep -c "smallest allowed"= prints 1
+  today; =ah agent start --help | grep -A6 aws-doctor-override | grep -c
+  unreadable= prints 0. A help-text test asserting "first type of" and
+  "unreadable" would fail.
+
+* Related
+
+  - =issues/2026-12-10-awc-areq6-still-describes-the-doctors-canary-as-a-five-minute-abandoned-run-that-proves-the-reaper.org=
+    (the "smallest instance" wording comes from the unamended AWC-AREQ6).

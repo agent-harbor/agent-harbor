@@ -1,0 +1,58 @@
+#+TITLE: Config writer's compare-and-swap commit method is never recorded in debug logs or `ah config --explain`
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a29
+  :area: crates/config-core/src/writer.rs (commit_patch_cas, CasReport), crates/ah-cli/src/config_commands.rs
+  :kind: gap
+  :severity: low
+  :source: audit-ah-top-2, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =commit_patch_cas= (=crates/config-core/src/writer.rs:1147@0abed1535a29=) returns a
+  =CasReport { method: CommitMethod, conflicts, target }= whose =method= is
+  =AtomicSwap=, =CheckThenRename= or =Unchanged=, but nothing logs it: writer.rs has no
+  =tracing= call, and no caller reads =.method=. =write_config_key= (writer.rs:43),
+  which =ah config set= uses (re-exported at =crates/ah-cli/src/config_commands.rs:602=),
+  discards the report: =write_config_key_cas(...).map(|_| ())=. The
+  only references to =CommitMethod= / =CheckThenRename= outside tests are in writer.rs itself
+  (=rg -n 'CheckThenRename|CommitMethod' crates=).
+
+  Severity: diagnosability only; an operator cannot tell when the weaker
+  check-then-rename fallback was used.
+
+* Expected
+
+  =specs/Configuration.md:524-527@0abed1535a29= (§"Compare-and-swap: never overwrite a
+  concurrent change"): "Where no atomic swap is available ... the writer falls back to
+  **check-then-rename** ... This narrows the race ... but cannot close it; `ah config --explain`
+  and debug logs record which commit method was used."
+
+* Evidence
+
+  Found by reading code at 0abed1535a29; nothing was run. Re-checked unchanged
+  at 3ea0520f0533.
+
+  - Read =commit_patch_cas= and every caller found by
+    =rg -n 'commit_patch_cas|write_config_key_cas|edit_config_cas|remove_config_key_cas' crates=
+    (ah-cli config_commands/server_catalog/onboard/workspace_cmd/extensions, ah-core onboard,
+    ah-tui settings_dialog, ah-extensions manage): none logs or stores =report.method=.
+  - =ah config --explain= output code in =crates/ah-cli/src/config_commands.rs= has no
+    commit-method line (grep for "commit method", "swap" finds none).
+
+* Related
+
+  - specs/Configuration.md §"Writing configuration files"
+  - milestones/2026-09-25-Configuration-System.milestones.org
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: in config-core, a unit test running =write_config_key_cas= with
+  =CasOptions { disable_atomic_swap: true, .. }= under a captured tracing subscriber,
+  asserting a debug event naming =check-then-rename= and the file; today none is emitted.

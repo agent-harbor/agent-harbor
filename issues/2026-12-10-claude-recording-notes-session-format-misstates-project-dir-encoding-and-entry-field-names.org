@@ -1,0 +1,53 @@
+#+TITLE: Claude-Code-Recording-Notes.md misstates the transcript directory encoding and the transcript entry field names
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading in a spec-vs-implementation audit; not measured)
+  :area: crates/ah-core/src/agent_paths.rs (=claude_project_dir_name=), crates/ah-agents/src/claude_code/session_writer.rs (=ClaudeSessionEntry=)
+  :spec: specs/3rd-Party-Agents/Claude-Code-Recording-Notes.md § Session File Format, § Entry Structure
+  :severity: low -- spec text only; the code follows the real format, but a reader who writes or parses by the spec gets wrong paths and keys
+  :END:
+
+* Observed
+
+  - Directory name: =claude_project_dir_name= (crates/ah-core/src/agent_paths.rs:241-283@0abed1535a)
+    replaces every UTF-16 unit outside =[A-Za-z0-9]= with =-=, and cuts a slug
+    longer than =CLAUDE_MAX_PROJECT_DIR_NAME_LEN= and appends =-<hash>=
+    ("confirmed against Claude Code 2.1.300"). =/home/u/my.repo= becomes
+    =-home-u-my-repo=.
+  - Entry fields: =ClaudeSessionEntry= (session_writer.rs:105-166@0abed1535a)
+    is =#[serde(rename_all = "camelCase")]=, so it writes and reads
+    =toolUseResult= and =requestId=. Its =version= is "Claude Code version
+    string", stamped from the installed release. =parentUuid= is =null= on the
+    first entry. The watcher also reads =attachment= records
+    (session_writer.rs:161-166; session_watchers/claude_code.rs test records
+    with ="type":"attachment"=).
+
+* Expected
+
+  specs/3rd-Party-Agents/Claude-Code-Recording-Notes.md@0abed1535a says:
+
+  - :13 "Path encoding: Forward slashes replaced with dashes".
+  - :22-33 the table: =parentUuid= "string, required"; =type= ="user"= or
+    ="assistant"=; =version= "Format version (e.g., ="1"=)"; =request_id= and
+    =tool_use_result= in snake case.
+
+  The same repository says otherwise elsewhere:
+  specs/3rd-Party-Agents/Claude-Code.md:697@0abed1535a (=type= includes
+  ="summary"=), :729 (=toolUseResult=), and
+  docs/research/Claude-Session-File-Format.md:57, 90-91@0abed1535a
+  (="version": "1.0.98"=, =toolUseResult=, =requestId=).
+
+* Evidence
+
+  Code reading. Check: take any transcript Claude Code 2.1.x wrote under
+  =~/.claude/projects/= for a working directory that contains a =.= or =_=:
+  the directory name has =-= in those places, and the entries carry
+  =requestId= / =toolUseResult= and a release =version=. The spec should
+  state the slug rule of =claude_project_dir_name= and the camelCase keys.
+
+* Related
+
+  issues-draft 2026-12-10-claude-recording-notes-says-thinking-blocks-are-not-captured.org (same document).

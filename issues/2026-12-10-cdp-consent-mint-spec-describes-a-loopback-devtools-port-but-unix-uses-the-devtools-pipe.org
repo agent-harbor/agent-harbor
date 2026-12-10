@@ -1,0 +1,58 @@
+#+TITLE: The CDP consent mint spec describes a loopback DevTools port, but on Unix the mint speaks over the DevTools pipe
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a29
+  :area: crates/ah-credentials/src/cdp_mint.rs; specs/Credential-Minting-and-Sync.md § CDP-Attached Consent Mint
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-2, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =BrowserLaunch::new= sets =devtools_pipe: cfg!(unix)= (=crates/ah-credentials/src/cdp_mint.rs:189@0abed1535a29=), and
+  =BrowserLaunch::args= (=cdp_mint.rs:214-223@0abed1535a29=) passes =--remote-debugging-pipe= when
+  =uses_pipe()=, falling back to =--remote-debugging-port=0= only on Windows or when a caller turns the
+  pipe off (the interactive =ah credentials login=). The field's doc comment gives the reason: "a TCP
+  DevTools port accepts any local process, of any user, that finds it". With the pipe there is no
+  =DevToolsActivePort= file and no WebSocket; =launch_with_port= (=cdp_mint.rs:458@0abed1535a29=) is the
+  non-default path.
+
+  Severity: spec drift; the code does the safer thing, but the spec states a
+  weaker threat surface than is shipped and misleads reviewers.
+
+* Expected
+
+  =specs/Credential-Minting-and-Sync.md:153-157@0abed1535a29= (§ CDP-Attached Consent Mint, "Attach"):
+  "Agent Harbor starts the Chromium-family browser on that user-data directory with
+  `--remote-debugging-port=0` ... reads the port and browser endpoint from the `DevToolsActivePort`
+  file ... and opens one WebSocket to that endpoint." The full-login section (step 2) inherits "same
+  launch, attach" rules. Sibling specs already describe the pipe
+  (=specs/Email-Login-Link-Forwarding.md:501=, =specs/Hard-Credential-Enrollment-and-Transfer.md:245=).
+
+* Evidence
+
+  Found by reading code at 0abed1535a29; nothing was run. Re-checked unchanged
+  at 3ea0520f0533.
+
+  Read =cdp_mint.rs:160-240= and =:440-480=; =rg remote-debugging-pipe specs/= shows this spec never
+  mentions the pipe. Unit test in =cdp_mint.rs:1156-1163= already asserts the pipe flag on Unix and the
+  port flag otherwise. Fix is a spec edit: state that Unix uses =--remote-debugging-pipe= (fds 3/4, no
+  listening socket, no =DevToolsActivePort=) and the loopback port is the Windows / interactive-login
+  fallback.
+
+* Related
+
+  specs/Credential-Minting-and-Sync.md § Full-Login Consent Mint (step 2); milestones/Credential-Automation.milestones.org M20 CM3 text (also says "loopback DevTools WebSocket (=DevToolsActivePort=)").
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate this: it is documentation text the code has
+  moved past. It is confirmed by an independent reader re-checking the quotes
+  in * Observed against the cited code at the current tip, and closed by the
+  edit to the document.

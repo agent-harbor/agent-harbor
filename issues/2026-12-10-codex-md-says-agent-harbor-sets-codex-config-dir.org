@@ -1,0 +1,39 @@
+#+TITLE: Codex.md and CLI/server.md say Agent Harbor sets CODEX_CONFIG_DIR; Codex.md itself and the launcher say Codex has no such variable
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading in a spec-vs-implementation audit; not measured)
+  :area: specs/3rd-Party-Agents/Codex.md § Agent Harbor integration notes; specs/CLI/server.md (Codex agent MCP notes); crates/ah-agents/src/codex.rs (test at :5723)
+  :spec: specs/3rd-Party-Agents/Codex.md § How to run the agent with a set of MCP servers?, item 3 of "Agent Harbor integration notes"
+  :severity: low -- spec text contradiction; the code is right
+  :END:
+
+* Observed
+
+  The launcher sets only `CODEX_HOME` (crates/ah-agents/src/codex.rs:2050-2063@0abed1535a).
+  A unit test asserts the opposite of the spec text:
+  `!env_map.contains_key("CODEX_CONFIG_DIR")`, "Codex 0.144.1 has no
+  CODEX_CONFIG_DIR setting; config must be selected only through CODEX_HOME"
+  (codex.rs:5723-5724@0abed1535a).
+
+* Expected
+
+  The spec contradicts itself:
+  - specs/3rd-Party-Agents/Codex.md:393@0abed1535a: "Agent Harbor isolates MCP
+    configuration by writing it into the session's `CODEX_HOME`; Codex has no
+    `CODEX_CONFIG_DIR` variable."
+  - specs/3rd-Party-Agents/Codex.md:490@0abed1535a: "**Environment isolation**:
+    Sets `CODEX_CONFIG_DIR` to use the isolated config directory".
+  - specs/CLI/server.md:2939@0abed1535a repeats the second statement.
+
+  Line 490 and server.md:2939 should say `CODEX_HOME`.
+
+* Evidence
+
+  Code reading and grep: `CODEX_CONFIG_DIR` occurs in crates/ only in that test.
+
+* Related
+
+  - specs/3rd-Party-Agents/Codex.md:393

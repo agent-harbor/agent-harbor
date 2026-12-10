@@ -1,0 +1,87 @@
+#+TITLE: =ah cloud aws reap= records nothing in the run's ledger for an already-shutting-down instance (deferred) or a delete whose run session could not be minted (failed)
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (spec-vs-implementation audit, code reading)
+  :area: =crates/ah-cloud-vm/src/aws_audit.rs= (=AwsEc2Orchestrator::reap_with_plan=, its =record= closure)
+  :spec: =specs/CLI/cloud-aws.md= "Outcomes" and "ah cloud aws reap" DESCRIPTION; =specs/Cloud-VM-AWS-Account-Contract.md= "Audit and reap" → "The ledger"
+  :severity: low
+  :END:
+
+* Observed
+
+  The reap writes to the run's ledger only when a delete call name is
+  set:
+
+  #+begin_src rust
+  // crates/ah-cloud-vm/src/aws_audit.rs:1047@0abed1535 (reap_with_plan, `record`)
+  let ledger = if call.is_empty() {
+      None
+  } else {
+      ledger_dir.as_ref().and_then(|dir| { close_in_run_ledger(...) })
+  };
+  #+end_src
+
+  Two outcomes pass an empty call:
+
+  - An instance already =shutting-down= (aws_audit.rs:1110-1122@0abed1535)
+    is recorded with call =""= and the synthetic code
+    =IncorrectInstanceState=, so it lands in =deferred=.
+  - A non-instance resource whose run-narrowed session could not be
+    minted (=adapter_for(run)= fails, aws_audit.rs:1151-1154@0abed1535):
+    =Err(e) => ("", Err(VmError::OperationFailed(e)))=, so it lands in
+    =failed=.
+
+  In both cases the ledger entry the run holds open gets no
+  =teardown-failed= record and the JSON outcome has no =ledger= field.
+  (For an instance whose session could not be minted the opposite slip
+  happens: aws_audit.rs:1124-1141 records it with call
+  ="TerminateInstances"= though no call was made, and writes
+  =teardown-failed= with that call.)
+
+* Expected
+
+  - specs/CLI/cloud-aws.md:162-163@0abed1535 ("Outcomes"): "=gone=
+    closes the ledger entry like =deleted=; =deferred= and =failed=
+    record =teardown-failed=."
+  - specs/CLI/cloud-aws.md:136-137@0abed1535 ("ah cloud aws reap"):
+    "Each removal is closed in its run's ledger with the layer "reap", or
+    recorded there as teardown-failed, when the ledger holds the resource
+    open."
+  - specs/Cloud-VM-AWS-Account-Contract.md:723-725@0abed1535 ("The
+    ledger"): "=reap= ... records a deferred or failed delete there as
+    =teardown-failed=".
+  - specs/CLI/cloud-aws.md:259-266@0abed1535: =call= is "the delete call
+    made (empty for an instance already shutting down)" and =ledger= is
+    "left out when the ledger does not hold the resource open" — not when
+    no call was made.
+
+  A deferred or failed outcome for a resource the ledger holds open
+  should append =teardown-failed= (with an empty or explanatory call) and
+  report =ledger: "teardown-failed"=; a call that was never made should
+  not be named in =call=.
+
+* Evidence
+
+  Inferred from code reading at 0abed1535, not measured. The CLI test
+  (=crates/ah-cli/tests/aws_audit_reap_cli_awp3.rs=) covers a deferred
+  volume and a failed image, both with a call made; no test covers a
+  =shutting-down= instance's ledger or an unmintable session
+  (=grep -n "shutting" crates/ah-cloud-vm/tests/aws_awp3_audit_reap.rs
+  crates/ah-cli/tests/aws_audit_reap_cli_awp3.rs=).
+
+* Reproduction or test idea
+
+  In =crates/ah-cloud-vm/tests/aws_awp3_audit_reap.rs=: write a run
+  ledger with a =created= instance, have the recording EC2 describe it
+  as =shutting-down= with an expired deadline, run =reap(--all-expired)=;
+  assert the outcome is in =deferred= with =ledger ==
+  Some(TeardownFailed)= and the ledger file gained a =teardown-failed=
+  line. Today =ledger= is =None= and the file is unchanged.
+
+* Related
+
+  - =crates/ah-cloud-vm/src/aws.rs:1866= =close_in_run_ledger= (returns
+    =None= only when the ledger does not hold the entry).

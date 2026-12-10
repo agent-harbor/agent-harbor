@@ -1,0 +1,50 @@
+#+TITLE: OpenCode-Recording-Notes.md describes JSON session files and shell/read_file tool names, but Agent Harbor writes and reads opencode.db with bash/read/edit
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (spec-vs-implementation audit ah-3p-b, code reading)
+  :area: =crates/ah-agents/src/opencode_session/session_writer.rs= (=map_tool_name_to_opencode=, =OpenCodeSessionWriter=), =crates/ah-agents/src/session_watchers/opencode.rs=
+  :spec: =specs/3rd-Party-Agents/OpenCode-Recording-Notes.md= § Session File Format, § Tools, § Session Conversion Notes
+  :severity: medium -- the shared-session-format milestone lists this file as the OpenCode reference; a converter written from it would emit files and tool names OpenCode does not read
+  :classification: DIFFERS
+  :END:
+
+* Observed
+  - =opencode_session/mod.rs:10-27@0abed1535a=: "Every in-window OpenCode
+    release (1.14.x .. 1.17.x) persists sessions into a single SQLite database
+    at =$XDG_DATA_HOME/opencode/opencode.db= ... across three tables --
+    =session=, =message=, and =part= ... The older pre-1.2 multi-file JSON
+    layout (=storage/{session,message,part}/*.json=) is migrated".
+  - =session_writer.rs:222-233@0abed1535a= (=map_tool_name_to_opencode=): ="Bash"= -> ="bash"=,
+    ="Read"= -> ="read"=, ="Write"= -> ="write"=, ="Edit"= -> ="edit"=, plus =grep=, =glob=, =list=;
+    tool calls are =part= rows ={"type":"tool","tool":"bash","callID":…}= (=session_writer.rs:42=),
+    not OpenAI =tool_calls= arrays.
+  - The watcher handles ="reasoning"= parts (=session_watchers/opencode.rs:1187,1388@0abed1535a=).
+
+* Expected
+  =OpenCode-Recording-Notes.md@0abed1535a=: :16 "=~/.local/share/opencode/sessions/<session-id>.json=";
+  :22-24 "=sessions/<session-id>/= =session.json=, =messages.jsonl="; :28 "Messages follow the
+  OpenAI chat completions format"; :62-96 tools =shell=, =read_file=, =write_file=, =edit_file=;
+  :104 "Check for the presence of =messages= array (1.0.x) vs. =messages.jsonl= file (1.1.x)";
+  :107 "OpenCode does not capture model reasoning in session files";
+  :109 "=shell= maps to =Bash=, =read_file= to =Read= ...".
+  It also contradicts =specs/3rd-Party-Agents/OpenCode.md:631= (session id "in =opencode.db=")
+  and =docs/research/OpenCode-Session-File-Format.md=.
+
+* Evidence
+  Inferred from code reading, not executed.
+  - =sed -n 1,30p crates/ah-agents/src/opencode_session/mod.rs=
+  - =sed -n 215,235p crates/ah-agents/src/opencode_session/session_writer.rs=
+  - =rg -n '"reasoning"' crates/ah-agents/src/session_watchers/opencode.rs=
+
+* Reproduction / test idea
+  Doc fix: rewrite the notes from =docs/research/OpenCode-Session-File-Format.md=
+  and the writer's module docs (SQLite tables, =part= shapes, lower-case tool
+  names, reasoning parts). A spec-sync check could assert every tool name in
+  the notes appears in =map_tool_name_to_opencode=.
+
+* Related
+  - =milestones/shared-session-format.milestones.org:98= (marks this file done)
+  - =docs/research/OpenCode-Session-File-Format.md=

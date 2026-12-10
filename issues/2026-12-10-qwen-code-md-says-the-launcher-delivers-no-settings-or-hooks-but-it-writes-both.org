@@ -1,10 +1,13 @@
 #+TITLE: Qwen-Code.md says Agent Harbor's Qwen launcher delivers none of its configuration surfaces, but it writes settings and hooks
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents 0abed1535a29 (read, not run)
+  :observed_in: agent-harbor agents @ 0abed1535a29 (spec-vs-implementation audit, code reading; not run)
   :area: =specs/3rd-Party-Agents/Qwen-Code.md= (§ Configuration preamble, § Hooks); =crates/ah-agents/src/qwen.rs=; =crates/ah-agents/src/agent_config/hooks/=
+  :kind: stale
+  :severity: low
+  :source: audit-ah-3p-c, spec-vs-implementation audit, 2026-12-10
   :END:
 
 * Observed
@@ -31,6 +34,8 @@
 
 * Evidence
 
+  Inferred from reading at 0abed1535a29 (re-checked at 70a2eb2caeb7); nothing was run.
+
   - =grep -n 'delivers none of these' specs/3rd-Party-Agents/Qwen-Code.md=
   - =grep -n 'approvalMode\|split_launcher_settings' crates/ah-agents/src/qwen.rs=
 
@@ -38,4 +43,13 @@
 
 * Related
 
-  - Audit ledger =Measurements/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+  - Audit ledger =docs/audits/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate this: it is documentation text the code has
+  moved past. It is confirmed by an independent reader re-checking the quotes
+  in * Observed against the cited code at the current tip, and closed by the
+  edit to the document.

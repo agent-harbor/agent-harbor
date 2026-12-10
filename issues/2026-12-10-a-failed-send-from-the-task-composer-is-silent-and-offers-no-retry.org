@@ -1,0 +1,49 @@
+#+TITLE: A refused or failed send from the task composer is silent and offers no Retry
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/pages/task-details/task-details-page-vm.ts= (=handleSubmitPrompt=), =webui/shared/src/components/task-details/InstructionsCard.tsx= (=SubmissionState=)
+  :spec: =specs/Design-System/WebUI/instruction-card.md= CARD-32, § 2.6 States of the card
+  :severity: medium -- a lost instruction gives the operator no signal
+  :END:
+
+* Observed
+
+  =handleSubmitPrompt= returns to =idle= on both a refused and a thrown send, with only
+  a console line (webui/app/src/pages/task-details/task-details-page-vm.ts:2153-2160@0abed1535a):
+
+  #+begin_src ts
+  setPromptSubmissionState(response.accepted ? 'confirmed' : 'idle');
+  ...
+  } catch (error) {
+    console.error('Failed to submit prompt:', error);
+    setPromptSubmissionState('idle');
+  #+end_src
+
+  The card's state type has no failed state:
+  =export type SubmissionState = 'idle' | 'submitting' | 'unconfirmed' | 'confirmed';=
+  (webui/shared/src/components/task-details/InstructionsCard.tsx:42@0abed1535a), and the inline status line handles only =unconfirmed= / =confirmed=
+  (webui/shared/src/components/task-details/InstructionsCard.tsx:550-579@0abed1535a). The Manager popup path shows "Failed to send: …" at 10 px with no
+  Retry (webui/app/src/pages/task-details/TaskDetailsPageView.tsx:585-589@0abed1535a).
+
+* Expected
+
+  specs/Design-System/WebUI/instruction-card.md:297-300@0abed1535a (CARD-32): the submission pills "must not cover the feed's last row,
+  use status tokens, and disappear within 2 s (confirmed) or stay with a Retry (failed)."
+
+* Evidence
+
+  Code reading of the two functions above; =grep -n "Retry" webui/shared/src/components/task-details/InstructionsCard.tsx= finds none.
+
+* Reproduction / test idea
+
+  Stub =promptSession= to reject (and, separately, to resolve ={ accepted: false }=);
+  assert a status line in =--status-error= with a Retry button that re-sends the text.
+
+* Related
+
+  specs/Design-System/WebUI/spec-audit.md CARD-32 (proposed spec: "the card shows only a
+  failure, with Retry"); 2026-12-10-the-task-composer-keeps-the-sent-text-after-the-server-accepts-it.org.

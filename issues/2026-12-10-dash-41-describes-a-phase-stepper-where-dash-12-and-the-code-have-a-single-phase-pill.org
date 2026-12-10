@@ -1,0 +1,34 @@
+#+TITLE: DASH-41 describes a five-step phase stepper where DASH-12 and the code have one phase pill
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =specs/Design-System/WebUI/dashboard.md= (DASH-12, DASH-41)
+  :spec: =specs/Design-System/WebUI/dashboard.md= DASH-12, DASH-41
+  :severity: low -- the brief contradicts itself about the same element
+  :END:
+
+* Observed
+
+  =TaskCard='s =PhaseChip= shows only the current phase as a neutral pill with an icon (webui/shared/src/components/task-feed/session/TaskCard.tsx:124-145@0abed1535a); it is shown whenever =phase= is set (the dashboard always sets one, =TaskFeedTasksSection.tsx:198-205=).
+
+* Expected
+
+  specs/Design-System/WebUI/dashboard.md:131-132@0abed1535a (DASH-12): "**Phase badge** ...: a pill with label text". specs/Design-System/WebUI/dashboard.md:266-270@0abed1535a (DASH-41):
+  "Research → Planning → Implementation → Review → Complete, current phase highlighted with label,
+  completed filled, future outlined; hidden for simple tasks." Proposed: DASH-41 describes the single pill
+  (or is deleted, the TaskPhaseIndicator it described having been removed 2026-11-24).
+
+* Evidence
+
+  Reads named above. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  Spec-only change.
+
+* Related
+
+  —
