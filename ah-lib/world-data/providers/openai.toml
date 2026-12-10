@@ -18,8 +18,12 @@
 #   gpt-6-luna) and gpt-5.5 (13, upgrade gpt-6-sol); hidden: gpt-daybreak-
 #   blue-latest, gpt-daybreak-red-latest, codex-auto-review. The older
 #   generation, which the catalog marks for upgrade to a gpt-6 model, is not
-#   listed here. Which models another Codex version offers is that version's
-#   own catalog, not world data.
+#   listed here, except the two that fill a tier for the Codex releases whose
+#   catalog has no gpt-6 model of that tier (gpt-5.6-sol, gpt-5.6-luna).
+#   Which models a Codex version offers is that version's own catalog, a
+#   static record of Agent Harbor's capability model
+#   (ah_scenario_format::agent_question::config_facet::model_catalog), not
+#   world data.
 # - Prices: OpenAI's API pricing page, Standard tier, short context (<= 272K
 #   input tokens), USD per million tokens, read 2026-12-08.
 
@@ -99,18 +103,38 @@ as-of = 2026-12-08
 source = "https://developers.openai.com/api/docs/pricing"
 note = "Standard tier, prompts up to 272K input tokens."
 
+[[models]]
+id = "gpt-5.6-sol"
+description = "Older generation workhorse model."
+as-of = 2026-12-09
+source = "Codex CLI built-in model catalog (codex-rs/models-manager/models.json, rust-v0.144.0..rust-v0.175.0), visibility list, upgrade gpt-6-sol"
+note = "The workhorse of Codex releases before 0.156.1, which offer no gpt-6 workhorse; no price read."
+
+[[models]]
+id = "gpt-5.6-luna"
+description = "Older fast and efficient model."
+as-of = 2026-12-09
+source = "Codex CLI built-in model catalog (codex-rs/models-manager/models.json, rust-v0.144.0..rust-v0.175.0), visibility list, upgrade gpt-6-luna"
+note = "The fast model of Codex releases before 0.156.1, which offer no gpt-6-luna; no price read."
+
 # The tiers follow the descriptions the Codex 0.167.1 catalog gives its
 # models: gpt-6-luna "Fast and affordable", gpt-6.1-sol "Latest workhorse",
-# gpt-6-astra "Frontier intelligence for the most demanding work".
+# gpt-6-astra "Frontier intelligence for the most demanding work". A Codex
+# release takes the first model of a tier its own catalog offers, so the
+# older generation follows for releases without the newer one: gpt-6-sol
+# ("Previous generation workhorse", Codex 0.156.1 on) and gpt-5.6-sol ("Older
+# generation workhorse"), gpt-5.6-luna ("Older fast and efficient"). No older
+# model is a "frontier" one: a release without gpt-6-astra (before 0.153.1)
+# has no `strongest` model.
 [tiers.fast]
-models = ["gpt-6-luna"]
-as-of = 2026-12-08
-source = "Codex CLI 0.167.1 built-in model catalog (models.json): gpt-6-luna, \"Fast and affordable model for easier tasks.\""
+models = ["gpt-6-luna", "gpt-5.6-luna"]
+as-of = 2026-12-09
+source = "Codex CLI built-in model catalog (models.json): gpt-6-luna, \"Fast and affordable model for easier tasks.\"; gpt-5.6-luna, \"Older fast and efficient model.\" (upgrade gpt-6-luna)"
 
 [tiers.balanced]
-models = ["gpt-6.1-sol"]
-as-of = 2026-12-08
-source = "Codex CLI 0.167.1 built-in model catalog (models.json): gpt-6.1-sol, \"Latest workhorse model for coding and everyday work.\""
+models = ["gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-sol"]
+as-of = 2026-12-09
+source = "Codex CLI built-in model catalog (models.json): gpt-6.1-sol, \"Latest workhorse model for coding and everyday work.\"; gpt-6-sol, \"Previous generation workhorse model.\"; gpt-5.6-sol, \"Older generation workhorse model.\""
 
 [tiers.strongest]
 models = ["gpt-6-astra"]
