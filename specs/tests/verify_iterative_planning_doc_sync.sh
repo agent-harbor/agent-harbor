@@ -26,7 +26,7 @@ set -euo pipefail
 # Layout: <repo>/specs/tests/<this script>
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SPECS_PUBLIC="$(cd "${SCRIPT_DIR}/.." && pwd)"
-REPO_ROOT="$(cd "${SPECS_PUBLIC}/../.." && pwd)"
+REPO_ROOT="$(cd "${SPECS_PUBLIC}/.." && pwd)"
 
 COMPOSABLE="${SPECS_PUBLIC}/Composable-Branch-Agent-Workflow.md"
 LHTE="${SPECS_PUBLIC}/Long-Horizon-Task-Execution.md"
@@ -44,6 +44,16 @@ fail() {
 pass() {
   printf 'PASS: %s\n' "$1"
 }
+
+# ---- Repository root resolves to this checkout ----
+#
+# Every path below hangs off REPO_ROOT, so a wrong root makes each later
+# assertion report a missing file instead of the real problem. The script
+# must find itself under the root it computed.
+
+[[ "${REPO_ROOT}/specs/tests/$(basename "${BASH_SOURCE[0]}")" -ef "${BASH_SOURCE[0]}" ]] ||
+  fail "REPO_ROOT ${REPO_ROOT} is not the checkout holding this script"
+pass "REPO_ROOT resolves to the checkout holding this script"
 
 # ---- Existence checks ----
 
