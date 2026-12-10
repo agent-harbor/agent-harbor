@@ -312,7 +312,7 @@ describe('workspace index page', () => {
     expect(notice?.textContent).toMatch(/other files are not indexed, so no filter can find them/);
   });
 
-  it.fails('a_truncated_areq_list_counts_spec_files_not_areqs', async () => {
+  it('a_truncated_areq_list_counts_spec_files_not_areqs', async () => {
     // The AREQ list is truncated when the workspace has more spec files than
     // the index reads; its items are cards, several to a file, so their count
     // is no number of files.

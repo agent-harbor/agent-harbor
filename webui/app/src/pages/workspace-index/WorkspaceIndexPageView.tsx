@@ -413,8 +413,21 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
           class="border-b border-bdr-subtle px-inset-panel py-1.5 text-xs text-secondary"
           data-testid="workspace-index-truncated"
         >
-          The index holds only the first {indexed()} {noun()} files; the workspace's other files are
-          not indexed, so no filter can find them.
+          {/* An issue is one file, so the list's length is the files read. The
+              AREQs are cards, several to a spec file: the answer does not say
+              how many spec files the index read, so the notice gives no number. */}
+          <Show
+            when={vm.tab() === 'issues'}
+            fallback={
+              <>
+                The index reads only part of the workspace's spec files; the AREQs in its other spec
+                files are not indexed, so no filter can find them.
+              </>
+            }
+          >
+            The index holds only the first {indexed()} issue files; the workspace's other files are
+            not indexed, so no filter can find them.
+          </Show>
         </p>
       </Show>
 
