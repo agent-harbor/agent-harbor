@@ -20,6 +20,9 @@
 //!
 //! The stand-in answers every request with a ref whose name is a canary,
 //! which `git ls-remote` prints whenever it reaches it.
+//!
+//! A host that cannot make that private network, or cannot configure it,
+//! records a tracked skip (`ci_skip_tracker`) instead.
 
 #![cfg(target_os = "linux")]
 
@@ -45,6 +48,11 @@ const METADATA: Ipv4Addr = Ipv4Addr::new(169, 254, 169, 254);
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 /// The ref name the stand-in metadata service advertises.
 const CANARY: &str = "metadata-canary-AKIAFAKECREDENTIAL";
+/// How [`INNER`] fails when the host lets it make the private network but
+/// not configure it (a user namespace without capabilities, for example).
+/// That happens before the client runs, so it says nothing about the client:
+/// the outer test records a tracked skip for it.
+const SETUP_UNAVAILABLE: &str = "private network unavailable";
 
 /// A fetch with the network cannot reach the metadata service, directly or
 /// through a redirect, while an ordinary fetch works (see the module
@@ -91,6 +99,14 @@ fn a_confined_fetch_cannot_read_the_metadata_service() {
         let _ = log.write_all(text.as_bytes());
     }
     let size = text.len();
+    if !output.status.success() && text.contains(SETUP_UNAVAILABLE) {
+        let reason = format!(
+            "host cannot configure a private network namespace; log: {} ({size} bytes)",
+            log_path.display()
+        );
+        ci_skip_tracker::record_skipped_test(&ci_skip_tracker::current_test_name(), &reason);
+        return;
+    }
     assert!(
         output.status.success() && text.contains("test result: ok. 1 passed"),
         "the fetch in the private network failed ({}); log: {} ({size} bytes)",
@@ -205,9 +221,9 @@ struct Server {
 }
 
 impl Server {
-    async fn start(address: SocketAddr, role: Role) -> Self {
-        let listener = TcpListener::bind(address).await.expect("bind a test server");
-        let address = listener.local_addr().expect("address");
+    async fn start(address: SocketAddr, role: Role) -> io::Result<Self> {
+        let listener = TcpListener::bind(address).await?;
+        let address = listener.local_addr()?;
         let requests = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&requests);
         tokio::spawn(async move {
@@ -218,7 +234,7 @@ impl Server {
                 });
             }
         });
-        Self { address, requests }
+        Ok(Self { address, requests })
     }
 
     fn requests(&self) -> Vec<String> {
@@ -283,9 +299,18 @@ async fn metadata_service_in_a_private_network() {
         // real one: never run there.
         return;
     }
-    configure_loopback(METADATA).expect("put the metadata address on the loopback interface");
-    let metadata = Server::start(SocketAddr::from((METADATA, 80)), Role::Metadata).await;
-    let forge = Server::start(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), Role::Forge).await;
+    let setup = async {
+        configure_loopback(METADATA)?;
+        let metadata = Server::start(SocketAddr::from((METADATA, 80)), Role::Metadata).await?;
+        let forge = Server::start(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), Role::Forge).await?;
+        io::Result::Ok((metadata, forge))
+    };
+    let (metadata, forge) = match setup.await {
+        Ok(servers) => servers,
+        Err(error) => panic!(
+            "{SETUP_UNAVAILABLE}: cannot put {METADATA} on the loopback interface and serve there: {error}"
+        ),
+    };
     let port = forge.address.port();
     let script = format!(
         r#"
