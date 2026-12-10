@@ -1,0 +1,94 @@
+#+TITLE: Protocol 1.1 typed the slot entries 1.0 left free-form, so it is not additive over 1.0 (decision record)
+
+* Issue
+  :PROPERTIES:
+  :status: proposed, awaiting the owner
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 1f3f273cf
+  :area: =crates/ah-plugin-protocol/schemas/plugin-protocol.schema.json= (=SlotContribution=), =crates/ah-plugin-protocol/tests/common/mod.rs= (=SLOT_TYPING_OVER_1_0=)
+  :kind: decision
+  :END:
+
+* Observed
+
+  Since =1f3f273cf= (fix(plugin-protocol): walk each method's params in the
+  compatibility checker), =check_compatibility= walks each method's =params=
+  and reports constraints a candidate adds under a property the baseline
+  left free-form. Over the recorded 1.0 schema it reports exactly one
+  finding, for every recorded minor from 1.1 to 1.7 and for the current
+  1.8:
+
+  - =PluginManifest.contributes.slots= (=AddedTypedProperty=): 1.0 typed
+    =contributes= as a bare ={ "type": "object" }=; 1.1 added =slots=, an
+    =array= whose entries (=SlotContribution=) carry =id: string=,
+    =location: string= and =scope: TenancyScope= (a string, ="shared"= or
+    ="tenant"=).
+
+  A 1.0 plugin's =hello= with =contributes.slots: [{ "id": 7 }]= (or a
+  =scope= of ="x"=, or a =location= that is not a string) was valid under
+  1.0 and is rejected from 1.1 on. =SlotContribution= requires no field
+  (the M9 review removed =required=), so slot entries that omit these
+  fields stay valid; only entries that carry them with another type are
+  rejected.
+
+  The recorded 1.1 to 1.7 schemas are each pinned by the SHA-256 their
+  baseline carried, so the finding cannot be removed from the recorded
+  history.
+
+* What the branch does now (option A, kept)
+
+  The slot typing is a recorded exception. =tests/common/mod.rs= pins the
+  finding whole (=SLOT_TYPING_OVER_1_0=, its kind, location and full detail
+  text), and =common::assert_additive= requires exactly that finding over
+  1.0 and =Compatible= over every other recorded minor. That is what the
+  eight additivity checks of =tests/x6_stabilization.rs= and
+  =tests/slot_upsert.rs= assert. Any other break over 1.0, or any further
+  constraint on a slot entry, still fails them. =specs/Plugin-Framework.md=
+  § V1 Contract Freeze records the exception.
+
+  This describes the shipped 1.1 to 1.8 schemas truthfully. It accepts that
+  the V1 guarantee ("a plugin built against any 1.x contract keeps working
+  on any host that speaks 1.y") does not hold for a 1.0 plugin whose
+  manifest put non-string =id=, =location= or =scope= values in
+  =contributes.slots= entries. 1.0 gave =slots= no meaning, so such a
+  plugin is unlikely to exist.
+
+* The other option (B)
+
+  Drop the types from =SlotContribution='s =id=, =location= and =scope=
+  (and with it the =TenancyScope= reference on =scope=) in the current
+  schema, keeping the properties as documentation only. That is a schema
+  change, and protocol schemas were out of scope for the fix. What changes
+  under it:
+
+  - The current contract becomes additive over 1.0 again: =check_compatibility=
+    over 1.0 returns =Compatible= for the current schema.
+  - The recorded 1.1 to 1.7 schemas still carry the typing, so their
+    comparisons over 1.0 still report the finding. The exception remains
+    in the tests for those steps, now limited to the recorded history.
+  - The schema re-freeze (=BLESS_GOLDENS=1=) changes the current baseline's
+    =schema_sha256=, a deliberate re-freeze of the 1.8 contract.
+  - The checker treats a dropped =type= as =ChangedPropertyType= (a consumer
+    that reads the field may now get another type), as it did before the
+    fix. So under B the current contract over each recorded 1.1 to 1.7
+    reports =ChangedPropertyType= on =SlotContribution.id=, =.location= and
+    =.scope=, unless the checker also learns to treat a dropped =type= as a
+    widening for producers. B moves the exception from "over 1.0" to "over
+    1.1 to 1.7"; it does not remove it.
+  - Hosts no longer reject a mistyped slot entry at the schema. The Rust
+    =SlotContribution= (=src/messages.rs=) declares =id= and =location= as
+    =String= with no default, so it, the host (=serve.ts=) and =ah config=
+    would each have to decide what a slot entry with a non-string (or
+    missing) =id= or =location= means. Not checked here how each handles
+    one today.
+
+* Decision needed
+
+  The owner: keep A (the recorded exception), or adopt B for the current
+  contract, in a separate change that owns the schema.
+
+* Related
+
+  =specs/Plugin-Framework.md= § V1 Contract Freeze;
+  =milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org= M9 (protocol 1.1);
+  =issues/2026-12-10-the-plugin-protocol-compatibility-checker-does-not-compare-numeric-string-and-object-bounds-or-dropped-methods.org=.

@@ -230,6 +230,9 @@ back-compatibility promise.
   there is rejected from `1.1` on. Every recorded minor from `1.1` keeps that
   typing and each is pinned, so the checker reports it over `1.0` and the kit's
   tests pin that one finding whole: any other break over `1.0` still fails.
+  Whether to keep this exception or untype those fields in the current schema
+  is a proposed decision awaiting the owner
+  (`issues/2026-12-10-protocol-1-1-typed-the-slot-entries-1-0-left-free-form-so-it-is-not-additive-over-1-0.org`).
 - The four **extension-point contracts** — `panel`, `inbox-item`,
   `activity-feed`, `slot`.
 - The two promoted **service interfaces** — `forge.provider@1` and
