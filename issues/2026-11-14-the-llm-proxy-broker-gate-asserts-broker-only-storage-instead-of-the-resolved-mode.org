@@ -63,5 +63,6 @@
 * Related
 
   Found while planning Department SaaS Connectors M7 (the connector broker, M7c,
-  may reuse this gate). `issues/2026-10-27-a-relative-credentials-storage-path-resolves-against-the-working-directory.org`
-  concerns the same key but a different defect.
+  may reuse this gate). A relative =credentials.storage-path= resolving against
+  the working directory concerned the same key but a different defect; it is
+  fixed (=fix(credentials): resolve a relative storage-path against the config dir=).
