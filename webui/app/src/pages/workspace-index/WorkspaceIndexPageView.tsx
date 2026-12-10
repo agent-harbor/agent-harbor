@@ -55,6 +55,11 @@ const TONE_CLASS: Record<StatusTone, string> = {
 };
 
 const TAB_TITLES: Record<WorkspaceIndexTab, string> = { issues: 'Issues', areqs: 'AREQs' };
+/**
+ * The most files of each kind the daemon's index holds (WSI-13;
+ * specs/Agentic-Issue-Tracking.md § The Daemon's In-Memory Index).
+ */
+const INDEX_LIMIT = 5000;
 const NO_FACETS = emptyHistoryFacets();
 
 /** The status word in the shared `.chip`; `nonconforming` (a file that should not exist) is outlined. */
@@ -311,6 +316,15 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
       ? (vm.issueList()?.items.length ?? 0)
       : (vm.areqList()?.items.length ?? 0);
   const noun = () => (vm.tab() === 'issues' ? 'issue' : 'AREQ');
+  /**
+   * WSI-13: the index holds at most {@link INDEX_LIMIT} files of each kind
+   * (specs/Agentic-Issue-Tracking.md § The Daemon's In-Memory Index); the
+   * list answer says when it reached that limit.
+   */
+  const truncated = () =>
+    !vm.loading() &&
+    !vm.error() &&
+    (vm.tab() === 'issues' ? vm.issueList()?.truncated : vm.areqList()?.truncated) === true;
 
   const listing = (
     <section
@@ -353,7 +367,16 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
             data-testid="workspace-index-count"
           >
             <Show when={!vm.loading() && !vm.error()}>
-              {shown()} of {total()}
+              <Show
+                when={truncated()}
+                fallback={
+                  <>
+                    {shown()} of {total()}
+                  </>
+                }
+              >
+                {shown()} of the first {INDEX_LIMIT.toLocaleString('en-US')} indexed
+              </Show>
               <span class="max-lg:sr-only"> {total() === 1 ? noun() : `${noun()}s`}</span>
             </Show>
           </span>
@@ -401,6 +424,18 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
           />
         </fieldset>
       </div>
+      {/* WSI-13: one line under the toolbar while the index is at its limit. */}
+      <Show when={truncated()}>
+        <p
+          class="border-b border-bdr-subtle px-inset-panel py-1.5 text-xs text-secondary"
+          role="note"
+          data-testid="workspace-index-truncated"
+        >
+          The index holds the first {INDEX_LIMIT.toLocaleString('en-US')}{' '}
+          {vm.tab() === 'issues' ? 'issue' : 'spec'} files; the workspace's other files are not
+          indexed, so no filter can find them.
+        </p>
+      </Show>
 
       {/* The toolbar's inset; the scroll padding keeps it on a card brought into view. */}
       <div class="min-h-0 flex-1 scroll-py-inset-panel overflow-y-auto p-inset-panel">

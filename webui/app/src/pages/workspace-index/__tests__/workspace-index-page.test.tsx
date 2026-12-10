@@ -249,7 +249,7 @@ describe('workspace index page', () => {
 
   // WSI-13: the index holds at most 5,000 files of each kind; a truncated
   // list answer says so in the count and in a notice under the toolbar.
-  it.fails('a_truncated_issue_list_shows_the_index_limit', async () => {
+  it('a_truncated_issue_list_shows_the_index_limit', async () => {
     const api = standInWorkspaceIndexApi();
     renderPageWith({
       ...api,
