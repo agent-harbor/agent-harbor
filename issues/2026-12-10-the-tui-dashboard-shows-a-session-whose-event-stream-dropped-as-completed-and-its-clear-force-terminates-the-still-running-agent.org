@@ -1,0 +1,107 @@
+#+TITLE: The TUI dashboard shows a session whose event stream dropped as Completed, and its Clear force-terminates the still-running agent
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 85225edc19 (spec deep review, reading; not run)
+  :area: crates/ah-tui/src/view_model/agents_selector_model.rs (event-receiver-closed fallback, =request_clear_task=)
+  :spec: specs/TUI-Dashboard-MVP.md § "R2: “Needs follow-up prompt” visual cue", § "R10: Task state transitions and tmux cleanup hygiene"; specs/TUI-Dashboard-Test-Scenarios.md DS-042, DS-099, DS-112; specs/Session-Activity-States.md § "A stop or a lost execution does not end a session"
+  :kind: contradiction
+  :severity: medium
+  :source: review-ah-p5, spec deep review, 2026-12-10
+  :END:
+
+* Observed
+
+  TUI-Dashboard-MVP.md R10 (lines 134-137):
+  "If event streams close unexpectedly without terminal status, tasks MUST
+  move to a terminal state (current defensive fallback: =Completed= + =Clear=)
+  instead of appearing indefinitely running." and "Clear action MUST
+  force-terminate task sessions/windows and remove the card."
+  TUI-Dashboard-Test-Scenarios.md specifies the same fallback as DS-042
+  (line 215) and DS-112 (line 610).
+
+  It is built. When the event receiver closes, the dashboard emits
+  =SessionEvent::Status { status: TaskState::Completed }= for any card not
+  already terminal (crates/ah-tui/src/view_model/agents_selector_model.rs
+  lines 2292-2320). The code's own comment says why this is wrong: "The agent
+  may still be running in tmux — only the event connection was lost." The
+  card then offers Clear (=request_clear_task=, line 2632 on).
+
+  Other documents say a lost connection does not end a session:
+
+  - TUI-Dashboard-Test-Scenarios.md DS-099 (line 470): "Process exit is the
+    only source of Completed status".
+  - Session-Activity-States.md, operator decision NI-OD5 (lines 233-235): "A
+    host that crashed or went offline does not end a session". The state
+    table (line 45) makes such a session =interrupted=, which "is expected to
+    resume".
+
+  R2 (lines 50-51, 54) says a task "waiting for user input/reprompt/login"
+  MUST become "=Completed= + =Clear=" with "done icon + success (green)"
+  styling. Nothing in use follows that any more. The code maps these waits
+  to Paused (DS-098, line 466), TUI-PRD.md line 443 gives a paused card
+  "Kill", and Session-Activity-States.md line 43 and WebUI-PRD.md lines
+  837-841 (=login_expired= approved 2026-12-10) make it =waiting_on_operator=,
+  "Needs your input". R2's text is stale, and R10's second bullet
+  (lines 132-133, login/reprompt waits → =Completed=) is stale with it.
+
+  Trigger: the daemon restarts, or the broadcast channel lags, while an agent
+  is working. Its card turns green "✓ [DONE]". The operator, who takes
+  Completed to mean finished, clicks Clear, and that force-terminates the
+  agent mid-task.
+
+* Expected
+
+  NI-OD5 (an operator decision, Session-Activity-States.md) and DS-099
+  govern: only a final status makes a card terminal. Proposed text for
+  TUI-Dashboard-MVP.md:
+
+  - R10: "A closed event stream leaves the card in its last state, marked
+    'connection lost', and the dashboard re-subscribes. Only a final status
+    makes a card terminal."
+  - Remove the =Completed= + =Clear= fallback from R10, DS-042 and DS-112.
+  - R2: "A session in =waiting_on_operator= shows the needs-input cue,
+    distinct from running and from completed. It keeps its session and does
+    not offer Clear."
+
+* Evidence
+
+  Inferred from reading at agents 85225edc19. Nothing was run. Files read:
+  the specs above, specs/TUI-PRD.md, specs/WebUI-PRD.md, and
+  crates/ah-tui/src/view_model/agents_selector_model.rs and
+  crates/ah-tui/src/view/dashboard_view.rs (=is_reprompt_state= at line 920;
+  Paused gives "Kill" at lines 962-963).
+  =rg -l -i 'defensive fallback|Completed.*Clear' issues/= finds no existing
+  record.
+
+  An independent reader (a separate sub-agent, given only the claim and its
+  citations) re-read every cite at 85225edc and upheld the finding, narrowed.
+  R2 and R10's second bullet are stale text that the code and
+  TUI-Dashboard-Test-Scenarios.md (DS-098, DS-099) already supersede. R10's
+  stream-close fallback is specified, built and in use, and contradicts DS-099
+  and NI-OD5. It rated the finding medium.
+
+* Related
+
+  - specs/Agent-Session-Supervision.md § "SS-2 remain open until proven terminal"
+  - docs/audits/2026-12-10-spec-deep-review-review-ah-p5.md
+
+* Confirmation
+
+  Not yet confirmed. Owner: agent-harbor, crate =ah-tui= (tests beside
+  =crates/ah-tui/tests/task_launch_defaults_tests.rs=).
+
+  Test: start a dashboard task card for a session in =Running= and drop the
+  sender of its event broadcast without sending a terminal status. Assert:
+  (1) the card's state is not =Completed= (today it is =Completed=); (2) the
+  card's action is not Clear. A third, separate assertion: once the stream is
+  re-established and the session reports =Running=, the card shows Running.
+
+  The test encodes the expectation above and replaces the assertion of
+  =task_marks_failed_when_event_stream_closes_without_terminal_status=, which
+  today asserts =Completed=.
+
+  Control: the same card receives =SessionEvent::Status { status: Completed }=
+  and then the stream closes. The card is Completed with Clear (passes today).

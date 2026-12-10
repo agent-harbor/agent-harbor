@@ -1,0 +1,91 @@
+#+TITLE: A second burst of operator edits on the same catalog folds into the first operator.edited event, so the agent is not told
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 85225edc19 (spec deep review, reading; not run)
+  :area: operator.edited publication (planned; specs/UI-Actions-On-Session-Files.md § Rust work items, item 3); crates/ah-notification-routing/src/agent_event.rs, agent_event_queue.rs (coalescing)
+  :spec: specs/UI-Actions-On-Session-Files.md § "UIA-AREQ7: After applying, the holder tells the session.s agent" (the =operator.edited= event, "One line per burst"); specs/Agent-Notification-Channel.md (coalescing by =correlation_id=)
+  :kind: design
+  :severity: medium
+  :source: review-ah-p5, spec deep review, 2026-12-10
+  :END:
+
+* Observed
+
+  UI-Actions-On-Session-Files.md gives the =operator.edited= event the
+  =correlation_id= ="operator-edit:specs/Whiteboard/features"= (line 213),
+  one value per catalog directory or file. "**One line per burst.** ... The
+  holder publishes 2 s after the last action on a file (or a catalog
+  directory), one event for the burst" (lines 217-219). It is published
+  "through the daemon's queue (=QueueWrite append=)" (work item 3, line 546).
+
+  Under Agent-Notification-Channel.md, an append under an existing
+  =correlation_id= is a cosmetic refresh. It "updates its entry in place
+  (coalescing by =correlation_id=), keeping its id — an attached reader is
+  not told again" (lines 446-448). The code does the same:
+  "Two appends of the same =kind= under the same =correlation_id= are one
+  entry." (crates/ah-notification-routing/src/agent_event.rs lines 202-203).
+  The queue then runs =UPDATE agent_session_events SET ts = ?, severity = ?,
+  source = ?, summary = ?, follow_up = ?, ...= on the unretracted entry
+  (crates/ah-notification-routing/src/agent_event_queue.rs lines 507-517).
+  Agent-Notification-Channel.md lines 988-999 describes the consequence for
+  another kind: "a reader whose cursor is already past it is told nothing
+  when the field changes again." Nothing retracts an =operator.edited= entry,
+  and events do not expire.
+
+  So every burst after the first on one catalog directory rewrites burst 1's
+  entry. An agent that already read burst 1 never learns of the later
+  bursts. An agent that had not read it yet sees only the latest summary and
+  =follow_up=, and burst 1's targets are gone. UIA-AREQ5's "the agent is not
+  told again: it already was" is then false. Kinds that report one event per
+  occurrence put the occurrence in the =correlation_id= instead
+  (=command.returned=, Agent-Notification-Channel.md line 1239).
+
+  Trigger: the operator moves a feature from P7 to P5 at 10:00, and the agent
+  reads the event. At 10:20 the operator changes another feature's status in
+  the same catalog. The agent is not told, rewrites the file from its view,
+  and the operator's 10:20 edit is reported =overwritten=.
+
+* Expected
+
+  UI-Actions-On-Session-Files.md UIA-AREQ7 requires that each
+  burst reach the agent ("one event for the burst"). Proposed: the
+  =correlation_id= names the burst, =operator-edit:<burst record id>=, so
+  each burst is its own entry. Alternatively, later bursts are published with
+  =supersede=, which re-notifies an attached reader. Fix the example at
+  line 213 and work item 3 accordingly.
+
+* Evidence
+
+  Inferred from reading at agents 85225edc19. Nothing was run.
+  =operator.edited= is not built (Agent-Notification-Channel.md line 1201,
+  ☐). The coalescing code it would go through is built and in use.
+
+  An independent reader (a separate sub-agent, given only the claim and its
+  citations) re-read every cite at 85225edc and upheld the finding as a
+  design defect of medium severity. It added the corroboration at
+  Agent-Notification-Channel.md lines 988-999 and 1239, and that events
+  never expire (lines 2117-2118).
+
+* Related
+
+  - docs/audits/2026-12-10-spec-deep-review-review-ah-p5.md
+
+* Confirmation
+
+  Not yet confirmed. Owner: agent-harbor, crate =ah-notification-routing=
+  (tests beside the =AgentEventQueue= tests), and later the holder's
+  =operator.edited= publisher.
+
+  Test, at the queue level today: append two =operator.edited= events with
+  the =correlation_id= the spec prescribes and different summaries, with a
+  reader cursor advanced past the first. Assert that the reader receives the
+  second (fails today: the entry is refreshed in place at its old id), and
+  that both summaries are listed (fails today). Once the holder exists, the
+  test goes through its publisher with two bursts 30 s apart, and
+  =ah agent notifications= shows two lines.
+
+  Control: the same two appends with different =correlation_id= values give
+  two entries, and the reader receives both (passes today).
