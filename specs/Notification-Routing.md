@@ -637,6 +637,13 @@ accumulate one stale item per evaluation pass.
   publish whose `correlation_id` matches a live notification as an **in-place
   update** of that notification's `payload`/`extras` — **not** a new delivery and
   **not** a re-alert. The recipient sees one item that stays current.
+- **Live until retracted or expired.** A level-triggered item stays live
+  (non-terminal) after delivery until its source retracts it or it expires,
+  whether or not it expects a response: one that expects none stays
+  `delivering` rather than `completed`, so the next pass finds it instead of
+  publishing and alerting again. One that no sink has taken yet (every
+  delivery failed, or no sink was selected) stays live rather than `failed`,
+  and the next pass delivers that same item again.
 - **Source-initiated retraction on clear.** When the condition clears, the source
   calls `retract_by_correlation(correlation_id)` (a source-side counterpart to
   the response-driven retraction above). Every non-terminal `Delivery` is

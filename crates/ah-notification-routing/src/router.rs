@@ -413,11 +413,17 @@ impl BasicNotificationRouter {
         sinks.into_iter().min_by_key(|s| s.sink_id().to_string())
     }
 
-    /// Drive the publish state machine.  Shared by `publish` and
-    /// `publish_and_await`; returns the persisted notification (in the
-    /// terminal state for the call: Completed / AwaitingResponse /
-    /// Failed).
-    async fn publish_inner(&self, body: NewNotification) -> Result<Notification, RouterError> {
+    /// Drive the publish state machine.  Shared by `publish`,
+    /// `publish_and_await` and `publish_level_triggered`; returns the
+    /// persisted notification in the state [`settled_state`] gives it:
+    /// Completed / AwaitingResponse / Failed, or, for a notification that
+    /// `mirrors_condition`, a live `Delivering` (or `Routing` when no sink
+    /// was selected) until it is retracted or expires.
+    async fn publish_inner(
+        &self,
+        body: NewNotification,
+        mirrors_condition: bool,
+    ) -> Result<Notification, RouterError> {
         // 1. Persist the notification in Pending state.
         let mut notif = self.store.create_notification(&self.org_id, &body).await?;
 
@@ -449,10 +455,15 @@ impl BasicNotificationRouter {
         // 3. Pick (sink, sink_config) pairs via the A.6 resolver + fanout selection.
         let pairs = self.select_sinks(&notif).await?;
         if pairs.is_empty() {
-            self.store
-                .update_notification_state(&self.org_id, notif.id, NotificationState::Failed)
-                .await?;
-            notif.state = NotificationState::Failed;
+            // A condition mirror stays live in `Routing`, so the source's
+            // next pass finds it and tries again (`publish_level_triggered`)
+            // instead of leaving one failed item per pass.
+            if !mirrors_condition {
+                self.store
+                    .update_notification_state(&self.org_id, notif.id, NotificationState::Failed)
+                    .await?;
+                notif.state = NotificationState::Failed;
+            }
             return Err(RouterError::NoSinkSelected(notif.id));
         }
 
@@ -529,28 +540,46 @@ impl BasicNotificationRouter {
             // already have at least one successful delivery so the
             // parent state will land in Completed via the standard path
             // even if this short-circuit fails.
-            match record_response(
-                &self.store,
-                &self.registry,
-                &self.org_id,
-                notif.id,
-                payload.clone(),
-                Some(&sink_id),
-            )
-            .await
-            {
+            // A response to a condition mirror is an action on the
+            // condition, not its end: it is recorded without completing
+            // the parent (`record_level_triggered_response`).
+            let recorded = if mirrors_condition {
+                record_level_triggered_response(
+                    &self.store,
+                    &self.registry,
+                    &self.org_id,
+                    notif.id,
+                    payload.clone(),
+                    Some(&sink_id),
+                )
+                .await
+            } else {
+                record_response(
+                    &self.store,
+                    &self.registry,
+                    &self.org_id,
+                    notif.id,
+                    payload.clone(),
+                    Some(&sink_id),
+                )
+                .await
+            };
+            match recorded {
                 Ok(Some(resolved)) => {
                     // Resolve any pending publish_and_await.  Returns
                     // false when no awaiter is registered — fine, it
                     // just means the publish was fire-and-forget.
                     let _ = self.awaiters.resolve(notif.id, resolved);
                     let _ = delivery_id; // touch for the future logger
-                    // Parent is now Completed via record_response.
+                    // Parent is now Completed via record_response, or
+                    // still live for a condition mirror.
                     if let Some(fresh) = self.store.get_notification(&self.org_id, notif.id).await?
                     {
                         return Ok(fresh);
                     }
-                    notif.state = NotificationState::Completed;
+                    if !mirrors_condition {
+                        notif.state = NotificationState::Completed;
+                    }
                     return Ok(notif);
                 }
                 Ok(None) => {
@@ -571,19 +600,13 @@ impl BasicNotificationRouter {
             }
         }
 
-        // 6. Resolve parent state.  Success on any delivery ⇒ Completed
-        //    (expect_response=false) or AwaitingResponse
-        //    (expect_response=true).  Failure on every delivery ⇒
-        //    Failed (and any awaiter is cancelled in publish_and_await).
-        let next_state = if any_success {
-            if notif.expect_response {
-                NotificationState::AwaitingResponse
-            } else {
-                NotificationState::Completed
-            }
-        } else {
-            NotificationState::Failed
-        };
+        // 6. Resolve parent state (`settled_state`).  Success on any
+        //    delivery ⇒ Completed (expect_response=false) or
+        //    AwaitingResponse (expect_response=true).  Failure on every
+        //    delivery ⇒ Failed (and any awaiter is cancelled in
+        //    publish_and_await).  A condition mirror stays live instead of
+        //    Completed or Failed.
+        let next_state = settled_state(notif.expect_response, any_success, mirrors_condition);
         self.store.update_notification_state(&self.org_id, notif.id, next_state).await?;
         notif.state = next_state;
 
@@ -603,7 +626,10 @@ impl BasicNotificationRouter {
 #[async_trait]
 impl NotificationRouter for BasicNotificationRouter {
     async fn publish(&self, body: NewNotification) -> Result<Notification, RouterError> {
-        self.publish_inner(body).await
+        // A level-triggered kind published under a correlation id mirrors
+        // its condition even when the source calls `publish` directly.
+        let mirrors_condition = mirrors_condition(&body);
+        self.publish_inner(body, mirrors_condition).await
     }
 
     async fn publish_and_await(
@@ -618,7 +644,7 @@ impl NotificationRouter for BasicNotificationRouter {
             // We still issue the publish to keep observability parity
             // (the caller sees the row in the inbox), but immediately
             // fail their await.
-            let n = self.publish_inner(body).await?;
+            let n = self.publish_inner(body, false).await?;
             return Err(RouterError::ExpectResponseRequired(n.id));
         }
         // Compute the timeout window from the notification body's
@@ -631,7 +657,9 @@ impl NotificationRouter for BasicNotificationRouter {
 
         // 1. Issue the publish.  This persists the row, runs the
         //    fanout, and transitions to AwaitingResponse on success.
-        let notif = self.publish_inner(body).await?;
+        // An awaited publish waits for a terminal answer, so it is never a
+        // live condition mirror.
+        let notif = self.publish_inner(body, false).await?;
 
         // 2. Insert the oneshot in the registry keyed by the
         //    notification id.  Do this AFTER publish so the response
@@ -723,6 +751,18 @@ impl BasicNotificationRouter {
     /// the parent to Delivering (and onward to AwaitingResponse /
     /// Completed / Failed) per the standard publish state machine.
     pub async fn reassign_deliveries(&self, notif: &Notification) -> Result<(), RouterError> {
+        self.redeliver(notif, mirrors_condition_row(notif)).await
+    }
+
+    /// Select sinks for an existing notification and deliver it to them,
+    /// leaving the parent in the state [`settled_state`] gives it.  Shared
+    /// by [`Self::reassign_deliveries`] and the retry of a condition mirror
+    /// that no sink has taken yet ([`Self::publish_level_triggered`]).
+    async fn redeliver(
+        &self,
+        notif: &Notification,
+        mirrors_condition: bool,
+    ) -> Result<(), RouterError> {
         // A session recipient has no router deliveries (see `publish_inner`).
         if matches!(notif.recipient, NotificationRecipient::Session { .. }) {
             return Ok(());
@@ -736,9 +776,12 @@ impl BasicNotificationRouter {
 
         let pairs = self.select_sinks(notif).await?;
         if pairs.is_empty() {
-            self.store
-                .update_notification_state(&self.org_id, notif.id, NotificationState::Failed)
-                .await?;
+            // A condition mirror stays live (see `publish_inner`).
+            if !mirrors_condition {
+                self.store
+                    .update_notification_state(&self.org_id, notif.id, NotificationState::Failed)
+                    .await?;
+            }
             return Err(RouterError::NoSinkSelected(notif.id));
         }
         self.store
@@ -778,15 +821,7 @@ impl BasicNotificationRouter {
                 }
             }
         }
-        let next_state = if any_success {
-            if notif.expect_response {
-                NotificationState::AwaitingResponse
-            } else {
-                NotificationState::Completed
-            }
-        } else {
-            NotificationState::Failed
-        };
+        let next_state = settled_state(notif.expect_response, any_success, mirrors_condition);
         self.store.update_notification_state(&self.org_id, notif.id, next_state).await?;
         if any_success {
             Ok(())
@@ -806,39 +841,89 @@ impl BasicNotificationRouter {
     ///     `(tenant, correlation_id)` pair, this is an **in-place update**
     ///     of that notification's `payload` — no new [`Delivery`], no
     ///     re-alert.  The recipient keeps seeing one item that stays current.
+    ///     When no sink has taken that item yet (every earlier attempt
+    ///     failed, or no sink was selected), this pass delivers the same
+    ///     item again instead of creating another.
     ///   * Otherwise it is published normally (create + deliver).
     ///
+    /// The item stays live after delivery, whether or not it expects a
+    /// response, until [`Self::retract_by_correlation`] retracts it or it
+    /// expires: one that expects no response stays `Delivering` rather than
+    /// `Completed`, and one no sink took stays live rather than `Failed`
+    /// (the decision in
+    /// `issues/2026-12-08-a-level-triggered-notification-that-expects-no-response-is-recreated-on-every-pass.org`,
+    /// now in `specs/Notification-Routing.md`).  A completed item would be
+    /// invisible to the next pass's lookup, which would publish and alert
+    /// again on every pass, and to `retract_by_correlation`.
+    ///
+    /// A publish without a `correlation_id` has nothing to be found by and
+    /// is published as an ordinary notification.
+    ///
     /// Returns the resulting [`Notification`] plus whether it was newly
-    /// created (`true`) or updated in place (`false`).
+    /// created (`true`) or updated in place (`false`).  A pass on which every
+    /// sink fails returns the sink error, as [`NotificationRouter::publish`]
+    /// does; the item stays live for the next pass.
     pub async fn publish_level_triggered(
         &self,
         body: NewNotification,
     ) -> Result<LevelTriggeredOutcome, RouterError> {
-        if let Some(correlation_id) = body.correlation_id.clone() {
-            if let Some(existing) =
-                self.store.find_live_by_correlation(&self.org_id, &correlation_id).await?
-            {
-                // In-place update of the live item — mirror the current
-                // condition without a new delivery or a re-alert.
-                self.store
-                    .update_notification_payload(&self.org_id, existing.id, &body.payload)
-                    .await?;
-                let refreshed = self
-                    .store
-                    .get_notification(&self.org_id, existing.id)
-                    .await?
-                    .unwrap_or(existing);
-                return Ok(LevelTriggeredOutcome {
-                    notification: refreshed,
-                    created: false,
-                });
+        let Some(correlation_id) = body.correlation_id.clone() else {
+            let notif = self.publish_inner(body, false).await?;
+            return Ok(LevelTriggeredOutcome {
+                notification: notif,
+                created: true,
+            });
+        };
+        if let Some(existing) =
+            self.store.find_live_by_correlation(&self.org_id, &correlation_id).await?
+        {
+            // In-place update of the live item — mirror the current
+            // condition without a new delivery or a re-alert.
+            self.store
+                .update_notification_payload(&self.org_id, existing.id, &body.payload)
+                .await?;
+            let refreshed = self
+                .store
+                .get_notification(&self.org_id, existing.id)
+                .await?
+                .unwrap_or(existing);
+            // No sink has taken the item yet: deliver it now, to the sinks
+            // this pass selects (a route may have been added since).
+            if !self.was_delivered(&refreshed).await? {
+                self.redeliver(&refreshed, true).await?;
             }
+            let refreshed = self
+                .store
+                .get_notification(&self.org_id, refreshed.id)
+                .await?
+                .unwrap_or(refreshed);
+            return Ok(LevelTriggeredOutcome {
+                notification: refreshed,
+                created: false,
+            });
         }
-        let notif = self.publish_inner(body).await?;
+        let notif = self.publish_inner(body, true).await?;
         Ok(LevelTriggeredOutcome {
             notification: notif,
             created: true,
         })
+    }
+
+    /// Whether any sink has taken `notif`: one of its deliveries reached
+    /// `Delivered`, or was acknowledged or answered after that.  A session
+    /// recipient gets no router deliveries (see `publish_inner`) and counts
+    /// as delivered, so it is never retried here.
+    async fn was_delivered(&self, notif: &Notification) -> Result<bool, RouterError> {
+        if matches!(notif.recipient, NotificationRecipient::Session { .. }) {
+            return Ok(true);
+        }
+        let deliveries = self.store.list_deliveries(notif.id).await?;
+        Ok(deliveries.iter().any(|d| {
+            matches!(
+                d.state,
+                DeliveryState::Delivered | DeliveryState::Acknowledged | DeliveryState::Responded
+            )
+        }))
     }
 
     /// Source-initiated retraction of a level-triggered notification when
@@ -912,6 +997,41 @@ impl BasicNotificationRouter {
         }
         Ok(None)
     }
+}
+
+/// The state a notification's parent settles in once its deliveries ran.
+///
+/// Ordinarily: `AwaitingResponse` when a sink took it and it expects a
+/// response, `Completed` when a sink took it and it expects none, `Failed`
+/// when no sink took it.  A notification that mirrors a standing condition
+/// (`mirrors_condition`, see
+/// [`BasicNotificationRouter::publish_level_triggered`]) never settles in
+/// `Completed` or `Failed`: it stays `Delivering`, live, until its source
+/// retracts it or it expires (`specs/Notification-Routing.md`
+/// § "Level-triggered (condition-mirrored) notifications").
+fn settled_state(
+    expect_response: bool,
+    any_success: bool,
+    mirrors_condition: bool,
+) -> NotificationState {
+    match (any_success, expect_response, mirrors_condition) {
+        (true, true, _) => NotificationState::AwaitingResponse,
+        (true, false, false) => NotificationState::Completed,
+        (false, _, false) => NotificationState::Failed,
+        (_, _, true) => NotificationState::Delivering,
+    }
+}
+
+/// Whether a plain publish of `body` mirrors a standing condition: a
+/// level-triggered kind ([`crate::model::NotificationKind::is_level_triggered`])
+/// published under a `correlation_id` its source can find and retract it by.
+fn mirrors_condition(body: &NewNotification) -> bool {
+    body.kind.is_level_triggered() && body.correlation_id.is_some()
+}
+
+/// [`mirrors_condition`] for a stored notification.
+fn mirrors_condition_row(notif: &Notification) -> bool {
+    notif.kind.is_level_triggered() && notif.correlation_id.is_some()
 }
 
 /// Map a [`SinkError`] to the appropriate terminal delivery state.
@@ -1619,9 +1739,15 @@ mod tests {
         for pass in 2..=4 {
             let title = format!("pass {pass}");
             let out = router.publish_level_triggered(condition_body(&title)).await.expect("pass");
-            assert!(!out.created, "pass {pass} must update the item, not create one");
+            assert!(
+                !out.created,
+                "pass {pass} must update the item, not create one"
+            );
             assert_eq!(out.notification.id, first.notification.id);
-            assert_eq!(out.notification.payload.title, title, "pass {pass} mirrors the condition");
+            assert_eq!(
+                out.notification.payload.title, title,
+                "pass {pass} mirrors the condition"
+            );
         }
 
         let items = all_for_recipient(&store).await;
@@ -1631,8 +1757,10 @@ mod tests {
         assert_eq!(deliveries.len(), 1, "no re-alert: {deliveries:?}");
 
         // The condition clears: the source retracts the item it published.
-        let retracted =
-            router.retract_by_correlation("balance:deficit:pool-a:cpu").await.expect("retract");
+        let retracted = router
+            .retract_by_correlation("balance:deficit:pool-a:cpu")
+            .await
+            .expect("retract");
         assert_eq!(retracted, Some(first.notification.id));
         let after = store
             .get_notification("tenant-A", first.notification.id)
@@ -1673,7 +1801,9 @@ mod tests {
             sink_config: &serde_json::Value,
         ) -> Result<crate::model::DeliveryReceipt, SinkError> {
             if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
-                return Err(SinkError::Unavailable("inbox down for the test".to_string()));
+                return Err(SinkError::Unavailable(
+                    "inbox down for the test".to_string(),
+                ));
             }
             self.inner.deliver(notif, delivery, sink_config).await
         }
@@ -1712,12 +1842,18 @@ mod tests {
         // The sink recovers: the next pass delivers the same item.
         flaky.failing.store(false, std::sync::atomic::Ordering::SeqCst);
         let out = router.publish_level_triggered(condition_body("pass 3")).await.expect("pass 3");
-        assert!(!out.created, "the item failed before must be delivered, not recreated");
+        assert!(
+            !out.created,
+            "the item failed before must be delivered, not recreated"
+        );
         assert_eq!(out.notification.payload.title, "pass 3");
-        assert!(!out.notification.state.is_terminal(), "got {:?}", out.notification.state);
-        let delivered = |ds: &[Delivery]| {
-            ds.iter().filter(|d| d.state == DeliveryState::Delivered).count()
-        };
+        assert!(
+            !out.notification.state.is_terminal(),
+            "got {:?}",
+            out.notification.state
+        );
+        let delivered =
+            |ds: &[Delivery]| ds.iter().filter(|d| d.state == DeliveryState::Delivered).count();
         let deliveries = store.list_deliveries(out.notification.id).await.expect("deliveries");
         assert_eq!(delivered(&deliveries), 1, "{deliveries:?}");
 
@@ -1725,12 +1861,18 @@ mod tests {
         let out4 = router.publish_level_triggered(condition_body("pass 4")).await.expect("pass 4");
         assert!(!out4.created);
         let after = store.list_deliveries(out.notification.id).await.expect("deliveries");
-        assert_eq!(after.len(), deliveries.len(), "no re-alert after delivery: {after:?}");
+        assert_eq!(
+            after.len(),
+            deliveries.len(),
+            "no re-alert after delivery: {after:?}"
+        );
         assert_eq!(all_for_recipient(&store).await.len(), 1);
 
         // And the item can be retracted when the condition clears.
-        let retracted =
-            router.retract_by_correlation("balance:deficit:pool-a:cpu").await.expect("retract");
+        let retracted = router
+            .retract_by_correlation("balance:deficit:pool-a:cpu")
+            .await
+            .expect("retract");
         assert_eq!(retracted, Some(out.notification.id));
     }
 }
