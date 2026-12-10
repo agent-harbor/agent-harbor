@@ -5,8 +5,8 @@
   :status: open
   :recorded: 2026-12-10
   :observed_in: agent-harbor @ f358c1fb7f
-  :area: crates/ah-recorder (writer.rs, recording_seal.rs, coding_transcript.rs), crates/ah-local-db/src/chat_history.rs
-  :spec: specs/Encrypted-Chat-History-Database.md (§1, § Known Defects, §2.1, §2.2, §3.2, § Lockable history key), specs/ah-agent-record.md, specs/Local-Mode.md, specs/Sensitive-Store-Key-Custody.md
+  :area: crates/ah-recorder (writer.rs, private_fs.rs, tail_hint.rs, recording_seal.rs, coding_transcript.rs), crates/ah-local-db/src/chat_history.rs
+  :spec: specs/Encrypted-Chat-History-Database.md (§1, § Known Defects, §2.1, §2.2, §3.2, § Lockable history key), specs/ah-agent-record.md, specs/Local-Mode.md, specs/Sensitive-Store-Key-Custody.md, specs/Fleet-Session-Archive.md, specs/Docs-Site-PRD.md
   :kind: security
   :severity: high
   :source: cloud-mgr campaign task "ah-recorder: .ahr recordings are sealed at rest as the chat-history threat model says (or the model is corrected)", checked 2026-12-10
@@ -187,22 +187,40 @@
   Changed with this issue:
 
   - =specs/Encrypted-Chat-History-Database.md=:
+    - the title, which now calls =.ahr= encryption at rest planned;
     - § Implementation Status;
-    - a new Known Defect 6;
-    - § 1;
-    - § 2.1, where the offline row is split and recordings are *No*;
+    - a new Known Defect 6. It lists every path on which a recording is
+      plaintext at rest today (the CLI, the in-VM recorder, the daemon, a
+      server or the hosted hub and what it stores from uploads, imports,
+      =resume-ahr=, AgentHarborFS payloads), and what protects a recording
+      meanwhile;
+    - § 1, which also names the =AHRC= passthrough as the downgrade path;
+    - § 2.1, where the offline row is split and recordings are *No*. A new
+      row says the same of a server's recordings, every tenant's in one
+      tree;
     - § 2.2, where =K_ahr= is noted as derived but unused;
     - § 3.2, which gets a status note naming both envelopes and the AAD the
       code uses;
     - § Lockable history key, noting that it is not wired and that the pair
-      exists only while locked.
+      is minted only when a lock is set. Whether the plan seals only while
+      history is locked is left to the owner (Decision 2).
   - =specs/Local-Mode.md=, =specs/ah-agent-record.md= and
     =specs/Sensitive-Store-Key-Custody.md=: their sealing claims are
-    corrected.
+    corrected. =ah-agent-record.md= names the downgrade path too.
+  - =specs/Fleet-Session-Archive.md= § Non-goals ("encryption at rest where
+    the server has it") and =specs/Docs-Site-PRD.md= ("encrypted =.ahr=
+    event routing"): both now say that a server's recordings are not
+    encrypted at rest.
   - =docs/research/App-Bound-Encryption.md= § 4.1: the history master key no
     longer lists =.ahr= among what it protects.
   - =crates/ah-recorder/src/recording_seal.rs=: the module documentation now
-    says the module is a library only.
+    says the module is a library only. It also says that =open_recording=
+    reads a whole file with no bound and that the =AHRC= passthrough is the
+    downgrade path.
+  - =crates/ah-recorder= (=private_fs.rs=, new; =writer.rs=; =tail_hint.rs=),
+    in =611d0d2c4e=: =AhrWriter= creates recordings and tail hints =0600=,
+    and the directories it creates =0700=, whatever the umask (* Sandboxed
+    agents has the detail).
 
 * What sealing needs (fleet work)
 
@@ -224,13 +242,64 @@
        whose key comes from the host;
      - imports (=crates/ah-cli/src/session_import.rs=,
        =session_file_cmd.rs=) and =ah record export=.
-  4. *A per-block sealed format* in =ah-recorder=, modelled on
-     =crates/ah-screen-archive/src/chunk.rs=:
-     - a fresh data key for each block, or for each writer session, wrapped
-       to the recipient (=ah_vault_crypto::wrap=);
-     - the plaintext block header as the AEAD's additional data;
-     - a hash chain over the blocks, so a removed or reordered block is
-       detected.
+  4. *A per-block sealed format* in =ah-recorder=. *Proposed, not
+     implemented.* The separate sealing task owns this plan; nothing in this
+     change builds it. Modelled on =crates/ah-screen-archive/src/chunk.rs=,
+     the format must meet these requirements:
+     1. *Keys.* A data key is wrapped to the recipient
+        (=ah_vault_crypto::wrap=), fresh for each block or for each writer
+        session (each time a writer opens the file).
+     2. *Binding.* Each block's AEAD additional data carries the plaintext
+        block header, the session id and, where there is one, the tenant
+        (organization) id. A block or a whole recording moved to another
+        session or tenant then fails to authenticate. Today
+        =recording_seal.rs= uses one constant AAD
+        (=AH/chat-history/ahr-recipient/v1=) for every recording, and
+        =encrypt_ahr_archive= binds the session but no tenant.
+     3. *Nonces on reopen and append.* A recording is opened again: by
+        =open_append=, by runner adoption, and by each of the several
+        =events.ahr= writers. Either each writer session draws a fresh data
+        key, so that a nonce counter starts again only under a new key, or
+        the nonce is a counter persisted under the seal. A key and nonce
+        pair is never used twice, and that includes after a torn tail is
+        cut: the cut must not roll a counter back, because the cut block may
+        survive in a backup or a snapshot. A fresh key per writer session
+        meets this most simply.
+     4. *Order and truncation.* A hash chain over the blocks detects a
+        removed or reordered block. Finalize writes an authenticated end
+        record that carries the block count and the final chain value. A
+        reader refuses a recording it knows to be finalized when that record
+        is missing or disagrees. It knows this from the session row, or
+        because the recording is an import or an export, which is complete
+        by definition. A torn tail on a live recording, which has no end
+        record yet, stays legal, as recovery needs.
+     5. *Downgrade.* A reader that expects a sealed recording refuses plain
+        =AHRC=. Today =unseal_recording= passes any =AHRC= file through (its
+        first branch, in =recording_seal.rs=), so a planted plain file reads
+        as genuine. A session's row gives the expectation for its own
+        recording (Decision 3). A recording with no row (=--out-file=, imports,
+        =resume-ahr= downloads) needs a signal of its own, such as a host
+        policy file that requires every recording to be sealed. A flag in
+        the recording's own header is no such signal, because a planted
+        plain file just leaves it out. A flag counts only where something
+        the attacker cannot write carries it, such as that policy or a
+        signed manifest.
+     6. *A key per tenant on a server.* A server (=ah server=, the hosted
+        hub) seals each tenant's recordings to that tenant's own key. That
+        key is not derivable from another tenant's key or from one
+        server-wide key. It can be rotated. It is held apart from the
+        recordings: not in the same tree, on the same disk or in the same
+        backup.
+     7. *Length bounds.* The =AHRC= reader's bounds also hold on the sealed
+        path:
+        - read and authenticate one block at a time;
+        - cap each sealed block's stated ciphertext length at
+          =MAX_STATED_LEN= before allocating;
+        - charge the decrypted bytes to =DecodeBudget=.
+
+        Both names are on =claude/ah-recorder-allocation-bounds-rp4rpl= at
+        =f0bdb6907d=, not on =agents= yet. Today =open_recording= reads the
+        whole file into memory with no bound.
 
      The headers stay readable (timing, sizes and PTY byte counts leak; no
      text does). They gain what recovery now decompresses to learn: the end
@@ -251,18 +320,36 @@
      - CLI readers (=ah agent replay=, the =ah session= file commands,
        =resume-ahr=) read through the daemon;
      - =recording/append= uploads carry decoded records, so the format does
-       not change them, but the hub stores what it receives. Its at-rest
-       protection is the hosted-custody question (KC-AREQ3).
+       not change them. A server (=ah server=, the hosted hub) writes what it
+       receives into its own =events.ahr= (=quic_recording_ingest.rs=
+       through =ahr_events.rs=). Those files are plaintext today, and every
+       tenant's are in one =recordings/= tree. Sealing them there needs the
+       per-tenant key of item 4's requirement 6. KC-AREQ3 (hosted custody)
+       is a separate question: whether the vendor can read a hosted store
+       at all.
   7. =recording_summaries.head_bytes= and =boundary_bytes= in
      =daemon.sqlite= each copy up to 256 raw bytes (=TAIL_HEAD_LEN=) of each
      recording. Today those bytes are compressed transcript (the family of
      Known Defect 5); under sealing they would be ciphertext.
-  8. *Tests*:
+  8. *Tests*, proposed with the format:
      - the acceptance test below, with the recipient handed to the writer;
      - append and torn-tail recovery with only the public key;
      - a live tail with the key;
      - with history locked, a reader without the private key fails closed;
-     - a plain =AHRC= file planted for a sealed session is refused.
+     - tamper: one changed byte in a block header, a ciphertext or the end
+       record fails;
+     - truncate: a finalized recording missing its last blocks or its end
+       record is refused, while a live one with a torn tail recovers;
+     - reorder: swapped or repeated blocks fail the chain;
+     - wrong key: another recipient's or another tenant's key fails;
+     - cross-session swap: a block or a whole recording moved to another
+       session or tenant fails;
+     - reopen nonce: two writer sessions on one recording, with a torn tail
+       cut between them, never use a key and nonce pair twice;
+     - planted =AHRC=: a plain file is refused for a sealed session, and for
+       a recording with no row under a policy that requires sealing;
+     - bounds: a sealed block that states a ciphertext longer than
+       =MAX_STATED_LEN= is refused before anything is allocated.
 
 * Existing (plaintext) recordings
 
@@ -282,6 +369,13 @@
   Rewriting does not remove the plaintext from free disk blocks, file-system
   snapshots (AgentHarborFS, ZFS, btrfs) or backups already taken. The release
   note should say so.
+
+  File modes: =611d0d2c4e= narrows an existing recording to its owner only
+  when a writer opens it again. Recordings that no writer reopens, their
+  tail hints, and directories made earlier keep their modes. The fleet
+  migration should narrow them once (files =0600=, directories =0700=), for
+  example when the daemon starts. No reader under another uid was found
+  that this would cut off (* Decision needed, 5).
 
 * Sandboxed agents (coordination with #71, the shared sensitive-file list)
 
@@ -323,10 +417,57 @@
   The set names directories, not a =*.ahr= pattern, so a recording outside a
   named directory is never covered.
 
-  Related, and not changed here: the writer applies no file mode of its own
-  (=File::create= with the process umask, typically =0644=). On a host where
-  a parent directory allows traversal, other local users can read
-  recordings.
+  File modes, changed here (=611d0d2c4e=). Before it, the writer applied no
+  mode of its own (=File::create= with the process umask, typically =0644=),
+  so on a host where a parent directory allowed traversal, other local users
+  could read recordings. Now:
+
+  - =AhrWriter= creates a recording and its tail hint =0600=, and the
+    directories it creates for them =0700=, whatever the process umask
+    (=crates/ah-recorder/src/private_fs.rs=).
+  - When it opens an existing recording, to append or to truncate it, it
+    narrows the mode to the owner's bits and never widens it. It refuses a
+    file whose mode it cannot narrow, such as another user's.
+  - This covers every writer that goes through it: =ah agent record=, the
+    in-VM =PassthroughRecorder=, the =events.ahr= of the daemon and of a
+    server, imports and snapshot exports.
+  - =writer::tests::recordings_are_owner_only_even_with_permissive_umask=
+    checks it under umask =000=.
+
+  Still following the process umask, outside =ah-recorder= and not changed
+  here (other crates are out of this task's scope):
+
+  - the =resume-ahr= download, written with =std::fs::write=
+    (=crates/ah-cli/src/session_resume_archived.rs:1222=) into a =tempfile=
+    directory. =tempfile= creates such a directory with no mode of its own
+    (=0755= under umask =022=).
+  - Directories made before the writer runs, which it then leaves as they
+    are:
+    - the daemon's recordings root (=crates/ah-cli/src/daemon/runtime.rs:4125=);
+    - a server's =recordings/<id>/= (=crates/ah-rest-server/src/ahr_events.rs:511=);
+    - a session's directory, made by the launchers and the recorder process
+      (=crates/ah-cli/src/agent_launchers.rs:114=, =agent_config_launch.rs:267=,
+      =crates/ah-core/src/agent_executor.rs:280=, =recorder_process.rs:156,184=);
+    - the in-VM =/var/lib/ah/recordings/<id>= and its =$TMPDIR/ah-recordings=
+      fallback (=crates/ah-cli/src/server/in_vm_local_services.rs:3002-3010=).
+      The fallback is used as found, whoever created it;
+    - =ah record export='s output directory (=crates/ah-cli/src/record_snapshot_cmd.rs:87=);
+    - the =tempfile= directories of =resume-ahr= and of the archived-resume
+      executor (=session_resume_archived.rs:1087=, and
+      =crates/ah-cli/src/server/archived_resume_executor.rs:380-383=, whose
+      comment calls its directory private).
+  - Metadata beside a recording, with no transcript in it:
+    - =events.ahr.lock= (=ahr_events.rs:518=);
+    - the upload marker (=crates/ah-server/src/uploader.rs:729=);
+    - the upstream outbox (=crates/ah-server/src/direct_upstream.rs:681=);
+    - the deletion marker (=crates/ah-rest-server/src/session_deletion.rs:377=).
+
+  The NixOS hub unit runs with =UMask=0077=
+  (=nix/nixos-modules/ah-fleet-hub.nix:2047=) and creates its =recordings=
+  root =0750=, so the hub's files are owner-only there. A server started by
+  hand or in a container follows its own umask for the directories above.
+  Whether these adopt =ah_recorder::private_fs= is left to the owner
+  (Decision 5).
 
 * Confirmation
 
@@ -498,10 +639,14 @@
      daemon, should the WebUI terminal, the SSE tail and the summaries fold
      of a live session stop, or show only header metadata, while history is
      locked?
-  5. *Until sealing lands*, should the writer create recordings owner-only
-     (=0600=, directories =0700=), as =ipc.rs= does for its sockets?
-     Containers or VMs that read a recording under another uid would need
-     checking first.
+  5. *File modes.* Settled here for =ah-recorder= (=611d0d2c4e=): the writer
+     creates recordings =0600= and its directories =0700=, as =ipc.rs= does
+     for its sockets. The code shows no reader of a recording under another
+     uid. The in-VM agent user reaches only =cmdtrace.sock= and =mitm/= in
+     the session's directory, which is made before the writer runs and
+     keeps its mode, and the AgentHarborFS daemon runs as root. Still open:
+     should the writers and directories outside the crate, listed under
+     * Sandboxed agents, use =ah_recorder::private_fs= too?
   6. *Windows =ah agent start=*: are recordings hidden there? If not, the ✓
      for Windows in Sensitive-Data-Sources.md § Session availability is
      wrong.

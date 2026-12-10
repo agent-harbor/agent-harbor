@@ -15,6 +15,17 @@
 //! envelope seals a complete stream in one call, so a writer that appends
 //! blocks while a session runs cannot use it as it stands.
 //!
+//! Two more limits stand in the way of reading through it as it is:
+//! - [`open_recording`] reads the whole file into memory with no bound, and
+//!   [`unseal_recording`] then copies a plain file again (or holds the
+//!   ciphertext and the plaintext together), before any length limit of the
+//!   `AHRC` reader applies. A sealed reader must read and authenticate block
+//!   by block instead.
+//! - [`unseal_recording`] passes any plain `AHRC` file through. That keeps old
+//!   recordings readable, and it is also the downgrade path: once recordings
+//!   are sealed, a reader that expects a sealed recording must refuse a plain
+//!   one, or a planted `AHRC` file reads as genuine.
+//!
 //! An `.ahr` recording is a stream of Brotli-compressed blocks, each prefixed
 //! with the `AHRC` magic (`crate::format::AHR_MAGIC`). SDS4 seals a recording
 //! **to the history database's X25519 recipient public key** rather than to a
