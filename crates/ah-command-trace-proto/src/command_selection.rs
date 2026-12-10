@@ -371,64 +371,98 @@ pub fn is_agent_harbor_hook_command(command: &[u8]) -> bool {
 }
 
 /// Whether the command string `command` runs the session's notification
-/// channel, `<ah> agent notifications` or its alias `<ah> agent monitor`, as a
-/// command of its own: the program word starts a command (the string's first,
-/// or after `&&`, `||`, `;`, `|` or `{`, past environment assignments and
-/// `exec`, `command` or `nohup`), and the channel's words follow it. The
-/// argument of an `eval` is read the same way, since Claude Code's tools wrap
-/// every command in one (`… && eval '<command>' < /dev/null && pwd -P …`). A
-/// string that only mentions the channel (`grep 'ah agent monitor' log`) does
-/// not run it.
+/// channel, `<ah> agent notifications` or its alias `<ah> agent monitor`, and
+/// nothing else but the harmless setup an agent's tool wraps a command in
+/// ([`SETUP_COMMANDS`]: sourcing a shell snapshot, `setopt`, `unalias`, `cd`,
+/// `pwd -P` …). Commands are separated by `&&`, `||`, `;`, `|`, `&`, braces,
+/// parentheses and newlines; a command's word may follow environment
+/// assignments, redirections and `exec`, `command` or `nohup`. The argument of
+/// an `eval` is read the same way, since Claude Code's tools wrap every
+/// command in one (`… && eval '<command>' < /dev/null && pwd -P …`).
+///
+/// A shell that also runs anything else (`ah agent notifications & cargo
+/// test`), or that only mentions the channel (`grep 'ah agent monitor'
+/// log`), is not the channel's: what else it runs may be a command the agent
+/// waits on.
 pub fn runs_agent_harbor_notifications(command: &[u8]) -> bool {
-    runs_notifications_in(&String::from_utf8_lossy(command), 0)
+    shell_runs_only_notifications(&String::from_utf8_lossy(command), 0) == Some(true)
 }
 
-/// [`runs_agent_harbor_notifications`] on `text`, at `eval` nesting `depth`.
-fn runs_notifications_in(text: &str, depth: u8) -> bool {
+/// The commands a tool's wrapper runs around the command it was given, and
+/// that never wait on anything: none of them makes a shell a command.
+const SETUP_COMMANDS: &[&str] = &[
+    "source", ".", "setopt", "unsetopt", "builtin", "unalias", "unset", "shopt", "true", ":",
+    "pwd", "cd", "export",
+];
+
+/// For the command string `text` at `eval` nesting `depth`: `None` when it
+/// runs a command other than the channel and setup, else whether it runs the
+/// channel.
+fn shell_runs_only_notifications(text: &str, depth: u8) -> Option<bool> {
     const MAX_EVAL_DEPTH: u8 = 2;
-    let words = shell_words::split(text)
+    // Newlines separate commands; `shell_words` would take them for spaces.
+    let text = text.replace('\n', " ; ");
+    let words = shell_words::split(&text)
         .unwrap_or_else(|_| text.split_whitespace().map(str::to_owned).collect());
     let separator = |word: &str| {
         matches!(
             word,
-            "&&" | "||" | ";" | "|" | "{" | "(" | "!" | "then" | "do" | "else"
+            "&&" | "||" | ";" | "|" | "&" | "{" | "}" | "(" | ")" | "!"
         )
     };
+    let mut runs_channel = false;
     let mut at_command_start = true;
     for (index, word) in words.iter().enumerate() {
-        if separator(word) || word.ends_with(';') {
+        if separator(word) {
             at_command_start = true;
             continue;
         }
+        let ends_command = (word.ends_with(';') || word.ends_with('&')) && word.len() > 1;
         if !at_command_start {
+            at_command_start = ends_command;
             continue;
         }
-        if is_assignment(word) || matches!(word.as_str(), "exec" | "command" | "nohup") {
+        let command = word.trim_end_matches([';', '&']);
+        if is_assignment(command)
+            || is_redirection(command)
+            || matches!(command, "exec" | "command" | "nohup")
+        {
+            at_command_start = true;
             continue;
         }
-        at_command_start = false;
-        if word == "eval" {
+        at_command_start = ends_command;
+        if command == "eval" {
             let argument: Vec<&str> = words[index + 1..]
                 .iter()
                 .map(String::as_str)
                 .take_while(|word| !separator(word))
                 .collect();
-            if depth < MAX_EVAL_DEPTH && runs_notifications_in(&argument.join(" "), depth + 1) {
-                return true;
+            if depth >= MAX_EVAL_DEPTH {
+                return None;
             }
+            runs_channel |= shell_runs_only_notifications(&argument.join(" "), depth + 1)?;
             continue;
         }
         let rest = &words[index + 1..];
-        if is_agent_harbor_program(word)
+        if is_agent_harbor_program(command)
             && rest.first().is_some_and(|next| next == "agent")
             && rest
                 .get(1)
                 .is_some_and(|next| matches!(next.as_str(), "notifications" | "monitor"))
         {
-            return true;
+            runs_channel = true;
+            continue;
+        }
+        if !SETUP_COMMANDS.contains(&command) {
+            return None;
         }
     }
-    false
+    Some(runs_channel)
+}
+
+/// Whether `word` is a redirection (`<`, `>|`, `2>/dev/null`, `2>&1`).
+fn is_redirection(word: &str) -> bool {
+    word.trim_start_matches(|c: char| c.is_ascii_digit()).starts_with(['<', '>'])
 }
 
 /// Whether `word` is a shell variable assignment (`NAME=value`).
@@ -533,6 +567,12 @@ mod tests {
                 "-c",
                 "exec /usr/local/bin/ah agent notifications --since 12",
             ],
+            // Commands on separate lines.
+            &[
+                "/bin/bash",
+                "-lc",
+                "cd /w\nah agent notifications --since 3",
+            ],
         ] {
             assert!(internal(argv).is_some(), "{argv:?}");
         }
@@ -552,6 +592,17 @@ mod tests {
             ],
             &["/bin/bash", "-c", "ah agent pty-snapshot cmd-1"],
             &["/bin/bash", "-c", "cargo build"],
+            // The channel beside other work: the work may be a command.
+            &["/bin/bash", "-c", "ah agent notifications & cargo test"],
+            &[
+                "/bin/bash",
+                "-c",
+                "nohup ah agent notifications >log 2>&1 & cargo test",
+            ],
+            &["/bin/bash", "-c", "ah agent monitor | tee monitor.log"],
+            &["/bin/zsh", "-c", "cd /w\ncargo test\nah agent monitor"],
+            // A separator inside quotes is an argument, not a separator.
+            &["/bin/bash", "-c", "echo 'x;' ah agent monitor"],
         ] {
             assert_eq!(internal(argv), None, "{argv:?}");
         }
