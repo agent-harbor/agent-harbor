@@ -204,6 +204,58 @@ fn keyed_delivery_does_not_create_through_a_directory_swapped_for_a_link() {
     );
 }
 
+/// Whether this process holds the file that stood at `path` open, now that
+/// it is gone from there.
+#[cfg(target_os = "linux")]
+fn held_open_once_removed(path: &Path) -> bool {
+    let removed = format!("{} (deleted)", path.display());
+    std::fs::read_dir("/proc/self/fd")
+        .expect("list this process's descriptors")
+        .filter_map(Result::ok)
+        .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+        .any(|target| target.as_os_str() == removed.as_str())
+}
+
+/// The check before the replacement compares the file at the name with the
+/// one read, by device and inode. Once the file read is gone, its inode
+/// number can pass to the next file created there, a link swapped in
+/// included, and the check would take the link for the file read: whether
+/// it does is up to the file system's allocator. The walk keeps the file it
+/// read open until it is done, so the inode stays taken; this checks that
+/// it does, whatever the allocator does.
+#[cfg(target_os = "linux")]
+#[test]
+fn keyed_delivery_keeps_the_file_it_read_open_until_the_replacement() {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    let keyed = settings_file(root.path());
+    let outside = root.path().join("outside");
+    let canary = canary_at(&outside.join("settings.json"));
+    let before = snapshot(&outside);
+    let held = std::rc::Rc::new(std::cell::Cell::new(None));
+    let seen = std::rc::Rc::clone(&held);
+    let path = keyed.path.clone();
+    let swap = swap_file_for_link(path.clone(), canary);
+    let race = Race::at(RacePoint::Replace, keyed.path.clone(), move || {
+        swap();
+        seen.set(Some(held_open_once_removed(&path)));
+    });
+    let outcome = keyed.deliver(&mut Vec::new());
+    assert_refused_and_kept(
+        "keyed_delivery_keeps_the_file_it_read_open_until_the_replacement",
+        Some(&race),
+        &outside,
+        &before,
+        &outcome,
+    );
+    assert_eq!(
+        held.get(),
+        Some(true),
+        "the file delivery read was closed before the replacement, so its inode number could \
+         pass to the link swapped in, and the check before the replacement could not tell them \
+         apart"
+    );
+}
+
 #[test]
 fn keyed_delivery_merges_creates_and_restores() {
     let root = tempfile::tempdir().expect("a temporary directory");
