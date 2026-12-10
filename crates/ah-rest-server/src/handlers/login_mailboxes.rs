@@ -444,6 +444,7 @@ fn resolve_open_profile(
             name: CUSTOM_FORWARDING_CONFIRMATION_PROFILE.to_string(),
             sender_domains: vec![domain],
             subject_contains: None,
+            link_shape: None,
             built_in: false,
         });
     }
