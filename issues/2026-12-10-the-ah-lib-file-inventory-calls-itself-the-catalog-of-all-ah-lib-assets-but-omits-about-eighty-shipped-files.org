@@ -1,0 +1,76 @@
+#+TITLE: The ah-lib file inventory calls itself the catalog of all ah-lib assets but omits about eighty shipped files
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test; needs an owner decision
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 8928ea2630 (spec-vs-implementation audit, file listing; not run)
+  :area: =specs/ah-lib/ah-lib-file-inventory.md= against the =ah-lib/= tree
+  :spec: specs/ah-lib/ah-lib-file-inventory.md § 1 Executive Summary & Catalog Architecture
+  :kind: differs
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-harness
+  :END:
+
+* Observed
+
+  Of the 355 files under =ah-lib/= at the tip, 82 have a file name that
+  neither =ah-lib-file-inventory.md= nor =ah-lib-overview.md= mentions
+  (a name check; the per-section lists below were read file by file).
+  Several are load-bearing at run time:
+  - =agent-config/model-tiers.toml=, =agent-config/one-shot.toml=: the
+    whole directory is absent; =one-shot.toml= is read by
+    =crates/ah-llm-oneshot/src/table.rs:13= (=ONE_SHOT_TABLE_ASSET=).
+  - =specs/milestones-file.schema.toml=, =specs/manager-journal.schema.toml=:
+    loaded by =ah lint= (=crates/ah-cli/src/lint.rs=, =lint/rules.rs=),
+    under a § 8 heading that says "Specifications, Schemas & ...".
+  - =agents/manager/Draft-Answer.md= (one of the seven
+    =ManagerSituation::ALL= prompts, =crates/ah-manager-agent/src/decision/situation.rs:35-38=),
+    =Conversation-Kickoff.md=, =Summarize-Conversation.md= (read by the REST
+    server's manager conversation handlers), =Distill-Operator-Message.md=,
+    =Executive-Trajectory-Review.md=.
+  - =roles/default-autonomy.md=, =roles/README.md=, and the seven
+    =roles/fragments/*.md= included into every role prompt.
+  - =skills/Session-Search.md=; seven guides (=AWS-Account-Adoption.md=,
+    =Acquiring-Compute.md=, =Away-Hours-Work.md=, =Configuring-Issue-Filing.md=,
+    =Fleet-Economics-For-Managers.md=, =Issue-Hunting-Triggers.md=,
+    =Spec-Review-Loop.md=); =specs/Issue-Files.md=; templates
+    =Away-Hours-Policy.md=, =Compute-Acquisition.md=.
+  - =workflows/= (=README.md=, =design-first/*=, =speculation/*=,
+    =review.ts=, =design-first.ts=, =speculate.ts=), =loops/= (=rigid/design-first.ts=,
+    =rigid/speculate.ts=, =review-fan-out.ts=, =review-gates.ts=,
+    =review-prompts.ts=, =speculative-research.ts=,
+    =subcommands/spec-bootstrap-index.ts=).
+  - 24 of the 29 bundles under =extensions/= (§ 11 lists five), and 12
+    files under =tests/= (§ 12).
+
+  Most were added after the inventory (for example =review-fan-out.ts= in
+  26654a5f30, =skills/Session-Search.md= in 131085965d). No check ties the
+  catalog to the tree; milestones/2026-10-22-Workspace-Templates-and-Org-Chart.milestones.org:281-284
+  even notes that no such inventory or check exists.
+
+* Expected
+
+  specs/ah-lib/ah-lib-file-inventory.md:16@8928ea2630, § 1 Executive Summary & Catalog Architecture:
+  "This document serves as the normative, file-by-file specification
+  catalog for all assets in =ah-lib/=."
+
+  Owner decision: either the catalog covers every shipped asset (and a
+  check keeps it so), or the sentence is narrowed to the assets it
+  describes.
+
+* Evidence
+
+  At agents 8928ea2630: =find ah-lib -type f -not -path '*/node_modules/*'=
+  (355 files); for each, =grep -F <basename>= over both ah-lib specs
+  (82 misses). The list, with the consumers named above, was confirmed by
+  reading each directory.
+
+* Confirmation
+
+  A vitest case =ah-lib/tests/inventory-coverage.test.ts= (any platform)
+  that walks the ah-lib tree (minus =node_modules=) and asserts each
+  relative path, or its directory bundle, appears in
+  =specs/ah-lib/ah-lib-file-inventory.md=. Today it fails and lists the
+  paths above. Negative control: a temporary file added in the test's
+  scratch copy of the tree is reported.

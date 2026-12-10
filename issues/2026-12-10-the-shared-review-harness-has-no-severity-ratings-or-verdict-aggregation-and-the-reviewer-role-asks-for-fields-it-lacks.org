@@ -1,0 +1,60 @@
+#+TITLE: The shared review harness has no severity ratings or verdict aggregation, and the reviewer role asks for fields it lacks
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 8928ea2630 (spec-vs-implementation audit, code reading; not run)
+  :area: =ah-lib/review-agents/Shared-Review-Harness.md=, =ah-lib/roles/reviewer/{lite,full}-prompt.md=, =ah-lib/loops/milestone-execution.ts= (=ReviewReport=, =summarizeReviewRound=), =ah-lib/loops/utils.ts= (=stripLeadingFrontMatter=)
+  :spec: specs/ah-lib/ah-lib-file-inventory.md § 7 Multi-Lens Adversarial Review Harness, Shared Framework
+  :kind: differs
+  :severity: low
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-harness
+  :END:
+
+* Observed
+
+  - The harness's output schema (=Shared-Review-Harness.md:74-102=) has
+    =summary=, =fixes_applied=, =blocking_issues=, =warnings= and a
+    per-reviewer =verdict= (="pass"=). There is no severity field and no
+    =nit= level: severity is only which array an item sits in, and there is
+    nothing below a warning.
+  - The harness aggregates nothing; the loop does, by counting array
+    lengths (=ReviewReport= and =summarizeReviewRound=, =ah-lib/loops/milestone-execution.ts:203-215, 250-260=).
+  - The harness file's front matter is stripped before rendering
+    (=ah-lib/loops/utils.ts:539=, =stripLeadingFrontMatter=), not enforced.
+  - The reviewer role, told to follow that schema, asks for something else:
+    =roles/reviewer/lite-prompt.md:12-17= classifies into =BLOCKING=,
+    =WARNING= and =NOTE= and outputs "=path=, =line=, =finding=,
+    =severity=, and =suggested_fix=" "according to the
+    =Shared-Review-Harness.md= schema"; =full-prompt.md:27= says the same.
+    A reviewer that follows its role emits =finding=/=severity= objects and
+    =NOTE= items the loop's parser (=blocking_issues=/=warnings= only)
+    does not count.
+
+* Expected
+
+  specs/ah-lib/ah-lib-file-inventory.md:139@8928ea2630, § 7 Shared Framework:
+  "=review-agents/Shared-Review-Harness.md=: Universal execution harness.
+  Enforces front-matter configuration, diff ingestion, structured findings
+  JSON output schema, severity ratings (=blocker=, =warning=, =nit=), and
+  verdict aggregation."
+
+* Evidence
+
+  At agents 8928ea2630:
+  - =ah-lib/review-agents/Shared-Review-Harness.md=: lines 72-102.
+  - =ah-lib/roles/reviewer/lite-prompt.md=: lines 10-17;
+    =ah-lib/roles/reviewer/full-prompt.md=: line 27.
+  - =ah-lib/loops/milestone-execution.ts=: lines 203-215 (=ReviewReport=), 250-260 (=summarizeReviewRound=).
+
+* Confirmation
+
+  A vitest case in =ah-lib/tests/= (any platform) that parses the JSON
+  block of =Shared-Review-Harness.md= and the field names the reviewer role
+  prompts require (=finding=, =severity=, =suggested_fix=, =NOTE=), and
+  asserts each role-required field exists in the harness schema, and that
+  the schema carries the three severities the inventory names. Today both
+  assertions fail. A second case feeds the loop's review parser a report
+  written to the role's shape and expects its findings counted; today they
+  count as zero.

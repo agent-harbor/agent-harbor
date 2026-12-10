@@ -1,0 +1,52 @@
+#+TITLE: The agentic-development skill pages link outside =ah-lib/= although the inventory says their links stay inside
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test; needs an owner decision
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 8928ea2630 (spec-vs-implementation audit, code reading; not run)
+  :area: =ah-lib/skills/agentic-development/*.md=, =specs/ah-lib/ah-lib-file-inventory.md= § 5
+  :spec: specs/ah-lib/ah-lib-file-inventory.md § 5, Topic pages of =Agentic-Development-With-Agent-Harbor.md=
+  :kind: differs
+  :severity: low
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-harness
+  :END:
+
+* Observed
+
+  Seven relative links in the topic pages leave =ah-lib/= for the
+  repository's =specs/= tree (=../../../specs/...=):
+  - =ah-lib/skills/agentic-development/Forking-And-Fan-Out.md:91= (=Agent-Session-Supervision.md § 2.1=)
+  - =Notifications.md:191= (the same target)
+  - =Phase-Workflows.md:98= (=specs/CLI/ai-workflow.md=)
+  - =Remote-Executors.md:121= (=Executor-Enrollment.md §3.1.1=), =:123=
+    (=Durable-Execution-State-and-HA.md=), =:142= (=Self-Hosted-Fleet.md=)
+  - =Sessions.md:135= (=specs/CLI/session.md#session-id-prefixes=)
+
+  ah-lib is embedded in the binary and can be replaced with =--ah-lib= or
+  overlaid (inventory § 1). Wherever it ships without the repository (an
+  installed binary, a sandbox copy), these links dangle, and an agent that
+  follows one to learn the status taxonomy or the session-id rules finds
+  nothing.
+
+* Expected
+
+  specs/ah-lib/ah-lib-file-inventory.md:98@8928ea2630, § 5 (Topic pages of
+  =Agentic-Development-With-Agent-Harbor.md=): "Links stay inside
+  =ah-lib/=, so the skill works wherever ah-lib ships."
+
+  Owner decision: the pages carry the facts (or link within ah-lib), or the
+  sentence admits repository links.
+
+* Evidence
+
+  At agents 8928ea2630: =grep -n '\.\./\.\./\.\./specs' ah-lib/skills/agentic-development/*.md=
+  prints the seven lines above.
+
+* Confirmation
+
+  A vitest case in =ah-lib/tests/= (any platform) that collects every
+  relative Markdown link in =skills/Agentic-Development-With-Agent-Harbor.md=
+  and =skills/agentic-development/*.md=, resolves it against the page, and
+  asserts the target lies inside =ah-lib/=. Today it fails on the seven
+  links; a link to =../../guides/...= passes.
