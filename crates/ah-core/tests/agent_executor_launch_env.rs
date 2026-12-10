@@ -28,7 +28,10 @@ use std::process::Command;
 use ah_core::WorkingCopyMode;
 use ah_core::agent_executor::{AgentCommandContext, AgentExecutionConfig, AgentExecutor};
 use ah_core::task_manager::{StartingPoint, TaskLaunchParams};
-use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+use ah_domain_types::{
+    AcpLaunchCommand, AgentChoice, AgentOutputConfig, AgentSoftware, AgentSoftwareBuild,
+    AgentUiStyle,
+};
 use ah_process_output::ReliableOutput;
 
 /// A value that `--agent-flags`' whitespace splitting would have broken.
@@ -38,9 +41,11 @@ const SECRET_VALUE: &str = "sk-stub-secret-must-not-enter-argv";
 
 /// The stub `ah`. `$1 $2 == agent record`: skip the recorder's own options up
 /// to `--` and exec the recorded command (which inherits this environment, as
-/// the real recorder's PTY child does). Anything else is a launcher: refuse
-/// `--agent-flags` as clap does for `CommonAgentFlags`, otherwise report the
-/// launcher name, every argv element and the environment to `report`.
+/// the real recorder's PTY child does). `agent start` and `acp client` are the
+/// launch commands of agents without a direct launcher and of the ACP route;
+/// anything else is a direct launcher, which refuses `--agent-flags` as clap
+/// does for `CommonAgentFlags`. Each reports the command it ran as, every argv
+/// element and the environment to `report`.
 fn write_stub_ah(dir: &Path, report: &Path) -> PathBuf {
     let script = format!(
         r#"#!/bin/sh
@@ -56,16 +61,21 @@ if [ "$1" = agent ] && [ "$2" = record ]; then
   echo "recorder=ran" >> "$report"
   exec "$@"
 fi
-launcher="$1"
-shift
-for arg in "$@"; do
-  case "$arg" in
-    --agent-flags|--agent-flags=*)
-      echo "error: unexpected argument '--agent-flags' found" >&2
-      exit 2
-      ;;
-  esac
-done
+if {{ [ "$1" = agent ] && [ "$2" = start ]; }} || {{ [ "$1" = acp ] && [ "$2" = client ]; }}; then
+  launcher="$1 $2"
+  shift 2
+else
+  launcher="$1"
+  shift
+  for arg in "$@"; do
+    case "$arg" in
+      --agent-flags|--agent-flags=*)
+        echo "error: unexpected argument '--agent-flags' found" >&2
+        exit 2
+        ;;
+    esac
+  done
+fi
 echo "launcher=$launcher" >> "$report"
 for arg in "$@"; do
   echo "argv=$arg" >> "$report"
@@ -106,18 +116,60 @@ impl Drop for RestoreEnv {
     }
 }
 
-fn codex_choice() -> AgentChoice {
-    AgentChoice {
-        agent: AgentSoftwareBuild {
-            software: AgentSoftware::Codex,
-            version: "latest".to_string(),
-        },
-        model: "gpt-5".to_string(),
-        count: 1,
-        settings: Default::default(),
-        display_name: None,
-        acp_stdio_launch_command: None,
-        tier: None,
+/// The three commands `get_agent_command_with_options` can start an agent
+/// with; each must receive the task's environment the same way.
+#[derive(Clone, Copy)]
+enum Route {
+    /// `ah codex …`: a direct launcher.
+    DirectLauncher,
+    /// `ah agent start --agent cloud-codex …`: an agent with no direct launcher.
+    AgentStart,
+    /// `ah acp client …`: an ACP agent under the Agent Harbor UI.
+    AcpClient,
+}
+
+impl Route {
+    /// What the stub reports as `launcher=` for this route.
+    fn launcher(self) -> &'static str {
+        match self {
+            Route::DirectLauncher => "codex",
+            Route::AgentStart => "agent start",
+            Route::AcpClient => "acp client",
+        }
+    }
+
+    fn choice(self) -> AgentChoice {
+        let software = match self {
+            Route::AgentStart => AgentSoftware::CloudCodex,
+            Route::DirectLauncher | Route::AcpClient => AgentSoftware::Codex,
+        };
+        let acp_stdio_launch_command = matches!(self, Route::AcpClient).then(|| AcpLaunchCommand {
+            binary: PathBuf::from("stub-acp-agent"),
+            args: vec!["acp".to_string()],
+        });
+        AgentChoice {
+            agent: AgentSoftwareBuild {
+                software,
+                version: "latest".to_string(),
+            },
+            model: "gpt-5".to_string(),
+            count: 1,
+            settings: Default::default(),
+            display_name: None,
+            acp_stdio_launch_command,
+            tier: None,
+        }
+    }
+
+    /// The ACP route is taken only under the Agent Harbor UI style.
+    fn output_config(self) -> AgentOutputConfig {
+        AgentOutputConfig {
+            agent_ui_style: match self {
+                Route::AcpClient => AgentUiStyle::Ah,
+                Route::DirectLauncher | Route::AgentStart => AgentUiStyle::default(),
+            },
+            ..AgentOutputConfig::default()
+        }
     }
 }
 
@@ -146,9 +198,10 @@ impl Run {
     }
 }
 
-/// Build the command for a Codex task with [`task_env`], run it against the
-/// stub with the executor's launch environment, and return the stub's report.
-fn run_generated_command(test_name: &str, record: bool) -> Run {
+/// Build the command for a task with [`task_env`] on `route`, run it against
+/// the stub with the executor's launch environment, and return the stub's
+/// report.
+fn run_generated_command(test_name: &str, route: Route, record: bool) -> Run {
     let scratch = tempfile::TempDir::new().expect("tempdir");
     let temp = scratch.path();
     let report = temp.join("stub-report.txt");
@@ -158,7 +211,7 @@ fn run_generated_command(test_name: &str, record: bool) -> Run {
     let ah = write_stub_ah(temp, &report);
     let _ah_bin = RestoreEnv::set("AH_BIN", &ah);
 
-    let model = codex_choice();
+    let model = route.choice();
     let params = TaskLaunchParams::builder()
         .starting_point(StartingPoint::RepositoryBranch {
             repository: temp.to_string_lossy().to_string(),
@@ -171,6 +224,7 @@ fn run_generated_command(test_name: &str, record: bool) -> Run {
         .record(record)
         .record_output(false)
         .headless(true)
+        .output_config(route.output_config())
         .environment_variables(task_env())
         .build()
         .expect("task launch params");
@@ -224,12 +278,12 @@ fn run_generated_command(test_name: &str, record: bool) -> Run {
     }
 }
 
-fn assert_task_env_reached_the_launcher(run: &Run) {
+fn assert_task_env_reached_the_launcher(run: &Run, route: Route) {
     let log = run.log.display();
     assert_eq!(
         run.lines("launcher=").collect::<Vec<_>>(),
-        ["codex"],
-        "the direct launcher must run once; log {log}"
+        [route.launcher()],
+        "the launch command must run once; log {log}"
     );
     for (key, value) in task_env() {
         assert_eq!(
@@ -242,7 +296,7 @@ fn assert_task_env_reached_the_launcher(run: &Run) {
         !run.argv
             .iter()
             .any(|arg| arg == "--agent-flags" || arg.starts_with("--agent-flags=")),
-        "no --agent-flags on a direct launcher's command; log {log}"
+        "no --agent-flags on the launch command; log {log}"
     );
     for (_, value) in task_env() {
         assert!(
@@ -259,25 +313,71 @@ fn assert_task_env_reached_the_launcher(run: &Run) {
 #[test]
 #[serial_test::serial(env)]
 fn agent_executor_unrecorded_launcher_gets_task_env_through_child_environment() {
-    let run = run_generated_command("unrecorded_launcher_task_env", false);
+    let route = Route::DirectLauncher;
+    let run = run_generated_command("unrecorded_launcher_task_env", route, false);
     assert_eq!(
         run.lines("recorder=").count(),
         0,
         "log {}",
         run.log.display()
     );
-    assert_task_env_reached_the_launcher(&run);
+    assert_task_env_reached_the_launcher(&run, route);
 }
 
 #[test]
 #[serial_test::serial(env)]
 fn agent_executor_recorded_launcher_gets_task_env_through_child_environment() {
-    let run = run_generated_command("recorded_launcher_task_env", true);
+    let route = Route::DirectLauncher;
+    let run = run_generated_command("recorded_launcher_task_env", route, true);
     assert_eq!(
         run.lines("recorder=").count(),
         1,
         "a recorded launch runs under the recorder; log {}",
         run.log.display()
     );
-    assert_task_env_reached_the_launcher(&run);
+    assert_task_env_reached_the_launcher(&run, route);
+}
+
+/// An agent with no direct launcher starts as `ah agent start`, which does
+/// define `--agent-flags` but splits it on whitespace and accepts it once:
+/// the environment is its channel too.
+#[test]
+#[serial_test::serial(env)]
+fn agent_executor_agent_start_gets_task_env_through_child_environment() {
+    for record in [false, true] {
+        let route = Route::AgentStart;
+        let run = run_generated_command(
+            &format!("agent_start_task_env_record_{record}"),
+            route,
+            record,
+        );
+        assert_eq!(
+            run.lines("recorder=").count(),
+            usize::from(record),
+            "log {}",
+            run.log.display()
+        );
+        assert_task_env_reached_the_launcher(&run, route);
+    }
+}
+
+/// An ACP agent under the Agent Harbor UI starts as `ah acp client`.
+#[test]
+#[serial_test::serial(env)]
+fn agent_executor_acp_client_gets_task_env_through_child_environment() {
+    for record in [false, true] {
+        let route = Route::AcpClient;
+        let run = run_generated_command(
+            &format!("acp_client_task_env_record_{record}"),
+            route,
+            record,
+        );
+        assert_eq!(
+            run.lines("recorder=").count(),
+            usize::from(record),
+            "log {}",
+            run.log.display()
+        );
+        assert_task_env_reached_the_launcher(&run, route);
+    }
 }
