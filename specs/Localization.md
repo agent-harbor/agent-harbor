@@ -63,7 +63,7 @@ becomes an areq of this spec, and the block records the answer and its date.
 
 ### D-L10N-2: Scope
 
-> **Decision Needed:** D-L10N-2. What gets translated now?
+> **Decision Needed:** D-L10N-2. _Proposed, awaiting the owner (D-L10N-2); recommendation: A._ What gets translated now?
 >
 > - **A (Proposed):** the UI chrome now; docs and marketing copy later; the CLIs,
 >   `--json` output, logs and `repro` stay English.
@@ -79,12 +79,19 @@ becomes an areq of this spec, and the block records the answer and its date.
 > [Docs site and agent-harbor.com](#docs-site-and-agent-harborcom), and milestones
 > L10N.T8, L10N.T9 and L10N.F5, which are `blocked` until this is answered.
 >
-> The options are read as cumulative (C includes B). None of them names
-> agent-harbor.com's marketing copy explicitly; B is read here as the docs site only.
+> _Under the other options:_ B starts L10N.T8 and L10N.F5 (the docs site) now; C also
+> localizes the CLIs' human-readable output and `--help` through `ah-l10n`, drops the CLI
+> line from [Never-localized outputs](#never-localized-outputs), and pins the CLIs'
+> golden tests to `AH_LOCALE=en`.
+>
+> B adds only the docs site, since A defers "docs and marketing copy" and B brings back
+> only the docs; C adds the CLIs on top of B. No option covers agent-harbor.com's
+> marketing copy, so L10N.T9 waits for a later marketing-copy decision under every
+> option listed here.
 
 ### D-L10N-3: Quality bar
 
-> **Decision Needed:** D-L10N-3. Do AI translations ship as they are, marked "beta", or
+> **Decision Needed:** D-L10N-3. _Proposed, awaiting the owner (D-L10N-3); recommendation: A._ Do AI translations ship as they are, marked "beta", or
 > after native review?
 >
 > - **A (Proposed):** ship marked "beta" with a feedback link; native review for `bg`
@@ -98,10 +105,14 @@ becomes an areq of this spec, and the block records the answer and its date.
 > _Assumed by:_ [Translation status and review](#translation-status-and-review),
 > [Catalog checker](#catalog-checker) (the completeness rule),
 > [WebUI](#webui) (the language picker's "beta" label), and the L10N.T25 milestones.
+>
+> _Under the other options:_ B drops the "beta" label and feedback link, keeping the
+> recorded review status; C offers a locale only once its review is `native`, so the
+> L10N.T25 catalogs still land but stay hidden until reviewed.
 
 ### D-L10N-4: Message format
 
-> **Decision Needed:** D-L10N-4. Which message format does code we own use?
+> **Decision Needed:** D-L10N-4. _Proposed, awaiting the owner (D-L10N-4); recommendation: A._ Which message format does code we own use?
 >
 > - **A (Proposed):** Fluent; platform formats where a platform mandates them (Qt `.ts`,
 >   VS Code NLS, Chrome `_locales`, Slint `.po`, Apple `.xcstrings`, Android
@@ -120,10 +131,14 @@ becomes an areq of this spec, and the block records the answer and its date.
 > [Catalog layout](#catalog-layout), [Pseudo-locales](#pseudo-locales),
 > every [runtime](#runtimes-by-surface) except VS Code's, the macOS app's and the
 > Android app's, and [Catalog checker](#catalog-checker).
+>
+> _Under the other option:_ B replaces the Fluent catalogs, runtimes, checker rules and
+> pseudo-locale transforms with ICU MessageFormat equivalents; the platform-format
+> surfaces (VS Code, Slint, Apple, Android) do not change.
 
 ### D-L10N-5: Where the shared rules live
 
-> **Decision Needed:** D-L10N-5. Where do the rules shared by the products live?
+> **Decision Needed:** D-L10N-5. _Proposed, awaiting the owner (D-L10N-5); recommendation: A._ Where do the rules shared by the products live?
 >
 > - **A (Proposed):** a metacraft-dev-guidelines policy (locale list, glossary,
 >   never-localized outputs) that each product spec links.
@@ -135,10 +150,13 @@ becomes an areq of this spec, and the block records the answer and its date.
 > and [Never-localized outputs](#never-localized-outputs). Until the policy exists, those
 > sections hold Agent Harbor's copy; under A they shrink to the Agent Harbor specifics and
 > link the policy. Writing the policy is not part of this spec's plan.
+>
+> _Under the other option:_ B keeps those three sections in this spec permanently, and
+> `l10n/locales.toml` and `l10n/glossary.toml` stay this repository's own.
 
 ### D-L10N-6: Translation management
 
-> **Decision Needed:** D-L10N-6. How are translations managed?
+> **Decision Needed:** D-L10N-6. _Proposed, awaiting the owner (D-L10N-6); recommendation: A._ How are translations managed?
 >
 > - **A (Proposed):** catalogs in the repositories only for now, in a layout a
 >   translation management system (Weblate, Crowdin) can read later.
@@ -152,6 +170,10 @@ becomes an areq of this spec, and the block records the answer and its date.
 > in a path pattern a system's file mask can read) and
 > [Translation status and review](#translation-status-and-review) (review happens in
 > pull requests).
+>
+> _Under the other options:_ B or C adds the chosen system's configuration, which reads
+> the same file masks; review moves into that system, which commits catalogs back to
+> the repository.
 
 ## Design
 
@@ -441,7 +463,7 @@ translated or mirrored.
 
 #### Docs site and agent-harbor.com
 
-Serves: L10N-AREQ1. Assumes: D-L10N-2 B or C for the docs site; later otherwise.
+Serves: L10N-AREQ1. Assumes: D-L10N-2 B or C for the docs site; later otherwise. agent-harbor.com waits for a later marketing-copy decision.
 
 Both sites are static exports (`output: 'export'`), which rules out the request-time
 middleware Next's and Nextra 4's locale routing rely on. Locales are therefore path
@@ -451,7 +473,8 @@ from per-locale content and the static parameters of each locale. Navigation, se
 version links stay within the locale; Pagefind builds one index per page language from
 `<html lang>`. A page not yet translated links to its English original instead of
 falling back silently. Legal and privacy pages are never machine-translated (D-L10N-3
-A). agent-harbor.com follows the same scheme when its copy is in scope.
+A). agent-harbor.com follows the same scheme once a later decision puts its marketing
+copy in scope; D-L10N-2 does not, under any of its options, so L10N.T9 stays blocked.
 
 ### Right-to-left layouts
 
@@ -586,6 +609,9 @@ Each earlier statement about localization now agrees with this spec or links to 
   message.
 - `crates/ah-tui/src/settings.rs`, `KeyboardLocalization`: cited in [TUI](#tui);
   replaced in L10N.F1.
+- [Prompt-Engineering.md § Open Items](Prompt-Engineering.md#open-items): the item
+  "Localization of injections for international teams" is removed, because text sent to
+  agents is never localized ([Never-localized outputs](#never-localized-outputs)).
 
 The WebUI MVVM rule that ViewModels hold states, not display text
 ([WebUI-Testing-Architecture.md](WebUI-Testing-Architecture.md)), already agrees with
