@@ -108,15 +108,18 @@ describe('the invitation page reads the platform', () => {
     expect(unknownStatus, log).toBe('The invitation details are incomplete.');
   });
 
-  it('both reads carry an abort signal, so neither waits forever', async () => {
+  it('both reads give up after 15 s', async () => {
     const asked = answer(200, { ...DETAILS, email: 'bob@example.com' });
+    const timeout = vi.spyOn(AbortSignal, 'timeout');
     await createLiveAuthPageServices().readInvitation('tok-1');
     await createLiveAuthPageServices().signedInEmail();
-    const log = writeTestLog('signals', [
-      asked.signals.map(signal => Object.prototype.toString.call(signal)).join(', '),
+    const log = writeTestLog('timeout', [
+      `timeouts=${JSON.stringify(timeout.mock.calls)}`,
+      `signals=${asked.signals.length}`,
     ]);
-    expect(asked.signals.length, log).toBe(2);
-    for (const signal of asked.signals) expect(signal, log).toBeInstanceOf(AbortSignal);
+    expect(timeout.mock.calls, log).toEqual([[15_000], [15_000]]);
+    // Each read carries the signal its time-out made.
+    expect(asked.signals, log).toEqual(timeout.mock.results.map(result => result.value));
   });
 
   it("the signed-in email is /user/me's, and null when signed out", async () => {

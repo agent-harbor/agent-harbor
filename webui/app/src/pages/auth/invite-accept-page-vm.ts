@@ -89,6 +89,9 @@ export function createInviteAcceptPageVM(
   // answer for a token the page has since left (details, an acceptance, a
   // sign-out) is dropped.
   let generation = 0;
+  // Sign-outs that ended the session: an account read started before one of
+  // them may name the account that signed out, so its answer is not kept.
+  let signOuts = 0;
   createEffect(
     on(token, current => {
       const mine = ++generation;
@@ -100,6 +103,7 @@ export function createInviteAcceptPageVM(
       setSwitching(false);
       setSwitchError('');
       if (!current) return;
+      const signOutsAtRead = signOuts;
       void Promise.all([
         services.readInvitation(current).then(
           (details): Read =>
@@ -109,7 +113,7 @@ export function createInviteAcceptPageVM(
         services.signedInEmail().catch(() => null),
       ]).then(([next, email]) => {
         if (mine !== generation) return;
-        setSignedInEmail(email);
+        if (signOutsAtRead === signOuts) setSignedInEmail(email);
         setRead(next);
       });
     }),
@@ -177,6 +181,7 @@ export function createInviteAcceptPageVM(
       setSwitching(true);
       setSwitchError('');
       const signedOut = await services.signOut();
+      if (signedOut) signOuts += 1;
       if (mine !== generation) {
         // The page moved to another token meanwhile. The session has ended all
         // the same, and that token's read of the account may predate it: read

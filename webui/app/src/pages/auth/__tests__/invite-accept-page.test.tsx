@@ -257,7 +257,8 @@ describe('the invitation page (auth.md § 2.5)', () => {
         name: 'accepted-signed-in',
         options: {
           invitation: { ...ALICE, status: 'accepted' },
-          signedInEmail: 'alice@example.com',
+          // The invited account, whatever the case of its email.
+          signedInEmail: 'Alice@Example.com',
         },
         text: /already been used/i,
         link: ['Go to dashboard', '/'],
@@ -276,7 +277,8 @@ describe('the invitation page (auth.md § 2.5)', () => {
     for (const { name, options, text, link } of cases) {
       const log = testLog(`state-${name}`);
       renderPage(options);
-      await found(log, screen.findByText(text));
+      // The visible message, not the status region that announces it.
+      await found(log, screen.findByText(text, { ignore: '.sr-only, script, style' }));
       log.add(card().textContent ?? '');
       expect(screen.queryByRole('button', { name: 'Accept invitation' }), log.path).toBeNull();
       if (link) {
@@ -284,6 +286,9 @@ describe('the invitation page (auth.md § 2.5)', () => {
           link[1],
         );
         expect(footerLink(), log.path).toBeNull();
+        expect(screen.getByTestId('invite-read-status').textContent, log.path).toBe(
+          'The invitation to Acme Corp has already been used.',
+        );
       }
       cleanup();
     }
@@ -299,9 +304,11 @@ describe('the invitation page (auth.md § 2.5)', () => {
     await createRoot(async dispose => {
       const { vm, visits } = setup({}, token, s => {
         s.readInvitation = t => new Promise(done => reads.set(t, done));
+        // bob for tok-a's and tok-b's reads, both before the sign-out ends;
+        // nobody once it has.
         s.signedInEmail = async () => {
           accountReads += 1;
-          return accountReads === 1 ? 'bob@example.com' : null;
+          return accountReads <= 2 ? 'bob@example.com' : null;
         };
         s.acceptInvitation = () => new Promise(done => (accepted = done));
         s.signOut = () => new Promise(done => (signedOut = done));
@@ -314,6 +321,7 @@ describe('the invitation page (auth.md § 2.5)', () => {
       expect(vm.state(), log.path).toBe('submitting');
       expect(vm.switching(), log.path).toBe(true);
 
+      // tok-b: its account read answers bob at once; its details wait.
       setToken('tok-b');
       await settle();
       log.add(`tok-b: link=${vm.link()} state=${vm.state()} switching=${vm.switching()}`);
@@ -321,27 +329,28 @@ describe('the invitation page (auth.md § 2.5)', () => {
       expect(vm.state(), log.path).toBe('idle');
       expect(vm.switching(), log.path).toBe(false);
 
-      // tok-a's late answers are not tok-b's.
-      reads.get('tok-a')?.('not-found');
-      accepted({ status: 'success', fieldErrors: {}, serverError: '', result: { message: 'ok' } });
-      reads.get('tok-b')?.({ ...ALICE, organization: 'Beta Ltd' });
-      await settle();
-      log.add(
-        `tok-b read: link=${vm.link()} org=${vm.invitation()?.organization ?? ''} state=${vm.state()}`,
-      );
-      expect(vm.link(), log.path).toBe('ready');
-      expect(vm.invitation()?.organization, log.path).toBe('Beta Ltd');
-      expect(vm.state(), log.path).toBe('idle');
-
-      // The sign-out did end the session: the account is read again, nothing navigates.
+      // The sign-out ends the session after tok-b's account read: the account
+      // is read again, and nothing navigates.
       signedOut(true);
       await settle();
-      log.add(
-        `after sign-out: accountReads=${accountReads} signedIn=${String(vm.signedInEmail())}`,
-        `visits=${JSON.stringify(visits)}`,
-      );
+      log.add(`after sign-out: accountReads=${accountReads} visits=${JSON.stringify(visits)}`);
       expect(accountReads, log.path).toBe(3);
+
+      // tok-b's details land first, tok-a's late answers after them.
+      reads.get('tok-b')?.({ ...ALICE, organization: 'Beta Ltd' });
+      await settle();
+      reads.get('tok-a')?.('not-found');
+      accepted({ status: 'success', fieldErrors: {}, serverError: '', result: { message: 'ok' } });
+      await settle();
+      log.add(
+        `end: link=${vm.link()} org=${vm.invitation()?.organization ?? ''} state=${vm.state()}`,
+        `signedIn=${String(vm.signedInEmail())} visits=${JSON.stringify(visits)}`,
+      );
+      // Not tok-a's not-found, and not bob, who signed out before tok-b's read answered.
+      expect(vm.link(), log.path).toBe('ready');
+      expect(vm.invitation()?.organization, log.path).toBe('Beta Ltd');
       expect(vm.signedInEmail(), log.path).toBeNull();
+      expect(vm.state(), log.path).toBe('idle');
       expect(vm.switching(), log.path).toBe(false);
       expect(visits, log.path).toEqual([]);
       dispose();

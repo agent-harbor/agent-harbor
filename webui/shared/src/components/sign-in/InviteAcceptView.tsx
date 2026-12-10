@@ -8,7 +8,7 @@
  * skeleton of those lines while they load (AUTH-41). A link without a token,
  * or one the server does not know, says so and offers no Accept (AUTH-43); so
  * does an expired invitation (AUTH-44) and one already used, which offers
- * "Sign in" instead (AUTH-47). An invitation for another email than the
+ * the plain "Sign in", or the dashboard to the invited account (AUTH-47). An invitation for another email than the
  * signed-in account's names both and offers to sign in as the invited one
  * (AUTH-46). A refused acceptance shows the server's reason and no Accept or
  * retry, only the way back (AUTH-44). A pure View: the route owns the
@@ -144,6 +144,9 @@ export function InviteAcceptView(props: InviteAcceptViewProps): JSX.Element {
     if (props.details && (link() === 'ready' || link() === 'another-account')) {
       return `Invitation to ${props.details.organization} loaded.`;
     }
+    if (props.details && link() === 'accepted') {
+      return `The invitation to ${props.details.organization} has already been used.`;
+    }
     return '';
   };
   // AUTH-3: the heading names the organization once the details say which.
@@ -207,8 +210,8 @@ export function InviteAcceptView(props: InviteAcceptViewProps): JSX.Element {
             }
           >
             {/* One status region for the whole read: it says the read is under way,
-                then which invitation it found. A link that cannot be accepted
-                says so in its own alert. */}
+                then which invitation it found, or that it has been used. An
+                expired or unknown link says so in its own alert. */}
             <p class="sr-only" role="status" data-testid="invite-read-status">
               {readStatus()}
             </p>
