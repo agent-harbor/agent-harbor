@@ -85,9 +85,11 @@ export const CODING_RATINGS: ModelRating[] = [
     provider: 'Alibaba',
     elo: 1498,
     battles: 143,
-    wins: 72,
-    losses: 62,
-    ties: 9,
+    // Few battles against weaker models: the best win rate at rank 7, so a
+    // sort by win rate reorders the table (`pages-leaderboard--sorted-by-win-rate`).
+    wins: 104,
+    losses: 31,
+    ties: 8,
     trend: 15,
   },
   {
@@ -241,12 +243,71 @@ export const DEEP_THINKING_RATINGS: ModelRating[] = [
   },
 ];
 
+export const RESEARCH_RATINGS: ModelRating[] = [
+  {
+    modelId: 'gemini-deep-research',
+    modelName: 'Gemini Deep Research',
+    provider: 'Google',
+    elo: 1638,
+    battles: 174,
+    wins: 109,
+    losses: 52,
+    ties: 13,
+    trend: 11,
+  },
+  {
+    modelId: 'claude-opus-4.6',
+    modelName: 'Claude Opus 4.6',
+    provider: 'Anthropic',
+    elo: 1626,
+    battles: 188,
+    wins: 113,
+    losses: 61,
+    ties: 14,
+    trend: 16,
+  },
+  {
+    modelId: 'chatgpt-deep-research',
+    modelName: 'ChatGPT Deep Research',
+    provider: 'OpenAI',
+    elo: 1609,
+    battles: 166,
+    wins: 96,
+    losses: 58,
+    ties: 12,
+    trend: -4,
+  },
+  {
+    modelId: 'grok-3',
+    modelName: 'Grok 3',
+    provider: 'xAI',
+    elo: 1552,
+    battles: 119,
+    wins: 61,
+    losses: 51,
+    ties: 7,
+    trend: 3,
+  },
+  {
+    modelId: 'deepseek-v3',
+    modelName: 'DeepSeek V3',
+    provider: 'DeepSeek',
+    elo: 1503,
+    battles: 97,
+    wins: 46,
+    losses: 45,
+    ties: 6,
+    trend: 0,
+  },
+];
+
 const LAST_UPDATED = '2026-04-16 10:30 UTC';
 
 /** Each category's leaderboard. */
 export const STAND_IN_LEADERBOARDS: Partial<Record<ArenaCategory, LeaderboardData>> = {
   coding: { ratings: CODING_RATINGS, totalBattles: 2203, lastUpdated: LAST_UPDATED },
   chat: { ratings: CHAT_RATINGS, totalBattles: 1708, lastUpdated: LAST_UPDATED },
+  research: { ratings: RESEARCH_RATINGS, totalBattles: 744, lastUpdated: LAST_UPDATED },
   'deep-thinking': {
     ratings: DEEP_THINKING_RATINGS,
     totalBattles: 558,
@@ -254,17 +315,32 @@ export const STAND_IN_LEADERBOARDS: Partial<Record<ArenaCategory, LeaderboardDat
   },
 };
 
-/** The leaderboard's stand-in: each category's ratings, or none at all (`empty`). */
+/** What the leaderboard's stand-in answers: each category's ratings, none, no answer, or a failure. */
+export interface StandInLeaderboardOptions {
+  /** Every read returns no ratings (the empty state). */
+  empty?: boolean;
+  /** No read ever settles (the loading state). */
+  pending?: boolean;
+  /** Every read fails with this message (the error state). */
+  fail?: string;
+}
+
+/** The leaderboard's stand-in: each category's ratings, none at all, no answer, or a failure. */
 export function createStandInLeaderboardServices(
-  options: { empty?: boolean } = {},
+  options: StandInLeaderboardOptions = {},
 ): LeaderboardServices {
   return {
-    readLeaderboard: async ({ category }) =>
-      (options.empty ? undefined : STAND_IN_LEADERBOARDS[category]) ?? {
-        ratings: [],
-        totalBattles: 0,
-        lastUpdated: '',
-      },
+    readLeaderboard: ({ category }) => {
+      if (options.pending) return new Promise(() => {});
+      if (options.fail !== undefined) return Promise.reject(new Error(options.fail));
+      return Promise.resolve(
+        (options.empty ? undefined : STAND_IN_LEADERBOARDS[category]) ?? {
+          ratings: [],
+          totalBattles: 0,
+          lastUpdated: '',
+        },
+      );
+    },
   };
 }
 

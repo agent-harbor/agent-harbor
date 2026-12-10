@@ -40,6 +40,31 @@ export const CODING_LANGUAGES = [
 ] as const;
 
 /**
+ * Task types for the coding leaderboard filter (ArenaMode.md § Coding
+ * Sub-Categories): `all`, then the kinds of coding task a battle is filed under.
+ */
+export const CODING_TASK_TYPES = ['all', 'bug-fix', 'feature', 'refactor', 'test-writing'] as const;
+
+/** A coding leaderboard task type, `all` for every one. */
+export type CodingTaskType = (typeof CODING_TASK_TYPES)[number];
+
+/** A task type's label in the filter. */
+export function getTaskTypeLabel(taskType: CodingTaskType): string {
+  switch (taskType) {
+    case 'all':
+      return 'All task types';
+    case 'bug-fix':
+      return 'Bug fix';
+    case 'feature':
+      return 'Feature';
+    case 'refactor':
+      return 'Refactor';
+    case 'test-writing':
+      return 'Test writing';
+  }
+}
+
+/**
  * All leaderboard categories in display order.
  */
 export const LEADERBOARD_CATEGORIES: ArenaCategory[] = [

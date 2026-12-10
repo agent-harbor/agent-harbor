@@ -2,25 +2,76 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The leaderboard page's ViewModel (WTA-AREQ3): the chosen category, language
- * and time range, and the ratings its services read for them. Choosing a
- * category resets the language, as a language belongs to the coding
- * category's ratings.
+ * The leaderboard page's ViewModel (WTA-AREQ3): the chosen category,
+ * language, task type and time range, the ratings its services read for
+ * them, and the table's sort. Choosing a category resets the language and the
+ * task type, as both belong to the coding category's ratings.
+ *
+ * A read is in one of four states (arena-leaderboard.md ARENA-28, ARENA-29):
+ * `loading` while the first read of a filter runs, `error` when a read fails
+ * (with Retry; the rows an earlier read of the same filter returned stay,
+ * marked stale), `empty` only when a read succeeded with no ratings, and
+ * `ready` with the rows.
  */
 
 import type { ArenaCategory } from '@agent-harbor/rest-client';
-import { createResource, createSignal } from 'solid-js';
+import type { CodingTaskType } from '@agent-harbor/webui-shared/viewmodel/leaderboard-vm';
+import { batch, createComputed, createMemo, createSignal, onCleanup, untrack } from 'solid-js';
 
-import type { LeaderboardPageViewProps, LeaderboardTimeRange } from './LeaderboardPageView';
-import type { LeaderboardData, LeaderboardServices } from './services';
+import type {
+  LeaderboardPageViewProps,
+  LeaderboardStatus,
+  LeaderboardTimeRange,
+} from './LeaderboardPageView';
+import {
+  DEFAULT_LEADERBOARD_SORT,
+  nextSort,
+  rankRatings,
+  sortRows,
+  type LeaderboardSort,
+} from './leaderboard-rows';
+import type { LeaderboardData, LeaderboardFilters, LeaderboardServices } from './services';
 
 export interface LeaderboardPageOptions {
   category?: ArenaCategory;
   language?: string;
+  taskType?: CodingTaskType;
   timeRange?: LeaderboardTimeRange;
+  sort?: LeaderboardSort;
 }
 
-const EMPTY: LeaderboardData = { ratings: [], totalBattles: 0, lastUpdated: '' };
+/** What the page shows for the current filters. */
+interface ReadView {
+  status: LeaderboardStatus;
+  /** The data shown: this read's, or an earlier read's of the same filters. */
+  data: LeaderboardData | undefined;
+  /** True when `data` is an earlier read's and the latest read failed. */
+  stale: boolean;
+  error: string | undefined;
+}
+
+const LOADING: ReadView = { status: 'loading', data: undefined, stale: false, error: undefined };
+
+/** One filter set's cache key. */
+function filtersKey(filters: LeaderboardFilters): string {
+  return JSON.stringify([filters.category, filters.language, filters.taskType, filters.timeRange]);
+}
+
+function errorMessage(error: unknown): string {
+  if (error instanceof Error && error.message) return error.message;
+  const text = String(error);
+  return text && text !== '[object Object]' ? text : 'unknown error';
+}
+
+/** The state of a read that succeeded. */
+function settled(data: LeaderboardData): ReadView {
+  return {
+    status: data.ratings.length > 0 ? 'ready' : 'empty',
+    data,
+    stale: false,
+    error: undefined,
+  };
+}
 
 export type LeaderboardPageVM = LeaderboardPageViewProps;
 
@@ -30,12 +81,59 @@ export function createLeaderboardPageVM(
 ): LeaderboardPageVM {
   const [category, setCategory] = createSignal<ArenaCategory>(options.category ?? 'coding');
   const [language, setLanguage] = createSignal(options.language ?? 'all');
+  const [taskType, setTaskType] = createSignal<CodingTaskType>(options.taskType ?? 'all');
   const [timeRange, setTimeRange] = createSignal<LeaderboardTimeRange>(options.timeRange ?? 'all');
-  const [data] = createResource(
-    () => ({ category: category(), language: language(), timeRange: timeRange() }),
-    filters => services.readLeaderboard(filters),
-  );
-  const current = () => (data.state === 'ready' ? data() : (data.latest ?? EMPTY));
+  const [sort, setSort] = createSignal<LeaderboardSort>(options.sort ?? DEFAULT_LEADERBOARD_SORT);
+  const [view, setView] = createSignal<ReadView>(LOADING);
+
+  // Each filter set's last successful read: a later read of the same filters
+  // shows it while it runs, and keeps it (stale) when it fails. Another
+  // filter's rows are never shown in this one's place.
+  const lastGood = new Map<string, LeaderboardData>();
+  // Only the latest read may settle the view: an answer to filters the user
+  // has since left, or that arrives after the page is gone, is dropped.
+  let latest = 0;
+  onCleanup(() => {
+    latest = -1;
+  });
+
+  function read(filters: LeaderboardFilters): void {
+    const seq = ++latest;
+    const key = filtersKey(filters);
+    const earlier = lastGood.get(key);
+    setView(earlier ? settled(earlier) : LOADING);
+    // A service that throws instead of rejecting is a failed read too.
+    new Promise<LeaderboardData>(resolve => resolve(services.readLeaderboard(filters))).then(
+      data => {
+        if (seq !== latest) return;
+        lastGood.set(key, data);
+        setView(settled(data));
+      },
+      (error: unknown) => {
+        if (seq !== latest) return;
+        setView({
+          status: 'error',
+          data: earlier,
+          stale: earlier !== undefined && earlier.ratings.length > 0,
+          error: errorMessage(error),
+        });
+      },
+    );
+  }
+
+  const filters = (): LeaderboardFilters => ({
+    category: category(),
+    language: language(),
+    taskType: taskType(),
+    timeRange: timeRange(),
+  });
+  // Read whenever a filter changes (and once now).
+  createComputed(() => {
+    const next = filters();
+    untrack(() => read(next));
+  });
+
+  const rows = createMemo(() => sortRows(rankRatings(view().data?.ratings ?? []), sort()));
 
   // The View's props, as getters so the View follows the state.
   return {
@@ -45,23 +143,44 @@ export function createLeaderboardPageVM(
     get language() {
       return language();
     },
+    get taskType() {
+      return taskType();
+    },
     get timeRange() {
       return timeRange();
     },
-    get ratings() {
-      return current().ratings;
+    get status() {
+      return view().status;
+    },
+    get stale() {
+      return view().stale;
+    },
+    get error() {
+      return view().error;
+    },
+    get rows() {
+      return rows();
+    },
+    get sort() {
+      return sort();
     },
     get totalBattles() {
-      return current().totalBattles;
+      return view().data?.totalBattles ?? 0;
     },
     get lastUpdated() {
-      return current().lastUpdated;
+      return view().data?.lastUpdated ?? '';
     },
-    onCategoryChange: next => {
-      setCategory(next);
-      setLanguage('all');
-    },
+    // One read for the new category, not one per reset filter.
+    onCategoryChange: next =>
+      batch(() => {
+        setCategory(next);
+        setLanguage('all');
+        setTaskType('all');
+      }),
     onLanguageChange: setLanguage,
+    onTaskTypeChange: setTaskType,
     onTimeRangeChange: setTimeRange,
+    onSort: column => setSort(current => nextSort(current, column)),
+    onRetry: () => read(untrack(filters)),
   };
 }

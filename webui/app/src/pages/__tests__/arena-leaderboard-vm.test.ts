@@ -74,11 +74,11 @@ describe('createLeaderboardPageVM', () => {
         language: 'rust',
       });
       await settle();
-      expect(vm.ratings).toEqual(CODING_RATINGS);
+      expect(vm.rows.map(row => row.rating)).toEqual(CODING_RATINGS);
       vm.onCategoryChange('chat');
       expect(vm.language).toBe('all');
       await settle();
-      expect(vm.ratings).toEqual(CHAT_RATINGS);
+      expect(vm.rows.map(row => row.rating)).toEqual(CHAT_RATINGS);
       dispose();
     });
   });
@@ -87,7 +87,8 @@ describe('createLeaderboardPageVM', () => {
     await createRoot(async dispose => {
       const vm = createLeaderboardPageVM(createStandInLeaderboardServices({ empty: true }));
       await settle();
-      expect(vm.ratings).toEqual([]);
+      expect(vm.status).toBe('empty');
+      expect(vm.rows).toEqual([]);
       expect(vm.totalBattles).toBe(0);
       dispose();
     });
