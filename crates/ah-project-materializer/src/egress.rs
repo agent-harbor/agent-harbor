@@ -34,7 +34,9 @@
 //!    single link-local or metadata address refuses the whole name, since the
 //!    connection could use any of them;
 //! 3. the guard connects to the addresses it judged and to nothing else (the
-//!    connection is *pinned*), through its [`EgressConnector`].
+//!    connection is *pinned*), through its [`EgressConnector`], trying them
+//!    as the fetch's own client would have (RFC 8305), so an address that
+//!    never answers does not stall the fetch.
 //!
 //! The check is thus made on the final resolved address, at connect time: an
 //! answer that changes between some earlier lookup and the connection (DNS
@@ -54,6 +56,7 @@
 //! namespace.
 
 use ah_outbound_address::{HostResolver, SystemResolver};
+use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
 use std::io;
@@ -258,8 +261,13 @@ const MAX_RECORDED_REFUSALS: usize = 256;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// A host name that has not resolved by then is unreachable.
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
-/// Each vetted address gets this long to accept the connection.
+/// Each vetted address gets this long to accept the connection, and so do
+/// all of a destination's addresses together.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// While a connection attempt is pending, the next address is tried after
+/// this long: RFC 8305's recommended Connection Attempt Delay
+/// (<https://www.rfc-editor.org/rfc/rfc8305#section-5>).
+const ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 /// The most connections one guard holds at once. Each costs the client two
 /// descriptors (the fetch's end and the destination's), so without a bound a
 /// fetch could run the client out of them. A fetch that opens more waits, in
@@ -380,18 +388,53 @@ impl EgressGuard {
         }
     }
 
-    /// Connect to the first of `addresses` that accepts, on `port`.
+    /// Connect to one of `addresses` on `port` the way the fetch's own
+    /// client would have ("Happy Eyeballs", RFC 8305,
+    /// <https://www.rfc-editor.org/rfc/rfc8305>), so that an address that
+    /// never answers (IPv6 black-holed, say) costs [`ATTEMPT_DELAY`] rather
+    /// than [`CONNECT_TIMEOUT`]. The addresses are tried in
+    /// [`interleave_families`] order. While an attempt is pending, the next
+    /// starts after [`ATTEMPT_DELAY`], or at once when one fails. The first
+    /// connection made is used, and the attempts still pending are dropped.
+    /// The whole is bounded by [`CONNECT_TIMEOUT`], as each attempt is.
     async fn connect(&self, addresses: &[VettedAddress], port: u16) -> Result<TcpStream, u8> {
+        let mut queue: VecDeque<SocketAddr> = interleave_families(addresses)
+            .into_iter()
+            .map(|address| SocketAddr::new(address, port))
+            .collect();
+        let mut attempts = tokio::task::JoinSet::new();
+        let start = |attempts: &mut tokio::task::JoinSet<_>, target: SocketAddr| {
+            attempts.spawn(tokio::time::timeout(
+                CONNECT_TIMEOUT,
+                self.connector.connect(target),
+            ));
+        };
+        let deadline = tokio::time::sleep(CONNECT_TIMEOUT);
+        tokio::pin!(deadline);
         let mut reply = REPLY_HOST_UNREACHABLE;
-        for address in addresses {
-            let target = SocketAddr::new(address.get(), port);
-            match tokio::time::timeout(CONNECT_TIMEOUT, self.connector.connect(target)).await {
-                Ok(Ok(stream)) => return Ok(stream),
-                Ok(Err(error)) => reply = reply_for(&error),
-                Err(_) => reply = REPLY_TTL_EXPIRED,
+        loop {
+            if attempts.is_empty() {
+                // Nothing pending: the next address now, if any is left.
+                match queue.pop_front() {
+                    Some(target) => start(&mut attempts, target),
+                    None => return Err(reply),
+                }
+            }
+            tokio::select! {
+                Some(finished) = attempts.join_next() => match finished {
+                    Ok(Ok(Ok(stream))) => return Ok(stream),
+                    Ok(Ok(Err(error))) => reply = reply_for(&error),
+                    Ok(Err(_elapsed)) => reply = REPLY_TTL_EXPIRED,
+                    Err(_join_error) => reply = REPLY_GENERAL_FAILURE,
+                },
+                () = tokio::time::sleep(ATTEMPT_DELAY), if !queue.is_empty() => {
+                    if let Some(target) = queue.pop_front() {
+                        start(&mut attempts, target);
+                    }
+                }
+                () = &mut deadline => return Err(REPLY_TTL_EXPIRED),
             }
         }
-        Err(reply)
     }
 }
 
@@ -425,6 +468,24 @@ impl VettedAddress {
     fn get(self) -> IpAddr {
         self.0
     }
+}
+
+/// `addresses` in the order RFC 8305 tries them
+/// (<https://www.rfc-editor.org/rfc/rfc8305#section-4>): the resolver's first
+/// choice first, then alternating between the address families, each in the
+/// resolver's order.
+fn interleave_families(addresses: &[VettedAddress]) -> Vec<IpAddr> {
+    let first_is_v6 = addresses.first().is_some_and(|address| address.get().is_ipv6());
+    let (mut preferred, mut other): (VecDeque<IpAddr>, VecDeque<IpAddr>) = addresses
+        .iter()
+        .map(|address| address.get())
+        .partition(|address| address.is_ipv6() == first_is_v6);
+    let mut ordered = Vec::with_capacity(addresses.len());
+    while !preferred.is_empty() || !other.is_empty() {
+        ordered.extend(preferred.pop_front());
+        ordered.extend(other.pop_front());
+    }
+    ordered
 }
 
 /// A running guard: a SOCKS5 proxy on the host loopback. Dropping it stops
@@ -1226,6 +1287,80 @@ mod metadata_tests {
             !server.requests().iter().any(|request| request.contains("/latest/meta-data/")),
             "{output}"
         );
+    }
+
+    /// Connects like [`RoutingConnector`], except that a connection to
+    /// `stalled` never completes, as on a black-holed route.
+    struct StallingConnector {
+        stalled: IpAddr,
+        routing: RoutingConnector,
+    }
+
+    impl EgressConnector for StallingConnector {
+        fn connect(&self, address: SocketAddr) -> ConnectFuture {
+            let connecting = self.routing.connect(address);
+            if address.ip() == self.stalled {
+                Box::pin(std::future::pending())
+            } else {
+                connecting
+            }
+        }
+    }
+
+    /// Where a host's first address never answers (IPv6 black-holed, say),
+    /// the guard tries the next after [`ATTEMPT_DELAY`] instead of waiting
+    /// out [`CONNECT_TIMEOUT`], as the fetch's own client would (RFC 8305).
+    #[tokio::test]
+    async fn the_metadata_guard_tries_the_next_address_while_one_stalls() {
+        let server = TestHttpServer::start().await;
+        let stalled: IpAddr = "2001:db8::10".parse().expect("an address");
+        let resolver = Arc::new(TableResolver::new(&[(
+            "dual.test",
+            &[stalled, PUBLIC_ADDRESS],
+        )]));
+        let connector = Arc::new(StallingConnector {
+            stalled,
+            routing: RoutingConnector::to(server.address),
+        });
+        let guard = EgressGuard::new()
+            .with_resolver(resolver)
+            .with_connector(Arc::clone(&connector) as Arc<dyn EgressConnector>);
+        let egress = guard.start().await.expect("start");
+
+        let (reply, _stream) = tokio::time::timeout(
+            Duration::from_secs(5),
+            socks_connect(egress.address(), SocksTarget::Name("dual.test"), 80),
+        )
+        .await
+        .expect("connected without waiting out the address that stalls");
+        assert_eq!(reply, REPLY_SUCCEEDED);
+        assert_eq!(
+            connector.routing.attempts(),
+            vec![
+                SocketAddr::new(stalled, 80),
+                SocketAddr::new(PUBLIC_ADDRESS, 80)
+            ]
+        );
+    }
+
+    /// The order RFC 8305 tries addresses in: the resolver's first choice,
+    /// then the families in turn, each in the resolver's order.
+    #[test]
+    fn the_metadata_guard_alternates_address_families() {
+        let v6 = |last: u16| IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, last));
+        let v4 = |last: u8| IpAddr::V4(Ipv4Addr::new(192, 0, 2, last));
+        let vetted = |addresses: &[IpAddr]| -> Vec<VettedAddress> {
+            addresses.iter().map(|address| VettedAddress(*address)).collect()
+        };
+        assert_eq!(
+            interleave_families(&vetted(&[v6(1), v6(2), v6(3), v4(1), v4(2)])),
+            vec![v6(1), v4(1), v6(2), v4(2), v6(3)]
+        );
+        assert_eq!(
+            interleave_families(&vetted(&[v4(1), v6(1), v4(2)])),
+            vec![v4(1), v6(1), v4(2)]
+        );
+        assert!(interleave_families(&[]).is_empty());
     }
 
     /// A fetch cannot make the guard hold more than [`MAX_CONNECTIONS`]
