@@ -284,7 +284,11 @@ describe('the crumb on a workspace index page', () => {
   };
 
   /** The page for `pageWorkspace` with A selected; `switches` records every selection change. */
-  function renderCrumbPage(pageWorkspace: () => string, api = standInWorkspaceIndexApi()) {
+  function renderCrumbPage(
+    pageWorkspace: () => string,
+    api = standInWorkspaceIndexApi(),
+    bSummary: () => Promise<typeof B_SUMMARY | null> = async () => B_SUMMARY,
+  ) {
     const [current, setCurrent] = createSignal<Workspace>(A);
     const switches: string[] = [];
     const switcher: WorkspaceSwitcherServices = {
@@ -298,7 +302,7 @@ describe('the crumb on a workspace index page', () => {
         workspace.id === A.id
           ? AGENT_HARBOR_INDEX.summary
           : workspace.id === B.id
-            ? B_SUMMARY
+            ? bSummary()
             : null,
     };
     render(() => {
@@ -335,8 +339,9 @@ describe('the crumb on a workspace index page', () => {
   async function expectCrumbNames(ws: Workspace, live: number, outstanding: number) {
     expect(trigger().getAttribute('aria-label')).toBe(`Workspace: ${ws.name}`);
     expect(screen.getByTestId('workspace-switcher-name').textContent).toBe(ws.name);
-    await waitFor(() => expect(crumbCounter('issues').textContent).toContain(String(live)));
-    expect(crumbCounter('areqs').textContent).toContain(String(outstanding));
+    // The digits exactly: B's 3 is a substring of A's 430.
+    await waitFor(() => expect(crumbCounter('issues').textContent?.trim()).toBe(String(live)));
+    expect(crumbCounter('areqs').textContent?.trim()).toBe(String(outstanding));
     expect(crumbCounter('issues').getAttribute('href')).toBe(workspaceIndexHref(ws.id, 'issues'));
     expect(crumbCounter('areqs').getAttribute('href')).toBe(workspaceIndexHref(ws.id, 'areqs'));
   }
@@ -388,6 +393,21 @@ describe('the crumb on a workspace index page', () => {
     await expectCrumbNames(B, 7, 3);
     expect(current().id).toBe(A.id);
     expect(switches).toEqual([]);
+  });
+
+  it("shows no counters, not the selected workspace's, when B's counts cannot be had", async () => {
+    const { current } = renderCrumbPage(
+      () => B.id,
+      standInWorkspaceIndexApi(),
+      () => Promise.reject(new Error('404 Not Found')),
+    );
+    expect(trigger().getAttribute('aria-label')).toBe(`Workspace: ${B.name}`);
+    const counters = screen.getByTestId('workspace-crumb-counters');
+    await waitFor(() => expect(counters.getAttribute('data-state')).toBe('unavailable'));
+    expect(within(counters).queryByTestId('workspace-counter-issues')).toBeNull();
+    expect(within(counters).queryByTestId('workspace-counter-areqs')).toBeNull();
+    expect(counters.textContent?.trim()).toBe('');
+    expect(current().id).toBe(A.id);
   });
 
   it('control: the page of the selected workspace names it', async () => {
