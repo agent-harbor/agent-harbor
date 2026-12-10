@@ -304,20 +304,29 @@
    :END:
 
 *** Deliverables
-    - [ ] Below the width at which the even split would leave the centre under its 360 px minimum beside an open right sidebar of its 220 px minimum, the task page opens with the right sidebar collapsed (its toggle visible); opened, the sidebar takes what the centre leaves above 360 px and overlays the centre when that is under 220 px ([[file:../specs/Design-System/WebUI/task-details.md][task-details.md]] § 3.1, TDP-18). Today =TaskDetailsShell= opens it and only narrows it.
+    - [x] Below the width at which the even split would leave the centre under its 360 px minimum beside an open right sidebar of its 220 px minimum, the task page opens with the right sidebar collapsed (its toggle visible); opened, the sidebar takes what the centre leaves above 360 px and overlays the centre when that is under 220 px ([[file:../specs/Design-System/WebUI/task-details.md][task-details.md]] § 3.1, TDP-18). Today =TaskDetailsShell= opens it and only narrows it.
 
 *** Verification
     - test_name: the_task_page_opens_with_the_right_sidebar_collapsed_at_900
       file: webui/app/src/components/task-details/__tests__/TaskDetailsShell.test.tsx
       description: The shell at 900 px with no saved widths starts with the right sidebar collapsed and the centre at least 360 px; opening it gives a right sidebar of at least 220 px and a centre of at least 360 px. Control: at 1280 px both are open and the centre and right sidebar are equal within 1 px.
-      status: pending
+      status: passing 2026-12-10 at 5fbea7fa0 (33 tests in the file, 37 with =shell-slots-built-once.test.tsx=); failing on 7edf492f8 as plain =it= (no layout hide of the right sidebar at 900 px). Beside it: =at 1280 opens both sidebars, the centre and the right one an even split= (492 px each, passing on both) and =opened where the centre leaves it under 220 px, it overlays the centre= (850 px; failing on 7edf492f8, passing at 5fbea7fa0)
+
+*** Implementation Details
+    - Committed test-first: 5a80bcaa3 adds the tests as =it.fails=; 5fbea7fa0 fixes the shell and drops =it.fails=.
+    - =shell-layout.ts= gains =centreAndRightRoom= (the shell less the left sidebar and both handles), =rightSidebarStartsCollapsed= (its even split leaves the centre under 360 px: below 1016 px beside a 288 px left sidebar) and =rightSidebarOverlaysCentre= (what the centre leaves above 360 px is under 220 px: below 876 px beside it).
+    - The resizable shell, side by side, calls =onSidebarHide('right', 'layout')= when it mounts where the right sidebar starts collapsed, so the user's saved choice stays and the toggle shows it; widened past that point it calls =onSidebarsFit=. Opened, the right sidebar takes what the centre leaves above 360 px (=fitSidebarWidths=, unchanged; ≈ 244 px at 900); where that is under 220 px it is drawn over the centre at 220 px (absolute, =data-over-centre=, no resize handle) and the left sidebar keeps its width.
+    - The rule is in the shared resizable shell, so it holds on every page that uses it (the task page through =AppShell=, the home page, the browse pages), not only the task page.
 
 *** Key Source Files
-    - webui/shared/src/components/task-details/TaskDetailsShell.tsx - the default widths and the excess rule.
-    - webui/shared/src/lib/shell-layout.ts - =SIDEBAR_MIN_WIDTH_PX=, =CENTER_MIN_WIDTH_PX=.
+    - webui/shared/src/components/task-details/TaskDetailsShell.tsx - =ResizableShell=: the collapse on mount, the restore on widening, the right sidebar over the centre.
+    - webui/shared/src/lib/shell-layout.ts - =SIDEBAR_MIN_WIDTH_PX=, =CENTER_MIN_WIDTH_PX=, and the three new width rules.
+    - webui/app/src/components/task-details/__tests__/TaskDetailsShell.test.tsx - the Verification test and its companions.
 
 *** Outstanding Tasks
-    - [ ] Write the test above first; it fails on today's shell, which opens the right sidebar at 900 px.
+    - [x] Write the test above first; it fails on today's shell, which opens the right sidebar at 900 px.
+    - [ ] Question for the owner: task-details.md § 3.1 states the collapsed right sidebar for the task page; the shell applies it on every page that uses the resizable shell (home, browse). Should the home and browse pages keep their right sidebar open at these widths instead?
+    - [ ] Not run in the cloud session: =app-shell-layout.test.tsx=, =app-shell-rings.test.tsx= and =app-frame-status-bar.test.tsx= (they load =ah-recording:= fixtures, which need =ah= on =PATH=), the WebUI e2e suites and the Storybook captures at 900 and 1280 px.
 
 ** WBG-M13: A queued instruction can be sent with the pointer while the agent works
    :PROPERTIES:
