@@ -262,7 +262,7 @@ describe('fst_b_55 expanded rows are windowed with the top-level rows', () => {
       expect(document.activeElement).toBe(header);
     }
 
-    it.fails('expanding_a_group_while_following_the_bottom_keeps_its_header_in_place', async () => {
+    it('expanding_a_group_while_following_the_bottom_keeps_its_header_in_place', async () => {
       const { container } = feed(callsOnly(3000), 1);
       await expandWhileFollowing(
         container,
@@ -271,17 +271,14 @@ describe('fst_b_55 expanded rows are windowed with the top-level rows', () => {
       );
     });
 
-    it.fails(
-      'unfolding_an_executive_turn_while_following_the_bottom_keeps_its_header_in_place',
-      async () => {
-        const { container } = feed(oneLongTurn(3000), 0);
-        await expandWhileFollowing(
-          container,
-          '[data-executive-expand]',
-          '.af-exec-entries [data-feed-row]',
-        );
-      },
-    );
+    it('unfolding_an_executive_turn_while_following_the_bottom_keeps_its_header_in_place', async () => {
+      const { container } = feed(oneLongTurn(3000), 0);
+      await expandWhileFollowing(
+        container,
+        '[data-executive-expand]',
+        '.af-exec-entries [data-feed-row]',
+      );
+    });
   });
 
   it('an unfolded Executive turn of hundreds of entries keeps the DOM bounded', async () => {

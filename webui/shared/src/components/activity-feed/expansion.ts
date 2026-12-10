@@ -87,6 +87,43 @@ export function createExpansion(): Expansion {
   };
 }
 
+/**
+ * The same expansion, calling `beforeOpen` before each change that opens an
+ * item further (a higher step on the ladder, or `expandAll`); a collapse
+ * calls nothing. The task page's feed uses it to leave follow mode before a
+ * row expands, so the row's header keeps its place on screen instead of the
+ * feed scrolling to the new bottom (activity-feed-gui.md FST-B-55, and the
+ * FST-B-24 round-4 note: staying pinned to the bottom moved the text).
+ */
+export function openingExpansion(expansion: Expansion, beforeOpen: () => void): Expansion {
+  const opening = (id: string, next: number) => {
+    if (clampLevel(next) > expansion.level(id)) beforeOpen();
+  };
+  return {
+    ...expansion,
+    setLevel: (id, level) => {
+      opening(id, level);
+      expansion.setLevel(id, level);
+    },
+    step: id => {
+      opening(id, (expansion.level(id) + 1) % 4);
+      expansion.step(id);
+    },
+    toggle: id => {
+      if (expansion.level(id) === 0) beforeOpen();
+      expansion.toggle(id);
+    },
+    toggleFull: id => {
+      if (expansion.level(id) === 0) beforeOpen();
+      expansion.toggleFull(id);
+    },
+    expandAll: (items, full) => {
+      beforeOpen();
+      expansion.expandAll(items, full);
+    },
+  };
+}
+
 /** Alias for components: `const expansion = useExpansion();`. */
 export const useExpansion = createExpansion;
 

@@ -34,7 +34,10 @@ import { isTerminalStatus } from '@agent-harbor/sse-client';
 
 import { ActivityFeedView } from '@agent-harbor/webui-shared/components/activity-feed/ActivityFeedView';
 import { StickyMessage } from '@agent-harbor/webui-shared/components/activity-feed/StickyMessage';
-import { createExpansion } from '@agent-harbor/webui-shared/components/activity-feed/expansion';
+import {
+  createExpansion,
+  openingExpansion,
+} from '@agent-harbor/webui-shared/components/activity-feed/expansion';
 import type { FeedSpacing } from '@agent-harbor/webui-shared/components/activity-feed/types';
 import type { LinkedText } from '@agent-harbor/webui-shared/components/activity-feed/ActivityFeedView';
 import type { LinkSpan } from '@agent-harbor/webui-shared/lib/hit-test';
@@ -631,11 +634,14 @@ export function ActivityFeed(props: ActivityFeedProps) {
     agentModel: props.agentModel,
   }));
   // One expansion per session and style: what the reader opened stays open
-  // as events arrive.
+  // as events arrive. Opening a row leaves follow mode first, so its header
+  // keeps its place on screen rather than the feed scrolling to the new
+  // bottom (FST-B-55; FST-B-24's round-4 note). `stick` is created below;
+  // the callback runs only on a reader's expand, after it exists.
   const expansion = createMemo(() => {
     void props.sessionId;
     void guiStyle();
-    return createExpansion();
+    return openingExpansion(createExpansion(), () => stick.pause());
   });
 
   /** The cards by id, rebuilt when a card changes (not per row). */
