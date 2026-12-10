@@ -4,17 +4,20 @@
   :PROPERTIES:
   :status: provisional (awaiting decision)
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents @ 85225edc19 (spec deep review, spec and code reading; not run)
-  :area: specs/Local-State-Classes.md, specs/Local-State-Recovery.md, specs/Local-State-Messages.md, specs/CLI/db.md; crates/ah-local-db/src/daemon_db_key.rs
-  :spec: specs/Local-State-Classes.md § Classes, § Behaviour by class; specs/Local-State-Recovery.md § Creating a store, § The move-aside procedure, § Import; specs/Local-State-Messages.md § Refusal banner; specs/CLI/db.md § ah db import; specs/Encrypted-Chat-History-Database.md § Encrypting daemon.sqlite (SDS3)
+  :observed_in: agent-harbor @ e7c6710207
+  :area: specs/Local-State-Classes.md, specs/Local-State-Recovery.md, specs/Local-State-Messages.md, specs/CLI/db.md, crates/ah-local-db/src/daemon_db_key.rs
   :kind: gap
   :severity: high
   :source: review-ah-p3, spec deep review of the planned Local-State specs, 2026-12-10
+  :class: security
+  :spec: specs/Local-State-Classes.md § Classes, § Behaviour by class; specs/Local-State-Recovery.md § Creating a store, § The move-aside procedure, § Import; specs/Local-State-Messages.md § Refusal banner; specs/CLI/db.md § ah db import; specs/Encrypted-Chat-History-Database.md § Encrypting daemon.sqlite (SDS3)
   :END:
 
 * Observed
 
-  Found by reading; nothing was run. Lines are at agents 85225edc19.
+  Found by reading; nothing was run. Lines are at e7c6710207. The
+  Local-State procedures are planned and not implemented; the openers and
+  the keying code cited below are shipped.
 
   The four Local-State specs, Local-State-Channels.md and CLI/db.md never
   mention a key, encryption or SQLCipher (=rg -i
@@ -43,7 +46,10 @@
      plaintext: "daemon.sqlite stays plaintext (SDS-AREQ14)"
      (connection.rs:2145; Encrypted-Chat-History-Database.md:4221-4222). A
      reset therefore replaces an encrypted store with a plaintext one for
-     good.
+     good. Page encryption is the only protection of that content at rest:
+     SDS-AREQ13 dropped the blind indices because "the blind indices protect
+     nothing the page encryption does not"
+     (Encrypted-Chat-History-Database.md:72-73).
   2. *The staging copy cannot be imported.* Recovery § The move-aside
      procedure, step 2: "=VACUUM INTO= a staging file in the quarantine
      directory" (:72-73). "SQLCipher writes the copy under the main
@@ -80,7 +86,7 @@
      quarantine.
 
   The planned tests cannot see this. Debug builds key nothing unless a test
-  sets =AH_TEST_DAEMON_DB_KEYING=1= (daemon_db_key.rs:102). No test of
+  sets ~AH_TEST_DAEMON_DB_KEYING=1~ (daemon_db_key.rs:102). No test of
   milestones/2026-10-24-Local-State-Isolation.milestones.org sets it.
 
 * Expected
@@ -104,11 +110,11 @@
 * Evidence
 
   Inferred from reading specs/Local-State-*.md, specs/CLI/db.md,
-  specs/Encrypted-Chat-History-Database.md and crates/ah-local-db at agents
-  85225edc19. Nothing was built or run. None of the cited text or code had
-  changed at agents e7c6710207.
+  specs/Encrypted-Chat-History-Database.md and crates/ah-local-db at
+  85225edc19. Nothing was built or run. Every quote was re-read at
+  e7c6710207, where none of these files had changed.
 
-  Checked by an independent reader (Opus, 2026-12-10), which upheld the
+  Checked by an independent reader (2026-12-10), which upheld the
   finding and changed it as follows:
   - kind =gap= (not a contradiction) and severity =high= (not critical,
     because nothing runs the procedure yet);
@@ -118,6 +124,14 @@
   - the =unreadable= case is limited to processes that cannot load the key;
   - the failures are stated as what today's openers do, since
     =declare_daemon_database= shows a keyed implementation is possible.
+
+  Severity =high=, although the procedures are planned: as written, the
+  reset cannot keep and import an encrypted original (DBISO-AREQ5's
+  condition for it) on any release build, since release builds key
+  =daemon.sqlite= on Linux, Windows and macOS, and the reset runs on every
+  host at the next flatten. Class =security=: the specified creation leaves
+  the store's content in plaintext at rest for good. Nothing is implemented,
+  so this is not a live exposure.
 
 * Related
 
@@ -134,7 +148,7 @@
   for the test until the owner accepts an expectation.
 
   Once the lineage reset exists, a test in crates/ah-local-db runs with
-  =AH_TEST_DAEMON_DB_KEYING=1= on Linux and macOS (and Windows where keying
+  ~AH_TEST_DAEMON_DB_KEYING=1~ on Linux and macOS (and Windows where keying
   is gated on):
   1. Create a keyed =daemon.sqlite= of a retired genesis, and reset it.
      Assert the import counts are non-zero and the new file does not start
@@ -143,13 +157,13 @@
   3. Open the keyed file from a process that cannot load the key. Assert the
      classification is not =unreadable= and the banner does not name
      =ah db repair=.
-  Control: the same sequence without keying passes today's planned tests.
+  Control: the same sequence on an unkeyed store resets and imports.
 
 * Decision needed
 
   How do the Local-State procedures handle an encrypted store, and which
   key do =ah db import= and salvage use for a file that is not this host's
-  live daemon database? The proposal is under * Expected. The other
+  live daemon database? The proposal is under =* Expected=. The other
   answer is to declare encrypted stores out of scope for reset and repair,
   so that they are always unavailable until converted with the gated step.
   That would leave every fleet host unable to reset at the next flatten.

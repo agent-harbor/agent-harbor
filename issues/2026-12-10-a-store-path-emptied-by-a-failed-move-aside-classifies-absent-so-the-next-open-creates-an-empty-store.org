@@ -4,17 +4,18 @@
   :PROPERTIES:
   :status: provisional (awaiting decision)
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents @ 85225edc19 (spec deep review, spec reading; not run)
+  :observed_in: agent-harbor @ e7c6710207
   :area: specs/Local-State-Recovery.md, specs/Local-State-Classes.md
-  :spec: specs/Local-State-Recovery.md § Creating a store, § The move-aside procedure; specs/Local-State-Classes.md § Classes, § Behaviour by class; specs/Local-State-Isolation.md DBISO-AREQ5
   :kind: contradiction
-  :severity: high
+  :severity: medium
   :source: review-ah-p3, spec deep review of the planned Local-State specs, 2026-12-10
+  :spec: specs/Local-State-Recovery.md § Creating a store, § The move-aside procedure; specs/Local-State-Classes.md § Classes, § Behaviour by class; specs/Local-State-Isolation.md DBISO-AREQ5
   :END:
 
 * Observed
 
-  Found by reading; nothing was run. Lines are at agents 85225edc19.
+  Found by reading; nothing was run. Lines are at e7c6710207. The
+  move-aside procedure and the classifier are planned and not implemented.
 
   Recovery § The move-aside procedure promises that a failure keeps the store
   unavailable: "If any step fails, the original is put back (or, after step
@@ -63,18 +64,25 @@
 
   Inferred from reading specs/Local-State-Recovery.md,
   specs/Local-State-Classes.md, specs/Local-State-Isolation.md and the DBISO
-  milestone file at agents 85225edc19. Nothing was run. None of the cited
-  text had changed at agents e7c6710207.
+  milestone file at 85225edc19. Nothing was run. Every quote was re-read
+  at e7c6710207, where none of these files had changed.
 
-  Checked by an independent reader (Opus, 2026-12-10), which upheld the
+  Checked by an independent reader (2026-12-10), which upheld the
   finding and changed it as follows:
   - DBISO-AREQ5's exception clause is quoted in full.
   - A second claim was dropped: that a =daemon.sqlite= holding only the
     notification-routing tables fits no class. Isolation:420 makes it
     =unrecognized=.
-  - Severity stays =high= because of the related SQLCipher finding: on an
+  - The reader kept =high= because of the related SQLCipher finding: on an
     encrypted host, step 4's import fails every time with today's openers.
-    Without that finding, a step-4 crash would be a rare path, at =medium=.
+
+  Severity lowered to =medium= on review: the code is planned, and the
+  consequence needs a failure or a crash in step 4, which the guide's table
+  rates =medium= ("a =high= consequence that only an unusual path
+  reaches"). The SQLCipher finding makes that failure routine on keyed
+  hosts, but it is filed =high= in its own record; counting it here again
+  would rate one cause twice. If that record is declined rather than fixed,
+  this one is =high=.
 
 * Related
 
@@ -101,7 +109,7 @@
 
   What does an open do when it finds an empty store path left by an
   unfinished move-aside? Possible answers:
-  - Resume the import from the staging copy (the proposal under * Expected).
+  - Resume the import from the staging copy (the proposal under =* Expected=).
   - Keep the store unavailable until =ah db import= or =ah db repair= is
     run.
   - Treat it as =absent=, as today's text reads. That contradicts

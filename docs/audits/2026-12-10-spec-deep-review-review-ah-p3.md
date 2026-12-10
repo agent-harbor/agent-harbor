@@ -1,38 +1,42 @@
 # Spec deep review: review-ah-p3 (Local-State, Browser-Session-Migration, Manager context and inbound specs), 2026-12-10
 
-Session `gpu-server-002:review-ah-p3@audit-mgr`. Reviewed at `origin/agents` =
-`85225edc199bd793ca6ec6db4e1463d5612666dd` (cited `@85225edc19`). Re-checked at `origin/agents` =
-`e7c67102079b` before filing: none of the reviewed specs, the cited sibling specs or the cited code had
-changed. Only three unrelated issues had been added.
+Session `review-ah-p3`. Reviewed at `origin/agents` = `85225edc199bd793ca6ec6db4e1463d5612666dd`
+(cited `@85225edc19` below). Re-checked at `origin/agents` = `e7c6710207` before filing. None of the ten
+reviewed specs had changed there. Of the cited sibling specs and code, `specs/Daemon-Hot-Upgrades.md` had
+gained seven lines (a paragraph on hub replicas) above two cited passages, and
+`crates/ah-cli/src/daemon/runtime.rs` had changed below the lines cited. The quoted text was unchanged in
+both. The issue records cite lines at `e7c6710207`. In all, 46 files had changed between the two commits,
+none of the others cited here.
 
-Method: `rg` and reading over the tip tree only. Nothing was built or run. Two Opus finder sub-agents
-(effort max) read the ten specs and their siblings, and produced 21 candidates: 11 for the Local-State and
+Method: `rg` and reading over the tip tree only. Nothing was built or run. Two finder sub-agents read
+the ten specs and their siblings, and produced 21 candidates: 11 for the Local-State and
 Browser-Session-Migration cluster (A) and 10 for the Manager-context and inbound cluster (B). The first
 session's checkers stopped on a usage limit before giving any verdict. This session re-ran the check with
-two fresh Opus readers (effort max), one per cluster. Because of the cap of 6 issues, they covered the 10
-candidates graded critical or high. Each reader got the cited text and the bar of
-`ah-lib/guides/Provisional-Issues.md`, but not the finder's reasoning beyond the claim. It checked
-the quotes and searched for reconciling text.
+two fresh readers, one per cluster, as `ah-lib/guides/Provisional-Issues.md` § "Check it before you file
+it" asks. Because of the cap of 6 issues, they covered the 10 candidates graded critical or high. Each
+reader got the cited text and the bar of that guide, but not the finder's reasoning beyond the claim. It
+checked the quotes and searched for reconciling text.
 
-Before filing, duplicates were searched for in `issues/` at both tips and in audit-mgr's claim ledger
-(`audit-claim check`). None were found. The findings are planned-spec defects with no implemented behaviour
-to test, so each is filed `provisional (awaiting decision)` with a `* Decision needed` section. No spec was
-edited.
+Before filing, duplicates were searched for in `issues/` at both tips and in the audit manager's claim
+ledger (`audit-claim check`). None were found. Five findings are defects of planned specs with no
+implemented behaviour to test. Finding 4 is about shipped code (the Manager seed reader), and a test could
+be written for it today, but which statement governs is the operator's choice. So each is filed
+`provisional (awaiting decision)` with a `* Decision needed` section. No spec was edited.
 
 ## Specs reviewed
 
-| Spec | Size | Result |
-|---|---|---|
-| specs/Local-State-Classes.md | 10K | findings 1, 2, 3, 5; deferred D2, D7 |
-| specs/Local-State-Isolation.md | 33K | findings 2, 3 (DBISO-AREQ5, -AREQ17); deferred D2, D6, D7 |
-| specs/Local-State-Messages.md | 8K | findings 1, 3, 5; deferred D3, D8 |
-| specs/Local-State-Recovery.md | 13K | findings 1, 2, 3, 5; deferred D3, D5, D8 |
-| specs/Browser-Session-Migration.md | 22K | deferred D6, D9 |
-| specs/Workspace-Feed.md | 13K | deferred D10, D11 |
-| specs/Agent-Memory.md | 14K | deferred D4, D12 |
-| specs/Spec-Index-Agent.md | 19K | finding 4; deferred D11, D13 |
-| specs/Agent-Prompt-Parity.md | 23K | deferred D14 |
-| specs/Inbound-Agent-Policies.md | 14K | finding 6; deferred D1, D15 |
+| Spec                               | Size | Result                                                    |
+| ---------------------------------- | ---- | --------------------------------------------------------- |
+| specs/Local-State-Classes.md       | 10K  | findings 1, 2, 3, 5; deferred D2, D7                      |
+| specs/Local-State-Isolation.md     | 33K  | findings 2, 3 (DBISO-AREQ5, -AREQ17); deferred D2, D6, D7 |
+| specs/Local-State-Messages.md      | 8K   | findings 1, 3, 5; deferred D3, D8                         |
+| specs/Local-State-Recovery.md      | 13K  | findings 1, 2, 3, 5; deferred D3, D5, D8                  |
+| specs/Browser-Session-Migration.md | 22K  | deferred D6, D9                                           |
+| specs/Workspace-Feed.md            | 13K  | deferred D10, D11                                         |
+| specs/Agent-Memory.md              | 14K  | deferred D4, D12                                          |
+| specs/Spec-Index-Agent.md          | 19K  | finding 4; deferred D11, D13                              |
+| specs/Agent-Prompt-Parity.md       | 23K  | deferred D14                                              |
+| specs/Inbound-Agent-Policies.md    | 14K  | finding 6; deferred D1, D15                               |
 
 The finders also read the following, for contradictions and feasibility: Local-State-Channels.md,
 CLI/db.md, Database-Promotion-Gates.md, Daemon-Hot-Upgrades.md, Encrypted-Chat-History-Database.md,
@@ -45,23 +49,38 @@ ah-manager-agent, ah-rest-server, ah-semantic-index, ah-notification-routing).
 
 ## Findings filed (6)
 
-| # | Severity | Kind | Specs | Issue |
-|---|---|---|---|---|
-| 1 | high | gap | Local-State-Classes, -Recovery, -Messages; CLI/db.md vs Encrypted-Chat-History-Database (SDS3) | [the Local-State reset, repair and import procedures ignore the SQLCipher key that encrypts daemon.sqlite](../../issues/2026-12-10-the-local-state-reset-repair-and-import-procedures-ignore-the-sqlcipher-key-that-encrypts-daemon-sqlite.org) |
-| 2 | high | contradiction | Local-State-Recovery § The move-aside procedure vs Local-State-Classes `absent`, DBISO-AREQ5 | [a store path emptied by a failed move-aside classifies absent, so the next open creates an empty store](../../issues/2026-12-10-a-store-path-emptied-by-a-failed-move-aside-classifies-absent-so-the-next-open-creates-an-empty-store.org) |
-| 3 | high | gap | Local-State-Recovery § The lineage reset, Local-State-Classes, -Messages, Daemon-Hot-Upgrades | [nothing retries a deferred lineage reset of daemon.sqlite while the daemon runs](../../issues/2026-12-10-nothing-retries-a-deferred-lineage-reset-of-daemon-sqlite-while-the-daemon-runs.org) |
-| 4 | high | contradiction | Workspaces.md vs Spec-Index-Agent § Workspace Index, Manager-Agent FM-AREQ22 / § The seed, `seed_source.rs` | [Workspaces.md calls git-ignoring .ah/ safe, but the Manager seed reads its journal, index and Behavior Files only from git](../../issues/2026-12-10-workspaces-md-calls-git-ignoring-ah-safe-but-the-manager-seed-reads-its-journal-index-and-behavior-files-only-from-git.org) |
-| 5 | medium | contradiction | Local-State-Recovery § Repair, -Messages § Reset deferred vs Local-State-Channels ownership, CLI/db.md | [the Local-State specs both advise and refuse a dev build's ah db repair of an unstamped store reached through an override](../../issues/2026-12-10-the-local-state-specs-both-advise-and-refuse-a-dev-builds-ah-db-repair-of-an-unstamped-store-reached-through-an-override.org) |
-| 6 | medium | contradiction | Inbound-Agent-Policies vs External-Conversation-Routing (WA5), Execution-Profiles, Voice-Apps | [Inbound-Agent-Policies sets launch posture with its own template and clamp beside the channel's execution profile and admission](../../issues/2026-12-10-inbound-agent-policies-sets-launch-posture-with-its-own-template-and-clamp-beside-the-channels-execution-profile-and-admission.org) |
+| #   | Severity | Kind          | Specs                                                                                                       | Issue                                                                                                                                                                                                                                                                                         |
+| --- | -------- | ------------- | ----------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | high     | gap           | Local-State-Classes, -Recovery, -Messages; CLI/db.md vs Encrypted-Chat-History-Database (SDS3)              | [the Local-State reset, repair and import procedures ignore the SQLCipher key that encrypts daemon.sqlite](../../issues/2026-12-10-the-local-state-reset-repair-and-import-procedures-ignore-the-sqlcipher-key-that-encrypts-daemon-sqlite.org)                                               |
+| 2   | medium   | contradiction | Local-State-Recovery § The move-aside procedure vs Local-State-Classes `absent`, DBISO-AREQ5                | [a store path emptied by a failed move-aside classifies absent, so the next open creates an empty store](../../issues/2026-12-10-a-store-path-emptied-by-a-failed-move-aside-classifies-absent-so-the-next-open-creates-an-empty-store.org)                                                   |
+| 3   | medium   | gap           | Local-State-Recovery § The lineage reset, Local-State-Classes, -Messages, Daemon-Hot-Upgrades               | [nothing retries a deferred lineage reset of daemon.sqlite while the daemon runs](../../issues/2026-12-10-nothing-retries-a-deferred-lineage-reset-of-daemon-sqlite-while-the-daemon-runs.org)                                                                                                |
+| 4   | high     | contradiction | Workspaces.md vs Spec-Index-Agent § Workspace Index, Manager-Agent FM-AREQ22 / § The seed, `seed_source.rs` | [Workspaces.md calls git-ignoring .ah/ safe, but the Manager seed reads its journal, index and Behavior Files only from git](../../issues/2026-12-10-workspaces-md-calls-git-ignoring-ah-safe-but-the-manager-seed-reads-its-journal-index-and-behavior-files-only-from-git.org)              |
+| 5   | medium   | contradiction | Local-State-Recovery § Repair, -Messages § Reset deferred vs Local-State-Channels ownership, CLI/db.md      | [the Local-State specs both advise and refuse a dev build's ah db repair of an unstamped store reached through an override](../../issues/2026-12-10-the-local-state-specs-both-advise-and-refuse-a-dev-builds-ah-db-repair-of-an-unstamped-store-reached-through-an-override.org)             |
+| 6   | medium   | contradiction | Inbound-Agent-Policies vs External-Conversation-Routing (WA5), Execution-Profiles, Voice-Apps               | [Inbound-Agent-Policies sets launch posture with its own template and clamp beside the channel's execution profile and admission](../../issues/2026-12-10-inbound-agent-policies-sets-launch-posture-with-its-own-template-and-clamp-beside-the-channels-execution-profile-and-admission.org) |
 
 Check precision: 10 candidates checked. All 10 were upheld, each with corrections, and none was rejected.
 The corrections were these:
+
 - 7 severities were lowered (A1 critical to high; high to medium for A3, A5, A6, B2, B3, B4).
 - 3 sub-claims were dropped: the notification-routing hole (A2), "the daemon opens the file once" (A4), and the simulator divergence (B3).
 - 2 triggers were narrowed (B1 to the daemon fresh-spawn path; A3 to hosts where nothing hands over).
 - 1 line range was corrected (Database-Promotion-Gates 128-130).
 
 All 6 filed issues await a decision by the spec owner or the operator.
+
+The review of this change before landing made these further changes:
+
+- Severity lowered from high to medium for findings 2 and 3. Their code is planned, and the only `high`
+  criterion of the guide's severity table that a planned path can meet is a specification that cannot be
+  implemented as written. Finding 2 needs a failure in step 4, an unusual path that only finding 1 makes
+  routine, and finding 1 is rated in its own record. Finding 3 is an outage until a restart, with no data
+  lost. Findings 1 and 4 stay high: finding 1 because the reset as written cannot import an encrypted
+  original on any release build, finding 4 because its code is shipped.
+- `:class: security` was added to findings 1 and 6. Neither is live, since neither procedure is
+  implemented, so both are filed in full. As written, finding 1's creation step leaves `daemon.sqlite`
+  plaintext at rest for good, and finding 6's policy clamp sits off the path that launches inbound
+  sessions, so a credential or sandbox narrowing can be missed. The other four are not security: they
+  concern the availability and integrity of local state, and Manager context that grants no permission.
 
 ## Deferred, ranked
 
@@ -164,6 +183,7 @@ re-check it at the tip.
   It also has no size bound, although it sits in every seed. The estimate is about 50k tokens for this
   repository, against `manager-max-tokens-in-fork` of 60000 (Manager-Agent.md:336-338). Its name is also
   shared with the WSIX daemon index (Workspace-Index.md:2; Workspace-Feed.md:225-226).
+
 - **D12 (B7), medium.** Memory that agents write at session end (Agent-Memory.md:190) never reaches the
   workspace root's `.ah/memory/` under isolated working copies.
   - Isolated copies are the default (FS-Snapshots-Overview.md:282-283; Sandbox-Profiles.md:175-176), and
@@ -179,6 +199,7 @@ re-check it at the tip.
   - `ah-lib/agents/manager/New-Task-Triage.md:26, 31`.
 
   The code fills the slot with nothing (`crates/ah-manager-agent/src/decision/prompt.rs:414`).
+
 - **D14 (B9), medium.** Agent-Prompt-Parity's "carried to the server" ✓ (Agent-Prompt-Parity.md:41) is
   narrower than the approved AQA-AREQ4 (Agent-Question-Automation.md:780, 796-798).
   - Its evidence rows count gaps that its own test does not require (:116-118, 181-187).

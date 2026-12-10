@@ -4,17 +4,19 @@
   :PROPERTIES:
   :status: provisional (awaiting decision)
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents @ 85225edc19 (spec deep review, spec reading; not run)
-  :area: specs/Local-State-Recovery.md § Repair; specs/Local-State-Messages.md § Reset deferred; specs/Local-State-Channels.md § Sharing release state; specs/CLI/db.md § Local databases
-  :spec: specs/Local-State-Classes.md § Behaviour by class; specs/Local-State-Recovery.md § Repair; specs/Local-State-Messages.md § Reset deferred; specs/Local-State-Channels.md § Overrides, § Sharing release state; specs/CLI/db.md; DBISO-AREQ1
+  :observed_in: agent-harbor @ e7c6710207
+  :area: specs/Local-State-Recovery.md, specs/Local-State-Messages.md, specs/Local-State-Classes.md, specs/Local-State-Channels.md, specs/CLI/db.md
   :kind: contradiction
   :severity: medium
   :source: review-ah-p3, spec deep review of the planned Local-State specs, 2026-12-10
+  :spec: specs/Local-State-Classes.md § Behaviour by class; specs/Local-State-Recovery.md § Repair; specs/Local-State-Messages.md § Reset deferred; specs/Local-State-Channels.md § Overrides, § Sharing release state; specs/CLI/db.md; DBISO-AREQ1
   :END:
 
 * Observed
 
-  Found by reading; nothing was run. Lines are at agents 85225edc19.
+  Found by reading; nothing was run. Lines are at e7c6710207. =ah db
+  repair=, the lineage reset and the store stamps are planned and not
+  implemented.
 
   A dev build that an override (=AH_HOME=, =AH_DAEMON_DB_PATH=) leads to an
   unstamped pre-flatten store does not reset it automatically
@@ -23,9 +25,12 @@
 
   - *Advised.* Local-State-Classes.md:86-90: the store "is unavailable with
     the reset-deferred message until a release build opens it or the operator
-    runs =ah db repair=". The message's second line is "=ah: a dev build does
-    not reset a store it reached through AH_HOME; run a release build, or: ah
-    db repair --store state=" (Local-State-Messages.md:80-82). And Recovery
+    runs =ah db repair=". The message's second line for the override case
+    is (Local-State-Messages.md:80-82):
+
+    : ah: a dev build does not reset a store it reached through AH_HOME; run a release build, or: ah db repair --store state
+
+    And Recovery
     § Repair: "For a =retired= store it is the lineage reset, run on request;
     that is how a dev build resets an unstamped pre-flatten file it reached
     through an override." (Local-State-Recovery.md:172-174)
@@ -74,10 +79,10 @@
   Inferred from reading specs/Local-State-Classes.md,
   specs/Local-State-Recovery.md, specs/Local-State-Messages.md,
   specs/Local-State-Channels.md, specs/CLI/db.md and the DBISO milestone
-  file at agents 85225edc19. Nothing was run. None of the cited text had
-  changed at agents e7c6710207.
+  file at 85225edc19. Nothing was run. Every quote was re-read at
+  e7c6710207, where none of these files had changed.
 
-  Checked by an independent reader (Opus, 2026-12-10), which upheld the
+  Checked by an independent reader (2026-12-10), which upheld the
   finding and changed it as follows:
   - "three outcomes" became two conflicts. Channels:401-405 applies the
     override refusal only to stamped stores and sends unstamped ones to the
@@ -98,11 +103,13 @@
   implemented. The independent reading above stands in for the test until
   the owner decides.
 
-  A documentation lint could detect the text conflict today. While Recovery
-  § Repair says that an =ah db repair= by a dev build resets an unstamped
-  override store, the message text must not name it for that case. The
-  lint fails while both statements stand and passes under either
-  resolution.
+  A documentation lint could detect the text conflict today. It fails while
+  the reset-deferred line for the override case names =ah db repair=
+  (Local-State-Messages.md § Reset deferred) and CLI/db.md's exit-4
+  refusal of a store owned by another channel states no exception for an
+  unstamped store a dev build reached through an override. It passes under
+  either resolution: the first removes the advice, the second adds the
+  exception.
 
   Once the commands exist, a CLI test in crates/ah-cli runs on Linux:
   1. Under =AH_HOME= at a directory that is no channel's default location,

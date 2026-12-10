@@ -4,19 +4,22 @@
   :PROPERTIES:
   :status: provisional (awaiting decision)
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents @ 85225edc19 (spec deep review, spec and code reading; not run)
-  :area: specs/Inbound-Agent-Policies.md § Summary, § Policy Model, § Data Model, § Enforcement Wiring
-  :spec: specs/Inbound-Agent-Policies.md; specs/External-Conversation-Routing.md § Conversation dispatch; specs/Execution-Profiles.md § Overview, § Admission; specs/Voice-Apps.md; specs/Organizations-and-Teams.md § Resolved decisions
+  :observed_in: agent-harbor @ e7c6710207
+  :area: specs/Inbound-Agent-Policies.md, milestones/Inbound-Agent-Policies.milestones.org
   :kind: contradiction
   :severity: medium
   :source: review-ah-p3, spec deep review of Inbound-Agent-Policies.md, 2026-12-10
+  :class: security
+  :spec: specs/Inbound-Agent-Policies.md; specs/External-Conversation-Routing.md § Conversation dispatch; specs/Execution-Profiles.md § Overview, § Admission; specs/Voice-Apps.md; specs/Organizations-and-Teams.md § Resolved decisions
   :END:
 
 * Observed
 
-  Found by reading; nothing was run. Lines are at agents 85225edc19.
+  Found by reading; nothing was run. Lines are at e7c6710207.
   Inbound-Agent-Policies.md is =status: Draft= (last updated 2026-07-10). Its
-  milestones M0 to M4 are all planned.
+  milestones M0 to M4 are all planned, and no inbound-policy code exists.
+  The conversation dispatcher and admission it would sit beside are
+  shipped.
 
   *Two sources of launch posture.* The spec says nothing sets the launch
   posture of inbound sessions: "Today the /launch parameters/ of those
@@ -39,7 +42,7 @@
   come only from authenticated configuration.* A channel registration ...
   carries the launch settings: =execution_profile=" (:1371-1374). The code
   says the same: "*The launch settings come only from the channel
-  registration*" (crates/ah-rest-server/src/conversation_dispatch.rs:25-27).
+  registration*" (=crates/ah-rest-server/src/conversation_dispatch.rs:25-27=).
   Execution-Profiles.md:12-13: "Webhooks, schedules, persistent agents, and
   incoming conversations reference the same profile schema." That schema
   already has the template's fields under other names and value sets
@@ -65,7 +68,7 @@
     changed to match;
   - an unbound sender to the shared platform bot belongs to no tenant. The
     shipped code says "the platform bot has no tenant scope of its own ... No
-    session for unbound users" (crates/ah-rest-server/src/channel_inbound.rs:1132-1137);
+    session for unbound users" (=crates/ah-rest-server/src/channel_inbound.rs:1132-1137=);
   - "Each workspace on a server has exactly one Manager Agent"
     (Workspaces.md:251), so nothing names the Manager that triages a
     =workspace: none= session.
@@ -92,10 +95,10 @@
   specs/External-Conversation-Routing.md, specs/Execution-Profiles.md,
   specs/Sandbox-Profiles.md, specs/Voice-Apps.md,
   specs/Organizations-and-Teams.md, specs/Workspaces.md and
-  crates/ah-rest-server at agents 85225edc19. Nothing was run. None of the
-  cited text or code had changed at agents e7c6710207.
+  crates/ah-rest-server at 85225edc19. Nothing was run. Every quote was
+  re-read at e7c6710207, where none of these files had changed.
 
-  Checked by an independent reader (Opus, 2026-12-10), which upheld the
+  Checked by an independent reader (2026-12-10), which upheld the
   finding and changed it as follows:
   - severity lowered from high to medium: the spec is a Draft and nothing in
     use depends on it;
@@ -107,6 +110,14 @@
     shipped platform-bot code;
   - Voice-Apps.md:83-84 was added;
   - "drifted" became "differ".
+
+  Class =security= (added on review): the template carries the confinement
+  of a session an outside sender starts (sandbox profile, egress, credential
+  scope), and its only enforcement point is a REST-layer clamp, while the
+  shipped inbound path creates tasks through the dispatcher and admission
+  from the channel's execution profile. Built as written, a policy's
+  narrowing can be absent from the path that launches the session. Nothing
+  is implemented, so this is not a live exposure.
 
   Not filed here: whether unbound mail may start a session at all.
   Communication-Channels.md:810-812 and EML-AREQ1 (:827-828) drop unbound
