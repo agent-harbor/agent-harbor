@@ -9093,3 +9093,259 @@ data: {\"type\":\"message_stop\"}\n\n";
         );
     }
 }
+
+/// Regression tests for the issue "Non-switching proxy sessions of one base
+/// URL share the first session's credential" (recorded 2026-10-21).
+///
+/// `SessionManager::prepare_session_extended` used to key the routing
+/// configuration of a non-switching session by `calculate_config_hash`,
+/// which hashes provider names and base URLs but not headers. Two sessions of
+/// one base URL with different credentials therefore resolved to the first
+/// session's configuration, so the second session's upstream requests
+/// presented the first session's credential, and `configure_rate_limit_handling`
+/// wrote the second session's account binding over the first's
+/// (`specs/Credentials-Management.md` account-bound sessions;
+/// `specs/Account-Limits-Dashboard.md` § Rank 1).
+///
+/// The upstream here is a local TCP server that records the credential header
+/// of every request it receives, so the assertions are about what actually
+/// went over the wire, not about the proxy's internal state.
+#[cfg(test)]
+mod session_credential_isolation_tests {
+    use super::*;
+    use crate::converters::ApiFormat;
+    use std::net::SocketAddr;
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// Invented upstream credentials of two accounts. They are test values,
+    /// not secrets.
+    const CREDENTIAL_A: &str = "sk-ant-test-account-a";
+    const CREDENTIAL_B: &str = "sk-ant-test-account-b";
+
+    /// A complete non-streaming Anthropic Messages response.
+    const MESSAGE_BODY: &str = r#"{"id":"msg_isolation","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":1}}"#;
+
+    /// A local upstream that answers every request with [`MESSAGE_BODY`] and
+    /// records, in arrival order, the `x-api-key` header each request carried
+    /// (`None` when it carried none).
+    struct RecordingUpstream {
+        addr: SocketAddr,
+        credentials: Arc<Mutex<Vec<Option<String>>>>,
+    }
+
+    impl RecordingUpstream {
+        async fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind upstream");
+            let addr = listener.local_addr().expect("upstream address");
+            let credentials = Arc::new(Mutex::new(Vec::new()));
+            let seen = credentials.clone();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let seen = seen.clone();
+                    tokio::spawn(async move {
+                        // Read the request head, then its declared body, so
+                        // the client never sees a reset before the response.
+                        let mut buffer = Vec::new();
+                        let mut chunk = [0u8; 8192];
+                        let header_end = loop {
+                            let read = match socket.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(read) => read,
+                            };
+                            buffer.extend_from_slice(&chunk[..read]);
+                            if let Some(at) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break at + 4;
+                            }
+                        };
+                        let head = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
+                        let header = |wanted: &str| {
+                            head.lines().find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.trim()
+                                    .eq_ignore_ascii_case(wanted)
+                                    .then(|| value.trim().to_string())
+                            })
+                        };
+                        let length: usize =
+                            header("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+                        while buffer.len() < header_end + length {
+                            match socket.read(&mut chunk).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+                            }
+                        }
+                        seen.lock().expect("credential log").push(header("x-api-key"));
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                             content-length: {}\r\nconnection: close\r\n\r\n{MESSAGE_BODY}",
+                            MESSAGE_BODY.len()
+                        );
+                        let _ = socket.write_all(response.as_bytes()).await;
+                        let _ = socket.shutdown().await;
+                    });
+                }
+            });
+            Self { addr, credentials }
+        }
+
+        fn base_url(&self) -> String {
+            format!("http://{}", self.addr)
+        }
+
+        fn credentials(&self) -> Vec<Option<String>> {
+            self.credentials.lock().expect("credential log").clone()
+        }
+    }
+
+    /// Prepare a non-switching session (no alternates, no dynamic source,
+    /// `auto_switch_enabled` false) whose only provider is `anthropic` at
+    /// `base_url`, authenticated with `credential`.
+    async fn prepare_single_account_session(
+        proxy: &LlmApiProxy,
+        api_key: &str,
+        base_url: &str,
+        credential: &str,
+    ) {
+        proxy
+            .prepare_session_extended(
+                api_key.to_string(),
+                vec![ExtendedProviderDefinition {
+                    provider: ProviderDefinition {
+                        name: "anthropic".into(),
+                        base_url: base_url.to_string(),
+                        headers: HashMap::from([("x-api-key".into(), credential.to_string())]),
+                        auth_mode: Default::default(),
+                        cloaking: false,
+                        browser_backend: None,
+                    },
+                    alternate_credentials: vec![],
+                    dynamic_credential_source: None,
+                }],
+                vec![],
+                "anthropic".into(),
+                false,
+            )
+            .await
+            .expect("prepare the session");
+    }
+
+    /// A non-streaming Anthropic turn of the session `api_key`.
+    fn turn(api_key: &str, request_id: &str) -> ProxyRequest {
+        ProxyRequest {
+            client_format: ApiFormat::Anthropic,
+            mode: ProxyMode::Live,
+            streaming: false,
+            payload: serde_json::json!({
+                "model": "claude-sonnet-5-5",
+                "max_tokens": 16,
+                "messages": [{ "role": "user", "content": "hello" }],
+            }),
+            headers: HashMap::from([("x-api-key".to_string(), api_key.to_string())]),
+            request_id: request_id.to_string(),
+        }
+    }
+
+    /// Two non-switching sessions of one provider and base URL, each with its
+    /// own credential: every upstream request presents the credential of the
+    /// session that sent it, whichever session was prepared first and in
+    /// whatever order the turns interleave.
+    #[tokio::test]
+    async fn test_proxy_non_switching_sessions_of_one_base_url_present_their_own_credentials() {
+        let upstream = RecordingUpstream::start().await;
+        let proxy = LlmApiProxy::new(ProxyConfig::default()).await.expect("proxy");
+        prepare_single_account_session(&proxy, "sk-session-a", &upstream.base_url(), CREDENTIAL_A)
+            .await;
+        prepare_single_account_session(&proxy, "sk-session-b", &upstream.base_url(), CREDENTIAL_B)
+            .await;
+
+        for (api_key, request_id) in [
+            ("sk-session-a", "req-a-1"),
+            ("sk-session-b", "req-b-1"),
+            ("sk-session-a", "req-a-2"),
+            ("sk-session-b", "req-b-2"),
+        ] {
+            let response = proxy
+                .proxy_request(turn(api_key, request_id))
+                .await
+                .expect("the turn is served");
+            assert_eq!(response.status, 200, "{request_id} is answered");
+        }
+
+        assert_eq!(
+            upstream.credentials(),
+            [CREDENTIAL_A, CREDENTIAL_B, CREDENTIAL_A, CREDENTIAL_B]
+                .map(|credential| Some(credential.to_string())),
+            "each upstream request presents its own session's credential"
+        );
+    }
+
+    /// Two non-switching sessions of one provider and base URL keep their own
+    /// account bindings: installing the second session's binding leaves the
+    /// first session's binding as it was.
+    #[tokio::test]
+    async fn test_proxy_non_switching_sessions_of_one_base_url_keep_their_own_bindings() {
+        let manager = SessionManager::new();
+        for (api_key, credential) in [
+            ("sk-session-a", CREDENTIAL_A),
+            ("sk-session-b", CREDENTIAL_B),
+        ] {
+            manager
+                .prepare_session(
+                    api_key.to_string(),
+                    vec![ProviderDefinition {
+                        name: "anthropic".into(),
+                        base_url: "http://127.0.0.1:9".into(),
+                        headers: HashMap::from([("x-api-key".into(), credential.to_string())]),
+                        auth_mode: Default::default(),
+                        cloaking: false,
+                        browser_backend: None,
+                    }],
+                    vec![],
+                    "anthropic".into(),
+                )
+                .await
+                .expect("prepare the session");
+        }
+        let binding = |account: &str| SessionAccountBinding {
+            session_id: Some(format!("ses-{account}")),
+            associated_account: Some(account.to_string()),
+            provider: Some("anthropic".to_string()),
+            ..SessionAccountBinding::default()
+        };
+        for (api_key, account) in [("sk-session-a", "work-a"), ("sk-session-b", "work-b")] {
+            assert!(
+                manager
+                    .configure_rate_limit_handling(
+                        api_key,
+                        RateLimitWaitPolicy::default(),
+                        Some(binding(account)),
+                    )
+                    .await,
+                "{api_key} is a known session"
+            );
+        }
+
+        for (api_key, account) in [("sk-session-a", "work-a"), ("sk-session-b", "work-b")] {
+            let (_, installed) =
+                manager.rate_limit_handling(api_key).await.expect("the session is known");
+            assert_eq!(
+                installed,
+                Some(binding(account)),
+                "{api_key} keeps its own binding"
+            );
+        }
+
+        // Ending one session leaves the other's configuration in place.
+        manager.end_session("sk-session-a").await.expect("end session a");
+        let config = manager.get_session_config("sk-session-b").await.expect("session b remains");
+        assert_eq!(
+            config.providers["anthropic"].headers.get("x-api-key").map(String::as_str),
+            Some(CREDENTIAL_B)
+        );
+    }
+}
