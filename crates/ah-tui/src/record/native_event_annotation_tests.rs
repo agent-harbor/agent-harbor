@@ -14,7 +14,7 @@
 //! path's channels are the real ones the recorder and the event forwarder
 //! hang on.
 use super::{
-    FusionConfig, HashMap, PassthroughFeed, annotate_relayed_command_output,
+    AgentExitSignal, FusionConfig, HashMap, PassthroughFeed, annotate_relayed_command_output,
     feed_session_file_event_into_fusion, forward_native_watcher_event,
     fusion_feed_from_session_file_event,
 };
@@ -348,6 +348,7 @@ async fn test_relayed_command_output_is_marked_on_the_recording_and_the_live_str
         trace_rx,
         feed,
         Some(live_tx),
+        None,
     ));
 
     let ts = chrono::DateTime::from_timestamp_millis(1_700_000_000_123).unwrap();
@@ -402,4 +403,105 @@ async fn test_relayed_command_output_is_marked_on_the_recording_and_the_live_str
     }
     // The other route, the `Log` event itself, stays `ah serve`'s.
     assert!(!recorded.iter().chain(&live).any(|e| matches!(e, SessionEvent::Log(_))));
+}
+
+/// The relayed output's annotation ends when the agent exits, while the
+/// launcher's bridge, and so its trace broadcast, is still open. The task
+/// holds a sender of the recorder's session-event feed, and the recorder
+/// finalizes the recording only once every holder has dropped it after its
+/// agent exits; the bridge shuts down after the recorder returns. A task that
+/// waited for the broadcast to close held every such recording until the
+/// recorder's drain deadline (12 s), so `ah agent record --passthrough`
+/// under a command-tracing launcher exited 12 s after its agent did.
+///
+/// The output relayed before the exit is still annotated and written, and
+/// both channels are closed once the task ends. Negative control: without
+/// the exit, the task keeps waiting while the broadcast is open.
+#[tokio::test]
+async fn test_relayed_command_output_annotation_ends_when_the_agent_exits() {
+    use ah_core::task_manager::SessionEvent as CoreEvent;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let ws = workspace();
+    let ts = chrono::DateTime::from_timestamp_millis(1_700_000_000_456).unwrap();
+    let cited = CoreEvent::CommandChunk {
+        execution_id: "7".into(),
+        data: format!("warning: see {CITED}:3\n").into_bytes(),
+        is_stderr: false,
+        ts,
+    };
+
+    for agent_exits in [true, false] {
+        let (feed_tx, mut feed_rx) = mpsc::channel(16);
+        let feed = PassthroughFeed::new(feed_tx, None)
+            .with_annotation(ah_recorder::shared_stage_for_workspace(ws.path()));
+        let (live_tx, mut live_rx) = mpsc::channel::<SessionEvent>(16);
+        // The launcher's bridge: its broadcast stays open for the whole case.
+        let (trace_tx, trace_rx) = tokio::sync::broadcast::channel::<CoreEvent>(16);
+        let signal = AgentExitSignal {
+            exited: Arc::new(AtomicBool::new(false)),
+            notice: Arc::new(tokio::sync::Notify::new()),
+        };
+        let task = tokio::spawn(annotate_relayed_command_output(
+            trace_rx,
+            feed,
+            Some(live_tx),
+            Some(signal.clone()),
+        ));
+
+        trace_tx.send(cited.clone()).unwrap();
+        // The output relayed before the exit reaches the recording first.
+        let fed = tokio::time::timeout(Duration::from_secs(10), feed_rx.recv())
+            .await
+            .expect("the relayed output is annotated")
+            .expect("a batch on the recording");
+        assert!(matches!(
+            serde_json::from_slice::<SessionEvent>(&fed.payload).unwrap(),
+            SessionEvent::IdentifierSpans(_)
+        ));
+
+        if agent_exits {
+            // A chunk relayed just before the exit, then the exit as the
+            // recorder signals it: the flag, then the notice.
+            let last = CoreEvent::CommandChunk {
+                execution_id: "7".into(),
+                data: format!("error: in {CITED}:9\n").into_bytes(),
+                is_stderr: true,
+                ts,
+            };
+            trace_tx.send(last).unwrap();
+            signal.exited.store(true, Ordering::SeqCst);
+            signal.notice.notify_waiters();
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("the task ends on the agent's exit while the bridge is open")
+                .unwrap();
+            // Both channels are closed: the recorder's wait for its feed ends.
+            let mut recorded = 0;
+            while let Some(fed) = feed_rx.recv().await {
+                assert!(matches!(
+                    serde_json::from_slice::<SessionEvent>(&fed.payload).unwrap(),
+                    SessionEvent::IdentifierSpans(_)
+                ));
+                recorded += 1;
+            }
+            assert_eq!(
+                recorded, 1,
+                "the chunk relayed before the exit is annotated"
+            );
+            let mut live = 0;
+            while live_rx.recv().await.is_some() {
+                live += 1;
+            }
+            assert_eq!(live, 2, "both chunks reach the live stream");
+        } else {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(500), task).await.is_err(),
+                "without the exit the task waits for the open broadcast"
+            );
+        }
+        drop(trace_tx);
+    }
 }

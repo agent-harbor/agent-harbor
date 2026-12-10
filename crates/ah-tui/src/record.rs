@@ -9188,20 +9188,70 @@ fn relayed_command_output_batches(
     }
 }
 
+/// The recorder's signal that its agent has exited: the flag the
+/// [`ah_recorder::passthrough_recorder::PassthroughRecorder`] sets when the
+/// recorded command exits, and the notice it sends then
+/// (`session_event_feed_sender_with_source_stop`). The recorder then waits
+/// for every holder of its session-event feed to drop it before it finalizes
+/// the recording.
+#[derive(Clone)]
+struct AgentExitSignal {
+    exited: Arc<AtomicBool>,
+    notice: Arc<tokio::sync::Notify>,
+}
+
 /// Annotate the command output the launcher's command-trace bridge logs for
 /// this session (`relayed_command_output_batches`) and write the batches to
 /// the passthrough recording and the session's event sink, until the trace
-/// broadcast closes or the recording ends.
+/// broadcast closes, the recording ends, or the agent exits (`agent_exit`).
+///
+/// The task holds a sender of the recorder's session-event feed, and the
+/// recorder waits, after its agent exits, until every such sender is dropped
+/// before it finalizes the recording. The trace broadcast closes only when
+/// the command-trace bridge shuts down, which the launcher does after the
+/// recorder returns, so waiting for it here would hold the recorder until
+/// its drain deadline on every session with a relayed bridge. On the agent's
+/// exit the task therefore annotates the output already relayed and ends.
 async fn annotate_relayed_command_output(
     mut trace: broadcast::Receiver<CoreSessionEvent>,
     feed: PassthroughFeed,
     sink: Option<mpsc::Sender<SessionEvent>>,
+    agent_exit: Option<AgentExitSignal>,
 ) {
     let Some(stage) = feed.annotation.clone() else {
         return;
     };
     loop {
-        let event = match trace.recv().await {
+        let received = match agent_exit.as_ref() {
+            Some(signal) => {
+                // Register for the notice before reading the flag, so an exit
+                // signalled in between is not missed (`Notify::notify_waiters`
+                // wakes only registered waiters).
+                let notice = signal.notice.notified();
+                tokio::pin!(notice);
+                notice.as_mut().enable();
+                if signal.exited.load(Ordering::SeqCst) {
+                    // The agent has exited: take what was relayed before now.
+                    match trace.try_recv() {
+                        Ok(event) => Ok(event),
+                        Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                            Err(broadcast::error::RecvError::Lagged(skipped))
+                        }
+                        Err(
+                            broadcast::error::TryRecvError::Empty
+                            | broadcast::error::TryRecvError::Closed,
+                        ) => break,
+                    }
+                } else {
+                    tokio::select! {
+                        received = trace.recv() => received,
+                        _ = &mut notice => continue,
+                    }
+                }
+            }
+            None => trace.recv().await,
+        };
+        let event = match received {
             Ok(event) => event,
             Err(broadcast::error::RecvError::Lagged(skipped)) => {
                 warn!(
@@ -10511,6 +10561,9 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     // The command output the launcher's bridge logs, annotated as it is
     // relayed (`annotate_relayed_command_output`). Without the bridge above
     // nothing reaches the launcher's bridge either, so nothing is annotated.
+    // It ends when the agent exits (the recorder's feed stop), so the
+    // recorder's wait for its feed to close is not held until the bridge,
+    // which shuts down after the recorder returns, closes the broadcast.
     drop(relayed_trace_tx);
     let relayed_output_annotation =
         relayed_trace_rx.filter(|_| anti_halting_bridge.is_some()).map(|trace| {
@@ -10518,6 +10571,10 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                 trace,
                 feed_tx.clone(),
                 event_forwarder.as_ref().map(|forwarder| forwarder.sender()),
+                Some(AgentExitSignal {
+                    exited: session_watcher_stop.clone(),
+                    notice: session_watcher_stop_notice.clone(),
+                }),
             ))
         });
 
