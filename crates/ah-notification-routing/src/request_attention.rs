@@ -18,6 +18,22 @@
 //! `payload.extras.visual_handoff_url` so sinks that embed interactive
 //! viewports can render a clickable handoff link.
 //!
+//! ## Handoff URLs are bearer secrets
+//!
+//! Whoever holds a handoff URL drives the live session behind it: a browser
+//! handoff's remote view, an AMPA adapter's bound browser profile, the
+//! desktop runtime's RustDesk or VNC session. A request that carries one as
+//! a secret is person-answered ([`crate::person_answer`]): the URL travels
+//! only in its person-answered secret channel, so it reaches the person's
+//! inbox delivery and the reads made with the person's credential, every
+//! other sink and read gets it redacted, and only the person can answer the
+//! request. The browser handoff opts in
+//! ([`RequestHumanAttentionOpts::answer_by_person`]); the AMPA bridge
+//! ([`build_ampa_new_notification`]) and the desktop wrapper
+//! ([`desktop_request_human_attention`]) always do for a request that
+//! carries a URL, so there it is never an ordinary extra, which every sink
+//! and every read would see.
+//!
 //! ## Where this lives
 //!
 //! The bridge depends only on [`NotificationRouter`]; it has no UI,
@@ -134,7 +150,9 @@ pub struct RequestHumanAttentionOpts {
     /// `payload.extras.visual_handoff_url`.  Sinks that surface
     /// interactive viewports (WebUI inbox, chat session with rich
     /// embeds) render it as a clickable link.  Sinks that don't render
-    /// it (SMS, basic webhook) ignore it.
+    /// it (SMS, basic webhook) ignore it.  With [`Self::answer_by_person`]
+    /// it is the request's secret, which reaches the person alone (see the
+    /// module documentation).
     pub visual_handoff_url: Option<String>,
     /// Only the person may answer: marks the notification person-answered
     /// (`payload.extras.answer_by = "person"`, [`crate::person_answer`]) in
@@ -429,6 +447,14 @@ where
     .await
 }
 
+/// Whether `url`, the handoff URL of a request, carries a secret. An empty
+/// URL opens nothing: its request stays ordinary, rather than becoming one
+/// only the person may answer with no secret to bind the answer to, which
+/// nobody could answer ([`crate::person_answer::PersonAnswerError::NoSecret`]).
+fn carries_handoff_secret(url: &str) -> bool {
+    !url.is_empty()
+}
+
 /// Build the [`NewNotification`] body the router consumes from a
 /// [`RequestHumanAttentionOpts`].  Pulled out so tests can assert the
 /// exact shape without round-tripping through a router.
@@ -443,16 +469,14 @@ pub fn build_new_notification(
         "attention_kind".to_string(),
         serde_json::Value::String(opts.kind.as_extras_str().to_string()),
     );
-    if let Some(url) = &opts.visual_handoff_url {
-        extras.insert(
-            "visual_handoff_url".to_string(),
-            serde_json::Value::String(url.clone()),
-        );
-    }
     if opts.answer_by_person {
+        // The URL is the secret the person's answer is bound to: it travels
+        // in the person-answered secret channel.
+        crate::person_answer::mark_person_answered(&mut extras, opts.visual_handoff_url.as_deref());
+    } else if let Some(url) = &opts.visual_handoff_url {
         extras.insert(
-            crate::person_answer::ANSWER_BY_EXTRAS_KEY.to_string(),
-            serde_json::Value::String(crate::person_answer::ANSWER_BY_PERSON.to_string()),
+            crate::person_answer::VISUAL_HANDOFF_URL_EXTRAS_KEY.to_string(),
+            serde_json::Value::String(url.clone()),
         );
     }
     let extras = serde_json::Value::Object(extras);
@@ -540,7 +564,10 @@ pub struct DesktopAttentionOpts {
     /// `payload.extras.visual_handoff_url`. Per the M9 spec, the
     /// desktop runtime populates this from the active RustDesk session
     /// (or VNC fallback on Linux); callers without a session-discovery
-    /// API yet pass `None`.
+    /// API yet pass `None`.  It drives the live desktop session for
+    /// whoever holds it, so a request carrying one is person-answered and
+    /// the URL reaches the person alone
+    /// ([`desktop_request_human_attention`]).
     pub visual_handoff_url: Option<String>,
 }
 
@@ -572,8 +599,14 @@ pub trait DesktopHandoffUrlResolver: Send + Sync {
 ///   1. Resolves the visual handoff URL from
 ///      [`DesktopAttentionOpts::visual_handoff_url`] when the caller
 ///      supplied one, otherwise from `handoff_resolver` (when both are
-///      `None` the URL is omitted from the underlying notification).
-///   2. Builds the [`RequestHumanAttentionOpts`] body and dispatches
+///      `None`, or the URL is empty, it is omitted from the underlying
+///      notification).
+///   2. Marks a request that carries a URL person-answered
+///      ([`RequestHumanAttentionOpts::answer_by_person`]): the URL drives
+///      the live desktop session for whoever holds it, so it travels only
+///      in the person-answered secret channel, and only the person answers
+///      the request (see the module documentation).
+///   3. Builds the [`RequestHumanAttentionOpts`] body and dispatches
 ///      through [`request_human_attention`], so the session TTL pause
 ///      guard and the publish/await semantics are identical to the
 ///      browser-automation surface.
@@ -591,7 +624,11 @@ pub async fn desktop_request_human_attention(
     let visual_handoff_url = match opts.visual_handoff_url {
         Some(url) => Some(url),
         None => handoff_resolver.and_then(|r| r.visual_handoff_url()),
-    };
+    }
+    .filter(|url| carries_handoff_secret(url));
+    // The URL is a bearer secret: a request carrying one is answered by the
+    // person alone, and the URL reaches only them.
+    let answer_by_person = visual_handoff_url.is_some();
 
     let inner = RequestHumanAttentionOpts {
         session_id: opts.session_id,
@@ -605,7 +642,7 @@ pub async fn desktop_request_human_attention(
         response_schema: opts.response_schema,
         expires_in_secs: opts.expires_in_secs,
         visual_handoff_url,
-        answer_by_person: false,
+        answer_by_person,
     };
 
     request_human_attention(router, recipient, org_id, inner, session_ttl_guard).await
@@ -681,11 +718,15 @@ pub struct AmpaAttentionOpts {
     /// the TTL reaper expires the row even on the fire-and-forget
     /// path).  When `None`, the router's default await window applies.
     pub expires_in_secs: Option<u32>,
-    /// Optional URL the host renders into the notification so sinks
-    /// that surface interactive viewports can show the adapter's
-    /// current UI state (typically the bound browser profile's
-    /// CDP-screencast or VNC view).  Surfaces in
-    /// `payload.extras.visual_handoff_url`.
+    /// Optional URL the host renders into the notification so the
+    /// person can see and take over the adapter's current UI state
+    /// (typically the bound browser profile's CDP-screencast or VNC
+    /// view).  It drives that live session for whoever holds it, so it
+    /// is a bearer secret: a request carrying one is person-answered,
+    /// and the URL travels only in its person-answered secret channel
+    /// (`payload.extras.visual_handoff_url` of the person's inbox
+    /// delivery and credentialed reads, redacted for every other sink
+    /// and read; see the module documentation).
     pub visual_handoff_url: Option<String>,
 }
 
@@ -717,7 +758,8 @@ impl AttentionKind {
 
 /// Build the [`NewNotification`] body the router consumes from an
 /// [`AmpaAttentionOpts`].  Pulled out so tests can assert the exact
-/// shape without round-tripping through a router.
+/// shape without round-tripping through a router.  A request carrying a
+/// handoff URL is person-answered ([`AmpaAttentionOpts::visual_handoff_url`]).
 pub fn build_ampa_new_notification(
     recipient: &NotificationRecipient,
     opts: &AmpaAttentionOpts,
@@ -727,11 +769,13 @@ pub fn build_ampa_new_notification(
         "attention_kind".to_string(),
         serde_json::Value::String(opts.kind.as_extras_str().to_string()),
     );
-    if let Some(url) = &opts.visual_handoff_url {
-        extras.insert(
-            "visual_handoff_url".to_string(),
-            serde_json::Value::String(url.clone()),
-        );
+    // The handoff URL drives the adapter's browser session for whoever holds
+    // it: it travels only in the person-answered secret channel, for every
+    // AMPA kind (`AmpaAccountFlagged`, which operators route through
+    // escalated sinks, included), never as an ordinary extra.
+    let handoff_url = opts.visual_handoff_url.as_deref().filter(|url| carries_handoff_secret(url));
+    if handoff_url.is_some() {
+        crate::person_answer::mark_person_answered(&mut extras, handoff_url);
     }
     let extras = serde_json::Value::Object(extras);
 
@@ -787,6 +831,12 @@ pub fn build_ampa_new_notification(
 ///   * `Err(RouterError::Timeout(notification_id))` when the wait
 ///     window elapsed without a response.
 ///   * `Err(other RouterError)` on transport / store / sink errors.
+///
+/// A request carrying a handoff URL is person-answered
+/// ([`AmpaAttentionOpts::visual_handoff_url`]): the person answers it from
+/// the signed-in inbox, and an ordinary answer (the adapter's, an agent's,
+/// an inline sink response) is refused with
+/// [`RouterError::PersonAnswerRequired`].
 ///
 /// Unlike [`request_human_attention`], this surface does **not** take
 /// a [`SessionTtlGuard`] hook — AMPA UI-automation adapters that bind
@@ -1823,5 +1873,206 @@ mod tests {
         // expires_at populated when expires_in_secs is Some.
         assert!(body.expires_at.is_some());
         assert!(body.expect_response);
+    }
+
+    // ---- The handoff URL is a bearer secret --------------------------------
+    //
+    // Whoever holds a handoff URL drives the live browser or desktop session
+    // behind it. Wherever the AMPA bridge or the desktop wrapper publishes
+    // one, it travels in the person-answered secret channel
+    // (`crate::person_answer`): the request is person-answered, the URL sits
+    // in the one extras slot that the person's inbox delivery keeps and every
+    // other sink and read gets redacted, and nothing else in the request names
+    // it. `tests/request_attention_handoff_secret.rs` drives the same requests
+    // through the real router, sinks, REST reads and logs.
+
+    /// A fresh handoff URL and its token (the last path segment, which opens
+    /// the session).
+    fn fresh_handoff_url() -> (String, String) {
+        let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        (format!("https://host.example/screencast/{token}"), token)
+    }
+
+    /// Every sink a request can be delivered to besides the person's inbox:
+    /// the built-in ones and a third-party pager.
+    const NON_PERSON_SINK_IDS: [&str; 8] = [
+        crate::CHAT_SESSION_SINK_ID,
+        crate::AGENT_SESSION_SINK_ID,
+        crate::EMAIL_SINK_ID,
+        crate::SMS_SINK_ID,
+        crate::WEBHOOK_SINK_ID,
+        crate::PUSH_SINK_ID,
+        crate::SCREEN_SINK_ID,
+        "ext.acme.pager",
+    ];
+
+    /// Assert that `body`, a request published with handoff `url` (whose token
+    /// is `token`), carries it only in the person-answered secret channel: the
+    /// request is person-answered; outside the secret slot nothing in it names
+    /// the URL; a read without the person's credential and every sink but the
+    /// inbox get it without the URL; the person's inbox delivery keeps it (the
+    /// control).
+    fn assert_url_only_in_the_secret_channel(body: &NewNotification, url: &str, token: &str) {
+        use crate::person_answer::{
+            VISUAL_HANDOFF_URL_EXTRAS_KEY, notification_for_sink, redact_person_only_extras,
+            requires_person_answer,
+        };
+        let names_it = |notification: &Notification| {
+            let text = serde_json::to_string(notification).expect("serialize");
+            text.contains(url) || text.contains(token)
+        };
+        let notification = MockNotificationRouter::into_notification(body);
+        assert!(
+            requires_person_answer(&notification),
+            "a request carrying a handoff URL must be person-answered: {}",
+            body.payload.extras
+        );
+
+        let mut outside_the_slot = notification.clone();
+        if let Some(extras) = outside_the_slot.payload.extras.as_object_mut() {
+            extras.remove(VISUAL_HANDOFF_URL_EXTRAS_KEY);
+        }
+        assert!(
+            !names_it(&outside_the_slot),
+            "only the secret slot may name the handoff URL"
+        );
+
+        let mut read_by_others = notification.clone();
+        redact_person_only_extras(&mut read_by_others);
+        assert!(
+            !names_it(&read_by_others),
+            "a read without the person's credential returns the handoff URL"
+        );
+
+        for sink_id in NON_PERSON_SINK_IDS {
+            assert!(
+                !names_it(&*notification_for_sink(&notification, sink_id)),
+                "sink {sink_id} would be handed the handoff URL"
+            );
+        }
+
+        let inbox = notification_for_sink(&notification, crate::WEBUI_INBOX_SINK_ID);
+        assert_eq!(
+            inbox.payload.extras.get(VISUAL_HANDOFF_URL_EXTRAS_KEY).and_then(|v| v.as_str()),
+            Some(url),
+            "control: the person's inbox delivery keeps the handoff URL"
+        );
+    }
+
+    /// `build_ampa_new_notification`, for every attention kind (so for
+    /// `AmpaAttention` and for `AmpaAccountFlagged`): the handoff URL travels
+    /// only in the person-answered secret channel. Without a URL (or with an
+    /// empty one, which opens nothing) the request has no secret: it stays an
+    /// ordinary request, with no URL key at all.
+    #[test]
+    fn ampa_builder_carries_the_handoff_url_only_in_the_person_answered_secret_channel() {
+        use AttentionKind::*;
+        for kind in [
+            TwoFactor,
+            Captcha,
+            LoginExpired,
+            Attention,
+            AccountFlagged,
+            TosPrompt,
+        ] {
+            let (url, token) = fresh_handoff_url();
+            let mut opts = ampa_sample_opts();
+            opts.kind = kind;
+            opts.visual_handoff_url = Some(url.clone());
+            let body = build_ampa_new_notification(&sample_recipient(), &opts);
+            assert_eq!(body.kind, kind.to_ampa_notification_kind());
+            assert_url_only_in_the_secret_channel(&body, &url, &token);
+        }
+
+        for absent in [None, Some(String::new())] {
+            let mut opts = ampa_sample_opts();
+            opts.visual_handoff_url = absent.clone();
+            let body = build_ampa_new_notification(&sample_recipient(), &opts);
+            let notification = MockNotificationRouter::into_notification(&body);
+            assert!(
+                !crate::person_answer::requires_person_answer(&notification),
+                "{absent:?}: no secret, so an ordinary request"
+            );
+            assert!(
+                body.payload.extras.get("visual_handoff_url").is_none(),
+                "{absent:?}: no handoff URL key"
+            );
+        }
+    }
+
+    /// `ampa_request_human_attention` hands the router the `AmpaAttention`
+    /// and `AmpaAccountFlagged` requests with their handoff URL only in the
+    /// person-answered secret channel.
+    #[tokio::test]
+    async fn ampa_bridge_publishes_the_handoff_url_only_in_the_person_answered_secret_channel() {
+        for kind in [AttentionKind::TwoFactor, AttentionKind::AccountFlagged] {
+            let router = MockNotificationRouter::new(Some(ResponsePayload::Acknowledge));
+            let (url, token) = fresh_handoff_url();
+            let mut opts = ampa_sample_opts();
+            opts.kind = kind;
+            opts.visual_handoff_url = Some(url.clone());
+            ampa_request_human_attention(&router, sample_recipient(), "tenant-A".to_string(), opts)
+                .await
+                .expect("ampa_request_human_attention");
+            let recorded = router.recorded();
+            assert_eq!(recorded.len(), 1, "exactly one publish");
+            assert_eq!(recorded[0].kind, kind.to_ampa_notification_kind());
+            assert_url_only_in_the_secret_channel(&recorded[0], &url, &token);
+        }
+    }
+
+    /// The desktop wrapper hands the router its handoff URL (the resolver's,
+    /// or the caller's over it) only in the person-answered secret channel;
+    /// without one the request stays ordinary.
+    #[tokio::test]
+    async fn desktop_wrapper_publishes_the_handoff_url_only_in_the_person_answered_secret_channel()
+    {
+        let (resolved, resolved_token) = fresh_handoff_url();
+        let resolver = StaticHandoffResolver(Some(resolved.clone()));
+        let router = MockNotificationRouter::new(Some(ResponsePayload::Acknowledge));
+        desktop_request_human_attention(
+            &router,
+            sample_recipient(),
+            "tenant-A".to_string(),
+            desktop_sample_opts(),
+            Some(&resolver),
+            None,
+        )
+        .await
+        .expect("desktop request_human_attention");
+        assert_url_only_in_the_secret_channel(&router.recorded()[0], &resolved, &resolved_token);
+
+        let (supplied, supplied_token) = fresh_handoff_url();
+        let mut opts = desktop_sample_opts();
+        opts.visual_handoff_url = Some(supplied.clone());
+        let router = MockNotificationRouter::new(Some(ResponsePayload::Acknowledge));
+        desktop_request_human_attention(
+            &router,
+            sample_recipient(),
+            "tenant-A".to_string(),
+            opts,
+            Some(&resolver),
+            None,
+        )
+        .await
+        .expect("desktop request_human_attention");
+        assert_url_only_in_the_secret_channel(&router.recorded()[0], &supplied, &supplied_token);
+
+        let router = MockNotificationRouter::new(Some(ResponsePayload::Acknowledge));
+        desktop_request_human_attention(
+            &router,
+            sample_recipient(),
+            "tenant-A".to_string(),
+            desktop_sample_opts(),
+            Some(&StaticHandoffResolver(None)),
+            None,
+        )
+        .await
+        .expect("desktop request_human_attention");
+        let notification = MockNotificationRouter::into_notification(&router.recorded()[0]);
+        assert!(
+            !crate::person_answer::requires_person_answer(&notification),
+            "no handoff URL, no secret: an ordinary request"
+        );
     }
 }

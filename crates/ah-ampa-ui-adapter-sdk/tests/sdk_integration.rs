@@ -19,6 +19,10 @@
 //!    router is consulted: the inbox stays empty.
 //! 4. The correlation_id helpers ([`PendingCorrelations`]) round-trip
 //!    a response payload.
+//! 5. The request's handoff URL, a bearer secret (whoever holds it drives
+//!    the adapter's browser session), travels only in the person-answered
+//!    secret channel: a read without the person's credential and every sink
+//!    but the person's inbox get the request without it.
 //!
 //! Every test opens a fresh on-disk sqlite database in a tempdir; the
 //! spec forbids `:memory:` so the database is a real file the TtlReaper
@@ -30,14 +34,20 @@ use ah_ampa_ui_adapter_sdk::{
     allows_human_attention,
 };
 use ah_notification_routing::{
-    AttentionKind, BasicNotificationRouter, ContentFormat, ListNotificationsFilters,
-    NotificationKind, NotificationRecipient, NotificationSource, NotificationStore,
-    ResponsePayload, SinkRegistry, Urgency, WebUiInboxSink,
+    AttentionKind, BasicNotificationRouter, CHAT_SESSION_SINK_ID, ContentFormat, EMAIL_SINK_ID,
+    ListNotificationsFilters, NotificationKind, NotificationRecipient, NotificationSource,
+    NotificationStore, PUSH_SINK_ID, ResponsePayload, SMS_SINK_ID, SinkRegistry, Urgency,
+    WEBHOOK_SINK_ID, WEBUI_INBOX_SINK_ID, WebUiInboxSink, notification_for_sink,
+    redact_person_only_extras, requires_person_answer,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use std::str::FromStr;
 use std::sync::Arc;
 use tempfile::TempDir;
+
+/// The handoff URL the sample request carries: the adapter's screencast of
+/// its bound browser profile, which opens that live session to its holder.
+const HANDOFF_URL: &str = "https://host.example/screencast/mastodon-1";
 
 /// Build a fresh router backed by a per-test sqlite tempfile (NOT
 /// `:memory:` — the spec forbids it) plus the WebUI inbox sink.  Returns
@@ -97,7 +107,7 @@ fn sample_attention_opts() -> AmpaAttentionOpts {
         expect_response: false,
         response_schema: None,
         expires_in_secs: None,
-        visual_handoff_url: Some("https://host.example/screencast/mastodon-1".to_string()),
+        visual_handoff_url: Some(HANDOFF_URL.to_string()),
     }
 }
 
@@ -154,14 +164,45 @@ async fn sdk_integration_publishes_attention_with_real_router() {
     assert_eq!(n.source.kind_str(), "ampa_adapter");
     assert_eq!(n.source.ref_str().as_deref(), Some("mastodon-install-77"));
 
-    // The visual_handoff_url is preserved verbatim from the opts.
-    let url = n
-        .payload
-        .extras
-        .get("visual_handoff_url")
-        .and_then(|v| v.as_str())
-        .expect("visual_handoff_url present");
-    assert_eq!(url, "https://host.example/screencast/mastodon-1");
+    // The handoff URL is a bearer secret: whoever holds it drives the
+    // adapter's browser session. It travels only in the person-answered
+    // secret channel, so a read without the person's credential, and every
+    // sink but the person's inbox, get the request without it.
+    assert!(
+        requires_person_answer(n),
+        "a request carrying a handoff URL must be person-answered: {}",
+        n.payload.extras
+    );
+    let mut read_by_others = n.clone();
+    redact_person_only_extras(&mut read_by_others);
+    let read = serde_json::to_string(&read_by_others).expect("serialize");
+    assert!(
+        !read.contains(HANDOFF_URL),
+        "a read without the person's credential returns the handoff URL: {read}"
+    );
+    for sink_id in [
+        CHAT_SESSION_SINK_ID,
+        EMAIL_SINK_ID,
+        SMS_SINK_ID,
+        WEBHOOK_SINK_ID,
+        PUSH_SINK_ID,
+    ] {
+        let handed = serde_json::to_string(&*notification_for_sink(n, sink_id)).expect("serialize");
+        assert!(
+            !handed.contains(HANDOFF_URL),
+            "sink {sink_id} would be handed the handoff URL: {handed}"
+        );
+    }
+    // The control: the person's channel, the inbox row the daemon serves to
+    // the person's credential alone, still carries it.
+    assert_eq!(
+        notification_for_sink(n, WEBUI_INBOX_SINK_ID)
+            .payload
+            .extras
+            .get("visual_handoff_url")
+            .and_then(|v| v.as_str()),
+        Some(HANDOFF_URL),
+    );
 }
 
 #[tokio::test]

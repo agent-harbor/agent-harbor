@@ -1,7 +1,9 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Requests only the person may answer (BRW-AREQ2's browser handoffs).
+//! Requests only the person may answer: BRW-AREQ2's browser handoffs, and
+//! the AMPA and desktop attention requests that carry a handoff URL
+//! ([`crate::request_attention`]).
 //!
 //! A handoff (`ah.requestHumanAttention` of an `ah browser` script) measures
 //! the *person's* time and resumes the agent on the person's word, so an
@@ -11,8 +13,8 @@
 //!
 //! - The publisher marks the notification **person-answered**
 //!   (`payload.extras.answer_by = "person"`, [`ANSWER_BY_EXTRAS_KEY`]) in the
-//!   same insert that creates it, so there is no window in which it can be
-//!   answered as an ordinary notification.
+//!   same insert that creates it ([`mark_person_answered`]), so there is no
+//!   window in which it can be answered as an ordinary notification.
 //! - [`crate::record_response`] and [`crate::record_level_triggered_response`]
 //!   — the path every ordinary answer takes (the daemon's `/respond` without
 //!   a person's credential, an inline sink response, any other in-process
@@ -99,6 +101,32 @@ impl PersonAnswerVia {
 pub fn requires_person_answer(notification: &Notification) -> bool {
     notification.payload.extras.get(ANSWER_BY_EXTRAS_KEY).and_then(Value::as_str)
         == Some(ANSWER_BY_PERSON)
+}
+
+/// Mark the extras of a notification about to be published person-answered,
+/// with `handoff_url`, when there is one, as its secret: in the one slot
+/// ([`VISUAL_HANDOFF_URL_EXTRAS_KEY`]) that the person's inbox delivery keeps
+/// and every other sink and read gets redacted ([`notification_for_sink`],
+/// [`redact_person_only_extras`]).
+///
+/// A handoff URL is a bearer secret: whoever holds it drives the live session
+/// behind it. A publisher writes one only through this function, in the
+/// insert that creates the notification, so it is never an ordinary extra,
+/// which every sink and every read sees.
+pub fn mark_person_answered(
+    extras: &mut serde_json::Map<String, Value>,
+    handoff_url: Option<&str>,
+) {
+    extras.insert(
+        ANSWER_BY_EXTRAS_KEY.to_string(),
+        Value::String(ANSWER_BY_PERSON.to_string()),
+    );
+    if let Some(url) = handoff_url {
+        extras.insert(
+            VISUAL_HANDOFF_URL_EXTRAS_KEY.to_string(),
+            Value::String(url.to_string()),
+        );
+    }
 }
 
 /// The answer proof for notification `id` whose secret is `secret`: the hex
