@@ -86,7 +86,7 @@ pub use audit::{AuditDecision, AuditEntry, AuditLog, default_audit_path};
 pub use domain::{DomainApprovalRequest, EgressGrantSink, RecordingGrantSink, normalize_host};
 pub use parse::{ParseError, RawInvocation, parse_invocation};
 pub use policy::{PolicyEngine, PolicyError};
-pub use store::{SessionStore, UserStore, default_user_store_path};
+pub use store::{ApprovalKey, SessionStore, UserStore, default_user_store_path};
 
 #[cfg(unix)]
 pub use arming::{
@@ -148,7 +148,10 @@ pub enum ElevationKind {
 }
 
 /// The identity a privileged command should run as.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Part of the key every persisted approval is stored under
+/// ([`ApprovalKey`]), hence the `Ord` and `Hash` impls.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum RunAsIdentity {
     /// The platform superuser (`root` / `Administrator`).
     Root,

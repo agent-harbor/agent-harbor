@@ -26,7 +26,7 @@ use crate::approval::{ApprovalDecider, ApprovalOutcome, RequestIdSource, SudoApp
 use crate::arming::{self, Keepalive};
 use crate::audit::{AuditDecision, AuditEntry, AuditLog};
 use crate::domain::{DomainApprovalRequest, EgressGrantSink, normalize_host};
-use crate::store::{SessionStore, UserStore};
+use crate::store::{ApprovalKey, SessionStore, UserStore};
 use crate::transport::{
     BrokerRequest, BrokerResponse, DomainRequest, FD_COUNT, RequestKind, close_fds, peer_identity,
     recv_request_with_fds, send_response,
@@ -544,15 +544,19 @@ fn escalate(
     fds: &[std::os::unix::io::RawFd],
     reason: &crate::OutcomeReason,
 ) -> BrokerResponse {
-    let command = inv.canonical_command();
+    // Persisted decisions are keyed by (run-as identity, canonical command),
+    // the pair the human sees in the prompt: a decision about a command run as
+    // one identity never answers for the same command run as another.
+    let key = ApprovalKey::for_invocation(inv);
+    let command = key.command();
 
     // 1. Persisted session decision wins (auto-allow / auto-deny, no prompt).
-    if let Some(decision) = ctx.session_store.lookup(&command) {
+    if let Some(decision) = ctx.session_store.lookup(&key) {
         return ctx.apply_persisted(inv, request, fds, decision, "session");
     }
     // 2. Persisted user decision next.
     if let Some(store) = &ctx.user_store {
-        if let Some(decision) = store.lookup(&command) {
+        if let Some(decision) = store.lookup(&key) {
             return ctx.apply_persisted(inv, request, fds, decision, "user");
         }
     }
@@ -562,7 +566,7 @@ fn escalate(
         let msg = reason.deny_message(ctx.engine.allow_dynamic());
         ctx.audit_decision(
             &inv.peer,
-            &command,
+            command,
             AuditDecision::Deny,
             None,
             Some("no approval decider configured".to_string()),
@@ -576,7 +580,7 @@ fn escalate(
         id: ctx.ids.next(),
         session_id: ctx.session_id.clone(),
         requester: inv.peer.clone(),
-        command: command.clone(),
+        command: command.to_string(),
         reason: request.reason.clone(),
         cwd: request.cwd.clone(),
         run_as: inv.run_as.display().to_string(),
@@ -584,7 +588,7 @@ fn escalate(
     };
     ctx.audit_decision(
         &inv.peer,
-        &command,
+        command,
         AuditDecision::Escalate,
         None,
         request.reason.clone(),
@@ -598,7 +602,7 @@ fn escalate(
         Err(e) => {
             ctx.audit_decision(
                 &inv.peer,
-                &command,
+                command,
                 AuditDecision::Deny,
                 None,
                 Some(format!("approval failed: {e}")),
@@ -608,21 +612,23 @@ fn escalate(
         }
     };
 
-    ctx.apply_decision(inv, request, fds, outcome, &command)
+    ctx.apply_decision(inv, request, fds, outcome, &key)
 }
 
 impl BrokerContext {
-    /// Apply a freshly-made approval decision: persist it at the requested scope,
-    /// then run (allow) or deny.
+    /// Apply a freshly-made approval decision: persist it under `key` (the
+    /// invocation's run-as identity and canonical command) at the requested
+    /// scope, then run (allow) or deny.
     fn apply_decision(
         &self,
         inv: &SudoInvocation,
         request: &BrokerRequest,
         fds: &[std::os::unix::io::RawFd],
         outcome: ApprovalOutcome,
-        command: &str,
+        key: &ApprovalKey,
     ) -> BrokerResponse {
         let decision = outcome.decision.clone();
+        let command = key.command();
 
         // Persist according to scope.
         match &decision {
@@ -632,7 +638,7 @@ impl BrokerContext {
             | Decision::DenyPersist {
                 scope: crate::PolicyScope::Session,
             } => {
-                self.session_store.record(command, decision.clone());
+                self.session_store.record(key, decision.clone());
             }
             Decision::AllowPersist {
                 scope: crate::PolicyScope::User,
@@ -644,7 +650,7 @@ impl BrokerContext {
                     // A user-store write failure must not turn an allow into a
                     // silent run with no record: log it, but the decision stands
                     // for this invocation (the human explicitly approved it).
-                    let _ = store.record(command, decision.clone());
+                    let _ = store.record(key, decision.clone());
                 }
             }
             _ => {}
@@ -657,7 +663,7 @@ impl BrokerContext {
                 // (a normal, non-grant request) runs without re-prompting, even
                 // when the approver chose a one-shot `Allow`.
                 self.session_store.record(
-                    command,
+                    key,
                     Decision::AllowPersist {
                         scope: crate::PolicyScope::Session,
                     },
@@ -984,6 +990,226 @@ mod tests {
             decider.call_count(),
             1,
             "second identical invocation must be auto-denied without prompting"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Persisted approvals are keyed by (run-as identity, canonical command).
+    //
+    // Spec § Decision values: `AllowPersist` auto-approves *identical*
+    // invocations, and the identity a command runs as is part of the
+    // invocation (`SudoInvocation::run_as`). Approving a command as `nobody`
+    // must therefore never auto-approve the same command as root. The probes
+    // below are `request-sudo` grants (`grant_only`), which run nothing: they
+    // show whether the broker auto-approved (the decider was not consulted) or
+    // prompted (it was).
+    // -----------------------------------------------------------------------
+
+    /// A `request-sudo`-style probe for `args`: decided, never run.
+    fn grant_probe(args: &[&str]) -> BrokerRequest {
+        BrokerRequest {
+            grant_only: true,
+            ..req(args)
+        }
+    }
+
+    /// Send one grant probe through the real decision path.
+    fn probe(ctx: &BrokerContext, args: &[&str]) -> BrokerResponse {
+        let fds = open_devnull_fds();
+        let resp = evaluate_and_run(ctx, &grant_probe(args), &verified_peer(), &fds);
+        close_fds(&fds);
+        resp
+    }
+
+    /// A context for the broker session `session_id` over the user store at
+    /// `user_store_path`. Two of these over one path model two sessions of the
+    /// same user, which is what the user store spans.
+    fn session_ctx(
+        dir: &Path,
+        session_id: &str,
+        user_store_path: &Path,
+        decider: Arc<dyn ApprovalDecider>,
+    ) -> BrokerContext {
+        let mut config = BrokerConfig::new(
+            dir.join(format!("{session_id}.sock")),
+            "echo *".to_string(),
+            true,
+        );
+        config.session_id = session_id.to_string();
+        let audit = AuditLog::to_file(dir.join(format!("{session_id}-audit.jsonl")));
+        let user_store = UserStore::open(user_store_path.to_path_buf()).unwrap();
+        BrokerContext::with_audit(&config, Some(decider), Some(user_store), audit).unwrap()
+    }
+
+    // `AllowPersist{Session}` given for `id` as `nobody` must not auto-approve
+    // `id` as root; the same identity and command still auto-approves.
+    #[test]
+    fn test_session_store_allow_as_nobody_does_not_auto_approve_root() {
+        let mock: MockDecider =
+            MockDecider::new(ApprovalOutcome::decision(Decision::AllowPersist {
+                scope: PolicyScope::Session,
+            }));
+        let decider: Arc<dyn ApprovalDecider> = Arc::new(mock.clone());
+        let (ctx, _dir) = test_ctx("echo *", true, Some(decider));
+
+        // The human approves `id` as `nobody` for the rest of the session.
+        let first = probe(&ctx, &["sudo", "-u", "nobody", "id"]);
+        assert_eq!(first.status, 0, "approved grant exits 0: {:?}", first.error);
+        assert_eq!(mock.call_count(), 1, "the first request prompts");
+
+        // Control: the same identity and command is auto-approved.
+        let again = probe(&ctx, &["sudo", "-u", "nobody", "id"]);
+        assert_eq!(
+            again.status, 0,
+            "same identity auto-approves: {:?}",
+            again.error
+        );
+        assert_eq!(
+            mock.call_count(),
+            1,
+            "the same identity and command must not prompt again"
+        );
+
+        // The same command as root is a different invocation: it must prompt.
+        let _ = probe(&ctx, &["sudo", "id"]);
+        assert_eq!(
+            mock.call_count(),
+            2,
+            "a session approval of `id` as nobody must not auto-approve `id` as root"
+        );
+        assert_eq!(mock.asked()[1].run_as, "root", "the prompt must name root");
+    }
+
+    // `AllowPersist{User}` given for `id` as `nobody` in one session must not
+    // auto-approve `id` as root in the next session, which shares the user
+    // store; the same identity and command still auto-approves there.
+    #[test]
+    fn test_user_store_allow_as_nobody_does_not_auto_approve_root_next_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let user_store_path = dir.path().join("sudo-allowlist.json");
+
+        // Session 1: the human approves `id` as `nobody` for the user.
+        let approver = MockDecider::new(ApprovalOutcome::decision(Decision::AllowPersist {
+            scope: PolicyScope::User,
+        }));
+        let first_session = session_ctx(
+            dir.path(),
+            "sess-1",
+            &user_store_path,
+            Arc::new(approver.clone()),
+        );
+        let granted = probe(&first_session, &["sudo", "-u", "nobody", "id"]);
+        assert_eq!(
+            granted.status, 0,
+            "approved grant exits 0: {:?}",
+            granted.error
+        );
+        assert_eq!(approver.call_count(), 1, "the first request prompts");
+        drop(first_session);
+
+        // Session 2 starts with an empty session store, so only the user store
+        // carries the approval. Its human denies whatever it is asked.
+        let denier: MockDecider = MockDecider::new(ApprovalOutcome::deny());
+        let next_session = session_ctx(
+            dir.path(),
+            "sess-2",
+            &user_store_path,
+            Arc::new(denier.clone()),
+        );
+
+        // Control: the same identity and command is auto-approved.
+        let again = probe(&next_session, &["sudo", "-u", "nobody", "id"]);
+        assert_eq!(
+            again.status, 0,
+            "a user approval carries over to the next session: {:?}",
+            again.error
+        );
+        assert_eq!(
+            denier.call_count(),
+            0,
+            "the same identity and command must not prompt"
+        );
+
+        // The same command as root must prompt, and is refused here.
+        let as_root = probe(&next_session, &["sudo", "id"]);
+        assert_eq!(
+            denier.call_count(),
+            1,
+            "a user approval of `id` as nobody must not auto-approve `id` as root"
+        );
+        assert_eq!(
+            as_root.status, 126,
+            "the refused prompt denies: {:?}",
+            as_root.error
+        );
+        assert_eq!(
+            denier.asked()[0].run_as,
+            "root",
+            "the prompt must name root"
+        );
+    }
+
+    // A user store written before approvals carried an identity holds
+    // command-only keys. Loading it must drop them, never map them to root (or
+    // to any other identity): the command prompts again as every identity.
+    #[test]
+    fn test_user_store_legacy_command_only_entry_no_longer_auto_approves() {
+        let dir = tempfile::tempdir().unwrap();
+        let user_store_path = dir.path().join("sudo-allowlist.json");
+
+        // The exact command string the broker computes for `sudo id` on this
+        // host (the program is resolved and canonicalized against PATH).
+        let engine = PolicyEngine::new("echo *", true).unwrap();
+        let command = engine
+            .normalize(
+                ElevationKind::Sudo,
+                &["sudo".to_string(), "id".to_string()],
+                PathBuf::from("/tmp"),
+                verified_peer(),
+            )
+            .unwrap()
+            .canonical_command();
+
+        // The legacy on-disk shape, written literally: a flat
+        // `{command: decision}` object approving that command for the user.
+        let legacy = format!(
+            r#"{{ {}: {{ "AllowPersist": {{ "scope": "User" }} }} }}"#,
+            serde_json::to_string(&command).unwrap()
+        );
+        std::fs::write(&user_store_path, legacy).unwrap();
+
+        let denier = MockDecider::new(ApprovalOutcome::deny());
+        let ctx = session_ctx(
+            dir.path(),
+            "sess-legacy",
+            &user_store_path,
+            Arc::new(denier.clone()),
+        );
+
+        // As root: the legacy entry is never read as a root approval.
+        let as_root = probe(&ctx, &["sudo", "id"]);
+        assert_eq!(
+            denier.call_count(),
+            1,
+            "a command-only legacy approval must not auto-approve `id` as root"
+        );
+        assert_eq!(
+            as_root.status, 126,
+            "the refused prompt denies: {:?}",
+            as_root.error
+        );
+
+        // As another identity: the entry is dropped, not re-keyed to anyone.
+        let as_nobody = probe(&ctx, &["sudo", "-u", "nobody", "id"]);
+        assert_eq!(
+            denier.call_count(),
+            2,
+            "a command-only legacy approval must not auto-approve `id` as nobody"
+        );
+        assert_eq!(
+            as_nobody.status, 126,
+            "the refused prompt denies: {:?}",
+            as_nobody.error
         );
     }
 }

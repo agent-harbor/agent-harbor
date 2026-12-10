@@ -444,6 +444,164 @@ fn test_allow_persist_session_skips_second_prompt() {
     shim.cleanup();
 }
 
+/// Persisted approvals are keyed by (run-as identity, canonical command): an
+/// `AllowPersist{Session}` given for `sudo -u nobody <cmd>` must not let
+/// `sudo <cmd>` run as root without a prompt, while the same identity and
+/// command still runs unprompted (the control).
+#[test]
+fn e2e_session_store_approval_as_nobody_prompts_again_as_root() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let broker_bin = broker_bin();
+    let shim = Shim::create(&broker_bin).unwrap();
+    let fake_sudo = write_fake_sudo(&shim.dir);
+    unsafe { std::env::set_var("AH_SUDO_REAL_SUDO", &fake_sudo) };
+
+    let mock: MockDecider = MockDecider::new(ApprovalOutcome::decision(Decision::AllowPersist {
+        scope: PolicyScope::Session,
+    }));
+    let decider: Arc<dyn ApprovalDecider> = Arc::new(mock.clone());
+    let _running = start_broker_with_decider(
+        shim.socket_path.clone(),
+        "echo *",
+        decider,
+        shim.dir.join("audit.jsonl"),
+        shim.dir.join("sudo-allowlist.json"),
+    );
+    wait_for_socket(&shim.socket_path);
+
+    // `id -u` is not allowlisted: run as nobody, it prompts and the human
+    // approves it for the session.
+    let out = run_shim_sudo(&shim, &fake_sudo, &["-u", "nobody", "id", "-u"]);
+    assert!(
+        out.status.success(),
+        "the approved command should run; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(mock.call_count(), 1, "the first request prompts");
+
+    // Control: the same identity and command runs without a prompt.
+    let out = run_shim_sudo(&shim, &fake_sudo, &["-u", "nobody", "id", "-u"]);
+    assert!(
+        out.status.success(),
+        "the same identity and command should auto-approve; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        mock.call_count(),
+        1,
+        "the same identity and command must not prompt again"
+    );
+
+    // The same command as root must go back to the human.
+    let _ = run_shim_sudo(&shim, &fake_sudo, &["id", "-u"]);
+    assert_eq!(
+        mock.call_count(),
+        2,
+        "a session approval as nobody must not auto-approve the command as root"
+    );
+    assert_eq!(mock.asked()[1].run_as, "root", "the prompt must name root");
+
+    shim.cleanup();
+}
+
+/// The user store spans sessions, so its keys must carry the run-as identity
+/// too: `AllowPersist{User}` given in one session for `sudo -u nobody touch
+/// <marker>` must not let the next session run `sudo touch <marker>` as root
+/// unprompted. The next session's human refuses, so the command must not run.
+#[test]
+fn e2e_user_store_approval_as_nobody_does_not_run_as_root_next_session() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let broker_bin = broker_bin();
+    let first = Shim::create(&broker_bin).unwrap();
+    let fake_sudo = write_fake_sudo(&first.dir);
+    unsafe { std::env::set_var("AH_SUDO_REAL_SUDO", &fake_sudo) };
+
+    let user_store_path = first.dir.join("sudo-allowlist.json");
+    let marker = first.dir.join("RAN");
+    let marker_str = marker.to_string_lossy().into_owned();
+
+    // Session 1: the human approves `touch <marker>` as nobody for the user.
+    {
+        let approver = MockDecider::new(ApprovalOutcome::decision(Decision::AllowPersist {
+            scope: PolicyScope::User,
+        }));
+        let _running = start_broker_with_decider(
+            first.socket_path.clone(),
+            "echo *",
+            Arc::new(approver.clone()),
+            first.dir.join("audit-1.jsonl"),
+            user_store_path.clone(),
+        );
+        wait_for_socket(&first.socket_path);
+        let out = run_shim_sudo(&first, &fake_sudo, &["-u", "nobody", "touch", &marker_str]);
+        assert!(
+            out.status.success(),
+            "the approved command should run; stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(marker.exists(), "the approved command must have run");
+        assert_eq!(approver.call_count(), 1, "the first request prompts");
+    } // Session 1 ends: its broker stops and its session store is gone.
+    std::fs::remove_file(&marker).unwrap();
+
+    // Session 2: a new broker over the same user store; its human refuses.
+    let second = Shim::create(&broker_bin).unwrap();
+    let denier: MockDecider = MockDecider::new(ApprovalOutcome::deny());
+    let running = start_broker_with_decider(
+        second.socket_path.clone(),
+        "echo *",
+        Arc::new(denier.clone()),
+        second.dir.join("audit-2.jsonl"),
+        user_store_path.clone(),
+    );
+    wait_for_socket(&second.socket_path);
+
+    // Control: the same identity and command runs without a prompt.
+    let out = run_shim_sudo(&second, &fake_sudo, &["-u", "nobody", "touch", &marker_str]);
+    assert!(
+        out.status.success(),
+        "a user approval carries over to the next session; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        marker.exists(),
+        "the carried-over approval must run the command"
+    );
+    assert_eq!(
+        denier.call_count(),
+        0,
+        "the same identity and command must not prompt"
+    );
+    std::fs::remove_file(&marker).unwrap();
+
+    // As root it must prompt; the refusal means the command never runs.
+    let out = run_shim_sudo(&second, &fake_sudo, &["touch", &marker_str]);
+    assert_eq!(
+        denier.call_count(),
+        1,
+        "a user approval as nobody must not auto-approve the command as root"
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(126),
+        "the refused prompt denies; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !marker.exists(),
+        "the command must not run as root without an approval for root"
+    );
+    assert_eq!(
+        denier.asked()[0].run_as,
+        "root",
+        "the prompt must name root"
+    );
+
+    drop(running);
+    second.cleanup();
+    first.cleanup();
+}
+
 /// `ah agent request-sudo` GRANTS permission (it does not run the command).
 /// With the broker armed and dynamic enabled, an approving decider grants a
 /// non-allowlisted command; afterward, `sudo <cmd>` via the PATH shim runs
