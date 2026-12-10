@@ -62,6 +62,18 @@ fn read_some(tid: u32, address: u64, buffer: &mut [u8]) -> Result<usize, Errno> 
     Ok(read as usize)
 }
 
+/// Reads exactly `len` bytes at `address` in the memory of thread `tid`
+/// (a `struct timespec[2]` a call points to, for instance).
+///
+/// Fails with `EFAULT` when any of them is unreadable, as the call would.
+pub(crate) fn read_bytes(tid: u32, address: u64, len: usize) -> Result<Vec<u8>, Errno> {
+    let mut buffer = vec![0; len];
+    if address == 0 || read_some(tid, address, &mut buffer)? != len {
+        return Err(libc::EFAULT);
+    }
+    Ok(buffer)
+}
+
 /// Reads the NUL-terminated string at `address` in the memory of thread
 /// `tid`, without its NUL.
 ///

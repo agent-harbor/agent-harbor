@@ -23,20 +23,27 @@
 //!
 //! What it does then depends on the call:
 //!
-//! - **Opens** (`open`, `openat`): the supervisor opens the file
+//! - **Opens** (`open`, `openat`, `creat`): the supervisor opens the file
 //!   itself, from the descriptor it resolved (or creates it in the directory
 //!   it resolved), and installs the descriptor in the target
 //!   (`SECCOMP_IOCTL_NOTIF_ADDFD` with `SECCOMP_ADDFD_FLAG_SEND`). The target
 //!   gets exactly the file the policy allowed, whatever it changes in its
 //!   memory or the filesystem after the check.
-//! - **Inspections** (the `stat` and `access` calls): they reveal metadata
-//!   only. The supervisor audits them and lets the kernel run them
+//! - **Inspections** (the `stat`, `access`, `readlink`, `statfs`, `chdir` and
+//!   `inotify_add_watch` calls): they reveal metadata only. The supervisor
+//!   audits them and lets the kernel run them
 //!   (`SECCOMP_USER_NOTIF_FLAG_CONTINUE`).
 //! - **Executions** (`execve`, `execveat`): the policy decides, and an
 //!   allowed call runs in the kernel (`SECCOMP_USER_NOTIF_FLAG_CONTINUE`);
 //!   the supervisor cannot exec on the target's behalf. The kernel resolves
 //!   the pathname again, so a target that rewrites it between the check and
 //!   the exec runs another file: the spec accepts this for exec.
+//! - **Changes** (`mkdir`, `mknod`, `unlink`, `rmdir`, `symlink`, `rename`,
+//!   `link`, `chmod`, `chown`, `truncate`, `utimensat` and their older
+//!   forms): the policy decides, and the supervisor makes the change itself,
+//!   relative to the descriptors it resolved, and returns its result. Letting
+//!   the kernel rerun the call would let the target point it elsewhere after
+//!   the check (seccomp_unotify(2) warns against exactly that).
 //!
 //! References:
 //! - seccomp_unotify(2): <https://man7.org/linux/man-pages/man2/seccomp_unotify.2.html>
@@ -59,6 +66,11 @@ use tracing::{debug, warn};
 /// from `<linux/seccomp.h>` (`(3 << 30) | (24 << 16) | (0x21 << 8) | 1`).
 const SECCOMP_IOCTL_NOTIF_SEND: libc::c_ulong = 0xC018_2101;
 
+/// `fchmodat2(2)` (Linux 6.6): the same number on every architecture
+/// (`include/uapi/asm-generic/unistd.h`, `arch/x86/entry/syscalls/syscall_64.tbl`);
+/// the libc crate names it on x86_64 only.
+pub(crate) const SYS_FCHMODAT2: libc::c_long = 452;
+
 /// `PROC_SUPER_MAGIC`, the `f_type` statfs(2) reports for procfs
 /// (`include/uapi/linux/magic.h`).
 const PROC_SUPER_MAGIC: u64 = 0x9fa0;
@@ -74,6 +86,8 @@ pub(crate) enum Reply {
     Errno(Errno),
     /// Let the kernel run the call (`SECCOMP_USER_NOTIF_FLAG_CONTINUE`).
     Continue,
+    /// Complete the call with this return value: the supervisor made it.
+    Value(i64),
     /// Install `fd` in the target and complete the call with its number
     /// there (`SECCOMP_IOCTL_NOTIF_ADDFD` with `SECCOMP_ADDFD_FLAG_SEND`),
     /// close-on-exec when `cloexec`.
@@ -104,6 +118,7 @@ impl Reply {
             Self::Drop => return Ok(()),
             Self::Errno(errno) => respond(listener, response(0, -errno, 0)),
             Self::Continue => respond(listener, response(0, 0, SECCOMP_USER_NOTIF_FLAG_CONTINUE)),
+            Self::Value(value) => respond(listener, response(value, 0, 0)),
             Self::Inject { fd, cloexec } => {
                 let request = seccomp_notif_addfd {
                     id,
@@ -163,6 +178,15 @@ fn last_errno() -> Errno {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)
 }
 
+/// Turns a libc return value into the call's result.
+fn done(returned: libc::c_int) -> Result<Reply, Reply> {
+    if returned < 0 {
+        Err(Reply::Errno(last_errno()))
+    } else {
+        Ok(Reply::Value(i64::from(returned)))
+    }
+}
+
 /// A pathname argument: the address of the string in the target's memory
 /// and the directory descriptor a relative one starts from (`AT_FDCWD` for
 /// the working directory).
@@ -187,6 +211,20 @@ pub(crate) enum Object {
     Fd(i32),
 }
 
+/// The times a `utimensat`-family call sets: in its argument's format, at
+/// an address in the target's memory, or now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Times {
+    /// A null pointer: both times become the current time.
+    Now,
+    /// `struct timespec[2]` (`utimensat`).
+    Timespec(u64),
+    /// `struct timeval[2]` (`utimes`, `futimesat`).
+    Timeval(u64),
+    /// `struct utimbuf` (`utime`).
+    Utimbuf(u64),
+}
+
 /// A notified syscall, decoded from its number and arguments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Call {
@@ -201,6 +239,49 @@ pub(crate) enum Call {
     },
     Exec {
         object: Object,
+    },
+    Mkdir {
+        path: PathArg,
+        mode: u32,
+    },
+    Mknod {
+        path: PathArg,
+        mode: u32,
+        dev: u64,
+    },
+    Unlink {
+        path: PathArg,
+        flags: i32,
+    },
+    Symlink {
+        target: u64,
+        path: PathArg,
+    },
+    Rename {
+        from: PathArg,
+        to: PathArg,
+        flags: u32,
+    },
+    Link {
+        from: Object,
+        to: PathArg,
+    },
+    Chmod {
+        object: Object,
+        mode: u32,
+    },
+    Chown {
+        object: Object,
+        uid: u32,
+        gid: u32,
+    },
+    Truncate {
+        object: Object,
+        length: i64,
+    },
+    Utimes {
+        object: Object,
+        times: Times,
     },
 }
 
@@ -243,11 +324,96 @@ pub(crate) fn decode(nr: libc::c_long, args: &[u64; 6]) -> Option<Call> {
         libc::SYS_statx => return inspect("stat", at_object(at(0, 1), int(2))),
         libc::SYS_faccessat => return inspect("access", followed(at(0, 1))),
         libc::SYS_faccessat2 => return inspect("access", at_object(at(0, 1), int(3))),
+        // `readlinkat(fd, "")` reads the link `fd` refers to (Linux 2.6.39).
+        libc::SYS_readlinkat => {
+            return inspect(
+                "readlink",
+                Object::Path {
+                    path: at(0, 1),
+                    follow: false,
+                    empty_ok: true,
+                },
+            );
+        }
+        libc::SYS_statfs => return inspect("statfs", followed(cwd(0))),
+        libc::SYS_chdir => return inspect("chdir", followed(cwd(0))),
+        libc::SYS_inotify_add_watch => {
+            let follow = args[2] as u32 & libc::IN_DONT_FOLLOW == 0;
+            return inspect(
+                "watch",
+                Object::Path {
+                    path: cwd(1),
+                    follow,
+                    empty_ok: false,
+                },
+            );
+        }
         libc::SYS_execve => Call::Exec {
             object: followed(cwd(0)),
         },
         libc::SYS_execveat => Call::Exec {
             object: at_object(at(0, 1), int(4)),
+        },
+        libc::SYS_mkdirat => Call::Mkdir {
+            path: at(0, 1),
+            mode: args[2] as u32,
+        },
+        libc::SYS_mknodat => Call::Mknod {
+            path: at(0, 1),
+            mode: args[2] as u32,
+            dev: args[3],
+        },
+        libc::SYS_unlinkat => Call::Unlink {
+            path: at(0, 1),
+            flags: int(2),
+        },
+        libc::SYS_symlinkat => Call::Symlink {
+            target: args[0],
+            path: at(1, 2),
+        },
+        libc::SYS_renameat2 => Call::Rename {
+            from: at(0, 1),
+            to: at(2, 3),
+            flags: args[4] as u32,
+        },
+        libc::SYS_linkat => Call::Link {
+            from: Object::Path {
+                path: at(0, 1),
+                follow: int(4) & libc::AT_SYMLINK_FOLLOW != 0,
+                empty_ok: int(4) & libc::AT_EMPTY_PATH != 0,
+            },
+            to: at(2, 3),
+        },
+        libc::SYS_fchmodat => Call::Chmod {
+            object: followed(at(0, 1)),
+            mode: args[2] as u32,
+        },
+        SYS_FCHMODAT2 => Call::Chmod {
+            object: at_object(at(0, 1), int(3)),
+            mode: args[2] as u32,
+        },
+        libc::SYS_fchownat => Call::Chown {
+            object: at_object(at(0, 1), int(4)),
+            uid: args[2] as u32,
+            gid: args[3] as u32,
+        },
+        libc::SYS_truncate => Call::Truncate {
+            object: followed(cwd(0)),
+            length: args[1] as i64,
+        },
+        // A null pathname makes `utimensat` act on `dirfd` itself, as
+        // `futimens(3)` does.
+        libc::SYS_utimensat => Call::Utimes {
+            object: if args[1] == 0 {
+                Object::Fd(int(0))
+            } else {
+                at_object(at(0, 1), int(3))
+            },
+            times: if args[2] == 0 {
+                Times::Now
+            } else {
+                Times::Timespec(args[2])
+            },
         },
         _ => return decode_legacy(nr, args),
     };
@@ -266,11 +432,24 @@ fn decode_legacy(nr: libc::c_long, args: &[u64; 6]) -> Option<Call> {
         follow,
         empty_ok: false,
     };
+    let timeval = |address: u64| {
+        if address == 0 {
+            Times::Now
+        } else {
+            Times::Timeval(address)
+        }
+    };
     let call = match nr {
         libc::SYS_open => Call::Open {
             path: cwd(0),
             flags: args[1] as i32,
             mode: args[2] as u32,
+        },
+        // creat(2) is open(2) with O_CREAT | O_WRONLY | O_TRUNC.
+        libc::SYS_creat => Call::Open {
+            path: cwd(0),
+            flags: libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+            mode: args[1] as u32,
         },
         libc::SYS_stat => Call::Inspect {
             operation: "stat",
@@ -283,6 +462,94 @@ fn decode_legacy(nr: libc::c_long, args: &[u64; 6]) -> Option<Call> {
         libc::SYS_access => Call::Inspect {
             operation: "access",
             object: object(0, true),
+        },
+        libc::SYS_readlink => Call::Inspect {
+            operation: "readlink",
+            object: object(0, false),
+        },
+        libc::SYS_mkdir => Call::Mkdir {
+            path: cwd(0),
+            mode: args[1] as u32,
+        },
+        libc::SYS_mknod => Call::Mknod {
+            path: cwd(0),
+            mode: args[1] as u32,
+            dev: args[2],
+        },
+        libc::SYS_unlink => Call::Unlink {
+            path: cwd(0),
+            flags: 0,
+        },
+        libc::SYS_rmdir => Call::Unlink {
+            path: cwd(0),
+            flags: libc::AT_REMOVEDIR,
+        },
+        libc::SYS_symlink => Call::Symlink {
+            target: args[0],
+            path: cwd(1),
+        },
+        libc::SYS_rename => Call::Rename {
+            from: cwd(0),
+            to: cwd(1),
+            flags: 0,
+        },
+        libc::SYS_renameat => Call::Rename {
+            from: PathArg {
+                dirfd: args[0] as i32,
+                address: args[1],
+            },
+            to: PathArg {
+                dirfd: args[2] as i32,
+                address: args[3],
+            },
+            flags: 0,
+        },
+        // link(2) does not follow a final symbolic link on Linux.
+        libc::SYS_link => Call::Link {
+            from: object(0, false),
+            to: cwd(1),
+        },
+        libc::SYS_chmod => Call::Chmod {
+            object: object(0, true),
+            mode: args[1] as u32,
+        },
+        libc::SYS_chown => Call::Chown {
+            object: object(0, true),
+            uid: args[1] as u32,
+            gid: args[2] as u32,
+        },
+        libc::SYS_lchown => Call::Chown {
+            object: object(0, false),
+            uid: args[1] as u32,
+            gid: args[2] as u32,
+        },
+        libc::SYS_utime => Call::Utimes {
+            object: object(0, true),
+            times: if args[1] == 0 {
+                Times::Now
+            } else {
+                Times::Utimbuf(args[1])
+            },
+        },
+        libc::SYS_utimes => Call::Utimes {
+            object: object(0, true),
+            times: timeval(args[1]),
+        },
+        // A null pathname makes `futimesat` act on `dirfd` itself.
+        libc::SYS_futimesat => Call::Utimes {
+            object: if args[1] == 0 {
+                Object::Fd(args[0] as i32)
+            } else {
+                Object::Path {
+                    path: PathArg {
+                        dirfd: args[0] as i32,
+                        address: args[1],
+                    },
+                    follow: true,
+                    empty_ok: false,
+                }
+            },
+            times: timeval(args[2]),
         },
         _ => return None,
     };
@@ -369,6 +636,15 @@ impl Mediator<'_> {
         call: Call,
     ) -> Result<Reply, Reply> {
         let tid = request.pid;
+        // A device node gives access to whatever the device holds, and the
+        // supervisor's credentials may let it create one the target could
+        // not; the sandbox never needs one.
+        if let Call::Mknod { mode, .. } = call {
+            let kind = mode & libc::S_IFMT;
+            if kind == libc::S_IFCHR || kind == libc::S_IFBLK {
+                return Err(Reply::Errno(libc::EPERM));
+            }
+        }
         let status = target::status(tid)?;
         let tgid = status.tgid;
         match call {
@@ -390,10 +666,162 @@ impl Mediator<'_> {
                 self.ask(request, "execute", &found.path, &literal).await?;
                 Ok(Reply::Continue)
             }
+            Call::Mkdir { path, mode } => {
+                let (literal, entry) = self.entry(tid, tgid, path)?;
+                self.pending(listener, request)?;
+                self.ask(request, "mkdir", &entry.path, &literal).await?;
+                let mode = mode & 0o7777 & !status.umask;
+                // SAFETY: a directory descriptor and a NUL-terminated name.
+                done(unsafe { libc::mkdirat(entry.parent.as_raw_fd(), entry.name.as_ptr(), mode) })
+            }
+            Call::Mknod { path, mode, dev } => {
+                let (literal, entry) = self.entry(tid, tgid, path)?;
+                self.pending(listener, request)?;
+                self.ask(request, "create", &entry.path, &literal).await?;
+                let mode = (mode & libc::S_IFMT) | (mode & 0o7777 & !status.umask);
+                // SAFETY: a directory descriptor and a NUL-terminated name.
+                done(unsafe {
+                    libc::mknodat(entry.parent.as_raw_fd(), entry.name.as_ptr(), mode, dev)
+                })
+            }
+            Call::Unlink { path, flags } => {
+                let (literal, entry) = self.entry(tid, tgid, path)?;
+                self.pending(listener, request)?;
+                let operation = if flags & libc::AT_REMOVEDIR != 0 {
+                    "rmdir"
+                } else {
+                    "unlink"
+                };
+                self.ask(request, operation, &entry.path, &literal).await?;
+                // SAFETY: a directory descriptor and a NUL-terminated name.
+                done(unsafe {
+                    libc::unlinkat(entry.parent.as_raw_fd(), entry.name.as_ptr(), flags)
+                })
+            }
+            Call::Symlink {
+                target: contents,
+                path,
+            } => {
+                let contents =
+                    CString::new(target::read_cstring(tid, contents)?).map_err(|_| libc::EINVAL)?;
+                let (literal, entry) = self.entry(tid, tgid, path)?;
+                self.pending(listener, request)?;
+                self.ask(request, "create", &entry.path, &literal).await?;
+                // SAFETY: NUL-terminated strings and a directory descriptor.
+                done(unsafe {
+                    libc::symlinkat(
+                        contents.as_ptr(),
+                        entry.parent.as_raw_fd(),
+                        entry.name.as_ptr(),
+                    )
+                })
+            }
+            Call::Rename { from, to, flags } => {
+                let (from_literal, source) = self.entry(tid, tgid, from)?;
+                let (to_literal, destination) = self.entry(tid, tgid, to)?;
+                self.pending(listener, request)?;
+                // The renamed file becomes reachable at the destination, so
+                // the policy must let the target read it; an exchange moves
+                // both ways.
+                self.ask(request, "read", &source.path, &from_literal).await?;
+                self.ask(request, "rename", &source.path, &from_literal).await?;
+                if flags & libc::RENAME_EXCHANGE != 0 {
+                    self.ask(request, "read", &destination.path, &to_literal).await?;
+                }
+                self.ask(request, "rename", &destination.path, &to_literal).await?;
+                // SAFETY: directory descriptors and NUL-terminated names.
+                let renamed = unsafe {
+                    libc::syscall(
+                        libc::SYS_renameat2,
+                        source.parent.as_raw_fd(),
+                        source.name.as_ptr(),
+                        destination.parent.as_raw_fd(),
+                        destination.name.as_ptr(),
+                        flags,
+                    )
+                };
+                done(if renamed < 0 { -1 } else { 0 })
+            }
+            Call::Link { from, to } => {
+                let (from_literal, found) = self.locate(tid, tgid, from)?;
+                let (to_literal, destination) = self.entry(tid, tgid, to)?;
+                self.pending(listener, request)?;
+                let source = found?;
+                guard(&source, tgid)?;
+                // A second name for a file reaches its contents: the policy
+                // must let the target read and write the file itself.
+                self.ask(request, "read", &source.path, &from_literal).await?;
+                self.ask(request, "write", &source.path, &from_literal).await?;
+                self.ask(request, "create", &destination.path, &to_literal).await?;
+                let magic = magic_path(&source.fd);
+                // SAFETY: NUL-terminated strings and a directory descriptor.
+                done(unsafe {
+                    libc::linkat(
+                        libc::AT_FDCWD,
+                        magic.as_ptr(),
+                        destination.parent.as_raw_fd(),
+                        destination.name.as_ptr(),
+                        libc::AT_SYMLINK_FOLLOW,
+                    )
+                })
+            }
+            Call::Chmod { object, mode } => {
+                let (literal, found) = self.locate(tid, tgid, object)?;
+                self.pending(listener, request)?;
+                let found = found?;
+                // Linux has no mode for a symbolic link (fchmodat2(2)).
+                if matches!(object, Object::Path { follow: false, .. }) && is_symlink(&found.fd) {
+                    return Err(Reply::Errno(libc::EOPNOTSUPP));
+                }
+                guard(&found, tgid)?;
+                self.ask(request, "setattr", &found.path, &literal).await?;
+                let magic = magic_path(&found.fd);
+                // SAFETY: a NUL-terminated path.
+                done(unsafe { libc::fchmodat(libc::AT_FDCWD, magic.as_ptr(), mode, 0) })
+            }
+            Call::Chown { object, uid, gid } => {
+                let (literal, found) = self.locate(tid, tgid, object)?;
+                self.pending(listener, request)?;
+                let found = found?;
+                guard(&found, tgid)?;
+                self.ask(request, "setattr", &found.path, &literal).await?;
+                // SAFETY: an `O_PATH` descriptor and an empty path.
+                done(unsafe {
+                    libc::fchownat(
+                        found.fd.as_raw_fd(),
+                        c"".as_ptr(),
+                        uid,
+                        gid,
+                        libc::AT_EMPTY_PATH,
+                    )
+                })
+            }
+            Call::Truncate { object, length } => {
+                let (literal, found) = self.locate(tid, tgid, object)?;
+                self.pending(listener, request)?;
+                let found = found?;
+                guard(&found, tgid)?;
+                self.ask(request, "write", &found.path, &literal).await?;
+                let magic = magic_path(&found.fd);
+                // SAFETY: a NUL-terminated path.
+                done(unsafe { libc::truncate(magic.as_ptr(), length) })
+            }
+            Call::Utimes { object, times } => {
+                let times = read_times(tid, times)?;
+                let (literal, found) = self.locate(tid, tgid, object)?;
+                self.pending(listener, request)?;
+                let found = found?;
+                guard(&found, tgid)?;
+                self.ask(request, "setattr", &found.path, &literal).await?;
+                let magic = magic_path(&found.fd);
+                let times_ptr = times.as_ref().map_or(std::ptr::null(), |times| times.as_ptr());
+                // SAFETY: a NUL-terminated path and null or two timespecs.
+                done(unsafe { libc::utimensat(libc::AT_FDCWD, magic.as_ptr(), times_ptr, 0) })
+            }
         }
     }
 
-    /// Answers an `open` or `openat`: opens (or creates) the file
+    /// Answers an `open`, `openat` or `creat`: opens (or creates) the file
     /// itself and hands the target the descriptor.
     async fn open(
         &self,
@@ -673,6 +1101,15 @@ impl Mediator<'_> {
         }
     }
 
+    /// Reads the name `path` creates, removes or renames: the directory it
+    /// is in and its last component. Returns the pathname as the target
+    /// wrote it too.
+    fn entry(&self, tid: u32, tgid: u32, path: PathArg) -> Result<(String, Entry), Errno> {
+        let literal = target::read_cstring(tid, path.address)?;
+        let entry = self.entry_of(tid, tgid, path.dirfd, &literal)?;
+        Ok((String::from_utf8_lossy(&literal).into_owned(), entry))
+    }
+
     /// The directory and last component of `literal`, a pathname thread
     /// `tid` already wrote, relative to its `dirfd`.
     fn entry_of(&self, tid: u32, tgid: u32, dirfd: i32, literal: &[u8]) -> Result<Entry, Errno> {
@@ -838,6 +1275,46 @@ fn openat2(dirfd: RawFd, path: &CString, flags: i32, resolve: u64) -> Result<Own
         }
     }
     Err(libc::EAGAIN)
+}
+
+/// Reads the times a `utimensat`-family call points to, as the two
+/// `timespec`s `utimensat(2)` takes (`None` for the current time).
+fn read_times(tid: u32, times: Times) -> Result<Option<[libc::timespec; 2]>, Errno> {
+    let pair = |address: u64| -> Result<[i64; 4], Errno> {
+        let bytes = target::read_bytes(tid, address, 32)?;
+        let mut words = [0i64; 4];
+        for (word, chunk) in words.iter_mut().zip(bytes.chunks_exact(8)) {
+            *word = i64::from_ne_bytes(chunk.try_into().expect("eight bytes"));
+        }
+        Ok(words)
+    };
+    let timespec = |seconds: i64, nanoseconds: i64| libc::timespec {
+        tv_sec: seconds,
+        tv_nsec: nanoseconds,
+    };
+    Ok(match times {
+        Times::Now => None,
+        Times::Timespec(address) => {
+            let [a_sec, a_nsec, m_sec, m_nsec] = pair(address)?;
+            Some([timespec(a_sec, a_nsec), timespec(m_sec, m_nsec)])
+        }
+        Times::Timeval(address) => {
+            let [a_sec, a_usec, m_sec, m_usec] = pair(address)?;
+            if !(0..1_000_000).contains(&a_usec) || !(0..1_000_000).contains(&m_usec) {
+                return Err(libc::EINVAL);
+            }
+            Some([
+                timespec(a_sec, a_usec * 1000),
+                timespec(m_sec, m_usec * 1000),
+            ])
+        }
+        Times::Utimbuf(address) => {
+            let bytes = target::read_bytes(tid, address, 16)?;
+            let word =
+                |at: usize| i64::from_ne_bytes(bytes[at..at + 8].try_into().expect("eight bytes"));
+            Some([timespec(word(0), 0), timespec(word(8), 0)])
+        }
+    })
 }
 
 #[cfg(test)]

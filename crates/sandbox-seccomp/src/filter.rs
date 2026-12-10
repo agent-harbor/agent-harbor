@@ -231,6 +231,15 @@ pub(crate) enum FsSyscallKind {
     Access,
     /// Executes a path.
     Exec,
+    /// Reveals a path's metadata or watches it (`readlink`, `statfs`,
+    /// `chdir`, `inotify_add_watch`); the supervisor audits it and lets the
+    /// kernel run it, as it does `stat`.
+    Inspect,
+    /// Changes the namespace or a file's attributes (`mkdir`, `mknod`,
+    /// `unlink`, `rmdir`, `symlink`, `rename`, `link`, `chmod`, `chown`,
+    /// `truncate`, `utimensat`); the supervisor asks the policy and makes the
+    /// change itself.
+    Change,
 }
 
 /// A filesystem syscall the dynamic filter sends to the supervisor
@@ -242,8 +251,9 @@ type NotifiedSyscall = (libc::c_long, &'static str, FsSyscallKind);
 /// (specs/Sandboxing/Local-Sandboxing-on-Linux.md § 18).
 ///
 /// The filter's default action allows every syscall it does not name, so the
-/// gate holds only while this table names every syscall that can open, stat,
-/// probe or execute a path. `statx` and `faccessat2` are the newer forms of
+/// gate holds only while this table and [`DENIED_SYSCALLS`] together name
+/// every syscall that can open, stat, probe, execute, create, remove, rename
+/// or change a path. `statx` and `faccessat2` are the newer forms of
 /// `newfstatat` and `faccessat` (Rust's standard library and coreutils'
 /// `stat(1)` call `statx`, and glibc 2.33 and later implement `faccessat(3)`
 /// with `faccessat2`), so they go to the same handlers.
@@ -256,6 +266,25 @@ const NOTIFIED_SYSCALLS: &[NotifiedSyscall] = &[
     (libc::SYS_faccessat2, "faccessat2", FsSyscallKind::Access),
     (libc::SYS_execve, "execve", FsSyscallKind::Exec),
     (libc::SYS_execveat, "execveat", FsSyscallKind::Exec),
+    (libc::SYS_readlinkat, "readlinkat", FsSyscallKind::Inspect),
+    (libc::SYS_statfs, "statfs", FsSyscallKind::Inspect),
+    (libc::SYS_chdir, "chdir", FsSyscallKind::Inspect),
+    (
+        libc::SYS_inotify_add_watch,
+        "inotify_add_watch",
+        FsSyscallKind::Inspect,
+    ),
+    (libc::SYS_mkdirat, "mkdirat", FsSyscallKind::Change),
+    (libc::SYS_mknodat, "mknodat", FsSyscallKind::Change),
+    (libc::SYS_unlinkat, "unlinkat", FsSyscallKind::Change),
+    (libc::SYS_symlinkat, "symlinkat", FsSyscallKind::Change),
+    (libc::SYS_renameat2, "renameat2", FsSyscallKind::Change),
+    (libc::SYS_linkat, "linkat", FsSyscallKind::Change),
+    (libc::SYS_fchmodat, "fchmodat", FsSyscallKind::Change),
+    (SYS_FCHMODAT2, "fchmodat2", FsSyscallKind::Change),
+    (libc::SYS_fchownat, "fchownat", FsSyscallKind::Change),
+    (libc::SYS_truncate, "truncate", FsSyscallKind::Change),
+    (libc::SYS_utimensat, "utimensat", FsSyscallKind::Change),
 ];
 
 /// The legacy path syscalls only x86_64 has; aarch64 has only the `*at`
@@ -263,9 +292,25 @@ const NOTIFIED_SYSCALLS: &[NotifiedSyscall] = &[
 #[cfg(target_arch = "x86_64")]
 const NOTIFIED_LEGACY_SYSCALLS: &[NotifiedSyscall] = &[
     (libc::SYS_open, "open", FsSyscallKind::Open),
+    (libc::SYS_creat, "creat", FsSyscallKind::Open),
     (libc::SYS_stat, "stat", FsSyscallKind::Stat),
     (libc::SYS_lstat, "lstat", FsSyscallKind::Stat),
     (libc::SYS_access, "access", FsSyscallKind::Access),
+    (libc::SYS_readlink, "readlink", FsSyscallKind::Inspect),
+    (libc::SYS_mkdir, "mkdir", FsSyscallKind::Change),
+    (libc::SYS_mknod, "mknod", FsSyscallKind::Change),
+    (libc::SYS_unlink, "unlink", FsSyscallKind::Change),
+    (libc::SYS_rmdir, "rmdir", FsSyscallKind::Change),
+    (libc::SYS_symlink, "symlink", FsSyscallKind::Change),
+    (libc::SYS_rename, "rename", FsSyscallKind::Change),
+    (libc::SYS_renameat, "renameat", FsSyscallKind::Change),
+    (libc::SYS_link, "link", FsSyscallKind::Change),
+    (libc::SYS_chmod, "chmod", FsSyscallKind::Change),
+    (libc::SYS_chown, "chown", FsSyscallKind::Change),
+    (libc::SYS_lchown, "lchown", FsSyscallKind::Change),
+    (libc::SYS_utime, "utime", FsSyscallKind::Change),
+    (libc::SYS_utimes, "utimes", FsSyscallKind::Change),
+    (libc::SYS_futimesat, "futimesat", FsSyscallKind::Change),
 ];
 
 /// The legacy path syscalls only x86_64 has; aarch64 has only the `*at`
@@ -273,11 +318,26 @@ const NOTIFIED_LEGACY_SYSCALLS: &[NotifiedSyscall] = &[
 #[cfg(not(target_arch = "x86_64"))]
 const NOTIFIED_LEGACY_SYSCALLS: &[NotifiedSyscall] = &[];
 
+/// `fchmodat2(2)` (Linux 6.6), which the libc crate names on x86_64 only.
+const SYS_FCHMODAT2: libc::c_long = crate::mediation::SYS_FCHMODAT2;
+
+/// Path syscalls newer than the libc crate's tables; their numbers are the
+/// same on x86_64 and aarch64 (`include/uapi/asm-generic/unistd.h`,
+/// `arch/x86/entry/syscalls/syscall_64.tbl`).
+const SYS_SETXATTRAT: libc::c_long = 463; // Linux 6.13
+const SYS_GETXATTRAT: libc::c_long = 464; // Linux 6.13
+const SYS_LISTXATTRAT: libc::c_long = 465; // Linux 6.13
+const SYS_REMOVEXATTRAT: libc::c_long = 466; // Linux 6.13
+const SYS_OPEN_TREE_ATTR: libc::c_long = 467; // Linux 6.15
+const SYS_FILE_GETATTR: libc::c_long = 468; // Linux 6.17
+const SYS_FILE_SETATTR: libc::c_long = 469; // Linux 6.17
+
 /// A syscall the dynamic filter fails itself, without asking the
 /// supervisor: its number, its name and the errno.
 type DeniedSyscall = (libc::c_long, &'static str, i32);
 
-/// The path syscalls the dynamic filter fails itself.
+/// The path syscalls the dynamic filter fails itself, on every
+/// architecture.
 ///
 /// - `openat2(2)` opens a path like `openat`, but takes its flags, mode and
 ///   `RESOLVE_*` restrictions in a `struct open_how` in the caller's memory.
@@ -290,8 +350,19 @@ type DeniedSyscall = (libc::c_long, &'static str, i32);
 ///   ([`crate::deny_risky_filter`]).
 /// - io_uring runs `openat`, `statx`, `renameat`, `unlinkat`, `mkdirat`,
 ///   `symlinkat`, `linkat` and the xattr operations in the kernel, from a
-///   submission queue in memory, without any syscall this filter sees. It
-///   fails with `EPERM`, as the deny-risky filter fails it in static mode.
+///   submission queue in memory, without any syscall this filter sees.
+/// - File handles name a file without a path: `open_by_handle_at` opens one,
+///   and `name_to_handle_at` makes them.
+/// - fanotify watches whole mounts and filesystems, and can hand out
+///   descriptors of the files it reports.
+/// - The xattr calls read and write a file's extended attributes by path.
+///   `ENOTSUP` is what a filesystem without them answers, which archivers and
+///   copiers handle; the `*xattrat` and `file_*attr` calls are newer than
+///   their callers' fallbacks, so they answer `ENOSYS`.
+/// - The mount calls change what a path names, and `chroot` and `pivot_root`
+///   change the root paths resolve from; `acct`, `swapon`, `swapoff` and
+///   `quotactl` make the kernel open a path for the caller. A sandbox needs
+///   none of them, so they fail with `EPERM` like an unprivileged caller's.
 const DENIED_SYSCALLS: &[DeniedSyscall] = &[
     (libc::SYS_openat2, "openat2", libc::ENOSYS),
     (libc::SYS_io_uring_setup, "io_uring_setup", libc::EPERM),
@@ -301,7 +372,64 @@ const DENIED_SYSCALLS: &[DeniedSyscall] = &[
         "io_uring_register",
         libc::EPERM,
     ),
+    (
+        libc::SYS_name_to_handle_at,
+        "name_to_handle_at",
+        libc::EPERM,
+    ),
+    (
+        libc::SYS_open_by_handle_at,
+        "open_by_handle_at",
+        libc::EPERM,
+    ),
+    (libc::SYS_fanotify_init, "fanotify_init", libc::EPERM),
+    (libc::SYS_fanotify_mark, "fanotify_mark", libc::EPERM),
+    (libc::SYS_getxattr, "getxattr", libc::ENOTSUP),
+    (libc::SYS_lgetxattr, "lgetxattr", libc::ENOTSUP),
+    (libc::SYS_listxattr, "listxattr", libc::ENOTSUP),
+    (libc::SYS_llistxattr, "llistxattr", libc::ENOTSUP),
+    (libc::SYS_setxattr, "setxattr", libc::ENOTSUP),
+    (libc::SYS_lsetxattr, "lsetxattr", libc::ENOTSUP),
+    (libc::SYS_removexattr, "removexattr", libc::ENOTSUP),
+    (libc::SYS_lremovexattr, "lremovexattr", libc::ENOTSUP),
+    (SYS_SETXATTRAT, "setxattrat", libc::ENOSYS),
+    (SYS_GETXATTRAT, "getxattrat", libc::ENOSYS),
+    (SYS_LISTXATTRAT, "listxattrat", libc::ENOSYS),
+    (SYS_REMOVEXATTRAT, "removexattrat", libc::ENOSYS),
+    (SYS_FILE_GETATTR, "file_getattr", libc::ENOSYS),
+    (SYS_FILE_SETATTR, "file_setattr", libc::ENOSYS),
+    (libc::SYS_mount, "mount", libc::EPERM),
+    (libc::SYS_umount2, "umount2", libc::EPERM),
+    (libc::SYS_pivot_root, "pivot_root", libc::EPERM),
+    (libc::SYS_chroot, "chroot", libc::EPERM),
+    (libc::SYS_move_mount, "move_mount", libc::EPERM),
+    (libc::SYS_open_tree, "open_tree", libc::EPERM),
+    (SYS_OPEN_TREE_ATTR, "open_tree_attr", libc::EPERM),
+    (libc::SYS_fsopen, "fsopen", libc::EPERM),
+    (libc::SYS_fsconfig, "fsconfig", libc::EPERM),
+    (libc::SYS_fsmount, "fsmount", libc::EPERM),
+    (libc::SYS_fspick, "fspick", libc::EPERM),
+    (libc::SYS_mount_setattr, "mount_setattr", libc::EPERM),
+    (libc::SYS_acct, "acct", libc::EPERM),
+    (libc::SYS_swapon, "swapon", libc::EPERM),
+    (libc::SYS_swapoff, "swapoff", libc::EPERM),
+    (libc::SYS_quotactl, "quotactl", libc::EPERM),
 ];
+
+/// The legacy path syscalls only x86_64 has that the dynamic filter fails
+/// itself: `uselib(2)` maps a library by path.
+#[cfg(target_arch = "x86_64")]
+const DENIED_LEGACY_SYSCALLS: &[DeniedSyscall] = &[(libc::SYS_uselib, "uselib", libc::EPERM)];
+
+/// The legacy path syscalls only x86_64 has that the dynamic filter fails
+/// itself: none here.
+#[cfg(not(target_arch = "x86_64"))]
+const DENIED_LEGACY_SYSCALLS: &[DeniedSyscall] = &[];
+
+/// The syscalls the dynamic filter fails itself on this architecture.
+fn denied_syscalls() -> impl Iterator<Item = &'static DeniedSyscall> {
+    DENIED_SYSCALLS.iter().chain(DENIED_LEGACY_SYSCALLS)
+}
 
 /// The syscalls the dynamic filter sends to the supervisor on this
 /// architecture.
@@ -339,18 +467,17 @@ impl FilterBuilder {
         }
     }
 
-    /// Sends the filesystem syscalls of the dynamic read allow-list to the
-    /// supervisor (`SCMP_ACT_NOTIFY`), and fails the ones it cannot mediate
-    /// itself: `openat2` with `ENOSYS`, so that its callers fall back to the
-    /// gated `openat`, and io_uring with `EPERM` (see the `NOTIFIED_SYSCALLS`
-    /// and `DENIED_SYSCALLS` tables).
+    /// Sends the path syscalls of the dynamic mode to the supervisor
+    /// (`SCMP_ACT_NOTIFY`), and fails the ones it cannot mediate itself
+    /// (`openat2`, io_uring, file handles, fanotify, the xattr and mount
+    /// calls; see the `NOTIFIED_SYSCALLS` and `DENIED_SYSCALLS` tables).
     pub fn block_filesystem_operations(&mut self) -> Result<&mut Self> {
         for (syscall, name, _) in notified_syscalls() {
             debug!("Sending syscall {} ({}) to the supervisor", syscall, name);
             self.filter.add_rule(*syscall as i32, SCMP_ACT_NOTIFY, &[])?;
         }
 
-        for (syscall, name, errno) in DENIED_SYSCALLS {
+        for (syscall, name, errno) in denied_syscalls() {
             debug!(
                 "Failing syscall {} ({}) with errno {}",
                 syscall, name, errno
@@ -406,10 +533,11 @@ impl FilterBuilder {
             // Process control
             libc::SYS_wait4,
             libc::SYS_waitid,
-            // Directory operations (limited)
+            // Directory operations (limited). `chdir` takes a path, so the
+            // dynamic filter sends it to the supervisor instead
+            // (`NOTIFIED_SYSCALLS`).
             libc::SYS_getdents64,
             libc::SYS_getcwd,
-            libc::SYS_chdir,
         ];
 
         for syscall in allowed_syscalls.iter() {
@@ -1099,6 +1227,99 @@ mod tests {
                 actions.get(&number),
                 Some(&PfcAction::Errno(libc::EPERM)),
                 "{name} ({number}) must fail with EPERM in the filter; PFC:\n{pfc}"
+            );
+        }
+    }
+
+    /// Every path family the review named is sent to the supervisor or
+    /// failed by the filter; none falls through to the default action, which
+    /// allows it. The list is written out here, apart from the filter's own
+    /// tables, and each table entry has the action its table gives it.
+    #[test]
+    fn dynamic_filter_mediates_or_denies_every_path_family() {
+        let (actions, pfc) = dynamic_filter_actions();
+        let mut families: Vec<(libc::c_long, &str)> = vec![
+            (libc::SYS_readlinkat, "readlinkat"),
+            (libc::SYS_getxattr, "getxattr"),
+            (libc::SYS_lgetxattr, "lgetxattr"),
+            (libc::SYS_listxattr, "listxattr"),
+            (libc::SYS_llistxattr, "llistxattr"),
+            (libc::SYS_setxattr, "setxattr"),
+            (libc::SYS_lsetxattr, "lsetxattr"),
+            (libc::SYS_removexattr, "removexattr"),
+            (libc::SYS_lremovexattr, "lremovexattr"),
+            (SYS_SETXATTRAT, "setxattrat"),
+            (SYS_GETXATTRAT, "getxattrat"),
+            (SYS_LISTXATTRAT, "listxattrat"),
+            (SYS_REMOVEXATTRAT, "removexattrat"),
+            (libc::SYS_name_to_handle_at, "name_to_handle_at"),
+            (libc::SYS_open_by_handle_at, "open_by_handle_at"),
+            (libc::SYS_statfs, "statfs"),
+            (libc::SYS_inotify_add_watch, "inotify_add_watch"),
+            (libc::SYS_fanotify_init, "fanotify_init"),
+            (libc::SYS_fanotify_mark, "fanotify_mark"),
+            (libc::SYS_chdir, "chdir"),
+            (libc::SYS_mknodat, "mknodat"),
+            (libc::SYS_mkdirat, "mkdirat"),
+            (libc::SYS_renameat2, "renameat2"),
+            (libc::SYS_linkat, "linkat"),
+            (libc::SYS_unlinkat, "unlinkat"),
+            (libc::SYS_symlinkat, "symlinkat"),
+            (libc::SYS_fchmodat, "fchmodat"),
+            (SYS_FCHMODAT2, "fchmodat2"),
+            (libc::SYS_fchownat, "fchownat"),
+            (libc::SYS_truncate, "truncate"),
+            (libc::SYS_utimensat, "utimensat"),
+            (libc::SYS_mount, "mount"),
+            (libc::SYS_umount2, "umount2"),
+            (libc::SYS_move_mount, "move_mount"),
+            (libc::SYS_open_tree, "open_tree"),
+            (libc::SYS_fsopen, "fsopen"),
+            (libc::SYS_fsmount, "fsmount"),
+            (libc::SYS_fspick, "fspick"),
+            (libc::SYS_fsconfig, "fsconfig"),
+            (libc::SYS_mount_setattr, "mount_setattr"),
+            (libc::SYS_pivot_root, "pivot_root"),
+            (libc::SYS_chroot, "chroot"),
+        ];
+        #[cfg(target_arch = "x86_64")]
+        families.extend([
+            (libc::SYS_creat, "creat"),
+            (libc::SYS_readlink, "readlink"),
+            (libc::SYS_mknod, "mknod"),
+            (libc::SYS_mkdir, "mkdir"),
+            (libc::SYS_rename, "rename"),
+            (libc::SYS_renameat, "renameat"),
+            (libc::SYS_link, "link"),
+            (libc::SYS_unlink, "unlink"),
+            (libc::SYS_rmdir, "rmdir"),
+            (libc::SYS_symlink, "symlink"),
+            (libc::SYS_chmod, "chmod"),
+            (libc::SYS_chown, "chown"),
+            (libc::SYS_lchown, "lchown"),
+            (libc::SYS_utime, "utime"),
+            (libc::SYS_utimes, "utimes"),
+            (libc::SYS_futimesat, "futimesat"),
+        ]);
+        let unmediated: Vec<&str> = families
+            .iter()
+            .filter(|(number, _)| {
+                !matches!(
+                    actions.get(number),
+                    Some(PfcAction::Notify | PfcAction::Errno(_))
+                )
+            })
+            .map(|(_, name)| *name)
+            .collect();
+        assert!(
+            unmediated.is_empty(),
+            "allowed without the supervisor: {unmediated:?}; PFC:\n{pfc}"
+        );
+        for (number, name, errno) in denied_syscalls() {
+            assert_eq!(
+                actions.get(number),
+                Some(&PfcAction::Errno(*errno)),
+                "{name} ({number}) must fail with errno {errno} in the filter; PFC:\n{pfc}"
             );
         }
     }
