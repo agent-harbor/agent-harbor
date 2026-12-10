@@ -1,0 +1,31 @@
+#+TITLE: There is no Prometheus =/metrics= scrape of the OTel instruments on the daemon or server
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: low
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run)
+  :area: =crates/ah-rest-server/src/perf.rs:356-367=
+  :spec: =specs/OpenTelemetry-Observability-Export.md:454=
+  :class: MISSING
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  The metrics section exports "over OTLP (and optional Prometheus =/metrics=
+  scrape on the daemon/server)". The only =/metrics= route serves the hub perf
+  registry (=hub().render()=, perf.rs:356-367). None of the table's
+  instruments (=gen_ai.client.token.usage=, =ah.llm.cost.usd=, …) are exposed
+  for scraping, and no configuration enables one.
+
+* Expected
+
+  An optional Prometheus exporter for the OTel meter provider, or the sentence
+  is removed.
+
+* Reproduction / test idea
+
+  With the metrics listener on: =curl <listener>/metrics | grep
+  gen_ai_client_token_usage= should match.

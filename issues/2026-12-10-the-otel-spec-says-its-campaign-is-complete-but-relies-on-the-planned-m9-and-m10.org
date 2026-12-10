@@ -1,0 +1,46 @@
+#+TITLE: OpenTelemetry-Observability-Export.md says its campaign is complete, but its body relies on M8 (in progress) and M9/M10 (planned)
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: medium
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run)
+  :area: =crates/ah-rest-server/src/campaign_telemetry.rs:71-86=, =crates/ah-otel/src/launch.rs:132-139=, :166-197, =crates/ah-otel/src/trace_context.rs:382-395=, =crates/ah-cli/src/telemetry.rs:416-423=
+  :spec: =specs/OpenTelemetry-Observability-Export.md:33-35= vs :178-186, :343, :475-481, :949; =milestones/2026-10-22-OpenTelemetry-Observability-Export.milestones.org:1306-1360=
+  :class: CONTRADICTS
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  The status block says "The campaign is complete: milestones M0–M7, all
+  completed" and mentions no later milestone. The body states as current
+  behaviour three things that the milestone file has as M9/M10, =planned=, and
+  that the code does not do:
+  - =ah.task_id= on every span and on the campaign span (:343, :949). No
+    span carries it: campaign_telemetry.rs:71-86 sets the campaign, session,
+    org and team ids only; =LaunchSessionAttributes= has no task field; =rg
+    'ah\.task_id' crates= is empty.
+  - Session span ids derived from the session id *and its execution epoch*
+    (:178-186). =SessionTraceIds::derive= uses the session id alone
+    (trace_context.rs:382-395), so a relaunched session reuses its earlier
+    execution's =ah.session= and =ah.turn= span ids.
+  - A recorder resource with =service.instance.id= = session id plus epoch,
+    so that two recorders never publish one series (:475-481). Recorders
+    pass no instance id (telemetry.rs:416-423 → launch.rs:132-139), so two
+    same-role recorders publish one cumulative =ah.llm.cost.usd= series.
+
+  A reader of the spec cannot tell that these are not built.
+
+* Expected
+
+  The status block names M8-M10 and the body marks these three behaviours as
+  planned (or they land).
+
+* Reproduction / test idea
+
+  The milestone tests
+  =test_relaunched_session_exports_distinct_span_ids_in_one_trace= and
+  =test_two_same_role_recorders_export_distinct_cumulative_series=, and an
+  =ah.task_id= assertion in the =campaign_telemetry.rs= test.

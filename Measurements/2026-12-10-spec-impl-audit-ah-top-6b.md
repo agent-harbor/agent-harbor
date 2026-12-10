@@ -16,13 +16,13 @@ Classes: OK, DIFFERS, MISSING, UNSPECIFIED, CONTRADICTS.
 | One-Shot-LLM-Calls.md | 369 | audited |
 | Notification-Routing.md | 1809 | audited (sub-agent, Opus) |
 | One-Click-Cloud-Launchers.md | 1318 | audited (sub-agent, Opus) |
-| OpenTelemetry-Observability-Export.md | 1322 | pending |
+| OpenTelemetry-Observability-Export.md | 1322 | audited (sub-agent, Opus) |
 | Native-Session-Migration.md | 840 | pending |
 | Named-Starting-Points.md | 496 | audited (sub-agent, Opus) |
 | Organizational-Context.md | 749 | pending |
 | Organizations-and-Teams.md | 559 | pending |
 | Negotiated-Access-Standard.md | 593 | pending |
-| Outbound-Secret-Shielding.md | 432 | pending |
+| Outbound-Secret-Shielding.md | 432 | audited (sub-agent, Opus) |
 
 ## Output-Modes.md
 
@@ -214,3 +214,87 @@ Implementation: `packaging/cloud-launchers/`, `crates/ah-cloud-bootstrap`,
 - Already recorded: the `ubuntu` vs `admin` SSH user in the spec (milestones/…:552, item 5).
 - Could not check: builds and VM tests, `terraform validate`, `bicep build`, real cloud behaviour,
   nginx proxying, the `eph-linux-arm64` runner facts.
+
+## Outbound-Secret-Shielding.md
+
+Implementation: `crates/llm-api-proxy` (`request_shield.rs`, `secret_shielding.rs`,
+`shielding_launch.rs`, `response_rehydrate.rs`, `mitm.rs`), `crates/ah-config-types`
+(`secret_shielding.rs`, `policy_floor.rs`), `crates/ah-cli/src/agent_launchers.rs`,
+`crates/ah-tui/src/record.rs`, `crates/ah-mcp-egress`. Cross-checked against LLM-Request-Capture.md
+and AHR-Event-Fusion.md.
+
+- OK:
+  - the trust class is resolved first, and `trusted-local` is refused under a grant;
+  - the rehydrator needs a `TrustedLocalWitness`, so there is no un-shield path for third-party
+    sessions;
+  - a co-located broker is refused;
+  - known-value loading (files, dotenv, env, literals, `min-length` 8, open-time checks);
+  - a bijective, stable map with random tokens;
+  - Aho-Corasick over JSON leaves;
+  - encoding variants are detected;
+  - gzip and deflate bodies are scanned;
+  - streaming SSE rehydration with a carry tail;
+  - the off/on/strict semantics for HTTP/1.1 and HTTP/2 inference bodies;
+  - the CLI flags and the `[secret-shielding]` keys and merge;
+  - the department registry;
+  - the map is never logged;
+  - the bake-off harness;
+  - the `ah-mcp-egress` scan model.
+- SECURITY, reported to audit-mgr at ~11:10:
+  - DIFFERS (high): WebSocket inference traffic is not shielded → `issues/2026-12-10-websocket-inference-traffic-is-never-secret-shielded-even-in-strict-mode.org`
+  - DIFFERS (high): a third-party grant floors at `on`, not full/strict → `issues/2026-12-10-a-third-party-grant-runs-secret-shielding-best-effort-not-strict-full-as-three-specs-require.org`
+  - MISSING (high; planned M7, which the spec presents as current): placeholder-only env and masked files → `issues/2026-12-10-a-third-party-no-store-agent-still-receives-the-real-secret-env-vars-and-files.org`
+  - DIFFERS (medium): non-inference provider-host bodies bypass the shield → `issues/2026-12-10-non-inference-provider-host-bodies-bypass-secret-shielding-in-every-mode.org`
+- DIFFERS (medium):
+  - encoding variants rehydrate to the raw value (planned M8; the spec says "as of M5") → `issues/2026-12-10-shielded-encoding-variants-rehydrate-to-the-raw-value-not-the-encoding-the-request-carried.org`
+  - the AHR event fields → `issues/2026-12-10-secret-shielded-ahr-events-carry-the-placeholder-and-exact-counts-not-secret-id-class-and-count-bucket.org`
+  - the posture is reported `full` from env → `issues/2026-12-10-the-recorder-reports-secret-shielding-full-from-environment-variables-alone.org`
+- MISSING (medium):
+  - backstop events → `issues/2026-12-10-pattern-backstop-hits-emit-no-detection-event-in-production.org`
+  - the strict + `--no-monitoring` refusal → `issues/2026-12-10-secret-shield-strict-with-no-monitoring-is-not-rejected.org`
+  - REST `secretShielding` → `issues/2026-12-10-the-rest-secretshielding-session-parameter-is-parsed-and-never-applied.org`
+- MISSING (low):
+  - store references → `issues/2026-12-10-secret-shielding-store-references-in-values-are-shielded-as-literals.org`
+  - context-phrase neutralization → `issues/2026-12-10-secret-shielding-does-no-context-phrase-neutralization.org`
+- CONTRADICTS (low):
+  - four self-contradictions → `issues/2026-12-10-outbound-secret-shielding-md-contradicts-itself-on-restore-the-token-format-and-the-opt-in.org`
+  - cited test files → `issues/2026-12-10-outbound-secret-shielding-md-cites-two-test-files-that-hold-no-shielding-tests.org`
+- UNSPECIFIED (low, no issue filed): the proxy treats an unknown `--secret-shield-mode` spelling as
+  `off` (`shielding_launch.rs:36,61-65`). A typo silently disables shielding.
+- Related, already recorded:
+  - `issues/2026-11-15-the-mitm-judges-an-inference-endpoint-on-the-raw-target-…`
+  - `issues/2026-12-08-the-capture-reads-no-zstd-coded-request-body.org`
+- Could not check: the platform relay at `/tp/{cid}/relay` (lives in `platform/`, not in this
+  repo); the platform Third-Party-Web-Integration floor text; whether AHR response bodies are
+  captured before rehydration.
+
+## OpenTelemetry-Observability-Export.md
+
+Implementation: `crates/ah-otel`, `crates/ah-config-types/src/telemetry.rs`,
+`crates/ah-cli/src/telemetry.rs`, `crates/ah-analytics/src/otel.rs`, `crates/llm-api-proxy/src/metrics`,
+`crates/ah-rest-server/src/campaign_telemetry.rs`.
+
+- OK:
+  - config keys, defaults and validation;
+  - vendor presets (Langfuse, Datadog, Grafana, Honeycomb) and credential handling;
+  - the telemetry shield (single emit path, scanners, URL stripper, `redactions_applied`);
+  - W3C trace context and header stripping;
+  - launch and lifecycle env (`AH_TELEMETRY_*`), the daemon floor and flush;
+  - the campaign span (except `ah.task_id`);
+  - the trusted-layer floor;
+  - the sandbox relay ingest codes;
+  - pipeline eviction and back-off, and the status dir;
+  - `ah telemetry status`/`test-export` and REST test-export;
+  - the resource sampler constants.
+- MISSING (medium): `partial_success` is ignored → `issues/2026-12-10-the-otel-exporter-ignores-otlp-partial-success-so-rejected-spans-count-as-exported.org`
+- CONTRADICTS (medium): "campaign complete" while `ah.task_id`, epoch-derived span ids and the
+  recorder `service.instance.id` are planned M9/M10 → `issues/2026-12-10-the-otel-spec-says-its-campaign-is-complete-but-relies-on-the-planned-m9-and-m10.org`
+- MISSING (low): no Prometheus scrape → `issues/2026-12-10-there-is-no-prometheus-metrics-scrape-of-the-otel-instruments.org`
+- CONTRADICTS (low): the `ah.active_proxy.*` table → `issues/2026-12-10-the-otel-llm-span-table-puts-active-proxy-status-on-the-generation-span-with-four-values.org`
+- Already recorded, not refiled:
+  - `ah.spend.budget.utilization` has no producer → `issues/2026-11-30-the-otel-budget-utilization-gauge-is-listed-but-nothing-produces-it.org`
+  - no `gen_ai.client.operation.duration`, no proxy metrics, requested vs served model →
+    `issues/2026-11-16-llm-api-proxy-exports-no-token-or-cost-metric-and-the-recorders-metric-names-the-requested-model.org`
+  - the issues listed in the spec's own status block.
+- Could not check: runtime turn boundaries, snapshot association timing, WebSocket turn spans, relay
+  delivery on non-Linux sandboxes.
