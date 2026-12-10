@@ -56,4 +56,5 @@
 
   =milestones/2026-10-06-Enabled-Practices.milestones.org= EP5 (the
   scheduler-defects deliverable fixed the other two =Replace= paths).
-  [[file:2026-11-08-the-manager-scheduled-task-tools-accept-schedules-the-rest-surface-refuses.org]].
+  =2026-11-08-the-manager-scheduled-task-tools-accept-schedules-the-rest-surface-refuses.org=
+  (closed by commit =dd3da278e=, which deleted it).
