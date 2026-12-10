@@ -384,13 +384,41 @@ impl SessionStatus {
     /// allocated**.
     ///
     /// The second axis, kept separate from [`Self::is_terminal`] on purpose:
-    /// conflating them is the defect the two new states exist to remove. Only
-    /// [`SessionStatus::Finished`] is terminal *and* still holding, so it is
-    /// the one terminal status for which this is false — and therefore the one
-    /// an in-use guard must still count.
+    /// conflating them is the defect the two new states exist to remove.
+    /// Three terminal statuses still hold, so this is false for them and an
+    /// in-use guard must still count them:
+    ///
+    /// - [`SessionStatus::Finished`]: the work ended with its resources
+    ///   still held; giving them back is what `reclaimed` records.
+    /// - [`SessionStatus::Stopped`] and [`SessionStatus::Interrupted`]: both
+    ///   are `Dormant` and resumable, so neither releases the session's
+    ///   resources nor claims an outcome
+    ///   (`specs/Agent-Session-Supervision.md` § 2.1).
+    ///
+    /// It is true only for [`SessionStatus::Reclaimed`] and the three
+    /// outcomes ([`SessionStatus::Completed`], [`SessionStatus::Failed`],
+    /// [`SessionStatus::Cancelled`]), and false for every status that is not
+    /// terminal. Written as an exhaustive `match`, not a `matches!`, so a new
+    /// variant cannot compile without a decision on this axis.
     #[must_use]
     pub fn resources_released(&self) -> bool {
-        self.is_terminal() && !matches!(self, SessionStatus::Finished)
+        match self {
+            SessionStatus::Completed
+            | SessionStatus::Failed
+            | SessionStatus::Cancelled
+            | SessionStatus::Reclaimed => true,
+            SessionStatus::Queued
+            | SessionStatus::Provisioning
+            | SessionStatus::Running
+            | SessionStatus::Pausing
+            | SessionStatus::Paused
+            | SessionStatus::Resuming
+            | SessionStatus::Stopping
+            | SessionStatus::Stopped
+            | SessionStatus::Finished
+            | SessionStatus::Interrupted
+            | SessionStatus::PausedByBudget => false,
+        }
     }
 
     /// Parse a persisted `sessions.status` value, or `None` when this binary
@@ -19602,10 +19630,12 @@ mod tests {
              it is a variant some waiter will never leave"
         );
 
-        // The SECOND axis, which is the whole point of having two states: one
-        // terminal status still holds its resources, and the in-use guards
-        // that stop a starting point being tombstoned under a live clone key
-        // on exactly that.
+        // The SECOND axis, which is the whole point of having two states:
+        // three terminal statuses still hold their resources, and the in-use
+        // guards that stop a starting point being tombstoned under a live
+        // clone key on exactly that. `finished` holds them by definition;
+        // `stopped` and `interrupted` are dormant and resumable, so neither
+        // gives anything back (specs/Agent-Session-Supervision.md § 2.1).
         let holding: Vec<String> = SessionStatus::all()
             .iter()
             .filter(|status| status.is_terminal() && !status.resources_released())
@@ -19613,11 +19643,41 @@ mod tests {
             .collect();
         assert_eq!(
             holding,
-            vec!["finished".to_string()],
-            "`finished` is the one terminal status whose resources are still \
-             held; if `reclaimed` or an outcome joined it, teardown would \
+            vec![
+                "stopped".to_string(),
+                "finished".to_string(),
+                "interrupted".to_string(),
+            ],
+            "`stopped`, `finished` and `interrupted` are the terminal statuses \
+             whose resources are still held; a resumable session that read as \
+             released would let an in-use guard tombstone what it still uses, \
+             and if `reclaimed` or an outcome joined them, teardown would \
              never release anything"
         );
+
+        // The released side, written out: `reclaimed` and the three outcomes
+        // are the only statuses that give the session's resources back.
+        for status in [
+            SessionStatus::Completed,
+            SessionStatus::Failed,
+            SessionStatus::Cancelled,
+            SessionStatus::Reclaimed,
+        ] {
+            assert!(
+                status.resources_released(),
+                "{status} must report its resources released"
+            );
+        }
+
+        // No status that is not terminal has released anything: a session
+        // whose work is still going on, or can still go on, holds what it
+        // was given.
+        for status in SessionStatus::all().iter().filter(|status| !status.is_terminal()) {
+            assert!(
+                !status.resources_released(),
+                "{status} is not terminal and must not report its resources released"
+            );
+        }
     }
 
     /// `interrupted` (NI-OD5) is a dormant, terminal status that reads like
