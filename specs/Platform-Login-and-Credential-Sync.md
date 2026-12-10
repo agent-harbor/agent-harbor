@@ -364,24 +364,28 @@ is touched.
 
 The relay stores and serves every vault object under an object id and a
 version, and an object version can be a deletion or holder tombstone. The relay
-holds every ciphertext a vault ever pushed, so nothing it says about an object
-can be trusted on its own account. It could serve an old ciphertext labelled
-with a version above the version floor
+can keep every ciphertext a vault ever pushed, so nothing it says about an
+object can be trusted on its own account. It could serve an old ciphertext
+labelled with a version above the version floor
 ([Credential-Threat-Model.md](Credential-Threat-Model.md) control 8), which
 brings a deleted secret back. It could replay a tombstone over an object that
-was created again after it, move a ciphertext to another object id or another
-vault, or present a tombstone as a live object. A vault object is therefore
-sealed in **format 2**: the AEAD associated data of the object binds four
-values, and a ciphertext opens only under the values it was written with.
+was created again after it, or move a ciphertext to another object id or
+another vault. A vault object is therefore sealed in **format 2**: the AEAD
+associated data of the object binds four values, and a ciphertext opens only
+under the values it was written with.
 
 - **`vault_id`**, a non-empty byte string. For a personal object it is the
   ASCII text `personal:` followed by the 64 lowercase hex digits of the vault
   fingerprint: SHA-256 over `AH/vault/device-fingerprint/v1`, the identity
   X25519 public key and the identity Ed25519 public key of `vault/umk.json`
-  (`Vault::vault_fingerprint`). Every device of one vault computes the same
-  value and no other vault has it, and it changes only with the identity
-  keypairs, at a device revocation that re-encrypts every personal secret
-  anyway ([Device Enrollment and Trust](#device-enrollment-and-trust)). For a
+  (`Vault::vault_fingerprint`). It is not the `vault_fingerprint` a proxy
+  reports in its registration, which hashes the Ed25519 key alone
+  ([Remote-LLM-Proxy-Held-Login-Custody.md](Remote-LLM-Proxy-Held-Login-Custody.md)).
+  Every device of one vault computes the same value and no other vault has it.
+  It changes only with the identity keypairs, which a device revocation
+  replaces while it re-encrypts every personal object under a fresh DEK
+  ([Device Enrollment and Trust](#device-enrollment-and-trust)), and the
+  revocation seals each object it re-encrypts under the new vault id. For a
   shared object it is `team:` followed by the team id, because members of
   different vaults open it.
 - **`object_id`**, a non-empty byte string: the id the relay stores the object
@@ -389,11 +393,16 @@ values, and a ciphertext opens only under the values it was written with.
 - **`version`**, an unsigned 64-bit integer: the relay version the object is
   written at, from 1. An object that is never synced (a session credential, a
   payment method, a projection envelope) is bound at version 0, which no relay
-  object has.
+  object has, and is not in the sync ledger.
 - **`tombstone`**, one byte: `0x01` when the payload is a deletion or holder
   tombstone (`"tombstone": true` in an `ah-registry-credential/v1` payload,
   [Credential-Minting-and-Sync.md](Credential-Minting-and-Sync.md#deleting-an-account-across-devices)),
-  `0x00` otherwise.
+  `0x00` otherwise. The payload's own `tombstone` field is sealed with it, so
+  the relay can change neither. Binding the flag puts the kind of object into
+  the AEAD: a reader learns from the AEAD, and not only from its payload
+  parser, whether it holds a tombstone, and a ciphertext sealed as one kind
+  never opens as the other, whatever a later payload schema or parser makes of
+  its content.
 
 An object is two AEAD blobs: the DEK sealed under the UMK or the Team Key (the
 DEK wrap) and the payload sealed under the DEK. Their associated data are,
@@ -444,81 +453,158 @@ whose `ad` is exactly `dek_wrap_ad` or `payload_ad`. `0x01` is the generic
 format, whose `ad` is the caller's own: key wraps (UMK, identity keys, recovery
 paths), the chat history store and the other users of the AEAD, and vault
 objects in format 1, which carry the constant `AH/vault/dek-wrap/v1` and
-`AH/vault/secret/v1` and bind none of the four values. The header is part of
-the associated data, so a changed `FORMAT` byte fails authentication.
+`AH/vault/secret/v1` and bind none of the four values. Both blobs of one vault
+object are always written in the same format. The header is part of the
+associated data, so a changed `FORMAT` byte fails authentication.
 
 **The version is bound by the DEK wrap.** An object's version advances without
 its content changing: a Team Key rewrap leaves the payload byte-for-byte
-unchanged ([Membership and rotation](#membership-and-rotation)), a UMK rotation
-re-wraps every DEK, and a write refused with `409` is written again at the
-stored version + 1 ([Sync Protocol](#sync-protocol)). Each of these needs the
-KEK but not the plaintext, and rewrites only the DEK wrap, so the DEK wrap
-carries the version and the payload carries the three values that never change
-for one payload. Every content write uses a fresh DEK, so the DEK wrap bound to
-version _v_ yields the one DEK that version _v_'s payload is sealed under, and
-key commitment keeps every other payload from opening under it.
+unchanged ([Membership and rotation](#membership-and-rotation)), and a write
+refused with `409` is written again at the stored version + 1
+([Sync Protocol](#sync-protocol)). Each of these needs the KEK but not the
+plaintext, and rewrites only the DEK wrap, so the DEK wrap carries the version
+and the payload carries the three values that never change for one payload.
+Every content write uses a fresh DEK, so the DEK wrap bound to version _v_
+yields the one DEK that version _v_'s payload is sealed under, and key
+commitment keeps every other payload from opening under it. That holds against
+everyone who does not know the DEK, the relay included. What a party that
+knows it can do is listed under the limits below.
 
 **Writing.** A client seals a new object, or new content of an object, under a
-fresh DEK, bound to the version it writes it at: the stored version + 1, or 1
-for a new object. A write that changes the version or the KEK but not the
-content re-wraps the DEK from the old binding to the new one and keeps the
-payload. The tombstone flag travels only inside the ciphertext, so the relay
-still cannot tell a tombstone from a credential.
+fresh DEK, bound to the version it writes it at: the ledger's version of the
+object + 1, or 1 for an object the ledger has never held. A write that changes
+the version or the KEK but not the content re-wraps the DEK from the old
+binding to the new one and keeps the payload. The client records only a
+version it bound: a store response that acknowledges a write at another
+version is refused, as a relay integrity alert. A format-2 object file in
+`vault/objects/` records, next to its two blobs, the version they are bound to.
+The file is written whole before the ledger, so a write interrupted between
+the two leaves a file whose version the ledger does not hold yet, and the vault
+takes the version from the file. The tombstone flag travels only inside the
+ciphertext, so the relay can tell a tombstone from a credential only by its
+length (payloads are not padded).
 
 **Opening.** A reader builds the binding it expects from its own vault id (or
-the team's), the object id and version the relay labelled the object with (or
-the version in the sync ledger, for an object read from `vault/objects/`), and
-the tombstone flag 0. It opens the DEK wrap and then the payload under that
-binding. If they do not open, it tries once more with the flag 1. It refuses
-the object when the payload's own `tombstone` field differs from the flag the
-object opened under. A relabelled version, a ciphertext moved from another
-object or vault, and a tombstone replayed at a later version open under
-neither flag. They fail like any other decryption failure. The reader keeps
-its own copy, does not raise the object's floor, and reports the object as a
-relay integrity alert. This path refuses a format-1 object. The binding makes
-the relay's labels authentic, not fresh: the relay can still withhold an object,
-or serve an older version under that version's own number, and the version
-floor bounds how far back that reaches.
+the team's), the object id, the version, and the tombstone flag 0. The version
+is the one the relay labels the object with, or the one its file records, for
+an object in `vault/objects/`; a file that records a version below the version
+the ledger has acknowledged for the object is an older copy, and is refused.
+The reader opens the DEK wrap and then the payload under that binding. If they
+do not open, it tries once more with the flag 1. It refuses the object when
+the payload's own `tombstone` field differs from the flag the object opened
+under. A relabelled version, a ciphertext moved from another object or vault,
+and a tombstone replayed at a later version open under neither flag. They fail
+like any other decryption failure, and so does an object whose two blobs carry
+different `FORMAT` bytes. An object whose two blobs are both in format 1 is
+never opened as a current object: if it opens under the KEK with the format-1
+associated data it is reported as held at a legacy format, and otherwise it is
+a decryption failure. A device installs a pulled object only once it has
+opened under the relay's labels, so a device whose vault is locked installs
+nothing, and pulls the object again once it is unlocked. For a refused object
+the reader installs nothing and does not raise the object's floor. It keeps
+its own copy and reports the object: a decryption failure as a relay integrity
+alert, and a format-1 object as held at a legacy format.
+
+**What the binding does not stop.** It makes the relay's labels authentic, not
+fresh:
+
+- The relay can withhold an object, or serve an older version under that
+  version's own number. The version floor bounds how far back that reaches.
+- Two sealed copies can exist for one version: the one the store accepted,
+  and one a client sealed for the same version and the store refused with
+  `409`. Both open at that version, so the relay can serve the refused one (a
+  live write refused over a deletion brings the account back), and a device
+  that installed one never pulls the other, since it skips a version it holds.
+- The store takes a write at version 1 for an object it does not hold. A
+  client writes an object at version 1 only if its ledger has never held it,
+  or after its user has accepted that the relay lost it: a write at version 1
+  of an object the ledger holds would lower its version.
+- A party that knows an object's DEK can seal another payload under it, and
+  that payload opens under the object's DEK wrap at every version the wrap is
+  rebound to. A member removed from a team knows the DEKs of the objects it
+  opened, and a Team Key rewrap keeps those DEKs until the objects are
+  re-encrypted ([Membership and rotation](#membership-and-rotation)). A device
+  revocation re-encrypts every personal object at once, so the revoked device
+  knows no DEK that a personal object still uses.
+- The payload length is not hidden, so the relay can tell a deletion from a
+  credential and withhold just the deletions.
+- The migration below certifies the format-1 objects a device holds at rest,
+  whatever the relay made of them before.
 
 **Migration to format 2.** Each time a client that writes format 2 unlocks a
 vault, it migrates every object in `vault/objects/` that is still in format 1.
-It opens the object with the format-1 associated data, reads the payload's
-tombstone flag, and seals the plaintext afresh under a fresh DEK, with the same
-AEAD algorithm as the old payload. The new object is bound to the vault id, the
-object id, the ledger version + 1 and that flag, and is written as that version
-of the object, so the next sync pass pushes it over the relay's format-1 copy.
+It opens the object with the format-1 associated data and checks that the
+payload is this object's: an `ah-registry-credential/v1` payload names its
+account and agent, and the object id must be theirs. A payload that names
+another object is refused and left as it is. The client seals the plaintext
+afresh under a fresh DEK, with the same AEAD algorithm as the old payload,
+bound to the vault id, the object id, the payload's tombstone flag and a
+version:
+
+- an object the ledger holds is bound at the ledger's version + 1 and recorded
+  as a write of that version, so the next sync pass pushes it over the relay's
+  format-1 copy;
+- an object the ledger does not hold (a session credential, a payment method)
+  is bound at version 0 and stays out of the ledger, so it is never pushed;
+- a handover object is two layers: its inner object, sealed under the UMK,
+  carries the binding, at the version the handover object is written at, and
+  its outer layer, sealed to one device's X25519 key, stays in the generic
+  format. Only the device it is addressed to can open the outer layer, so the
+  migration leaves a format-1 handover object as it is, and the device that
+  sent it writes it again in format 2 when it migrates.
+
 The pass is idempotent. An object already in format 2 is left byte-for-byte
 unchanged, and each ordinary open checks it, so a pass that was interrupted
 migrates, when it runs again, only what is still in format 1. The migration
-trusts the values it is given. It therefore runs only over the vault's own
-objects at rest, and never over an object received from the relay.
+certifies what the device holds. A release without format 2 installs a pulled
+object without opening it, at the relay's labels, so a format-1 object at rest
+can be an older version or a replayed tombstone that the relay served before
+the migration. The migration binds it as it is, and nothing can tell.
+
+**Adopting a format-1 object from the relay.** An object that only the relay
+still holds in format 1 stays refused by every device with format 2: no device
+that held it at rest migrated it before it was lost or revoked, or the vault
+was restored on a new device from recovery material. Its user can adopt it.
+The client opens the relay's copy with the format-1 associated data, checks it
+as the migration does, binds it at the relay's version + 1 and pushes it. It
+asks first, naming the object and the version the relay served, because the
+relay chose both: the adopted copy can be an older version of the object or a
+replayed tombstone, which nothing in format 1 tells apart. It does not offer a
+copy below the object's version floor.
 
 **A vault in both formats.** During the migration, and while some devices of a
 vault run a release without format 2:
 
 - A device with format 2 opens format-2 objects only, and migrates its own
   format-1 objects before it uses them.
-- A device with format 2 refuses a format-1 object it receives from the relay.
-  It does not install or migrate it, and does not raise the object's floor. It
-  keeps its own copy and reports the object as held at a legacy format. A
-  format-1 ciphertext binds none of the four values, so accepting one from the
-  relay would give the relay every attack above back, with any ciphertext the
-  vault pushed before its migration.
-- A device without format 2 refuses a format-2 object as an unsupported wire
-  format and keeps its own copy. Objects it writes are format 1, and devices
-  with format 2 refuse them.
-- An object becomes readable on a device with format 2 once a device that
-  holds it at rest has migrated it and pushed it. The vault converges once
-  every device runs format 2 and has unlocked it once.
+- A device with format 2 refuses a format-1 object it receives from the relay,
+  pulled or returned with a `409`. It does not install, migrate or overwrite
+  it, and does not raise the object's floor. It keeps its own copy and its own
+  pending write, and reports the object as held at a legacy format until a
+  device that holds it at rest migrates it or its user adopts it. Accepting a
+  format-1 object from the relay unasked would give the relay every attack
+  above back, with any ciphertext the vault pushed before its migration.
+- A device without format 2 installs a pulled format-2 object without opening
+  it, as it installs every pulled object, in place of its own readable copy,
+  and cannot open it until it is upgraded. The objects it writes are format 1,
+  which devices with format 2 refuse.
+- The first device that migrates a vault therefore takes the objects it pushes
+  away from the devices that have not been upgraded, and their writes no
+  longer reach it, so every device of a vault is upgraded together. The vault
+  converges once every device runs format 2 and has unlocked it once.
 
 > **Implementation status:** the format-2 primitives are implemented in
 > `ah-vault-crypto`: `binding::ObjectBinding` (the encodings above),
-> `envelope::{seal_object, open_object, rebind_object_dek, migrate_object}` and
-> the `FORMAT` byte `0x02` (`aead::WireFormat`). ☐ Not implemented:
+> `envelope::{seal_object, open_object, rebind_object_dek, migrate_object}`
+> with the refusals above (`CryptoError::LegacyFormat` for a format-1 object
+> that opens, `Decryption` for every other mismatch), and the `FORMAT` byte
+> `0x02` (`aead::WireFormat`). ☐ Not implemented:
 > [vault objects are still sealed, synced and opened in format 1](../issues/2026-12-10-vault-objects-are-sealed-and-synced-without-the-format-2-object-binding.org).
-> That covers `SealedObject` and `SharedObject` in `ah-vault`, the migration
-> pass and the vault id, and the sync client's re-binding after a `409` and its
-> refusal of format-1 objects from the relay.
+> That covers `SealedObject` and `SharedObject` in `ah-vault`, the version
+> recorded in the object file, the vault id, the migration pass and adoption,
+> and in the sync client the re-binding after a `409`, installing a pulled
+> object only once it opens, and the refusal of format-1 objects from the
+> relay.
 
 ### Unlock Paths
 
@@ -800,7 +886,9 @@ membership/device metadata layer.
   [Credential-Minting-and-Sync.md](Credential-Minting-and-Sync.md#registry--vault-bridge-and-cross-executor-sync)
   (`ah_vault_sync_client::resolve`): it installs the stored copy, or writes its
   own at the next version, re-wrapping its DEK under that version's binding
-  ([Object binding](#object-binding)). A new version of a shared credential carries the
+  ([Object binding](#object-binding)). A stored copy that does not open under
+  its binding, or that is in format 1, is neither installed nor overwritten.
+  A new version of a shared credential carries the
   authorized refresher's signature
   ([Authorized refresher, shared use](#authorized-refresher-shared-use)), which every member verifies against
   the admin-signed membership chain before accepting it.
@@ -1507,9 +1595,10 @@ remain unchanged for personal workstations.
 - The platform is untrusted for confidentiality; correctness of the zero-knowledge
   property rests on: per-secret DEKs, the commitment tag, Ed25519 provenance
   signatures, and out-of-band device-key fingerprint verification.
-- The platform is untrusted for the labels of an object too: its vault, id,
-  version and tombstone flag are authenticated by the
-  [object binding](#object-binding), never taken from the server.
+- The platform is untrusted for the labels of an object too: the vault, id and
+  version it serves an object under are checked against the
+  [object binding](#object-binding), never taken unchecked, and the tombstone
+  flag is sealed inside the object, where the platform cannot see it.
 - Member removal does **not** by itself revoke knowledge of already-read secrets;
   the UI must make upstream rotation the explicit completing step.
 - Passkey-PRF and recovery shards must always be co-enrolled with a non-hardware

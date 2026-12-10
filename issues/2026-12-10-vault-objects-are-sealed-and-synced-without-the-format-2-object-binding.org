@@ -6,6 +6,7 @@
   :recorded: 2026-12-10
   :observed_in: agents f358c1fb7f, reading the code (while adding the format-2 object binding to =ah-vault-crypto=)
   :area: =crates/ah-vault/src/object.rs= (=SealedObject=), =crates/ah-vault/src/team.rs= (=SharedObject=), =crates/ah-vault/src/vault.rs=, =crates/ah-vault-sync-client/src/client.rs=
+  :severity: high (security: a relay can bring a deleted secret back, replay a tombstone over a recreated account, and move a ciphertext to another object id)
   :related: [[file:../specs/Platform-Login-and-Credential-Sync.md][Platform-Login-and-Credential-Sync.md]] § "Object binding"; [[file:../specs/Credential-Threat-Model.md][Credential-Threat-Model.md]] T6, control 8
   :END:
 
@@ -39,26 +40,71 @@
     tombstone flag). The version is the one the object is written at, so it is
     worked out before sealing. Today =seal_personal_object= seals first and
     =SyncState::record_write= assigns the version afterwards.
+  - The object file records the version its blobs are bound to, and is written
+    whole before =sync-state.toml=. After a crash between the two the vault
+    takes the version from the file (a pull raises the version by more than
+    one, so the ledger version + 1 is not enough). A file that records a
+    version below the ledger's acknowledged one is refused.
   - The vault id =personal:= followed by the vault fingerprint in hex
     (=Vault::vault_fingerprint=), or =team:= followed by the team id for a
     shared object.
   - Opening with =envelope::open_object= under the binding the reader expects
-    (the relay's label, or the ledger version for an object at rest; live
-    first, then tombstone), and refusing a payload whose =tombstone= field
-    differs from the flag it opened under.
+    (the relay's label, or the version the file records for an object at
+    rest; live first, then tombstone), and refusing a payload whose
+    =tombstone= field differs from the flag it opened under.
   - =envelope::rebind_object_dek= wherever the version or the KEK changes
-    without new content: =Vault::rewrap_all_objects=,
-    =SharedObject::rewrap_dek=, and the sync client's =409= retries, which
-    today push the same ciphertext again at =remote.version + 1=.
+    without new content: =SharedObject::rewrap_dek= and the sync client's
+    =409= retries, which today push the same ciphertext again at
+    =remote.version + 1=.
+  - The revocation path. =Vault::rewrap_all_objects= re-wraps every DEK and
+    =revoke_device_with_passphrase= keeps the identity keypairs, where the
+    spec's revocation re-encrypts every personal object under a fresh DEK and
+    replaces the identity keypairs, and with them the vault id. In format 2 it
+    seals each object afresh (=seal_object=, the new vault id, the next
+    version); =rebind_object_dek= refuses a change of vault id. The objects
+    the revoking device does not re-encrypt (objects bound at version 0 that
+    another device holds, handover objects addressed to another device) are
+    sealed again by the device that holds or sent them.
+  - The sync client installs a pulled object only once it opened under the
+    relay's labels (a locked vault installs nothing), records only the version
+    it bound, and refuses a format-1 object from the relay, pulled or returned
+    with a =409=, without installing, overwriting or raising its floor.
   - The migration pass on unlock (=envelope::migrate_object=) over
-    =vault/objects/=, and the refusal of format-1 objects received from the
-    relay.
-  - A write interrupted between the object file and =sync-state.toml= leaves
-    an object bound to a version the ledger does not hold yet. The vault
-    recovers it: it opens it at the ledger version + 1 and records that
-    version.
-  - Handover and projection envelopes wrap their DEK to an X25519 recipient;
-    their inner =SealedObject= is the part that carries the binding.
+    =vault/objects/=. Its =binding_for= closure checks that the payload names
+    this object (account and agent for an =ah-registry-credential/v1= payload)
+    and returns an error otherwise. It binds a ledger object at the ledger
+    version + 1 and records the write, binds an object the ledger does not
+    hold (session credential, payment method) at version 0 and leaves it out
+    of the ledger, and leaves format-1 handover objects to the device that
+    sent them.
+  - Adoption of a format-1 object that only the relay holds, on the user's
+    explicit confirmation, at the relay's version + 1, never below the floor.
+  - Handover objects: the inner object, sealed under the UMK, carries the
+    binding; the outer layer to one device's X25519 key stays generic.
+    Projection envelopes bind their inner object at version 0.
+
+* Open decisions
+
+  For the operator; the spec describes the first option of each.
+
+  1. When a device with format 2 starts writing format 2 to a vault: at once
+     (devices without it lose the objects it migrates and pushes, so every
+     device of a vault is upgraded together), only once its user confirms that
+     every device of the vault runs format 2, or once the device roster
+     reports it (which the relay could use to hold a vault in format 1).
+  2. Whether the DEK wrap also binds a digest of the sealed payload. As
+     specified, a party that knows a DEK (a member removed from a team before
+     its objects are re-encrypted) can seal another payload under it, and the
+     payload opens under the object's current DEK wrap. A digest closes that
+     and changes the encoding and its known-answer vectors, which is cheap only
+     until format 2 is deployed.
+  3. Whether payloads are padded, so that a tombstone cannot be told from a
+     credential by its length.
+  4. Whether the personal vault id stays the identity-key fingerprint, which a
+     revocation changes, or becomes an identifier fixed at vault creation.
+  5. Whether the tombstone flag stays hidden inside the ciphertext (a reader
+     tries live, then tombstone) or travels in clear and is only
+     authenticated.
 
 * Notes
 

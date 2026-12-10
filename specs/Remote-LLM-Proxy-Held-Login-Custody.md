@@ -112,8 +112,10 @@ codex work` on the proxy host. The login exists nowhere else. Because the
   tombstones and uploads the two at once, so the relay keeps no ciphertext
   of the token. A handover of an account this host already holds is never
   taken: no device can hand over a held account (its `push` is refused),
-  so it is a stale object the relay served again (versions are not
-  authenticated), and storing its spent token would trip reuse detection
+  so it is a stale object the relay served again (a version is not
+  authenticated in format 1, nor fresh in format 2:
+  [object binding](Platform-Login-and-Credential-Sync.md#object-binding)),
+  and storing its spent token would trip reuse detection
   at the provider. `pull` replaces it with a tombstone, reports it and
   leaves the held login unchanged. "Already held" is not the only guard,
   because a removal or a transfer ends the holding: the proxy host keeps the
