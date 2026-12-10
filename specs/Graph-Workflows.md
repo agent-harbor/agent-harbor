@@ -158,8 +158,8 @@ const result = await sdk.waitOperation(operation);
   program digest, interpreter, fixed arguments, input/output schemas,
   `idempotent` and `timeoutSeconds` — is pinned when the operation is created
   (`OperationRecord.pinned`), and a registration changed since in any of these
-  is `asset_unavailable` at execution. ☐ Not built: today the pin is the
-  program file's digest alone, so only a changed program is `asset_unavailable`
+  is `asset_unavailable` at execution. ☐ Not built: today the pinned digest
+  is the program file's alone, so only a changed program is `asset_unavailable`
   ([GW14](../milestones/2026-10-06-Graph-Workflows-and-Triggers.milestones.org)).
   Both run as EXECUTION sessions of the
   task (server-owned `sdk.execution` label, roles `script`/`workflow` that no
@@ -472,8 +472,8 @@ the same containment, lease and ambiguity rules as a server's own executor.
   reachable executor registers is `not_registered`, and the operation's
   execution is placed only on an executor whose `workflowPins` contains
   exactly the pinned `<name>@<registration digest>`. ☐ Not built: today the
-  pin, and the `workflowPins` entry that placement matches, hold the program
-  file's digest alone
+  pinned digest is the program file's alone, and so is the `workflowPins`
+  entry that placement matches
   ([GW14](../milestones/2026-10-06-Graph-Workflows-and-Triggers.milestones.org)).
 - **The command.** Placement records an `ExecuteOperation` command for the
   chosen executor ([Executor Enrollment §6.3](Executor-Enrollment.md#executeoperation--canceloperation-server--executor)):
@@ -848,8 +848,8 @@ and every step signed for the run's organization).
   canonical JSON (re-verified against its digest on every read) and its asset
   bundle; a `workflow` node and a command gate run the registered command at
   the registration digest they pin (GW14); drafts and migration are GW11.
-  ☐ Not built: today a `workflow` node pins the program file's digest alone,
-  and a gate is pinned only when its operation is created, as the body
+  ☐ Not built: today a `workflow` node's pinned digest is the program file's
+  alone, and a gate is pinned only when its operation is created, as the body
   completes
   ([GW14](../milestones/2026-10-06-Graph-Workflows-and-Triggers.milestones.org)).
 - Parallelism does not imply filesystem independence. Require isolation or
@@ -995,9 +995,10 @@ of these:
   may run another writer is refused (`policy_violation`) unless that
   ancestor is serial or the writers are isolated. Cancelling a run cancels
   every run its executions started, and a run frozen by `budget_exhausted`
-  freezes its descendants. ☐ Not built: today each run's limits, budgets and
-  workspace isolation are checked against that run alone, and cancelling or
-  freezing it leaves the runs its executions started running
+  freezes its descendants. ☐ Not built: today a run's `maxConcurrency`,
+  `maxCostTokens`, `maxDurationSeconds` and workspace isolation are checked
+  against that run alone, and cancelling or freezing it leaves the runs its
+  executions started running
   ([GW13](../milestones/2026-10-06-Graph-Workflows-and-Triggers.milestones.org)).
 - **what an execution's token can do.** It is scoped to the task and carries
   the role its operation was created under — the run's starter's for a run's
