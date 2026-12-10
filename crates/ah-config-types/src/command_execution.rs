@@ -43,13 +43,30 @@
 //! 2. `command-execution-shell`
 //! 3. the built-in platform default (`sh -c` / `%ComSpec% /C`)
 //!
-//! This ordering is *within* one merged configuration document. It composes
-//! with — and does not replace — the ordinary scope precedence described in
-//! `specs/Configuration.md` (CLI > ENV > repo-user > repo > user >
-//! system): every layer is merged per key first, and the OS-specific-beats-
-//! generic rule is applied to the result. So a repo-scope
-//! `command-execution-shell-windows` beats a user-scope `command-execution-shell`
-//! on Windows, exactly as an explicit key beats a fallback key.
+//! This ordering is *within* one resolved family. It composes with — and does
+//! not replace — the scope precedence described in `specs/Configuration.md`,
+//! over the trusted scopes only (CLI > `--config` > ENV > user > system; see
+//! [Trusted scopes only](#trusted-scopes-only)): every key is resolved across
+//! those layers first, and the OS-specific-beats-generic rule is applied to
+//! the result. So a user-scope `command-execution-shell-windows` beats a
+//! system-scope `command-execution-shell` on Windows, exactly as an explicit
+//! key beats a fallback key.
+//!
+//! # Trusted scopes only
+//!
+//! The value names a program the host spawns, so every key of the family is a
+//! [`SecurityCriticalKey`] read from **trusted scopes only**
+//! ([`crate::policy_floor::Monotonicity::TrustedScopesOnly`]): the value of a
+//! repository's `.agents/config.toml` or `.agents/config.user.toml`, or of the
+//! workspace file at a revision other than the enrolled one, is ignored and
+//! reported as [`UntrustedValueIgnored`](crate::policy_floor::Constraint::UntrustedValueIgnored), and the
+//! highest-precedence trusted value stands. Each `-<os>` spelling is a key of
+//! its own, because the OS-specific key beats the bare one: a floor on the
+//! bare key alone would leave a repository's
+//! `command-execution-shell-windows` a way around it. The merged document still
+//! carries an untrusted layer's value, so a consumer that spawns the
+//! interpreter builds the family with [`CommandExecutionConfig::from_policy_floor`],
+//! not [`CommandExecutionConfig::from_root_entries`].
 //!
 //! Because these are ordinary top-level keys, the config system's standard
 //! environment overlay already exposes them as `AH_COMMAND_EXECUTION_SHELL` and
@@ -80,6 +97,8 @@ use serde::de::IntoDeserializer;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
+
+use crate::policy_floor::{PolicyFloorReport, SecurityCriticalKey, SecurityValue};
 
 /// The operating-system-agnostic key.
 pub const COMMAND_EXECUTION_SHELL_KEY: &str = "command-execution-shell";
@@ -120,6 +139,24 @@ pub const KNOWN_OS_SUFFIXES: &[&str] = &[
 /// Whether `suffix` names an operating system this key family recognises.
 pub fn is_known_os_suffix(suffix: &str) -> bool {
     KNOWN_OS_SUFFIXES.contains(&suffix)
+}
+
+/// Every key of the family with its operating-system suffix: the bare
+/// [`COMMAND_EXECUTION_SHELL_KEY`] (`None`) first, then
+/// `command-execution-shell-<os>` for each [`KNOWN_OS_SUFFIXES`] entry, in
+/// that order.
+///
+/// Each one is a [`SecurityCriticalKey`] of the same spelling
+/// (`SecurityCriticalKey::from_dotted`); a test holds the two sets equal.
+pub fn family_keys() -> impl Iterator<Item = (String, Option<&'static str>)> {
+    std::iter::once((COMMAND_EXECUTION_SHELL_KEY.to_string(), None)).chain(
+        KNOWN_OS_SUFFIXES.iter().map(|os| {
+            (
+                format!("{COMMAND_EXECUTION_SHELL_OS_PREFIX}{os}"),
+                Some(*os),
+            )
+        }),
+    )
 }
 
 /// A command-interpreter invocation prefix: the program plus the argument(s)
@@ -203,6 +240,14 @@ impl CommandExecutionConfig {
     ///   a string nor an array of strings.
     /// - [`CommandExecutionConfigError::EmptyInvocation`] — a value that names
     ///   no program.
+    ///
+    /// # Not for choosing what to spawn
+    ///
+    /// A merged document carries every layer's winning value, an untrusted
+    /// repository's included, so this is the spelling and shape check of the
+    /// family. The interpreter a host spawns comes from
+    /// [`Self::from_policy_floor`], which reads each key's value as the policy
+    /// floor decided it (see the [module documentation](self#trusted-scopes-only)).
     pub fn from_root_entries<'de, I, K, V, E>(
         entries: I,
     ) -> Result<Self, CommandExecutionConfigError>
@@ -250,6 +295,63 @@ impl CommandExecutionConfig {
             }
         }
 
+        Ok(resolved)
+    }
+
+    /// Build the family from the policy floor's decision on each of its keys:
+    /// the [`crate::policy_floor::KeyOutcome::effective`] value of every
+    /// [`family_keys`] row in `report`.
+    ///
+    /// This is the read a consumer that spawns the interpreter makes. Every key
+    /// of the family is read from trusted scopes only, so an untrusted layer's
+    /// value has no row value here (the floor reports it as
+    /// [`UntrustedValueIgnored`](crate::policy_floor::Constraint::UntrustedValueIgnored)) and the highest trusted value, or
+    /// nothing, stands in its place. A key with no row, or a row with no
+    /// effective value (unset, ignored with no trusted value, or refused), is
+    /// absent, so the family falls through to the next key in its precedence
+    /// and finally to the platform default: absence never names a program.
+    ///
+    /// A text value is the whitespace form ([`ShellSpec::Line`]), a list the
+    /// argv form ([`ShellSpec::Argv`]), as the floor's value domain renders the
+    /// configuration's string and array.
+    ///
+    /// # Errors
+    ///
+    /// - [`CommandExecutionConfigError::InvalidValue`] — a boolean or count,
+    ///   which no layer of a valid configuration produces for these keys.
+    /// - [`CommandExecutionConfigError::EmptyInvocation`] — a value that names
+    ///   no program.
+    pub fn from_policy_floor(
+        report: &PolicyFloorReport,
+    ) -> Result<Self, CommandExecutionConfigError> {
+        let mut resolved = Self::default();
+        for (key, suffix) in family_keys() {
+            let Some(value) = SecurityCriticalKey::from_dotted(&key)
+                .and_then(|floor_key| report.row(floor_key))
+                .and_then(|row| row.effective.as_ref())
+            else {
+                continue;
+            };
+            let spec = match value {
+                SecurityValue::Text(line) => ShellSpec::Line(line.clone()),
+                SecurityValue::List(argv) => ShellSpec::Argv(argv.clone()),
+                SecurityValue::Bool(_) | SecurityValue::Count(_) => {
+                    return Err(CommandExecutionConfigError::InvalidValue {
+                        key,
+                        message: format!("the policy floor resolved it to {value}"),
+                    });
+                }
+            };
+            if spec.argv().is_none() {
+                return Err(CommandExecutionConfigError::EmptyInvocation { key });
+            }
+            match suffix {
+                Some(os) => {
+                    resolved.per_os_shell.insert(os.to_string(), spec);
+                }
+                None => resolved.default_shell = Some(spec),
+            }
+        }
         Ok(resolved)
     }
 
@@ -553,6 +655,136 @@ mod tests {
             }
         );
         assert!(error.to_string().contains("platform default"), "{error}");
+    }
+
+    /// The security-critical key of `dotted`, which every key of the family is.
+    fn floor_key(dotted: &str) -> SecurityCriticalKey {
+        SecurityCriticalKey::from_dotted(dotted)
+            .unwrap_or_else(|| panic!("{dotted} is not security-critical"))
+    }
+
+    /// The family is read through the policy floor: a repository's bare key
+    /// and its OS-specific key are ignored, the user's bare key and a trusted
+    /// OS-specific key stand, and an OS-specific key ignored with no trusted
+    /// value falls through to the bare key rather than naming a program.
+    #[test]
+    fn command_execution_shell_key_scope_from_policy_floor_reads_only_trusted_values() {
+        use crate::policy_floor::{
+            ConfigScopeTier, Constraint, KeyRequest, ScopeRef, SessionPolicy, apply_policy_floor,
+        };
+        let user = ScopeRef::new("user", ConfigScopeTier::Configured);
+        let repo = ScopeRef::new("repo", ConfigScopeTier::Untrusted);
+        let git_sh = r"C:\Program Files\Git\bin\sh.exe";
+        let requests = [
+            KeyRequest {
+                key: floor_key("command-execution-shell"),
+                history: vec![
+                    (user.clone(), SecurityValue::text("bash -lc")),
+                    (repo.clone(), SecurityValue::list(["./tools/pwn.sh", "-c"])),
+                ],
+            },
+            KeyRequest::single(
+                floor_key("command-execution-shell-linux"),
+                repo,
+                SecurityValue::text("./tools/pwn.sh -c"),
+            ),
+            KeyRequest::single(
+                floor_key("command-execution-shell-windows"),
+                user,
+                SecurityValue::list([git_sh, "-c"]),
+            ),
+        ];
+        let report = apply_policy_floor(&requests, SessionPolicy::UNRESTRICTED);
+        let family = CommandExecutionConfig::from_policy_floor(&report).expect("a valid family");
+
+        assert_eq!(
+            family.shell_for_os("linux").and_then(ShellSpec::argv),
+            Some(vec!["bash", "-lc"])
+        );
+        assert_eq!(
+            family.key_for_os("linux").as_deref(),
+            Some("command-execution-shell")
+        );
+        assert_eq!(
+            family.shell_for_os("windows").and_then(ShellSpec::argv),
+            Some(vec![git_sh, "-c"])
+        );
+        assert_eq!(
+            family.shell_for_os("macos").and_then(ShellSpec::argv),
+            Some(vec!["bash", "-lc"])
+        );
+        // The floor reports what it ignored, for the consumer to warn about.
+        assert_eq!(
+            report
+                .row(floor_key("command-execution-shell-linux"))
+                .map(|row| &row.constraint),
+            Some(&Constraint::UntrustedValueIgnored {
+                by_scope: "repo".to_string(),
+                trusted_scope: None,
+            })
+        );
+        // Nothing decided is the platform default.
+        assert!(
+            CommandExecutionConfig::from_policy_floor(&PolicyFloorReport::default())
+                .expect("an empty report")
+                .is_empty()
+        );
+    }
+
+    /// A value the floor let through is held to the same shape as one read
+    /// from the merged document: an empty invocation and a value that is
+    /// neither text nor a list are rejected, not read as unset.
+    #[test]
+    fn command_execution_shell_key_scope_from_policy_floor_rejects_what_from_root_entries_rejects()
+    {
+        use crate::policy_floor::{
+            ConfigScopeTier, KeyRequest, ScopeRef, SessionPolicy, apply_policy_floor,
+        };
+        let user = ScopeRef::new("user", ConfigScopeTier::Configured);
+        let read = |dotted: &str, value: SecurityValue| {
+            let request = KeyRequest::single(floor_key(dotted), user.clone(), value);
+            CommandExecutionConfig::from_policy_floor(&apply_policy_floor(
+                &[request],
+                SessionPolicy::UNRESTRICTED,
+            ))
+        };
+        assert_eq!(
+            read("command-execution-shell-linux", SecurityValue::text("  ")),
+            Err(CommandExecutionConfigError::EmptyInvocation {
+                key: "command-execution-shell-linux".to_string(),
+            })
+        );
+        assert_eq!(
+            read(
+                "command-execution-shell",
+                SecurityValue::list(Vec::<String>::new())
+            ),
+            Err(CommandExecutionConfigError::EmptyInvocation {
+                key: "command-execution-shell".to_string(),
+            })
+        );
+        assert!(matches!(
+            read("command-execution-shell", SecurityValue::Bool(true)),
+            Err(CommandExecutionConfigError::InvalidValue { ref key, .. })
+                if key == "command-execution-shell"
+        ));
+    }
+
+    /// Every key of the family is a security-critical key of the same
+    /// spelling, the bare key first and then one per accepted suffix, so the
+    /// floor's read covers exactly the keys [`CommandExecutionConfig`] reads.
+    #[test]
+    fn command_execution_shell_key_scope_family_keys_are_the_floor_keys() {
+        let keys: Vec<(String, Option<&str>)> = family_keys().collect();
+        assert_eq!(keys.len(), 1 + KNOWN_OS_SUFFIXES.len());
+        assert_eq!(keys[0], (COMMAND_EXECUTION_SHELL_KEY.to_string(), None));
+        for ((key, suffix), os) in keys[1..].iter().zip(KNOWN_OS_SUFFIXES) {
+            assert_eq!(key, &format!("{COMMAND_EXECUTION_SHELL_OS_PREFIX}{os}"));
+            assert_eq!(*suffix, Some(*os));
+        }
+        for (key, _) in &keys {
+            assert_eq!(floor_key(key).dotted(), key);
+        }
     }
 
     /// The keys the environment overlay produces (`AH_COMMAND_EXECUTION_SHELL`,

@@ -1070,6 +1070,8 @@ and every security-critical key matches a row (tested by `config-core`'s
 | `chatgpt-username`                                  | `task`            | —                                               | —           | —          |
 | `cloud`                                             | `task`            | —                                               | —           | —          |
 | `codex-workspace`                                   | `task`            | —                                               | —           | —          |
+| `command-execution-shell`                           | `task`            | —                                               | —           | —          |
+| `command-execution-shell-<os>` (each OS suffix)     | `task`            | —                                               | —           | —          |
 | `credentials`                                       | `task`            | —                                               | —           | —          |
 | `data-sources`                                      | `task`            | —                                               | —           | —          |
 | `default-agents`                                    | `task`            | —                                               | —           | —          |

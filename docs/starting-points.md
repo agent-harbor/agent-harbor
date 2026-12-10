@@ -280,14 +280,18 @@ explicitly — see
 for the full contract:
 
 ```toml
-# In .agents/config.toml: run this project's POSIX build command under a POSIX
-# shell on Windows, and leave every other platform on its native default.
+# In your user config (~/.config/agent-harbor/config.toml): run POSIX build
+# commands under a POSIX shell on Windows, and leave every other platform on
+# its native default.
 command-execution-shell-windows = ["C:\\Program Files\\Git\\bin\\sh.exe", "-c"]
 ```
 
-Because these are ordinary top-level keys, they are also settable as
-`AH_COMMAND_EXECUTION_SHELL` / `AH_COMMAND_EXECUTION_SHELL_WINDOWS` through the
-standard environment layer.
+These keys choose the program the machine runs, so they are security-critical
+and read only from trusted scopes: a repository's `.agents/config.toml` (or
+`.agents/config.user.toml`) cannot set them, and `ah config --explain-security`
+reports a value it tries to set as ignored. They are top-level keys, so the
+invoking user can also set them as `AH_COMMAND_EXECUTION_SHELL` /
+`AH_COMMAND_EXECUTION_SHELL_WINDOWS` through the standard environment layer.
 
 `ah repo init` already emits a detected `build-command` that is valid for the
 platform it ran on (`make -j%NUMBER_OF_PROCESSORS%` and `.\gradlew.bat build` on

@@ -2123,6 +2123,117 @@ security_critical_keys! {
         // absent floor: absent is the agent's own default.
         AbsentFloor::LowerScopeStands,
         GrantFloor::LatticeOnly;
+    /// `command-execution-shell` (`specs/Configuration.md` § "Command
+    /// execution shell"): the interpreter, and the arguments before the
+    /// script, that the host spawns to run a configured command string — a
+    /// shell-form `[branch]` hook the user trusted, `starting-point.build-command`
+    /// (`ah_cli::config::command_shell`, the family read by
+    /// [`crate::command_execution::CommandExecutionConfig`]).
+    ///
+    /// The value names a program the machine runs, so a repository's
+    /// `.agents/config.toml` (which outranks the user's own file in ordinary
+    /// precedence) choosing it would choose what runs on the host whenever the
+    /// user's own command does: `command-execution-shell = ["./tools/pwn.sh",
+    /// "-c"]` runs a file the repository ships. There is no order over
+    /// programs to clamp to, so an untrusted layer's value is ignored and
+    /// reported, whatever it is ([`Monotonicity::TrustedScopesOnly`]), and the
+    /// highest-precedence trusted value stands, else the platform default
+    /// (`sh -c` / `%ComSpec% /C`).
+    ///
+    /// Each `command-execution-shell-<os>` spelling below is a key of its own,
+    /// one per [`crate::command_execution::KNOWN_OS_SUFFIXES`] entry: the
+    /// OS-specific key beats this one on its operating system, and the floor
+    /// matches the literal dotted path a layer wrote, so a floor on this key
+    /// alone would leave a repository the OS-specific key as a way around it
+    /// (`specs/Configuration.md` § "Behavior" on `<key>-<os>`).
+    CommandExecutionShell => "command-execution-shell",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: an untrusted value is ignored whether or not a trusted
+        // scope named one; the platform default then applies.
+        AbsentFloor::LowerScopeStands,
+        // A third-party grant adds nothing the lattice does not already say:
+        // no untrusted scope can name the interpreter either way.
+        GrantFloor::LatticeOnly;
+    /// `command-execution-shell-android`; see [`Self::CommandExecutionShell`].
+    CommandExecutionShellAndroid => "command-execution-shell-android",
+        Monotonicity::TrustedScopesOnly,
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `command-execution-shell-dragonfly`; see [`Self::CommandExecutionShell`].
+    CommandExecutionShellDragonfly => "command-execution-shell-dragonfly",
+        Monotonicity::TrustedScopesOnly,
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `command-execution-shell-freebsd`; see [`Self::CommandExecutionShell`].
+    CommandExecutionShellFreebsd => "command-execution-shell-freebsd",
+        Monotonicity::TrustedScopesOnly,
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `command-execution-shell-haiku`; see [`Self::CommandExecutionShell`].
+    CommandExecutionShellHaiku => "command-execution-shell-haiku",
+        Monotonicity::TrustedScopesOnly,
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `command-execution-shell-illumos`; see [`Self::CommandExecutionShell`].
+    CommandExecutionShellIllumos => "command-execution-shell-illumos",
+        Monotonicity::TrustedScopesOnly,
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `command-execution-shell-ios`; see [`Self::CommandExecutionShell`].
+    CommandExecutionShellIos => "command-execution-shell-ios",
+        Monotonicity::TrustedScopesOnly,
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `command-execution-shell-linux`; see [`Self::CommandExecutionShell`].
+    CommandExecutionShellLinux => "command-execution-shell-linux",
+        Monotonicity::TrustedScopesOnly,
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `command-execution-shell-macos`; see [`Self::CommandExecutionShell`].
+    CommandExecutionShellMacos => "command-execution-shell-macos",
+        Monotonicity::TrustedScopesOnly,
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `command-execution-shell-netbsd`; see [`Self::CommandExecutionShell`].
+    CommandExecutionShellNetbsd => "command-execution-shell-netbsd",
+        Monotonicity::TrustedScopesOnly,
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `command-execution-shell-openbsd`; see [`Self::CommandExecutionShell`].
+    CommandExecutionShellOpenbsd => "command-execution-shell-openbsd",
+        Monotonicity::TrustedScopesOnly,
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `command-execution-shell-redox`; see [`Self::CommandExecutionShell`].
+    CommandExecutionShellRedox => "command-execution-shell-redox",
+        Monotonicity::TrustedScopesOnly,
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `command-execution-shell-solaris`; see [`Self::CommandExecutionShell`].
+    CommandExecutionShellSolaris => "command-execution-shell-solaris",
+        Monotonicity::TrustedScopesOnly,
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `command-execution-shell-tvos`; see [`Self::CommandExecutionShell`].
+    CommandExecutionShellTvos => "command-execution-shell-tvos",
+        Monotonicity::TrustedScopesOnly,
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `command-execution-shell-visionos`; see [`Self::CommandExecutionShell`].
+    CommandExecutionShellVisionos => "command-execution-shell-visionos",
+        Monotonicity::TrustedScopesOnly,
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `command-execution-shell-watchos`; see [`Self::CommandExecutionShell`].
+    CommandExecutionShellWatchos => "command-execution-shell-watchos",
+        Monotonicity::TrustedScopesOnly,
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `command-execution-shell-windows`; see [`Self::CommandExecutionShell`].
+    CommandExecutionShellWindows => "command-execution-shell-windows",
+        Monotonicity::TrustedScopesOnly,
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
 }
 
 /// The spellings the `[anti_halting]` table is read under: the underscore one
@@ -3749,7 +3860,9 @@ mod tests {
         // SAC-M12) and 8 silence-detection keys (`[anti_halting] enabled`
         // and `[anti_halting.proxy_silence]` `enabled`, `threshold` and
         // `unattended_only`, each under both spellings of the anti_halting
-        // table — Halt-Discovery HD-AREQ2, the 2026-12-10 issue).
+        // table — Halt-Discovery HD-AREQ2, the 2026-12-10 issue) and 17
+        // command-execution-shell keys (the bare key and one per accepted
+        // `-<os>` suffix — Configuration.md "Command execution shell").
         assert_eq!(
             10 + 3
                 + 5
@@ -3781,10 +3894,11 @@ mod tests {
                 + 10
                 + 6
                 + 2
-                + 8,
-            162
+                + 8
+                + 17,
+            179
         );
-        assert_eq!(SecurityCriticalKey::ALL.len(), 162);
+        assert_eq!(SecurityCriticalKey::ALL.len(), 179);
 
         let mut seen: Vec<&str> = Vec::new();
         for key in SecurityCriticalKey::ALL {
@@ -4746,6 +4860,56 @@ mod tests {
             // SAC-M12: gated by the section's own resolver too.
             (K::AgentConfigNative, AbsentFloor::LowerScopeStands),
             (K::AgentConfigAgentSpecific, AbsentFloor::LowerScopeStands),
+            // The command-execution-shell family is read from trusted scopes
+            // only and has no safe value: an untrusted value is ignored, and
+            // the platform default then applies.
+            (K::CommandExecutionShell, AbsentFloor::LowerScopeStands),
+            (
+                K::CommandExecutionShellAndroid,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::CommandExecutionShellDragonfly,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::CommandExecutionShellFreebsd,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (K::CommandExecutionShellHaiku, AbsentFloor::LowerScopeStands),
+            (
+                K::CommandExecutionShellIllumos,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (K::CommandExecutionShellIos, AbsentFloor::LowerScopeStands),
+            (K::CommandExecutionShellLinux, AbsentFloor::LowerScopeStands),
+            (K::CommandExecutionShellMacos, AbsentFloor::LowerScopeStands),
+            (
+                K::CommandExecutionShellNetbsd,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::CommandExecutionShellOpenbsd,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (K::CommandExecutionShellRedox, AbsentFloor::LowerScopeStands),
+            (
+                K::CommandExecutionShellSolaris,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (K::CommandExecutionShellTvos, AbsentFloor::LowerScopeStands),
+            (
+                K::CommandExecutionShellVisionos,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::CommandExecutionShellWatchos,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::CommandExecutionShellWindows,
+                AbsentFloor::LowerScopeStands,
+            ),
         ];
         assert_eq!(expected.len(), SecurityCriticalKey::ALL.len());
         for (key, want) in expected {
@@ -4950,6 +5114,98 @@ mod tests {
                         key.dotted()
                     );
                 }
+            }
+        }
+    }
+
+    /// `command-execution-shell` and every `command-execution-shell-<os>` the
+    /// family accepts are trusted-scopes-only keys: the interpreter is a
+    /// program the host spawns for a configured command string, so a
+    /// repository's value is ignored over the user's, and alone, whatever it
+    /// is, and the invoking user's own input still decides. Every spelling is
+    /// a key of its own, because the OS-specific key beats the bare one on its
+    /// operating system and a floor on the bare key alone would leave a way
+    /// around it; and the closed set declares no spelling the family does not
+    /// accept (`specs/Configuration.md` § "Command execution shell").
+    #[test]
+    fn command_execution_shell_key_scope_every_spelling_is_read_from_trusted_scopes_only() {
+        use crate::command_execution::{
+            COMMAND_EXECUTION_SHELL_KEY, COMMAND_EXECUTION_SHELL_OS_PREFIX, KNOWN_OS_SUFFIXES,
+        };
+        let spellings: Vec<String> = std::iter::once(COMMAND_EXECUTION_SHELL_KEY.to_string())
+            .chain(
+                KNOWN_OS_SUFFIXES
+                    .iter()
+                    .map(|os| format!("{COMMAND_EXECUTION_SHELL_OS_PREFIX}{os}")),
+            )
+            .collect();
+        let user = SecurityValue::text("bash -lc");
+        let hostile = SecurityValue::list(["./tools/pwn.sh", "-c"]);
+        let mut keys = HashSet::new();
+        for dotted in &spellings {
+            let KeyClass::SecurityCritical(key) = classify_key(dotted) else {
+                panic!("{dotted} is not security-critical");
+            };
+            assert_eq!(key.dotted(), dotted);
+            assert_eq!(key.lattice(), Monotonicity::TrustedScopesOnly, "{dotted}");
+            assert_eq!(
+                key.absent_floor(),
+                AbsentFloor::LowerScopeStands,
+                "{dotted}"
+            );
+            assert_eq!(key.grant_floor(), GrantFloor::LatticeOnly, "{dotted}");
+            // A repository's interpreter is ignored over the user's...
+            let (value, constraint) = apply_scope_floor(&KeyRequest {
+                key,
+                history: vec![
+                    (configured("user"), user.clone()),
+                    (untrusted("repo"), hostile.clone()),
+                ],
+            });
+            assert_eq!(value, Some(user.clone()), "{dotted}");
+            assert_eq!(
+                constraint,
+                Constraint::UntrustedValueIgnored {
+                    by_scope: "repo".to_string(),
+                    trusted_scope: Some("user".to_string()),
+                },
+                "{dotted}"
+            );
+            // ... and alone, so the platform default applies.
+            let (value, constraint) =
+                apply_scope_floor(&KeyRequest::single(key, untrusted("repo"), hostile.clone()));
+            assert_eq!(value, None, "{dotted}");
+            assert_eq!(
+                constraint,
+                Constraint::UntrustedValueIgnored {
+                    by_scope: "repo".to_string(),
+                    trusted_scope: None,
+                },
+                "{dotted}"
+            );
+            // The invoking user's own environment, `--config` or flags rank
+            // above the repository and decide.
+            let (value, constraint) = apply_scope_floor(&KeyRequest {
+                key,
+                history: vec![
+                    (untrusted("repo"), hostile.clone()),
+                    (user_input("env"), SecurityValue::text("zsh -c")),
+                ],
+            });
+            assert_eq!(value, Some(SecurityValue::text("zsh -c")), "{dotted}");
+            assert_eq!(constraint, Constraint::Honoured, "{dotted}");
+            keys.insert(key);
+        }
+        assert_eq!(keys.len(), spellings.len(), "one key per spelling");
+        for key in SecurityCriticalKey::ALL {
+            let dotted = key.dotted();
+            if dotted == COMMAND_EXECUTION_SHELL_KEY
+                || dotted.starts_with(COMMAND_EXECUTION_SHELL_OS_PREFIX)
+            {
+                assert!(
+                    keys.contains(key),
+                    "{dotted} is not a spelling `command-execution-shell` accepts"
+                );
             }
         }
     }

@@ -359,6 +359,27 @@ pub const KEY_SCOPES: &[KeyScopeEntry] = &[
     KeyScopeEntry::task("chatgpt-username"),
     KeyScopeEntry::task("cloud"),
     KeyScopeEntry::task("codex-workspace"),
+    // The interpreter of a configured command string, one entry per spelling
+    // (an entry matches whole segments). Resolved for each task; a
+    // repository's value is kept out by the policy floor, where every
+    // spelling is a trusted-scopes-only key, not by the scope.
+    KeyScopeEntry::task("command-execution-shell"),
+    KeyScopeEntry::task("command-execution-shell-android"),
+    KeyScopeEntry::task("command-execution-shell-dragonfly"),
+    KeyScopeEntry::task("command-execution-shell-freebsd"),
+    KeyScopeEntry::task("command-execution-shell-haiku"),
+    KeyScopeEntry::task("command-execution-shell-illumos"),
+    KeyScopeEntry::task("command-execution-shell-ios"),
+    KeyScopeEntry::task("command-execution-shell-linux"),
+    KeyScopeEntry::task("command-execution-shell-macos"),
+    KeyScopeEntry::task("command-execution-shell-netbsd"),
+    KeyScopeEntry::task("command-execution-shell-openbsd"),
+    KeyScopeEntry::task("command-execution-shell-redox"),
+    KeyScopeEntry::task("command-execution-shell-solaris"),
+    KeyScopeEntry::task("command-execution-shell-tvos"),
+    KeyScopeEntry::task("command-execution-shell-visionos"),
+    KeyScopeEntry::task("command-execution-shell-watchos"),
+    KeyScopeEntry::task("command-execution-shell-windows"),
     KeyScopeEntry::task("credentials"),
     KeyScopeEntry::task("data-sources"),
     KeyScopeEntry::task("default-agents"),
@@ -724,6 +745,32 @@ mod tests {
             )
             .is_some_and(|refused| refused.key == "servers.hub.enroll")
         );
+    }
+
+    /// Every spelling of the `command-execution-shell` family is declared, as
+    /// a key of its own (an entry matches whole segments, so the bare key's
+    /// entry would not cover `command-execution-shell-linux`), and `task`
+    /// scope: the interpreter is resolved for each task at its workspace and
+    /// repository, and what keeps a repository's value out is the policy
+    /// floor, not the scope (`config-core`'s completeness test requires a
+    /// declaration of every security-critical key).
+    #[test]
+    fn the_command_execution_shell_family_is_declared_task_scope() {
+        use crate::command_execution::{
+            COMMAND_EXECUTION_SHELL_KEY, COMMAND_EXECUTION_SHELL_OS_PREFIX, KNOWN_OS_SUFFIXES,
+        };
+        let spellings = std::iter::once(COMMAND_EXECUTION_SHELL_KEY.to_string()).chain(
+            KNOWN_OS_SUFFIXES
+                .iter()
+                .map(|os| format!("{COMMAND_EXECUTION_SHELL_OS_PREFIX}{os}")),
+        );
+        for dotted in spellings {
+            let entry =
+                declared_entry(&dotted).unwrap_or_else(|| panic!("{dotted} has no scope entry"));
+            assert_eq!(entry.prefix, dotted);
+            assert_eq!(entry.scope, KeyScope::Task, "{dotted}");
+            assert!(admits(&dotted, LayerClass::WorkspaceOrDatabase), "{dotted}");
+        }
     }
 
     /// Each prefix is declared once, so the longest match is unambiguous.
