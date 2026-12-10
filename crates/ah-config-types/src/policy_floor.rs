@@ -3561,9 +3561,17 @@ fn configured_floor(
         .or_else(|| strictest_value(key.lattice()))
 }
 
-/// The strictest value an order names: a boolean's safe value, or a ladder's
-/// last rung. `None` for every other order: no list, count or unordered value
-/// is the strictest.
+/// The strictest value of a boolean or a ladder: the boolean's safe value, or
+/// the ladder's last rung. `None` for every other order; only keys with one
+/// may use [`GrantFloor::RelaxFromConfiguredScopesOnly`], which
+/// `t_every_key_is_evaluable_under_both_session_policies` checks.
+///
+/// Unlike [`intrinsic_safe_value`], it does not read the key's
+/// [`AbsentFloor`]. The keys that use the grant rule are
+/// [`AbsentFloor::LowerScopeStands`], which lets a lower-trust value stand when
+/// no trusted scope set one. Under a grant the invoking user's value is still
+/// judged against the strictest value, as `Permissions.md` compares a
+/// repository mode that no lower layer sets with `ask`.
 fn strictest_value(order: Monotonicity) -> Option<SecurityValue> {
     match order {
         Monotonicity::BoolSafe(safe) => Some(SecurityValue::Bool(safe)),
