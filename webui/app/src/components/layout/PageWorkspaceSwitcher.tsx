@@ -26,16 +26,24 @@ export interface PageWorkspaceSwitcherProps {
   fallbackName?: string | undefined;
   /** Draws the chevron that leads to the next crumb. */
   separator?: boolean;
+  /**
+   * The page's own workspace (a workspace's index pages): the crumb names it,
+   * with its counters, while the selected workspace stays as it was
+   * (specs/Workspace-Index.md WSIX-AREQ8; top-bar.md TOP-60). Absent: the
+   * selected workspace.
+   */
+  workspaceId?: string | undefined;
 }
 
 export function PageWorkspaceSwitcher(props: PageWorkspaceSwitcherProps): JSX.Element {
-  const resolved = () => resolveWorkspaces(props.services, props.fallbackName);
+  const resolved = () => resolveWorkspaces(props.services, props.fallbackName, props.workspaceId);
   return (
     <>
       <WorkspaceSwitcher
         compact
         workspaces={resolved().workspaces}
         currentWorkspace={resolved().current}
+        crumbWorkspace={resolved().shown}
         {...(props.services?.onSwitch ? { onSwitch: props.services.onSwitch } : {})}
         {...(props.services?.templatePicker
           ? { templatePicker: props.services.templatePicker }
@@ -66,6 +74,8 @@ export interface PageTitleCrumbsProps {
   title: JSX.Element;
   /** What follows the title (metadata, a link), truncated with it. */
   children?: JSX.Element;
+  /** The page's own workspace, which the crumb names ({@link PageWorkspaceSwitcherProps}). */
+  workspaceId?: string | undefined;
 }
 
 /**
@@ -77,7 +87,11 @@ export function PageTitleCrumbs(props: PageTitleCrumbsProps): JSX.Element {
   return (
     <div class="flex min-w-0 items-center gap-2">
       <div class="flex flex-none items-center gap-1">
-        <PageWorkspaceSwitcher services={props.services} separator />
+        <PageWorkspaceSwitcher
+          services={props.services}
+          workspaceId={props.workspaceId}
+          separator
+        />
       </div>
       <h1 class="min-w-0 truncate text-sm font-semibold text-heading">{props.title}</h1>
       {props.children}

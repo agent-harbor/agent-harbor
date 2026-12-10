@@ -18,7 +18,7 @@
 
 import { MetaProvider } from '@solidjs/meta';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/testing-library';
-import { createSignal } from 'solid-js';
+import { createSignal, type Accessor } from 'solid-js';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { createStandInWorkspaceSidebarServices } from '../../../stand-ins/sidebar';
@@ -27,14 +27,26 @@ import { WorkspaceIndexPageView } from '../WorkspaceIndexPageView';
 import { createWorkspaceIndexPageVM } from '../workspace-index-page-vm';
 import type { WorkspaceIndexApi } from '../services';
 import { AGENT_HARBOR_INDEX, standInWorkspaceIndexApi } from '../../../stand-ins/workspace-index';
-import { isWorkspaceIndexTab, type WorkspaceIndexTab } from '../../../viewmodel/workspace-index-vm';
+import {
+  issueCounter,
+  isWorkspaceIndexTab,
+  type WorkspaceIndexTab,
+} from '../../../viewmodel/workspace-index-vm';
+import type { WorkspaceSwitcherServices } from '../../../viewmodel/workspace-switcher-services';
+import {
+  EMPTY_INDEX_SUMMARY,
+  STORY_WORKSPACES,
+  createFakeWorkspaceSwitcher,
+} from '../../../stand-ins/workspaces';
+import { standInIndexSummary } from '../../../stand-ins/workspace-index';
 
 function renderPage(
   tab: WorkspaceIndexTab,
   item?: string,
-  workspaceId = 'ws-agent-harbor',
+  workspaceId: string | Accessor<string> = 'ws-agent-harbor',
   sidebars?: { left?: boolean; right?: boolean },
   api: WorkspaceIndexApi = standInWorkspaceIndexApi(),
+  workspaceSwitcher?: WorkspaceSwitcherServices,
 ) {
   const [currentTab, setTab] = createSignal(tab);
   const [currentItem, setItem] = createSignal(item);
@@ -56,9 +68,10 @@ function renderPage(
           navigate,
           pollMs: 0,
         }),
+        ...(workspaceSwitcher ? { workspaceSwitcher } : {}),
       },
       {
-        workspaceId: () => workspaceId,
+        workspaceId: typeof workspaceId === 'string' ? () => workspaceId : workspaceId,
         tab: currentTab,
         item: currentItem,
         ...(sidebars ? { sidebars } : {}),
@@ -289,5 +302,123 @@ describe('workspace index page', () => {
     expect(await screen.findByTestId('workspace-index-loading')).toBeTruthy();
     expect(screen.getByTestId('workspace-index-count').textContent).toBe('');
     expect(screen.queryByText(/or move with j and k/)).toBeNull();
+  });
+
+  describe('the crumb names the page’s own workspace (WSIX-AREQ8, WSI-47, TOP-60)', () => {
+    // The selected workspace A is Client Projects; the page is for workspace
+    // B, agent-harbor (this repository's index). Each has its own counts, so
+    // the crumb's counters tell whose they are.
+    const [AGENT_HARBOR, CLIENT_PROJECTS, OPEN_SOURCE] = STORY_WORKSPACES as [
+      (typeof STORY_WORKSPACES)[number],
+      (typeof STORY_WORKSPACES)[number],
+      (typeof STORY_WORKSPACES)[number],
+    ];
+    const CLIENT_SUMMARY = { ...EMPTY_INDEX_SUMMARY, workspaceId: CLIENT_PROJECTS.id };
+
+    /** A switcher with A selected that records every change of selection. */
+    function selectedClientProjects() {
+      const switches: string[] = [];
+      const fake = createFakeWorkspaceSwitcher({
+        current: CLIENT_PROJECTS,
+        loadIndexSummary: async workspace =>
+          workspace.id === CLIENT_PROJECTS.id
+            ? CLIENT_SUMMARY
+            : workspace.id === AGENT_HARBOR.id
+              ? standInIndexSummary(AGENT_HARBOR.id)
+              : null,
+      });
+      const switcher: WorkspaceSwitcherServices = {
+        ...fake,
+        onSwitch: workspace => {
+          switches.push(workspace.id);
+          fake.onSwitch?.(workspace);
+        },
+      };
+      return { switcher, switches };
+    }
+
+    const crumbTrigger = () =>
+      within(screen.getByTestId('workspace-index-top-bar')).getByRole('button', {
+        name: /^Workspace: /,
+      });
+    const crumbIssues = () =>
+      within(
+        within(screen.getByTestId('workspace-index-top-bar')).getByTestId(
+          'workspace-crumb-counters',
+        ),
+      ).getByTestId('workspace-counter-issues');
+
+    /** The crumb names `workspace`, with its counters, linked to its pages. */
+    async function expectCrumbNames(workspace: { id: string; name: string }) {
+      await waitFor(() =>
+        expect(crumbTrigger().getAttribute('aria-label')).toBe(`Workspace: ${workspace.name}`),
+      );
+      const summary =
+        workspace.id === CLIENT_PROJECTS.id
+          ? CLIENT_SUMMARY
+          : await standInIndexSummary(AGENT_HARBOR.id);
+      if (!summary) throw new Error('the stand-in has no counts for agent-harbor');
+      await waitFor(() =>
+        expect(crumbIssues().getAttribute('aria-label')).toBe(issueCounter(summary).label),
+      );
+      expect(crumbIssues().getAttribute('href')).toBe(`/workspaces/${workspace.id}/issues`);
+    }
+
+    /** The popup still marks the selected workspace as its current row. */
+    function expectPopupCurrent(name: string) {
+      fireEvent.click(crumbTrigger());
+      const current = screen
+        .getAllByTestId('workspace-switcher-row')
+        .map(row => row.querySelector('[aria-current="true"]'))
+        .filter(Boolean);
+      expect(current.map(button => button?.textContent)).toEqual([expect.stringContaining(name)]);
+      fireEvent.click(crumbTrigger());
+    }
+
+    it('a_workspace_index_page_names_its_own_workspace_in_the_crumb', async () => {
+      // A fresh tab: the page is opened on B with no prior change of selection.
+      const { switcher, switches } = selectedClientProjects();
+      renderPage('issues', undefined, AGENT_HARBOR.id, undefined, undefined, switcher);
+      await waitFor(() => expect(rows().length).toBeGreaterThan(0));
+      await expectCrumbNames(AGENT_HARBOR);
+      expect(switcher.current?.()?.id).toBe(CLIENT_PROJECTS.id);
+      expectPopupCurrent(CLIENT_PROJECTS.name);
+      expect(switches).toEqual([]);
+    });
+
+    it('the_crumb_follows_the_page_back_to_the_selected_workspace_and_forward_again', async () => {
+      const { switcher, switches } = selectedClientProjects();
+      const [pageWorkspace, setPageWorkspace] = createSignal(AGENT_HARBOR.id);
+      renderPage('issues', undefined, pageWorkspace, undefined, undefined, switcher);
+      await expectCrumbNames(AGENT_HARBOR);
+      // Back, to A's own index.
+      setPageWorkspace(CLIENT_PROJECTS.id);
+      await expectCrumbNames(CLIENT_PROJECTS);
+      // Forward, to B's again.
+      setPageWorkspace(AGENT_HARBOR.id);
+      await expectCrumbNames(AGENT_HARBOR);
+      expect(switcher.current?.()?.id).toBe(CLIENT_PROJECTS.id);
+      expect(switches).toEqual([]);
+    });
+
+    it('a_page_whose_index_answers_404_names_its_workspace_and_keeps_the_selection', async () => {
+      // The stand-in API hosts only agent-harbor: Open Source's index is a 404.
+      const { switcher, switches } = selectedClientProjects();
+      renderPage('issues', undefined, OPEN_SOURCE.id, undefined, undefined, switcher);
+      expect(await screen.findByTestId('workspace-index-unavailable')).toBeTruthy();
+      await waitFor(() =>
+        expect(crumbTrigger().getAttribute('aria-label')).toBe(`Workspace: ${OPEN_SOURCE.name}`),
+      );
+      expect(switcher.current?.()?.id).toBe(CLIENT_PROJECTS.id);
+      expectPopupCurrent(CLIENT_PROJECTS.name);
+      expect(switches).toEqual([]);
+    });
+
+    it('the_page_for_the_selected_workspace_names_it_control', async () => {
+      const { switcher, switches } = selectedClientProjects();
+      renderPage('issues', undefined, CLIENT_PROJECTS.id, undefined, undefined, switcher);
+      await expectCrumbNames(CLIENT_PROJECTS);
+      expect(switches).toEqual([]);
+    });
   });
 });

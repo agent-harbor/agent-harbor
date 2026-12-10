@@ -31,6 +31,12 @@ export interface BrowsePageFrameProps {
   shell: BrowseShellVM;
   /** The page's title: the last crumb and the document title. */
   title: string;
+  /**
+   * The workspace the page is about (a workspace's index): the crumb names it
+   * and shows its counters, while the selected workspace stays as it was
+   * (WSIX-AREQ8). Absent: the crumb names the selected workspace.
+   */
+  workspaceId?: string | undefined;
   /** The test ids' prefix: `<testId>-page`, `-top-bar`, `-shell`, `-status-bar` (the search box is `session-search`, as on every page). */
   testId: string;
   /** The right toggle's tooltip: what the right sidebar shows. */
@@ -64,7 +70,13 @@ export function BrowsePageFrame(props: BrowsePageFrameProps): JSX.Element {
             </Show>
           </>
         }
-        crumbs={<PageTitleCrumbs services={shell.workspaceSwitcher} title={props.title} />}
+        crumbs={
+          <PageTitleCrumbs
+            services={shell.workspaceSwitcher}
+            workspaceId={props.workspaceId}
+            title={props.title}
+          />
+        }
         actions={
           // The task page's search box (specs/Hub-Synced-Session-Search.md,
           // HSS4): the hub's sessions and the tree's conversations.

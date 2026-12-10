@@ -47,12 +47,17 @@ export const DEFAULT_WORKSPACE: Workspace = {
 /**
  * The list and the current workspace the switcher shows. `fallbackName` names
  * the default workspace when nothing else does (the task's workspace, as the
- * task page's breadcrumb used to show it).
+ * task page's breadcrumb used to show it). `shownId` is a page's own
+ * workspace (a workspace's index pages, WSIX-AREQ8): `shown`, the workspace
+ * the crumb names, is that one, while `current` stays the selected one; a
+ * workspace the list does not hold is named by its id. Without it, `shown` is
+ * `current`.
  */
 export function resolveWorkspaces(
   services: WorkspaceSwitcherServices | undefined,
   fallbackName?: string,
-): { workspaces: Workspace[]; current: Workspace } {
+  shownId?: string,
+): { workspaces: Workspace[]; current: Workspace; shown: Workspace } {
   const listed = services?.workspaces?.() ?? [];
   const fallback = fallbackName ? { ...DEFAULT_WORKSPACE, name: fallbackName } : DEFAULT_WORKSPACE;
   const current =
@@ -62,5 +67,15 @@ export function resolveWorkspaces(
     listed[0] ??
     fallback;
   const workspaces = listed.some(w => w.id === current.id) ? listed : [current, ...listed];
-  return { workspaces, current };
+  const shown = !shownId
+    ? current
+    : (workspaces.find(w => w.id === shownId) ?? {
+        id: shownId,
+        name: shownId,
+        slug: shownId,
+        repoCount: 0,
+        createdAt: '',
+        isDefault: false,
+      });
+  return { workspaces, current, shown };
 }

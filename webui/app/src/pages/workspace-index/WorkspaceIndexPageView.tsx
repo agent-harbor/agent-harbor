@@ -509,6 +509,7 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
     <BrowsePageFrame
       shell={vm}
       title={TAB_TITLES[vm.tab()]}
+      workspaceId={vm.workspaceId()}
       testId="workspace-index"
       rightToggleLabel="Toggle the contents sidebar"
       center={listing}
