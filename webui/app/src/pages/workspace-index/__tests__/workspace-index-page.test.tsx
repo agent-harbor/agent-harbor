@@ -351,42 +351,49 @@ describe("the crumb names the page's workspace (WSIX-AREQ8, WSI-47, WSI-73, TOP-
     fireEvent.keyDown(document, { key: 'Escape' });
   }
 
-  it.fails('a_workspace_index_page_names_its_own_workspace_in_the_crumb', async () => {
+  it('a_workspace_index_page_names_its_own_workspace_in_the_crumb', async () => {
     // A fresh tab on B's page: no selection change before it.
     const { switcher } = renderCrumbPage(B.id);
     await expectCrumbFor(B);
     expectSelectionStaysA(switcher);
   });
 
-  it.fails(
-    "after Back from B's page to A's and forward again, the crumb follows the page",
-    async () => {
-      const { switcher, setWorkspaceId } = renderCrumbPage(B.id);
-      await expectCrumbFor(B);
-      setWorkspaceId(A.id);
-      await expectCrumbFor(A);
-      setWorkspaceId(B.id);
-      await expectCrumbFor(B);
-      expectSelectionStaysA(switcher);
-    },
-  );
+  it("after Back from B's page to A's and forward again, the crumb follows the page", async () => {
+    const { switcher, setWorkspaceId } = renderCrumbPage(B.id);
+    await expectCrumbFor(B);
+    setWorkspaceId(A.id);
+    await expectCrumbFor(A);
+    setWorkspaceId(B.id);
+    await expectCrumbFor(B);
+    expectSelectionStaysA(switcher);
+  });
 
-  it.fails(
-    "a page whose workspace's index answers 404 shows its unavailable state and keeps A selected",
-    async () => {
-      const api = standInWorkspaceIndexApi();
-      const notFound = () =>
-        Promise.reject(Object.assign(new Error('workspace not found'), { status: 404 }));
-      const { switcher } = renderCrumbPage(B.id, {
-        ...api,
-        listIssues: notFound,
-        listAreqs: notFound,
-      });
-      expect(await screen.findByTestId('workspace-index-unavailable')).toBeTruthy();
-      await expectCrumbFor(B);
-      expectSelectionStaysA(switcher);
-    },
-  );
+  it("a page whose workspace's index answers 404 shows its unavailable state and keeps A selected", async () => {
+    const api = standInWorkspaceIndexApi();
+    const notFound = () =>
+      Promise.reject(Object.assign(new Error('workspace not found'), { status: 404 }));
+    const { switcher } = renderCrumbPage(B.id, {
+      ...api,
+      listIssues: notFound,
+      listAreqs: notFound,
+    });
+    expect(await screen.findByTestId('workspace-index-unavailable')).toBeTruthy();
+    await expectCrumbFor(B);
+    expectSelectionStaysA(switcher);
+  });
+
+  it("a counter link in the popup leads to B's page without selecting B", async () => {
+    const { switcher } = renderCrumbPage(A.id);
+    await expectCrumbFor(A);
+    fireEvent.click(trigger());
+    const rowB = within(screen.getByTestId('workspace-switcher-popup'))
+      .getAllByTestId('workspace-switcher-row')
+      .find(row => row.textContent?.includes(B.name))!;
+    const link = (await within(rowB).findByTestId('workspace-counter-issues')).closest('a')!;
+    expect(link.getAttribute('href')).toBe(workspaceIndexHref(B.id, 'issues'));
+    fireEvent.click(link);
+    expect(switcher.current?.()?.id).toBe(A.id);
+  });
 
   it("control: the selected workspace's own page names it", async () => {
     const { switcher } = renderCrumbPage(A.id);

@@ -14,6 +14,7 @@
 
 import { createMemo, createResource, createSignal, type Accessor } from 'solid-js';
 import type {
+  Workspace,
   WorkspaceAreq,
   WorkspaceAreqDetail,
   WorkspaceAreqList,
@@ -176,6 +177,26 @@ export function createWorkspaceIndexPageVM(
     }
   };
 
+  /**
+   * The page's workspace, as the breadcrumb names it (WSIX-AREQ8): the
+   * switcher's entry for the page's id, or, for a workspace the switcher does
+   * not list, one named after its id. It is not necessarily the selected one,
+   * and showing it never changes the selection.
+   */
+  const pageWorkspace = (): Workspace => {
+    const id = opts.workspaceId();
+    return (
+      services.workspaceSwitcher?.workspaces?.().find(w => w.id === id) ?? {
+        id,
+        name: id,
+        slug: id,
+        repoCount: 0,
+        createdAt: '',
+        isDefault: false,
+      }
+    );
+  };
+
   const vm = {
     workspaceId: opts.workspaceId,
     tab: opts.tab,
@@ -189,10 +210,9 @@ export function createWorkspaceIndexPageVM(
       list().error ? (notHosted(list().error) ? 'not-hosted' : 'failed') : null,
     /** Asks for the current tab's listing again (after a failed request). */
     retry: () => void (opts.tab() === 'issues' ? refetchIssues() : refetchAreqs()),
+    pageWorkspace,
     /** The workspace's name, as the switcher knows it (the page's id otherwise). */
-    workspaceName: () =>
-      services.workspaceSwitcher?.workspaces?.().find(w => w.id === opts.workspaceId())?.name ??
-      opts.workspaceId(),
+    workspaceName: () => pageWorkspace().name,
 
     filter,
     setFilter,

@@ -13,6 +13,7 @@
 
 import { Title } from '@solidjs/meta';
 import { Show, type JSX } from 'solid-js';
+import type { Workspace } from '@agent-harbor/rest-client';
 import { PageTopBar } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 import { SessionSearchBox } from '@agent-harbor/webui-shared/components/task-details/SessionSearchBox';
 import { PageStatusBar } from '@agent-harbor/webui-shared/components/task-details/PageStatusBar';
@@ -31,6 +32,12 @@ export interface BrowsePageFrameProps {
   shell: BrowseShellVM;
   /** The page's title: the last crumb and the document title. */
   title: string;
+  /**
+   * The workspace the page is about, when it is one workspace's page (the
+   * workspace index): the breadcrumb's workspace item names it, though it may
+   * not be the selected one (WSIX-AREQ8). Absent: the selected workspace.
+   */
+  workspace?: Workspace | undefined;
   /** The test ids' prefix: `<testId>-page`, `-top-bar`, `-shell`, `-status-bar` (the search box is `session-search`, as on every page). */
   testId: string;
   /** The right toggle's tooltip: what the right sidebar shows. */
@@ -64,7 +71,13 @@ export function BrowsePageFrame(props: BrowsePageFrameProps): JSX.Element {
             </Show>
           </>
         }
-        crumbs={<PageTitleCrumbs services={shell.workspaceSwitcher} title={props.title} />}
+        crumbs={
+          <PageTitleCrumbs
+            services={shell.workspaceSwitcher}
+            workspace={props.workspace}
+            title={props.title}
+          />
+        }
         actions={
           // The task page's search box (specs/Hub-Synced-Session-Search.md,
           // HSS4): the hub's sessions and the tree's conversations.
