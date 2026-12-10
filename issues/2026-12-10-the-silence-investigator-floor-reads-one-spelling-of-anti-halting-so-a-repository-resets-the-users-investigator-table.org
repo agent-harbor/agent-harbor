@@ -1,0 +1,158 @@
+#+TITLE: The silence investigator's floor reads one spelling of [anti_halting], so a repository resets the user's investigator table
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ c99ece4d83 (code reading; not run)
+  :area: crates/ah-cli/src/security_floor.rs (=investigator_table_prefix=, =floor_proxy_silence_investigator=, =trusted_investigator_table=), crates/ah-cli/src/live_anti_halting.rs (=anti_halting_table_key=)
+  :spec: specs/Configuration.md § "=[anti_halting.proxy_silence.investigator]= Section"; specs/Halt-Discovery.md § "Investigation of silent sessions"
+  :kind: gap
+  :severity: low
+  :class: security
+  :owner: task D (the =ah-cli= half of the silence-detection scope work)
+  :source: independent verification of the silence-detection scope rework, 2026-12-10
+  :END:
+
+* Observed
+
+  =[anti_halting]= is read under two spellings: =[anti_halting]= and its
+  =[anti-halting]= alias. The merged document keeps the two as separate
+  tables, and the launcher's merged read takes one of them.
+  =live_anti_halting::anti_halting_table_key= returns =anti_halting=
+  whenever the document has that table, else =anti-halting=, and the other
+  table is dropped whole.
+
+  =floor_proxy_silence_investigator= rebuilds
+  =[anti_halting.proxy_silence.investigator]= from the trusted layers'
+  provenance, but only under the prefix =investigator_table_prefix= derives
+  from that same choice. =trusted_investigator_table= collects only the
+  leaves under that prefix. Its doc says so: the floor reads "whichever
+  spelling =anti_halting_table_key= selected, and not both", to stay purely
+  restrictive.
+
+  Take a user configuration of
+
+  #+begin_src toml
+  [anti-halting.proxy_silence.investigator]
+  issue_repository = "/home/user/ah/dev/agent-harbor"
+  agent = "codex"
+  cooldown = "2h"
+  #+end_src
+
+  and a repository =.agents/config.toml= that writes any =[anti_halting]=
+  key at all, for example =[anti_halting.overload_resume] first_interval =
+  "1m"=, a key with no floor. The merged read takes the repository's
+  =[anti_halting]= table and drops the user's. The floor then finds no
+  trusted leaf under =anti_halting.proxy_silence.investigator.=, so it
+  rebuilds an empty table. =InvestigatorSettings= is =#[serde(default)]=, so
+  that empty table reads as the defaults, and the user's investigator table
+  is reset to them:
+  - =issue_repository = ""=, so no bug report is filed;
+  - =agent= is =claude= again;
+  - =cooldown=, =time_budget= and =max_concurrent= take the spec's values.
+
+  Today the same spelling split already switches detection off in this
+  setup: the launcher reads the four detection settings from the merged
+  table too (the related issue below). Task D will read them through
+  =SilenceDetectionSettings::from_floor=. After that, detection and
+  =on_silence= survive the split. =floor_proxy_silence_on_silence= already
+  reads both spellings. The investigator table does not survive it: the
+  investigation runs, shaped by the defaults and not by the user's table.
+
+  The repository's own values are still dropped, so it cannot shape the
+  investigation. It can only undo the user's shaping of it, back to the
+  defaults. Hence low.
+
+  =floor_overload_resume= takes the same single spelling. It covers the
+  =[anti_halting.overload_resume]= keys read from trusted scopes only:
+  =max_attempts=, =prompt= and =max_hold=. A user's
+  =[anti-halting.overload_resume]= is therefore reset the same way. This was
+  not checked further here.
+
+* Expected
+
+  Configuration.md § "=[anti_halting.proxy_silence.investigator]= Section"
+  says: "The whole table is read from trusted scopes only." So a trusted
+  layer's table must not depend on which spelling an untrusted layer used.
+  The two spellings are resolved together, as
+  =ah_config_types::silence_detection::SilenceDetectionSettings::from_floor=
+  does for the four detection settings:
+  - a key a trusted layer set in one spelling takes that value;
+  - a key set in both spellings takes the one value when the two agree, and
+    is refused when they differ;
+  - an untrusted layer's value is dropped, in either spelling.
+
+* Evidence
+
+  Found by reading code at agents c99ece4d83. Nothing was run: this session
+  may not build =ah-cli=.
+  - =crates/ah-cli/src/live_anti_halting.rs=:
+    - lines 49 and 53: the two spellings;
+    - 97-114: =anti_halting_table_key=; the snake spelling wins outright;
+    - 83 and 117-120: =settings_from_resolved= and =file_settings= read
+      only the chosen table.
+  - =crates/ah-cli/src/security_floor.rs=:
+    - lines 81-100: =investigator_table_prefix= and its doc;
+    - 147-188: =floor_proxy_silence_investigator=;
+    - 310-339: =trusted_investigator_table=, which collects leaves under
+      the one prefix;
+    - 235-243: =floor_overload_resume= takes the same spelling.
+  - =crates/ah-command-trace-server/src/anti_halting/config.rs=: lines
+    1158-1160. =InvestigatorSettings= is =#[serde(default)]=, so an empty
+    table reads as the defaults.
+  - specs/Configuration.md § "=[anti_halting.proxy_silence.investigator]=
+    Section".
+  - No existing issue covers it. Searched =issues/= for
+    =anti_halting_table_key=, =investigator_table_prefix= and
+    =floor_proxy_silence_investigator=.
+
+* Suggested direction
+
+  Rebuild the trusted investigator table from both prefixes,
+  =anti_halting.proxy_silence.investigator.= and
+  =anti-halting.proxy_silence.investigator.=, by =from_floor='s rules. Write
+  it over the merged settings, whichever table the merged read took. Do the
+  same for =floor_overload_resume=.
+
+  The doc gives a reason for reading one spelling: a floor that scans both
+  "puts a key back". That reason no longer holds once the floored value is
+  the value of record, not the merged one, as it is for the four detection
+  settings.
+
+* Related
+
+  - [[file:2026-12-10-a-repository-can-switch-off-the-investigation-a-trusted-scope-asked-for-by-turning-silence-detection-off.org][A repository can switch off the investigation a trusted scope asked for by turning silence detection off]].
+    It records the same spelling split for the four detection settings,
+    which =SilenceDetectionSettings::from_floor= resolves. Wiring that into
+    the launcher is the same task D.
+
+* Confirmation
+
+  Not yet confirmed. The confirming test lives in =crates/ah-cli= and goes
+  through the production =load_config=, over a real user configuration and
+  a real repository =.agents/config.toml=.
+
+  Setup:
+  - the user's file has =[anti-halting.proxy_silence.investigator]= with
+    =issue_repository = "/tmp/<test>/issues"=, =agent = "codex"= and
+    =cooldown = "2h"=;
+  - the repository's file has
+    =[anti_halting.overload_resume] first_interval = "1m"=.
+
+  Read the investigator settings as the launcher does: through
+  =proxy_silence_investigator_json=, or =settings_from_resolved= followed by
+  =floor_proxy_silence_investigator=.
+
+  Assert that they are the user's: =issue_repository= is the user's path,
+  =agent = "codex"=, and =cooldown= is two hours. That is, both spellings
+  are resolved together for the investigator, as =from_floor= does. Today
+  they are the defaults.
+
+  Controls:
+  - with no repository file, the user's values are read (passes today);
+  - a repository's
+    =[anti-halting.proxy_silence.investigator] issue_repository = "/"= is
+    ignored (passes today);
+  - trusted layers that set =cooldown= under the two spellings agree on
+    ="2h"= and ="120m"=, and are refused on ="2h"= and ="3h"=.
