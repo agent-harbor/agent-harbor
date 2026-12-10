@@ -3305,8 +3305,6 @@ under load. The tables read as follows:
   - the recorder's account handoff;
   - cost lineage;
   - sub-session reporting;
-  - the reads by session id of the connector launch, `detach`, the workspace
-    commands, the sudo broker and the session forker;
   - the starting-point garbage collector's check of whether a session still
     uses a starting point;
   - the session-table reads of the command-line listings.
@@ -3353,6 +3351,13 @@ under load. The tables read as follows:
       same race a single host has today between a launch's lookup and its
       registration (amended 2026-12-09, hub-ha's ruling, which the operator
       agreed).
+  - The connector launch, `detach`, the workspace commands, the sudo broker
+    and the session forker were checked as well, and hold no such reads or
+    writes outside tests. The connector launch already goes through the
+    daemon only. `detach` uses the database's path only to place its
+    detached runs. The workspace commands read the repository catalog, which
+    is this host's own. The sudo broker's store is its own, in memory.
+    (Amended 2026-12-10, hub-ha accepting the evidence.)
   - These operations give a caller nothing it could not already read or
     write. They are served on the same-user control socket, behind the
     session-write request's own gate, and a lookup by session id or by a list
