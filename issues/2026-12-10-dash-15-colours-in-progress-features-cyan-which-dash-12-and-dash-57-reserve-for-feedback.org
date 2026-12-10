@@ -1,0 +1,34 @@
+#+TITLE: DASH-15 colours in-progress features cyan and approved ones blue, which DASH-12/13/57 reserve or assign otherwise
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =specs/Design-System/WebUI/dashboard.md= (DASH-15)
+  :spec: =specs/Design-System/WebUI/dashboard.md= DASH-15 vs DASH-12, DASH-13, DASH-57
+  :severity: low -- the brief contradicts itself; the code follows the status tokens
+  :END:
+
+* Observed
+
+  =FeatureCatalogPanel= fills completed =bg-status-success=, in progress =bg-status-active= (running blue), approved =bg-status-queued= (violet), proposed =bg-bdr-interactive= (webui/shared/src/components/task-feed/session/TaskCard.tsx:214-239@0abed1535a).
+
+* Expected
+
+  specs/Design-System/WebUI/dashboard.md:147-149@0abed1535a (DASH-15): "(grey proposed, blue approved, cyan in progress, green completed)". DASH-12
+  (specs/Design-System/WebUI/dashboard.md:132-133@0abed1535a): "must **not** reuse the input-state colours (amber = blocked, cyan = feedback)"; DASH-13
+  (specs/Design-System/WebUI/dashboard.md:135-136@0abed1535a): "cyan is feedback". DASH-57 (specs/Design-System/WebUI/dashboard.md:359-362@0abed1535a): running blue, queued violet.
+  Proposed: DASH-15 names the status tokens the code uses (in progress = =--status-active=, approved = =--status-queued=).
+
+* Evidence
+
+  Reads named above. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  Spec-only change.
+
+* Related
+
+  Feature-Catalog-WebUI.md § WebUI Integration (source of DASH-15's colours).

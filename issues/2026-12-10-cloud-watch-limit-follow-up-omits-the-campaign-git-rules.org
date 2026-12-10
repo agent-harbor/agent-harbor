@@ -1,0 +1,61 @@
+#+TITLE: The cloud watcher's limit follow-up resumes any session of the account without the campaign git rules CLD-AREQ11 requires
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading in a spec-vs-implementation audit; not measured)
+  :area: crates/ah-claude-cloud/src/watch.rs (LIMIT_FOLLOW_UP_TEXT); crates/ah-cli/src/cloud/watch.rs (limit follow-up pass)
+  :spec: specs/3rd-Party-Agents/Claude-Code-Web.md § Requirements: `ah cloud` (CLD-AREQ), CLD-AREQ11
+  :severity: medium -- the follow-up tells an old session to "continue the task where you stopped"; the 2026-12-10 incident shows resumed sessions then pushed to landing branches, one deleting 261 files
+  :END:
+
+* Observed
+
+  The follow-up text is fixed
+  (=crates/ah-claude-cloud/src/watch.rs:30-31@0abed1535a=):
+  #+begin_src rust
+  pub const LIMIT_FOLLOW_UP_TEXT: &str =
+      "Resume after the limit: the usage limit has reset, so continue the task where you stopped.";
+  #+end_src
+  The watcher posts exactly that string
+  (=crates/ah-cli/src/cloud/watch.rs:380@0abed1535a=,
+  =client.post_user_message(&session.id, LIMIT_FOLLOW_UP_TEXT)=).
+
+  The watcher watches every session of the login unless =--batch= is given,
+  so this goes to sessions started before the current campaign too. Nothing in
+  =crates/ah-claude-cloud= or =crates/ah-cli/src/cloud= knows of a campaign or
+  its git rules (=grep -rni 'campaign\|git rules'= finds nothing), and
+  =[cloud.events]= has no key for a message prefix.
+
+* Expected
+
+  =specs/3rd-Party-Agents/Claude-Code-Web.md:81@0abed1535a= (CLD-AREQ11):
+  "every message to a session that was started before the current campaign
+  begins with the campaign's git rules, which override any landing step the
+  session was given earlier or reads in the repository's AGENTS.md: it pushes
+  only its own =claude/*= branch, never a landing branch, and checks its diff
+  against the current remote before pushing (2026-12-10: resumed November
+  sessions pushed 36 commits straight to landing branches, one from a stale
+  tree that deleted 261 files of landed work)".
+
+  The same requirement says =waiting-limit= sessions "get a follow-up (=send
+  "resume after the limit"=)". The watcher's follow-up is one such message.
+  No milestone of =milestones/2026-11-19-Cloud-Sessions.milestones.org= plans
+  the git-rules prefix.
+
+* Evidence
+
+  Code reading. Test idea: in =crates/ah-cli/tests/cloud_watch.rs=
+  (=limit_followup_after_reset=), use a =waiting-limit= session whose
+  =created_at= predates a configured campaign start, and record the posted
+  body. Today the body is exactly =LIMIT_FOLLOW_UP_TEXT=. A correct
+  implementation begins the body with the campaign's git rules for that
+  session, and leaves sessions of the current campaign unchanged.
+
+* Related
+
+  - CLD-AREQ23 and CLD-M16 (autonomous answers to waiting sessions), which
+    will send more messages of this kind.
+  - =ah cloud send= posts the caller's text unchanged; whether it should add
+    the prefix is a design choice for the same fix.

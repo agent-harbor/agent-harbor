@@ -1,0 +1,37 @@
+#+TITLE: center-views.md VIEW-25 asks for GUI and TUI buttons in the LLM detail header that LTV-AREQ4 removed
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =specs/Design-System/WebUI/center-views.md= VIEW-25
+  :spec: =specs/Design-System/WebUI/center-views.md= VIEW-25, § 2.2 LLM view
+  :severity: low -- the spec contradicts the higher spec and the code; a review against VIEW-25 would ask to restore removed buttons
+  :END:
+
+* Observed
+
+  =ExchangeDetail= has no GUI/TUI buttons by design
+  (webui/app/src/components/llm-traffic/ExchangeDetail.tsx:8-10@0abed1535a: "The header has no GUI or TUI
+  buttons (the operator, 2026-11-21: they duplicate the view switch)").
+
+* Expected
+
+  specs/Design-System/WebUI/center-views.md:199-202@0abed1535a (VIEW-25): "and the buttons **GUI**, **TUI**, **Copy ▾** and maximize as
+  buttons (not bare text), ≥ 24 px". specs/LLM-Traffic-Visualizer.md:458-466@0abed1535a
+  (LTV-AREQ4): "The header's button: **Copy** ... It has no GUI or TUI buttons (operator
+  amendment, 2026-11-21 ...)". Proposed: VIEW-25 names Copy ▾, ◀ ▶ and maximize only, and
+  points to the row's context menu and =g= / =T= for GUI/TUI.
+
+* Evidence
+
+  Read both specs and the component.
+
+* Reproduction / test idea
+
+  Spec change only.
+
+* Related
+
+  —

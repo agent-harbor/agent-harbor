@@ -1,0 +1,78 @@
+#+TITLE: specs/CLI/browser.md's =ah browser real-sites= omits =--pack= and says a missing suite file is always an error, unlike Browser-Command.md and the code
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (spec-vs-implementation audit, code reading)
+  :area: =crates/ah-cli/src/browser_real_sites.rs= (=RealSitesArgs=, =RealSitesArgs::run_blocking=)
+  :spec: =specs/CLI/browser.md= § "ah browser real-sites"
+  :severity: low
+  :END:
+
+* Observed
+
+  =RealSitesArgs= has a repeatable =--pack <EXTENSION/PACK>=
+  (crates/ah-cli/src/browser_real_sites.rs:1789-1792@0abed1535a): "Only
+  the health check of this installed site pack ... With =--pack= and no
+  =--site=, none of the suite file's sites runs". Every run also runs the
+  installed site packs' health checks.
+
+  With no suite file but an installed pack, the run does not fail; it
+  runs the packs' checks
+  (crates/ah-cli/src/browser_real_sites.rs:2179-2188@0abed1535a,
+  =run_blocking=):
+
+  #+begin_example
+  // No suite file: the installed packs' health checks still run.
+  Err(_)
+      if !installed.is_empty()
+          && !suite_candidates_from_env().iter().any(|path| path.is_file()) =>
+  {
+      (None, Suite::without_file())
+  }
+  #+end_example
+
+  The report directory, not only the capture directory, is refused inside
+  a git work tree (=refuse_inside_work_tree(&dir, "report")=, line 2234),
+  and so is a suite file (=find_suite_file=, lines 565-590).
+
+* Expected
+
+  specs/CLI/browser.md@0abed1535a, § "ah browser real-sites":
+
+  - line 68: =ah browser real-sites [--site ID]... [--output-dir DIR]
+    [--capture-dir DIR] [--json]= and the OPTIONS block (lines 125-136):
+    no =--pack=;
+  - lines 119-123: "There is no repository default; a missing file is an
+    error naming the paths looked at." (no exception for installed packs);
+  - lines 130-132: only =--capture-dir= is "refused inside a git work
+    tree".
+
+  CONTRADICTS specs/Browser-Automation/Browser-Command.md@0abed1535a
+  § "The real-site suite", which the code follows: line 1038 =ah browser
+  real-sites [--site ID]... [--pack EXTENSION/PACK]... ...=; lines
+  1058-1061 "With no file and no installed site pack the command fails
+  ... With no file but an installed pack, it runs the packs' health
+  checks"; lines 1063-1064 "A suite file, or a report directory, inside a
+  git work tree is refused"; and § "Site packs' health checks"
+  (lines 1344-1355).
+
+* Evidence
+
+  Inferred from code reading, not measured: =RealSitesArgs= and
+  =run_blocking= read in full; =grep -n -- '--pack' specs/CLI/browser.md=
+  finds nothing.
+
+* Reproduction or test idea
+
+  With an installed site pack and no =browser-real-sites.toml=, =ah
+  browser real-sites= runs (and exits 0 or 3) instead of the error the
+  CLI page promises; =ah browser real-sites --pack ext/pack= is accepted
+  though the CLI page does not list it. Fix is in the CLI page: add
+  =--pack= and the installed-pack exception, and say the report
+  directory and suite file are refused inside a work tree.
+
+* Related
+
+  - Site packs: specs/Extensions.md § Health checks (SP3); SITE-AREQ5.
