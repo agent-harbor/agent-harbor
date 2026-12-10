@@ -68,12 +68,16 @@ export function createComposerTurn(deps: ComposerTurnDeps): ComposerTurn {
     setStreamAwaiting(undefined);
     setQueued([]);
     if (!sessionId) return;
-    const unsubscribe = deps.subscribe(sessionId, event => {
-      const before = streamAwaiting() ?? untrack(deps.restAwaitingInput) ?? false;
-      const after = awaitingInputAfter(before, event);
-      if (after !== before || streamAwaiting() !== undefined) setStreamAwaiting(after);
-      setQueued(current => queueAfter(current, event));
-    });
+    // Only the session id re-subscribes: whatever the subscription reads is
+    // not tracked by this effect.
+    const unsubscribe = untrack(() =>
+      deps.subscribe(sessionId, event => {
+        const before = streamAwaiting() ?? untrack(deps.restAwaitingInput) ?? false;
+        const after = awaitingInputAfter(before, event);
+        if (after !== before || streamAwaiting() !== undefined) setStreamAwaiting(after);
+        setQueued(current => queueAfter(current, event));
+      }),
+    );
     onCleanup(unsubscribe);
   });
 
