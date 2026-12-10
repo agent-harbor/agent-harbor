@@ -59,6 +59,11 @@ pub const CLAUDE_PRODUCTION_ORIGIN: &str = "https://claude.ai";
 pub const CLAUDE_SENDER_PROFILE: &str = "claude";
 /// The sign-in page's path.
 pub const SIGN_IN_PATH: &str = "/login";
+/// The query of the sign-in page that asks a signed-in browser to sign in
+/// again: where `claude.ai/oauth/authorize` sends a profile whose session it
+/// will not accept for consent (`/login?reauth=1&from=logout&returnTo=…`,
+/// sampled 2026-12-09), and which offers "Continue with email".
+pub const REAUTH_QUERY: &str = "reauth=1";
 /// The signed-in page's path (where the confirmation probe goes).
 pub const SIGNED_IN_PATH: &str = "/new";
 /// Paths only a signed-in browser reaches (a signed-out visit is redirected
@@ -80,6 +85,12 @@ impl ClaudeSignInLocators {
     /// The heading of the provider's "use this code on the other page"
     /// answer to a link opened in another browser context.
     pub const CROSS_CONTEXT_MARKER: &'static str = "Use this code to sign in";
+    /// The heading of the page claude.ai answers every magic link with
+    /// (sampled live 2026-12-10, m1-mini, `flows/claude-full-login.md` § 5):
+    /// the code, "Copy code" and "Sign in here instead".
+    pub const VERIFICATION_CODE_MARKER: &'static str = "Use verification code to continue";
+    /// The control of that page that signs the opening browser in.
+    pub const SIGN_IN_HERE: &'static str = "Sign in here instead";
     /// The heading of the page that asks for the code (after the request).
     pub const CHECK_EMAIL_MARKER: &'static str = "Check your email";
     /// The heading of a rejected code.
@@ -113,6 +124,15 @@ impl ClaudeSignInLocators {
     /// resend).
     pub fn restart_button() -> Locator {
         Locator::role("button", "Use a different email")
+    }
+
+    /// "Sign in here instead" on the link's code page: a button, or a link
+    /// (the live page was read by its text only).
+    pub fn sign_in_here_controls() -> [Locator; 2] {
+        [
+            Locator::role("button", Self::SIGN_IN_HERE),
+            Locator::role("link", Self::SIGN_IN_HERE),
+        ]
     }
 
     /// The button that submits the code.
@@ -195,6 +215,12 @@ impl ClaudeSignInSite {
         format!("{}{SIGN_IN_PATH}", self.origin)
     }
 
+    /// The sign-in page that re-authenticates a signed-in browser
+    /// ([`REAUTH_QUERY`]).
+    pub fn reauth_url(&self) -> String {
+        format!("{}{SIGN_IN_PATH}?{REAUTH_QUERY}", self.origin)
+    }
+
     /// The signed-in page.
     pub fn signed_in_url(&self) -> String {
         format!("{}{SIGNED_IN_PATH}", self.origin)
@@ -253,6 +279,12 @@ pub struct ClaudeLoginOptions {
     pub step_up_timeout: Option<Duration>,
     /// How often a step-up wait re-reads the page.
     pub step_up_poll: Duration,
+    /// Request the sign-in mail even when the profile looks signed in, on
+    /// the re-authentication page ([`ClaudeSignInSite::reauth_url`]): the
+    /// consent page asked this profile to sign in again
+    /// (`FullLoginError::ReauthRequired`), so its signed-in home proves
+    /// nothing.
+    pub force_sign_in: bool,
 }
 
 impl std::fmt::Debug for ClaudeLoginOptions {
@@ -263,6 +295,7 @@ impl std::fmt::Debug for ClaudeLoginOptions {
             .field("window", &self.window)
             .field("attempts", &self.attempts)
             .field("step_up_timeout", &self.step_up_timeout)
+            .field("force_sign_in", &self.force_sign_in)
             .finish_non_exhaustive()
     }
 }
@@ -281,6 +314,7 @@ impl ClaudeLoginOptions {
             attempts: 2,
             step_up_timeout: None,
             step_up_poll: Duration::from_secs(1),
+            force_sign_in: false,
         }
     }
 
@@ -315,6 +349,9 @@ pub enum CompletionShape {
     /// The link answered that it was opened in another context; the code was
     /// then entered on the requesting page.
     LinkThenCode,
+    /// The link answered with its code page, and its "Sign in here instead"
+    /// signed this browser in (claude.ai's live shape).
+    LinkThenSignInHere,
 }
 
 /// What a run ended with.
@@ -635,12 +672,16 @@ impl Session<'_> {
             .map_err(|e| ClaudeLoginError::browser(step, e))
     }
 
-    /// Step 3: load the sign-in page, type the address, ask for the mail,
-    /// and require the page that waits for it.
-    async fn request_mail(&mut self, email: &str) -> Result<(), ClaudeLoginError> {
+    /// Step 3: load the sign-in page `sign_in_url`, type the address, ask
+    /// for the mail, and require the page that waits for it.
+    async fn request_mail(
+        &mut self,
+        sign_in_url: &str,
+        email: &str,
+    ) -> Result<(), ClaudeLoginError> {
         const STEP: &str = "request-sign-in-mail";
         for _ in 0..=MAX_STEP_UPS_PER_STEP {
-            let page = self.goto(&self.site.sign_in_url(), STEP).await?;
+            let page = self.goto(sign_in_url, STEP).await?;
             if self.site.is_signed_in_page(&page) {
                 // The profile signed in meanwhile (another device's login, or
                 // the operator): nothing to request.
@@ -705,6 +746,29 @@ impl Session<'_> {
             return Ok(());
         }
         Err(ClaudeLoginError::StepUpTimedOut(STEP))
+    }
+
+    /// The "Sign in here instead" control of `page`, when it is the link's
+    /// code page ([`ClaudeSignInLocators::VERIFICATION_CODE_MARKER`]) and
+    /// shows one.
+    async fn sign_in_here_control(
+        &mut self,
+        page: &PageSnapshot,
+        step: &'static str,
+    ) -> Result<Option<Locator>, ClaudeLoginError> {
+        let code_page = page.headings.iter().any(|h| {
+            h.contains(ClaudeSignInLocators::VERIFICATION_CODE_MARKER)
+                || h.contains(ClaudeSignInLocators::CROSS_CONTEXT_MARKER)
+        });
+        if !code_page {
+            return Ok(None);
+        }
+        for control in ClaudeSignInLocators::sign_in_here_controls() {
+            if self.present(&control, step).await? {
+                return Ok(Some(control));
+            }
+        }
+        Ok(None)
     }
 
     /// Enter `code` on the requesting page (the active page shows the code
@@ -893,7 +957,7 @@ pub async fn request_sign_in_mail(
         step_ups: Vec::new(),
     };
     session.enforce_window().await?;
-    session.request_mail(account_email).await
+    session.request_mail(&site.sign_in_url(), account_email).await
 }
 
 /// Sign the profile behind `browser` in to Claude over the email channel
@@ -918,8 +982,19 @@ pub async fn drive_claude_email_login(
     };
     session.enforce_window().await?;
 
-    // 1. Already signed in: request nothing.
-    if let Some(path) = session.already_signed_in().await? {
+    // 1. Already signed in: request nothing, unless the consent page has
+    //    asked this profile to sign in again.
+    let already = if options.force_sign_in {
+        None
+    } else {
+        session.already_signed_in().await?
+    };
+    let sign_in_url = if options.force_sign_in {
+        site.reauth_url()
+    } else {
+        site.sign_in_url()
+    };
+    if let Some(path) = already {
         tracing::info!(account = %options.account, "Claude profile already signed in");
         return Ok(ClaudeLoginReport {
             account: options.account.clone(),
@@ -948,7 +1023,7 @@ pub async fn drive_claude_email_login(
             attempt = attempts,
             "pending login opened; requesting the Claude sign-in mail"
         );
-        if let Err(error) = session.request_mail(&options.account_email).await {
+        if let Err(error) = session.request_mail(&sign_in_url, &options.account_email).await {
             close_quietly(channel, pending.nonce).await;
             return Err(error);
         }
@@ -1004,11 +1079,21 @@ pub async fn drive_claude_email_login(
                 .any(|h| h.contains(ClaudeSignInLocators::LINK_EXPIRED_MARKER))
             {
                 return Err(ClaudeLoginError::LinkRejected);
-            } else if page
-                .headings
-                .iter()
-                .any(|h| h.contains(ClaudeSignInLocators::CROSS_CONTEXT_MARKER))
-            {
+            } else if let Some(control) = session.sign_in_here_control(&page, STEP).await? {
+                // claude.ai answers the link with its code page; "Sign in
+                // here instead" signs this (the requesting) browser in.
+                let after = session.browser.click(&control).await.map_err(|error| match error {
+                    BrowserError::WindowClosed => ClaudeLoginError::WindowClosed,
+                    other => ClaudeLoginError::browser(STEP, other),
+                })?;
+                if !session.clear_human_check(&after, STEP).await? {
+                    session.require_on_site(&after, STEP)?;
+                }
+                CompletionShape::LinkThenSignInHere
+            } else if page.headings.iter().any(|h| {
+                h.contains(ClaudeSignInLocators::CROSS_CONTEXT_MARKER)
+                    || h.contains(ClaudeSignInLocators::VERIFICATION_CODE_MARKER)
+            }) {
                 // Another context, says the provider: the code goes on the
                 // requesting page, which the sign-in page shows again for
                 // the pending sign-in.

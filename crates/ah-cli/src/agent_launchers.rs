@@ -2160,6 +2160,7 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
         session_id,
         agent_version,
         None,
+        None,
         CodexCaptureAuth::ScenarioKey,
         WrapperSandbox::None,
     )
@@ -2448,6 +2449,7 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     session_id: &str,
     agent_version: Option<&str>,
     backend_override: Option<&str>,
+    own_endpoint: Option<&str>,
     codex_auth: CodexCaptureAuth,
     sandbox: WrapperSandbox,
 ) -> Option<TransparentCaptureWrapper> {
@@ -2538,8 +2540,34 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     // through `ah tui acp-client`
     // (`issues/2026-11-21-the-acp-mode-managers-claude-code-acp-refuses-its-capture-proxys-ca.org`).
     let claude_transport = matches!(agent, AgentSoftware::Claude) || acp_wraps_claude;
+    // A launch with an endpoint of its own (`--llm-api`, its own
+    // `ANTHROPIC_BASE_URL`) is forwarded to that endpoint, never to
+    // `api.anthropic.com` (HL24, specs/LLM-Request-Capture.md § "When capture
+    // runs"): the loopback route's upstream is the endpoint's origin, and the
+    // base URL keeps the endpoint's path prefix (the MITM joins the agent's
+    // origin-form path to the route's origin).
+    let mut claude_base_path = String::new();
     if claude_transport {
-        append_loopback_mitm_route(&mut routes, "api.anthropic.com", "127.0.0.1");
+        match own_endpoint.map(str::trim).filter(|endpoint| !endpoint.is_empty()) {
+            Some(endpoint) => {
+                let Some((origin, path)) = own_endpoint_origin_and_path(endpoint) else {
+                    tracing::warn!(
+                        endpoint,
+                        "the launch's own endpoint is not an http(s) URL; it is not wrapped, so \
+                         the agent reaches it as given"
+                    );
+                    return None;
+                };
+                routes.retain(|route| {
+                    !route
+                        .split_once('=')
+                        .is_some_and(|(host, _)| host.trim().eq_ignore_ascii_case("127.0.0.1"))
+                });
+                routes.push(format!("127.0.0.1={origin}"));
+                claude_base_path = path;
+            }
+            None => append_loopback_mitm_route(&mut routes, "api.anthropic.com", "127.0.0.1"),
+        }
     }
     if routes.is_empty() {
         return None;
@@ -2735,7 +2763,7 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     }
     if claude_transport {
         wrapper_args.push("--child-env-template".to_string());
-        wrapper_args.push("ANTHROPIC_BASE_URL={mitm_url}".to_string());
+        wrapper_args.push(format!("ANTHROPIC_BASE_URL={{mitm_url}}{claude_base_path}"));
     }
     // Grok and AntiGravity are static-pie linked (Linux LD_PRELOAD cannot
     // interpose their connect(2)); they honor proxy env vars instead. This is
@@ -3455,6 +3483,46 @@ pub(crate) fn request_capture_codex_api_key() -> Option<String> {
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
+}
+
+/// The endpoint of the launch's own that `agent` is pointed at: the first of
+/// its base-URL variables ([`ah_agents::request_capture::provider_endpoint_env_vars`])
+/// that the prepared command sets, or else that this process passes on to it.
+/// `None` when the agent is left on its provider's production host.
+pub(crate) fn launch_own_endpoint(
+    agent: AgentSoftware,
+    command: &std::process::Command,
+) -> Option<String> {
+    let set = |value: Option<&std::ffi::OsStr>| {
+        value
+            .and_then(std::ffi::OsStr::to_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    ah_agents::request_capture::provider_endpoint_env_vars(agent)
+        .iter()
+        .find_map(|key| {
+            match command.get_envs().find(|(name, _)| *name == std::ffi::OsStr::new(key)) {
+                // The command sets it (a value) or removes it (`None`).
+                Some((_, value)) => set(value),
+                None => set(std::env::var_os(key).as_deref()),
+            }
+        })
+}
+
+/// An endpoint URL as a capture route's upstream (its origin, with any
+/// non-default port) and the path prefix a base URL pointing at the MITM keeps
+/// (without a trailing `/`, empty for none). `None` for anything but an http(s)
+/// URL with a host.
+fn own_endpoint_origin_and_path(endpoint: &str) -> Option<(String, String)> {
+    let url = url::Url::parse(endpoint).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return None;
+    }
+    let origin = url.origin().ascii_serialization();
+    let path = url.path().trim_end_matches('/').to_string();
+    Some((origin, path))
 }
 
 fn append_loopback_mitm_route(routes: &mut Vec<String>, source_host: &str, loopback_host: &str) {
@@ -7680,6 +7748,7 @@ mod tests {
                 "session",
                 None,
                 None,
+                None,
                 CodexCaptureAuth::ScenarioKey,
                 WrapperSandbox::LinuxNamespace,
             )
@@ -7716,6 +7785,7 @@ mod tests {
                 "codex".to_string(),
                 vec!["exec".to_string(), "say hi".to_string()],
                 "session",
+                None,
                 None,
                 None,
                 CodexCaptureAuth::ScenarioKey,
@@ -7767,6 +7837,7 @@ mod tests {
             "codex".to_string(),
             vec!["exec".to_string(), "say hi".to_string()],
             "session",
+            None,
             None,
             None,
             CodexCaptureAuth::ScenarioKey,
@@ -8043,6 +8114,7 @@ mod tests {
             "codex".to_string(),
             vec!["exec".to_string(), "say hi".to_string()],
             "session",
+            None,
             None,
             None,
             CodexCaptureAuth::Native,
@@ -8937,6 +9009,90 @@ mod tests {
         assert!(
             args.windows(2)
                 .any(|pair| { pair[0] == "--route" && pair[1].starts_with("127.0.0.1=") })
+        );
+    }
+
+    /// HL24: a Claude launch with its own endpoint (`--llm-api`, or its
+    /// `ANTHROPIC_BASE_URL`) is captured and forwarded to that endpoint, not to
+    /// `api.anthropic.com`: the loopback route's upstream is the endpoint's
+    /// origin, and `ANTHROPIC_BASE_URL` points at the MITM with the endpoint's
+    /// path prefix, so a request for `<prefix>/v1/messages` reaches
+    /// `<endpoint>/v1/messages`. Without one, the loopback route copies the
+    /// production host's, as before.
+    #[test]
+    #[serial_test::serial(env)]
+    fn request_capture_wrapper_forwards_claude_to_its_own_endpoint() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
+        let existing_file = existing_test_file();
+        let _proxy = EnvGuard::set("AH_LLM_API_PROXY_BIN", &existing_file);
+        let _node_shim = EnvGuard::set("AH_NODE_CONNECT_SHIM_PATH", &existing_file);
+        let _native_shim = EnvGuard::set("AH_CMDTRACE_SHIM_PATH", &existing_file);
+        let _route = EnvGuard::unset("AH_REQUEST_CAPTURE_ROUTE");
+        let _routes = EnvGuard::unset("AH_REQUEST_CAPTURE_ROUTES");
+        let _origins = EnvGuard::set("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443");
+
+        let wrap = |own_endpoint: Option<&str>| {
+            wrap_command_with_transparent_request_capture_backend(
+                AgentSoftware::Claude,
+                "claude".to_string(),
+                vec!["--print".to_string(), "say hi".to_string()],
+                "session",
+                None,
+                None,
+                own_endpoint,
+                CodexCaptureAuth::ScenarioKey,
+                WrapperSandbox::None,
+            )
+            .expect("wrapper should be configured")
+            .into_parts()
+            .1
+        };
+        let pairs = |args: &[String], flag: &str| -> Vec<String> {
+            args.windows(2)
+                .filter(|pair| pair[0] == flag)
+                .map(|pair| pair[1].clone())
+                .collect()
+        };
+        let base_url = |args: &[String]| -> Vec<String> {
+            pairs(args, "--child-env-template")
+                .into_iter()
+                .filter(|template| template.starts_with("ANTHROPIC_BASE_URL="))
+                .collect()
+        };
+
+        let args = wrap(Some("http://127.0.0.1:18081/gateway/anthropic/"));
+        let routes = pairs(&args, "--route");
+        assert!(
+            routes.iter().any(|route| route == "127.0.0.1=http://127.0.0.1:18081"),
+            "the loopback route forwards to the launch's endpoint: {routes:?}"
+        );
+        assert!(
+            !routes
+                .iter()
+                .any(|route| route.starts_with("127.0.0.1=https://api.anthropic.com")),
+            "{routes:?}"
+        );
+        assert_eq!(
+            base_url(&args),
+            ["ANTHROPIC_BASE_URL={mitm_url}/gateway/anthropic"],
+            "the endpoint's path prefix is kept"
+        );
+
+        let args = wrap(Some("https://inference.example:8443"));
+        assert!(
+            pairs(&args, "--route")
+                .iter()
+                .any(|route| route == "127.0.0.1=https://inference.example:8443")
+        );
+        assert_eq!(base_url(&args), ["ANTHROPIC_BASE_URL={mitm_url}"]);
+
+        let args = wrap(None);
+        assert!(
+            pairs(&args, "--route")
+                .iter()
+                .any(|route| route.starts_with("127.0.0.1=https://api.anthropic.com")),
+            "without an endpoint of its own, Claude still goes to the production host"
         );
     }
 

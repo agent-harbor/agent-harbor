@@ -389,7 +389,9 @@ switch-account <id> [--to <account>]` for Switch Account): the viewer most
   (operator 2026-12-04,
   [Handling-AH-URL-Scheme.md AUL-AREQ4](Handling-AH-URL-Scheme.md#aul-areq4-with-no-viewer-and-no-app-a-link-opens-in-a-running-webui-or-says-how-to-start-one)). The live
   viewers are `ah session view` (which registers, and shows the popup or the
-  Switch Account confirmation with the account preselected). The replay
+  Switch Account confirmation with the account preselected; a viewer in a
+  sandbox registers only when its sandbox profile allows it,
+  [Sandbox-Profiles.md SBP-AREQ7](Sandbox-Profiles.md#sbp-areq7-whether-a-sandboxed-process-may-use-agent-harbors-own-surfaces-is-a-permission-of-its-profile)). The replay
   viewer is to register under the recording's session id; until it does, a
   popup for a replayed session falls back to the task page. `ah session attach`
   does not register: it is a terminal passthrough with no popup, so an intent
