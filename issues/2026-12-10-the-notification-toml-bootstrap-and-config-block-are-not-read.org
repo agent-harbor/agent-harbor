@@ -1,0 +1,41 @@
+#+TITLE: The notification TOML bootstrap and the =[notification]= configuration block are not read
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: medium
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run)
+  :area: =crates/ah-rest-server/src/dependencies.rs:6100-6106= (=Escalator::new(…, None)=), :8716-8720 (VAPID from env only)
+  :spec: =specs/Notification-Routing.md:1278-1300= (TOML bootstrap, =import-toml=), :1636-1670 (=[notification]= keys), Verification Point 9
+  :class: MISSING
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  The spec loads =[communication.routing]= TOML rules as built-in defaults
+  when a user has no DB routes, and offers =POST /api/v1/notification-
+  routes/import-toml=. It also defines =[notification]= keys: =enabled=,
+  =inbox_retention_days=, =default_expiry_secs=, =[notification.sinks.push]
+  vapid_subject=/=vapid_key_credential=, =[notification.sinks.sms]= and
+  =[notification.routing] reach_order=.
+
+  None of them is read. =Escalator::new= gets =None= for the TOML reach order
+  (dependencies.rs:6100-6106), so step 3 of the reach-order precedence never
+  applies. VAPID comes only from =AH_NOTIFICATION_VAPID_PRIVATE_KEY= and
+  =AH_NOTIFICATION_VAPID_SUBJECT= (dependencies.rs:8716-8720), which no spec
+  names. There is no inbox retention pruning and no default expiry (=rg
+  'retention|default_expiry_secs'= finds nothing), and there is no =import-
+  toml= route.
+
+* Expected
+
+  The documented keys are parsed and applied, or the spec lists the env vars
+  that replace them and drops what is not built.
+
+* Reproduction / test idea
+
+  Set =[notification.routing] reach_order = ["push"]= and call =GET
+  /api/v1/notification-preferences= for a user with no preference. Expect
+  =["push", …]=; today the walk starts at =screen=.

@@ -1,0 +1,29 @@
+#+TITLE: =NofM= notification fanout behaves as =FirstAvailable=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: low
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run)
+  :area: =crates/ah-notification-routing/src/router.rs:340-346=, :389
+  :spec: =specs/Notification-Routing.md:415=
+  :class: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  The spec defines =NofM { n }= as delivering to N of the route's sinks.
+  =apply_fanout= matches =FanoutMode::FirstAvailable | FanoutMode::NofM { ..
+  }= together and delivers to the first available sink. Its doc comment defers
+  N-of-M "to a later milestone"; the spec does not say so.
+
+* Expected
+
+  =NofM= delivers to N available sinks, or the API refuses it until it does.
+
+* Reproduction / test idea
+
+  A route with =NofM { n: 2 }= over two available sinks: both receive the
+  notification. Today only one does.

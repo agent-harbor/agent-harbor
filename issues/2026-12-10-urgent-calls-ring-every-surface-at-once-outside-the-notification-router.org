@@ -1,0 +1,33 @@
+#+TITLE: Urgent calls ring every surface at once outside the router, while Notification-Routing.md walks one target at a time
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: medium
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run)
+  :area: =crates/ah-rest-server/src/voice_rings.rs:4-18=, =crates/ah-notification-routing/src/model.rs:122-200= (no =CallRequest= kind)
+  :spec: =specs/Notification-Routing.md:490-515=, :743-745, :782-784, :195; =specs/WebUI-PRD.md:3602=, :3619 (WCALL-AREQ1); =specs/Voice-Channel.md:1011-1015=
+  :class: CONTRADICTS
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  Notification-Routing.md routes =UrgentCall= through the PresenceAware walk,
+  "never every target at once", and lists =NotificationKind::CallRequest=
+  (:195). Voice-Channel.md agrees.
+
+  WebUI-PRD.md WCALL-AREQ1 (:3602, :3619) says every page of every open WebUI
+  tab shows the ring. The code does that: voice_rings.rs rings "every surface
+  of the user" on its own =/voice/rings/events= stream. No code publishes
+  =NotificationKind::UrgentCall=, and =CallRequest= is not in the enum.
+
+* Expected
+
+  The specs agree on one ring policy, and the code follows it.
+
+* Reproduction / test idea
+
+  Doc check, then a router test: a published =UrgentCall= reaches one surface
+  at a time.

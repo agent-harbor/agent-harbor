@@ -14,7 +14,7 @@ Classes: OK, DIFFERS, MISSING, UNSPECIFIED, CONTRADICTS.
 | ---- | ----- | ------ |
 | Output-Modes.md | 54 | audited |
 | One-Shot-LLM-Calls.md | 369 | audited |
-| Notification-Routing.md | 1809 | pending |
+| Notification-Routing.md | 1809 | audited (sub-agent, Opus) |
 | One-Click-Cloud-Launchers.md | 1318 | pending |
 | OpenTelemetry-Observability-Export.md | 1322 | pending |
 | Native-Session-Migration.md | 840 | pending |
@@ -76,3 +76,61 @@ Implementation: `crates/ah-llm-oneshot`, `ah-lib/agent-config/one-shot.toml`.
   The WebUI "Auxiliary calls" list in the LLM Request Viewer does not exist; it depends on the
   `auxiliary` tag above.
 - Could not check: anything that needs a run (latency figures, the real harness behaviour).
+
+## Notification-Routing.md
+
+Implementation: `crates/ah-notification-routing`, `crates/ah-rest-server/src/notification_*.rs`,
+`crates/ah-cli/src/notify_cmd.rs`.
+
+- OK: the data model (Notification, Recipient, Source, Urgency, ResponsePayload, Delivery and
+  states, MatchFilter, FailoverChain, OwnerScope), resolution precedence and termination, the
+  built-in Critical, UrgentCall and catch-all routes, first-response-wins with 409 afterwards, the
+  level-triggered update and retract, the PresenceAware walk and persisted escalations, the
+  reach-order preferences, whereabouts leases, Web Push (payload cap, headers, 404/410 pruning,
+  subscription routes), the screen stream, person-answered notifications, the list filters, and
+  source-token publishing with `ah notify show/ack/source-token`.
+- SECURITY, reported to audit-mgr at 10:40:
+  - DIFFERS (high): any tenant member can write tenant and delegated-agent routes →
+    `issues/2026-12-10-any-tenant-member-can-create-edit-or-delete-tenant-wide-and-delegated-agent-notification-routes.org`
+  - UNSPECIFIED (high): no caller-vs-recipient check on `/notifications` →
+    `issues/2026-12-10-any-user-can-read-answer-and-reassign-another-users-notifications-in-the-same-tenant.org`
+  - DIFFERS (high): a webhook's `secret_id` is signed with an empty HMAC key →
+    `issues/2026-12-10-a-notification-webhook-configured-with-secret-id-is-signed-with-an-empty-hmac-key.org`
+- MISSING (medium):
+  - quiet hours → `issues/2026-12-10-notification-quiet-hours-are-never-applied.org`
+  - the `[notification]` config and TOML bootstrap → `issues/2026-12-10-the-notification-toml-bootstrap-and-config-block-are-not-read.org`
+  - the sink registry, route `/test` and `/import-toml` endpoints → `issues/2026-12-10-the-notification-sink-registry-route-test-and-import-toml-endpoints-do-not-exist.org`
+  - `ah notify routes|inbox|respond|watch` → `issues/2026-12-10-ah-notify-routes-inbox-respond-and-watch-do-not-exist.org`
+- MISSING (low):
+  - the MQTT sink → `issues/2026-12-10-there-is-no-mqtt-notification-sink.org`
+  - delivery resume after a restart → `issues/2026-12-10-in-flight-notification-deliveries-are-not-resumed-after-a-restart.org`
+- DIFFERS (medium):
+  - a repeated `idempotency_key` gets 500 → `issues/2026-12-10-publishing-a-notification-with-a-repeated-idempotency-key-returns-500.org`
+  - the attention report refuses `camera_presence` and ignores focus → `issues/2026-12-10-attention-reports-in-the-documented-shape-are-refused-and-focus-never-counts-as-input.org`
+- DIFFERS (low):
+  - `time_of_day` is evaluated in UTC → `issues/2026-12-10-notification-route-time-of-day-windows-are-evaluated-in-utc-not-the-users-timezone.org`
+  - `NofM` behaves as first-available → `issues/2026-12-10-nofm-notification-fanout-behaves-as-first-available.org`
+  - the Automation built-in route has no failover → `issues/2026-12-10-the-built-in-automation-2fa-captcha-route-has-no-failover.org`
+  - the retraction reason is always the same and expiry retracts nothing → `issues/2026-12-10-screen-retractions-always-say-answered-elsewhere-and-expiry-retracts-nothing.org`
+  - `/reassign` revives a retracted notification → `issues/2026-12-10-reassign-can-revive-a-retracted-notification.org`
+- CONTRADICTS:
+  - the feedback integration vs API.md (medium) → `issues/2026-12-10-notification-routings-human-feedback-integration-contradicts-the-feedback-api-as-built-and-specified.org`
+  - urgent call rings vs WebUI-PRD WCALL-AREQ1 (medium) → `issues/2026-12-10-urgent-calls-ring-every-surface-at-once-outside-the-notification-router.org`
+  - the `channel:telegram:bot1` example (low) → `issues/2026-12-10-notification-routings-channel-telegram-bot1-reach-target-can-never-resolve.org`
+- UNSPECIFIED (low, no issue filed):
+  - the `ChatSession` and `Email` sink kinds exist, but their production dispatch is a stub;
+  - the kinds `DelegatedAgentCostBudgetExhausted` and `ScheduledTaskFailed`;
+  - `Sink::deliver` takes a third `sink_config` argument, and `PresenceTracker` has no `idle_secs`;
+  - the built-ins live in ah-notification-routing, not in ah-domain-types;
+  - `ChannelRouter` was never renamed to `LegacyChannelRouter`;
+  - the DB uses `org_id` columns;
+  - the VAPID env vars `AH_NOTIFICATION_VAPID_PRIVATE_KEY` and `AH_NOTIFICATION_VAPID_SUBJECT`.
+- Already recorded:
+  - `issues/2026-12-07-respond-accepts-a-bare-acknowledge-…`
+  - `issues/2026-12-08-a-level-triggered-notification-that-expects-no-response-is-recreated-…`
+- Probably stale (open, but the code now has the feature; not changed by this audit):
+  - `issues/2026-11-27-the-notification-router-never-executes-a-routes-failover-chain.org` (escalation.rs)
+  - `…-no-communication-channel-sink-exists…` (notification_reach.rs)
+  - `…-notification-routing-relies-on-a-presence-tracker…` (HubPresenceTracker)
+- Could not check: timing (retraction within 1 s), live Telegram/Slack, push crypto correctness,
+  the WebUI and PWA clients, and the hosted boot path.

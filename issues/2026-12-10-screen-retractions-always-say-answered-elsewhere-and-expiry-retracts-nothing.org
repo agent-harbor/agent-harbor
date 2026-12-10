@@ -1,0 +1,30 @@
+#+TITLE: Screen retractions always give =answered_elsewhere=, and an expired notification is never retracted
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: low
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run)
+  :area: =crates/ah-notification-routing/src/sinks/screen.rs:249-263=, =crates/ah-notification-routing/src/reaper.rs:97-126=
+  :spec: =specs/Notification-Routing.md:965-967=
+  :class: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  The retraction event's =reason= is one of =answered_elsewhere=, =declined=,
+  =expired= or =source=. The screen sink hard-codes ="answered_elsewhere"=.
+  The reaper marks deliveries =Expired= without calling =Sink::retract=, so an
+  expired push call or screen ring stays shown until its own deadline.
+
+* Expected
+
+  The retraction carries the real reason, and expiry retracts live deliveries
+  with =expired=.
+
+* Reproduction / test idea
+
+  Publish with a short expiry to a screen client and let the reaper run: the
+  stream gets =retracted= with =reason: expired=.

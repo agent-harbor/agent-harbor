@@ -1,0 +1,36 @@
+#+TITLE: Notification-Routing.md's Human Feedback integration contradicts the feedback API as built and as specified in API.md
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: medium
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run)
+  :area: =crates/ah-rest-server/src/handlers/feedback.rs:1213-1353=
+  :spec: =specs/Notification-Routing.md:1463-1474=, Verification Point 10; =specs/REST-Service/API.md:5612-5625=, :910
+  :class: CONTRADICTS
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  Notification-Routing.md says =POST /v1/feedback-requests= becomes a
+  =publish_and_await=, that responses are stored in
+  =notification_deliveries.response_payload=, and that the legacy
+  =/v1/feedback-*= endpoints delegate to the router.
+
+  API.md specifies feedback under =/api/v1/tasks/{id}/feedback…= and
+  =/sessions/{id}/feedback/{request}/respond=, kept in its own
+  =feedback_requests= store. The code does what API.md says:
+  handlers/feedback.rs never calls the notification router (no
+  =NotificationRouter= or =publish_and_await= there).
+
+* Expected
+
+  One spec owns feedback delivery. Either Notification-Routing.md's
+  integration section is rewritten to the feedback API as it is, or API.md and
+  the code move to the router.
+
+* Reproduction / test idea
+
+  Doc check: the two sections must name the same endpoints and store.

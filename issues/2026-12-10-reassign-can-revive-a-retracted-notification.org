@@ -1,0 +1,28 @@
+#+TITLE: =/reassign= can revive a retracted notification
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: low
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run)
+  :area: =crates/ah-notification-routing/src/handlers.rs:1165-1172=
+  :spec: =specs/Notification-Routing.md:1221-1225=
+  :class: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  The spec makes a retracted request terminal: a late action must not revive
+  it. =reassign_notification= refuses only =Completed | Failed | Expired= and
+  re-delivers a =Retracted= notification to the new recipient.
+
+* Expected
+
+  =Retracted= gets =409= like the other terminal states.
+
+* Reproduction / test idea
+
+  Retract by correlation, then POST =/reassign=: expect =409=; today it re-
+  delivers.

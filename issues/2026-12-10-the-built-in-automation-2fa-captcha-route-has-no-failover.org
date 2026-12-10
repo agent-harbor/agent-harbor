@@ -1,0 +1,29 @@
+#+TITLE: The built-in Automation 2FA, CAPTCHA and login-expired route has no failover
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: low
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run)
+  :area: =crates/ah-notification-routing/src/builtin.rs:99-121=
+  :spec: =specs/Notification-Routing.md:490-496=
+  :class: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  The spec's built-in route for =AutomationTwoFactor=, =AutomationCaptcha= and
+  =AutomationLoginExpired= fails over after 60 s to =WebUiInbox= + =Sms= with
+  =max_escalations: 2=. =builtin.rs= ships it with =failover: None= and
+  =sink_config: Null=.
+
+* Expected
+
+  The built-in route carries the specified failover chain.
+
+* Reproduction / test idea
+
+  A test on =builtin_routes()=: the Automation route's =failover= has the 60 s
+  hop to inbox + SMS.
