@@ -36,8 +36,8 @@ pub enum RfbError {
     AuthFailed(String),
 
     /// A `FramebufferUpdate` rectangle used an encoding this client does not
-    /// decode. VM1 advertises Raw only, so this indicates a non-conforming
-    /// server or a future encoding (ZRLE/Tight) that is intentionally deferred.
+    /// decode. The client advertises only the encodings it decodes (ZRLE and
+    /// Raw), so this indicates a server that ignored `SetEncodings`.
     #[error("unsupported framebuffer encoding on the wire: {0}")]
     UnsupportedEncoding(i32),
 

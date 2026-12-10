@@ -30,16 +30,13 @@
 //! - ProtocolVersion / Security / VNC-Authentication / ClientInit / ServerInit
 //!   handshake ([`rfb`]).
 //! - `SetPixelFormat`, `SetEncodings`, `FramebufferUpdateRequest` →
-//!   `FramebufferUpdate` with the mandatory-to-implement **Raw** encoding
-//!   decoded into [`Framebuffer`] RGBA.
+//!   `FramebufferUpdate` decoded into [`Framebuffer`] RGBA, in the efficient
+//!   **ZRLE** encoding (advertised first) or the mandatory-to-implement **Raw**
+//!   encoding (the fallback every server implements).
 //! - [`connect`](client::VncClient::connect) parsing a `vnc://user:pass@host:port`
 //!   URL and [`capture_framebuffer`](client::VncClient::capture_framebuffer).
 //! - A host-gated [`tart`] helper that launches `--vnc-experimental` and parses
 //!   the printed endpoint (macOS only).
-//!
-//! An efficient encoding (ZRLE/Tight) is **deferred** — advertising Raw-only is
-//! spec-valid (Raw, encoding `0`, is mandatory-to-implement for every RFB
-//! server), so a screenshot always works. See `rfb::Encoding` for the note.
 
 pub mod client;
 pub mod error;

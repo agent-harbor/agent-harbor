@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The RFB 3.8 wire codec: handshake, pixel format, client/server messages, and
-//! Raw framebuffer decoding.
+//! framebuffer decoding (the mandatory Raw encoding and the efficient ZRLE
+//! encoding).
 //!
 //! Every function here reads from a [`std::io::Read`] or writes to a
 //! [`std::io::Write`] and never touches a socket directly, so the whole
@@ -12,6 +13,7 @@
 
 pub mod auth;
 mod io;
+pub(crate) mod zrle;
 
 use crate::error::{Result, RfbError};
 use io::{read_i32, read_u8, read_u16, read_u32, write_i32, write_u8, write_u16, write_u32};
@@ -318,16 +320,35 @@ fn scale_channel(shifted: u32, max: u16) -> u8 {
 // Encodings
 // ---------------------------------------------------------------------------
 
-/// A framebuffer encoding number. VM1 implements **Raw** only; the efficient
-/// encodings are enumerated for `SetEncodings` documentation but intentionally
-/// deferred (a server MUST implement Raw, so Raw-only always works).
+/// A framebuffer encoding number this client decodes (RFC 6143 §7.7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
 pub enum Encoding {
     /// Uncompressed pixels, row-major. Mandatory-to-implement (RFC 6143 §7.7.1).
     Raw = 0,
-    // ZRLE(16) and Tight(7) are deferred — see the module docs.
+    /// Zlib Run-Length Encoding (RFC 6143 §7.7.6): 64x64 tiles, each raw,
+    /// solid, palette-packed or run-length encoded, inside one zlib stream per
+    /// connection.
+    Zrle = 16,
 }
+
+impl Encoding {
+    /// The encoding a rectangle header's `encoding-type` names, if this client
+    /// decodes it.
+    pub fn from_wire(value: i32) -> Option<Self> {
+        match value {
+            0 => Some(Encoding::Raw),
+            16 => Some(Encoding::Zrle),
+            _ => None,
+        }
+    }
+}
+
+/// The encodings the client advertises in `SetEncodings`, most preferred
+/// first: ZRLE, then Raw as the fallback every server implements. A server
+/// that does not implement ZRLE sends Raw (RFC 6143 §7.5.2: Raw is always
+/// available, listed or not).
+pub const CLIENT_ENCODINGS: [Encoding; 2] = [Encoding::Zrle, Encoding::Raw];
 
 // ---------------------------------------------------------------------------
 // Client -> Server messages
@@ -479,34 +500,74 @@ fn read_rect_header<R: Read>(r: &mut R) -> Result<RectHeader> {
     })
 }
 
-/// Read a `FramebufferUpdate` message and apply every Raw rectangle into `fb`,
-/// decoding pixels according to `pf`.
+/// Decodes the `FramebufferUpdate` messages of **one connection**.
 ///
-/// Returns the number of rectangles applied. A rectangle using any encoding
-/// other than Raw yields [`RfbError::UnsupportedEncoding`] (VM1 advertises Raw
-/// only, so this only fires against a non-conforming server or a deferred
-/// encoding).
-pub fn read_framebuffer_update<R: Read>(
-    r: &mut R,
-    pf: &PixelFormat,
-    fb: &mut Framebuffer,
-) -> Result<u16> {
-    let msg_type = read_u8(r)?;
-    if msg_type != SMSG_FRAMEBUFFER_UPDATE {
+/// It holds the state an encoding keeps between rectangles: ZRLE's zlib
+/// stream spans every ZRLE rectangle the server sends on the connection, so a
+/// connection needs one decoder that sees all of its updates, in order. A new
+/// connection needs a new decoder.
+#[derive(Debug)]
+pub struct FramebufferDecoder {
+    zrle: zrle::ZrleDecoder,
+}
+
+impl Default for FramebufferDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FramebufferDecoder {
+    /// A decoder for a connection that has received no framebuffer data yet.
+    pub fn new() -> Self {
+        FramebufferDecoder {
+            zrle: zrle::ZrleDecoder::new(),
+        }
+    }
+
+    /// Read a `FramebufferUpdate` message and apply every rectangle into `fb`,
+    /// decoding pixels according to `pf`.
+    ///
+    /// Returns the number of rectangles applied. A rectangle in an encoding
+    /// this client does not decode yields [`RfbError::UnsupportedEncoding`];
+    /// a server only sends one if it ignores the client's `SetEncodings`.
+    pub fn read_framebuffer_update<R: Read>(
+        &mut self,
+        r: &mut R,
+        pf: &PixelFormat,
+        fb: &mut Framebuffer,
+    ) -> Result<u16> {
+        let msg_type = read_u8(r)?;
+        if msg_type != SMSG_FRAMEBUFFER_UPDATE {
+            return Err(RfbError::Malformed(format!(
+                "expected FramebufferUpdate (0), got server message type {msg_type}"
+            )));
+        }
+        let _padding = read_u8(r)?;
+        let num_rects = read_u16(r)?;
+        for _ in 0..num_rects {
+            let header = read_rect_header(r)?;
+            match Encoding::from_wire(header.encoding) {
+                Some(Encoding::Raw) => decode_raw_rect(r, pf, &header, fb)?,
+                Some(Encoding::Zrle) => self.zrle.decode_rect(r, pf, &header, fb)?,
+                None => return Err(RfbError::UnsupportedEncoding(header.encoding)),
+            }
+        }
+        Ok(num_rects)
+    }
+}
+
+/// The bytes per pixel of `pf`, or an error for a pixel size the decoders do
+/// not handle (anything but 1 to 4 bytes).
+fn checked_bytes_per_pixel(pf: &PixelFormat) -> Result<usize> {
+    let bpp = pf.bytes_per_pixel();
+    if bpp == 0 || bpp > 4 {
         return Err(RfbError::Malformed(format!(
-            "expected FramebufferUpdate (0), got server message type {msg_type}"
+            "unsupported bits_per_pixel {}",
+            pf.bits_per_pixel
         )));
     }
-    let _padding = read_u8(r)?;
-    let num_rects = read_u16(r)?;
-    for _ in 0..num_rects {
-        let header = read_rect_header(r)?;
-        if header.encoding != Encoding::Raw as i32 {
-            return Err(RfbError::UnsupportedEncoding(header.encoding));
-        }
-        decode_raw_rect(r, pf, &header, fb)?;
-    }
-    Ok(num_rects)
+    Ok(bpp)
 }
 
 /// Decode a single Raw-encoded rectangle into `fb`.
@@ -516,13 +577,7 @@ fn decode_raw_rect<R: Read>(
     header: &RectHeader,
     fb: &mut Framebuffer,
 ) -> Result<()> {
-    let bpp = pf.bytes_per_pixel();
-    if bpp == 0 || bpp > 4 {
-        return Err(RfbError::Malformed(format!(
-            "unsupported bits_per_pixel {}",
-            pf.bits_per_pixel
-        )));
-    }
+    let bpp = checked_bytes_per_pixel(pf)?;
     let mut row = vec![0u8; header.width as usize * bpp];
     for dy in 0..header.height {
         r.read_exact(&mut row)?;
@@ -667,6 +722,22 @@ mod tests {
     }
 
     #[test]
+    fn client_encodings_advertise_zrle_then_raw() {
+        let mut buf = Vec::new();
+        write_set_encodings(&mut buf, &CLIENT_ENCODINGS).unwrap();
+        // type=2, pad=0, count=2, ZRLE (16), then Raw (0), each i32 BE.
+        assert_eq!(buf, vec![2, 0, 0, 2, 0, 0, 0, 16, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn encoding_from_wire_knows_raw_and_zrle_only() {
+        assert_eq!(Encoding::from_wire(0), Some(Encoding::Raw));
+        assert_eq!(Encoding::from_wire(16), Some(Encoding::Zrle));
+        assert_eq!(Encoding::from_wire(7), None); // Tight
+        assert_eq!(Encoding::from_wire(-223), None); // DesktopSize pseudo-encoding
+    }
+
+    #[test]
     fn framebuffer_update_request_wire_shape() {
         let mut buf = Vec::new();
         write_framebuffer_update_request(&mut buf, false, 0, 0, 2, 1).unwrap();
@@ -730,7 +801,8 @@ mod tests {
 
         let mut fb = Framebuffer::new(2, 2);
         let mut c = Cursor::new(wire);
-        let rects = read_framebuffer_update(&mut c, &pf, &mut fb).unwrap();
+        let rects =
+            FramebufferDecoder::new().read_framebuffer_update(&mut c, &pf, &mut fb).unwrap();
         assert_eq!(rects, 1);
         assert_eq!(
             fb.rgba,
@@ -772,7 +844,7 @@ mod tests {
 
         let mut fb = Framebuffer::new(1, 1);
         let mut c = Cursor::new(wire);
-        read_framebuffer_update(&mut c, &pf, &mut fb).unwrap();
+        FramebufferDecoder::new().read_framebuffer_update(&mut c, &pf, &mut fb).unwrap();
         assert_eq!(fb.rgba, vec![255, 0, 0, 255]);
     }
 
@@ -787,12 +859,12 @@ mod tests {
         wire.extend_from_slice(&0u16.to_be_bytes());
         wire.extend_from_slice(&1u16.to_be_bytes());
         wire.extend_from_slice(&1u16.to_be_bytes());
-        wire.extend_from_slice(&16i32.to_be_bytes()); // ZRLE — deferred
+        wire.extend_from_slice(&7i32.to_be_bytes()); // Tight — not decoded
         let mut fb = Framebuffer::new(1, 1);
         let mut c = Cursor::new(wire);
-        match read_framebuffer_update(&mut c, &pf, &mut fb) {
-            Err(RfbError::UnsupportedEncoding(16)) => {}
-            other => panic!("expected UnsupportedEncoding(16), got {other:?}"),
+        match FramebufferDecoder::new().read_framebuffer_update(&mut c, &pf, &mut fb) {
+            Err(RfbError::UnsupportedEncoding(7)) => {}
+            other => panic!("expected UnsupportedEncoding(7), got {other:?}"),
         }
     }
 }

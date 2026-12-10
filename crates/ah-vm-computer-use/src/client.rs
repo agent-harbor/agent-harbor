@@ -9,7 +9,10 @@
 
 use crate::error::{Result, RfbError};
 use crate::input::{self, InputEvent, MouseButton};
-use crate::rfb::{self, Encoding, Framebuffer, PixelFormat, SECURITY_VNC_AUTH, ServerInit};
+use crate::rfb::{
+    self, CLIENT_ENCODINGS, Framebuffer, FramebufferDecoder, PixelFormat, SECURITY_VNC_AUTH,
+    ServerInit,
+};
 use crate::url::VncUrl;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -25,6 +28,9 @@ pub struct VncClient<S: Read + Write> {
     pixel_format: PixelFormat,
     /// Populated by [`handshake`](Self::handshake).
     server_init: Option<ServerInit>,
+    /// Decodes every `FramebufferUpdate` of this connection; it carries the
+    /// ZRLE zlib stream from one capture to the next.
+    decoder: FramebufferDecoder,
 }
 
 impl<S: Read + Write> VncClient<S> {
@@ -34,6 +40,7 @@ impl<S: Read + Write> VncClient<S> {
             stream,
             pixel_format: PixelFormat::rgba_32(),
             server_init: None,
+            decoder: FramebufferDecoder::new(),
         }
     }
 
@@ -44,7 +51,8 @@ impl<S: Read + Write> VncClient<S> {
 
     /// Run the full RFB 3.8 handshake: ProtocolVersion, Security (+ optional
     /// VNC-Auth using `password`), ClientInit/ServerInit, then request our
-    /// preferred pixel format and the Raw encoding.
+    /// preferred pixel format and the encodings in [`CLIENT_ENCODINGS`] (ZRLE,
+    /// with Raw as the fallback).
     ///
     /// `password` is required only if the server insists on VNC-Auth; pass
     /// `None` for unauthenticated servers.
@@ -73,9 +81,9 @@ impl<S: Read + Write> VncClient<S> {
         rfb::write_client_init(&mut self.stream, true)?;
         let server_init = rfb::read_server_init(&mut self.stream)?;
 
-        // Ask the server to speak our easy-to-decode format and Raw encoding.
+        // Ask the server to speak our easy-to-decode format, preferring ZRLE.
         rfb::write_set_pixel_format(&mut self.stream, &self.pixel_format)?;
-        rfb::write_set_encodings(&mut self.stream, &[Encoding::Raw])?;
+        rfb::write_set_encodings(&mut self.stream, &CLIENT_ENCODINGS)?;
         self.stream.flush()?;
 
         self.server_init = Some(server_init);
@@ -85,7 +93,7 @@ impl<S: Read + Write> VncClient<S> {
     /// Request and decode a full-screen framebuffer as RGBA.
     ///
     /// Sends a non-incremental `FramebufferUpdateRequest` covering the whole
-    /// desktop and decodes the resulting Raw `FramebufferUpdate`.
+    /// desktop and decodes the resulting `FramebufferUpdate` (Raw or ZRLE).
     pub fn capture_framebuffer(&mut self) -> Result<Framebuffer> {
         let (width, height) = {
             let si = self.server_init.as_ref().ok_or_else(|| {
@@ -98,7 +106,8 @@ impl<S: Read + Write> VncClient<S> {
         self.stream.flush()?;
 
         let mut fb = Framebuffer::new(width, height);
-        rfb::read_framebuffer_update(&mut self.stream, &self.pixel_format, &mut fb)?;
+        self.decoder
+            .read_framebuffer_update(&mut self.stream, &self.pixel_format, &mut fb)?;
         Ok(fb)
     }
 
@@ -244,9 +253,50 @@ mod tests {
         expected.push(rfb::SECURITY_NONE); // chosen security
         expected.push(1); // ClientInit shared flag
         rfb::write_set_pixel_format(&mut expected, &PixelFormat::rgba_32()).unwrap();
-        rfb::write_set_encodings(&mut expected, &[Encoding::Raw]).unwrap();
+        // SetEncodings: count 2, ZRLE (16) then Raw (0).
+        expected.extend_from_slice(&[2, 0, 0, 2, 0, 0, 0, 16, 0, 0, 0, 0]);
         rfb::write_framebuffer_update_request(&mut expected, false, 0, 0, 1, 1).unwrap();
         assert_eq!(out, expected);
+    }
+
+    /// Two captures over one connection, each answered with a ZRLE update.
+    /// Only the first carries the zlib header: the second decodes only if the
+    /// client keeps the connection's zlib stream between captures.
+    #[test]
+    fn zrle_session_keeps_zlib_stream_between_captures() {
+        use crate::rfb::zrle::wire;
+        let mut script = server_script_none_auth();
+        // Drop the Raw FramebufferUpdate (4-byte header, 12-byte rect header,
+        // one 4-byte pixel) and serve two ZRLE updates instead.
+        script.truncate(script.len() - 20);
+        // Solid tile (subencoding 1) of green, then of blue: CPIXELs B,G,R.
+        script.extend(wire::update(&[(
+            0,
+            0,
+            1,
+            1,
+            wire::stored(true, &[1, 0, 255, 0]),
+        )]));
+        script.extend(wire::update(&[(
+            0,
+            0,
+            1,
+            1,
+            wire::stored(false, &[1, 255, 0, 0]),
+        )]));
+        let mut client = VncClient::new(DuplexMock {
+            server_to_client: Cursor::new(script),
+            client_to_server: Vec::new(),
+        });
+        client.handshake(None).unwrap();
+        assert_eq!(
+            client.capture_framebuffer().unwrap().rgba,
+            vec![0, 255, 0, 255]
+        );
+        assert_eq!(
+            client.capture_framebuffer().unwrap().rgba,
+            vec![0, 0, 255, 255]
+        );
     }
 
     /// A VNC-Auth session: the client must return the DES response and then

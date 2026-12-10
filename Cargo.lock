@@ -5623,6 +5623,7 @@ dependencies = [
  "cc",
  "cipher",
  "des",
+ "flate2",
  "thiserror 1.0.69",
  "url",
 ]
