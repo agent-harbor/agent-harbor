@@ -4416,6 +4416,23 @@ sending client says; not typed by the operator]`, ANC-AREQ7): that is part of th
     origin's answer) from one never answered (`origin_no_answer`, by answer or by event). A daemon
     that predates the `prompt` request kind ignores it: the caller is answered `202 relayed`, and
     no answer follows.
+  - On a hub of several replicas (`AH_COORDINATION_MODE=db-claimed`;
+    [Durable-Execution-State-and-HA.md § 10](../Durable-Execution-State-and-HA.md#10-hub-high-availability-on-postgresql)),
+    the replica that holds the origin's reverse stream relays the prompt, whichever replica the
+    caller reached. Another replica forwards the prompt to it and hands back what it answers
+    unchanged: the origin's answer, the `202 relayed`, or the error. So a caller is answered
+    alike on every replica, after at most the same 5 s wait. That replica keeps the late answer,
+    and a retry through any replica is forwarded to it and answered with what it keeps; if it
+    stops, what it kept goes with it, and the replica that holds the stream next relays the retry
+    again, as a single server does after a restart, the origin's journal delivering it at most
+    once. It
+    publishes each `prompt_delivery` (the late answer, `origin_no_answer`, and a later
+    `promptStatus`) on its own event streams of the session, and sends it to every peer whose
+    node lease is live. A peer publishes a frame it is sent on its own event streams of that
+    session only, and never sends it on. The sending runs after the local publication and never
+    delays an answer. It is bounded per peer and never retried, so a slow or dead peer misses
+    only its own copy. As on a single server, a `prompt_delivery` is never persisted or
+    replayed, and a retry with the same `operationId` is how a client that missed one recovers.
   - `ah session prompt` prints `relayed (operation <id>)` for a `202`; with `--wait` it follows the
     session's event stream for the answer and reports it as if it had come at once, or says it
     did not come within `--wait-timeout` (300 s).
