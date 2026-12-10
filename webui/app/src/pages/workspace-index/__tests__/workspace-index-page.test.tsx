@@ -16,6 +16,10 @@
  * spec `session-search-box.spec.ts`.
  */
 
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { randomUUID } from 'node:crypto';
+
 import { MetaProvider } from '@solidjs/meta';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/testing-library';
 import { createSignal } from 'solid-js';
@@ -78,6 +82,15 @@ const renderPageWith = (api: WorkspaceIndexApi) =>
   renderPage('issues', undefined, 'ws-agent-harbor', undefined, api);
 
 const rows = () => screen.queryAllByTestId('workspace-index-row');
+
+/** A unique log file for one test; its path goes in the assertion messages. */
+function writeTestLog(name: string, body: string): string {
+  const logDir = resolve(process.cwd(), '../../target/test-logs/webui');
+  mkdirSync(logDir, { recursive: true });
+  const path = resolve(logDir, `${name}-${Date.now()}-${randomUUID()}.log`);
+  writeFileSync(path, body);
+  return path;
+}
 const press = (key: string) => fireEvent.keyDown(document, { key });
 const filterInput = () => screen.getByTestId('workspace-index-filter-input') as HTMLInputElement;
 
@@ -235,6 +248,40 @@ describe('workspace index page', () => {
     fireEvent.click(await screen.findByTestId('workspace-index-retry'));
     await waitFor(() => expect(rows().length).toBeGreaterThan(0));
     expect(screen.getByTestId('workspace-index-count').textContent).toMatch(/^\d+ of \d+ issues$/);
+  });
+
+  it('a_truncated_issue_list_shows_the_index_limit', async () => {
+    const logPath = writeTestLog(
+      'workspace-index-truncated-list',
+      [
+        'api=stand-in over the generated index; the issue list answer says truncated: true',
+        'expected=the count reads "N of the first 5,000 indexed" and a notice says the other files are not indexed (WSI-13)',
+        'control=the same list untruncated reads "N of M" with no notice',
+      ].join('\n'),
+    );
+    const api = standInWorkspaceIndexApi();
+    renderPageWith({
+      ...api,
+      listIssues: async id => ({ ...(await api.listIssues(id)), truncated: true }),
+    });
+    await waitFor(() => expect(rows().length, `log: ${logPath}`).toBeGreaterThan(0));
+    const shown = rows().length;
+    expect(screen.getByTestId('workspace-index-count').textContent, `log: ${logPath}`).toBe(
+      `${shown} of the first 5,000 indexed issues`,
+    );
+    const notice = screen.getByTestId('workspace-index-truncated');
+    expect(notice.textContent, `log: ${logPath}`).toMatch(/other issue files are not indexed/);
+    expect(notice.textContent, `log: ${logPath}`).toMatch(/no filter can find them/);
+    cleanup();
+
+    // Control: the same answer, not truncated.
+    renderPageWith(api);
+    await waitFor(() => expect(rows().length, `log: ${logPath}`).toBeGreaterThan(0));
+    const total = (await api.listIssues('ws-agent-harbor')).items.length;
+    expect(screen.getByTestId('workspace-index-count').textContent, `log: ${logPath}`).toBe(
+      `${rows().length} of ${total} issues`,
+    );
+    expect(screen.queryByTestId('workspace-index-truncated'), `log: ${logPath}`).toBeNull();
   });
 
   it('wsi_42_shows_card_skeletons_and_no_count_while_loading', async () => {
