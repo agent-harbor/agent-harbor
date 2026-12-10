@@ -3,7 +3,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { appendFileSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@solidjs/testing-library';
 import { createSignal } from 'solid-js';
 
@@ -15,6 +18,28 @@ import {
 } from '@agent-harbor/webui-shared/components/task-details/TaskDetailsShell';
 import { TaskDetailsLayoutVM } from '@agent-harbor/webui-shared/viewmodel/task-details-layout-vm';
 import { createShownSidebars } from '@agent-harbor/webui-shared/lib/sidebar-preference';
+
+// ---- per-test log file (the widths tests write what they measured) ---------------
+
+let logPath = '';
+let failed = false;
+const shellLogPath = () => logPath;
+
+beforeEach(context => {
+  logPath = join(
+    tmpdir(),
+    `ah-webui-shell-${context.task.name.replace(/\W+/g, '-')}-${process.pid}.log`,
+  );
+  appendFileSync(logPath, '');
+  failed = false;
+  context.onTestFailed(() => {
+    failed = true;
+  });
+});
+
+afterEach(() => {
+  if (failed) console.error(`test log: ${logPath} (${statSync(logPath).size} bytes)`);
+});
 
 describe('TaskDetailsShell', () => {
   afterEach(() => {
@@ -428,6 +453,63 @@ describe('TaskDetailsShell', () => {
         ));
         return { left, right, setLeft, setRight, onSidebarHide };
       }
+
+      describe('the right sidebar where the even split is too narrow (task-details.md § 3.1, TDP-18)', () => {
+        /** The drawn widths: the sidebars' inline widths, the centre what they and the handles leave. */
+        function drawnWidths(px: number) {
+          const leftPanel = screen.queryByTestId('task-details-task-list-panel');
+          const rightPanel = screen.queryByTestId('task-details-files-panel');
+          const left = leftPanel ? Number.parseFloat(leftPanel.style.width) : 0;
+          const over = rightPanel?.hasAttribute('data-over-centre') ?? false;
+          const right = rightPanel ? Number.parseFloat(rightPanel.style.width) : 0;
+          const handles = screen.queryAllByRole('separator').length * 4;
+          const centre = px - left - handles - (over ? 0 : right);
+          const widths = { left, right, centre, over };
+          appendFileSync(shellLogPath(), `${px}px: ${JSON.stringify(widths)}\n`);
+          return widths;
+        }
+
+        it.fails('the_task_page_opens_with_the_right_sidebar_collapsed_at_900', () => {
+          const { right, onSidebarHide } = renderNarrow(900, { left: true, right: true });
+          // Opened collapsed, for the width: the toggle shows, unpressed.
+          expect(onSidebarHide).toHaveBeenCalledWith('right', 'layout');
+          expect(right()).toBe(false);
+          expect(screen.queryByTestId('task-details-files-panel')).toBeNull();
+          const toggle = screen.getByTestId('task-details-right-sidebar-toggle');
+          expect(toggle.getAttribute('aria-pressed')).toBe('false');
+          expect(drawnWidths(900).centre).toBeGreaterThanOrEqual(360);
+          // Opened, it takes what the centre leaves above 360 px, at least 220.
+          fireEvent.click(toggle);
+          expect(right()).toBe(true);
+          const opened = drawnWidths(900);
+          expect(opened.right).toBeGreaterThanOrEqual(220);
+          expect(opened.centre).toBeGreaterThanOrEqual(360);
+          expect(opened.over).toBe(false);
+          // The width does not close it again.
+          expect(onSidebarHide).toHaveBeenCalledTimes(1);
+        });
+
+        it('at 1280 opens both sidebars, the centre and the right one an even split', () => {
+          const { right, onSidebarHide } = renderNarrow(1280, { left: true, right: true });
+          expect(onSidebarHide).not.toHaveBeenCalled();
+          expect(right()).toBe(true);
+          const { right: r, centre } = drawnWidths(1280);
+          expect(Math.abs(centre - r)).toBeLessThanOrEqual(1);
+        });
+
+        it.fails('opened where the centre leaves it under 220 px, it overlays the centre', () => {
+          const { right } = renderNarrow(850, { left: true, right: true });
+          expect(right()).toBe(false);
+          fireEvent.click(screen.getByTestId('task-details-right-sidebar-toggle'));
+          const opened = drawnWidths(850);
+          // Over the centre at its own minimum; the left sidebar keeps its width.
+          expect(opened.over).toBe(true);
+          expect(opened.right).toBe(220);
+          expect(opened.left).toBe(288);
+          expect(opened.centre).toBeGreaterThanOrEqual(360);
+          expect(screen.queryByTestId('task-details-right-resize-handle')).toBeNull();
+        });
+      });
 
       it('below 808 px shows one sidebar at a time: opening one hides the other', () => {
         const { left, right, setLeft, onSidebarHide } = renderNarrow(700, {
