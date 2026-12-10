@@ -4,12 +4,12 @@
   :PROPERTIES:
   :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents @ e7c6710207 (spec deep review, read at 6f500b6726; the cited text is unchanged between the two; not run)
-  :area: specs/Privileged-Session-Prerequisites.md (§ Summary, § BP-6); specs/Configuration.md (=branch.ensure-privileged-session-prerequisites= example); =.agents/config.toml=
-  :spec: specs/FS-Snapshots/FS-Snapshots-Overview.md (the worktree's daemon is a test daemon, operator requirement 2026-11-17; decision 2026-11-23)
-  :kind: contradiction
+  :observed_in: agent-harbor @ e7c6710207
+  :area: specs/Privileged-Session-Prerequisites.md, specs/Configuration.md, .agents/config.toml
+  :kind: stale
   :severity: medium
   :source: review-review-ah-p4, spec deep review of planned specs, 2026-12-10
+  :spec: specs/FS-Snapshots/FS-Snapshots-Overview.md (the worktree's daemon is a test daemon, operator requirement 2026-11-17; decision 2026-11-23)
   :END:
 
 * Observed
@@ -21,7 +21,8 @@
     =just clean-restart-ah-fs-snapshots-daemon= (stop, recreate the test
     filesystems, and start the worktree's daemon ...). Each worktree is its
     own approval and readiness subject ... restoring N Agent Harbor sessions
-    after a reboot prepares N daemons." The Summary gives the same example.
+    after a reboot prepares N daemons." The Summary uses the same daemon as
+    its example of a session prerequisite.
   - Configuration.md: "Example — Agent Harbor's own checkout declares its
     per-worktree snapshot daemon", and =.agents/config.toml= (lines 195-219)
     declares that entry with
@@ -41,11 +42,19 @@
   shared ZFS test tree under every sibling worktree's daemon.
 
   Trigger: after a reboot, a restore tool reconciles the entry for three
-  checkouts (=~/dotfiles/bin/ai-restore-sessions= does this today, per
-  issue 2026-10-23). Each =clean-restart= destroys and recreates the host-wide
-  test tree under the others, so their ready proofs go false; meanwhile the
-  production daemon the sessions need is neither checked nor started. An
-  implementation of PSP as written makes this product behaviour.
+  checkouts (the out-of-repository =ai-restore-sessions= tool does this
+  today, per issue 2026-10-23). Each =clean-restart= destroys and recreates
+  the host-wide test tree under the others, so their ready proofs go
+  false; meanwhile the production daemon the sessions need is neither
+  checked nor started. An implementation of PSP as written makes this
+  product behaviour.
+
+  Built or live: PSP itself is not built. =ah= does not read or reconcile
+  =[[branch.ensure-privileged-session-prerequisites]]= (its requirements
+  are registered as =planned!= in
+  =crates/ah-session-supervision/src/requirements.rs=; =crates/= mentions
+  the table only in comments). The entry in =.agents/config.toml= is live
+  configuration, consumed today by the out-of-repository restore tool.
 
 * Expected
 
@@ -64,14 +73,19 @@
   re-read at e7c6710207 (unchanged):
   - specs/Privileged-Session-Prerequisites.md lines 13-16, 292-309.
   - specs/Configuration.md line 5599 and the TOML at 5601-5617.
-  - =.agents/config.toml= lines 195-219 (read from the object store).
+  - =.agents/config.toml= lines 195-219.
   - specs/FS-Snapshots/FS-Snapshots-Overview.md lines 695, 708-715, 739-750.
   - No plan or later text restores the per-worktree daemon for sessions
     (searched Agent-Session-Supervision, Shared-Agent-Configuration, the
     FS-Snapshots specs, =issues/= and the Agent-Session-Supervision
     milestones).
   - An independent checker (separate sub-agent) upheld the finding
-    unchanged; medium.
+    unchanged; medium. Filed as =stale= rather than =contradiction=: a dated
+    operator requirement and decision already settle which text governs,
+    so only PSP, Configuration.md and the repository config have to change.
+    It is filed rather than corrected directly because
+    =.agents/config.toml= is live configuration whose bring-up destroys the
+    other worktrees' test trees.
 
 * Related
 
@@ -85,10 +99,12 @@
 
 * Confirmation
 
-  Not yet confirmed. A contradiction between texts, plus a repository
-  config that follows the stale side. Demonstration once PSP's reconciler
-  exists: a config-resolution test (=crates/ah-config-types=) that loads
-  the repository's =.agents/config.toml= and asserts that the resolved
+  Not yet confirmed. A superseded text, plus a repository config that
+  follows it. Demonstration once PSP's reconciler exists: a
+  config-resolution test (=crates/ah-config-types=) that loads the
+  repository's =.agents/config.toml= and asserts that the resolved
   =ensure-privileged-session-prerequisites= entry's readiness command
-  probes the production daemon socket, not the worktree socket. It fails
-  on today's config. Linux and macOS.
+  probes the production daemon socket, not the worktree socket, and that
+  its bring-up does not run =clean-restart-ah-fs-snapshots-daemon=. It
+  fails on today's config. Until the reconciler exists, the same assertion
+  can be made by a check over =.agents/config.toml= alone. Linux and macOS.

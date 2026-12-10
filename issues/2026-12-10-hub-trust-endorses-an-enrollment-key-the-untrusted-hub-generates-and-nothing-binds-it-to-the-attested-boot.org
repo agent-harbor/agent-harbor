@@ -4,12 +4,13 @@
   :PROPERTIES:
   :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents @ e7c6710207 (spec deep review, read at 6f500b6726; the cited text and code are unchanged between the two; not run)
-  :area: specs/Hub-Trust.md (§ Executor endorsement, § Verification by the daemon); specs/Fleet-Balance/Compute-Remedies.md (§ Attestation); =crates/ah-rest-server/src/enrollment/svid.rs= (=issue=, =IssuedSvid=)
-  :spec: specs/Hub-Trust.md § Executor endorsement
+  :observed_in: agent-harbor @ e7c6710207
+  :area: specs/Hub-Trust.md, specs/Fleet-Balance/Compute-Remedies.md, crates/ah-rest-server/src/enrollment/svid.rs, crates/ah-rest-server/src/handlers/executor_enrollment.rs
   :kind: design
   :severity: medium
   :source: review-review-ah-p4, spec deep review of planned specs, 2026-12-10
+  :spec: specs/Hub-Trust.md § Executor endorsement
+  :class: security
   :END:
 
 * Observed
@@ -52,17 +53,26 @@
   endorsement naming K and seal credentials and leases to K, which the hub
   already holds (it generated K).
 
+  Built or live: none of this is built. Hub-Trust's status banner reads
+  "Proposed, 2026-11-09. Nothing here is implemented.", and =crates/= has no
+  endorsement type, no =verify_executor= request and no
+  =credentials.relay= grant. What is live is the hub-generated SVID key,
+  which is correct under today's model, where the hub is trusted. The
+  defect is in the design for an untrusted hub, and no credential is
+  sealed to an enrollment key anywhere today.
+
 * Expected
 
-  HTRUST-AREQ2 (operator, 2026-11-09): under an untrusted hub an executor
-  whose attestation no user device has verified receives no credential.
-  Not specified. Proposed: the attestation report binds a sealing key
-  generated inside the guest for that boot and kept in guest memory (or
-  sealed to the measurement); the endorsement names that key and a boot
-  identifier; credentials and leases are sealed to it by a named scheme;
-  a restart without re-attestation is detectable by every releasing party.
-  Make the same change in Compute-Remedies § Attestation. Hub-Trust is
-  =Proposed=, so the change is for the operator to approve.
+  HTRUST-AREQ2 (stated by the operator on 2026-11-09): under an untrusted
+  hub, "an executor whose attestation no user device has verified receives
+  no session and no credential". Not specified. Proposed: the attestation
+  report binds a sealing key generated inside the guest for that boot and
+  kept in guest memory (or sealed to the measurement); the endorsement
+  names that key and a boot identifier; credentials and leases are sealed
+  to it by a named scheme; a restart without re-attestation is detectable
+  by every releasing party. Make the same change in Compute-Remedies
+  § Attestation. Hub-Trust is Proposed, so the change is for the operator
+  to approve.
 
 * Evidence
 
@@ -76,7 +86,12 @@
     lines 175-178; specs/Executor-Enrollment.md lines 1216-1218 (K3),
     1528-1534 (ECDSA P-256 renewal proof).
   - =crates/ah-rest-server/src/enrollment/svid.rs= lines 246-259;
-    =crates/ah-rest-server/src/handlers/executor_enrollment.rs= line 1763.
+    =crates/ah-rest-server/src/handlers/executor_enrollment.rs= line 2376
+    (=key_pem= in the enroll response) and line 1763 (in the renewal
+    response).
+  - =git grep -i 'verify_executor\|ExecutorEndorsement\|credentials\.relay'=
+    over =crates/= at e7c6710207: no Hub-Trust code (the only hits are the
+    unrelated =verify_executor_gateway_database=).
   - An independent checker (separate sub-agent) upheld the finding and
     strengthened it with the code facts above (the hub generates and ships
     the key today); it rated it medium because Hub-Trust is Proposed and
@@ -88,14 +103,19 @@
 
 * Confirmation
 
-  Not yet confirmed. Owner: agent-harbor. Two assertions, both runnable
-  before any TEE code exists:
+  Not yet confirmed. Owner: agent-harbor. Two assertions, each encoding
+  the expected behaviour:
   1. In the REST server's enrollment tests (=crates/ah-rest-server=), enroll
-     an executor and assert that the enroll response contains the private
-     key (=key_pem=) the server generated: the key Hub-Trust would bind is
-     known to the hub.
+     an executor and assert that the enroll response carries no private
+     key (no =key_pem=), i.e. the key an endorsement would bind is not
+     known to the hub (Executor-Enrollment.md K3: "the server never holds
+     or ships a private key"). It fails today: the response carries the
+     =key_pem= the server generated.
   2. Once the endorsement type exists, a unit test builds an endorsement
      for key K, simulates a restart (a new boot with the same K and no new
-     report), and asserts that the releasing-party check refuses it. As
-     specified today it accepts, because the endorsement has no boot field.
-  Exact comparison; platform-independent.
+     report), and asserts that the releasing-party check refuses to seal to
+     K. As specified today it accepts, because the endorsement has no boot
+     field. Control: the same check before the restart accepts.
+  Exact comparison; platform-independent. As a security finding, the
+  test stays out of any publicly readable repository until the fix ships
+  (ah-lib/guides/Provisional-Issues.md § "Where the failing test lives").

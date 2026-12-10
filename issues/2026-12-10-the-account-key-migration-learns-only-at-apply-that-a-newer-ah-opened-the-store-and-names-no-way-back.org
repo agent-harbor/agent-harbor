@@ -4,12 +4,12 @@
   :PROPERTIES:
   :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents @ e7c6710207 (spec deep review, read at 6f500b6726; the cited text and code are unchanged between the two; not run)
-  :area: specs/Chat-History-Account-Key-Migration.md (§3 prerequisites and steps 1, 7, 8; §11 =backup= and =apply=); =crates/ah-local-db/migrations/20261117000100_chat_history_sync_state_tenancy.up.sql=; =crates/ah-local-db/src/chat_history.rs= (=ensure_schema=)
-  :spec: specs/Chat-History-Account-Key-Migration.md § 3 The steps
+  :observed_in: agent-harbor @ e7c6710207
+  :area: specs/Chat-History-Account-Key-Migration.md, crates/ah-local-db/migrations/20261117000100_chat_history_sync_state_tenancy.up.sql, crates/ah-local-db/src/chat_history.rs
   :kind: gap
   :severity: medium
   :source: review-review-ah-p4, spec deep review of planned specs, 2026-12-10
+  :spec: specs/Chat-History-Account-Key-Migration.md § 3 The steps
   :END:
 
 * Observed
@@ -42,13 +42,21 @@
     touched file, and starting again at step 1 meets the same refusal.
 
   Trigger: the workstation store is the operator's everyday
-  =daemon.sqlite=. A dotfiles pin bump installs a current =ah=, and any
+  =daemon.sqlite=. An upgrade installs a current =ah=, and any
   =ah= command spawns the daemon, which opens the store. Weeks later the
   operator does steps 1-7 (sign-ins, probes, D1-D5, the map) and at step
   8 =apply= prints =FAILS: the store is an email-keyed store (HBR7) that is
   not migrated yet=. Nothing is written, but the store stays email-keyed,
   which HBR8 and later ignore, and the procedure offers no route forward
   except a pre-upgrade backup that loses everything since.
+
+  Built or live: the procedure is a one-time operator script, not part of
+  any release (CHAKM's status: "Planned (HBR8; its rehearsal, §11, is
+  implemented and passes since 2026-10-25, the operator run is not
+  done)"). The §11 script and its rehearsal
+  (=crates/ah-cli/tests/chat_history_account_key_migration_e2e.rs=) exist;
+  the operator run, which this finding is about, has not happened. The
+  migrations and =ensure_schema= that touch the store are shipped code.
 
 * Expected
 
@@ -72,7 +80,8 @@
     (prerequisites), 140-156 (step 1), 207-208 (step 7), 1005-1025
     (=apply= guard and DDL).
   - =crates/ah-local-db/migrations/20261117000100_chat_history_sync_state_tenancy.up.sql=
-    line 121; =crates/ah-local-db/src/connection.rs= line 2398;
+    line 121; =crates/ah-local-db/src/connection.rs= line 2398
+    (=run_sqlite_migrations=);
     =crates/ah-local-db/src/chat_history.rs= line 1633;
     =crates/ah-local-db/src/chat_history/status.rs= line 42.
   - specs/Auto-Daemonization.md lines 12-15.
@@ -81,7 +90,7 @@
     without the numbered migrations, so it never covers a store touched
     before =apply=.
   - =milestones/2026-10-18-History-Backfill-Robustness.milestones.org=
-    (read from the object store), line 462: on 2026-10-21 an unidentified
+    line 462: on 2026-10-21 an unidentified
     newer =ah= migrated the executor's history database ("The writer was
     not identified"), so the trigger has happened before.
   - An independent checker (separate sub-agent) upheld the finding with
@@ -101,10 +110,15 @@
   Not yet confirmed. Owner: agent-harbor. Extend
   =crates/ah-cli/tests/chat_history_account_key_migration_e2e.rs=: build
   the HBR7 phase 2 fixture store, then open it once through
-  =ah_local_db::Database::open= (the path the daemon takes), then run the
-  §11 script's =backup=, =inventory=, =draft=, =check= and =apply= on it.
-  Assert: (1) =chat_accounts= exists after the open; (2) =backup= through
-  =check= exit 0; (3) =apply= exits non-zero and prints
+  =ah_local_db::Database::open_sqlite_path= (the numbered migrations, the
+  path the daemon takes), then run the §11 script's =backup= on it.
+  Assert the expected behaviour: =backup= (step 1, before any of the
+  operator's work in steps 2-7) exits non-zero and names the newer open
+  (=chat_accounts= present). It fails today: =backup=, =inventory=,
+  =draft= and =check= all exit 0 on that store, and only =apply= refuses,
+  printing
   =FAILS: the store is an email-keyed store (HBR7) that is not migrated yet=.
-  Negative control: the same sequence without the =Database::open= step
-  migrates. Linux is enough (=sh= and =sqlite3=).
+  If the owner instead chooses that =apply= accepts what a newer open adds,
+  the assertion becomes: =apply= migrates the touched store. Control: the
+  same sequence without the open step passes =backup= and migrates. Linux
+  is enough (=sh= and =sqlite3=).
