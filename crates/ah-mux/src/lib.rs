@@ -9,6 +9,9 @@
 use tracing::{debug, error, info, instrument, warn};
 
 pub mod detection;
+// The prompt-injection tests start stand-ins written as `/bin/sh` scripts.
+#[cfg(all(test, unix))]
+mod prompt_injection_fixture;
 #[cfg(test)]
 mod test_env;
 pub mod utils;

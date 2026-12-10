@@ -1,0 +1,113 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! A task prompt reaches the agent byte for byte through WezTerm, and never
+//! runs in the host shell (see `crate::prompt_injection_fixture`).
+//!
+//! `wezterm cli split-pane -- PROG ARGS…` sends `PROG ARGS…` to the mux
+//! server as an argv vector and execs it with no shell
+//! (`CommandBuilder::from_argv`, <https://wezterm.org/cli/cli/split-pane.html>),
+//! so the test runs exactly the words after `--` that the backend handed to
+//! a stand-in `wezterm`.
+
+use super::*;
+use crate::prompt_injection_fixture::{InjectionFixture, words_after_double_dash};
+
+/// Split a pane with the agent's command line for each hostile prompt and a
+/// hostile environment value, then run the process WezTerm would start for
+/// the pane. The agent must get the prompt as its one argument and the value
+/// and the caller's `PATH` unchanged, and nothing in them may run.
+///
+/// Red before the fix: the backend wrapped the already single-quoted command
+/// line in another `'…'` (`build_env_wrapped_command`) and the values in
+/// `export K='V'`, and handed the result to `bash -lc`, which inverted the
+/// caller's quoting.
+#[test]
+#[serial_test::serial(env)]
+fn a_task_prompt_reaches_the_agent_byte_for_byte_through_wezterm_split_pane() {
+    let fixture = InjectionFixture::new("wezterm");
+    let _env = fixture.install_fake_cli("wezterm", "echo 42");
+    let expected_path = std::env::var("PATH").expect("PATH is set");
+    let mux = WezTermMultiplexer {
+        version: "wezterm 20240203-110809-5046fc22".to_string(),
+    };
+    let env = fixture.pane_env();
+    let opts = CommandOptions {
+        cwd: None,
+        env: Some(&env),
+    };
+
+    fixture.for_each_prompt(|label, prompt| {
+        let command = fixture.agent_command(prompt);
+        let pane = mux
+            .split_pane(
+                None,
+                None,
+                SplitDirection::Vertical,
+                None,
+                &opts,
+                Some(&command),
+            )
+            .unwrap_or_else(|error| {
+                panic!(
+                    "{label}: split_pane failed: {error}; {}",
+                    fixture.log_status()
+                )
+            });
+        assert_eq!(pane, "42", "{label}: {}", fixture.log_status());
+
+        let calls = fixture.cli_calls();
+        let split = calls
+            .iter()
+            .find(|call| call.iter().any(|word| word == "split-pane"))
+            .unwrap_or_else(|| panic!("{label}: no split-pane call; {}", fixture.log_status()));
+        let pane_argv = words_after_double_dash(split).unwrap_or_else(|| {
+            panic!(
+                "{label}: split-pane names no program; {}",
+                fixture.log_status()
+            )
+        });
+        fixture.run_pane(label, &pane_argv, &[]);
+        fixture.assert_agent_got(label, prompt, true, Some(&expected_path));
+    });
+}
+
+/// A pane split without a command runs a login shell, from the same argv
+/// form: no word of it is parsed by a shell on the way, and a hostile
+/// environment value runs nothing.
+#[test]
+#[serial_test::serial(env)]
+fn a_wezterm_pane_without_a_command_gets_its_environment_unchanged() {
+    let fixture = InjectionFixture::new("wezterm-shell");
+    let _env = fixture.install_fake_cli("wezterm", "echo 43");
+    let mux = WezTermMultiplexer {
+        version: "wezterm 20240203-110809-5046fc22".to_string(),
+    };
+    let env = fixture.pane_env();
+    let opts = CommandOptions {
+        cwd: None,
+        env: Some(&env),
+    };
+    mux.split_pane(None, None, SplitDirection::Horizontal, None, &opts, None)
+        .unwrap_or_else(|error| panic!("split_pane failed: {error}; {}", fixture.log_status()));
+    let calls = fixture.cli_calls();
+    let split = calls
+        .iter()
+        .find(|call| call.iter().any(|word| word == "split-pane"))
+        .unwrap_or_else(|| panic!("no split-pane call; {}", fixture.log_status()));
+    let pane_argv = words_after_double_dash(split)
+        .unwrap_or_else(|| panic!("split-pane names no program; {}", fixture.log_status()));
+    // The login shell reads its commands from standard input, which
+    // `run_pane` closes: it starts and exits at once.
+    fixture.run_pane("login shell", &pane_argv, &[]);
+    fixture.assert_nothing_injected("login shell");
+    let value = fixture.env_value().to_string();
+    assert!(
+        pane_argv.contains(&format!(
+            "{}={value}",
+            crate::prompt_injection_fixture::INJECTION_ENV_NAME
+        )),
+        "the value must be one word of the argv, unchanged: {pane_argv:?}; {}",
+        fixture.log_status()
+    );
+}

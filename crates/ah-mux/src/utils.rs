@@ -82,65 +82,234 @@ fn receive_pipe_output(
         })
 }
 
-/// Wrap a command with PATH and optional environment variables for execution in bash
+// # Command lines and data
+//
+// A pane's command is a shell command line by the `Multiplexer` contract
+// (`initial_cmd`, `init_command`, `run_command`): the caller composed it and
+// quoted every word of data inside it (`AgentExecutor::shell_escape` quotes a
+// task prompt). Everything else that reaches a pane — the PATH, environment
+// names and values, a working directory, a title — is data.
+//
+// So no backend builds a shell string from data. A backend that can start a
+// pane from an argv hands over the argv ([`build_env_wrapped_argv`]): the
+// command line is one word of it, given to `bash -c` unchanged, and each
+// `NAME=VALUE` is one word given to `env(1)`, which no shell parses. A backend
+// whose terminal takes the pane's command as a single string and splits it
+// itself (Tilix's `--command`) quotes every word of that argv with the one
+// quoting function of this crate, [`shell_quote`], so the terminal splits it
+// back into exactly that argv ([`build_env_wrapped_command`]). Wrapping an
+// already quoted command line in another pair of `'…'` without escaping it is
+// what this rules out: it inverts the caller's quoting, so a `$(…)`, a
+// backtick or a `;` in a task prompt runs in the host shell before the
+// agent's sandbox exists.
+
+/// Quote `word` so that a POSIX shell reads it back as exactly one word with
+/// exactly these bytes, whatever it contains.
 ///
-/// Many terminal multiplexers require explicit PATH propagation when executing commands
-/// via command-line flags. This helper ensures the command runs with the current PATH
-/// environment and any additional environment variables specified.
+/// The word is put in single quotes, inside which a POSIX shell treats every
+/// character literally except the single quote itself; each `'` in `word` is
+/// written as `'\''` (close the quotes, an escaped quote, reopen them). See
+/// POSIX.1-2017 XCU 2.2.2 "Single-Quotes":
+/// <https://pubs.opengroup.org/onlinepubs/9699919799/utilities/V3_chap02.html#tag_18_02_02>.
 ///
-/// # Arguments
+/// GLib's `g_shell_parse_argv`, which Tilix uses to split its `--command`
+/// string, follows the same rule and documents that unquoting the output of
+/// `g_shell_quote` — which quotes the same way — always gives back the
+/// original bytes: <https://docs.gtk.org/glib/func.shell_quote.html>.
 ///
-/// * `cmd` - The command to wrap
-/// * `env` - Optional slice of environment variable key-value pairs to set
+/// This is the single quoting function of this crate: every backend that has
+/// to put data into a string a shell will parse quotes it with this, so one
+/// implementation is audited and tested, not one per backend. A NUL byte
+/// cannot be quoted (no process argument can hold one); spawning a command
+/// that contains it fails.
+pub fn shell_quote(word: &str) -> String {
+    format!("'{}'", word.replace('\'', "'\\''"))
+}
+
+/// Quote every word of `argv` with [`shell_quote`] and join the words with
+/// spaces: the command line a POSIX shell, or GLib's `g_shell_parse_argv`,
+/// splits back into exactly `argv`.
+pub fn shell_join<S: AsRef<str>>(argv: &[S]) -> String {
+    argv.iter().map(|word| shell_quote(word.as_ref())).collect::<Vec<_>>().join(" ")
+}
+
+/// The inverse of [`shell_join`] for its own output, used to redact a joined
+/// command line before it is logged: `None` for any string [`shell_join`]
+/// cannot have produced.
+fn split_shell_joined(line: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut rest = line;
+    loop {
+        rest = rest.strip_prefix('\'')?;
+        let mut word = String::new();
+        loop {
+            let end = rest.find('\'')?;
+            word.push_str(&rest[..end]);
+            rest = &rest[end + 1..];
+            match rest.strip_prefix("\\''") {
+                Some(after_escaped_quote) => {
+                    word.push('\'');
+                    rest = after_escaped_quote;
+                }
+                None => break,
+            }
+        }
+        words.push(word);
+        if rest.is_empty() {
+            return Some(words);
+        }
+        rest = rest.strip_prefix(' ')?;
+    }
+}
+
+/// Check that `env(1)` can set a variable called `name` from a `NAME=VALUE`
+/// operand: the name must not be empty, and must hold no `=` (the operand is
+/// split at its first `=`) and no NUL (no argument can hold one).
+fn validate_env_name(name: &str) -> Result<(), ah_mux_core::MuxError> {
+    if name.is_empty() || name.contains('=') || name.contains('\0') {
+        return Err(ah_mux_core::MuxError::ConfigurationError(format!(
+            "environment variable name {name:?} cannot be set: it is empty or holds '=' or NUL"
+        )));
+    }
+    Ok(())
+}
+
+/// The argv that runs `program` (its own argv) through `env(1)` with this
+/// process's `PATH` and then `env` set:
+/// `["env", "PATH=<PATH>", "NAME=VALUE", ..., program...]`.
 ///
-/// # Returns
+/// Many terminals start a pane's process from their own environment, not the
+/// caller's (Tilix's primary instance, a running WezTerm mux server), so the
+/// caller's `PATH` and the pane's variables travel in the argv. Each
+/// `NAME=VALUE` is one argument that `env(1)` splits at its first `=`; no shell
+/// reads it, so a value may hold any byte but NUL. `PATH` comes first, so a
+/// later operand is never taken for an option of `env(1)`, and a `PATH` in
+/// `env` overrides it, as an assignment later in the list wins.
 ///
-/// A bash command string with PATH and environment variables properly set
+/// # Errors
+///
+/// [`MuxError::ConfigurationError`](ah_mux_core::MuxError::ConfigurationError)
+/// when a variable name cannot be set (see `validate_env_name`).
+pub fn env_argv(
+    env: Option<&[(&str, &str)]>,
+    program: &[&str],
+) -> Result<Vec<String>, ah_mux_core::MuxError> {
+    let env = env.unwrap_or_default();
+    let path = std::env::var("PATH").unwrap_or_default();
+    let mut argv = Vec::with_capacity(2 + env.len() + program.len());
+    argv.push("env".to_string());
+    argv.push(format!("PATH={path}"));
+    for (name, value) in env {
+        validate_env_name(name)?;
+        argv.push(format!("{name}={value}"));
+    }
+    // Names only: the values may be credentials.
+    debug!(
+        names = ?env.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+        "Wrapping command with PATH and environment variables"
+    );
+    argv.extend(program.iter().map(|word| word.to_string()));
+    Ok(argv)
+}
+
+/// The argv that runs the shell command line `cmd` with `bash -c`, with this
+/// process's `PATH` and `env` set by `env(1)` (see [`env_argv`]):
+/// `["env", "PATH=<PATH>", "NAME=VALUE", ..., "bash", "-c", cmd]`.
+///
+/// Hand it to a terminal that starts a pane from an argv: no word is quoted
+/// or parsed by a shell on the way, so `cmd` reaches `bash -c` byte for byte.
+///
+/// # Errors
+///
+/// As [`env_argv`].
+#[instrument(skip(env))]
+pub fn build_env_wrapped_argv(
+    cmd: &str,
+    env: Option<&[(&str, &str)]>,
+) -> Result<Vec<String>, ah_mux_core::MuxError> {
+    env_argv(env, &["bash", "-c", cmd])
+}
+
+/// [`build_env_wrapped_argv`] as one command line: every word quoted with
+/// [`shell_quote`] and joined with [`shell_join`], for a terminal that takes
+/// the pane's command as a single string and splits it into an argv itself
+/// (Tilix's `--command`, split by GLib's `g_shell_parse_argv` without a
+/// shell). The terminal gets back exactly the argv of
+/// [`build_env_wrapped_argv`]; `cmd` is quoted once, as one word, never
+/// wrapped around unescaped.
 ///
 /// # Example
 ///
 /// ```rust,ignore
 /// use ah_mux::utils::build_env_wrapped_command;
 ///
-/// let cmd = build_env_wrapped_command("echo hello", None);
-/// // Returns: "env PATH=/usr/bin:... bash -c 'echo hello'"
-///
-/// let cmd = build_env_wrapped_command("echo hello", Some(&[("MY_VAR", "value")]));
-/// // Returns: "env PATH=/usr/bin:... MY_VAR=value bash -c 'echo hello'"
+/// let cmd = build_env_wrapped_command("echo 'hi'", Some(&[("MY_VAR", "a b")]))?;
+/// // "'env' 'PATH=/usr/bin:...' 'MY_VAR=a b' 'bash' '-c' 'echo '\''hi'\'''"
 /// ```
-#[instrument(skip(env))]
-pub fn build_env_wrapped_command(cmd: &str, env: Option<&[(&str, &str)]>) -> String {
-    let path = std::env::var("PATH").unwrap_or_default();
-    // Escape spaces with backslash so bash sees a single PATH element.
-    // Using "\\s" is not shell escaping and breaks paths like "Program Files".
-    let escaped_path = path.replace(' ', "\\ ");
-    debug!("Wrapping command with PATH environment");
+///
+/// # Errors
+///
+/// As [`env_argv`].
+pub fn build_env_wrapped_command(
+    cmd: &str,
+    env: Option<&[(&str, &str)]>,
+) -> Result<String, ah_mux_core::MuxError> {
+    Ok(shell_join(&build_env_wrapped_argv(cmd, env)?))
+}
 
-    // Build the env command with PATH and any additional environment variables
-    let mut env_vars = vec![format!("PATH={}", escaped_path)];
-
-    if let Some(env_slice) = env {
-        if !env_slice.is_empty() {
-            debug!("Adding environment variables: {:?}", env_slice);
-            for (k, v) in env_slice {
-                env_vars.push(format!("{}={}", k, v));
+/// Rewrite, for a log line, the `NAME=VALUE` operands that follow an `env`
+/// word in `words`: `PATH=<value>` becomes `PATH=$PATH` (it is long and
+/// known) and every other value becomes `<elided>` (it may be a credential).
+/// The operands end at the first word without `=`, the program `env` runs.
+fn redact_env_operands(words: &mut [String]) {
+    let mut in_operands = false;
+    for word in words.iter_mut() {
+        if in_operands {
+            if let Some((name, _)) = word.split_once('=') {
+                *word = if name == "PATH" {
+                    "PATH=$PATH".to_string()
+                } else {
+                    format!("{name}=<elided>")
+                };
+                continue;
             }
         }
+        in_operands = word == "env";
     }
+}
 
-    let env_string = env_vars.join(" ");
-    debug!(
-        "Wrapping command with environment: PATH + {} additional vars",
-        env.map(|e| e.len()).unwrap_or(0)
-    );
-
-    format!("env {} bash -c '{}'", env_string, cmd)
+/// Sanitize one argument that holds a whole command line for logging.
+///
+/// Handles the command line of [`build_env_wrapped_command`] (its `env`
+/// operands are redacted by `redact_env_operands`) and the older unquoted
+/// `env PATH=… bash …` form (its PATH and the variables after it are
+/// replaced with `PATH=$PATH`). Anything else is returned unchanged.
+fn sanitize_command_line_arg(arg: &str) -> String {
+    if let Some(mut words) = split_shell_joined(arg).filter(|words| words.len() > 1) {
+        if words[0] == "env" {
+            redact_env_operands(&mut words);
+            return shell_join(&words);
+        }
+    }
+    if arg.starts_with("env PATH=") || arg.starts_with("env ") && arg.contains("PATH=") {
+        // Replace the actual PATH value with $PATH placeholder
+        let after_equals = arg.find('=').map(|i| &arg[i + 1..]).unwrap_or("");
+        if let Some(bash_pos) = after_equals.find(" bash ") {
+            format!("env PATH=$PATH {}", &after_equals[bash_pos..])
+        } else {
+            "env PATH=$PATH bash -c '...'".to_string()
+        }
+    } else {
+        arg.to_string()
+    }
 }
 
 /// Sanitize command arguments for logging by replacing PATH values with placeholders
 ///
 /// This function replaces actual PATH values with $PATH placeholder for cleaner logging
-/// while preserving the structure of the command for debugging purposes.
+/// while preserving the structure of the command for debugging purposes. The values
+/// of the other variables an `env` command line sets are elided, as they may be
+/// credentials; their names are kept.
 ///
 /// # Arguments
 ///
@@ -150,21 +319,10 @@ pub fn build_env_wrapped_command(cmd: &str, env: Option<&[(&str, &str)]>) -> Str
 ///
 /// A vector of sanitized argument strings suitable for logging
 pub fn sanitize_args_for_logging(args: &[&str]) -> Vec<String> {
-    args.iter()
-        .map(|&arg| {
-            if arg.starts_with("env PATH=") || arg.starts_with("env ") && arg.contains("PATH=") {
-                // Replace the actual PATH value with $PATH placeholder
-                let after_equals = arg.find('=').map(|i| &arg[i + 1..]).unwrap_or("");
-                if let Some(bash_pos) = after_equals.find(" bash ") {
-                    format!("env PATH=$PATH {}", &after_equals[bash_pos..])
-                } else {
-                    "env PATH=$PATH bash -c '...'".to_string()
-                }
-            } else {
-                arg.to_string()
-            }
-        })
-        .collect()
+    let mut sanitized: Vec<String> =
+        args.iter().map(|arg| sanitize_command_line_arg(arg)).collect();
+    redact_env_operands(&mut sanitized);
+    sanitized
 }
 
 /// Sanitize a Command struct for logging by replacing PATH values with placeholders
@@ -194,25 +352,9 @@ pub fn sanitize_args_for_logging(args: &[&str]) -> Vec<String> {
 /// ```
 pub fn sanitize_command_for_logging(cmd: &std::process::Command) -> String {
     let program = cmd.get_program().to_string_lossy();
-    let args: Vec<String> = cmd
-        .get_args()
-        .map(|arg| {
-            let arg_str = arg.to_string_lossy();
-            if arg_str.starts_with("env PATH=") {
-                // Replace the actual PATH value with $PATH placeholder
-                let after_equals = arg_str.find('=').map(|i| &arg_str[i + 1..]).unwrap_or("");
-                if let Some(bash_pos) = after_equals.find(" bash ") {
-                    format!("env PATH=$PATH {}", &after_equals[bash_pos..])
-                } else {
-                    "env PATH=$PATH bash -c '...'".to_string()
-                }
-            } else {
-                arg_str.to_string()
-            }
-        })
-        .collect();
-
-    format!("{:?} {:?}", program, args)
+    let args: Vec<String> = cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    format!("{:?} {:?}", program, sanitize_args_for_logging(&args))
 }
 
 /// Run an availability or version probe of an installed tool (`tmux -V`,
@@ -434,6 +576,9 @@ pub(crate) fn command_output_with_timeout(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Only the `#[cfg(unix)]` tests below run commands of their own.
+    #[cfg(unix)]
+    use ah_process_output::ReliableOutput;
     // Duration/Instant and the two log helpers are only referenced by the
     // `#[cfg(not(windows))]` timeout-regression tests below.
     #[cfg(not(windows))]
@@ -508,103 +653,225 @@ mod tests {
         assert!(!probe_succeeds(Command::new("/nonexistent/ah-mux-probe")));
     }
 
-    /// Test basic command wrapping with PATH
+    /// Strings that break naive quoting: quotes of both kinds, backslashes
+    /// next to quotes, expansions, globbing, braces, a leading `-`, control
+    /// whitespace, non-ASCII and the empty string.
+    const AWKWARD_WORDS: &[&str] = &[
+        "",
+        "plain",
+        "two words",
+        "it's",
+        "''",
+        "'\\''",
+        "\\",
+        "a\\'b",
+        "end\\",
+        "\"double\" \\\"escaped\\\"",
+        "$(touch /tmp/never) `touch /tmp/never` ${HOME} $HOME",
+        "a; b && c | d > e < f & g",
+        "*?[a-z] ~ ~root {a,b} !!",
+        "-n",
+        "--flag=value",
+        "line one\nline two\n",
+        "tab\there\rcr",
+        "# not a comment",
+        "é ü 😀",
+    ];
+
+    /// `shell_quote` gives back exactly the word, as one word, when a POSIX
+    /// shell reads it: the property every backend's quoting relies on.
+    #[cfg(unix)]
     #[test]
     #[serial_test::parallel(env)]
-    fn test_build_env_wrapped_command_basic() {
-        let original_path = std::env::var("PATH").unwrap_or_default();
-        let escaped_path = original_path.replace(' ', "\\ ");
-
-        let cmd = "echo hello";
-        let wrapped = build_env_wrapped_command(cmd, None);
-
-        assert!(
-            wrapped.contains(&escaped_path),
-            "Wrapped command should contain PATH"
-        );
-        assert!(
-            wrapped.contains("bash -c"),
-            "Wrapped command should use bash -c"
-        );
-        assert!(
-            wrapped.contains(cmd),
-            "Wrapped command should contain original command"
-        );
-
-        let expected_format = format!("env PATH={} bash -c '{}'", escaped_path, cmd);
-        assert_eq!(wrapped, expected_format);
+    fn shell_quote_reads_back_as_the_same_word_in_a_posix_shell() {
+        for word in AWKWARD_WORDS {
+            let script = format!("printf '%s\\0' {}", shell_quote(word));
+            let output =
+                Command::new("sh").arg("-c").arg(&script).reliable_output().expect("run sh");
+            assert!(output.status.success(), "{word:?}: {output:?}");
+            let mut expected = word.as_bytes().to_vec();
+            expected.push(0);
+            assert_eq!(
+                output.stdout,
+                expected,
+                "{word:?} quoted as {}",
+                shell_quote(word)
+            );
+        }
     }
 
-    /// Test command wrapping with environment variables
+    /// `shell_join` gives back exactly the argv, word for word, when a POSIX
+    /// shell or GLib's `g_shell_parse_argv` (Tilix) splits it; its own
+    /// inverse, used to redact logs, does too, and refuses anything else.
+    #[cfg(unix)]
     #[test]
     #[serial_test::parallel(env)]
-    fn test_build_env_wrapped_command_with_env() {
-        let original_path = std::env::var("PATH").unwrap_or_default();
-        let escaped_path = original_path.replace(' ', "\\ ");
-
-        let cmd = "echo $MY_VAR";
-        let env_vars = [("MY_VAR", "test_value"), ("ANOTHER", "value2")];
-        let wrapped = build_env_wrapped_command(cmd, Some(&env_vars));
-
-        assert!(
-            wrapped.contains(&escaped_path),
-            "Wrapped command should contain PATH"
+    fn shell_join_splits_back_into_the_same_argv() {
+        let argv: Vec<String> = AWKWARD_WORDS.iter().map(|word| word.to_string()).collect();
+        let joined = shell_join(&argv);
+        assert_eq!(
+            crate::prompt_injection_fixture::glib_shell_parse_argv(&joined).expect("glib split"),
+            argv
         );
-        assert!(
-            wrapped.contains("MY_VAR=test_value"),
-            "Wrapped command should contain MY_VAR"
-        );
-        assert!(
-            wrapped.contains("ANOTHER=value2"),
-            "Wrapped command should contain ANOTHER"
-        );
-        assert!(
-            wrapped.contains("bash -c"),
-            "Wrapped command should use bash -c"
-        );
-        assert!(
-            wrapped.contains(cmd),
-            "Wrapped command should contain original command"
-        );
-
-        let expected_format = format!(
-            "env PATH={} MY_VAR=test_value ANOTHER=value2 bash -c '{}'",
-            escaped_path, cmd
-        );
-        assert_eq!(wrapped, expected_format);
+        assert_eq!(split_shell_joined(&joined), Some(argv.clone()));
+        let script = format!("printf '%s\\0' {joined}");
+        let output = Command::new("sh").arg("-c").arg(&script).reliable_output().expect("run sh");
+        let expected: Vec<u8> =
+            argv.iter().flat_map(|word| word.bytes().chain(std::iter::once(0))).collect();
+        assert_eq!(output.stdout, expected);
+        for not_joined in [
+            "env PATH=/x bash",
+            "'open",
+            "'a''b'",
+            "'a'  'b'",
+            "'a' ",
+            "",
+        ] {
+            assert_eq!(split_shell_joined(not_joined), None, "{not_joined:?}");
+        }
     }
 
-    /// Test command wrapping with empty environment variables slice
+    /// The argv puts `env`, then this process's PATH, then each variable
+    /// unchanged, then `bash -c` and the command, each as one word.
     #[test]
     #[serial_test::parallel(env)]
-    fn test_build_env_wrapped_command_empty_env() {
+    fn test_build_env_wrapped_argv_keeps_every_word_whole() {
         let original_path = std::env::var("PATH").unwrap_or_default();
-        let escaped_path = original_path.replace(' ', "\\ ");
-
-        let cmd = "ls -la";
-        let wrapped = build_env_wrapped_command(cmd, Some(&[]));
-
-        // Should behave the same as None
-        let expected = format!("env PATH={} bash -c '{}'", escaped_path, cmd);
-        assert_eq!(wrapped, expected);
+        let cmd = "agent 'it'\\''s $(touch /tmp/never)'; echo `id`";
+        let env_vars = [("MY_VAR", "two words 'q' \"d\" $HOME"), ("ANOTHER", "")];
+        let argv = build_env_wrapped_argv(cmd, Some(&env_vars)).expect("wrap");
+        assert_eq!(
+            argv,
+            [
+                "env".to_string(),
+                format!("PATH={original_path}"),
+                "MY_VAR=two words 'q' \"d\" $HOME".to_string(),
+                "ANOTHER=".to_string(),
+                "bash".to_string(),
+                "-c".to_string(),
+                cmd.to_string(),
+            ]
+        );
+        assert_eq!(
+            build_env_wrapped_argv(cmd, Some(&[])).expect("wrap"),
+            build_env_wrapped_argv(cmd, None).expect("wrap")
+        );
     }
 
-    /// Test command wrapping with special characters
+    /// Run through `env(1)` and `bash -c`, the argv hands each variable to
+    /// the command unchanged, whatever bytes it holds, and runs nothing in
+    /// it.
+    #[cfg(unix)]
     #[test]
     #[serial_test::parallel(env)]
-    fn test_build_env_wrapped_command_special_chars() {
-        let cmd = "echo 'hello world' && ls -la";
-        let wrapped = build_env_wrapped_command(cmd, None);
+    fn test_build_env_wrapped_argv_delivers_values_unchanged() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("ran");
+        let value = format!(
+            "two words 'single' \"double\" $(touch {m}) `touch {m}`; \\ end\nline",
+            m = marker.display()
+        );
+        let argv = build_env_wrapped_argv(
+            "printf '%s' \"$AH_MUX_VALUE\"",
+            Some(&[("AH_MUX_VALUE", value.as_str())]),
+        )
+        .expect("wrap");
+        let output = Command::new(&argv[0]).args(&argv[1..]).reliable_output().expect("run env");
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), value);
+        assert!(!marker.exists(), "a value ran a command");
+    }
 
+    /// `env(1)` cannot set a variable whose name is empty or holds `=` or
+    /// NUL; such a name is refused rather than set wrongly.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_env_argv_refuses_names_env_cannot_set() {
+        for name in ["", "A=B", "A\0B"] {
+            let result = env_argv(Some(&[(name, "v")]), &["true"]);
+            assert!(
+                matches!(result, Err(ah_mux_core::MuxError::ConfigurationError(_))),
+                "{name:?}: {result:?}"
+            );
+        }
+        let argv = env_argv(Some(&[("PATH", "/caller/bin")]), &["true"]).expect("PATH may be set");
+        assert_eq!(
+            argv[2], "PATH=/caller/bin",
+            "the caller's PATH comes last and wins"
+        );
+    }
+
+    /// The `--command` form quotes every word once: it is the argv of
+    /// `build_env_wrapped_argv`, joined with `shell_join`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_build_env_wrapped_command_quotes_each_word_once() {
+        let original_path = std::env::var("PATH").unwrap_or_default();
+        let wrapped =
+            build_env_wrapped_command("echo 'hi'", Some(&[("MY_VAR", "a b")])).expect("wrap");
+        assert_eq!(
+            wrapped,
+            format!(
+                "'env' {} 'MY_VAR=a b' 'bash' '-c' 'echo '\\''hi'\\'''",
+                shell_quote(&format!("PATH={original_path}"))
+            )
+        );
+    }
+
+    /// A logged command line keeps its structure and the variables' names,
+    /// but not the PATH or any value, in all three forms: the quoted
+    /// `--command` string, an argv, and the older unquoted string.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_sanitize_for_logging_elides_env_values() {
+        let joined = shell_join(&[
+            "env",
+            "PATH=/secret/bin",
+            "TOKEN=hunter2 x",
+            "bash",
+            "-c",
+            "agent 'p'",
+        ]);
+        let sanitized = sanitize_args_for_logging(&["--command", &joined]);
+        assert_eq!(sanitized[0], "--command");
+        assert_eq!(
+            sanitized[1],
+            "'env' 'PATH=$PATH' 'TOKEN=<elided>' 'bash' '-c' 'agent '\\''p'\\'''"
+        );
+
+        let mut command = Command::new("wezterm");
+        command.args([
+            "cli",
+            "split-pane",
+            "--",
+            "env",
+            "PATH=/secret/bin",
+            "TOKEN=hunter2",
+            "bash",
+            "-c",
+            "agent",
+        ]);
+        let logged = sanitize_command_for_logging(&command);
         assert!(
-            wrapped.contains(cmd),
-            "Should preserve command with special characters"
+            !logged.contains("hunter2") && !logged.contains("/secret/bin"),
+            "{logged}"
         );
         assert!(
-            wrapped.starts_with("env PATH="),
-            "Should start with env PATH="
+            logged.contains("TOKEN=<elided>") && logged.contains("PATH=$PATH"),
+            "{logged}"
         );
-        assert!(wrapped.contains("bash -c"), "Should use bash -c wrapper");
+        assert!(logged.contains("\"agent\""), "{logged}");
+
+        // The older form keeps its own rewrite (unchanged): everything up to
+        // ` bash ` is replaced, the values with it.
+        let legacy = sanitize_args_for_logging(&["env PATH=/secret/bin TOKEN=x bash -c 'agent'"]);
+        assert_eq!(legacy.len(), 1);
+        assert!(legacy[0].starts_with("env PATH=$PATH "), "{legacy:?}");
+        assert!(legacy[0].ends_with(" bash -c 'agent'"), "{legacy:?}");
+        assert!(
+            !legacy[0].contains("/secret/bin") && !legacy[0].contains("TOKEN"),
+            "{legacy:?}"
+        );
     }
 
     /// Test sanitization of command arguments for logging

@@ -1205,9 +1205,15 @@ impl Multiplexer for ZellijMultiplexer {
             }
         }
 
-        // Treat `cmd` as a full shell command line for parity with other
-        // multiplexers. Invoke it via `sh -lc` so complex commands work.
-        let full_cmd = format!("sh -lc {}", cmd);
+        // `cmd` is a full shell command line (the `Multiplexer` contract), run
+        // via `sh -lc` so complex commands work. The line below is typed into
+        // the pane's interactive shell, which parses it once more before
+        // `sh -lc` sees it, so `cmd` goes in as one word quoted with the
+        // crate's one quoting function (`utils::shell_quote`): the pane's
+        // shell hands it to `sh -lc` byte for byte. Spliced in unquoted, the
+        // pane's shell would split it, `sh -lc` would run only its first word,
+        // and the caller's quoting of the data in it would be undone.
+        let full_cmd = format!("sh -lc {}", crate::utils::shell_quote(cmd));
         write_chars_cmd.arg(full_cmd);
 
         let output = zellij_output(write_chars_cmd, "action write-chars").map_err(|error| {
@@ -4410,3 +4416,7 @@ esac
         );
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "prompt_injection_tests/zellij.rs"]
+mod prompt_injection_tests;

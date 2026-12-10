@@ -6,6 +6,7 @@
 //! Implements the Multiplexer trait for tmux using its command-line interface.
 //! Based on the tmux integration guide in specs/Terminal-Multiplexers/tmux.md
 
+use crate::utils::shell_quote;
 #[cfg(not(windows))]
 use crate::utils::{TimedCommandError, command_output_with_timeout};
 use ah_mux_core::TestMultiplexer;
@@ -448,8 +449,43 @@ fn push_tmux_inline_env_args(args: &mut Vec<String>, env_vars: &[(&str, &str)]) 
     }
 }
 
-fn shell_single_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
+/// `value` written so that tmux's format expansion gives it back unchanged.
+///
+/// tmux expands formats in some option values it is given, among them the
+/// start directory (`-c` of `new-session`, `new-window`, `split-window`,
+/// `respawn-pane`) and the session name (`new-session -s`): `#{…}` is
+/// replaced and `#(…)` runs a shell command inside the tmux server. A
+/// directory or a name is data, so every `#` is doubled: `##` expands to a
+/// literal `#` and nothing else in the value is special. (tmux(1),
+/// "FORMATS": "`##` is replaced by a single `#`";
+/// <https://man.openbsd.org/tmux.1#FORMATS>.) A `-t` target is not expanded,
+/// so a session created as `-s a##b` is found again as `-t a#b`.
+fn tmux_format_literal(value: &str) -> String {
+    value.replace('#', "##")
+}
+
+/// Check that every name in `env_vars` is a POSIX shell variable name
+/// (`[A-Za-z_][A-Za-z0-9_]*`) before it is written into a launcher script.
+///
+/// The script sets each variable with `export NAME=<quoted value>`: the value
+/// is quoted with [`shell_quote`], but a name cannot be quoted there, so any
+/// other name would be parsed as shell code (`A;touch /tmp/x;B`), and a
+/// name a shell rejects would stop the script before the command runs.
+/// (POSIX.1-2017 XBD 3.235 "Name":
+/// <https://pubs.opengroup.org/onlinepubs/9699919799/basedefs/V1_chap03.html#tag_03_235>.)
+fn validate_launcher_env_names(env_vars: &[(&str, &str)]) -> Result<(), MuxError> {
+    for (name, _) in env_vars {
+        let mut chars = name.chars();
+        let valid = chars.next().is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+            && chars.all(|c| c == '_' || c.is_ascii_alphanumeric());
+        if !valid {
+            return Err(MuxError::ConfigurationError(format!(
+                "environment variable name {name:?} is not a shell variable name; \
+                 it cannot be passed through the tmux launcher script"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The tmux user-option name (`@<key>`) a pane marker is stored under.
@@ -568,6 +604,10 @@ fn tmux_command_status_success(socket: &str, args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
+/// The `-c` start-directory argument for `path`: in tmux's form for this
+/// platform, and with every `#` doubled, as tmux format-expands it (see
+/// [`tmux_format_literal`]; a `#(…)` in a directory name would otherwise run
+/// in the tmux server).
 fn tmux_working_dir_arg(path: &std::path::Path) -> String {
     #[cfg(windows)]
     {
@@ -575,14 +615,14 @@ fn tmux_working_dir_arg(path: &std::path::Path) -> String {
         let bytes = raw.as_bytes();
         if bytes.len() >= 3 && bytes[1] == b':' && bytes[2] == b'/' {
             let drive = raw[..1].to_ascii_lowercase();
-            return format!("/{drive}/{}", &raw[3..]);
+            return tmux_format_literal(&format!("/{drive}/{}", &raw[3..]));
         }
-        raw
+        tmux_format_literal(&raw)
     }
 
     #[cfg(not(windows))]
     {
-        path.to_string_lossy().to_string()
+        tmux_format_literal(&path.to_string_lossy())
     }
 }
 
@@ -595,11 +635,13 @@ fn build_new_session_args(
     cwd: Option<&std::path::Path>,
     env: Option<&[(&str, &str)]>,
 ) -> Vec<String> {
+    // `-s` is format-expanded by tmux; `-t` targets are not, so the session
+    // is still found by its plain name.
     let mut args = vec![
         "new-session".to_string(),
         "-d".to_string(),
         "-s".to_string(),
-        session_name.to_string(),
+        tmux_format_literal(session_name),
     ];
 
     // Detached sessions have no client to size them, so state the geometry
@@ -663,6 +705,13 @@ fn write_env_launcher_script(
 ) -> Option<std::path::PathBuf> {
     use std::io::Write;
 
+    // The callers refuse such a name with an error first; this keeps any
+    // caller from writing one into the script.
+    if let Err(error) = validate_launcher_env_names(env_vars) {
+        warn!(error = %error, "Not writing the env launcher script");
+        return None;
+    }
+
     let dir = std::env::temp_dir();
     let pid = std::process::id();
     let ts = std::time::SystemTime::now()
@@ -679,10 +728,9 @@ fn write_env_launcher_script(
     writeln!(file, "trap 'rm -f \"{}\"' EXIT", path.display()).ok()?;
 
     for (key, value) in env_vars {
-        // Shell-escape the value with single quotes. Any embedded
-        // single quotes are handled by ending the quote, inserting an
-        // escaped single quote, and re-opening the quote.
-        writeln!(file, "export {key}={}", shell_single_quote(value)).ok()?;
+        // The value is quoted with the crate's one quoting function; the
+        // name was checked to be a shell variable name above.
+        writeln!(file, "export {key}={}", shell_quote(value)).ok()?;
     }
 
     // Determine the user's shell. Prefer $SHELL from the env vars we're
@@ -706,17 +754,17 @@ fn write_env_launcher_script(
         // The command re-applies them after the profile has run.
         let exports: String = env_vars
             .iter()
-            .map(|(key, value)| format!("export {key}={}; ", shell_single_quote(value)))
+            .map(|(key, value)| format!("export {key}={}; ", shell_quote(value)))
             .collect();
         writeln!(
             file,
             "exec {} -lc {}",
-            shell_single_quote(&shell),
-            shell_single_quote(&format!("{exports}{cmd}"))
+            shell_quote(&shell),
+            shell_quote(&format!("{exports}{cmd}"))
         )
         .ok()?;
     } else {
-        writeln!(file, "exec {}", shell_single_quote(&shell)).ok()?;
+        writeln!(file, "exec {}", shell_quote(&shell)).ok()?;
     }
 
     drop(file);
@@ -1152,13 +1200,15 @@ impl TmuxMultiplexer {
                     let (size_columns, size_rows) = detached_session_size();
                     let size_columns = size_columns.to_string();
                     let size_rows = size_rows.to_string();
+                    // `-s` is format-expanded; the `-t` lookups are not.
+                    let session_arg = tmux_format_literal(&self.session_name);
 
                     #[cfg(windows)]
                     let create_args: Vec<&str> = vec![
                         "new-session",
                         "-d",
                         "-s",
-                        &self.session_name,
+                        &session_arg,
                         "-x",
                         &size_columns,
                         "-y",
@@ -1173,7 +1223,7 @@ impl TmuxMultiplexer {
                         "new-session",
                         "-d",
                         "-s",
-                        &self.session_name,
+                        &session_arg,
                         "-x",
                         &size_columns,
                         "-y",
@@ -1304,6 +1354,7 @@ impl Multiplexer for TmuxMultiplexer {
         args.extend_from_slice(&["-t".to_string(), format!("{}:", self.session_name)]);
 
         if let Some(env_vars) = large_env {
+            validate_launcher_env_names(env_vars)?;
             if let Some(script_path) = write_env_launcher_script(env_vars, opts.init_command) {
                 args.push(format!("sh {}", script_path.display()));
             } else {
@@ -1410,6 +1461,7 @@ impl Multiplexer for TmuxMultiplexer {
 
         // Add initial command if specified
         if let Some(env_vars) = large_env {
+            validate_launcher_env_names(env_vars)?;
             if let Some(script_path) = write_env_launcher_script(env_vars, initial_cmd) {
                 args.push(format!("sh {}", script_path.display()));
             } else {
@@ -1540,6 +1592,7 @@ impl Multiplexer for TmuxMultiplexer {
         args.push(pane.to_string());
         match large_env {
             Some(env_vars) => {
+                validate_launcher_env_names(env_vars)?;
                 let script = write_env_launcher_script(env_vars, Some(cmd)).ok_or_else(|| {
                     MuxError::CommandFailed(format!(
                         "could not write the launcher script carrying {} bytes of environment \
@@ -1732,6 +1785,11 @@ impl Multiplexer for TmuxMultiplexer {
             info!("Session does not exist – creating new detached session");
 
             // Build the `new-session` command.
+            // A large environment goes through a launcher script, which
+            // cannot hold a name that is not a shell variable name.
+            if let Some(env_vars) = opts.env.filter(|env_vars| !tmux_env_fits_inline(env_vars)) {
+                validate_launcher_env_names(env_vars)?;
+            }
             let args = build_new_session_args(session_name, opts.cwd, opts.env);
             let args_str: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
             let create_result = self.run_tmux_command(&args_str);
@@ -1887,6 +1945,8 @@ impl TestMultiplexer for TmuxMultiplexer {
         let size_columns = size_columns.to_string();
         let size_rows = size_rows.to_string();
 
+        // `-s` is format-expanded by tmux; `-t` targets are not.
+        let session_arg = tmux_format_literal(name);
         #[cfg(not(windows))]
         let create_output = tmux_command_output_with_timeout_on_socket(
             &socket_name,
@@ -1894,7 +1954,7 @@ impl TestMultiplexer for TmuxMultiplexer {
                 "new-session",
                 "-d",
                 "-s",
-                name,
+                &session_arg,
                 "-x",
                 &size_columns,
                 "-y",
@@ -1911,7 +1971,7 @@ impl TestMultiplexer for TmuxMultiplexer {
                 "new-session",
                 "-d",
                 "-s",
-                name,
+                &session_arg,
                 "-x",
                 &size_columns,
                 "-y",
@@ -2883,7 +2943,7 @@ case "$1" in
     ;;
 esac
 "#,
-                shell_single_quote(fake_tmux_log.to_string_lossy().as_ref())
+                shell_quote(fake_tmux_log.to_string_lossy().as_ref())
             ),
         )
         .expect("write fake tmux");
@@ -5456,3 +5516,7 @@ mod pane_marker_tests {
         assert_eq!(socket_name_from_tmux_env("/,1,0"), None);
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "prompt_injection_tests/tmux.rs"]
+mod prompt_injection_tests;

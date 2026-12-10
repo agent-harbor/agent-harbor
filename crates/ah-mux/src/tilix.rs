@@ -170,7 +170,9 @@ impl Multiplexer for TilixMultiplexer {
         // Add command if specified in init_command
         if let Some(init_cmd) = opts.init_command {
             debug!("Setting initial command: {}", init_cmd);
-            let custom_command = build_env_wrapped_command(init_cmd, None);
+            // Every word quoted once, so Tilix splits it back into the argv
+            // `env PATH=… bash -c <init_cmd>` (see `build_env_wrapped_command`).
+            let custom_command = build_env_wrapped_command(init_cmd, None)?;
             args.extend_from_slice(&["--command".to_string(), custom_command]);
         }
 
@@ -238,8 +240,12 @@ impl Multiplexer for TilixMultiplexer {
         if let Some(cmd) = initial_cmd {
             debug!("Setting initial command for split: {}", cmd);
 
-            // Pass environment variables directly to build_env_wrapped_command from utils
-            let custom_command = build_env_wrapped_command(cmd, opts.env);
+            // Tilix takes the pane's command as one string and splits it with
+            // GLib's `g_shell_parse_argv` (no shell, no expansion), so every
+            // word of `env PATH=… NAME=VALUE… bash -c <cmd>` is quoted once
+            // and Tilix gets back exactly that argv: the command and each
+            // value stay one word, whatever they hold.
+            let custom_command = build_env_wrapped_command(cmd, opts.env)?;
             args.extend_from_slice(&["--command".to_string(), custom_command]);
         }
 
@@ -624,48 +630,48 @@ mod tests {
         );
     }
 
-    /// Test command path wrapping functionality
+    /// The `--command` string carries this process's PATH and the command,
+    /// each one word of the argv Tilix splits it into (with GLib's
+    /// `g_shell_parse_argv`, modelled by `glib_shell_parse_argv`).
     #[test]
     #[serial_test::parallel(env)]
     fn test_wrap_command_with_path() {
         let original_path = std::env::var("PATH").unwrap_or_default();
 
         let cmd = "echo hello";
-        let wrapped = build_env_wrapped_command(cmd, None);
+        let wrapped = build_env_wrapped_command(cmd, None).expect("wrap");
 
-        assert!(
-            wrapped.contains(&original_path),
-            "Wrapped command should contain PATH"
+        assert_eq!(
+            wrapped,
+            format!(
+                "'env' {} 'bash' '-c' 'echo hello'",
+                crate::utils::shell_quote(&format!("PATH={original_path}"))
+            )
         );
-        assert!(
-            wrapped.contains("bash -c"),
-            "Wrapped command should use bash -c"
+        assert_eq!(
+            crate::prompt_injection_fixture::glib_shell_parse_argv(&wrapped).expect("split"),
+            [
+                "env".to_string(),
+                format!("PATH={original_path}"),
+                "bash".to_string(),
+                "-c".to_string(),
+                cmd.to_string(),
+            ]
         );
-        assert!(
-            wrapped.contains(cmd),
-            "Wrapped command should contain original command"
-        );
-
-        let expected_format = format!("env PATH={} bash -c '{}'", original_path, cmd);
-        assert_eq!(wrapped, expected_format);
     }
 
-    /// Test command wrapping with special characters
+    /// A command with quotes, `&&` and blanks stays one word, byte for byte,
+    /// when Tilix splits the `--command` string.
     #[test]
     #[serial_test::parallel(env)]
     fn test_wrap_command_with_special_chars() {
         let cmd = "echo 'hello world' && ls -la";
-        let wrapped = build_env_wrapped_command(cmd, None);
+        let wrapped = build_env_wrapped_command(cmd, None).expect("wrap");
+        let argv = crate::prompt_injection_fixture::glib_shell_parse_argv(&wrapped).expect("split");
 
-        assert!(
-            wrapped.contains(cmd),
-            "Should preserve command with special characters"
-        );
-        assert!(
-            wrapped.starts_with("env PATH="),
-            "Should start with env PATH="
-        );
-        assert!(wrapped.contains("bash -c"), "Should use bash -c wrapper");
+        assert_eq!(argv.first().map(String::as_str), Some("env"));
+        assert!(argv[1].starts_with("PATH="), "{argv:?}");
+        assert_eq!(argv[2..], ["bash", "-c", cmd], "{wrapped}");
     }
 
     /// Test that run_command returns NotAvailable error (Tilix limitation)
@@ -1016,3 +1022,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "prompt_injection_tests/tilix.rs"]
+mod prompt_injection_tests;

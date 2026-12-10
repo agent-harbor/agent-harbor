@@ -36,7 +36,9 @@
 //!
 //! See: <https://sw.kovidgoyal.net/kitty/remote-control/>
 
-use crate::utils::{TimedCommandError, command_output_with_timeout};
+use crate::utils::{
+    TimedCommandError, build_env_wrapped_argv, command_output_with_timeout, shell_quote,
+};
 use ah_mux_core::TestMultiplexer;
 use ah_mux_core::*;
 use std::ffi::OsStr;
@@ -163,10 +165,36 @@ impl KittyMultiplexer {
         self.run_kitty_program_command(OsStr::new("kitty"), args, kitty_command_timeout())
     }
 
+    /// [`Self::run_kitty_command`] with `stdin` written to the command's
+    /// standard input (the text of `send-text --stdin`).
+    #[instrument(skip(self, stdin), fields(component = "ah_mux", operation = "run_kitty_command", socket_path = ?self.socket_path, args = ?args, stdin_bytes = stdin.len()))]
+    fn run_kitty_command_with_stdin(
+        &self,
+        args: &[&str],
+        stdin: &[u8],
+    ) -> Result<String, MuxError> {
+        self.run_kitty_program_command_with_stdin(
+            OsStr::new("kitty"),
+            args,
+            Some(stdin),
+            kitty_command_timeout(),
+        )
+    }
+
     fn run_kitty_program_command(
         &self,
         kitty_program: &OsStr,
         args: &[&str],
+        timeout: Duration,
+    ) -> Result<String, MuxError> {
+        self.run_kitty_program_command_with_stdin(kitty_program, args, None, timeout)
+    }
+
+    fn run_kitty_program_command_with_stdin(
+        &self,
+        kitty_program: &OsStr,
+        args: &[&str],
+        stdin: Option<&[u8]>,
         timeout: Duration,
     ) -> Result<String, MuxError> {
         debug!("Executing kitty @ command");
@@ -178,7 +206,7 @@ impl KittyMultiplexer {
         // Execute the kitty @ command
         let mut command = Command::new(kitty_program);
         command.args(&str_args);
-        let output = command_output_with_timeout(command, None, timeout).map_err(|error| {
+        let output = command_output_with_timeout(command, stdin, timeout).map_err(|error| {
             if error.io_kind() == Some(std::io::ErrorKind::NotFound) {
                 error!("kitty command not found");
                 MuxError::NotAvailable("kitty")
@@ -262,6 +290,26 @@ impl KittyMultiplexer {
         // Add the actual command arguments
         cmd_args.extend(args.iter().map(|s| s.to_string()));
         cmd_args
+    }
+
+    /// Type `text` into window `pane` exactly as given.
+    ///
+    /// The text goes to `kitty @ send-text --stdin` on standard input, which
+    /// kitty sends as is. A TEXT argument would be decoded first, by Python
+    /// and ANSI-C escape rules (`\'`, `\\`, `\x1b`, `\n`, …): that turns the
+    /// `'\''` of a caller's quoted command line into `'''`, so what the caller
+    /// quoted reaches the pane's shell unquoted. A TEXT argument that starts
+    /// with `-` would also be read as an option (`--from-file=<path>` sends
+    /// that file). See
+    /// <https://sw.kovidgoyal.net/kitty/remote-control/#kitten-send-text>
+    /// ("--stdin: … the text is sent as is, not interpreted for escapes").
+    fn send_text_as_is(&self, pane: &PaneId, text: &str) -> Result<(), MuxError> {
+        let match_arg = format!("id:{}", pane);
+        self.run_kitty_command_with_stdin(
+            &["send-text", "--match", &match_arg, "--stdin"],
+            text.as_bytes(),
+        )?;
+        Ok(())
     }
 
     /// Get the window ID from kitty's launch output
@@ -800,25 +848,27 @@ impl Multiplexer for KittyMultiplexer {
             args.extend_from_slice(&["--cwd".to_string(), cwd.to_string_lossy().to_string()]);
         }
 
-        // Add environment variables if specified
-        // See: https://sw.kovidgoyal.net/kitty/launch/
-        if let Some(env_vars) = opts.env {
-            for (key, value) in env_vars {
-                args.extend_from_slice(&["--env".to_string(), format!("{}={}", key, value)]);
-            }
-        }
-
         // Add initial command if specified (after -- separator as documented)
         // See: https://sw.kovidgoyal.net/kitty/launch/
-        // Note: We wrap the command in bash -c to handle complex command lines with arguments
+        // kitty starts the words after `--` as an argv, with no shell: the
+        // command line is one word given to `bash -c`, and the caller's PATH
+        // and the pane's variables are `NAME=VALUE` words given to `env(1)`
+        // (`build_env_wrapped_argv`), so every value arrives byte for byte.
+        // (`--env NAME=VALUE` would not: kitty strips blanks from it and
+        // expands `$NAME` in the value.)
         // We use --hold to keep the window open after the command completes, so the window
         // doesn't immediately close and can still receive focus/commands
         if let Some(cmd) = initial_cmd {
             args.push("--hold".to_string());
             args.push("--".to_string());
-            args.push("bash".to_string());
-            args.push("-c".to_string());
-            args.push(cmd.to_string());
+            args.extend(build_env_wrapped_argv(cmd, opts.env)?);
+        } else if let Some(env_vars) = opts.env {
+            // Without a command kitty starts the user's shell itself, so the
+            // pane's variables can only be given to kitty.
+            // See: https://sw.kovidgoyal.net/kitty/launch/
+            for (key, value) in env_vars {
+                args.extend_from_slice(&["--env".to_string(), format!("{}={}", key, value)]);
+            }
         }
 
         // Convert to slice of &str for the command
@@ -836,30 +886,27 @@ impl Multiplexer for KittyMultiplexer {
     fn run_command(&self, pane: &PaneId, cmd: &str, opts: &CommandOptions) -> Result<(), MuxError> {
         debug!(?pane, ?cmd, "run_command invoked");
 
-        // For other panes, send the command text normally
-        // Build the full command with working directory if specified
+        // The line typed into the pane's shell: the caller's command line as
+        // is, after a `cd` to the working directory quoted as one word.
         let full_cmd = if let Some(cwd) = opts.cwd {
-            format!("cd {} && {}", cwd.display(), cmd)
+            format!("cd -- {} && {}", shell_quote(&cwd.to_string_lossy()), cmd)
         } else {
             cmd.to_string()
         };
 
-        let match_arg = format!("id:{}", pane);
-        let text_arg = format!("{}\r", full_cmd); // \r is carriage return (Enter key)
+        let text = format!("{}\r", full_cmd); // \r is carriage return (Enter key)
 
         std::thread::sleep(std::time::Duration::from_millis(100));
 
-        self.run_kitty_command(&["send-text", "--match", &match_arg, &text_arg])?;
-        Ok(())
+        // Typed as is, not decoded for escapes (see `send_text_as_is`).
+        self.send_text_as_is(pane, &text)
     }
 
     fn send_text(&self, pane: &PaneId, text: &str) -> Result<(), MuxError> {
-        // Send literal text to the pane
+        // Send literal text to the pane, byte for byte (see `send_text_as_is`).
         // Note: kitty's send-text command sends the text as-is, without adding a newline
         // unless one is included in the text parameter itself
-        let match_arg = format!("id:{}", pane);
-        self.run_kitty_command(&["send-text", "--match", &match_arg, text])?;
-        Ok(())
+        self.send_text_as_is(pane, text)
     }
 
     fn focus_window(&self, window: &WindowId) -> Result<(), MuxError> {
@@ -3675,3 +3722,7 @@ mod tests {
         .expect("finalize kitty cleanup regression log");
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "prompt_injection_tests/kitty.rs"]
+mod prompt_injection_tests;

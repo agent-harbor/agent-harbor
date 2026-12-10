@@ -25,7 +25,7 @@
 use ah_process_output::ReliableOutput;
 use std::process::Command;
 
-use crate::utils::{build_env_wrapped_command, sanitize_command_for_logging};
+use crate::utils::{env_argv, sanitize_command_for_logging};
 use ah_mux_core::*;
 use serde_json::Value;
 use tracing::{debug, error, info, instrument, trace, warn};
@@ -141,6 +141,50 @@ fn wezterm_mux_server_command() -> Command {
         runtime_dir.as_deref().and_then(std::path::Path::to_str),
     );
     cmd
+}
+
+/// The `bash -c` script of a pane split with a command: run the command
+/// (`$1`) in this shell and, if it succeeds, replace the shell with an
+/// interactive login shell so the pane stays open.
+///
+/// The command is never spliced into this script. It is the positional
+/// parameter after it, and `eval "$1"` parses it on its own, exactly as
+/// `bash -c "$command"` would, so the caller's quoting reaches the shell
+/// unchanged and a comment or a trailing newline in it cannot swallow the
+/// `exec`.
+const WEZTERM_PANE_COMMAND_THEN_LOGIN_SHELL: &str = r#"eval "$1" && exec bash -l"#;
+
+/// The argv a split pane runs, given to `wezterm cli split-pane` after `--`.
+///
+/// WezTerm sends those words to its mux server as a vector
+/// (`CommandBuilder::from_argv`) and execs them with no shell, so the
+/// caller's `PATH`, the pane's variables and the command each travel as one
+/// argument (see [`env_argv`]); nothing here is parsed by a shell but the
+/// command itself, by the `bash -c` that is meant to run it. (`wezterm cli
+/// split-pane --help`: "Instead of executing your shell, run PROG";
+/// <https://wezterm.org/cli/cli/split-pane.html>.)
+///
+/// With a command the pane runs it under `bash -c` and then keeps the pane
+/// open with a login shell (see [`WEZTERM_PANE_COMMAND_THEN_LOGIN_SHELL`]);
+/// without one it runs a login shell.
+fn wezterm_pane_argv(
+    initial_cmd: Option<&str>,
+    env: Option<&[(&str, &str)]>,
+) -> Result<Vec<String>, MuxError> {
+    match initial_cmd {
+        // `bash` is the script's `$0`, as for a plain `bash -c`.
+        Some(command) => env_argv(
+            env,
+            &[
+                "bash",
+                "-c",
+                WEZTERM_PANE_COMMAND_THEN_LOGIN_SHELL,
+                "bash",
+                command,
+            ],
+        ),
+        None => env_argv(env, &["bash", "-l"]),
+    }
 }
 
 /// WezTerm's client may lose a single connection attempt while a busy mux
@@ -694,35 +738,10 @@ impl Multiplexer for WezTermMultiplexer {
             cmd.arg("--cwd").arg(cwd);
         }
 
-        // Build shell command with environment variables and initial command
-        let mut shell_cmd_parts = Vec::new();
-
-        // Add environment variables using export statements
-        // Note: WezTerm uses export statements in the shell command itself,
-        // unlike Tilix which passes env vars directly to the env command.
-        // Both approaches work, but this maintains WezTerm's existing behavior.
-        if let Some(env_vars) = opts.env {
-            for (key, value) in env_vars {
-                shell_cmd_parts.push(format!("export {}='{}'", key, value));
-            }
-        }
-
-        // Add initial command or default shell
-        // Always start a shell after the command to keep the pane alive
-        // This ensures the pane doesn't immediately close when the command finishes
-        if let Some(initial_cmd_val) = initial_cmd {
-            shell_cmd_parts.push(initial_cmd_val.to_string());
-            // After the command runs, start a shell to keep the pane open
-            shell_cmd_parts.push("exec bash -l".to_string());
-        } else {
-            shell_cmd_parts.push("bash -l".to_string());
-        }
-
-        let raw_shell_command = shell_cmd_parts.join(" && ");
-        // Use the common build_env_wrapped_command function from utils
-        // This ensures consistent PATH handling across all multiplexers
-        let shell_command = build_env_wrapped_command(&raw_shell_command, None);
-        cmd.arg("--").arg("bash").arg("-lc").arg(shell_command);
+        // The new pane runs an argv, never a shell string built here: WezTerm
+        // sends the words after `--` to its mux server as a vector and execs
+        // them with no shell (see `wezterm_pane_argv`).
+        cmd.arg("--").args(wezterm_pane_argv(initial_cmd, opts.env)?);
 
         debug!("Executing: {}", sanitize_command_for_logging(&cmd));
         let output = cmd.reliable_output().map_err(|e| {
@@ -3284,3 +3303,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "prompt_injection_tests/wezterm.rs"]
+mod prompt_injection_tests;
