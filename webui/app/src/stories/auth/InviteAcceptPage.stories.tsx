@@ -118,7 +118,7 @@ export const ExpiredDetails: Story = {
 export const AlreadyUsed: Story = {
   render: () => page('invite-used', { invitation: { ...STAND_IN_INVITATION, status: 'accepted' } }),
   play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
-    await within(canvasElement).findByText(/already been used/i);
+    await within(canvasElement).findByRole('link', { name: 'Sign in' });
   },
 };
 
