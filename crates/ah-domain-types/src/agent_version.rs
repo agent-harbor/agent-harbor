@@ -24,16 +24,33 @@
 /// `year.month.day`, so releases compare by date; the commit hash names the
 /// build of that date and is dropped. Its zero-padded month and day are not
 /// SemVer, which is why it needs its own reading.
+///
+/// A version can end a sentence: GitHub Copilot CLI 1.0.40 answers
+/// `--version` with `GitHub Copilot CLI 1.0.40.`. When no token is a version,
+/// the tokens are read again with one full stop removed from the end of each,
+/// so the sentence-final version is read. Only one stop is removed, and only
+/// on that second reading, so `1.0.40..` and `1.0.` stay unreadable and a
+/// token that is a version as written is always preferred
+/// (`specs/Agent-Session-Supervision.md` § SS-7: the capability is selected
+/// from the version a probe of the actual binary reports).
 pub fn parse_agent_version(raw: &str) -> Option<semver::Version> {
-    raw.split_whitespace().find_map(|token| {
-        let token = token.trim_start_matches('v');
-        if let Some(version) = parse_date_version(token) {
-            return Some(version);
-        }
-        let mut version = semver::Version::parse(token).ok()?;
-        version.build = semver::BuildMetadata::EMPTY;
-        Some(version)
+    raw.split_whitespace().find_map(parse_version_token).or_else(|| {
+        raw.split_whitespace()
+            .map(|token| token.strip_suffix('.').unwrap_or(token))
+            .find_map(parse_version_token)
     })
+}
+
+/// One whitespace-separated token as a version: a date-stamped release or a
+/// SemVer version, after a leading `v` is dropped; build metadata is ignored.
+fn parse_version_token(token: &str) -> Option<semver::Version> {
+    let token = token.trim_start_matches('v');
+    if let Some(version) = parse_date_version(token) {
+        return Some(version);
+    }
+    let mut version = semver::Version::parse(token).ok()?;
+    version.build = semver::BuildMetadata::EMPTY;
+    Some(version)
 }
 
 /// `YYYY.MM.DD` or `YYYY.MM.DD-<hex commit>` as `YYYY.M.D`.
@@ -128,6 +145,27 @@ mod tests {
         assert_eq!(parse_agent_version("2026.13.01-abc"), None);
         assert_eq!(parse_agent_version("2026.09.28-not-hex"), None);
         assert_eq!(parse_agent_version(""), None);
+    }
+
+    /// A version that ends a sentence is read without its full stop: GitHub
+    /// Copilot CLI 1.0.40 answers `--version` with `GitHub Copilot CLI
+    /// 1.0.40.`. Only one stop is removed, so `1.0.40..` and `1.0.` stay
+    /// unreadable.
+    #[test]
+    fn test_a_version_that_ends_a_sentence_is_read_by_parse_agent_version() {
+        assert_eq!(
+            parse_agent_version(
+                "GitHub Copilot CLI 1.0.40.\nRun 'copilot update' to check for updates."
+            ),
+            Some(semver::Version::new(1, 0, 40))
+        );
+        assert_eq!(
+            parse_agent_version("codex-cli 0.154.0"),
+            Some(semver::Version::new(0, 154, 0))
+        );
+        assert_eq!(parse_agent_version("GitHub Copilot CLI 1.0.40.."), None);
+        assert_eq!(parse_agent_version("GitHub Copilot CLI 1.0."), None);
+        assert_eq!(parse_agent_version("1.0"), None);
     }
 
     #[test]

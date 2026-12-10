@@ -822,30 +822,16 @@ fn select_among<'a>(
             digest: executable_digest.clone(),
         });
     }
-    let version = probe_version(version_output).ok_or_else(|| Refusal::VersionUnreadable {
-        output: version_output.clone(),
-    })?;
+    let version =
+        parse_agent_version(version_output).ok_or_else(|| Refusal::VersionUnreadable {
+            output: version_output.clone(),
+        })?;
     let capability = entry_in_range(&probed, &version)?;
     Ok(Selection {
         capability,
         version,
         executable_digest: executable_digest.clone(),
         revision_id: capability.revision_id(),
-    })
-}
-
-/// The version a probe's output reports: `parse_agent_version` of the
-/// output, or, when it reads none, of the output with one full stop that
-/// ends a token removed. A version can end a sentence: GitHub Copilot CLI
-/// 1.0.40 answers `--version` with `GitHub Copilot CLI 1.0.40.`. Only one
-/// stop is removed, so `1.0.40..` and `1.0.` stay unreadable.
-fn probe_version(output: &str) -> Option<semver::Version> {
-    parse_agent_version(output).or_else(|| {
-        let stripped: Vec<&str> = output
-            .split_whitespace()
-            .map(|token| token.strip_suffix('.').unwrap_or(token))
-            .collect();
-        parse_agent_version(&stripped.join(" "))
     })
 }
 
@@ -2354,23 +2340,6 @@ mod probe_version_tests {
             version_output: output.to_string(),
             executable_digest: format!("sha256:{}", "a".repeat(64)),
         }
-    }
-
-    /// A version that ends a sentence is read without its full stop, and
-    /// only one stop is removed.
-    #[test]
-    fn a_sentence_final_version_is_read() {
-        assert_eq!(
-            probe_version("GitHub Copilot CLI 1.0.40.\nRun 'copilot update' to check for updates."),
-            Some(semver::Version::new(1, 0, 40))
-        );
-        assert_eq!(
-            probe_version("codex-cli 0.154.0"),
-            Some(semver::Version::new(0, 154, 0))
-        );
-        assert_eq!(probe_version("GitHub Copilot CLI 1.0.40.."), None);
-        assert_eq!(probe_version("GitHub Copilot CLI 1.0."), None);
-        assert_eq!(probe_version("1.0"), None);
     }
 
     /// Copilot CLI 1.0.40's real `--version` banner selects its entry; a
