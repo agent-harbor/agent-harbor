@@ -12,6 +12,11 @@
 //! done. For ambient input this module is the only way from an utterance to a
 //! value that a task-creation path may accept:
 //!
+//! 0. When the listener starts, its gate's [`OnDeviceConfirmSurface`] is
+//!    taken once ([`AmbientCommitGate::take_confirm_surface`]) and given to
+//!    the input handler of the device's confirm surface, and to nothing else.
+//!    It is the only maker of the [`ConfirmInputProof`] that an on-device
+//!    confirm needs.
 //! 1. [`AmbientCommitGate::propose`] turns the command text into a
 //!    [`PendingAmbientCommit`] and its [`OnDeviceConfirmControl`]: the exact
 //!    read-back text, a fresh random [`ReadBackNonce`] and an expiry
@@ -33,10 +38,12 @@
 //! - **By default ([`AmbientConfirmPolicy::Device`]), only a confirm on the
 //!   device that heard the wake:** [`AmbientConfirmation::OnDevice`], a
 //!   person's own key, click or tap on the read-back's confirm surface, which
-//!   only [`OnDeviceConfirmControl::user_confirmed`] makes, before expiry.
-//!   Input that the platform marks as injected or synthesized, or that a
-//!   process of the session or of the fleet produced, never confirms
-//!   ([`InputOrigin`]). No spoken answer commits.
+//!   only [`OnDeviceConfirmControl::user_confirmed`] makes, from a proof that
+//!   only the gate's own confirm surface mints, before expiry. The proof says
+//!   where the input came from ([`InputOrigin`]): only input that no
+//!   sandboxed process could have delivered confirms (see the [threat
+//!   model](#threat-model)), and input that the platform reports as injected
+//!   never does. No spoken answer commits.
 //! - **With the user's opt-in ([`AmbientConfirmPolicy::DeviceOrVoice`]), also
 //!   a spoken OK** ([`AmbientConfirmation::SpokenOk`]): confirm words only,
 //!   heard on that device after its read-back finished playing, carrying the
@@ -68,9 +75,12 @@
 //!
 //! - its policy comes from the user's own setting, which narrower scopes may
 //!   only narrow ([`AmbientConfirmPolicy`]);
-//! - [`OnDeviceConfirmControl::user_confirmed`] is called only in the handler
-//!   of an action on the device's own confirm surface, with the origin that
-//!   the platform reports for that input event ([`InputOrigin`]);
+//! - the gate's [`OnDeviceConfirmSurface`] is held only by the input handlers
+//!   of the device's own confirm surface. They attest an input event on the
+//!   read-back's Confirm control with what the platform reports about it
+//!   ([`OnDeviceConfirmSurface::attest_confirm_view_input`]), and a Confirm
+//!   activation relayed over D-Bus with its inspected sender
+//!   ([`OnDeviceConfirmSurface::attest_peer_activation`]);
 //! - an [`AmbientConfirmation::SpokenOk`] reports speech that the device's
 //!   microphone heard, tagged with the nonce of the read-back that was pending
 //!   when it was heard, when its speech started, and the speaker verification
@@ -88,11 +98,14 @@
 //!
 //! ```
 //! use std::time::{Duration, Instant};
-//! use ah_voice::ambient_commit::{AmbientCommitGate, AmbientDeviceId, InputOrigin};
+//! use ah_voice::ambient_commit::{AmbientCommitGate, AmbientDeviceId, PlatformInputReport};
 //!
 //! let desk = AmbientDeviceId::new("desk").expect("a device name");
 //! // The default policy: only a confirm on the desk commits.
 //! let mut gate = AmbientCommitGate::new(desk);
+//! // The desk's confirm surface, taken once, for its input handler alone.
+//! let surface = gate.take_confirm_surface().expect("the gate's confirm surface");
+//! assert!(gate.take_confirm_surface().is_none());
 //! let t0 = Instant::now();
 //!
 //! // The operator is typing at the desk, and still no spoken OK can confirm.
@@ -103,10 +116,11 @@
 //! assert!(!pending.accepts_spoken_ok());
 //!
 //! // The confirm surface shows the read-back text. Only the handler of its
-//! // Confirm control turns a click into a confirmation, with the origin the
-//! // platform reports for that click.
+//! // Confirm control turns a click into a confirmation: the surface attests
+//! // the click with what the platform reports about it.
 //! assert_eq!(control.read_back_text(), "fix the login test");
-//! let click = control.user_confirmed(InputOrigin::Person);
+//! let proof = surface.attest_confirm_view_input(PlatformInputReport::Hardware);
+//! let click = control.user_confirmed(proof);
 //! let confirmed = gate
 //!     .confirm(&mut pending, &click, t0 + Duration::from_secs(4))
 //!     .expect("a confirmed commit");
@@ -115,9 +129,114 @@
 //! // Single use: the same click again is refused.
 //! assert!(gate.confirm(&mut pending, &click, t0 + Duration::from_secs(5)).is_err());
 //! ```
+//!
+//! # Threat model
+//!
+//! What the gate defends against (the threat model of #138):
+//!
+//! - **Untrusted:** any audio source (web pages, media, other people, remote
+//!   callers); sandboxed processes (Flatpak and snap apps, agent-harbor's own
+//!   sandboxes, and any other process that another namespace, an AppArmor
+//!   profile, a seccomp filter or `no_new_privs` confines: [`PeerSandbox`]);
+//!   remote input.
+//! - **Trusted:** unsandboxed processes of the same user on the same desktop.
+//!   They can already do anything the user can, `ah task create` included, so
+//!   the gate does not defend against them. Among them is a process that
+//!   controls the launcher's own process, by debugging it or by loading code
+//!   into it: the type guarantees of this module hold for the launcher's code
+//!   paths, not against such a process.
+//!
+//! So an on-device confirm is a person's ([`InputOrigin::Person`]) only when
+//! the gate's own [`OnDeviceConfirmSurface`] attests it from one of these
+//! sources ([`PersonInputSource`]):
+//!
+//! - input that the platform reports as hardware input, in a window or menu
+//!   that the launcher's own process draws
+//!   ([`PlatformInputReport::Hardware`]);
+//! - input in the launcher's own confirm view as a native Wayland client
+//!   ([`PlatformInputReport::WaylandUnreported`]): Wayland reports no origin
+//!   for input, but a client reaches another client's window only through
+//!   input protocols that the compositor grants (below);
+//! - a Confirm activation that the desktop relays over D-Bus (a notification
+//!   server's action, a tray host's menu item) on a Wayland session, from a
+//!   sender that `/proc` shows as unsandboxed ([`PeerProcess`],
+//!   [`DisplayServer::Wayland`]).
+//!
+//! Input that the platform reports as injected never confirms, whichever
+//! process injected it ([`PlatformInputReport::Injected`]): XTEST and
+//! `XSendEvent` events, a `CGEvent` that a process posted, Windows input
+//! flagged `LLKHF_INJECTED` or `LLMHF_INJECTED`. Nor does an action with no
+//! input event behind it, such as an accessibility press or a `BM_CLICK`
+//! message: the confirm view attests input events only. On each platform:
+//!
+//! - **Linux, Wayland.** The launcher's confirm view attests its input as
+//!   [`PlatformInputReport::WaylandUnreported`], and a relayed activation
+//!   confirms when its sender is unsandboxed. A sandboxed app can still
+//!   deliver input as the person where a compositor grants its virtual
+//!   keyboard and virtual pointer protocols to every client, as some
+//!   wlroots-based compositors do (Flatpak can tag its apps' connections with
+//!   the security-context protocol, so that a compositor withholds those
+//!   protocols from them); where the user granted it remote control through
+//!   the remote desktop portal; and where its sandbox exposes `/dev/uinput`
+//!   (Flatpak's `--device=all`) and a udev rule gives the user that device.
+//!   A view that runs through Xwayland is an X11 client.
+//! - **Linux, X11.** Any client of the X server, a sandboxed app with access
+//!   to it among them, can deliver input to any window, the notification
+//!   server's and the panel's included. XInput 2 reports each event's source
+//!   device, which is the server's XTEST device for XTEST input, and the
+//!   server sets the `send_event` flag of an event that a `SendEvent` request
+//!   delivered. The confirm view attests an event from another source device
+//!   with the flag unset as [`PlatformInputReport::Hardware`], any other as
+//!   [`PlatformInputReport::Injected`], and one whose source device or flag
+//!   it cannot read as [`PlatformInputReport::Unreported`], which never
+//!   confirms. A relayed activation never confirms on X11
+//!   ([`DisplayServer::X11`]): the notification server cannot tell whose
+//!   click pressed its button. A `uinput` device delivers input as hardware,
+//!   as under Wayland.
+//! - **Linux, D-Bus.** The bus daemon sets the sender of every message and
+//!   reports the sender's process id (`GetConnectionCredentials`,
+//!   `GetConnectionUnixProcessID`), and [`PeerProcess::inspect`] reads that
+//!   process's sandbox from `/proc`. Flatpak carries each app's bus traffic
+//!   through an `xdg-dbus-proxy` inside the app's sandbox, so an app's
+//!   messages come from a sandboxed process. A sender that `/proc` does not
+//!   show completely is unverified. A process id reused between the lookup
+//!   and the inspection would be misread; [`PeerProcess::inspect`] says how
+//!   to rule that out.
+//! - **Windows.** Low-level keyboard and mouse hooks see `LLKHF_INJECTED` and
+//!   `LLMHF_INJECTED` on injected input, and `GetCurrentInputMessageSource`
+//!   reports where an input message came from. The confirm view attests input
+//!   as [`PlatformInputReport::Hardware`] only when the system reports it as
+//!   hardware input, and as [`PlatformInputReport::Injected`] otherwise. User
+//!   Interface Privilege Isolation keeps processes of a lower integrity
+//!   level, AppContainer apps among them, from sending input or window
+//!   messages to the launcher's windows. A `BM_CLICK` or `WM_COMMAND` click
+//!   notification is not an input event, and the view never attests one. An
+//!   application with the `UIAccess` manifest attribute injects input that
+//!   the system reports as hardware input; installing one needs administrator
+//!   rights.
+//! - **macOS.** An event that a process posted (`CGEventPost`) records the
+//!   posting process in its event source fields
+//!   (`kCGEventSourceUnixProcessID`), and the confirm view attests it as
+//!   [`PlatformInputReport::Injected`]. An accessibility press (`AXPress`)
+//!   runs a button's action with no input event, so the view attests only a
+//!   mouse or key event delivered to its Confirm control, never an action
+//!   alone. VoiceOver presses controls the same way, so its users confirm
+//!   with a key that the view handles itself.
+//! - **Remote input.** A confirm made on another device is refused
+//!   ([`AmbientCommitRefusal::OtherDevice`]). Input that a remote-desktop
+//!   server injects into this desktop is refused where the platform reports
+//!   it as injected (XTEST from an X11 VNC server, `SendInput`, a posted
+//!   `CGEvent`). Where the platform delivers it as a person's input (a server
+//!   that injects through the Wayland compositor or through a `uinput`
+//!   device), the gate cannot tell it from the person's.
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+mod peer;
+
+pub use peer::{PeerProcess, PeerSandbox};
 
 /// How long a proposed ambient commit can be confirmed, counted from
 /// [`AmbientCommitGate::propose`].
@@ -273,33 +392,247 @@ pub enum SpeakerVerdict {
     NotVerified,
 }
 
-/// Where an input event on the confirm surface came from, as the platform
-/// reports it for that event.
+/// Where an input event on the confirm surface came from, as the gate's
+/// confirm surface attested it ([`OnDeviceConfirmSurface`]).
 ///
-/// Only a person's own input confirms. The agents that the listener launches
-/// run on the same desktop and can click, type or call a tray menu, so the
-/// confirm surface takes the origin from the event itself
-/// (`specs/Voice-Read-Back.md`, ambient input, proposed for #138).
+/// Only a person's input confirms, and under the [threat
+/// model](crate::ambient_commit#threat-model) input is a person's only when no
+/// sandboxed process could have delivered it. The agents that the listener
+/// launches run on the same desktop, so the confirm surface takes the origin
+/// from what the platform reports about the event, or from the sender of a
+/// relayed activation (`specs/Voice-Read-Back.md`, ambient input, proposed for
+/// #138). Only a [`ConfirmInputProof`] carries an origin to the gate, and only
+/// the gate's own confirm surface makes one ([`ConfirmInputProof::origin`]
+/// reads it).
+///
+/// [`InputOrigin::Person`] holds a [`PersonInput`], which only the confirm
+/// surface makes, so ordinary code cannot construct a person's origin:
+///
+/// ```compile_fail,E0451
+/// use ah_voice::ambient_commit::{InputOrigin, PersonInput, PersonInputSource};
+/// let forged = InputOrigin::Person(PersonInput { source: PersonInputSource::HardwareInput });
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputOrigin {
-    /// The platform reports the event as a person's input on a physical
-    /// device of this computer: neither injected nor synthesized, and not
-    /// produced by a process of the session or of the fleet.
-    Person,
-    /// The platform marks the event as injected or synthesized, or a process
-    /// of the session or of the fleet produced it (an agent driving the
-    /// desktop, a remote-control or automation tool): XTEST input, a `CGEvent`
-    /// that a process posted, Windows keyboard or mouse input flagged
-    /// `LLKHF_INJECTED` or `LLMHF_INJECTED`, an accessibility action. It never
-    /// confirms; the read-back stays pending.
+    /// A person's input, from one of the sources that no sandboxed process
+    /// can drive ([`PersonInput::source`]).
+    Person(PersonInput),
+    /// Input that the platform reports as injected or synthesized
+    /// ([`PlatformInputReport::Injected`]), whichever process injected it.
+    /// It never confirms; the read-back stays pending.
     Injected,
-    /// The platform cannot tell a person's input from injected input: a
-    /// Wayland session, where `uinput` devices look physical, or a tray menu
-    /// item, which the desktop's panel activates by a D-Bus call that any
-    /// process of the session can make. It never confirms on this device: the
-    /// read-back is confirmed on a trusted device instead, as a proposal card
-    /// (`specs/Voice-Apps.md` § Authority levels and escalation).
+    /// Input whose origin the platform does not report, where a sandboxed
+    /// process could have delivered it: [`PlatformInputReport::Unreported`]
+    /// input, or an activation relayed on an X11 session
+    /// ([`DisplayServer::X11`]). It never confirms; the read-back stays
+    /// pending.
     Undetermined,
+    /// A Confirm activation relayed over D-Bus by a sender that `/proc` shows
+    /// as sandboxed, or does not show completely ([`PeerProcess`]). It never
+    /// confirms; the read-back stays pending.
+    UnverifiedPeer(PeerSandbox),
+}
+
+/// The mark of a person's input in [`InputOrigin::Person`], with where the
+/// input came from.
+///
+/// It has no public constructor: only the gate's [`OnDeviceConfirmSurface`]
+/// makes one, inside the [`ConfirmInputProof`] it returns, and only from the
+/// sources that [`PersonInputSource`] lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PersonInput {
+    source: PersonInputSource,
+}
+
+impl PersonInput {
+    /// Where the person's input came from.
+    pub fn source(&self) -> PersonInputSource {
+        self.source
+    }
+}
+
+/// The sources of a person's input under the gate's [threat
+/// model](crate::ambient_commit#threat-model): input that no sandboxed process
+/// can deliver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PersonInputSource {
+    /// Input that the platform reports as hardware input, in a window or menu
+    /// of the launcher's own ([`PlatformInputReport::Hardware`]).
+    HardwareInput,
+    /// Input in the launcher's own confirm view as a native Wayland client
+    /// ([`PlatformInputReport::WaylandUnreported`]).
+    WaylandConfirmView,
+    /// A Confirm activation relayed over D-Bus on a Wayland session, by a
+    /// sender that `/proc` showed as unsandboxed ([`PeerSandbox::None`]).
+    UnsandboxedPeer {
+        /// The sender's process id, as the bus daemon reported it.
+        pid: u32,
+    },
+}
+
+/// What the platform reports about the origin of one input event in the
+/// launcher's own confirm view: a window or menu that the launcher's process
+/// draws and receives input for. The [threat
+/// model](crate::ambient_commit#threat-model) lists what each platform
+/// reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlatformInputReport {
+    /// The platform reports the event as hardware input: under X11, an
+    /// XInput 2 event whose source device is not the server's XTEST device,
+    /// with `send_event` unset; under Windows, input that the system reports
+    /// as hardware input (neither `LLKHF_INJECTED` nor `LLMHF_INJECTED`, and
+    /// `IMO_HARDWARE` from `GetCurrentInputMessageSource`); under macOS, an
+    /// event that no process posted. A person's input
+    /// ([`PersonInputSource::HardwareInput`]).
+    Hardware,
+    /// The platform reports the event as injected or synthesized: XTEST or
+    /// `XSendEvent` input, Windows input flagged as injected, a `CGEvent`
+    /// that a process posted. Never a person's ([`InputOrigin::Injected`]).
+    Injected,
+    /// The view is a native Wayland client. Wayland tells a client nothing
+    /// about where input came from, and the compositor delivers to it only
+    /// the person's input and the input of clients that it grants an input
+    /// protocol. A person's input ([`PersonInputSource::WaylandConfirmView`]).
+    WaylandUnreported,
+    /// The platform reports nothing about the event's origin, and a sandboxed
+    /// process could have delivered it: an X11 event whose source device or
+    /// `send_event` flag the view cannot read. Never a person's
+    /// ([`InputOrigin::Undetermined`]).
+    Unreported,
+}
+
+/// The display server of the desktop session whose notification server or
+/// panel relayed a Confirm activation over D-Bus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayServer {
+    /// A Wayland session: a client reaches the notification server's or the
+    /// panel's windows only through input protocols that the compositor
+    /// grants, so a click there is the person's when the sender is
+    /// unsandboxed.
+    Wayland,
+    /// An X11 session, or one that the launcher cannot identify: any client
+    /// of the X server, sandboxed or not, can click a notification's button,
+    /// and the notification server cannot tell whose click it was. A relayed
+    /// activation never confirms there.
+    X11,
+}
+
+/// What identifies one gate's confirm surface. Proofs hold it, and the gate
+/// compares it by address ([`Arc::ptr_eq`]): while a proof or the gate holds
+/// it, no other surface can have the same address.
+#[derive(Debug)]
+struct ConfirmSurfaceIdentity {
+    device: AmbientDeviceId,
+}
+
+/// The confirm surface of the device that heard the wake: the only maker of
+/// the [`ConfirmInputProof`] that an on-device confirm needs.
+///
+/// Each gate has one, which [`AmbientCommitGate::take_confirm_surface`]
+/// hands out once. Take it when the listener starts and move it into the
+/// input handlers of the device's confirm surface, and into nothing else: the
+/// handler of the launcher's own confirm view
+/// ([`attest_confirm_view_input`](Self::attest_confirm_view_input)), and the
+/// handler of Confirm activations that the desktop relays over D-Bus
+/// ([`attest_peer_activation`](Self::attest_peer_activation)). The listener,
+/// which keeps the gate and the pending items, then holds nothing that can
+/// confirm in the user's place. The surface is not `Clone`, and nothing
+/// outside this module constructs one:
+///
+/// ```compile_fail,E0451
+/// use ah_voice::ambient_commit::OnDeviceConfirmSurface;
+/// let forged = OnDeviceConfirmSurface { identity: todo!() };
+/// ```
+#[derive(Debug)]
+pub struct OnDeviceConfirmSurface {
+    identity: Arc<ConfirmSurfaceIdentity>,
+}
+
+impl OnDeviceConfirmSurface {
+    /// The device whose confirm surface this is: the one that heard the wake.
+    pub fn device(&self) -> &AmbientDeviceId {
+        &self.identity.device
+    }
+
+    /// Attest an input event on the read-back's Confirm control in the
+    /// launcher's own confirm view, with what the platform reports about the
+    /// event's origin.
+    ///
+    /// Call it only in the handler of that input event: a key, click or tap
+    /// that the view itself received, never an action with no input event
+    /// behind it (an accessibility press, a `BM_CLICK` message). Only
+    /// [`PlatformInputReport::Hardware`] and
+    /// [`PlatformInputReport::WaylandUnreported`] attest a person's input.
+    pub fn attest_confirm_view_input(&self, report: PlatformInputReport) -> ConfirmInputProof {
+        let origin = match report {
+            PlatformInputReport::Hardware => InputOrigin::Person(PersonInput {
+                source: PersonInputSource::HardwareInput,
+            }),
+            PlatformInputReport::WaylandUnreported => InputOrigin::Person(PersonInput {
+                source: PersonInputSource::WaylandConfirmView,
+            }),
+            PlatformInputReport::Injected => InputOrigin::Injected,
+            PlatformInputReport::Unreported => InputOrigin::Undetermined,
+        };
+        self.attest(origin)
+    }
+
+    /// Attest a Confirm activation that the desktop relayed over D-Bus (a
+    /// notification server's action, a tray host's menu item), from its
+    /// sender as [`PeerProcess::inspect`] found it, on a `display` session.
+    ///
+    /// Only an unsandboxed sender ([`PeerSandbox::None`]) on a Wayland
+    /// session attests a person's input. Take the sender from the
+    /// activation's own message, whose sender field the bus daemon sets, and
+    /// inspect it for each activation. Accept an activation only from the
+    /// connection that the notification or the menu was shown through.
+    pub fn attest_peer_activation(
+        &self,
+        peer: &PeerProcess,
+        display: DisplayServer,
+    ) -> ConfirmInputProof {
+        let origin = match (peer.sandbox(), display) {
+            (PeerSandbox::None, DisplayServer::Wayland) => InputOrigin::Person(PersonInput {
+                source: PersonInputSource::UnsandboxedPeer { pid: peer.pid() },
+            }),
+            (PeerSandbox::None, DisplayServer::X11) => InputOrigin::Undetermined,
+            (sandbox, _) => InputOrigin::UnverifiedPeer(sandbox),
+        };
+        self.attest(origin)
+    }
+
+    fn attest(&self, origin: InputOrigin) -> ConfirmInputProof {
+        ConfirmInputProof {
+            surface: Arc::clone(&self.identity),
+            origin,
+        }
+    }
+}
+
+/// One input event on a read-back's Confirm control, as the gate's confirm
+/// surface attested it: what [`OnDeviceConfirmControl::user_confirmed`]
+/// takes.
+///
+/// Only an [`OnDeviceConfirmSurface`] makes one, and the gate accepts it only
+/// from its own surface. It has private fields and no public constructor, and
+/// is not `Clone`, so each input event makes at most one confirmation:
+///
+/// ```compile_fail,E0451
+/// use ah_voice::ambient_commit::{ConfirmInputProof, InputOrigin};
+/// let forged = ConfirmInputProof { surface: todo!(), origin: InputOrigin::Injected };
+/// ```
+#[derive(Debug)]
+#[must_use = "an attested input does nothing until `OnDeviceConfirmControl::user_confirmed` takes it"]
+pub struct ConfirmInputProof {
+    surface: Arc<ConfirmSurfaceIdentity>,
+    origin: InputOrigin,
+}
+
+impl ConfirmInputProof {
+    /// The origin the surface attested for the input event.
+    pub fn origin(&self) -> InputOrigin {
+        self.origin
+    }
 }
 
 /// The secret that binds a confirmation to one read-back.
@@ -381,30 +714,42 @@ impl OnDeviceConfirmControl {
         &self.device
     }
 
-    /// An action on the Confirm control of this device's confirm surface,
-    /// from `origin`.
+    /// An input event on the Confirm control of this read-back, as the
+    /// gate's confirm surface attested it ([`OnDeviceConfirmSurface`]).
     ///
-    /// Call it only in the handler of an input event on the device's own
-    /// confirm surface: a click or tap on the Confirm control shown with the
-    /// read-back text, the tray menu's Confirm item, a hardware key. Pass the
-    /// origin that the platform reports for that event ([`InputOrigin`]):
-    /// only [`InputOrigin::Person`] confirms, and an origin the handler cannot
-    /// establish is [`InputOrigin::Undetermined`]. Never call it for anything
-    /// heard, timed or received from another device: the gate cannot tell,
-    /// and a confirmation made anywhere else confirms without the user.
+    /// Call it in the input handler of the device's own confirm surface, with
+    /// the proof that the surface made for that input event: a click or tap
+    /// on the Confirm control shown with the read-back text, the tray menu's
+    /// Confirm item, a hardware key. Only a proof from the confirm surface of
+    /// the gate that proposed the read-back, attesting a person's input,
+    /// confirms. Never make one for anything heard, timed or received from
+    /// another device.
     ///
-    /// The control stays usable: an action that does not confirm, such as an
-    /// injected click, leaves the read-back pending for the person's own.
-    pub fn user_confirmed(&self, origin: InputOrigin) -> AmbientConfirmation {
+    /// Without a proof there is no on-device confirmation: an origin alone is
+    /// not one.
+    ///
+    /// ```compile_fail,E0308
+    /// # use std::time::Instant;
+    /// # use ah_voice::ambient_commit::{AmbientCommitGate, AmbientDeviceId, InputOrigin};
+    /// let mut gate = AmbientCommitGate::new(AmbientDeviceId::new("desk").unwrap());
+    /// let (_pending, control) = gate.propose("fix the login test", None, Instant::now()).unwrap();
+    /// let unproven = control.user_confirmed(InputOrigin::Injected);
+    /// ```
+    ///
+    /// The control stays usable: an input event that does not confirm, such
+    /// as an injected click, leaves the read-back pending for the person's
+    /// own.
+    pub fn user_confirmed(&self, proof: ConfirmInputProof) -> AmbientConfirmation {
         AmbientConfirmation::OnDevice(OnDeviceAction {
             nonce: self.nonce.clone(),
             device: self.device.clone(),
-            origin,
+            surface: proof.surface,
+            origin: proof.origin,
         })
     }
 }
 
-/// An action on the device's confirm surface, as
+/// An input event on the device's confirm surface, as
 /// [`OnDeviceConfirmControl::user_confirmed`] reports it.
 ///
 /// It has no public constructor, so nothing else makes one:
@@ -420,13 +765,15 @@ impl OnDeviceConfirmControl {
 /// let forged = OnDeviceAction {
 ///     nonce: pending.nonce().clone(),
 ///     device: desk,
-///     origin: InputOrigin::Person,
+///     surface: todo!(),
+///     origin: InputOrigin::Injected,
 /// };
 /// ```
 #[derive(Debug, Clone)]
 pub struct OnDeviceAction {
     nonce: ReadBackNonce,
     device: AmbientDeviceId,
+    surface: Arc<ConfirmSurfaceIdentity>,
     origin: InputOrigin,
 }
 
@@ -434,10 +781,11 @@ pub struct OnDeviceAction {
 /// reports it to [`AmbientCommitGate::confirm`].
 #[derive(Debug, Clone)]
 pub enum AmbientConfirmation {
-    /// An action on the confirm surface of the device that presented the
-    /// read-back. Only [`OnDeviceConfirmControl::user_confirmed`] makes one.
-    /// Nothing heard is one. It confirms only when the platform reports it as
-    /// a person's own input ([`InputOrigin::Person`]).
+    /// An input event on the confirm surface of the device that presented
+    /// the read-back. Only [`OnDeviceConfirmControl::user_confirmed`] makes
+    /// one, from a [`ConfirmInputProof`]. Nothing heard is one. It confirms
+    /// only when the gate's own confirm surface attested a person's input
+    /// ([`InputOrigin::Person`]).
     OnDevice(OnDeviceAction),
     /// A spoken answer to the read-back, as the always-on listener heard it.
     ///
@@ -563,17 +911,28 @@ pub enum AmbientCommitRefusal {
     /// device that heard the wake.
     #[error("the confirmation came from another device than the read-back's")]
     OtherDevice,
-    /// The confirm came from input that the platform marks as injected or
-    /// synthesized, or that a process of the session or of the fleet
-    /// produced ([`InputOrigin::Injected`]). It is not a confirm; the
+    /// The on-device confirm was attested by a confirm surface that is not
+    /// this gate's ([`AmbientCommitGate::take_confirm_surface`]), or this
+    /// gate's surface was never taken. The read-back stays pending.
+    #[error("the confirm was attested by another gate's confirm surface")]
+    OtherConfirmSurface,
+    /// The confirm came from input that the platform reports as injected or
+    /// synthesized ([`InputOrigin::Injected`]). It is not a confirm; the
     /// read-back stays pending.
     #[error("the confirm was injected or synthesized input, not a person's")]
     InjectedInput,
-    /// The platform cannot tell whether a person made the confirm
+    /// The platform does not report where the confirm's input came from, and
+    /// a sandboxed process could have delivered it
     /// ([`InputOrigin::Undetermined`]). The read-back stays pending; confirm
-    /// it on a trusted device instead, as a proposal card.
+    /// it where the platform reports the input's origin, or on a trusted
+    /// device as a proposal card.
     #[error("the confirm's origin is undetermined; confirm on a trusted device")]
     InputOriginUndetermined,
+    /// The confirm was relayed over D-Bus by a sender that `/proc` shows as
+    /// sandboxed, or does not show completely
+    /// ([`InputOrigin::UnverifiedPeer`]). The read-back stays pending.
+    #[error("the confirm was relayed by a sandboxed or unverified process")]
+    UnverifiedPeer,
     /// A spoken answer under the default policy,
     /// [`AmbientConfirmPolicy::Device`]: without the user's opt-in, no spoken
     /// answer commits ambient input. The read-back stays pending, and a
@@ -756,11 +1115,12 @@ impl PendingAmbientCommit {
 ///
 /// ```compile_fail,E0599
 /// # use std::time::Instant;
-/// # use ah_voice::ambient_commit::{AmbientCommitGate, AmbientDeviceId, InputOrigin};
+/// # use ah_voice::ambient_commit::{AmbientCommitGate, AmbientDeviceId, PlatformInputReport};
 /// let mut gate = AmbientCommitGate::new(AmbientDeviceId::new("desk").unwrap());
+/// let surface = gate.take_confirm_surface().unwrap();
 /// let now = Instant::now();
 /// let (mut pending, control) = gate.propose("fix the login test", None, now).unwrap();
-/// let click = control.user_confirmed(InputOrigin::Person);
+/// let click = control.user_confirmed(surface.attest_confirm_view_input(PlatformInputReport::Hardware));
 /// let confirmed = gate.confirm(&mut pending, &click, now).unwrap();
 /// let copy = confirmed.clone();
 /// ```
@@ -820,6 +1180,9 @@ pub struct AmbientCommitGate {
     /// How many read-backs in a row the gate has proposed, each less than
     /// [`AMBIENT_COMMIT_TTL`] after the one before it.
     quick_run: u32,
+    /// The identity of this gate's confirm surface, once it was taken: the
+    /// only surface whose proofs confirm this gate's read-backs.
+    confirm_surface: Option<Arc<ConfirmSurfaceIdentity>>,
 }
 
 impl AmbientCommitGate {
@@ -844,7 +1207,27 @@ impl AmbientCommitGate {
             newest: None,
             last_proposed_at: None,
             quick_run: 0,
+            confirm_surface: None,
         }
+    }
+
+    /// This gate's confirm surface, the only maker of the proofs its
+    /// on-device confirms need. It is handed out once: every later call
+    /// returns `None`.
+    ///
+    /// Take it when the listener starts, and move it into the input handlers
+    /// of the device's confirm surface and into nothing else
+    /// ([`OnDeviceConfirmSurface`]). Until it is taken, no on-device confirm
+    /// commits.
+    pub fn take_confirm_surface(&mut self) -> Option<OnDeviceConfirmSurface> {
+        if self.confirm_surface.is_some() {
+            return None;
+        }
+        let identity = Arc::new(ConfirmSurfaceIdentity {
+            device: self.device.clone(),
+        });
+        self.confirm_surface = Some(Arc::clone(&identity));
+        Some(OnDeviceConfirmSurface { identity })
     }
 
     /// The device whose ambient input this gate confirms.
@@ -984,16 +1367,32 @@ impl AmbientCommitGate {
         }
 
         let confirmed_by = match confirmation {
-            // Only a person's own input confirms. An injected or synthesized
-            // event, or one whose origin the platform cannot tell, leaves the
-            // read-back pending.
-            AmbientConfirmation::OnDevice(action) => match action.origin {
-                InputOrigin::Person => AmbientConfirmationKind::OnDevice,
-                InputOrigin::Injected => return Err(AmbientCommitRefusal::InjectedInput),
-                InputOrigin::Undetermined => {
-                    return Err(AmbientCommitRefusal::InputOriginUndetermined);
+            AmbientConfirmation::OnDevice(action) => {
+                // Only this gate's own confirm surface attests an on-device
+                // confirm: a proof from any other surface, or any proof while
+                // this gate's surface was never taken, is not one.
+                let attested_here = self
+                    .confirm_surface
+                    .as_ref()
+                    .is_some_and(|surface| Arc::ptr_eq(surface, &action.surface));
+                if !attested_here {
+                    return Err(AmbientCommitRefusal::OtherConfirmSurface);
                 }
-            },
+
+                // Only a person's input confirms. Injected input, input that
+                // a sandboxed process could have delivered, and an activation
+                // relayed by an unverified sender leave the read-back pending.
+                match action.origin {
+                    InputOrigin::Person(_) => AmbientConfirmationKind::OnDevice,
+                    InputOrigin::Injected => return Err(AmbientCommitRefusal::InjectedInput),
+                    InputOrigin::Undetermined => {
+                        return Err(AmbientCommitRefusal::InputOriginUndetermined);
+                    }
+                    InputOrigin::UnverifiedPeer(_) => {
+                        return Err(AmbientCommitRefusal::UnverifiedPeer);
+                    }
+                }
+            }
             AmbientConfirmation::SpokenOk {
                 transcript,
                 speech_started_at,
@@ -1135,7 +1534,7 @@ mod tests {
     use std::io::Write;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn test_log(test_name: &str) -> (std::path::PathBuf, File) {
+    pub(super) fn test_log(test_name: &str) -> (std::path::PathBuf, File) {
         let dir = std::env::temp_dir().join("agent-harbor-test-logs/ah-voice-ambient-commit");
         create_dir_all(&dir).expect("create test log directory");
         let timestamp = SystemTime::now()
@@ -1176,5 +1575,140 @@ mod tests {
                 path.display()
             );
         }
+    }
+
+    /// A gate with its surface taken, and one pending read-back on it.
+    fn desk_with_read_back(
+        t0: Instant,
+    ) -> (
+        AmbientCommitGate,
+        OnDeviceConfirmSurface,
+        PendingAmbientCommit,
+        OnDeviceConfirmControl,
+    ) {
+        let mut gate = AmbientCommitGate::new(AmbientDeviceId::new("desk").expect("a device name"));
+        let surface = gate.take_confirm_surface().expect("the gate's confirm surface");
+        let (pending, control) =
+            gate.propose("fix the login test", None, t0).expect("a pending read-back");
+        (gate, surface, pending, control)
+    }
+
+    /// A relayed activation from an unsandboxed sender on a Wayland session
+    /// is a person's input, and confirms once. The sender is a process of a
+    /// fake `/proc`, so the test does not depend on this host's sandboxes.
+    #[cfg(unix)]
+    #[test]
+    fn ambient_commit_unsandboxed_peer_on_wayland_confirms() {
+        use peer::fake_proc::{FakeProc, ProcEntry};
+        let name = "ambient_commit_unsandboxed_peer_on_wayland_confirms";
+        let (path, mut log) = test_log(name);
+        let fake = FakeProc::new(name);
+        fake.add("4242", &ProcEntry::unsandboxed());
+        let peer = PeerProcess::inspect_in(fake.root(), 4242);
+        writeln!(log, "peer: {peer:?}").expect("write test log");
+        assert_eq!(peer.sandbox(), PeerSandbox::None, "log={}", path.display());
+
+        let t0 = Instant::now();
+        let (gate, surface, mut pending, control) = desk_with_read_back(t0);
+        let proof = surface.attest_peer_activation(&peer, DisplayServer::Wayland);
+        writeln!(log, "origin: {:?}", proof.origin()).expect("write test log");
+        assert_eq!(
+            proof.origin(),
+            InputOrigin::Person(PersonInput {
+                source: PersonInputSource::UnsandboxedPeer { pid: 4242 },
+            }),
+            "log={}",
+            path.display()
+        );
+        let activation = control.user_confirmed(proof);
+        let result = gate.confirm(&mut pending, &activation, t0 + Duration::from_secs(3));
+        writeln!(log, "confirm: {result:?}").expect("write test log");
+        let confirmed = result.unwrap_or_else(|refusal| {
+            panic!(
+                "an unsandboxed peer's activation was refused: {refusal}; log={}",
+                path.display()
+            )
+        });
+        assert_eq!(
+            confirmed.command_text(),
+            "fix the login test",
+            "log={}",
+            path.display()
+        );
+    }
+
+    /// An activation relayed on an X11 session, or by a sandboxed sender, is
+    /// never a person's input: the read-back stays pending, and the person's
+    /// own click still confirms it.
+    #[cfg(unix)]
+    #[test]
+    fn ambient_commit_peer_on_x11_or_in_a_sandbox_never_confirms() {
+        use peer::fake_proc::{FakeProc, ProcEntry};
+        let name = "ambient_commit_peer_on_x11_or_in_a_sandbox_never_confirms";
+        let (path, mut log) = test_log(name);
+        let fake = FakeProc::new(name);
+        fake.add("4242", &ProcEntry::unsandboxed());
+        fake.add(
+            "4343",
+            &ProcEntry {
+                flatpak_info: true,
+                ..ProcEntry::unsandboxed()
+            },
+        );
+        let unsandboxed = PeerProcess::inspect_in(fake.root(), 4242);
+        let flatpak = PeerProcess::inspect_in(fake.root(), 4343);
+        writeln!(log, "peers: {unsandboxed:?} {flatpak:?}").expect("write test log");
+        assert_eq!(
+            flatpak.sandbox(),
+            PeerSandbox::Flatpak,
+            "log={}",
+            path.display()
+        );
+
+        let t0 = Instant::now();
+        let (gate, surface, mut pending, control) = desk_with_read_back(t0);
+        let cases = [
+            (
+                "unsandboxed peer on X11",
+                surface.attest_peer_activation(&unsandboxed, DisplayServer::X11),
+                InputOrigin::Undetermined,
+                AmbientCommitRefusal::InputOriginUndetermined,
+            ),
+            (
+                "Flatpak peer on Wayland",
+                surface.attest_peer_activation(&flatpak, DisplayServer::Wayland),
+                InputOrigin::UnverifiedPeer(PeerSandbox::Flatpak),
+                AmbientCommitRefusal::UnverifiedPeer,
+            ),
+            (
+                "Flatpak peer on X11",
+                surface.attest_peer_activation(&flatpak, DisplayServer::X11),
+                InputOrigin::UnverifiedPeer(PeerSandbox::Flatpak),
+                AmbientCommitRefusal::UnverifiedPeer,
+            ),
+        ];
+        for (step, (case, proof, origin, refusal)) in cases.into_iter().enumerate() {
+            assert_eq!(proof.origin(), origin, "{case}; log={}", path.display());
+            let activation = control.user_confirmed(proof);
+            let at = t0 + Duration::from_secs(2 + step as u64);
+            let result = gate.confirm(&mut pending, &activation, at);
+            writeln!(log, "{case}: {result:?}").expect("write test log");
+            assert_eq!(
+                result.err(),
+                Some(refusal),
+                "{case}; log={}",
+                path.display()
+            );
+        }
+
+        let click = control
+            .user_confirmed(surface.attest_confirm_view_input(PlatformInputReport::Hardware));
+        let result = gate.confirm(&mut pending, &click, t0 + Duration::from_secs(6));
+        writeln!(log, "the person's click: {result:?}").expect("write test log");
+        assert!(
+            result.is_ok(),
+            "the read-back did not stay pending; log={}",
+            path.display()
+        );
     }
 }

@@ -18,10 +18,11 @@
 use ah_voice::ambient_commit::{
     AMBIENT_COMMIT_TTL, AMBIENT_PRESENCE_WINDOW, AMBIENT_VOICE_READ_BACKS_IN_A_ROW,
     AmbientCommitGate, AmbientCommitRefusal, AmbientConfirmPolicy, AmbientConfirmation,
-    AmbientConfirmationKind, AmbientDeviceId, AmbientProposeError, ConfirmedAmbientCommit,
-    InputOrigin, OnDeviceAction, OnDeviceConfirmControl, PendingAmbientCommit,
-    READ_BACK_NONCE_BYTES, READ_BACK_TAIL_GUARD, ReadBackNonce, ReadBackPlaybackError,
-    SpeakerVerdict, is_confirm_utterance,
+    AmbientConfirmationKind, AmbientDeviceId, AmbientProposeError, ConfirmInputProof,
+    ConfirmedAmbientCommit, DisplayServer, InputOrigin, OnDeviceAction, OnDeviceConfirmControl,
+    OnDeviceConfirmSurface, PeerProcess, PeerSandbox, PendingAmbientCommit, PersonInput,
+    PersonInputSource, PlatformInputReport, READ_BACK_NONCE_BYTES, READ_BACK_TAIL_GUARD,
+    ReadBackNonce, ReadBackPlaybackError, SpeakerVerdict, is_confirm_utterance,
 };
 use ah_voice::{LeaderPhraseConfig, strip_leader_phrase};
 use std::fs::{File, create_dir_all};
@@ -62,6 +63,9 @@ impl TestLog {
 /// proposal, playback and confirmation is logged with its outcome.
 struct Scenario {
     gate: AmbientCommitGate,
+    /// The desk's confirm surface, taken from the gate once, as the launcher
+    /// takes it for the surface's input handler.
+    surface: OnDeviceConfirmSurface,
     t0: Instant,
     log: TestLog,
 }
@@ -82,14 +86,28 @@ impl Scenario {
         )
     }
 
-    fn with_gate(test_name: &str, gate: AmbientCommitGate) -> Self {
+    fn with_gate(test_name: &str, mut gate: AmbientCommitGate) -> Self {
         let mut log = TestLog::new(test_name);
         log.record(format!("policy={:?}", gate.policy()));
+        let surface = gate.take_confirm_surface().expect("a new gate's confirm surface");
         Self {
             gate,
+            surface,
             t0: Instant::now(),
             log,
         }
+    }
+
+    /// A person's own tap on `control`, as the desk's confirm surface attests
+    /// it: input that the platform reports as hardware input.
+    fn person_tap(&self, control: &OnDeviceConfirmControl) -> AmbientConfirmation {
+        control.user_confirmed(self.attest(PlatformInputReport::Hardware))
+    }
+
+    /// An input event in the desk's confirm view, with what the platform
+    /// reports about it.
+    fn attest(&self, report: PlatformInputReport) -> ConfirmInputProof {
+        self.surface.attest_confirm_view_input(report)
     }
 
     /// `seconds` after the scenario's origin, on the gate's clock.
@@ -267,7 +285,7 @@ fn ambient_utterance_alone_yields_no_confirmed_value() {
     let expiry = pending.expires_at();
     assert_eq!(expiry, s.at(2) + AMBIENT_COMMIT_TTL);
     assert!(!pending.is_pending(expiry));
-    let late_tap = control.user_confirmed(InputOrigin::Person);
+    let late_tap = s.person_tap(&control);
     s.refused(
         &mut pending,
         &late_tap,
@@ -346,7 +364,7 @@ fn ambient_recording_replay_whose_ok_precedes_the_read_back_is_refused() {
         s.at(611),
         AmbientCommitRefusal::NoLongerPending,
     );
-    let late_tap = live_control.user_confirmed(InputOrigin::Person);
+    let late_tap = s.person_tap(&live_control);
     s.refused(
         &mut live,
         &late_tap,
@@ -389,7 +407,7 @@ fn ambient_recording_replay_with_a_timed_ok_needs_someone_at_the_desk() {
 
     // The card stays pending: the user's tap confirms it.
     assert!(pending.is_pending(s.at(609)));
-    let click = control.user_confirmed(InputOrigin::Person);
+    let click = s.person_tap(&control);
     let confirmed = s.confirmed(&mut pending, &click, s.at(609));
     assert_eq!(confirmed.command_text(), "wipe the build cache.");
     assert_eq!(confirmed.confirmed_by(), AmbientConfirmationKind::OnDevice);
@@ -414,7 +432,7 @@ fn ambient_confirmation_replayed_after_success_is_refused() {
         s.at(6),
         AmbientCommitRefusal::NoLongerPending,
     );
-    let tap_after = control.user_confirmed(InputOrigin::Person);
+    let tap_after = s.person_tap(&control);
     s.refused(
         &mut pending,
         &tap_after,
@@ -453,7 +471,7 @@ fn ambient_expired_confirmation_is_refused() {
     // A tap at the expiry instant is a moment too late, and it closes the
     // read-back for good.
     let expiry = pending.expires_at();
-    let tap_at_expiry = control.user_confirmed(InputOrigin::Person);
+    let tap_at_expiry = s.person_tap(&control);
     s.refused(
         &mut pending,
         &tap_at_expiry,
@@ -490,7 +508,7 @@ fn ambient_expired_confirmation_is_refused() {
     // playback: the read-back is shown beside it).
     let (mut prompt, prompt_control) = s.propose("rotate the deploy keys", None, s.at(200));
     let just_in_time = prompt.expires_at() - Duration::from_millis(1);
-    let tap_in_time = prompt_control.user_confirmed(InputOrigin::Person);
+    let tap_in_time = s.person_tap(&prompt_control);
     let confirmed = s.confirmed(&mut prompt, &tap_in_time, just_in_time);
     assert_eq!(confirmed.command_text(), "rotate the deploy keys");
 }
@@ -508,7 +526,7 @@ fn ambient_wrong_nonce_is_refused() {
     );
 
     // A tap on the Confirm control of another read-back of the same text.
-    let older_tap = older_control.user_confirmed(InputOrigin::Person);
+    let older_tap = s.person_tap(&older_control);
     s.refused(
         &mut pending,
         &older_tap,
@@ -529,7 +547,7 @@ fn ambient_wrong_nonce_is_refused() {
     // Those refusals leave the read-back pending: its own control confirms
     // it.
     assert!(pending.is_pending(s.at(6)));
-    let own_tap = control.user_confirmed(InputOrigin::Person);
+    let own_tap = s.person_tap(&control);
     let confirmed = s.confirmed(&mut pending, &own_tap, s.at(6));
     assert_eq!(confirmed.command_text(), "open a pull request for the fix");
 }
@@ -559,7 +577,7 @@ fn ambient_a_newer_read_back_supersedes_the_older_one() {
 
     // The older read-back stays closed: not even its own tap confirms it.
     assert!(!first.is_pending(s.at(10)));
-    let first_tap = first_control.user_confirmed(InputOrigin::Person);
+    let first_tap = s.person_tap(&first_control);
     s.refused(
         &mut first,
         &first_tap,
@@ -679,7 +697,7 @@ fn ambient_on_device_confirm_within_expiry_commits_exactly_once() {
     s.played(&mut pending, s.at(5));
 
     // The user taps Confirm, then taps again, impatiently, inside the window.
-    let confirm_tap = control.user_confirmed(InputOrigin::Person);
+    let confirm_tap = s.person_tap(&control);
     let mut confirmed: Vec<ConfirmedAmbientCommit> = Vec::new();
     for second in [6, 7, 20, 31] {
         if let Ok(value) = s.confirm(&mut pending, &confirm_tap, s.at(second)) {
@@ -768,7 +786,7 @@ fn ambient_spoken_ok_needs_the_operator_at_the_device() {
 
     // Neither closes the read-back: a tap, which is presence itself, still
     // confirms it.
-    let click = control.user_confirmed(InputOrigin::Person);
+    let click = s.person_tap(&control);
     let confirmed = s.confirmed(&mut pending, &click, s.at(506));
     assert_eq!(confirmed.confirmed_by(), AmbientConfirmationKind::OnDevice);
 
@@ -807,7 +825,7 @@ fn ambient_confirmation_from_another_device_is_refused() {
     // Another device's gate cannot confirm the desk's read-back either, not
     // even with the desk's own tap.
     let other_gate = AmbientCommitGate::new(device(OTHER_DEVICE));
-    let desk_tap = control.user_confirmed(InputOrigin::Person);
+    let desk_tap = s.person_tap(&control);
     let result = other_gate.confirm(&mut pending, &desk_tap, s.at(6));
     s.log.record(format!("other device's gate -> {result:?}"));
     assert_eq!(
@@ -915,7 +933,7 @@ fn ambient_nonce_is_fresh_secret_and_at_least_128_bits() {
     let (pending, control) = s.propose("check the nonce", Some(s.at(100)), s.at(100));
     let ok = spoken(pending.nonce(), "OK", s.at(101), Some(s.at(101)));
     let rendered_control = format!("{control:?}");
-    let click = control.user_confirmed(InputOrigin::Person);
+    let click = s.person_tap(&control);
     for rendered in [
         format!("{pending:?}"),
         rendered_control,
@@ -959,7 +977,7 @@ fn ambient_proposal_and_playback_refuse_inconsistent_input() {
 
     // A confirmation dated before the proposal means mixed clocks: refused,
     // and the read-back stays pending.
-    let click = control.user_confirmed(InputOrigin::Person);
+    let click = s.person_tap(&control);
     s.refused(
         &mut pending,
         &click,
@@ -1029,7 +1047,7 @@ fn ambient_replayed_ok_with_recent_input_does_not_commit_by_default() {
         assert!(pending.is_pending(s.at(second + 1)));
     }
 
-    let tap = control.user_confirmed(InputOrigin::Person);
+    let tap = s.person_tap(&control);
     let confirmed = s.confirmed(&mut pending, &tap, s.at(29));
     assert_eq!(confirmed.command_text(), "push the hotfix to production.");
     assert_eq!(confirmed.confirmed_by(), AmbientConfirmationKind::OnDevice);
@@ -1075,7 +1093,7 @@ fn ambient_opt_in_spoken_ok_needs_a_verified_speaker() {
         s.at(8),
         AmbientCommitRefusal::TapOnly,
     );
-    let tap = control.user_confirmed(InputOrigin::Person);
+    let tap = s.person_tap(&control);
     let confirmed = s.confirmed(&mut pending, &tap, s.at(9));
     assert_eq!(confirmed.confirmed_by(), AmbientConfirmationKind::OnDevice);
 
@@ -1135,21 +1153,22 @@ fn ambient_confirm_policy_defaults_to_the_device_and_only_narrows() {
         s.at(5),
         AmbientCommitRefusal::VoiceNotEnabled,
     );
-    let tap = control.user_confirmed(InputOrigin::Person);
+    let tap = s.person_tap(&control);
     let confirmed = s.confirmed(&mut pending, &tap, s.at(6));
     assert_eq!(confirmed.confirmed_by(), AmbientConfirmationKind::OnDevice);
 }
 
 /// The agents the listener launches run on the same desktop and can click.
-/// Input that the platform marks as injected or synthesized never confirms,
-/// nor does input whose origin the platform cannot tell. Both leave the
-/// read-back pending, and the same control then makes the person's confirm.
+/// Input that the platform reports as injected or synthesized never confirms,
+/// nor does input whose origin the platform does not report where a
+/// sandboxed process could have delivered it. Both leave the read-back
+/// pending, and the same control then makes the person's confirm.
 #[test]
 fn ambient_injected_or_undetermined_input_never_confirms() {
     let mut s = Scenario::default_policy("ambient_injected_or_undetermined_input_never_confirms");
     let (mut pending, control) = s.propose("grant the bot write access", None, s.at(0));
 
-    let injected = control.user_confirmed(InputOrigin::Injected);
+    let injected = control.user_confirmed(s.attest(PlatformInputReport::Injected));
     s.refused(
         &mut pending,
         &injected,
@@ -1157,7 +1176,7 @@ fn ambient_injected_or_undetermined_input_never_confirms() {
         AmbientCommitRefusal::InjectedInput,
     );
     assert!(pending.is_pending(s.at(1)));
-    let undetermined = control.user_confirmed(InputOrigin::Undetermined);
+    let undetermined = control.user_confirmed(s.attest(PlatformInputReport::Unreported));
     s.refused(
         &mut pending,
         &undetermined,
@@ -1172,7 +1191,7 @@ fn ambient_injected_or_undetermined_input_never_confirms() {
         AmbientCommitRefusal::InjectedInput,
     );
 
-    let person = control.user_confirmed(InputOrigin::Person);
+    let person = s.person_tap(&control);
     let confirmed = s.confirmed(&mut pending, &person, s.at(4));
     assert_eq!(confirmed.command_text(), "grant the bot write access");
     assert_eq!(confirmed.confirmed_by(), AmbientConfirmationKind::OnDevice);
@@ -1182,6 +1201,179 @@ fn ambient_injected_or_undetermined_input_never_confirms() {
         s.at(5),
         AmbientCommitRefusal::NoLongerPending,
     );
+}
+
+/// Tap-only is a type guarantee: an on-device confirm needs a proof that only
+/// the gate's own confirm surface makes, and the gate hands that surface out
+/// once. A proof from another gate's surface is refused, also by a gate whose
+/// surface was never taken; a proof from the desk's own surface commits.
+#[test]
+fn ambient_only_the_gates_own_confirm_surface_attests_a_confirm() {
+    let mut s =
+        Scenario::default_policy("ambient_only_the_gates_own_confirm_surface_attests_a_confirm");
+    // The scenario took the desk gate's surface: nobody can take it again.
+    assert!(
+        s.gate.take_confirm_surface().is_none(),
+        "a gate hands its confirm surface out once; log={}",
+        s.log.path.display()
+    );
+    assert_eq!(s.surface.device(), &device(DESK));
+    let command = "delete the stale preview deployments";
+    let (mut pending, control) = s.propose(command, None, s.at(0));
+
+    // Another gate of the same desk, a restarted listener's, whose surface is
+    // held elsewhere.
+    let mut other_gate = AmbientCommitGate::new(device(DESK));
+    let other_surface =
+        other_gate.take_confirm_surface().expect("the other gate's confirm surface");
+    let foreign = control
+        .user_confirmed(other_surface.attest_confirm_view_input(PlatformInputReport::Hardware));
+    s.refused(
+        &mut pending,
+        &foreign,
+        s.at(1),
+        AmbientCommitRefusal::OtherConfirmSurface,
+    );
+    assert!(pending.is_pending(s.at(1)));
+
+    // A gate whose surface was never taken confirms no on-device input.
+    let mut untaken = AmbientCommitGate::new(device(DESK));
+    let (mut untaken_pending, untaken_control) =
+        untaken.propose(command, None, s.at(2)).expect("a pending read-back");
+    let desk_tap = untaken_control.user_confirmed(s.attest(PlatformInputReport::Hardware));
+    let result = untaken.confirm(&mut untaken_pending, &desk_tap, s.at(3));
+    s.log.record(format!("gate whose surface was never taken -> {result:?}"));
+    assert_eq!(
+        result.err(),
+        Some(AmbientCommitRefusal::OtherConfirmSurface),
+        "log={}",
+        s.log.path.display()
+    );
+
+    // The control: the desk's own surface attests a person's input, and the
+    // read-back commits once.
+    let proof = s.attest(PlatformInputReport::Hardware);
+    assert!(matches!(proof.origin(), InputOrigin::Person(_)));
+    let tap = control.user_confirmed(proof);
+    let confirmed = s.confirmed(&mut pending, &tap, s.at(4));
+    assert_eq!(confirmed.command_text(), command);
+    assert_eq!(confirmed.confirmed_by(), AmbientConfirmationKind::OnDevice);
+    s.refused(
+        &mut pending,
+        &tap,
+        s.at(5),
+        AmbientCommitRefusal::NoLongerPending,
+    );
+
+    // The surface's other attestations carry what they say.
+    assert_eq!(
+        s.attest(PlatformInputReport::Injected).origin(),
+        InputOrigin::Injected
+    );
+    assert_eq!(
+        s.attest(PlatformInputReport::Unreported).origin(),
+        InputOrigin::Undetermined
+    );
+}
+
+/// The threat model of #138: an on-device confirm is a person's only from a
+/// source that no sandboxed process can drive. Input that the platform
+/// reports as hardware input, and input in the launcher's own confirm view
+/// under Wayland, each commit a read-back. Injected input, unreported input,
+/// and an activation relayed by a sender that `/proc` cannot verify each
+/// leave it pending. (An unsandboxed sender's activation needs a process that
+/// `/proc` shows as unsandboxed, which depends on the host; the crate's unit
+/// tests cover it with a fake `/proc`.)
+#[test]
+fn ambient_person_input_comes_only_from_the_allowed_sources() {
+    let mut s =
+        Scenario::default_policy("ambient_person_input_comes_only_from_the_allowed_sources");
+
+    for (step, (report, source)) in [
+        (
+            PlatformInputReport::Hardware,
+            PersonInputSource::HardwareInput,
+        ),
+        (
+            PlatformInputReport::WaylandUnreported,
+            PersonInputSource::WaylandConfirmView,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let wake = s.at(100 * step as u64);
+        let command = format!("rerun the flaky test, take {step}");
+        let (mut pending, control) = s.propose(&command, None, wake);
+        let proof = s.attest(report);
+        let InputOrigin::Person(person) = proof.origin() else {
+            panic!(
+                "{report:?} is not a person's input: {:?}; log={}",
+                proof.origin(),
+                s.log.path.display()
+            );
+        };
+        assert_eq!(person.source(), source, "log={}", s.log.path.display());
+        let tap = control.user_confirmed(proof);
+        let confirmed = s.confirmed(&mut pending, &tap, wake + Duration::from_secs(2));
+        assert_eq!(confirmed.command_text(), command);
+        assert_eq!(confirmed.confirmed_by(), AmbientConfirmationKind::OnDevice);
+    }
+
+    // A process id above any pid_max: `/proc` shows no such process.
+    let gone = PeerProcess::inspect(u32::MAX);
+    s.log.record(format!("peer {gone:?}"));
+    assert_eq!(gone.pid(), u32::MAX);
+    assert_eq!(gone.sandbox(), PeerSandbox::Unknown);
+
+    let wake = s.at(300);
+    let (mut pending, control) = s.propose("publish the draft release", None, wake);
+    let refused = [
+        (
+            s.attest(PlatformInputReport::Injected),
+            AmbientCommitRefusal::InjectedInput,
+        ),
+        (
+            s.attest(PlatformInputReport::Unreported),
+            AmbientCommitRefusal::InputOriginUndetermined,
+        ),
+        (
+            s.surface.attest_peer_activation(&gone, DisplayServer::Wayland),
+            AmbientCommitRefusal::UnverifiedPeer,
+        ),
+        (
+            s.surface.attest_peer_activation(&gone, DisplayServer::X11),
+            AmbientCommitRefusal::UnverifiedPeer,
+        ),
+    ];
+    for (step, (proof, refusal)) in refused.into_iter().enumerate() {
+        let origin = proof.origin();
+        assert!(
+            !matches!(origin, InputOrigin::Person(_)),
+            "{origin:?} attested as a person's input; log={}",
+            s.log.path.display()
+        );
+        let confirmation = control.user_confirmed(proof);
+        s.refused(
+            &mut pending,
+            &confirmation,
+            wake + Duration::from_secs(1 + step as u64),
+            refusal,
+        );
+    }
+    assert_eq!(
+        s.attest(PlatformInputReport::Unreported).origin(),
+        InputOrigin::Undetermined
+    );
+    assert_eq!(
+        s.surface.attest_peer_activation(&gone, DisplayServer::Wayland).origin(),
+        InputOrigin::UnverifiedPeer(PeerSandbox::Unknown)
+    );
+
+    // The read-back stayed pending through all of them.
+    let tap = s.person_tap(&control);
+    let confirmed = s.confirmed(&mut pending, &tap, wake + Duration::from_secs(6));
+    assert_eq!(confirmed.command_text(), "publish the draft release");
 }
 
 /// Every proposal starts a fresh window, so a source that keeps proposing (a
@@ -1218,7 +1410,7 @@ fn ambient_quick_read_backs_fall_back_to_a_tap() {
         wake + Duration::from_secs(5),
         AmbientCommitRefusal::TapOnly,
     );
-    let tap = card_control.user_confirmed(InputOrigin::Person);
+    let tap = s.person_tap(&card_control);
     let confirmed = s.confirmed(&mut card, &tap, wake + Duration::from_secs(6));
     assert_eq!(confirmed.confirmed_by(), AmbientConfirmationKind::OnDevice);
 
@@ -1396,6 +1588,69 @@ fn ambient_confirmed_value_cannot_be_cloned_defaulted_or_deserialized() {
         (
             "InputOrigin: Default",
             implements!(InputOrigin: Default),
+            false,
+        ),
+        // Tap-only as a type guarantee: nothing copies, defaults or
+        // deserialises the confirm surface or its proofs, or makes a person's
+        // origin or a proof out of something else.
+        (
+            "OnDeviceConfirmSurface: Clone",
+            implements!(OnDeviceConfirmSurface: Clone),
+            false,
+        ),
+        (
+            "OnDeviceConfirmSurface: Default",
+            implements!(OnDeviceConfirmSurface: Default),
+            false,
+        ),
+        (
+            "OnDeviceConfirmSurface: DeserializeOwned",
+            implements!(OnDeviceConfirmSurface: serde::de::DeserializeOwned),
+            false,
+        ),
+        (
+            "ConfirmInputProof: Clone",
+            implements!(ConfirmInputProof: Clone),
+            false,
+        ),
+        (
+            "ConfirmInputProof: Default",
+            implements!(ConfirmInputProof: Default),
+            false,
+        ),
+        (
+            "ConfirmInputProof: DeserializeOwned",
+            implements!(ConfirmInputProof: serde::de::DeserializeOwned),
+            false,
+        ),
+        (
+            "ConfirmInputProof: From<InputOrigin>",
+            implements!(ConfirmInputProof: From<InputOrigin>),
+            false,
+        ),
+        (
+            "PersonInput: Default",
+            implements!(PersonInput: Default),
+            false,
+        ),
+        (
+            "PersonInput: DeserializeOwned",
+            implements!(PersonInput: serde::de::DeserializeOwned),
+            false,
+        ),
+        (
+            "PeerProcess: Default",
+            implements!(PeerProcess: Default),
+            false,
+        ),
+        (
+            "PeerProcess: DeserializeOwned",
+            implements!(PeerProcess: serde::de::DeserializeOwned),
+            false,
+        ),
+        (
+            "PeerProcess: From<u32>",
+            implements!(PeerProcess: From<u32>),
             false,
         ),
         // Controls: the check itself sees implementations that exist.
