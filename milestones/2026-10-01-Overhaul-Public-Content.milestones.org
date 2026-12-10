@@ -103,17 +103,75 @@
    :END:
 
 *** Deliverables
-    - [ ] Overhaul sandboxing documentation in `agent-harbor-public/docs` to reflect canonical `ah sandbox` usage, flags, and configuration.
-    - [ ] Author the "Sandboxing Deep Dive & Threat Model" guide explaining how dynamic interactive permissions, network DNS filtering, and cgroups protect the host.
-    - [ ] Provide step-by-step guides for running third-party agents (Claude Code, Codex, Goose) securely inside sandboxed environments.
-    - [ ] Document troubleshooting recipes for containerized builds, KVM acceleration, and egress broker domain authorizations.
+    - [x] Overhaul sandboxing documentation in `agent-harbor-public/docs` to reflect canonical `ah sandbox` usage, flags, and configuration.
+    - [x] Author the "Sandboxing Deep Dive & Threat Model" guide explaining how dynamic interactive permissions, network DNS filtering, and cgroups protect the host.
+    - [x] Provide step-by-step guides for running third-party agents (Claude Code, Codex, Goose) securely inside sandboxed environments.
+    - [x] Document troubleshooting recipes for containerized builds, KVM acceleration, and egress broker domain authorizations.
 
 *** Verification
     - test_name: user_docs_build_and_link_check
       description: Runs Next.js docs site build and validates all MDX pages, code examples, and internal cross-references.
-      status: pending
+      status: passing 2026-12-10 ea79032a6a (just user_docs_build_and_link_check: docs-site-build, verify_docs_internal_links, verify_docs_sandbox_reference with its 20 negative-control tests, verify_docs_site_lychee, verify_docs_search_indexing; 80 s). Failing at the base c36e12b57c: the sandbox reference check found 9 findings and the search check missed 7 queries
+
+*** Implementation Details
+    - The pages live in =apps/docs.agent-harbor.com=, the source of the published docs
+      site; the deliverables' =agent-harbor-public/docs= is the generated mirror and is not
+      edited. New pages: =app/cli/commands/sandbox= (reference),
+      =app/features/sandboxing/threat-model= (explanation), =app/guides/sandboxed-agents=
+      with =claude-code=, =codex= and =goose= (how-to), =app/guides/troubleshooting/sandboxing=.
+      =app/features/sandboxing= is rewritten; the sandbox rows of =cli/commands/agent-start=
+      and =cli/commands/codex= and the sandbox section of =guides/troubleshooting= are
+      corrected; =_meta.ts= files add the navigation.
+    - The pages describe the code at c36e12b57c, rechecked against origin/agents 9f250772ad
+      (no change to the sandbox flags, keys or this file). Where a spec and the code
+      disagree, the pages follow the code and the question is listed below.
+    - =scripts/verify-docs-sandbox-reference.mjs= reads the clap structs, the =[sandbox]=,
+      =[sandbox.limits]=, profile and =[network]= keys and the =AH_SANDBOX_*= names from the
+      Rust sources and fails a page that names a flag, key or variable the code lacks, a
+      deprecated spelling in an example, or internal material.
+      =scripts/verify-docs-internal-links.mjs= resolves every internal link and anchor of
+      every docs page. =verify-docs-search-indexing.mjs= gained eight sandboxing queries.
+      =just user_docs_build_and_link_check= runs the build and all of them.
+    - One review pass (2026-12-10) found over-claims, fixed in ea79032a6a: resource limits
+      are Linux-only; =--mount-rw=, =--overlay= and =--blacklist= act in =static= mode only;
+      the Linux credential-directory list is exact and best-effort.
+
+*** Outstanding Tasks
+    - Not run in this container: the pre-commit and pre-push hooks (no =repro= or =prek=),
+      =ah --help= parity against a built =ah=, and any run of =ah sandbox= (no
+      =slirp4netns=, no user systemd manager, cgroup v1 host).
+    - Open questions for the owner:
+      - =ah sandbox= keeps the host =/dev=, so =--allow-kvm no= does not hide =/dev/kvm=.
+        The pages never claim it does; should they say so?
+      - The interactive filesystem-approval supervisor is not wired (=supervisor_tx: None=),
+        so =dynamic= mode is documented as plain file permissions. The flag help still
+        says "approval-gated reads".
+      - =specs/Configuration.md='s =[sandbox]= comments give =debug=, =containers= and =vm=
+        as =false=; the code and =specs/CLI/sandbox.md= give =true=.
+      - =specs/CLI/sandbox.md= names the mmap values =deny-all|deny-with-allowlist|allow-all=;
+        the code takes =allow|deny-with-allowlist|deny=.
+      - =--allow-nested-sandbox= is shipped per the Linux spec and proposed per the CLI spec;
+        the pages document it.
+      - =network = "brokered"= is left out of the pages: the Egress-Broker spec marks its
+        arming planned.
+      - On macOS =--allow-dynamic-domains= arms the broker but a grant fails closed, and
+        resource limits are dropped rather than refused there and on Windows.
+    - Checker gaps, for M4: =ah agent start= and =ah agent request-*= code blocks are not
+      checked; the inline check accepts hidden flags; commented TOML keys are not checked;
+      =AH_SANDBOX_*= names are checked but not the key each sets; design codes are not in
+      the forbidden-reference list.
 
 *** Key Source Files
+    - apps/docs.agent-harbor.com/app/features/sandboxing/
+    - apps/docs.agent-harbor.com/app/cli/commands/sandbox/page.mdx
+    - apps/docs.agent-harbor.com/app/guides/sandboxed-agents/
+    - apps/docs.agent-harbor.com/app/guides/troubleshooting/sandboxing/page.mdx
+    - scripts/verify-docs-sandbox-reference.mjs
+    - scripts/verify-docs-internal-links.mjs
+    - scripts/verify-docs-search-indexing.mjs
+    - tests/docs_sandbox_reference_test.mjs
+    - tests/docs_internal_links_test.mjs
+    - Justfile (user_docs_build_and_link_check)
     - agent-harbor-public/docs/
     - specs/CLI/sandbox.md
     - specs/Sandboxing/Local-Sandboxing-on-Linux.md
