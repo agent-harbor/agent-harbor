@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 /// The blocking pool's default size cap. Tokio's own default is 512; a
 /// blocking task queues once this many run. Set `AH_MAX_BLOCKING_THREADS` to
@@ -50,34 +51,132 @@ pub fn resolve_workers(requested: Option<usize>, env: Option<&str>, cpus: Option
         .max(1)
 }
 
+/// How long [`RuntimeBuilder::build`] waits for every worker to take its
+/// thread. A worker does so within milliseconds of the runtime's start, even
+/// on a loaded host; the bound only keeps a runtime whose worker never
+/// starts from hanging the process (its threads may then be misnamed, and
+/// a warning says so).
+pub const WORKER_START_BOUND: Duration = Duration::from_secs(10);
+
+/// The name of the `started`-th thread (counting from 0) a runtime with
+/// `workers` workers starts: the first `workers` are `ah-worker-0` ..
+/// `ah-worker-{workers-1}`, every later one `ah-blocking-{n}` from 0.
+#[must_use]
+pub fn thread_name(started: usize, workers: usize) -> String {
+    match started.checked_sub(workers) {
+        None => format!("{WORKER_PREFIX}{started}"),
+        Some(blocking) => format!("{BLOCKING_PREFIX}{blocking}"),
+    }
+}
+
 /// A multi-thread runtime builder with every driver enabled, the
 /// [`resolve_workers`] count of async workers (`workers` when the environment
 /// does not set one; `None` for one per CPU), named threads and the blocking
 /// pool capped at [`max_blocking_threads`].
-///
-/// Tokio starts its workers when the runtime is built, before any blocking
-/// thread exists, so the first `workers` threads it names are the workers.
-pub fn multi_thread_builder(workers: Option<usize>) -> tokio::runtime::Builder {
-    let workers = resolve_workers(
-        workers,
-        std::env::var(WORKER_THREADS_ENV).ok().as_deref(),
-        std::thread::available_parallelism().ok().map(usize::from),
-    );
-    let started = Arc::new(AtomicUsize::new(0));
-    let mut builder = tokio::runtime::Builder::new_multi_thread();
-    builder
-        .enable_all()
-        .worker_threads(workers)
-        .max_blocking_threads(max_blocking_threads())
-        .thread_name_fn(move || {
-            let n = started.fetch_add(1, Ordering::Relaxed);
-            if n < workers {
-                format!("{WORKER_PREFIX}{n}")
-            } else {
-                format!("{BLOCKING_PREFIX}{}", n - workers)
-            }
+pub fn multi_thread_builder(workers: Option<usize>) -> RuntimeBuilder {
+    RuntimeBuilder {
+        workers: resolve_workers(
+            workers,
+            std::env::var(WORKER_THREADS_ENV).ok().as_deref(),
+            std::thread::available_parallelism().ok().map(usize::from),
+        ),
+        max_blocking_threads: max_blocking_threads(),
+    }
+}
+
+/// The process runtime's settings, from [`multi_thread_builder`]; its
+/// [`build`](Self::build) names every thread for the kind of work it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuntimeBuilder {
+    workers: usize,
+    max_blocking_threads: usize,
+}
+
+impl RuntimeBuilder {
+    /// The number of async workers the runtime gets.
+    #[must_use]
+    pub fn workers(&self) -> usize {
+        self.workers
+    }
+
+    /// Builds the runtime, and returns it once every worker runs on a thread
+    /// named `ah-worker-*` (GitHub #718).
+    ///
+    /// Tokio starts each worker by queueing it as a job on its blocking pool
+    /// and starting a pool thread for it, and a pool thread takes whatever
+    /// job is oldest, whichever thread it was started for. Names are given
+    /// when a thread starts ([`thread_name`]), in start order, and a Rust
+    /// thread's name cannot change afterwards. So were blocking work queued
+    /// while a worker's job still waited, the `ah-blocking-*` thread started
+    /// for that work could take the worker's job, and the blocking work would
+    /// run on the `ah-worker-*` thread meant for the worker.
+    ///
+    /// No other job can be queued before `build` returns, and a worker parks
+    /// only on the thread that took its job. So this waits until every worker
+    /// has parked once, which an idle worker does at once: by then the first
+    /// `workers` threads, the ones named for workers, hold the workers, and
+    /// every thread started later runs blocking work only. The wait is
+    /// bounded by [`WORKER_START_BOUND`].
+    ///
+    /// One case stays outside this: `tokio::task::block_in_place` moves a
+    /// worker onto a new pool thread while the `ah-worker-*` thread runs the
+    /// blocking closure, by design.
+    ///
+    /// Every call starts a new runtime whose threads are numbered from 0.
+    ///
+    /// # Errors
+    ///
+    /// Tokio's, when it cannot create the runtime's drivers or threads.
+    pub fn build(&self) -> std::io::Result<tokio::runtime::Runtime> {
+        let workers = self.workers;
+        let started = Arc::new(AtomicUsize::new(0));
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(workers)
+            .max_blocking_threads(self.max_blocking_threads)
+            .thread_name_fn(move || thread_name(started.fetch_add(1, Ordering::Relaxed), workers))
+            .build()?;
+        let metrics = runtime.metrics();
+        let all_started = wait_until(WORKER_START_BOUND, || {
+            (0..metrics.num_workers()).all(|worker| worker_has_parked(&metrics, worker))
         });
-    builder
+        if !all_started {
+            tracing::warn!(
+                workers,
+                bound_ms = WORKER_START_BOUND.as_millis(),
+                "not every runtime worker started in time; a thread's name may not match its work"
+            );
+        }
+        Ok(runtime)
+    }
+}
+
+/// Whether `worker` has parked at least once. Tokio counts parks only where
+/// it has 64-bit atomics; elsewhere this answers yes and names stay as
+/// started.
+#[cfg(target_has_atomic = "64")]
+fn worker_has_parked(metrics: &tokio::runtime::RuntimeMetrics, worker: usize) -> bool {
+    metrics.worker_park_count(worker) > 0
+}
+
+#[cfg(not(target_has_atomic = "64"))]
+fn worker_has_parked(_metrics: &tokio::runtime::RuntimeMetrics, _worker: usize) -> bool {
+    true
+}
+
+/// Polls `done` until it answers true (then true) or `bound` has passed
+/// (then false). It is polled at least once.
+fn wait_until(bound: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + bound;
+    loop {
+        if done() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_micros(100));
+    }
 }
 
 #[cfg(test)]
@@ -162,6 +261,68 @@ mod tests {
                     "round {round}: async task ran on {name:?}; all: {async_tasks:?}"
                 );
             }
+        }
+    }
+
+    /// Threads are named in start order: the first `workers` for the
+    /// workers, every later one for blocking work, each kind from 0.
+    #[test]
+    fn threads_are_named_by_start_order_workers_first() {
+        let names: Vec<_> = (0..5).map(|started| thread_name(started, 2)).collect();
+        assert_eq!(
+            names,
+            [
+                "ah-worker-0",
+                "ah-worker-1",
+                "ah-blocking-0",
+                "ah-blocking-1",
+                "ah-blocking-2"
+            ]
+        );
+        assert_eq!(thread_name(0, 0), "ah-blocking-0");
+    }
+
+    /// The wait for the workers ends as soon as they are up, and ends anyway
+    /// (answering false) once its bound has passed, so a worker that never
+    /// starts cannot hang `build`.
+    #[test]
+    fn the_wait_for_the_workers_is_bounded() {
+        let mut polls = 0;
+        assert!(wait_until(Duration::ZERO, || {
+            polls += 1;
+            true
+        }));
+        assert_eq!(polls, 1, "polled once even with no time left");
+
+        let mut polls = 0;
+        assert!(wait_until(Duration::from_secs(60), || {
+            polls += 1;
+            polls == 3
+        }));
+        assert_eq!(polls, 3);
+
+        let started = Instant::now();
+        assert!(!wait_until(Duration::from_millis(20), || false));
+        assert!(started.elapsed() >= Duration::from_millis(20));
+    }
+
+    /// `build` hands back a runtime whose every worker has started, and each
+    /// call numbers its own threads from 0.
+    #[test]
+    fn build_returns_once_every_worker_has_started() {
+        let builder = multi_thread_builder(Some(3));
+        assert_eq!(builder.workers(), 3);
+        for _ in 0..2 {
+            let runtime = builder.build().unwrap();
+            let metrics = runtime.metrics();
+            assert_eq!(metrics.num_workers(), 3);
+            assert!((0..3).all(|worker| worker_has_parked(&metrics, worker)));
+            let blocking = runtime.block_on(async {
+                tokio::task::spawn_blocking(|| std::thread::current().name().map(str::to_owned))
+                    .await
+                    .unwrap()
+            });
+            assert_eq!(blocking.as_deref(), Some("ah-blocking-0"));
         }
     }
 
