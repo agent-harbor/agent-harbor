@@ -140,6 +140,7 @@
 
 *** Outstanding Tasks
     - [ ] Build the row with the attribution above, and its story (feedback.md section 9).
+    - [ ] Not started in the 2026-12-10 run, blocked on three gaps: the task page does not know the signed-in account (WBG-M6's =self= and =owner= gap), so "You" cannot be decided; the REST client's =FeedbackResponseItem= carries no =respondedBy=; and FB-20 does not say how the answer's copy in the session's own events is told apart from the answered row, so "one row per answer" has no rule to dedupe by (spec and API decisions).
 
 ** WBG-M5: The cloud-coding wrapper never fetches tsx at run time
    :PROPERTIES:
@@ -213,6 +214,7 @@
     - [ ] Not done (the review of 7cae86b202): =hasOtherHuman= does not count a =session_resumed= =participant_id= as a participant, since that field can hold a display name (=cross_agent_messaging.rs=); a sub-agent prompt that was not merged into its spawn is still a human row (=authorOf= checks the user category before the sub-agent call), as is an unmatched =<task-notification>= input.
     - [ ] No page passes =self= or =owner= to =ActivityFeed= yet: the WebUI's session data carries no owner account id and the task page does not hand the feed the signed-in account. Until it does, every =user_input= with an account id is an =operator= row and an unattributed one is =self= only in a session whose inputs carry no account id. Wiring both needs the session's owner in the REST session model (a spec and API decision).
     - [ ] Not run here (=ah= not on PATH): =gui-styles.test.ts= and =pipe-bytes.test.tsx= (their imports load an =ah-recording:= fixture), and the recorded fixtures' stories.
+    - [ ] The fifth review (5e2c483d3c): a =session_resumed= =participant_id= is keyed as an account id (=id:=), so a hub that puts a display name there gives that person a second colour beside their name-only =user_input= rows (=name:=). The event names the field an id; whether the feed should match it against names is not settled (an API decision, with =hasOtherHuman= above).
 
 ** WBG-M7: Rows after a pending fork keep readable text
    :PROPERTIES:
@@ -315,12 +317,12 @@
     - test_name: a failed read shows the error banner with Retry, never the empty board; shows skeleton rows while the first read runs, and the empty board only after an empty read; sorts by a clicked header, which names its direction in aria-sort; filters coding by task type; Research has its own ratings and no coding filters
       file: webui/app/src/pages/__tests__/leaderboard-page-view.test.tsx
       description: The View over the VM and the stand-in: the error banner (=role="alert"=) with Retry, no "No battles yet" and no table; Retry shows the rows; a failed later read keeps them under the banner, =data-stale=, with their "Last updated" time; a never-answering read shows skeleton rows (=aria-busy=), an empty read the empty board (control); =aria-sort= follows the clicked header and the row keeps its rank; the task-type select lists the five task types, and the Research tab shows the Research ratings without the coding filters.
-      status: passing 2026-12-10 31db60a2d4 (in the 11/11 above; first on 805d5cc14b). New with the View; the review's additions (the focused Retry staying through the retry, the stale caption, no opacity, =scope="col"=) failed on 12dfde368a's View.
+      status: passing 2026-12-10 68741475e5 (=timeout 600 yarn workspace ah-webui-ssr-sidecar run test:run src/pages/__tests__/leaderboard-page-view.test.tsx src/pages/workspace-index/__tests__/workspace-index-page.test.tsx=, 19/19; before on 31db60a2d4 and 805d5cc14b). New with the View; the review's additions (the focused Retry staying through the retry, the stale caption, no opacity, =scope="col"=) failed on 12dfde368a's View. The fifth review's addition, the focus on the page heading after a successful Retry, failed on 78c51efe0b: "expected <body> to be <h2>".
 
 *** Implementation Details
     - The VM keeps the last successful read of each filter (category, language, task type, period; a memo with key equality, so an equal filter reads nothing) and the newest failure with its filter; only the newest read may answer (a generation count). =status= is =error= while the current filter's newest read failed, =loading= while the filter has no read yet, =empty= for a read with no ratings, else =ready=; =stale= is an error over earlier rows (not over an empty read). The failure stays until a read of its filter answers, so Retry keeps the banner, its focused button (=retrying=: "Retrying…", =aria-busy=, a second click reads nothing) and the stale rows up. A read for a filter that has rows keeps them while it runs (no skeletons).
     - The rows are sorted by =sort= (=column=, =direction=); a column's first click takes its natural direction (names and rank ascending, numbers descending), the next reverses it; ties keep rank order. =rankOf= is a row's place in an ELO-descending copy of the read (equal ELOs in the read's order), so the Rank cell is the ELO place whatever the sort or the server's order.
-    - The View's headers are buttons in =<th aria-sort>= with a decorative arrow; the task-type select (=CODING_TASK_TYPES= in the shared leaderboard view model) shows for coding beside the language; while loading the table shows six skeleton rows (=aria-busy=); an error shows the shared =SignInMessage= error banner (the SET-8 reference) with Retry, and stale rows under it at full contrast (=data-stale=, a caption "Stale: these rows are from the last read, <time>."); "No battles yet" only for =empty=. Headers have =scope="col"=; skeleton rows are =aria-hidden=.
+    - The View's headers are buttons in =<th aria-sort>= with a decorative arrow; the task-type select (=CODING_TASK_TYPES= in the shared leaderboard view model) shows for coding beside the language; while loading the table shows six skeleton rows (=aria-busy=); an error shows the shared =SignInMessage= error banner (the SET-8 reference) with Retry, and stale rows under it at full contrast (=data-stale=, a caption "Stale: these rows are from the last read, <time>."); "No battles yet" only for =empty=. Headers have =scope="col"=; skeleton rows are =aria-hidden=. When the banner leaves while its Retry holds the focus, the page heading (out of the tab order) takes it.
     - The stand-in serves Research ratings and can fail (=failWith=) or never answer (=pending=); the stories =ResearchLeaderboard=, =SortedByWinRate=, =Loading= and =Error= render the production View and VM over it.
 
 *** Key Source Files
@@ -336,6 +338,8 @@
     - [ ] Not done, beyond this milestone but in ARENA-23..27: medal glyphs for the podium, model marks, provider dots, the relative "Last updated" time.
     - [ ] The stand-in ignores the language and the task type, so in the stories the selects change nothing visible (the reads do carry them).
     - [ ] Not run here (fleet host): the Storybook captures of =pages-leaderboard--loading=, =--error=, =--sorted-by-win-rate=, =--research-leaderboard= and the WebUI Playwright suites.
+    - [ ] The fifth review: a read that never answers keeps Retry at "Retrying…" until the filter changes; ARENA-29 sets no timeout for a read (a spec decision). The focus target after a successful Retry, the page heading, is also not named by the spec.
+    - [ ] A return to a filter whose newest read failed reads again and shows "Retrying…" without a click; the banner and the stale caption both name the last read's time.
 
 ** WBG-M10: A raw-LLM reference fixture whose Turn tab has content
    :PROPERTIES:
@@ -392,20 +396,30 @@
    :END:
 
 *** Deliverables
-    - [ ] Below the width at which the even split would leave the centre under its 360 px minimum beside an open right sidebar of its 220 px minimum, the task page opens with the right sidebar collapsed (its toggle visible); opened, the sidebar takes what the centre leaves above 360 px and overlays the centre when that is under 220 px ([[file:../specs/Design-System/WebUI/task-details.md][task-details.md]] § 3.1, TDP-18). Today =TaskDetailsShell= opens it and only narrows it.
+    - [x] Below the width at which the even split would leave the centre under its 360 px minimum beside an open right sidebar of its 220 px minimum, the task page opens with the right sidebar collapsed (its toggle visible); opened, the sidebar takes what the centre leaves above 360 px and overlays the centre when that is under 220 px ([[file:../specs/Design-System/WebUI/task-details.md][task-details.md]] § 3.1, TDP-18). Today =TaskDetailsShell= opens it and only narrows it.
 
 *** Verification
     - test_name: the_task_page_opens_with_the_right_sidebar_collapsed_at_900
       file: webui/app/src/components/task-details/__tests__/TaskDetailsShell.test.tsx
       description: The shell at 900 px with no saved widths starts with the right sidebar collapsed and the centre at least 360 px; opening it gives a right sidebar of at least 220 px and a centre of at least 360 px. Control: at 1280 px both are open and the centre and right sidebar are equal within 1 px.
-      status: pending
+      status: passing 2026-12-10 78c51efe0b (=timeout 900 yarn workspace ah-webui-ssr-sidecar run test:run src/components/task-details/__tests__/TaskDetailsShell.test.tsx src/components/task-details/__tests__/InstructionsCard.test.tsx=, 88/88). Red first on 461af1f9f6: 2 failures, "expected true to be false" (the right sidebar open at 900 px; still shown after a widening past the crowded width); the 1280 px control passed there. The test also narrows to 850 px, where the opened sidebar overlays the centre (=data-over-centre=, 220 px) and the centre stays at least 360 px, and widens back to 1280 px. Its control is "at 1280 px opens both sidebars, the centre and the right sidebar equal"; "a window widened past the crowded width shows the right sidebar the width hid" covers the way back.
+
+*** Implementation Details
+    - =shell-layout.ts= gains =rightSidebarCrowded= (the room right of the left sidebar and its handle, less the right handle, split evenly with the right sidebar at its 220 px minimum, would leave the centre under 360 px) and =rightSidebarOverCentre= (the room less the centre's 360 px is under the right sidebar's 220 px). Both read the left sidebar's current width, dragged or default, and count it only while it shows.
+    - =TaskDetailsShell= hides the right sidebar with the layout reason when a side-by-side window enters the crowded range, the first measurement included, and fits both sidebars again when it leaves it, so a sidebar the width hid comes back; a sidebar the operator closed stays closed (the existing reasons).
+    - Opened while crowded, the right sidebar keeps its 220 px minimum: when the centre would drop under 360 px it floats over the centre's right edge (=absolute=, a left border and a shadow, =data-over-centre=, no resize handle) and the centre keeps the full room; otherwise it takes what the centre leaves above 360 px through the existing excess rule.
+    - With the defaults (left 288 px) the crowded range ends at 1016 px and the overlay below 876 px.
 
 *** Key Source Files
-    - webui/shared/src/components/task-details/TaskDetailsShell.tsx - the default widths and the excess rule.
-    - webui/shared/src/lib/shell-layout.ts - =SIDEBAR_MIN_WIDTH_PX=, =CENTER_MIN_WIDTH_PX=.
+    - webui/shared/src/components/task-details/TaskDetailsShell.tsx - the default widths, the excess rule, the crowded effect and the overlaid right sidebar.
+    - webui/shared/src/lib/shell-layout.ts - =SIDEBAR_MIN_WIDTH_PX=, =CENTER_MIN_WIDTH_PX=, =rightSidebarCrowded=, =rightSidebarOverCentre=.
+    - webui/app/src/components/task-details/__tests__/TaskDetailsShell.test.tsx - the test above, in "the width hides sidebars".
 
 *** Outstanding Tasks
-    - [ ] Write the test above first; it fails on today's shell, which opens the right sidebar at 900 px.
+    - [x] Write the test above first; it fails on today's shell, which opens the right sidebar at 900 px.
+    - [ ] The crowded rule reads the left sidebar's dragged width, so a wide left sidebar collapses the right one at widths above 1016 px; TDP-18 names the even split but not whether a dragged left sidebar moves the threshold (a spec decision).
+    - [ ] The overlaid right sidebar is not modal: no scrim, no focus trap and Escape does not close it, unlike the narrow-window overlay; task-details.md § 3.1 does not say which it is.
+    - [ ] Not run here (fleet host): the Storybook captures of the task page at 900 px and the WebUI Playwright suites.
 
 ** WBG-M13: A queued instruction can be sent with the pointer while the agent works
    :PROPERTIES:
@@ -493,6 +507,7 @@
     - [x] Write the test above first; it fails on today's page, whose crumb names the selected workspace.
     - [ ] Choosing the selected workspace in the popup while on another workspace's page does nothing (it is already selected); whether it should open the selected workspace's index page is not settled by WSIX-AREQ8 (a spec decision).
     - [ ] Not run here: =app-shell-layout.test.tsx=, =app-shell-rings.test.tsx= and =shell-top-bar-stories.test.tsx= (their imports load an =ah-recording:= fixture and =ah= is not on PATH), the Storybook captures and the WebUI Playwright suites (fleet host).
+    - [ ] The fifth review: the live switcher services (=lib/workspace-switcher-live.ts=) list no workspaces, so in the live app the crumb names the page's workspace by its id (and initials from it), not its name. Naming it needs a workspace read the live services do not have yet.
 
 ** WBG-M15: The status bar holds no page chip but the inbox strip
    :PROPERTIES:
