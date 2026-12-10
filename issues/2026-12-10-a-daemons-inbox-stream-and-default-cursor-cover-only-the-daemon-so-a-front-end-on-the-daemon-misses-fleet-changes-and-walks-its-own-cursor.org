@@ -4,7 +4,7 @@
   :PROPERTIES:
   :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents @ 85225edc19 (cross-repo consistency review, reading; not run)
+  :observed_in: agent-harbor @ 85225edc19
   :area: crates/ah-rest-server/src/handlers/inbox_events.rs, crates/ah-rest-server/src/handlers/inbox.rs (=move_inbox_cursor=, =cursor_key=), crates/ah-rest-server/src/inbox_cursors.rs, crates/ah-rest-server/src/fleet_upstream.rs
   :spec: specs/REST-Service/API.md § The inbox stream, § Inbox cursors (FES-AREQ11); specs/Inbox-Prioritization.md § The daemon's merged inbox, § CLI and Streaming; specs/Self-Hosted-Fleet.md (the local daemon is the only server local surfaces talk to)
   :kind: contradiction
@@ -78,8 +78,9 @@
   - =specs/Self-Hosted-Fleet.md:1316-1321=, =:1338-1340=;
   - =crates/ah-rest-server/src/handlers/inbox_events.rs:36-38=, =:286-296=;
     =handlers/inbox.rs:141= (the merged read), =:252-304=;
-    =inbox_cursors.rs:245-268=, =:283-310=; =fleet_upstream.rs= (the inbox read is the
-    only inbox call).
+    =inbox_cursors.rs:245-268=, =:283-310=; =fleet_upstream.rs= (an inbox read and item
+    priority/claim/release/stop-manager calls; nothing for the inbox stream or
+    cursors).
 
   Read at codetracer-pm =6ff9afac=: =spec/GUI/Agent-Harbor-Front-End.md:126-147=,
   =:497-530=. Read at nim-agents-isonim-viewmodels =c0b52730= (pinned by
@@ -99,6 +100,14 @@
     covers the session list, the lifecycle feed and the session events. It does
     not cover the inbox stream or cursors.
 
+* Related
+
+  - codetracer-pm =issues/2026-12-10-codetracers-inbox-walk-assumes-the-local-daemon-shares-the-default-cursor-and-stream-across-devices.md=
+    (the CodeTracer side of this mismatch, cross-linked).
+  - =issues/2026-11-27-the-local-daemon-lists-no-other-hosts-sessions-so-the-operators-default-server-is-not-federated.org=
+    (the same federation expectation, for sessions).
+  - Ledger: =docs/audits/2026-12-10-consistency-review-xc-ah-ct.md=.
+
 * Trigger
 
   The operator's workstation runs a daemon connected to a hub, and CodeTracer
@@ -111,14 +120,6 @@
   2. The operator presses Next twice in the hub's WebUI on a laptop, then Next
      in CodeTracer. CodeTracer moves the daemon's =default= cursor from where
      the daemon last left it, and lands on the first item, not the third.
-
-* Related
-
-  - codetracer-pm =issues/2026-12-10-codetracers-inbox-walk-assumes-the-local-daemon-shares-the-default-cursor-and-stream-across-devices.md=
-    (the CodeTracer side of this mismatch, cross-linked).
-  - =issues/2026-11-27-the-local-daemon-lists-no-other-hosts-sessions-so-the-operators-default-server-is-not-federated.org=
-    (the same federation expectation, for sessions).
-  - Ledger: =docs/audits/2026-12-10-consistency-review-xc-ah-ct.md=.
 
 * Confirmation
 

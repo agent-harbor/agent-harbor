@@ -1,9 +1,10 @@
 # Cross-repo consistency review: Agent Harbor ↔ CodeTracer (review-xc-ah-ct), 2026-12-10
 
-This review was run by the session `gpu-server-002:review-xc-ah-ct@audit-mgr` at
-cloud-mgr's direction. It reads documents from both products that describe the
-same interface from opposite sides, and lists where the two descriptions
-disagree. The same ledger is in both repositories:
+<!-- cspell:ignore Omnibox unsignalled codetracers deepreview -->
+
+This review was run by the session `review-xc-ah-ct` at cloud-mgr's direction.
+It reads documents from both products that describe the same interface from
+opposite sides, and lists where the two descriptions disagree. The same ledger is in both repositories:
 
 - agent-harbor `docs/audits/2026-12-10-consistency-review-xc-ah-ct.md`
 - codetracer-pm `Measurements/2026-12-10-consistency-review-xc-ah-ct.md`
@@ -22,7 +23,7 @@ disagree. The same ledger is in both repositories:
   landed.
 - **How it was done:** reading and `rg` over each tip's tree. Nothing was built or
   run.
-- **Checking:** every finding was checked by a second Claude Opus sub-agent that had
+- **Checking:** every finding was checked by a second, independent reader that had
   not seen the finder's reasoning. Only findings it upheld were filed, with its
   corrections applied.
 - **De-duplication:** both `issues/` trees were searched, and audit-mgr's
@@ -30,23 +31,23 @@ disagree. The same ledger is in both repositories:
 
 ## Document pairs checked
 
-| CodeTracer side (codetracer-pm) | Agent Harbor side (agent-harbor) |
-|---|---|
+| CodeTracer side (codetracer-pm)                                                                                                         | Agent Harbor side (agent-harbor)                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| --------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `spec/GUI/Agent-Harbor-Front-End.md`: connecting, credentials, D92, session list, tabs, driving, Next/Prev, inbox group, unread servers | `specs/REST-Service/API.md`: List Sessions, Stop / Cancel, Interrupt, Inbox, the inbox stream, inbox cursors and Fast Next/Prev, Logs and Events (resume), the lifecycle feed, Authentication. Also `specs/Inbox-Prioritization.md` (fleet merge, auto-switch FES-AREQ7, CLI and Streaming), `specs/Auto-Daemonization.md` (PID file), `specs/Self-Hosted-Fleet.md`, `specs/CLI/inbox.md`, `specs/Glossary.md`, `specs/UI-Introspection-and-Steering-Broker.md` (FES-AREQ6) |
-| `spec/GUI/2026-11-30-Agent-Harbor-Session-Driving-Gap-Analysis.md` | `specs/REST-Service/API.md` (prompt, feedback, permissions, interrupt, pause/resume, cursors) |
-| `spec/GUI/Commands-And-Omnibox.md`: result commands, search providers, agent composer | `specs/Input-Commands.md`, `specs/Slint-Tier1-Launcher-PRD.md`, `specs/Extensions.md`, and API.md (autocomplete, chat) |
-| `spec/DeepReview/Agentic-Coding-Integration.md`: ACI-AREQ3, §4.4, §6.6-§6.8, §7, §8.1; plus `spec/DeepReview/CLI-Reference.md` | `specs/Session-Routing.md`; API.md (Create Task, task-level controls, event history, manager conversations); `specs/Session-Activity-States.md`, `specs/Executor-Enrollment.md`, `specs/Agent-Notification-Channel.md`, `specs/Agent-Session-Supervision.md` |
-| `spec/Planned-Features/CodeTracer-Scoped-Credentials.md`: §2.9, §2.10, §8.1, §8.4, §9 | `specs/Negotiated-Access-Standard.md`. No Agent Harbor-side vocabulary registry exists, and no disagreement was found |
+| `spec/GUI/2026-11-30-Agent-Harbor-Session-Driving-Gap-Analysis.md`                                                                      | `specs/REST-Service/API.md` (prompt, feedback, permissions, interrupt, pause/resume, cursors)                                                                                                                                                                                                                                                                                                                                                                               |
+| `spec/GUI/Commands-And-Omnibox.md`: result commands, search providers, agent composer                                                   | `specs/Input-Commands.md`, `specs/Slint-Tier1-Launcher-PRD.md`, `specs/Extensions.md`, and API.md (autocomplete, chat)                                                                                                                                                                                                                                                                                                                                                      |
+| `spec/DeepReview/Agentic-Coding-Integration.md`: ACI-AREQ3, §4.4, §6.6-§6.8, §7, §8.1; plus `spec/DeepReview/CLI-Reference.md`          | `specs/Session-Routing.md`; API.md (Create Task, task-level controls, event history, manager conversations); `specs/Session-Activity-States.md`, `specs/Executor-Enrollment.md`, `specs/Agent-Notification-Channel.md`, `specs/Agent-Session-Supervision.md`                                                                                                                                                                                                                |
+| `spec/Planned-Features/CodeTracer-Scoped-Credentials.md`: §2.9, §2.10, §8.1, §8.4, §9                                                   | `specs/Negotiated-Access-Standard.md`. No Agent Harbor-side vocabulary registry exists, and no disagreement was found                                                                                                                                                                                                                                                                                                                                                       |
 
-## Findings filed (6, the cap)
+## Findings filed (5; the cap is 6)
 
-| # | Severity | Mismatch | Should change | Issue(s) |
-|---|---|---|---|---|
-| A | medium | §6.8 says the key is "sent as X-API-Key", and the worktree runtime's Stop and evidence read do send it so. Agent Harbor reads only `Authorization: ApiKey` / `Bearer`. Against a server that requires a key, Stop answers 401 while the agent keeps running, and DeepReview never opens. A hosted Agent Harbor accepts no ApiKey at all. **Authentication: reported to audit-mgr.** It fails closed; nothing is exposed. | codetracer-pm (spec) and codetracer (code) | codetracer-pm `issues/2026-12-10-the-worktree-runtimes-stop-and-evidence-read-send-the-agent-harbor-key-as-x-api-key-which-agent-harbor-does-not-read.md` |
-| B | medium | CodeTracer reads only the local daemon, and walks the `default` cursor as "the one walk … across devices", reconciled through the inbox stream. The daemon's stream covers only its own items, and its cursors live in its own store, so fleet changes go unsignalled and the walk splits between servers. | agent-harbor first; codetracer-pm qualifies its text | agent-harbor `issues/2026-12-10-a-daemons-inbox-stream-and-default-cursor-cover-only-the-daemon-so-a-front-end-on-the-daemon-misses-fleet-changes-and-walks-its-own-cursor.org`; codetracer-pm `issues/2026-12-10-codetracers-inbox-walk-assumes-the-local-daemon-shares-the-default-cursor-and-stream-across-devices.md` |
-| C | medium | API.md:2997 maps `DELETE /api/v1/tasks/{id}` onto the session `DELETE`, which deletes the session from every channel. The code, the rest of that section, Agent Harbor's own test and CodeTracer's Stop (§6.8, "the session then reads as cancelled") all keep the session as `cancelled`. | agent-harbor (API.md, Executor-Enrollment.md) | agent-harbor `issues/2026-12-10-api-md-says-deleting-a-task-deletes-its-sessions-but-the-task-route-cancels-them-and-keeps-them.org` |
-| D | medium | `ct agent evidence`, `end-of-turn` and `review collect` take the session from `CODETRACER_AGENT_*`, which "the agent's harness already set". Agent Harbor, the §6.8 harness, sets only `AH_SESSION_ID`. The launch prompt works around this with an unspecified `--session <tab id>`. The hook path and the RV-6 session reference fail. | codetracer-pm (and optionally codetracer code) | codetracer-pm `issues/2026-12-10-the-deepreview-handoff-says-the-agent-harness-sets-codetracer-agent-session-id-but-agent-harbor-sets-no-such-variable.md` |
-| E | low | Session-Routing.md says a composer's prompt reaches the hub "as the user typed". CodeTracer's ACI-AREQ3 router may cite on-screen context in what it passes on. Agent Harbor's rule 5 ("a composer asks the user") has no wire form on the manager route. The CodeTracer-specific text also breaks specs/AGENTS.md:80. | agent-harbor | agent-harbor `issues/2026-12-10-session-routing-says-a-composers-prompt-reaches-the-hub-as-typed-and-a-composer-asks-the-user-but-no-route-carries-either.org` |
+| #   | Severity | Mismatch                                                                                                                                                                                                                                                                                                                                                                                                                 | Should change                                        | Issue(s)                                                                                                                                                                                                                                                                                                                  |
+| --- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A   | medium   | §6.8 says the key is "sent as X-API-Key", and the worktree runtime's Stop and evidence read do send it so. Agent Harbor reads only `Authorization: ApiKey` / `Bearer`. Against a server that requires a key, Stop answers 401 while the agent keeps running, and DeepReview never opens. A hosted Agent Harbor accepts no ApiKey at all. **Authentication: reported to audit-mgr.** It fails closed; nothing is exposed. | codetracer-pm (spec) and codetracer (code)           | codetracer-pm `issues/2026-12-10-the-worktree-runtimes-stop-and-evidence-read-send-the-agent-harbor-key-as-x-api-key-which-agent-harbor-does-not-read.md`                                                                                                                                                                 |
+| B   | medium   | CodeTracer reads only the local daemon, and walks the `default` cursor as "the one walk … across devices", reconciled through the inbox stream. The daemon's stream covers only its own items, and its cursors live in its own store, so fleet changes go unsignalled and the walk splits between servers.                                                                                                               | agent-harbor first; codetracer-pm qualifies its text | agent-harbor `issues/2026-12-10-a-daemons-inbox-stream-and-default-cursor-cover-only-the-daemon-so-a-front-end-on-the-daemon-misses-fleet-changes-and-walks-its-own-cursor.org`; codetracer-pm `issues/2026-12-10-codetracers-inbox-walk-assumes-the-local-daemon-shares-the-default-cursor-and-stream-across-devices.md` |
+| C   | medium   | API.md:2997 maps `DELETE /api/v1/tasks/{id}` onto the session `DELETE`, which deletes the session from every channel. The code, the rest of that section, Agent Harbor's own test and CodeTracer's Stop (§6.8, "the session then reads as cancelled") all keep the session as `cancelled`.                                                                                                                               | agent-harbor (API.md, Executor-Enrollment.md)        | agent-harbor `issues/2026-12-10-api-md-says-deleting-a-task-deletes-its-sessions-but-the-task-route-cancels-them-and-keeps-them.org`                                                                                                                                                                                      |
+| D   | medium   | `ct agent evidence`, `end-of-turn` and `review collect` take the session from `CODETRACER_AGENT_*`, which "the agent's harness already set". Agent Harbor, the §6.8 harness, sets only `AH_SESSION_ID`. The launch prompt works around this with an unspecified `--session <tab id>`. The hook path and the RV-6 session reference fail.                                                                                 | codetracer-pm (and optionally codetracer code)       | codetracer-pm `issues/2026-12-10-the-deepreview-handoff-says-the-agent-harness-sets-codetracer-agent-session-id-but-agent-harbor-sets-no-such-variable.md`                                                                                                                                                                |
+| E   | low      | Session-Routing.md says a composer's prompt reaches the hub "as the user typed". CodeTracer's ACI-AREQ3 router may cite on-screen context in what it passes on. Agent Harbor's rule 5 ("a composer asks the user") has no wire form on the manager route. The CodeTracer-specific text also breaks specs/AGENTS.md:80.                                                                                                   | agent-harbor                                         | agent-harbor `issues/2026-12-10-session-routing-says-a-composers-prompt-reaches-the-hub-as-typed-and-a-composer-asks-the-user-but-no-route-carries-either.org`                                                                                                                                                            |
 
 ## Deferred (ranked)
 
@@ -84,7 +85,7 @@ disagree. The same ledger is in both repositories:
    - Its "Interrupt the current turn: **none**" and "Inbox cursors … **Not mounted**"
      (`2026-11-30-Agent-Harbor-Session-Driving-Gap-Analysis.md:225-226`, G6 at `:290`, G9) no
      longer hold.
-   - API.md now specifies `POST /api/v1/sessions/{id}/interrupt` (`:2118-2170`).
+   - API.md now proposes `POST /api/v1/sessions/{id}/interrupt` (`:2118-2170`).
    - `server.rs:2531-2539@85225edc` mounts the cursor routes.
    - Conversely, Agent Harbor's own cursor section still says "not landed"
      (`API.md:3840-3842`).
@@ -99,15 +100,9 @@ disagree. The same ledger is in both repositories:
 
 ## Outside this pass's scope, forwarded
 
-- **Security lead, internal to CodeTracer; reported to audit-mgr and not filed
-  here.**
-  - The desktop app loads the first `.config.yaml` found walking up from the opened
-    folder (`spec/Configuration/CodeTracer-Configuration.md:30-33`).
-  - A cloned repository can therefore set `agentHarbor.baseUrl`.
-  - If the key comes from `CODETRACER_AGENT_HARBOR_API_KEY`, it is sent to the
-    server that repository chose.
-- **Related, not a duplicate:** the 2026-12-10 codetracer-pm issue that the renderer
-  receives `agentHarbor.apiKey` (area ct-cli-gui).
+- **A security lead internal to CodeTracer was reported to audit-mgr. It is not filed
+  or described here.**
+- A related CodeTracer record (codetracer-pm, area ct-cli-gui), not a duplicate.
 
 ## Could not check
 

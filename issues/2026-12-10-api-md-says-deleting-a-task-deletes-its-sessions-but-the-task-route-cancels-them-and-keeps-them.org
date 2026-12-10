@@ -4,7 +4,7 @@
   :PROPERTIES:
   :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents @ 85225edc19 (cross-repo consistency review, reading; not run)
+  :observed_in: agent-harbor @ 85225edc19
   :area: specs/REST-Service/API.md (§ Task-level Pause / Resume / Stop), specs/Executor-Enrollment.md, crates/ah-rest-server/src/handlers/tasks.rs (=cancel_task=, =task_lifecycle_fanout=)
   :spec: specs/REST-Service/API.md § Stop / Cancel, § Task-level Pause / Resume / Stop
   :kind: contradiction
@@ -30,7 +30,7 @@
 
   =specs/Executor-Enrollment.md:2187-2189@85225edc= repeats the mapping and
   builds on it: "a session ends when it is deleted: =DELETE /api/v1/sessions/{id}=,
-  which =DELETE /api/v1/tasks/{id}= fans out to". In the same sentence it also
+  which =DELETE /api/v1/tasks/{id}= fans out to". In the same passage it also
   says "deleting a task leaves its sessions".
 
   The code does not delete. =DELETE /api/v1/tasks/{id}= is =cancel_task=
@@ -82,6 +82,11 @@
   the Executor-Enrollment passage and Agent Harbor's own lifecycle test, and it
   found nothing that reconciles line 2997 with the code.
 
+* Related
+
+  - Cross-repo consistency ledger: =docs/audits/2026-12-10-consistency-review-xc-ah-ct.md=.
+  - CodeTracer needs no change: its spec and code match Agent Harbor's code.
+
 * Trigger
 
   An implementer who builds or refactors task cancel from line 2997 routes
@@ -92,18 +97,14 @@
   task cancel ends the hosted placement does not hold today, because the task
   route deletes no session row.
 
-* Related
-
-  - Cross-repo consistency ledger: =docs/audits/2026-12-10-consistency-review-xc-ah-ct.md=.
-  - CodeTracer needs no change: its spec and code match Agent Harbor's code.
-
 * Confirmation
 
-  Not yet confirmed as a behaviour defect, because the code is right and the text
-  is wrong. The test that pins the code's reading already exists: in
-  =crates/ah-rest-server/tests/complete_rest_m2_task_lifecycle.rs=, after =DELETE /api/v1/tasks/{id}=,
-  =GET /api/v1/sessions/{id}= answers =200= with =status: cancelled=, and
-  the session still appears in =GET /api/v1/sessions=. Add that second
-  assertion if it is missing. The fix is to line 2997 and to
-  Executor-Enrollment.md:2187-2189. A reviewer confirms it by checking that
+  Not yet confirmed. The code is right and the text is wrong. The test closest
+  to the code's reading exists: =e2e_complete_rest_m2_cancel_kills_running_processes=
+  in =crates/ah-rest-server/tests/complete_rest_m2_task_lifecycle.rs= reads the
+  session's event history back with a =cancelled= status after
+  =DELETE /api/v1/tasks/{id}=. It asserts neither =GET /api/v1/sessions/{id}=
+  nor the list. Add both: =GET /api/v1/sessions/{id}= answers =200= with
+  =status: cancelled=, and the session is still in =GET /api/v1/sessions=. The
+  fix is to line 2997 and to Executor-Enrollment.md:2187-2189. A reviewer confirms it by checking that
   no passage of API.md still maps the task's cancel onto the session's delete.

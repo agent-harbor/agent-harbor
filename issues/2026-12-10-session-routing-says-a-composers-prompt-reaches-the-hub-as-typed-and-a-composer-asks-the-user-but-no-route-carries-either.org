@@ -4,8 +4,8 @@
   :PROPERTIES:
   :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents @ 85225edc19 (cross-repo consistency review, reading; not run)
-  :area: specs/Session-Routing.md (§ How a session is routed, rules 4-5; § Relation to the CodeTracer composer), specs/REST-Service/API.md (=POST /api/v1/manager/conversations=)
+  :observed_in: agent-harbor @ 85225edc19
+  :area: specs/Session-Routing.md (§ How a session is routed, rules 4-5; § Relation to the CodeTracer composer), specs/REST-Service/API.md
   :spec: specs/Session-Routing.md; specs/AGENTS.md (Front-end independence)
   :kind: contradiction
   :severity: low
@@ -56,7 +56,7 @@
 
 * Expected
 
-  Agent Harbor owns hub routing and the manager entry. Proposed:
+  Not specified. Proposed (Agent Harbor owns hub routing and the manager entry):
   - Session-Routing.md defines "verbatim" as the text the composer submits, which
     may include what the composer chose to cite. Alternatively, it gives
     router-only context its own field, which never reaches the agent. It states
@@ -85,6 +85,10 @@
   - So the defect is the gloss "the one the user typed", and the missing wire form
     for rules 4-5. The reader rated it low.
 
+* Related
+
+  - Ledger: =docs/audits/2026-12-10-consistency-review-xc-ah-ct.md=.
+
 * Trigger
 
   SR-M3 is built to the text, with a test that the first prompt equals what was
@@ -93,14 +97,10 @@
   approved, or the test calls the cited prompt a violation. With two hubs and an
   ambiguous prompt, the composer has no answer from which to ask the user.
 
-* Related
-
-  - Ledger: =docs/audits/2026-12-10-consistency-review-xc-ah-ct.md=.
-
 * Confirmation
 
-  Not yet confirmed, because it is a text defect in planned work. It is confirmed
-  when SR-M3's design names the composer's entry route. A reviewer then checks
+  Not yet confirmed. It is a text defect in planned work. It is confirmed when
+  SR-M3's design names the composer's entry route. A reviewer then checks
   three things:
   - the route's request separates submitted text from router-only context;
   - its answer can be "cannot tell" with candidates;
