@@ -675,8 +675,9 @@ fn workspace_line(workspace: &BranchWorkspace) -> String {
         None => String::new(),
     };
     let gone = if workspace_is_gone(workspace) {
-        "\n      ! its workspace is gone: destroyed outside `ah branch rm` (for example by \
-         `ah gc zfs-snapshots`); `ah branch rm` removes this record"
+        "\n      ! its workspace is not there: its clone is unmounted or was destroyed \
+         outside `ah branch rm` (for example by `ah gc zfs-snapshots`); check `zfs list` \
+         before removing anything"
     } else {
         ""
     };
@@ -686,15 +687,16 @@ fn workspace_line(workspace: &BranchWorkspace) -> String {
     )
 }
 
-/// Whether a branch's recorded workspace is gone although its record is not
+/// Whether a branch's recorded workspace is not there although its record is
 /// (`specs/Task-Resource-Management.md`, "Leases alone never destroy a
-/// branch"): its ZFS clone was destroyed by something other than
-/// `ah branch rm`, and the record must say so rather than list the branch as
-/// if nothing had happened. Only a ZFS clone is judged: its mount point is in
-/// the host's mount table, where a view another provider keeps inside its own
-/// mount namespace is not.
+/// branch"): its ZFS clone is unmounted, or was destroyed by something other
+/// than `ah branch rm`, and the record must say so rather than list the branch
+/// as if nothing had happened. Only a ZFS clone is judged: its mount point is
+/// in the host's mount table, where a view another provider keeps inside its
+/// own mount namespace is not. A path that cannot be checked (permission) is
+/// not reported, since nothing is known of it.
 fn workspace_is_gone(workspace: &BranchWorkspace) -> bool {
-    workspace.provider == "zfs" && !Path::new(&workspace.exec_path).exists()
+    workspace.provider == "zfs" && matches!(Path::new(&workspace.exec_path).try_exists(), Ok(false))
 }
 
 /// The recorded-locator fields of a branch's JSON row, `null` when this host
@@ -4824,7 +4826,7 @@ mod tests {
         assert!(!Path::new(&destroyed.exec_path).exists());
         assert!(workspace_is_gone(&destroyed));
         assert!(
-            workspace_line(&destroyed).contains("its workspace is gone"),
+            workspace_line(&destroyed).contains("its workspace is not there"),
             "{}",
             workspace_line(&destroyed)
         );
