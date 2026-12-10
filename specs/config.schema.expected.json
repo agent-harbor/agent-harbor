@@ -7415,7 +7415,7 @@
     "server": {
       "default": [],
       "items": {
-        "description": "Minimal server types for schema generation",
+        "description": "One legacy `[[server]]` entry (mirrors `ah_config_types::server::Server`), read as the catalog entry `[servers.<name>]`.",
         "properties": {
           "name": {
             "type": [

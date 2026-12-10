@@ -190,6 +190,11 @@ pub fn parse_layer(content: &str, scope: crate::Scope) -> Result<Layer, Vec<crat
     let navigation_faults = ah_config_types::multiplexer_navigation::normalize_layer(&mut json);
     flatten_general_section(&mut json);
     unwrap_legacy_default_agents_table(&mut json);
+    // The legacy `[[server]]` array reads as the `[servers.<name>]` catalog
+    // (`specs/Configuration.md` § "Connected Server Catalog"), so every
+    // consumer of the layer or the merged document, and `remote-server` /
+    // `--server` names, see one catalog whatever the spelling.
+    ah_config_types::server::alias_legacy_server_array(&mut json);
     // A role's or a profile's retired `extras` key reads as `extensions`;
     // `ah config` warns of it, naming the file
     // (`ah_config_types::extensions::retired_extras_keys`).

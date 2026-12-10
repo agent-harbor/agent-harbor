@@ -389,7 +389,142 @@ pub struct ServersFile {
     pub servers: BTreeMap<String, ServerEntry>,
 }
 
-/// Parse the `[servers.*]` catalog out of a TOML document body.
+/// The configuration key of the connected-server catalog (`[servers.<name>]`).
+pub const SERVERS_CATALOG_KEY: &str = "servers";
+
+/// The configuration key of the legacy `[[server]]` array-of-tables, read as
+/// the `[servers.<name>]` catalog ([`alias_legacy_server_array`]).
+pub const LEGACY_SERVER_ARRAY_KEY: &str = "server";
+
+/// The `[servers.<name>]` table one legacy `[[server]]` entry reads as, with
+/// its name, or `None` when the entry cannot be keyed: it is not a table, has
+/// no non-blank string `name`, or has no string `url`.
+///
+/// `name` becomes the catalog key and every other key of the entry goes
+/// through unchanged, so a legacy entry may carry any catalog key. A legacy
+/// entry predates `auth_mode`; one that sets none gets the mode
+/// `ah servers add` records for the same keys (`api_key` when it carries an
+/// `api_key` or an `api_key_file`, in either spelling, `header` otherwise),
+/// so it reads as the entry `ah servers add <name> <url>` would have written.
+pub fn legacy_server_entry(
+    entry: &serde_json::Value,
+) -> Option<(String, serde_json::Map<String, serde_json::Value>)> {
+    let table = entry.as_object()?;
+    let name = table.get("name")?.as_str()?;
+    if name.trim().is_empty() {
+        return None;
+    }
+    table.get("url")?.as_str()?;
+    let mut body = table.clone();
+    body.remove("name");
+    if !body.contains_key("auth_mode") && !body.contains_key("auth-mode") {
+        let carries_key = ["api_key", "api-key", "api_key_file", "api-key-file"]
+            .iter()
+            .any(|key| body.contains_key(*key));
+        let mode = if carries_key {
+            ServerAuthMode::ApiKey
+        } else {
+            ServerAuthMode::Header
+        };
+        body.insert("auth_mode".to_string(), mode.as_str().into());
+    }
+    Some((name.to_string(), body))
+}
+
+/// The legacy `[[server]]` entries that alias into a catalog, in order, as
+/// `(index in the array, name, table)`.
+///
+/// An entry aliases when [`legacy_server_entry`] can key it and its name is
+/// neither declared in the keyed catalog (`declared`) nor taken by an earlier
+/// legacy entry: the keyed `[servers.<name>]` table is the catalog's own
+/// spelling, and the first legacy entry of a name is the one that counts.
+fn legacy_aliases(
+    entries: &[serde_json::Value],
+    declared: impl Fn(&str) -> bool,
+) -> Vec<(usize, String, serde_json::Map<String, serde_json::Value>)> {
+    let mut taken = std::collections::BTreeSet::new();
+    entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            let (name, body) = legacy_server_entry(entry)?;
+            (!declared(&name) && taken.insert(name.clone())).then_some((index, name, body))
+        })
+        .collect()
+}
+
+/// Read a configuration document's legacy `[[server]]` entries as its
+/// `[servers.<name>]` catalog, in place (`specs/Configuration.md` §
+/// "Connected Server Catalog").
+///
+/// Each entry that aliases ([`legacy_aliases`]) moves into the `servers`
+/// table under its name; the entries that do not (no name, no URL, or a name
+/// the catalog already holds) stay under `server`, where nothing reads them,
+/// and the key goes away when none is left. A document whose `server` is not
+/// an array, or whose `servers` is not a table, is left as it is: its
+/// consumer reports the malformed value. Called on every configuration layer
+/// as it loads (`config_core::loader::parse_layer`), so the merged
+/// configuration, `remote-server = <name>` and `--server <name>` see one
+/// catalog whatever the spelling.
+pub fn alias_legacy_server_array(document: &mut serde_json::Value) {
+    let Some(root) = document.as_object_mut() else {
+        return;
+    };
+    if root.get(SERVERS_CATALOG_KEY).is_some_and(|catalog| !catalog.is_object()) {
+        return;
+    }
+    let Some(serde_json::Value::Array(entries)) = root.get(LEGACY_SERVER_ARRAY_KEY) else {
+        return;
+    };
+    let empty = serde_json::Map::new();
+    let catalog = root
+        .get(SERVERS_CATALOG_KEY)
+        .and_then(serde_json::Value::as_object)
+        .unwrap_or(&empty);
+    let aliases = legacy_aliases(entries, |name| catalog.contains_key(name));
+    if aliases.is_empty() {
+        return;
+    }
+    let aliased: std::collections::BTreeSet<usize> =
+        aliases.iter().map(|(index, _, _)| *index).collect();
+    let remaining: Vec<serde_json::Value> = entries
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !aliased.contains(index))
+        .map(|(_, entry)| entry.clone())
+        .collect();
+    if remaining.is_empty() {
+        root.remove(LEGACY_SERVER_ARRAY_KEY);
+    } else {
+        root.insert(
+            LEGACY_SERVER_ARRAY_KEY.to_string(),
+            serde_json::Value::Array(remaining),
+        );
+    }
+    if let serde_json::Value::Object(catalog) = root
+        .entry(SERVERS_CATALOG_KEY)
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+    {
+        for (_, name, body) in aliases {
+            catalog.insert(name, serde_json::Value::Object(body));
+        }
+    }
+}
+
+/// What [`parse_servers_catalog`] reads of a document: the keyed catalog, and
+/// the legacy array untyped, so an entry that cannot be keyed is skipped
+/// rather than refused (the configuration schema admits it).
+#[derive(Deserialize)]
+struct CatalogDocument {
+    #[serde(default)]
+    servers: BTreeMap<String, ServerEntry>,
+    #[serde(default, rename = "server")]
+    legacy: Option<serde_json::Value>,
+}
+
+/// Parse the `[servers.*]` catalog out of a TOML document body, with the
+/// legacy `[[server]]` entries read into it as [`alias_legacy_server_array`]
+/// reads them.
 ///
 /// Pure (no IO): the caller reads the file. Shared by `ah servers` (CLI) and the
 /// daemon's `config/reload` "servers" subsystem so both agree on the schema.
@@ -397,7 +532,7 @@ pub fn parse_servers_catalog(toml_body: &str) -> Result<BTreeMap<String, ServerE
     if toml_body.trim().is_empty() {
         return Ok(BTreeMap::new());
     }
-    let parsed: ServersFile = toml::from_str(toml_body).map_err(|err: toml::de::Error| {
+    let parsed: CatalogDocument = toml::from_str(toml_body).map_err(|err: toml::de::Error| {
         // These diagnostics reach logs and config-reload responses. Neither
         // Display nor message() is safe: both can contain credential values,
         // including a secret accidentally pasted into a non-secret field.
@@ -405,9 +540,27 @@ pub fn parse_servers_catalog(toml_body: &str) -> Result<BTreeMap<String, ServerE
             err.span().map(|span| format!(" at byte {}", span.start)).unwrap_or_default();
         format!("failed to parse servers catalog{location}: invalid TOML or catalog fields")
     })?;
-    Ok(parsed.servers)
+    let mut servers = parsed.servers;
+    let Some(serde_json::Value::Array(entries)) = parsed.legacy else {
+        return Ok(servers);
+    };
+    for (index, name, body) in legacy_aliases(&entries, |name| servers.contains_key(name)) {
+        // No serde text, for the reason above.
+        let entry = serde_json::from_value::<ServerEntry>(serde_json::Value::Object(body))
+            .map_err(|_| {
+                format!(
+                    "failed to parse servers catalog: invalid catalog fields in legacy [[server]] entry {}",
+                    index + 1
+                )
+            })?;
+        servers.insert(name, entry);
+    }
+    Ok(servers)
 }
 
+/// One legacy `[[server]]` entry (`name`, `url`), read as the catalog entry
+/// `[servers.<name>]` ([`alias_legacy_server_array`]). Kept for the
+/// configuration schema, which admits the array.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub struct Server {

@@ -383,7 +383,10 @@ pub struct SchemaRoot {
     pub multiplexer_navigation:
         Option<ah_config_types::multiplexer_navigation::MultiplexerNavigation>,
 
-    /// Collections stay at known top-level keys
+    /// Collections stay at known top-level keys. The legacy `[[server]]`
+    /// array is read as the `[servers.<name>]` catalog when its layer loads
+    /// (`ah_config_types::server::alias_legacy_server_array`); an entry that
+    /// cannot be keyed stays here, admitted and unread.
     #[serde(default)]
     pub server: Vec<ah_config_types::server::Server>,
     #[serde(default)]

@@ -160,7 +160,8 @@ mod schema {
         List(Vec<String>),
     }
 
-    /// Minimal server types for schema generation
+    /// One legacy `[[server]]` entry (mirrors `ah_config_types::server::Server`),
+    /// read as the catalog entry `[servers.<name>]`.
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
     #[serde(rename_all = "kebab-case")]
     pub struct Server {
