@@ -25,7 +25,7 @@
  * each counter is a link to its browse page.
  */
 
-import { createEffect, createSignal, For, on, onCleanup, Show } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from 'solid-js';
 import { Portal } from 'solid-js/web';
 import type { Workspace, WorkspaceIndexSummary } from '@agent-harbor/rest-client';
 
@@ -146,9 +146,13 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
       () => set({ kind: 'unavailable' }),
     );
   };
+  // Keyed by the shown workspace's id alone: `shown()` also reads the
+  // selection and the workspace list, and a new selection or list must not
+  // send the shown workspace's counts back to a skeleton (WSIX-AREQ8, TOP-62).
+  const shownId = createMemo(() => shown().id);
   createEffect(
     on(
-      () => [props.loadIndexSummary, shown().id] as const,
+      () => [props.loadIndexSummary, shownId()] as const,
       ([load]) => {
         if (!load) {
           setCurrentCounts(undefined);

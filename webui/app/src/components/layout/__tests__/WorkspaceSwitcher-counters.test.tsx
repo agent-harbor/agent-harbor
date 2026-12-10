@@ -247,6 +247,35 @@ describe("the crumb's own counters (TOP-60..TOP-62, WSIX-AREQ8)", () => {
     ).toBeTruthy();
   });
 
+  it('wsix_areq8_a_new_selection_keeps_the_shown_workspaces_counts', async () => {
+    // A workspace's index page: the crumb names the page's workspace (here
+    // platform) while the selection is another one. Selecting a third, or the
+    // list changing, leaves the shown workspace and its counts as they were:
+    // no skeleton and no second request (WSIX-AREQ8, TOP-62).
+    const load = vi.fn(loader);
+    const [current, setCurrent] = createSignal(HARBOR);
+    const [list, setList] = createSignal([HARBOR, PLATFORM]);
+    render(() => (
+      <WorkspaceSwitcher
+        compact
+        workspaces={list()}
+        currentWorkspace={current()}
+        shownWorkspace={list().find(w => w.id === PLATFORM.id)}
+        loadIndexSummary={load}
+      />
+    ));
+    const counters = () => screen.getByTestId('workspace-crumb-counters');
+    expect(await within(counters()).findByRole('link', { name: '0 live issues' })).toBeTruthy();
+    const asked = () => load.mock.calls.filter(([w]) => w.id === PLATFORM.id).length;
+    expect(asked()).toBe(1);
+
+    setCurrent(LOADING);
+    setList([HARBOR, { ...PLATFORM }, LOADING]);
+    expect(counters().getAttribute('data-state')).toBe('ready');
+    expect(asked()).toBe(1);
+    expect(load).not.toHaveBeenCalledWith(LOADING);
+  });
+
   it('without loadIndexSummary the crumb shows no counters', () => {
     render(() => (
       <WorkspaceSwitcher compact workspaces={[HARBOR, PLATFORM]} currentWorkspace={HARBOR} />
