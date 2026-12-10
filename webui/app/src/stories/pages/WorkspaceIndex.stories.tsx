@@ -26,7 +26,7 @@ import { standInServices } from '../../stand-ins';
 import { AppPageFrame } from '../app-page-frame';
 import { StorybookProviders } from '../MockProviders';
 import { AGENT_HARBOR_INDEX, standInWorkspaceIndexApi } from '../../stand-ins/workspace-index';
-import { STORY_WORKSPACES, createFakeWorkspaceSwitcher } from '../../stand-ins/workspaces';
+import { createFakeWorkspaceSwitcher } from '../../stand-ins/workspaces';
 import { LOCAL_CAPABILITIES } from '../../stand-ins/capabilities';
 
 const meta = {
@@ -62,10 +62,9 @@ function page(opts: PageOptions) {
       api: { ...standInWorkspaceIndexApi(), ...opts.api },
       navigate,
       menuSections: () => getAppMenuSections(LOCAL_CAPABILITIES),
-      // The crumb names the page's workspace (WSI-47).
-      workspaceSwitcher: createFakeWorkspaceSwitcher({
-        current: STORY_WORKSPACES.find(w => w.id === (opts.workspaceId ?? 'ws-agent-harbor'))!,
-      }),
+      // The selected workspace stays the default one; the crumb names the
+      // page's workspace all the same (WSI-47, WSIX-AREQ8).
+      workspaceSwitcher: createFakeWorkspaceSwitcher(),
       sidebar: createStandInWorkspaceSidebarServices({
         tree: createFixtureHomeApi(),
         navigate,

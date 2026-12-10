@@ -64,3 +64,22 @@ export function resolveWorkspaces(
   const workspaces = listed.some(w => w.id === current.id) ? listed : [current, ...listed];
   return { workspaces, current };
 }
+
+/**
+ * The workspace a page is about (a workspace's index pages,
+ * `/workspaces/:id/issues|areqs`), which its breadcrumb item names whether or
+ * not it is the selected one (specs/Workspace-Index.md, WSIX-AREQ8;
+ * workspace-index.md WSI-47). A workspace the switcher does not list (one the
+ * operator cannot read, or a pasted id) is named by its id.
+ */
+export function pageWorkspace(listed: readonly Workspace[], workspaceId: string): Workspace {
+  return (
+    listed.find(w => w.id === workspaceId) ?? {
+      ...DEFAULT_WORKSPACE,
+      id: workspaceId,
+      name: workspaceId,
+      slug: workspaceId,
+      isDefault: false,
+    }
+  );
+}

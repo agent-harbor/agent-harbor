@@ -40,6 +40,7 @@ import {
   type IssueSort,
   type WorkspaceIndexTab,
 } from '../../viewmodel/workspace-index-vm';
+import { pageWorkspace } from '../../viewmodel/workspace-switcher-services';
 import type { WorkspaceIndexServices } from './services';
 
 export interface WorkspaceIndexPageOptions {
@@ -199,10 +200,9 @@ export function createWorkspaceIndexPageVM(
       list().error ? (notHosted(list().error) ? 'not-hosted' : 'failed') : null,
     /** Asks for the current tab's listing again (after a failed request). */
     retry: () => void (opts.tab() === 'issues' ? refetchIssues() : refetchAreqs()),
-    /** The workspace's name, as the switcher knows it (the page's id otherwise). */
+    /** The workspace's name, as the crumb names it (WSIX-AREQ8): the switcher's, else the page's id. */
     workspaceName: () =>
-      services.workspaceSwitcher?.workspaces?.().find(w => w.id === opts.workspaceId())?.name ??
-      opts.workspaceId(),
+      pageWorkspace(services.workspaceSwitcher?.workspaces?.() ?? [], opts.workspaceId()).name,
 
     filter,
     setFilter,

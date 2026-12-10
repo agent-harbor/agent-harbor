@@ -52,6 +52,12 @@ export interface WorkspaceSwitcherProps {
   workspaces: Workspace[];
   /** Currently active workspace */
   currentWorkspace: Workspace;
+  /**
+   * The workspace the trigger and its counters name, when the page is about
+   * another one than the selected (a workspace's index pages, WSIX-AREQ8);
+   * absent: the current workspace. The popup still marks the current one.
+   */
+  crumbWorkspace?: Workspace | undefined;
   /** Called when the user selects a different workspace */
   onSwitch?: (workspace: Workspace) => void;
   /** Called when the user clicks "Create Workspace" */
@@ -96,6 +102,8 @@ function askIndexSummary(
 
 export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
   const [isOpen, setOpenSignal] = createSignal(false);
+  /** The workspace the trigger names (WSIX-AREQ8): the page's, else the current one. */
+  const crumb = () => props.crumbWorkspace ?? props.currentWorkspace;
   const [counts, setCounts] = createSignal<Record<string, WorkspaceCountsState>>({});
   let generation = 0;
 
@@ -118,10 +126,10 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
     }
   };
 
-  // The trigger's own counts: the current workspace's, asked for
-  // on mount and when the current workspace changes; the popup's answer for
-  // the current row refreshes them too. Kept while a new answer loads, so the
-  // crumb does not flash back to a skeleton.
+  // The trigger's own counts: the crumb's workspace's (the current one unless
+  // the page names another), asked for on mount and when that workspace
+  // changes; opening the popup refreshes them too. Kept while a new answer
+  // loads, so the crumb does not flash back to a skeleton.
   const [currentCounts, setCurrentCounts] = createSignal<WorkspaceCountsState | undefined>();
   let currentGeneration = 0;
   const loadCurrentCounts = (workspace: Workspace) => {
@@ -138,14 +146,14 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
   };
   createEffect(
     on(
-      () => [props.loadIndexSummary, props.currentWorkspace.id] as const,
+      () => [props.loadIndexSummary, crumb().id] as const,
       ([load]) => {
         if (!load) {
           setCurrentCounts(undefined);
           return;
         }
         setCurrentCounts({ kind: 'loading' });
-        loadCurrentCounts(props.currentWorkspace);
+        loadCurrentCounts(crumb());
       },
     ),
   );
@@ -154,7 +162,7 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
   const setIsOpen = (open: boolean) => {
     if (open && !isOpen()) {
       loadCounts();
-      loadCurrentCounts(props.currentWorkspace);
+      loadCurrentCounts(crumb());
     }
     if (!open) generation++;
     setOpenSignal(open);
@@ -223,9 +231,9 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
         onClick={() => setIsOpen(!isOpen())}
         aria-expanded={isOpen()}
         aria-haspopup="dialog"
-        title={`Workspace: ${props.currentWorkspace.name}`}
+        title={`Workspace: ${crumb().name}`}
         // The compact crumb hides the name on a phone: the label keeps it named.
-        aria-label={`Workspace: ${props.currentWorkspace.name}`}
+        aria-label={`Workspace: ${crumb().name}`}
         data-testid="workspace-switcher-trigger"
       >
         {/* The ▾ leads the label (TOP-64, the operator 2026-11-24): only when
@@ -242,7 +250,7 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
           }`}
           aria-hidden="true"
         >
-          {getWorkspaceInitials(props.currentWorkspace.name)}
+          {getWorkspaceInitials(crumb().name)}
         </span>
 
         <span
@@ -263,23 +271,19 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
           }
           data-testid="workspace-switcher-name"
         >
-          {props.currentWorkspace.name}
+          {crumb().name}
         </span>
       </button>
 
-      {/* The current workspace's counters in the crumb (TOP-60), after the
-          name. Hidden on a phone with the name. */}
+      {/* The crumb's workspace's counters (TOP-60), after the name. Hidden
+          on a phone with the name. */}
       <Show when={countsShown()}>
         <span
           class="hidden flex-none items-center gap-1 pl-0.5 sm:flex"
           data-testid="workspace-crumb-counters"
           data-state={currentCounts()?.kind ?? 'none'}
         >
-          <WorkspaceIndexCounters
-            workspaceId={props.currentWorkspace.id}
-            state={currentCounts()}
-            dense
-          />
+          <WorkspaceIndexCounters workspaceId={crumb().id} state={currentCounts()} dense />
         </span>
       </Show>
 

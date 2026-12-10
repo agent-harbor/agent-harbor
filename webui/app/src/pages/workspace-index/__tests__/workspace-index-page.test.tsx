@@ -380,7 +380,7 @@ describe('the crumb names the page workspace (WSIX-AREQ8)', () => {
     return current.map(b => b.textContent);
   }
 
-  it.fails('a_workspace_index_page_names_its_own_workspace_in_the_crumb', async () => {
+  it('a_workspace_index_page_names_its_own_workspace_in_the_crumb', async () => {
     const live = PLATFORM_INDEX!.summary.issues.live;
 
     // Selected A (agent-harbor); the page of B (platform).

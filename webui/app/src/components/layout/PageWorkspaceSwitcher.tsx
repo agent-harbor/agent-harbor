@@ -9,13 +9,16 @@
  * (`WorkspaceSwitcherServices`); without any it shows the default workspace,
  * named after `fallbackName` when the page knows the workspace's name.
  * The crumb also shows the current workspace's issue and AREQ counters
- * (TOP-60).
+ * (TOP-60). A page about one workspace (its index pages) names that one in
+ * the crumb, with its counters, without changing the selected workspace
+ * (specs/Workspace-Index.md, WSIX-AREQ8).
  */
 
 import { Show, type JSX } from 'solid-js';
 
 import { WorkspaceSwitcher } from './WorkspaceSwitcher';
 import {
+  pageWorkspace,
   resolveWorkspaces,
   type WorkspaceSwitcherServices,
 } from '../../viewmodel/workspace-switcher-services';
@@ -26,6 +29,8 @@ export interface PageWorkspaceSwitcherProps {
   fallbackName?: string | undefined;
   /** Draws the chevron that leads to the next crumb. */
   separator?: boolean;
+  /** The workspace the page is about, named in the crumb (WSIX-AREQ8); absent: the current one. */
+  workspaceId?: string | undefined;
 }
 
 export function PageWorkspaceSwitcher(props: PageWorkspaceSwitcherProps): JSX.Element {
@@ -36,6 +41,11 @@ export function PageWorkspaceSwitcher(props: PageWorkspaceSwitcherProps): JSX.El
         compact
         workspaces={resolved().workspaces}
         currentWorkspace={resolved().current}
+        crumbWorkspace={
+          props.workspaceId === undefined
+            ? undefined
+            : pageWorkspace(resolved().workspaces, props.workspaceId)
+        }
         {...(props.services?.onSwitch ? { onSwitch: props.services.onSwitch } : {})}
         {...(props.services?.templatePicker
           ? { templatePicker: props.services.templatePicker }
@@ -66,6 +76,8 @@ export interface PageTitleCrumbsProps {
   title: JSX.Element;
   /** What follows the title (metadata, a link), truncated with it. */
   children?: JSX.Element;
+  /** The workspace the page is about (its index pages, WSIX-AREQ8); absent: the current one. */
+  workspaceId?: string | undefined;
 }
 
 /**
@@ -77,7 +89,11 @@ export function PageTitleCrumbs(props: PageTitleCrumbsProps): JSX.Element {
   return (
     <div class="flex min-w-0 items-center gap-2">
       <div class="flex flex-none items-center gap-1">
-        <PageWorkspaceSwitcher services={props.services} separator />
+        <PageWorkspaceSwitcher
+          services={props.services}
+          workspaceId={props.workspaceId}
+          separator
+        />
       </div>
       <h1 class="min-w-0 truncate text-sm font-semibold text-heading">{props.title}</h1>
       {props.children}
