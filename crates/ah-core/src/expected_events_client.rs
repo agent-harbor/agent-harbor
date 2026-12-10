@@ -179,6 +179,14 @@ pub struct OverloadProbeData {
     pub probe_id: u64,
 }
 
+/// See [`ExpectedEventResponse::OverloadTurnStarted`]; the layout is the
+/// proxy's `OverloadTurnStartedData`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct OverloadTurnStartedData {
+    /// The held sequence (UTF-8), as its [`OverloadHoldData::sequence_id`].
+    pub sequence_id: Vec<u8>,
+}
+
 /// See [`ExpectedEventRequest::OverloadProbeResult`]; the layout is the
 /// proxy's `OverloadProbeResultData`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, SszEncode, SszDecode)]
@@ -930,6 +938,18 @@ pub enum ExpectedEventResponse {
     /// so the probe goes unanswered. Appended last, so the earlier variants
     /// keep their union indices.
     OverloadProbe(OverloadProbeData),
+    /// The recorder began a new agent turn while the held overload sequence
+    /// it names is open (HD-AREQ7, `specs/Halt-Discovery.md` → "One turn's
+    /// hold is capped"): it typed its resume prompt, or a human typed into
+    /// the session. The proxy restarts that sequence's turn hold, so the new
+    /// turn is held under the whole `max_hold` while the agent's re-sends of
+    /// one turn stay capped together. Send it through
+    /// [`OverloadProber::turn_started`]. Sent only for a sequence the proxy
+    /// published, and every proxy that publishes held sequences reads it;
+    /// one that cannot decode it stops reading this connection's frames, as
+    /// for [`Self::OverloadProbe`]. Appended last, so the earlier variants
+    /// keep their union indices.
+    OverloadTurnStarted(OverloadTurnStartedData),
 }
 
 /// The environment variable naming the recorder's notification sink: a
@@ -1045,6 +1065,19 @@ impl OverloadProber {
                 timeout.as_millis()
             )),
         }
+    }
+
+    /// Tell the proxy that a new agent turn began while the held sequence
+    /// `sequence_id` is open ([`ExpectedEventResponse::OverloadTurnStarted`]).
+    /// Nothing answers it.
+    pub async fn turn_started(&self, sequence_id: &str) -> Result<(), ExpectedEventsClientError> {
+        self.responder
+            .send(&ExpectedEventResponse::OverloadTurnStarted(
+                OverloadTurnStartedData {
+                    sequence_id: sequence_id.as_bytes().to_vec(),
+                },
+            ))
+            .await
     }
 }
 
@@ -1553,6 +1586,24 @@ mod tests {
         );
     }
 
+    /// `ExpectedEventResponse::OverloadTurnStarted` encodes to the pinned
+    /// bytes, union selector 4 (after `OverloadProbe`), and decodes back;
+    /// the proxy's test pins the same bytes.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_overload_turn_started_frame_roundtrip() {
+        let started = ExpectedEventResponse::OverloadTurnStarted(OverloadTurnStartedData {
+            sequence_id: b"seq-1".to_vec(),
+        });
+        let encoded = started.as_ssz_bytes();
+        assert_eq!(encoded[0], 4, "union selector of OverloadTurnStarted");
+        assert_eq!(hex_of(&encoded), "04040000007365712d31");
+        assert_eq!(
+            ExpectedEventResponse::from_ssz_bytes(&encoded).expect("decode"),
+            started
+        );
+    }
+
     /// SSZ round trip of `ExpectedEventRequest::LlmTraffic`, pinned to union
     /// selector 8: both enums append it after `RateLimitAbsorbed`, and the
     /// mirror test on the other side pins the same selector, so a traffic
@@ -1964,6 +2015,39 @@ mod overload_probe_tests {
                 ExpectedEventRequest::SessionEnd(b"after".to_vec()),
             ],
             "the answers are not returned to the reader"
+        );
+    }
+
+    /// A new turn reaches the capture as one `OverloadTurnStarted` frame
+    /// naming the held sequence, on the same connection as the probes; a
+    /// connection that cannot carry it reports the error.
+    #[tokio::test]
+    async fn a_new_turn_is_sent_to_the_capture() {
+        let (capture, recorder) = tokio::io::duplex(64 * 1024);
+        let client = ExpectedEventsClient::from_stream(Box::new(recorder));
+        let prober = client.overload_prober();
+        let (mut capture_read, capture_write) = tokio::io::split(capture);
+        prober.turn_started("seq-4").await.expect("sent");
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut len = [0u8; 4];
+            capture_read.read_exact(&mut len).await.expect("frame length");
+            let mut frame = vec![0u8; u32::from_le_bytes(len) as usize];
+            capture_read.read_exact(&mut frame).await.expect("frame");
+            frame
+        })
+        .await
+        .expect("the frame within 5 s");
+        assert_eq!(
+            ExpectedEventResponse::from_ssz_bytes(&frame).expect("decode"),
+            ExpectedEventResponse::OverloadTurnStarted(OverloadTurnStartedData {
+                sequence_id: b"seq-4".to_vec(),
+            })
+        );
+        drop(capture_read);
+        drop(capture_write);
+        assert!(
+            prober.turn_started("seq-4").await.is_err(),
+            "the capture is gone"
         );
     }
 

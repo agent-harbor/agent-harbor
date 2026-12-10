@@ -411,7 +411,8 @@ against Codex's 30 re-sends at the default policy.
   the session" → "What the proxy publishes": the sequence opens with the
   first overload of the first request handed back, and carries on through
   the agent's re-sends), or,
-  before any hand-off, from the request's own first overload. Time spent
+  before any hand-off, from the request's own first overload. A new turn
+  starts the count again (below). Time spent
   waiting for the provider's answers and between the agent's re-sends
   counts as well as the backoff. Only the main conversation's requests
   count from the sequence: a sub-agent's or a side call's request is held
@@ -429,6 +430,32 @@ against Codex's 30 re-sends at the default policy.
   for it: its answer is awaited, and the next decision hands back, so the
   cap is overrun by at most one provider answer (the agent's deadline still
   bounds that answer on the WebSocket).
+- **Each turn has the whole cap** (the operator's ruling is per turn;
+  the manager's design, anti-halting-mgr, 2026-12-09). The held sequence
+  stays open until an answer ends it, so it outlives the turn the cap
+  ended: the turn the recorder's resume prompt starts, or one a human
+  types, meets a sequence that is already past the cap. The recorder
+  therefore tells the proxy when it begins a new turn while a held
+  sequence is open: when it pastes the resume prompt (before the submit
+  key sends the turn's request) and whenever a human's input moves the
+  session's attended clock (§ "Stop" → "A human types"). It sends an
+  `OverloadTurnStarted` frame naming the sequence on its notification
+  connection, as it sends a probe, and the proxy restarts that sequence's
+  turn hold: the new turn's first request is held from its own first
+  overload, and once that request is handed back the agent's re-sends of
+  the turn count from there, together, as before. The sequence itself, and
+  the `heldMs` its notices report, run on from its first overload. The
+  agent's own re-sends are not new turns and stay capped together. A
+  request already held when the frame arrives keeps the count it started
+  with, and the turn's count then runs from that request's first overload;
+  so a human typing while a turn is held moves that turn's count forward
+  only to the first overload of the request then held, not to the input. The proxy cannot tell a new turn by itself on every path
+  without the agent's own turn id, which was not measured on both Codex
+  versions and transports, so it takes the recorder's word. The frame is
+  sent only for a sequence the proxy published, and every proxy that
+  publishes held sequences reads it (both were introduced with this
+  milestone); a proxy that could not decode it would stop reading that
+  connection's frames, as for the probe.
 - **Who sets it.** The recorder that resumes the session declares the cap
   to the command it records (`AH_OVERLOAD_MAX_TURN_HOLD_MS`, whole
   milliseconds; `ah_domain_types::overload_timing::OVERLOAD_MAX_TURN_HOLD_ENV`),
@@ -466,7 +493,14 @@ record` (interactive or `--headless`) declares it, and only while the
   the flag. The rule itself: `max_turn_hold_*` in
   `crates/llm-api-proxy/src/overload.rs` and
   `held_since_is_the_open_sequence_start_of_the_main_conversation` in
-  `overload_sequence.rs`.
+  `overload_sequence.rs`. The per-turn restart:
+  `turn_hold_cap_restarts_for_the_resumed_turn_*` in the same e2e file
+  (after the cap fires and the resume prompt is typed, the resumed turn's
+  overload is held again, not handed back at once),
+  `a_new_turn_restarts_the_turn_hold_of_its_sequence` and
+  `a_new_turn_frame_restarts_the_sequences_turn_hold` in `llm-api-proxy`,
+  and the driver's `a_typed_prompt_tells_the_capture_its_turn_began` and
+  `a_human_input_tells_the_capture_a_new_turn_began`.
 
 ### The recorder resumes the session
 
@@ -539,6 +573,27 @@ record` (interactive or `--headless`) declares it, and only while the
     further stop belongs to it and opens nothing. The episode's id is its
     held sequence's id and its ordinal in the recording
     (`<sequence id>#<n>`).
+  - **A hand-off read after the turn's end.** The notice and the turn's
+    end reach the recorder by different routes (the notification socket;
+    the agent's session file, hooks or activity channel), so the turn's
+    end can be read first although the hand-off came before it (seen with
+    Codex 0.167.1 through the request-rewriting proxy: the hand-off sent at
+    701 ms on the proxy's clock, Codex's `task_complete` read at 729 ms and
+    the notice at 730 ms). A turn end that finds nothing armed and no
+    episode open is therefore remembered, and a hand-off read after it
+    opens the episode at once when it can only be that turn's: its request
+    waited a backoff (the notice's `waitedMs`) longer than the time since
+    the turn end was read, so the request was already held when the turn's
+    end was read, and no new turn began in between (a human's input or the resume
+    prompt, as in § "One turn's hold is capped"). Only intervals on the
+    recorder's clock and the notice's own interval are compared, never the
+    proxy's clock with the recorder's. A hand-off that cannot be shown to
+    precede the turn end only arms the trigger, as before; one handed back
+    at its first overload (no backoff) is such a hand-off. The bound is
+    the moment the turn's end was read, not the moment it happened: a
+    request the agent sent in between (an input queued during the turn
+    and sent as it ends) cannot be told from one held before the end, so
+    the rule trusts the recorder to read a turn's end promptly.
 - **Held time is visible** (the manager's call, anti-halting-mgr,
   2026-12-02, pending the operator's confirmation). No turn is bounded
   beyond the per-request budget for now: each re-send of the agent's is a
@@ -557,27 +612,27 @@ record` (interactive or `--headless`) declares it, and only while the
   `ProxyOverloadHold` event and each episode transition as an
   `OverloadResume` event:
 
-  | Event               | Field            | Meaning                                                                                                                                               |
-  | ------------------- | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-  | `ProxyOverloadHold` | `sequenceId`     | the held sequence                                                                                                                                     |
-  |                     | `phase`          | `handed_off` (one per delivered hand-off), `failed` (another error answered; the sequence goes on) or `ended`                                         |
-  |                     | `outcome`        | `answered` for `ended` (an answer reached the agent); empty otherwise                                                                                 |
-  |                     | `transport`      | `rewriting-http`, `rewriting-websocket`, `mitm-http` or `mitm-websocket`                                                                              |
-  |                     | `attempts`       | `handed_off`: the overloads retried for that request before it                                                                                        |
-  |                     | `waitedMs`       | `handed_off`: the backoff that request waited                                                                                                         |
-  |                     | `retryAfterSecs` | `handed_off`: the retry delay handed to the agent                                                                                                     |
-  |                     | `handoffs`       | hand-offs in the sequence so far                                                                                                                      |
-  |                     | `heldMs`         | how long the sequence has held the turn, to this event                                                                                                |
-  | `OverloadResume`    | `episodeId`      | the episode                                                                                                                                           |
-  |                     | `state`          | `opened`, `wake` (one per scheduled wake, once the wake's provider probe has an outcome) or `closed`                                                  |
-  |                     | `reason`         | `turn_ended_after_handoff` when opened; `llm_traffic_succeeded`, `human_input`, `session_ended` or `attempts_exhausted` when closed; empty for `wake` |
-  |                     | `sequenceId`     | the held sequence whose hand-off stopped the turn                                                                                                     |
-  |                     | `handoffs`       | the sequence's hand-offs when the turn ended                                                                                                          |
-  |                     | `heldMs`         | how long the sequence had held the turn at its last hand-off                                                                                          |
-  |                     | `attempt`        | `wake`: which wake of the episode it is, from 1                                                                                                       |
-  |                     | `probe`          | `wake`: what the probe found: `recovered`, `overloaded`, `failed`, `unanswered` (no answer in time) or `no_sequence`                                  |
-  |                     | `prompted`       | `wake`: whether the probe's outcome has the recorder type `prompt` next (only `recovered`); written before it is typed                                |
-  |                     | `attempts`       | `closed`: the scheduled wakes the episode took                                                                                                        |
+  | Event               | Field            | Meaning                                                                                                                                                            |
+  | ------------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+  | `ProxyOverloadHold` | `sequenceId`     | the held sequence                                                                                                                                                  |
+  |                     | `phase`          | `handed_off` (one per delivered hand-off), `failed` (another error answered; the sequence goes on) or `ended`                                                      |
+  |                     | `outcome`        | `answered` for `ended` (an answer reached the agent); empty otherwise                                                                                              |
+  |                     | `transport`      | `rewriting-http`, `rewriting-websocket`, `mitm-http` or `mitm-websocket`                                                                                           |
+  |                     | `attempts`       | `handed_off`: the overloads retried for that request before it                                                                                                     |
+  |                     | `waitedMs`       | `handed_off`: the backoff that request waited                                                                                                                      |
+  |                     | `retryAfterSecs` | `handed_off`: the retry delay handed to the agent                                                                                                                  |
+  |                     | `handoffs`       | hand-offs in the sequence so far                                                                                                                                   |
+  |                     | `heldMs`         | how long the sequence has held the turn, to this event                                                                                                             |
+  | `OverloadResume`    | `episodeId`      | the episode                                                                                                                                                        |
+  |                     | `state`          | `opened`, `wake` (one per scheduled wake, once the wake's provider probe has an outcome) or `closed`                                                               |
+  |                     | `reason`         | `turn_ended_after_handoff` when opened; `llm_traffic_succeeded`, `human_input`, `session_ended`, `attempts_exhausted` or `abandoned` when closed; empty for `wake` |
+  |                     | `sequenceId`     | the held sequence whose hand-off stopped the turn                                                                                                                  |
+  |                     | `handoffs`       | the sequence's hand-offs when the turn ended                                                                                                                       |
+  |                     | `heldMs`         | how long the sequence had held the turn at its last hand-off                                                                                                       |
+  |                     | `attempt`        | `wake`: which wake of the episode it is, from 1                                                                                                                    |
+  |                     | `probe`          | `wake`: what the probe found: `recovered`, `overloaded`, `failed`, `unanswered` (no answer in time) or `no_sequence`                                               |
+  |                     | `prompted`       | `wake`: whether the probe's outcome has the recorder type `prompt` next (only `recovered`); written before it is typed                                             |
+  |                     | `attempts`       | `closed`: the scheduled wakes the episode took                                                                                                                     |
 
 - **Schedule.** The recorder waits `first_interval`, then doubles the wait
   after each attempt up to `max_interval`, and keeps retrying at
@@ -668,16 +723,19 @@ record` (interactive or `--headless`) declares it, and only while the
   session with a session socket runs) has no way to type into the agent:
   it opens and closes episodes by the same rule, but takes no wakes, sends
   no probe and types no prompt, and its episodes close only when the
-  agent's LLM traffic succeeds again; when its session ends, the recording
-  ends with the episode still open, without a `session_ended` close.
+  agent's LLM traffic succeeds again, or as `abandoned` once they outlive
+  their schedule's span (**Stop**, below), which it checks every 100 ms;
+  when its session ends, the recording ends
+  with the episode still open, without a `session_ended` close.
 - **Stop.** The episode ends when the agent's LLM traffic succeeds again (a
   resumed session, counted as below), when a human types into the session,
   when the session ends, or when `max_attempts` is reached. In the last case
   a Class 1 line is published on the
   [notification channel](Agent-Notification-Channel.md) and the session is
-  left as it is. These four are the only stop conditions: a non-overload
-  error that ends the held turn (a `failed` notice) leaves the episode open,
-  and the next wake's probe decides (the manager's design
+  left as it is. These four are the only stop conditions, with the
+  `abandoned` close below for an episode none of them can reach: a
+  non-overload error that ends the held turn (a `failed` notice) leaves
+  the episode open, and the next wake's probe decides (the manager's design
   (anti-halting-mgr, 2026-12-05)); the sequence stays open too, so the
   resumed turn's answer still ends it and closes the episode.
   The Class 1 line is one `overload.resume.exhausted` event
@@ -714,11 +772,37 @@ record` (interactive or `--headless`) declares it, and only while the
     among them closes the episode as `llm_traffic_succeeded` instead. An
     upgrade's hand-over to a new recorder process is not the session's
     end: the old recorder writes no close.
+  - **An episode nothing will close is `abandoned`** (the manager's
+    design, anti-halting-mgr, 2026-12-09). Two cases:
+    - **The recorder that takes the recording over finds it open.** A
+      runner that adopts a session in a live upgrade continues its
+      recording ([Live-Upgrades.md](Live-Upgrades.md) § Stop and resume,
+      step 5), and its tracker never saw the episodes the runner before it
+      opened. Before it continues the recording it reads it, and as it
+      starts it closes each episode opened there and not closed as `abandoned`,
+      naming the episode's sequence, hand-offs, held time and the wakes it
+      took. The episode is not resumed across the hand-over: the new
+      recorder's own rule opens a new episode at the turn's next stop.
+    - **It outlives its schedule's span.** An open episode closes as
+      `abandoned` once it has been open longer than its schedule could
+      take: the waits before `max_attempts` wakes (the schedule above),
+      plus, for each wake, the longest its probe is awaited
+      (`first_interval`, at most 60 s) and the longest the proxy holds the
+      turn its prompt resumes (`max_hold`), plus one `max_interval` of
+      margin. All of it is the configuration's; at the defaults it is
+      about 53 days. Only an episode stuck where nothing moves it reaches
+      it: a probe that never comes back, a resumed turn that never ends, a
+      recorder that takes no wakes (the headless passthrough recorder).
+      An `abandoned` episode is no resumed session and is not counted
+      (**Count it**), and its close ends the window in which the resumed
+      turn's absorbed overload folds into it, so the session's absorbed
+      overloads count again after it.
 - **Count it.** A resumed session is a prevented halt
   ([Prevented-Halts-Metric.md](Prevented-Halts-Metric.md), source "Resumed
   after an overload"), one count per episode: an episode that closed
   `llm_traffic_succeeded` after its prompt was typed. An episode closed for
-  a human, the session's end or exhaustion is not counted, nor one whose
+  a human, the session's end, exhaustion or as `abandoned` is not counted,
+  nor one whose
   traffic succeeded with no prompt typed. The resumed turn's request may
   meet an overload the proxy absorbs; that absorbed overload is the
   answer that closes the episode, so it is not counted a second time under
@@ -743,6 +827,28 @@ record` (interactive or `--headless`) declares it, and only while the
     2026-12-02, pending the operator's confirmation).
     The sequence is followed whether or not the resume is on, since the
     proxy holds the turn either way.
+  - **Only while the proxy can still be holding it** (the manager's
+    design, anti-halting-mgr, 2026-12-09). A held sequence explains a
+    silence only while its turn is within `max_hold` of its start, or until
+    the proxy reports the sequence `ended`, whichever comes first. The
+    proxy holds no turn past `max_hold` (§ "One turn's hold is capped"), so
+    an `awaiting_upstream` silence after it is a provider hang, not the
+    hold, and stands on its own: it raises its alarm. The sequence stays
+    open after a `failed` notice, after exhaustion or after a human took
+    over, and without this bound its link would hide such a hang for as
+    long as the session lives. The turn's start is the recorder's, on its
+    own clock: when it read the sequence's first notice, less the time the
+    notice says the sequence had held the turn by then, and again at each
+    new turn it tells the proxy about (the resume prompt, a human's input).
+    The proxy's own count of the new turn begins at that turn's first
+    overload, a little later, so the link can end a little before the
+    proxy's cap (by the submit delay and the provider's first answer after
+    a typed prompt). A human's input while a request is held runs the
+    other way: the proxy keeps that request's count, so the link can
+    outlast the proxy's cap by up to the time from that request's first
+    overload to the input. With the resume off (`max_attempts = 0`) the recorder
+    declares no cap and the proxy holds the turn for as long as the agent
+    re-sends, so the link lasts until the sequence ends, as before.
   - An Anti-Halting Monitor incident that explains the silence takes
     precedence; with neither, the incident is raised as before.
 

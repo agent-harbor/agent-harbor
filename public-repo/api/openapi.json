@@ -28865,7 +28865,7 @@
               "format": "int32",
               "minimum": 0
             },
-            "description": "Why it opened ([`OVERLOAD_RESUME_OPENED_TURN_ENDED_AFTER_HANDOFF`]) or\nclosed (`llm_traffic_succeeded`, `human_input`, `session_ended`,\n`attempts_exhausted`); empty for a [`OVERLOAD_RESUME_STATE_WAKE`].\nUTF-8."
+            "description": "Why it opened ([`OVERLOAD_RESUME_OPENED_TURN_ENDED_AFTER_HANDOFF`]) or\nclosed (`llm_traffic_succeeded`, `human_input`, `session_ended`,\n`attempts_exhausted`, `abandoned`); empty for a\n[`OVERLOAD_RESUME_STATE_WAKE`]. UTF-8."
           },
           "sequenceId": {
             "type": "array",

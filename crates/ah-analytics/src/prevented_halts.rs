@@ -673,6 +673,28 @@ mod tests {
         assert_eq!(total(&store, "s1"), 3);
     }
 
+    /// D6b: an episode closed `abandoned` (it outlived its schedule, or the
+    /// recorder that took the recording over found it open) is no resumed
+    /// session, and its close ends the window: the session's absorbed
+    /// overloads after it count again as their own episodes.
+    #[test]
+    fn an_abandoned_episode_ends_the_fold_and_does_not_count() {
+        let store = fold(&[
+            resume("seq#1", "opened", "turn_ended_after_handoff", 10),
+            wake("seq#1", 1, true, 20),
+            SessionEvent::proxy_rate_limit_absorbed("req-resumed", 1, 50, 25),
+            closed("seq#1", "abandoned", 30),
+            SessionEvent::proxy_rate_limit_absorbed("req-after", 1, 50, 40),
+        ]);
+        assert_eq!(count(&store, "s1", kind::OVERLOAD_RESUME), 0);
+        assert_eq!(
+            count(&store, "s1", kind::PROXY_RATE_LIMIT),
+            1,
+            "the absorbed overload after the close"
+        );
+        assert_eq!(total(&store, "s1"), 1);
+    }
+
     /// One derivation replays many sessions: a resumed turn open in one
     /// session folds only that session's absorbed overloads, and the same
     /// episode id in two sessions is two episodes.

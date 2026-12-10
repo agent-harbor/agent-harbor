@@ -196,6 +196,14 @@ pub struct OverloadProbeData {
     pub probe_id: u64,
 }
 
+/// A recorder's word that a new agent turn began while a held sequence is
+/// open ([`ExpectedEventResponse::OverloadTurnStarted`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct OverloadTurnStartedData {
+    /// The held sequence (UTF-8), as its [`OverloadHoldData::sequence_id`].
+    pub sequence_id: Vec<u8>,
+}
+
 /// What a probe found ([`ExpectedEventRequest::OverloadProbeResult`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq, SszEncode, SszDecode)]
 pub struct OverloadProbeResultData {
@@ -997,6 +1005,16 @@ pub enum ExpectedEventResponse {
     /// frames, so its recorder concludes `unanswered`. Appended last so the
     /// SSZ union indices of the earlier variants are unchanged.
     OverloadProbe(OverloadProbeData),
+    /// The recorder began a new agent turn while the held sequence it names
+    /// is open: it typed its resume prompt, or a human typed into the
+    /// session (HD-AREQ7, `specs/Halt-Discovery.md` → "One turn's hold is
+    /// capped"). The proxy restarts that sequence's turn hold
+    /// ([`crate::overload_sequence::OverloadHoldSequences::turn_started`]),
+    /// so the new turn is held under the whole `max_hold`, while the
+    /// agent's re-sends of one turn stay capped together. Nothing answers
+    /// it. Appended last so the SSZ union indices of the earlier variants
+    /// are unchanged.
+    OverloadTurnStarted(OverloadTurnStartedData),
 }
 
 /// Signature type constants for `ExpectedEventData::signature_type`.
@@ -1666,7 +1684,8 @@ impl Drop for AbortOnDrop {
 /// invalid one is logged and ignored (never adopted as a parent). An
 /// [`ExpectedEventResponse::OverloadProbe`] starts a probe of its own, so
 /// the reading goes on while it runs, and its answer goes to `replies`, the
-/// connection's writer. An oversized or undecodable frame ends the reading
+/// connection's writer. An [`ExpectedEventResponse::OverloadTurnStarted`]
+/// restarts the turn hold of the prober's sequence it names. An oversized or undecodable frame ends the reading
 /// (the stream can no longer be framed) but not the connection's
 /// notifications.
 async fn read_client_responses(
@@ -1714,6 +1733,13 @@ async fn read_client_responses(
                     // answer then.
                     let _ = replies.send(ExpectedEventRequest::OverloadProbeResult(result));
                 });
+            }
+            // In order with the connection's other frames, so a probe sent
+            // after it sees the restarted turn.
+            Ok(ExpectedEventResponse::OverloadTurnStarted(started)) => {
+                if let Some(prober) = prober.as_ref() {
+                    prober.turn_started(&started);
+                }
             }
             Ok(_) => {}
             Err(error) => {
@@ -3017,6 +3043,24 @@ mod tests {
         );
     }
 
+    /// `OverloadTurnStarted` encodes to the bytes ah-core's
+    /// `test_overload_turn_started_frame_roundtrip` pins: union selector 4
+    /// (after `OverloadProbe`), so it decodes on either side as itself.
+    #[test]
+    fn test_overload_turn_started_frame_roundtrip() {
+        let hex = |bytes: &[u8]| bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        let started = ExpectedEventResponse::OverloadTurnStarted(OverloadTurnStartedData {
+            sequence_id: b"seq-1".to_vec(),
+        });
+        let encoded = started.as_ssz_bytes();
+        assert_eq!(encoded[0], 4, "union selector of OverloadTurnStarted");
+        assert_eq!(hex(&encoded), "04040000007365712d31");
+        assert_eq!(
+            <ExpectedEventResponse as ssz::Decode>::from_ssz_bytes(&encoded).expect("decode"),
+            started
+        );
+    }
+
     /// Write one length-prefixed client frame.
     async fn write_client_frame(stream: &mut ah_ipc::BoxedIpcStream, bytes: &[u8]) {
         stream.write_all(&(bytes.len() as u32).to_le_bytes()).await.expect("write");
@@ -3104,6 +3148,64 @@ mod tests {
         event_tx.send(notice.clone()).expect("subscribers");
         assert_eq!(read_notification(&mut other).await, notice);
         assert_eq!(read_notification(&mut asking).await, notice);
+        run.abort();
+    }
+
+    /// D6b: a recorder's `OverloadTurnStarted` restarts the turn hold of
+    /// the proxy's open sequence it names. The client frames of a connection
+    /// are read in order, so once the probe sent after it is answered, the
+    /// new turn has been applied.
+    #[tokio::test]
+    async fn a_new_turn_frame_restarts_the_sequences_turn_hold() {
+        use crate::overload_sequence::{Delivered, HandOff, OverloadHoldSequences};
+        let sequences = OverloadHoldSequences::default();
+        let t0 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000);
+        let notice = sequences
+            .delivered(
+                "s",
+                &[],
+                overload_hold_transports::MITM_HTTP,
+                Delivered::HandOff(HandOff {
+                    attempts: 1,
+                    waited: std::time::Duration::from_millis(50),
+                    retry_after_secs: 1,
+                    hold_started_at: Some(t0),
+                }),
+                t0 + std::time::Duration::from_secs(1),
+            )
+            .expect("a hand-off");
+        assert_eq!(sequences.held_since("s", &[]), Some(t0));
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let socket_path = temp_dir.path().join("turn.sock");
+        let mut server = NotificationSocketServer::bind(&socket_path).await.expect("bind");
+        server.set_overload_prober(crate::overload_probe::OverloadProber::new(
+            sequences.clone(),
+        ));
+        let event_tx = server.event_sender();
+        let run = tokio::spawn(server.run());
+        let mut recorder = ah_ipc::connect(&socket_path).await.expect("connect");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while event_tx.receiver_count() == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let started = ExpectedEventResponse::OverloadTurnStarted(OverloadTurnStartedData {
+            sequence_id: notice.sequence_id.clone(),
+        });
+        write_client_frame(&mut recorder, &started.as_ssz_bytes()).await;
+        let probe = ExpectedEventResponse::OverloadProbe(OverloadProbeData {
+            sequence_id: notice.sequence_id.clone(),
+            probe_id: 1,
+        });
+        write_client_frame(&mut recorder, &probe.as_ssz_bytes()).await;
+        assert!(matches!(
+            read_notification(&mut recorder).await,
+            ExpectedEventRequest::OverloadProbeResult(_)
+        ));
+        assert_eq!(
+            sequences.held_since("s", &[]),
+            None,
+            "the new turn's hold starts at its own first overload"
+        );
         run.abort();
     }
 

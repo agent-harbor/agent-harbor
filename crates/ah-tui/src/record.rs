@@ -3739,11 +3739,13 @@ impl RecorderSilencePolicy {
                     );
                 }
                 // Else the overload the session is held or stopped on
-                // (`OverloadResumeTracker::silence_link`), prefixed by kind.
-                let linked_id = linked
-                    .as_ref()
-                    .map(|open| open.intervention_id.clone())
-                    .or_else(|| self.overload_resume.with_tracker(|rule| rule.silence_link(class)));
+                // (`OverloadResumeTracker::silence_link`), prefixed by kind,
+                // on the recorder's clock, as the tracker keeps the hold.
+                let at_ms = overload_resume_driver::now_ms();
+                let linked_id =
+                    linked.as_ref().map(|open| open.intervention_id.clone()).or_else(|| {
+                        self.overload_resume.with_tracker(|rule| rule.silence_link(class, at_ms))
+                    });
                 let linked = linked_id.is_some();
                 let linked_id = linked_id.unwrap_or_default();
                 let detail = String::from_utf8_lossy(&data.detail).into_owned();
@@ -6330,6 +6332,7 @@ pub fn direct_events_requested(args: &RecordArgs) -> bool {
 }
 
 pub mod overload_probe;
+mod overload_resume_adoption;
 mod overload_resume_driver;
 mod overload_resume_notices;
 pub mod runner_supervision;
@@ -6338,6 +6341,8 @@ mod upgrade_stop;
 use self::upgrade_stop::*;
 mod terminal_status;
 pub use self::terminal_status::RecorderTerminalStatus;
+mod passthrough_events;
+use self::passthrough_events::*;
 mod passthrough_questions;
 use self::passthrough_questions::{bridge_questions, spawn_question_events};
 use self::terminal_status::{RecorderStop, settle_terminal_status};
@@ -9292,63 +9297,6 @@ impl Drop for FinishTelemetryOnDrop {
     }
 }
 
-async fn forward_passthrough_activity(
-    feed: &PassthroughFeed,
-    events: Option<&mpsc::Sender<SessionEvent>>,
-    event: SessionEvent,
-) -> Result<()> {
-    forward_passthrough_session_event(feed, events, event, EVENT_TAG_AGENT_MESSAGE).await
-}
-
-/// Record `event` in the passthrough recording (under `event_kind_tag`) and
-/// send it to the session's event sink (the REST task-manager socket).
-async fn forward_passthrough_session_event(
-    feed: &PassthroughFeed,
-    events: Option<&mpsc::Sender<SessionEvent>>,
-    event: SessionEvent,
-    event_kind_tag: u8,
-) -> Result<()> {
-    // HD-AREQ6: a turn that ends after an overload hand-off opens an
-    // overload-resume episode, recorded right after the event that ended it
-    // (`ah_recorder::overload_resume`).
-    let episode = feed.overload_resume.observe(&event);
-    send_passthrough_session_event(feed, events, event, event_kind_tag).await?;
-    if let Some(episode) = episode {
-        let tag = ah_recorder::format::session_event_kind_tag(&episode);
-        send_passthrough_session_event(feed, events, episode, tag).await?;
-    }
-    Ok(())
-}
-
-/// [`forward_passthrough_session_event`]'s recording and sending of one
-/// event.
-async fn send_passthrough_session_event(
-    feed: &PassthroughFeed,
-    events: Option<&mpsc::Sender<SessionEvent>>,
-    event: SessionEvent,
-    event_kind_tag: u8,
-) -> Result<()> {
-    // OpenTelemetry (M3): every event the passthrough recording records
-    // drives the session's turn model and prevented-halts count, as
-    // `write_session_event_record` does on the foreground path.
-    if let Some(telemetry) = feed.telemetry.as_ref() {
-        telemetry.observe_session_event(&event);
-    }
-    feed.sender
-        .send(ah_recorder::passthrough_recorder::SessionEventFeed {
-            tool_use_id: None,
-            event_kind_tag,
-            payload: serde_json::to_vec(&event)?,
-            expects_snapshot: false,
-        })
-        .await
-        .context("Passthrough activity feed closed")?;
-    if let Some(events) = events {
-        events.send(event).await.context("Passthrough daemon event feed closed")?;
-    }
-    Ok(())
-}
-
 pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     let terminal_status_sink = args.terminal_status.clone();
     crate::runner_adopt::apply(&mut args)?;
@@ -9799,6 +9747,11 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         None
     };
 
+    // HD-AREQ6: episodes the recorder before this one left open.
+    let abandoned_resumes = overload_resume_adoption::left_open(
+        args.out_file.as_deref(),
+        args.adoption.adopted.is_some(),
+    );
     // Configure the passthrough recorder
     let config = ah_recorder::passthrough_recorder::PassthroughRecorderConfig {
         before_teardown: args.session_id.clone().zip(args.before_teardown.clone()),
@@ -10062,6 +10015,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         let mut last_session_report: Option<ah_rest_api_contract::SessionAgentSessionReportEvent> =
             None;
         let activity = hook_activity;
+        forward_overload_resume_closes(&hook_feed, hook_events.as_ref(), abandoned_resumes).await;
         // LRC-AREQ2: a launch whose own arguments name the session it
         // continues (`codex resume <uuid>`, `opencode --session <id>`)
         // reports that id now, marked as coming from the launch arguments,
@@ -10092,6 +10046,9 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                     });
                     events.extend(hook_attribution.take_events());
                     forward_state_feed_events(&hook_feed, hook_events.as_ref(), events).await;
+                    // HD-AREQ6: an episode past its schedule's span.
+                    let overdue = hook_feed.overload_resume.abandon_overdue();
+                    forward_overload_resume_closes(&hook_feed, hook_events.as_ref(), overdue).await;
                 },
                 command = hook_rx.recv() => match command {
                     Some(ah_recorder::ipc::IpcCommand::Activity { awaiting_input, response_tx }) => {
@@ -11565,6 +11522,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         "Output configuration"
     );
 
+    // HD-AREQ6: episodes the recorder before this one left open.
+    let abandoned_resumes =
+        overload_resume_adoption::left_open(out_file.as_deref(), args.adoption.adopted.is_some());
     // Create AHR writer (only if output file is specified)
     let writer = if let Some(ref path) = out_file {
         let writer_config = WriterConfig::default().with_brotli_quality(args.brotli_q);
@@ -13940,6 +13900,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         &mut daemon_client,
         initial_attribution,
     );
+    for closed in &abandoned_resumes {
+        record_overload_resume_event(&session, closed, &mut agent_event_idx);
+    }
     // The last cache report recorded; a repeat of it is not recorded again.
     let mut last_cache_report: Option<ah_rest_api_contract::SessionAgentCacheReportEvent> = None;
     let mut last_session_report: Option<ah_rest_api_contract::SessionAgentSessionReportEvent> =

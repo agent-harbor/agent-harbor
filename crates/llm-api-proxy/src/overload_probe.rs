@@ -458,6 +458,18 @@ impl OverloadProber {
         self
     }
 
+    /// A recorder began a new agent turn while the sequence `started` names
+    /// is open: restart that sequence's turn hold
+    /// ([`OverloadHoldSequences::turn_started`]).
+    pub fn turn_started(&self, started: &crate::notification_socket::OverloadTurnStartedData) {
+        let sequence_id = String::from_utf8_lossy(&started.sequence_id);
+        if self.sequences.turn_started(&sequence_id) {
+            tracing::info!(%sequence_id, "a new turn of a held overload sequence: its hold restarts");
+        } else {
+            tracing::debug!(%sequence_id, "a new turn for no open overload sequence; nothing to restart");
+        }
+    }
+
     /// Probe the provider of the sequence `probe` names, and say what it
     /// found: [`overload_probe_outcomes::NO_SEQUENCE`] when no such sequence
     /// is open, [`overload_probe_outcomes::FAILED`] when it is open but has

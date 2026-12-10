@@ -48,6 +48,8 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+pub mod adoption;
+
 use ah_rest_api_contract::{
     AwaitingInputKind, OVERLOAD_HOLD_OUTCOME_ANSWERED, OVERLOAD_HOLD_PHASE_ENDED,
     OVERLOAD_HOLD_PHASE_FAILED, OVERLOAD_HOLD_PHASE_HANDED_OFF,
@@ -139,6 +141,35 @@ impl OverloadResumeConfig {
         self.first_interval.min(MAX_PROBE_TIMEOUT)
     }
 
+    /// How long an open episode may stay open before it closes as
+    /// [`EpisodeCloseReason::Abandoned`]: its schedule's total span
+    /// (`specs/Halt-Discovery.md` → Stop, "An episode nothing will close
+    /// is `abandoned`"; the manager's design, anti-halting-mgr,
+    /// 2026-12-09). The waits before its `max_attempts` wakes
+    /// ([`interval_for`]), plus, for each wake, the longest its probe is
+    /// awaited ([`Self::probe_timeout`]) and the longest the proxy holds
+    /// the turn its prompt resumes (`max_hold`), plus one `max_interval` of
+    /// margin. Saturating.
+    #[must_use]
+    pub fn abandon_after(&self) -> Duration {
+        let mut waits = Duration::ZERO;
+        // The waits double up to `max_interval` within 64 attempts at most
+        // (see [`interval_for`]); every later one is `max_interval`.
+        for attempt in 1..=self.max_attempts {
+            let interval = interval_for(self, attempt);
+            if interval >= self.max_interval {
+                let remaining = self.max_attempts - attempt + 1;
+                waits = waits.saturating_add(self.max_interval.saturating_mul(remaining));
+                break;
+            }
+            waits = waits.saturating_add(interval);
+        }
+        let per_wake = self.probe_timeout().saturating_add(self.max_hold);
+        waits
+            .saturating_add(per_wake.saturating_mul(self.max_attempts))
+            .saturating_add(self.max_interval)
+    }
+
     /// What a recorder that resumes sessions declares to the command it
     /// records about the cap on one turn's total overload hold (HD-AREQ7):
     /// [`OVERLOAD_MAX_TURN_HOLD_ENV`](ah_domain_types::overload_timing::OVERLOAD_MAX_TURN_HOLD_ENV)
@@ -204,6 +235,11 @@ pub enum EpisodeCloseReason {
     /// the session: its probe did not find the provider answering, or the
     /// turn its prompt resumed ended without an answer.
     AttemptsExhausted,
+    /// Nothing will close the episode otherwise: it outlived its schedule's
+    /// total span ([`OverloadResumeConfig::abandon_after`]), or a recorder
+    /// that took over the recording found it left open by the recorder
+    /// before it ([`adoption`]). Not a resumed session, and not counted.
+    Abandoned,
 }
 
 impl EpisodeCloseReason {
@@ -214,6 +250,7 @@ impl EpisodeCloseReason {
             Self::HumanInput => "human_input",
             Self::SessionEnded => "session_ended",
             Self::AttemptsExhausted => "attempts_exhausted",
+            Self::Abandoned => "abandoned",
         }
     }
 }
@@ -418,6 +455,16 @@ pub struct OverloadResumeTracker {
     /// by [`Self::silence_link`]. Tracked whether or not the resume is on:
     /// the proxy holds the turn either way.
     held_sequence: Option<String>,
+    /// When the held sequence's current turn began, on the recorder's clock
+    /// (ms since the Unix epoch): when its first notice was read, less the
+    /// time the notice says the sequence had held the turn, and at each new
+    /// turn since ([`Self::new_turn_at`]). [`Self::silence_link`] links to
+    /// the sequence only within `max_hold` of it.
+    held_turn_started_ms: Option<u64>,
+    /// When a turn end was read that found nothing armed and no episode
+    /// open: a hand-off read after it may still be that turn's
+    /// ([`Self::observe_at`]). Cleared by the next notice and by a new turn.
+    unclaimed_turn_end_ms: Option<u64>,
 }
 
 /// [`OverloadResumeTracker::silence_link`]'s prefix of a link to an open
@@ -467,21 +514,38 @@ impl OverloadResumeTracker {
     ///   when the episode has taken its `max_attempts` wakes, the episode
     ///   closes ([`EpisodeCloseReason::AttemptsExhausted`]).
     ///
+    /// - A hand-off read after a turn end that found nothing armed opens the
+    ///   episode at once when it can only be that turn's: the notice and the
+    ///   turn's end come by different routes, so the end can be read first.
+    ///   Its request waited a backoff (`waited_ms`) longer than the time
+    ///   since that turn end was read, so the request was already held when
+    ///   the turn ended, and no new turn began in between
+    ///   ([`Self::new_turn_at`]). Only intervals are compared, never the
+    ///   proxy's clock with the recorder's. Otherwise it arms the trigger.
+    ///
     /// Under `max_attempts = 0` nothing arms and nothing opens: the feature
     /// is off ([`OverloadResumeConfig::enabled`]).
     pub fn observe_at(&mut self, event: &SessionEvent, now_ms: u64) -> Option<SessionEvent> {
-        self.follow_held_sequence(event);
+        self.follow_held_sequence(event, now_ms);
         if !self.config.enabled() {
             return None;
         }
         match event {
             SessionEvent::ProxyOverloadHold(hold) => {
+                // Any notice settles a turn end read before it.
+                let unclaimed_turn_end = self.unclaimed_turn_end_ms.take();
                 if hold.phase == OVERLOAD_HOLD_PHASE_HANDED_OFF.as_bytes() {
-                    self.pending = Some(PendingHandoff {
+                    let pending = PendingHandoff {
                         sequence_id: String::from_utf8_lossy(&hold.sequence_id).into_owned(),
                         handoffs: hold.handoffs,
                         held_ms: hold.held_ms,
-                    });
+                    };
+                    let preceded_the_turn_end = unclaimed_turn_end
+                        .is_some_and(|ended_ms| now_ms.saturating_sub(ended_ms) < hold.waited_ms);
+                    if preceded_the_turn_end && self.open_episode().is_none() {
+                        return Some(self.open_at(pending, now_ms));
+                    }
+                    self.pending = Some(pending);
                     None
                 } else if hold.phase == OVERLOAD_HOLD_PHASE_FAILED.as_bytes() {
                     self.pending = None;
@@ -529,32 +593,42 @@ impl OverloadResumeTracker {
                     }
                     return None;
                 }
-                let pending = pending?;
-                self.opened = self.opened.saturating_add(1);
-                let episode = OverloadResumeEpisode {
-                    id: format!("{}#{}", pending.sequence_id, self.opened),
-                    sequence_id: pending.sequence_id,
-                    handoffs: pending.handoffs,
-                    held_ms: pending.held_ms,
-                    opened_at_ms: now_ms,
-                    state: EpisodeState::Open,
-                    attempts: 0,
-                    phase: ResumePhase::Waiting {
-                        attempt: 1,
-                        wake_at_ms: after(now_ms, interval_for(&self.config, 1)),
-                    },
+                let Some(pending) = pending else {
+                    // Its hand-off may still be on its way.
+                    self.unclaimed_turn_end_ms = Some(now_ms);
+                    return None;
                 };
-                let opened = episode_event(
-                    &episode,
-                    OVERLOAD_RESUME_STATE_OPENED,
-                    OVERLOAD_RESUME_OPENED_TURN_ENDED_AFTER_HANDOFF,
-                    now_ms,
-                );
-                self.episode = Some(episode);
-                Some(opened)
+                Some(self.open_at(pending, now_ms))
             }
             _ => None,
         }
+    }
+
+    /// Open an episode at `now_ms` for the stop `pending` describes, and
+    /// return its `opened` event.
+    fn open_at(&mut self, pending: PendingHandoff, now_ms: u64) -> SessionEvent {
+        self.opened = self.opened.saturating_add(1);
+        let episode = OverloadResumeEpisode {
+            id: format!("{}#{}", pending.sequence_id, self.opened),
+            sequence_id: pending.sequence_id,
+            handoffs: pending.handoffs,
+            held_ms: pending.held_ms,
+            opened_at_ms: now_ms,
+            state: EpisodeState::Open,
+            attempts: 0,
+            phase: ResumePhase::Waiting {
+                attempt: 1,
+                wake_at_ms: after(now_ms, interval_for(&self.config, 1)),
+            },
+        };
+        let opened = episode_event(
+            &episode,
+            OVERLOAD_RESUME_STATE_OPENED,
+            OVERLOAD_RESUME_OPENED_TURN_ENDED_AFTER_HANDOFF,
+            now_ms,
+        );
+        self.episode = Some(episode);
+        opened
     }
 
     /// What a session-silence incident of `class` (`awaiting_upstream`,
@@ -569,8 +643,14 @@ impl OverloadResumeTracker {
     ///   The link is [`SILENCE_LINK_EPISODE_PREFIX`] and the episode's id.
     /// - **A held sequence with no episode** explains only
     ///   `awaiting_upstream`: the proxy is holding the agent's request. The
-    ///   link is [`SILENCE_LINK_SEQUENCE_PREFIX`] and the sequence's id.
-    pub fn silence_link(&self, class: &str) -> Option<String> {
+    ///   link is [`SILENCE_LINK_SEQUENCE_PREFIX`] and the sequence's id. It
+    ///   holds only while the sequence's turn is within `max_hold` of its
+    ///   start at `now_ms` (the recorder's clock): the proxy holds no turn
+    ///   longer, so a silence after it is a provider hang and is raised (the
+    ///   manager's design, anti-halting-mgr, 2026-12-09). With the resume
+    ///   off the recorder declares no cap, and the link lasts until the
+    ///   sequence ends.
+    pub fn silence_link(&self, class: &str, now_ms: u64) -> Option<String> {
         if let Some(episode) = self.open_episode() {
             return (class != "awaiting_tool")
                 .then(|| format!("{SILENCE_LINK_EPISODE_PREFIX}{}", episode.id));
@@ -578,30 +658,38 @@ impl OverloadResumeTracker {
         if class != "awaiting_upstream" {
             return None;
         }
-        self.held_sequence
-            .as_ref()
-            .map(|sequence| format!("{SILENCE_LINK_SEQUENCE_PREFIX}{sequence}"))
+        let sequence = self.held_sequence.as_ref()?;
+        let still_held = !self.config.enabled()
+            || self
+                .held_turn_started_ms
+                .is_none_or(|started_ms| now_ms < after(started_ms, self.config.max_hold));
+        still_held.then(|| format!("{SILENCE_LINK_SEQUENCE_PREFIX}{sequence}"))
     }
 
-    /// Follow the held sequence the proxy's notices name
+    /// Follow the held sequence the proxy's notices name, read at `now_ms`
     /// ([`Self::silence_link`]): a hand-off or a `failed` notice holds it,
-    /// its `ended` notice releases it.
-    fn follow_held_sequence(&mut self, event: &SessionEvent) {
+    /// its `ended` notice releases it. The first notice of a sequence
+    /// starts its turn: `now_ms` less the time the notice says the sequence
+    /// had held the turn (an interval, so the proxy's clock is never read).
+    fn follow_held_sequence(&mut self, event: &SessionEvent, now_ms: u64) {
         let SessionEvent::ProxyOverloadHold(hold) = event else {
             return;
         };
+        let is_held = self
+            .held_sequence
+            .as_ref()
+            .is_some_and(|held| held.as_bytes() == hold.sequence_id);
         if hold.phase == OVERLOAD_HOLD_PHASE_ENDED.as_bytes() {
-            if self
-                .held_sequence
-                .as_ref()
-                .is_some_and(|held| held.as_bytes() == hold.sequence_id)
-            {
+            if is_held {
                 self.held_sequence = None;
+                self.held_turn_started_ms = None;
             }
-        } else if hold.phase == OVERLOAD_HOLD_PHASE_HANDED_OFF.as_bytes()
-            || hold.phase == OVERLOAD_HOLD_PHASE_FAILED.as_bytes()
+        } else if (hold.phase == OVERLOAD_HOLD_PHASE_HANDED_OFF.as_bytes()
+            || hold.phase == OVERLOAD_HOLD_PHASE_FAILED.as_bytes())
+            && !is_held
         {
             self.held_sequence = Some(String::from_utf8_lossy(&hold.sequence_id).into_owned());
+            self.held_turn_started_ms = Some(now_ms.saturating_sub(hold.held_ms));
         }
     }
 
@@ -740,6 +828,39 @@ impl OverloadResumeTracker {
         }
     }
 
+    /// The recorder began a new agent turn at `now_ms`: it typed its resume
+    /// prompt, or a human typed into the session. Returns the held sequence
+    /// the proxy is to restart the turn hold of (HD-AREQ7 per turn,
+    /// `specs/Halt-Discovery.md` → "Each turn has the whole cap"), `None`
+    /// when no sequence is held. The held sequence's turn starts now
+    /// ([`Self::silence_link`]), and a turn end read before now no longer
+    /// claims a hand-off read after it ([`Self::observe_at`]).
+    pub fn new_turn_at(&mut self, now_ms: u64) -> Option<String> {
+        self.unclaimed_turn_end_ms = None;
+        let sequence = self.held_sequence.clone()?;
+        self.held_turn_started_ms = Some(now_ms);
+        Some(sequence)
+    }
+
+    /// When the open episode closes as [`EpisodeCloseReason::Abandoned`]
+    /// (ms since the Unix epoch): its opening plus its schedule's span
+    /// ([`OverloadResumeConfig::abandon_after`]). `None` when none is open.
+    pub fn abandon_due_at(&self) -> Option<u64> {
+        let abandon_after = self.config.abandon_after();
+        self.open_episode().map(|episode| after(episode.opened_at_ms, abandon_after))
+    }
+
+    /// Close the open episode as [`EpisodeCloseReason::Abandoned`] when its
+    /// schedule's span has passed at `now_ms`; the event to write, `None`
+    /// when none is open or it is not due.
+    pub fn abandon_overdue_at(&mut self, now_ms: u64) -> Option<SessionEvent> {
+        let due = self.abandon_due_at()?;
+        if now_ms < due {
+            return None;
+        }
+        self.close_at(EpisodeCloseReason::Abandoned, now_ms)
+    }
+
     /// A human typed into the session at `now_ms`: close the open episode
     /// ([`EpisodeCloseReason::HumanInput`]) in whatever phase it is, so a
     /// probe in flight types nothing when it answers. `None` when no
@@ -844,6 +965,17 @@ impl OverloadResumeMonitor {
         written
     }
 
+    /// [`OverloadResumeTracker::abandon_overdue_at`] now.
+    pub fn abandon_overdue(&self) -> Option<SessionEvent> {
+        let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+        self.abandon_overdue_at(now_ms)
+    }
+
+    /// [`OverloadResumeTracker::abandon_overdue_at`] at `now_ms`.
+    pub fn abandon_overdue_at(&self, now_ms: u64) -> Option<SessionEvent> {
+        self.with_tracker(|tracker| tracker.abandon_overdue_at(now_ms))
+    }
+
     /// A receiver that changes whenever an observed event changed the
     /// resume schedule. The driver's own transitions
     /// ([`OverloadResumeTracker::wake_at`] and the rest, through
@@ -915,6 +1047,10 @@ mod tests {
         OVERLOAD_HOLD_PHASE_FAILED, SessionOverloadResumeEvent, SessionProxyOverloadHoldEvent,
     };
 
+    /// A notice of the proxy's for a request it handed back at its first
+    /// overload, having waited no backoff: read after a turn end, it cannot
+    /// be shown to have begun before it, so it only arms the trigger, as a
+    /// notice read in order does. [`handoff_waited`] builds one that waited.
     fn hold(sequence: &str, phase: &str, handoffs: u32, held_ms: u64) -> SessionEvent {
         SessionEvent::ProxyOverloadHold(SessionProxyOverloadHoldEvent {
             sequence_id: sequence.as_bytes().to_vec(),
@@ -922,12 +1058,22 @@ mod tests {
             outcome: Vec::new(),
             transport: b"mitm-http".to_vec(),
             attempts: 1,
-            waited_ms: 50,
+            waited_ms: 0,
             retry_after_secs: 1,
             handoffs,
             held_ms,
             timestamp: 1,
         })
+    }
+
+    /// The hand-off of a request that waited `waited_ms` of backoff before
+    /// the proxy handed it back.
+    fn handoff_waited(sequence: &str, handoffs: u32, held_ms: u64, waited_ms: u64) -> SessionEvent {
+        let mut event = hold(sequence, OVERLOAD_HOLD_PHASE_HANDED_OFF, handoffs, held_ms);
+        if let SessionEvent::ProxyOverloadHold(hold) = &mut event {
+            hold.waited_ms = waited_ms;
+        }
+        event
     }
 
     fn turn_ended() -> SessionEvent {
@@ -1595,7 +1741,7 @@ mod tests {
             "turn_ended",
         ];
         let links =
-            |tracker: &OverloadResumeTracker| classes.map(|class| tracker.silence_link(class));
+            |tracker: &OverloadResumeTracker| classes.map(|class| tracker.silence_link(class, 10));
         let mut tracker = OverloadResumeTracker::new(scaled(1000));
         assert_eq!(links(&tracker), [None, None, None, None], "nothing held");
 
@@ -1637,11 +1783,11 @@ mod tests {
         let mut tracker = OverloadResumeTracker::new(scaled(0));
         tracker.observe_at(&hold("seq", OVERLOAD_HOLD_PHASE_HANDED_OFF, 1, 50), 1);
         assert_eq!(
-            tracker.silence_link("awaiting_upstream").as_deref(),
+            tracker.silence_link("awaiting_upstream", 10).as_deref(),
             Some("overload-sequence:seq")
         );
         tracker.observe_at(&ended("seq", "answered"), 2);
-        assert_eq!(tracker.silence_link("awaiting_upstream"), None);
+        assert_eq!(tracker.silence_link("awaiting_upstream", 10), None);
     }
 
     /// D6: the monitor tells its exhaustion subscribers of an episode that
@@ -1704,5 +1850,216 @@ mod tests {
             monitor.with_tracker(|tracker| tracker.close_at(close, 10));
             assert!(exhausted.try_recv().is_err(), "{close:?}");
         }
+    }
+
+    /// D6b: the proxy's hand-off notice and the agent's turn end reach the
+    /// recorder by different routes (the notification socket; the agent's
+    /// session file, hooks or activity channel), so the turn's end can be
+    /// written first although the hand-off preceded it. Seen with Codex
+    /// 0.167.1 through the request-rewriting proxy: the proxy sent the
+    /// hand-off at 701 ms, the recorder read Codex's `task_complete` at 729
+    /// ms and the notice at 730 ms, and no episode opened. The handed-back
+    /// request waited 50 ms of backoff, so had it begun after the turn's
+    /// end its notice could not have been read within 50 ms of it: it is
+    /// that turn's, and it opens the episode when it is read, once.
+    #[test]
+    fn a_handoff_read_after_the_turn_end_it_preceded_opens_the_episode() {
+        let mut tracker = OverloadResumeTracker::default();
+        assert_eq!(
+            tracker.observe_at(&turn_ended(), 1_729),
+            None,
+            "nothing is armed yet"
+        );
+        let event = opened(tracker.observe_at(&handoff_waited("seq", 1, 160, 50), 1_730));
+        assert_eq!(
+            event.reason,
+            OVERLOAD_RESUME_OPENED_TURN_ENDED_AFTER_HANDOFF.as_bytes()
+        );
+        assert_eq!(
+            (
+                event.episode_id.as_slice(),
+                event.sequence_id.as_slice(),
+                event.handoffs,
+                event.held_ms,
+                event.timestamp
+            ),
+            (&b"seq#1"[..], &b"seq"[..], 1, 160, 1_730)
+        );
+        assert_eq!(
+            tracker.observe_at(&turn_ended(), 1_731),
+            None,
+            "the same stop, reported again"
+        );
+        assert_eq!(tracker.open_episode().map(|e| e.id.as_str()), Some("seq#1"));
+    }
+
+    /// A hand-off read no sooner after a turn end than its request waited
+    /// may belong to a later turn: it arms the trigger, and that turn's own
+    /// end opens the episode. A new turn the recorder began in between (a
+    /// human's input, or its own resume prompt) also makes a late hand-off
+    /// arm only: the turn it may have preceded is not resumed while the new
+    /// one runs.
+    #[test]
+    fn a_handoff_of_a_later_turn_only_arms_the_trigger() {
+        let mut tracker = OverloadResumeTracker::default();
+        tracker.observe_at(&turn_ended(), 1_000);
+        assert_eq!(
+            tracker.observe_at(&handoff_waited("seq", 1, 50, 50), 1_050),
+            None
+        );
+        assert!(tracker.open_episode().is_none());
+        assert_eq!(
+            opened(tracker.observe_at(&turn_ended(), 2_000)).episode_id,
+            b"seq#1"
+        );
+
+        let mut tracker = OverloadResumeTracker::default();
+        tracker.observe_at(&turn_ended(), 1_000);
+        tracker.new_turn_at(1_001);
+        assert_eq!(
+            tracker.observe_at(&handoff_waited("seq", 1, 50, 50), 1_002),
+            None,
+            "a new turn began since that turn end"
+        );
+        assert!(tracker.open_episode().is_none());
+    }
+
+    /// D6b (manager's design, anti-halting-mgr, 2026-12-09): a held
+    /// sequence explains an `awaiting_upstream` silence only while its turn
+    /// is within `max_hold` of its start: the proxy holds no turn longer,
+    /// so a request silent past it is a provider hang and is raised. On the
+    /// recorder's clock, the turn starts when the sequence's first notice
+    /// is read less the time the notice says it had held (the proxy's clock
+    /// is never compared with the recorder's), and again at each new turn
+    /// the recorder begins. With the resume off the recorder declares no
+    /// cap, the proxy holds the turn as long as the agent re-sends, and the
+    /// link lasts until the sequence ends.
+    #[test]
+    fn a_held_sequence_explains_a_silence_only_within_max_hold_of_its_turn() {
+        let config = |max_attempts| OverloadResumeConfig {
+            max_hold: Duration::from_secs(10),
+            ..scaled(max_attempts)
+        };
+        let link = Some("overload-sequence:seq".to_string());
+        let mut tracker = OverloadResumeTracker::new(config(1000));
+        tracker.observe_at(
+            &hold("seq", OVERLOAD_HOLD_PHASE_HANDED_OFF, 1, 4_000),
+            104_000,
+        );
+        assert_eq!(tracker.silence_link("awaiting_upstream", 109_999), link);
+        assert_eq!(
+            tracker.silence_link("awaiting_upstream", 110_000),
+            None,
+            "max_hold after the sequence began with its first overload"
+        );
+        tracker.observe_at(
+            &hold("seq", OVERLOAD_HOLD_PHASE_HANDED_OFF, 2, 9_000),
+            109_000,
+        );
+        assert_eq!(
+            tracker.silence_link("awaiting_upstream", 110_000),
+            None,
+            "a later notice of the same turn does not restart it"
+        );
+        assert_eq!(tracker.new_turn_at(120_000).as_deref(), Some("seq"));
+        // The new turn's own hand-off names the sequence's held time, from
+        // its first overload: it does not move the turn's start back there.
+        tracker.observe_at(
+            &hold("seq", OVERLOAD_HOLD_PHASE_HANDED_OFF, 3, 25_000),
+            125_000,
+        );
+        assert_eq!(
+            tracker.silence_link("awaiting_upstream", 129_999),
+            link,
+            "the new turn's hold"
+        );
+        assert_eq!(tracker.silence_link("awaiting_upstream", 130_000), None);
+
+        let mut off = OverloadResumeTracker::new(config(0));
+        off.observe_at(
+            &hold("seq", OVERLOAD_HOLD_PHASE_HANDED_OFF, 1, 4_000),
+            104_000,
+        );
+        assert_eq!(off.silence_link("awaiting_upstream", 10_000_000), link);
+    }
+
+    /// D6b: the recorder tells the proxy of a new turn only for a held
+    /// sequence; with none (never one, or it ended) there is nothing whose
+    /// hold to restart.
+    #[test]
+    fn a_new_turn_names_the_held_sequence() {
+        let mut tracker = OverloadResumeTracker::default();
+        assert_eq!(tracker.new_turn_at(1), None, "nothing held");
+        tracker.observe_at(&hold("seq", OVERLOAD_HOLD_PHASE_HANDED_OFF, 1, 50), 2);
+        assert_eq!(tracker.new_turn_at(3).as_deref(), Some("seq"));
+        tracker.observe_at(&ended("seq", "answered"), 4);
+        assert_eq!(tracker.new_turn_at(5), None, "the answer ended it");
+    }
+
+    /// D6b (manager's design, anti-halting-mgr, 2026-12-09): an episode's
+    /// schedule spans at most the waits before its `max_attempts` wakes,
+    /// plus, for each wake, the probe's longest wait and the longest hold
+    /// of the turn its prompt resumes (`max_hold`), plus one `max_interval`
+    /// of margin.
+    #[test]
+    fn the_schedule_span_is_derived_from_the_configuration() {
+        let config = OverloadResumeConfig {
+            max_hold: Duration::from_secs(5),
+            ..scaled(3)
+        };
+        // Waits 0.5 + 1 + 2 s; probes 3 × 0.5 s; holds 3 × 5 s; margin 2 s.
+        assert_eq!(config.abandon_after(), Duration::from_millis(22_000));
+        // Waits 120 + 240 + 480 s and 997 × 900 s; probes 1000 × 60 s;
+        // holds 1000 × 60 min; margin 900 s.
+        assert_eq!(
+            OverloadResumeConfig::default().abandon_after(),
+            Duration::from_secs(840 + 997 * 900 + 1000 * 60 + 1000 * 3_600 + 900)
+        );
+        let huge = OverloadResumeConfig {
+            max_attempts: u32::MAX,
+            max_interval: Duration::MAX,
+            first_interval: Duration::from_secs(1),
+            ..OverloadResumeConfig::default()
+        };
+        assert_eq!(huge.abandon_after(), Duration::MAX, "saturates");
+    }
+
+    /// D6b: an episode still open when its schedule's span has passed is
+    /// one nothing will close (a probe that never came back, a resumed turn
+    /// that never ended, a recorder that takes no wakes): it closes as
+    /// `abandoned` then, naming its wakes, and a late answer to its probe
+    /// types nothing.
+    #[test]
+    fn an_episode_that_outlives_its_schedule_closes_abandoned() {
+        let config = OverloadResumeConfig {
+            max_hold: Duration::from_secs(5),
+            ..scaled(3)
+        };
+        let mut tracker = opened_at(config, 1_000);
+        assert_eq!(tracker.abandon_due_at(), Some(23_000));
+        let (_, probe_id) = probe(&mut tracker, 1_500);
+        assert_eq!(tracker.abandon_overdue_at(22_999), None, "not yet");
+        let closed = resume_event(tracker.abandon_overdue_at(23_000));
+        assert_eq!(closed.state, OVERLOAD_RESUME_STATE_CLOSED.as_bytes());
+        assert_eq!(
+            (closed.reason.as_slice(), closed.attempts, closed.timestamp),
+            (&b"abandoned"[..], 1, 23_000)
+        );
+        assert!(tracker.open_episode().is_none());
+        assert_eq!(tracker.abandon_due_at(), None);
+        assert_eq!(tracker.abandon_overdue_at(u64::MAX), None, "once");
+        assert_eq!(
+            tracker.probe_result_at(probe_id, ProbeOutcome::Recovered, 23_001),
+            None,
+            "a late answer types nothing"
+        );
+        let monitor = OverloadResumeMonitor::new(scaled(1));
+        monitor.observe_at(&hold("seq", OVERLOAD_HOLD_PHASE_HANDED_OFF, 1, 50), 0);
+        monitor.observe_at(&turn_ended(), 0);
+        let due = monitor.with_tracker(|tracker| tracker.abandon_due_at()).expect("open");
+        assert_eq!(
+            resume_event(monitor.abandon_overdue_at(due)).reason,
+            b"abandoned"
+        );
     }
 }

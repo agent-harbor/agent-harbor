@@ -6158,8 +6158,8 @@ pub struct SessionOverloadResumeEvent {
     pub state: Vec<u8>,
     /// Why it opened ([`OVERLOAD_RESUME_OPENED_TURN_ENDED_AFTER_HANDOFF`]) or
     /// closed (`llm_traffic_succeeded`, `human_input`, `session_ended`,
-    /// `attempts_exhausted`); empty for a [`OVERLOAD_RESUME_STATE_WAKE`].
-    /// UTF-8.
+    /// `attempts_exhausted`, `abandoned`); empty for a
+    /// [`OVERLOAD_RESUME_STATE_WAKE`]. UTF-8.
     #[serde(
         serialize_with = "session_event_json::serialize_utf8",
         deserialize_with = "session_event_json::deserialize_utf8"

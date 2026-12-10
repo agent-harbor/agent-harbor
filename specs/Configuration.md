@@ -3938,6 +3938,8 @@ record` declares it to the capture proxy of the command it records, which
 hands each overload of a turn held that long back to the agent at once, so
 the resume takes over
 ([Halt-Discovery.md § One turn's hold is capped](Halt-Discovery.md#one-turns-hold-is-capped)).
+Each turn has the whole of it: the recorder tells the proxy when it types
+the resume prompt or a human types, and the proxy counts that turn afresh.
 It is declared only while the resume is on (`max_attempts` above zero).
 A refused value makes the `[anti_halting]` table unusable, as any value of
 the wrong type there does: the recorder says so, naming the key, and runs

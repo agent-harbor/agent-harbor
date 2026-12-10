@@ -33,6 +33,22 @@ impl OverloadProbeLink {
         let _ = self.0.set(prober);
     }
 
+    /// Tell the capture that a new agent turn began while the held sequence
+    /// `sequence_id` is open (HD-AREQ7 per turn), from a task of its own so
+    /// the recorder's loop never waits on the connection. Nothing is sent
+    /// before the notification listener attached the connection: the
+    /// capture has published no sequence to this recorder then.
+    pub fn turn_started(&self, sequence_id: String) {
+        let Some(prober) = self.0.get().cloned() else {
+            return;
+        };
+        tokio::spawn(async move {
+            if let Err(error) = prober.turn_started(&sequence_id).await {
+                tracing::debug!(%error, %sequence_id, "could not tell the capture of the new turn");
+            }
+        });
+    }
+
     /// Ask the capture to probe the provider of `wake`'s held sequence, as
     /// `wake`'s probe, and wait for the answer for at most
     /// [`OverloadResumeConfig::probe_timeout`]. Returns the outcome to hand

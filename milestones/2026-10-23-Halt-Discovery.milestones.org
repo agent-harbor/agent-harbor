@@ -774,6 +774,34 @@
       derivation's resume source and the recorder's queue removed; unit
       tests in ah-recorder, ah-analytics, ah-notification-routing, ah-tui
       and ah-command-trace-server, each red first or proven by a mutation.)
+    - [X] D6b (anti-halting-mgr, 2026-12-09): =max_hold= is per turn (the
+      recorder tells the proxy when it types the resume prompt or a human
+      types, and the proxy restarts that sequence's turn hold); a held
+      sequence explains a silence only within =max_hold= of its turn's
+      start or until it ends; an episode nothing will close (left open by
+      the recorder before a live-upgrade hand-over, or past its schedule's
+      span) closes as =abandoned=, uncounted, ending the absorbed-overload
+      fold; a hand-off notice read after the turn end it preceded opens
+      the episode (the 0.167.1 flake of
+      =stopped_turn_opens_one_resume_episode_rewriting=).
+      (The recorder sends =OverloadTurnStarted= (SSZ selector 4, pinned in
+      ah-core and llm-api-proxy) when it pastes the prompt and on each
+      human input while a sequence is held; the proxy's
+      =OverloadHoldSequences::turn_started= restarts =held_since= for that
+      sequence on every path. =OverloadResumeTracker::silence_link= takes
+      the time and bounds the sequence link by =max_hold= from the turn's
+      start on the recorder's clock. =EpisodeCloseReason::Abandoned= closes
+      an episode past =OverloadResumeConfig::abandon_after= (the driver's
+      timer; the passthrough recorder's 100 ms tick) and, through
+      =overload_resume::adoption=, the episodes an adopting recorder finds
+      open in the recording it continues. The flake was the turn end read
+      1 ms before the notice; a hand-off read sooner after an unclaimed
+      turn end than its request's backoff, with no new turn between, now
+      opens the episode. =codex_overload_resume_episode.rs=
+      =turn_hold_cap_restarts_for_the_resumed_turn_*= (rewriting, MITM
+      HTTP), red on 0.154.0, and the whole binary 21/21 on 0.154.0 and
+      0.167.1; unit tests in ah-recorder, ah-core, llm-api-proxy,
+      ah-analytics and ah-tui, red first or proven by a mutation.)
 
 *** Verification
     Test-first: each test is shown failing on the code before the change.

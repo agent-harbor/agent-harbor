@@ -640,6 +640,35 @@ async fn record_tui(
     limit: Duration,
     settle: Duration,
 ) -> (CodexRecordOutcome, Recorded) {
+    record_tui_with_policy(
+        path,
+        name,
+        scenario_yaml,
+        ah_config,
+        TUI_PROXY_POLICY.map(str::to_string).to_vec(),
+        keystroke_on_open,
+        notification_queue,
+        done,
+        limit,
+        settle,
+    )
+    .await
+}
+
+/// [`record_tui`] with `proxy_args` as the proxy's overload policy.
+#[allow(clippy::too_many_arguments)]
+async fn record_tui_with_policy(
+    path: ProxyPath,
+    name: &str,
+    scenario_yaml: String,
+    ah_config: String,
+    proxy_args: Vec<String>,
+    keystroke_on_open: bool,
+    notification_queue: bool,
+    done: fn(&Recorded) -> bool,
+    limit: Duration,
+    settle: Duration,
+) -> (CodexRecordOutcome, Recorded) {
     let snapshot = std::sync::Arc::new(std::sync::Mutex::new(None::<Vec<SessionEvent>>));
     let slot = snapshot.clone();
     let run = record_codex_interactive(
@@ -647,7 +676,7 @@ async fn record_tui(
             path,
             name: name.to_string(),
             scenario_yaml,
-            proxy_args: TUI_PROXY_POLICY.map(str::to_string).to_vec(),
+            proxy_args,
             prompt: "say pong".to_string(),
             api_key: SESSION_KEY.to_string(),
             work_files: Vec::new(),
@@ -793,6 +822,123 @@ async fn assert_resume_after_recovery(path: ProxyPath) {
         recorded.prevented,
         vec![ah_analytics::prevented_halts::kind::OVERLOAD_RESUME],
         "the resumed session is counted once: {recorded:?}; {context}"
+    );
+    run.cleanup();
+}
+
+/// The proxy's overload policy in the per-turn cap cells: backoff from 200
+/// ms, doubling, within a 3 s budget. Under the 2.5 s cap the main turn's
+/// request is handed back after 1.4 s of backoff (the next wait, 1.6 s,
+/// would carry the turn past the cap); Codex's title call, a side call the
+/// cap does not count, is handed back once the budget is spent, after 3 s.
+const PER_TURN_CAP_PROXY_POLICY: [&str; 4] = [
+    "--overload-retry-budget-ms",
+    "3000",
+    "--overload-initial-backoff-ms",
+    "200",
+];
+
+/// A provider overloaded for the first 6 s of the session (the turn, its
+/// title call and the wakes inside it), then answering one request (the
+/// first wake's probe after the window), then overloaded again for 300 ms
+/// (the resumed turn's first request meets it), then answering.
+fn overloaded_again_after_the_probe() -> String {
+    format!(
+        "name: \"overload-resume-per-turn\"\ntimeline:{}          repeatForMs: 6000\n{PONG}{}          repeatForMs: 300\n{}",
+        OVERLOAD.trim_end_matches(' '),
+        OVERLOAD.trim_end_matches(' '),
+        PONG.repeat(6)
+    )
+}
+
+/// HD-AREQ7 per turn (`specs/Halt-Discovery.md` → "One turn's hold is
+/// capped" → "Each turn has the whole cap"): the cap ends the first turn's
+/// hold and the episode opens; the held sequence stays open while the
+/// provider is overloaded. Once it answers, the recorder types the resume
+/// prompt and tells the proxy a new turn began; the resumed turn's request
+/// meets the provider's second overload, and the proxy absorbs it under the
+/// new turn's own cap instead of handing it back at once because the
+/// sequence began long ago. Its answer closes the episode, counted once,
+/// the absorbed overload folded into it.
+///
+/// HTTP only, as the title-call cells: over the Responses WebSocket Codex
+/// answers the hand-off by falling back to HTTPS, and which request takes
+/// the timeline's single answer between the overloads would depend on
+/// timing.
+async fn assert_turn_hold_cap_restarts_for_the_resumed_turn(path: ProxyPath) {
+    let mut proxy_args = PER_TURN_CAP_PROXY_POLICY.map(str::to_string).to_vec();
+    if path.is_rewriting() {
+        proxy_args.extend([
+            "--overload-max-turn-hold-ms".to_string(),
+            MAX_TURN_HOLD_MS.to_string(),
+        ]);
+    }
+    let (run, recorded) = record_tui_with_policy(
+        path,
+        "hd-turn-cap-resumed",
+        overloaded_again_after_the_probe(),
+        format!(
+            "{}max_hold = \"{MAX_TURN_HOLD_MS}ms\"\n",
+            resume_config(10, "3s", "3s")
+        ),
+        proxy_args,
+        false,
+        false,
+        closed_episode,
+        Duration::from_secs(90),
+        Duration::from_secs(2),
+    )
+    .await;
+    let context = &run.context;
+    let wakes = wakes(&recorded);
+    let prompted: Vec<_> = wakes.iter().filter(|wake| wake.prompted).collect();
+    assert_eq!(
+        prompted.len(),
+        1,
+        "one wake found the provider answering and typed the prompt: {recorded:?}; {context}"
+    );
+    // What the AHR holds after the prompted wake, in the order recorded.
+    let events = session_events_from_ahr(&run.ahr);
+    let typed = events
+        .iter()
+        .position(|event| {
+            matches!(event, SessionEvent::OverloadResume(wake) if wake.state == b"wake" && wake.prompted)
+        })
+        .unwrap_or_else(|| panic!("the prompted wake is in the AHR; {context}"));
+    let after_prompt: Vec<String> = events[typed..]
+        .iter()
+        .filter_map(|event| match event {
+            SessionEvent::ProxyOverloadHold(hold) => Some(format!(
+                "{} attempts={} waited={}",
+                String::from_utf8_lossy(&hold.phase),
+                hold.attempts,
+                hold.waited_ms
+            )),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        after_prompt.iter().all(|hold| !hold.starts_with("handed_off")),
+        "the resumed turn was not handed back for the first turn's cap: {after_prompt:?}; \
+         {recorded:?}; {context}"
+    );
+    assert!(
+        events[typed..]
+            .iter()
+            .any(|event| matches!(event, SessionEvent::ProxyRateLimitAbsorbed(_))),
+        "the resumed turn met the second overload and the proxy absorbed it: \
+         {after_prompt:?}; {recorded:?}; {context}"
+    );
+    let closed = the_event(&recorded, "closed");
+    assert_eq!(
+        closed.reason.as_slice(),
+        b"llm_traffic_succeeded",
+        "the resumed turn's answer closed the episode: {recorded:?}; {context}"
+    );
+    assert_eq!(
+        recorded.prevented,
+        vec![ah_analytics::prevented_halts::kind::OVERLOAD_RESUME],
+        "one prevented halt, the absorbed overload folded into it: {recorded:?}; {context}"
     );
     run.cleanup();
 }
@@ -1054,6 +1200,10 @@ per_path!(assert_turn_hold_cap_hands_back_and_opens_an_episode:
     turn_hold_cap_hands_back_and_opens_an_episode_rewriting => ProxyPath::Rewriting,
     turn_hold_cap_hands_back_and_opens_an_episode_mitm_http => ProxyPath::MitmHttp,
     turn_hold_cap_hands_back_and_opens_an_episode_mitm_websocket => ProxyPath::MitmWebSocket,
+);
+per_path!(assert_turn_hold_cap_restarts_for_the_resumed_turn:
+    turn_hold_cap_restarts_for_the_resumed_turn_rewriting => ProxyPath::Rewriting,
+    turn_hold_cap_restarts_for_the_resumed_turn_mitm_http => ProxyPath::MitmHttp,
 );
 per_path!(assert_title_call_answer_leaves_the_tui_episode_open:
     title_call_answer_leaves_the_tui_episode_open_rewriting => ProxyPath::Rewriting,

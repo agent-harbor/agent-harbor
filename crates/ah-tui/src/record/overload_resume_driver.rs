@@ -28,6 +28,13 @@
 //!   opened.
 //! - **Session end** closes the episode as `session_ended`
 //!   ([`OverloadResumeDriver::session_ended`]).
+//! - **A new turn** (the prompt pasted, a human's input) is told to the
+//!   capture while a held sequence is open, so its cap on one turn's hold
+//!   restarts for that turn (HD-AREQ7 per turn,
+//!   [`OverloadProbeLink::turn_started`]).
+//! - **Abandoned.** An episode still open when its schedule's span has
+//!   passed closes as `abandoned`
+//!   ([`ah_recorder::overload_resume::OverloadResumeTracker::abandon_overdue_at`]).
 //!
 //! The headless passthrough recorder (`--passthrough --headless`) runs the
 //! episode rule but no driver: it has no way to type into the agent, so its
@@ -107,6 +114,8 @@ pub(crate) enum ResumeStep {
     ProbeAnswered(ProbeAnswer),
     /// The pasted prompt's submit key is due.
     SubmitDue,
+    /// The open episode has outlived its schedule's span.
+    AbandonDue,
 }
 
 /// What the loop does for the driver: record an event in the AHR, or type
@@ -160,8 +169,16 @@ impl OverloadResumeDriver {
     /// drops it whenever another arm wins, and calls it again next round,
     /// when the next wake is read afresh.
     pub(crate) async fn next_step(&mut self) -> ResumeStep {
-        let wake_at = self.monitor.with_tracker(|tracker| tracker.next_wake()).map(|at_ms| {
-            tokio::time::Instant::now() + Duration::from_millis(at_ms.saturating_sub(now_ms()))
+        let (wake_at, abandon_at) = self.monitor.with_tracker(|tracker| {
+            // A time too far ahead to represent is never reached.
+            let at = |at_ms: u64| {
+                tokio::time::Instant::now()
+                    .checked_add(Duration::from_millis(at_ms.saturating_sub(now_ms())))
+            };
+            (
+                tracker.next_wake().and_then(at),
+                tracker.abandon_due_at().and_then(at),
+            )
         });
         let submit_due = self.submit_due;
         let probing = !self.probes.is_empty();
@@ -182,6 +199,7 @@ impl OverloadResumeDriver {
             },
             () = sleep_until(wake_at) => ResumeStep::WakeDue,
             () = sleep_until(submit_due) => ResumeStep::SubmitDue,
+            () = sleep_until(abandon_at) => ResumeStep::AbandonDue,
         }
     }
 
@@ -239,8 +257,14 @@ impl OverloadResumeDriver {
                 let mut actions = vec![ResumeAction::Record(Box::new(event))];
                 match decision {
                     ProbeDecision::TypePrompt => {
-                        let prompt =
-                            self.monitor.with_tracker(|tracker| tracker.config().prompt.clone());
+                        // The prompt starts a new turn: the capture's cap
+                        // restarts for it, before the submit key sends it.
+                        let (prompt, held) = self.monitor.with_tracker(|tracker| {
+                            (tracker.config().prompt.clone(), tracker.new_turn_at(now_ms))
+                        });
+                        if let Some(sequence) = held {
+                            self.link.turn_started(sequence);
+                        }
                         actions.push(ResumeAction::Type(super::build_paste_payload(
                             &prompt,
                             bracketed_paste,
@@ -262,14 +286,25 @@ impl OverloadResumeDriver {
                     Vec::new()
                 }
             }
+            ResumeStep::AbandonDue => match self.monitor.abandon_overdue_at(now_ms) {
+                Some(closed) => {
+                    info!("overload resume: the episode outlived its schedule; abandoned");
+                    self.probes.abort_all();
+                    self.submit_due = None;
+                    vec![ResumeAction::Record(Box::new(closed))]
+                }
+                None => Vec::new(),
+            },
         }
     }
 
     /// Read the session's attended clock, `attended_at_ns` (ns since the
     /// Unix epoch, stamped by a human's input alone): when it moved since
-    /// the last read, to a time at or after the open episode opened, a
-    /// human typed into the session, which ends the episode
-    /// ([`EpisodeCloseReason::HumanInput`]). Returns the close to record.
+    /// the last read, a human typed into the session. That begins a new
+    /// turn, which the capture is told of while a held sequence is open
+    /// (HD-AREQ7 per turn), and, at or after the open episode opened, ends
+    /// the episode ([`EpisodeCloseReason::HumanInput`]). Returns the close
+    /// to record.
     ///
     /// The loop reads it at the top of every round, so the input a round's
     /// arm wrote is read the next round.
@@ -283,16 +318,21 @@ impl OverloadResumeDriver {
         }
         self.attention_seen_ns = attended_at_ns;
         let typed_at_ms = attended_at_ns / 1_000_000;
-        self.monitor.with_tracker(|tracker| {
+        let (closed, held) = self.monitor.with_tracker(|tracker| {
             let typed_in_episode = tracker
                 .open_episode()
                 .is_some_and(|episode| typed_at_ms >= episode.opened_at_ms);
-            if typed_in_episode {
+            let closed = if typed_in_episode {
                 tracker.close_for_human_input(now_ms)
             } else {
                 None
-            }
-        })
+            };
+            (closed, tracker.new_turn_at(typed_at_ms))
+        });
+        if let Some(sequence) = held {
+            self.link.turn_started(sequence);
+        }
+        closed
     }
 
     /// The session ended (the agent exited, or the recorder is closing the
@@ -422,17 +462,23 @@ mod tests {
             // delivers the answers to the waiting probe.
             let _reader = tokio::spawn(async move { while client.recv_request().await.is_ok() {} });
             let (mut read, mut write) = tokio::io::split(capture);
-            for outcome in answers {
+            let mut answers = std::collections::VecDeque::from(answers);
+            while let Some(&outcome) = answers.front() {
                 let mut len = [0u8; 4];
                 if read.read_exact(&mut len).await.is_err() {
                     break;
                 }
                 let mut frame = vec![0u8; u32::from_le_bytes(len) as usize];
                 read.read_exact(&mut frame).await.expect("probe frame");
-                let ExpectedEventResponse::OverloadProbe(probe) =
-                    ExpectedEventResponse::from_ssz_bytes(&frame).expect("decode")
-                else {
-                    panic!("expected a probe frame");
+                let probe = match ExpectedEventResponse::from_ssz_bytes(&frame).expect("decode") {
+                    ExpectedEventResponse::OverloadProbe(probe) => {
+                        answers.pop_front();
+                        probe
+                    }
+                    // A new turn the driver reports (a human's input, the
+                    // typed prompt): nothing answers it.
+                    ExpectedEventResponse::OverloadTurnStarted(_) => continue,
+                    other => panic!("expected a probe frame, got {other:?}"),
                 };
                 let bytes = ExpectedEventRequest::OverloadProbeResult(OverloadProbeResultData {
                     sequence_id: probe.sequence_id,
@@ -664,6 +710,173 @@ mod tests {
         let taken = drive(&mut driver, Duration::from_millis(800), |_| false).await;
         capture.abort();
         assert!(taken.is_empty(), "no submit key after the human: {taken:?}");
+    }
+
+    /// A link to a capture that answers the probes it reads with `answers`,
+    /// in order (later ones go unanswered), and reports the sequence each
+    /// `OverloadTurnStarted` frame names on the returned channel.
+    fn turn_reporting_capture(
+        answers: Vec<u8>,
+    ) -> (
+        OverloadProbeLink,
+        tokio::task::JoinHandle<()>,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) {
+        let (capture, recorder) = tokio::io::duplex(64 * 1024);
+        let mut client = ExpectedEventsClient::from_stream(Box::new(recorder));
+        let link = OverloadProbeLink::default();
+        link.attach(client.overload_prober());
+        let (turns_tx, turns) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            let _reader = tokio::spawn(async move { while client.recv_request().await.is_ok() {} });
+            let (mut read, mut write) = tokio::io::split(capture);
+            let mut answers = answers.into_iter();
+            loop {
+                let mut len = [0u8; 4];
+                if read.read_exact(&mut len).await.is_err() {
+                    break;
+                }
+                let mut frame = vec![0u8; u32::from_le_bytes(len) as usize];
+                read.read_exact(&mut frame).await.expect("frame");
+                match ExpectedEventResponse::from_ssz_bytes(&frame).expect("decode") {
+                    ExpectedEventResponse::OverloadTurnStarted(started) => {
+                        let _ = turns_tx
+                            .send(String::from_utf8_lossy(&started.sequence_id).into_owned());
+                    }
+                    ExpectedEventResponse::OverloadProbe(probe) => {
+                        let Some(outcome) = answers.next() else {
+                            continue;
+                        };
+                        let bytes =
+                            ExpectedEventRequest::OverloadProbeResult(OverloadProbeResultData {
+                                sequence_id: probe.sequence_id,
+                                probe_id: probe.probe_id,
+                                outcome,
+                                status: 200,
+                                detail: Vec::new(),
+                            })
+                            .as_ssz_bytes();
+                        write.write_all(&(bytes.len() as u32).to_le_bytes()).await.expect("write");
+                        write.write_all(&bytes).await.expect("write");
+                    }
+                    other => panic!("unexpected frame {other:?}"),
+                }
+            }
+        });
+        (link, task, turns)
+    }
+
+    /// The next sequence a new-turn frame named, within 5 s.
+    async fn next_turn(turns: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> String {
+        tokio::time::timeout(Duration::from_secs(5), turns.recv())
+            .await
+            .expect("a new-turn frame within 5 s")
+            .expect("the capture is running")
+    }
+
+    /// D6b (HD-AREQ7 per turn): typing the resume prompt begins a new turn,
+    /// so the driver tells the capture, naming the held sequence, before
+    /// the submit key sends the turn's request: the capture's cap then
+    /// restarts for it.
+    #[tokio::test]
+    async fn a_typed_prompt_tells_the_capture_its_turn_began() {
+        let monitor = opened(config(5));
+        let (link, capture, mut turns) =
+            turn_reporting_capture(vec![overload_probe_outcomes::RECOVERED]);
+        let mut driver =
+            OverloadResumeDriver::new(monitor.clone(), link, Duration::from_millis(300));
+        let pasted = drive(&mut driver, Duration::from_secs(10), |actions| {
+            actions.iter().any(|action| matches!(action, ResumeAction::Type(_)))
+        })
+        .await;
+        assert!(
+            matches!(pasted.last(), Some((_, ResumeAction::Type(bytes))) if bytes != b"\r"),
+            "the prompt was pasted: {pasted:?}"
+        );
+        assert_eq!(next_turn(&mut turns).await, "seq");
+        capture.abort();
+    }
+
+    /// D6b: a human's input begins a new turn too: with a held sequence
+    /// open, the driver tells the capture, whether or not an episode is
+    /// open.
+    #[tokio::test]
+    async fn a_human_input_tells_the_capture_a_new_turn_began() {
+        let monitor = OverloadResumeMonitor::new(config(5));
+        let (link, capture, mut turns) = turn_reporting_capture(Vec::new());
+        let mut driver =
+            OverloadResumeDriver::new(monitor.clone(), link, Duration::from_millis(50));
+        assert_eq!(
+            driver.observe_attention(now_ms() * 1_000_000, now_ms()),
+            None
+        );
+        monitor.observe(&SessionEvent::ProxyOverloadHold(
+            SessionProxyOverloadHoldEvent {
+                sequence_id: b"held".to_vec(),
+                phase: OVERLOAD_HOLD_PHASE_HANDED_OFF.as_bytes().to_vec(),
+                outcome: Vec::new(),
+                transport: b"rewriting-http".to_vec(),
+                attempts: 1,
+                waited_ms: 10,
+                retry_after_secs: 1,
+                handoffs: 1,
+                held_ms: 10,
+                timestamp: now_ms(),
+            },
+        ));
+        assert_eq!(
+            driver.observe_attention(now_ms() * 1_000_000 + 1, now_ms()),
+            None,
+            "no episode to close"
+        );
+        assert_eq!(next_turn(&mut turns).await, "held");
+        capture.abort();
+    }
+
+    /// D6b: an episode nothing closes (here the resumed turn never ends)
+    /// closes as `abandoned` once its schedule's span has passed:
+    /// `first_interval` 200 ms, one wake whose probe may wait 200 ms and
+    /// whose turn may be held 100 ms, and a 400 ms margin, 900 ms after it
+    /// opened.
+    #[tokio::test]
+    async fn an_episode_past_its_schedule_closes_abandoned() {
+        let config = OverloadResumeConfig {
+            max_hold: Duration::from_millis(100),
+            ..config(1)
+        };
+        assert_eq!(config.abandon_after(), Duration::from_millis(900));
+        let monitor = opened(config);
+        let opened_at = monitor
+            .with_tracker(|tracker| tracker.open_episode().map(|episode| episode.opened_at_ms))
+            .expect("open");
+        let (link, capture, _turns) =
+            turn_reporting_capture(vec![overload_probe_outcomes::RECOVERED]);
+        let mut driver =
+            OverloadResumeDriver::new(monitor.clone(), link, Duration::from_millis(50));
+        let taken = drive(&mut driver, Duration::from_secs(10), |actions| {
+            actions.iter().any(|action| {
+                matches!(action, ResumeAction::Record(event)
+                    if matches!(event.as_ref(), SessionEvent::OverloadResume(event)
+                        if event.state == b"closed"))
+            })
+        })
+        .await;
+        capture.abort();
+        let closed = resume_event(&taken.last().expect("the close").1).clone();
+        assert_eq!(
+            (
+                closed.state.as_slice(),
+                closed.reason.as_slice(),
+                closed.attempts
+            ),
+            (&b"closed"[..], &b"abandoned"[..], 1)
+        );
+        assert!(
+            closed.timestamp >= opened_at + 900,
+            "not before the span: opened {opened_at}, closed {}",
+            closed.timestamp
+        );
+        assert!(monitor.with_tracker(|tracker| tracker.open_episode().is_none()));
     }
 
     /// The session's end closes the open episode once.

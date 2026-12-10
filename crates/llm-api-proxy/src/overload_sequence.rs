@@ -105,6 +105,13 @@ struct Sequence {
     id: String,
     started_at_ns: u64,
     handoffs: u32,
+    /// When the agent turn the sequence now holds began being held: the
+    /// sequence's first overload, or, after the recorder reported a new
+    /// turn ([`OverloadHoldSequences::turn_started`]), the first overload of
+    /// that turn's first request handed back. `None` from the new turn's
+    /// report until that hand-off: the turn's requests count from their own
+    /// first overload meanwhile.
+    turn_started_at_ns: Option<u64>,
 }
 
 /// Whether a request with `request_headers` takes part in its session's held
@@ -192,12 +199,18 @@ impl OverloadHoldSequences {
         };
         match delivered {
             Delivered::HandOff(handoff) => {
+                // The handed-back request's hold began with its first
+                // overload.
+                let request_held_since =
+                    handoff.hold_started_at.map_or(now_ns, unix_ns).min(now_ns);
                 let sequence = open.entry(session.to_string()).or_insert_with(|| Sequence {
                     id: uuid::Uuid::now_v7().to_string(),
-                    // The sequence began with this request's first overload.
-                    started_at_ns: handoff.hold_started_at.map_or(now_ns, unix_ns).min(now_ns),
+                    started_at_ns: request_held_since,
                     handoffs: 0,
+                    turn_started_at_ns: Some(request_held_since),
                 });
+                // A new turn's first hand-off: its re-sends count from here.
+                sequence.turn_started_at_ns.get_or_insert(request_held_since);
                 sequence.handoffs = sequence.handoffs.saturating_add(1);
                 Some(OverloadHoldData {
                     session_id: session.as_bytes().to_vec(),
@@ -230,12 +243,16 @@ impl OverloadHoldSequences {
         }
     }
 
-    /// When the open held sequence of `session` began (its first overload),
-    /// for a request sent with `request_headers` that [takes part](takes_part)
-    /// in it: the turn that request belongs to has been held since then, and
-    /// the cap on one turn's total hold counts from it
+    /// When the agent turn the open held sequence of `session` holds began
+    /// being held (the sequence's first overload, or that of the first
+    /// request handed back since the recorder reported a new turn,
+    /// [`Self::turn_started`]), for a request sent with `request_headers`
+    /// that [takes part](takes_part) in it: the cap on one turn's total
+    /// hold counts from it
     /// ([`crate::overload::OverloadRetry::in_turn_held_since`], HD-AREQ7).
-    /// `None` when no sequence is open, or the request does not take part.
+    /// `None` when no sequence is open, the request does not take part, or
+    /// a new turn was reported and none of its requests was handed back
+    /// yet: the request then counts from its own first overload.
     pub fn held_since(
         &self,
         session: &str,
@@ -247,7 +264,25 @@ impl OverloadHoldSequences {
         self.lock()
             .open
             .get(session)
-            .map(|sequence| UNIX_EPOCH + Duration::from_nanos(sequence.started_at_ns))
+            .and_then(|sequence| sequence.turn_started_at_ns)
+            .map(|started_ns| UNIX_EPOCH + Duration::from_nanos(started_ns))
+    }
+
+    /// The recorder began a new agent turn (it typed its resume prompt, or a
+    /// human typed) while the open sequence `sequence_id` holds its
+    /// session: restart the sequence's turn hold, so the new turn is held
+    /// under the whole cap (HD-AREQ7 per turn, `specs/Halt-Discovery.md` →
+    /// "Each turn has the whole cap"). The sequence itself, and the held
+    /// time its notices report, run on. `false` when no sequence of that id
+    /// is open.
+    pub fn turn_started(&self, sequence_id: &str) -> bool {
+        let mut state = self.lock();
+        let Some(sequence) = state.open.values_mut().find(|sequence| sequence.id == sequence_id)
+        else {
+            return false;
+        };
+        sequence.turn_started_at_ns = None;
+        true
     }
 
     /// Keep `template` as the probe template of `session`'s latest hand-off,
@@ -463,6 +498,81 @@ mod tests {
             t0 + Duration::from_secs(200),
         );
         assert_eq!(sequences.held_since("s", &[]), None, "the answer ended it");
+    }
+
+    /// D6b (HD-AREQ7 per turn, anti-halting-mgr, 2026-12-09): a new turn
+    /// the recorder began restarts the turn hold of the sequence it names.
+    /// The new turn's first request counts from its own first overload, and
+    /// once that request is handed back its re-sends count from there, while
+    /// the sequence itself, and the held time its notices name, run on from
+    /// the first overload. An unknown or ended sequence restarts nothing.
+    #[test]
+    fn a_new_turn_restarts_the_turn_hold_of_its_sequence() {
+        let sequences = OverloadHoldSequences::default();
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_000);
+        let first = sequences
+            .delivered(
+                "s",
+                &[],
+                transports::MITM_HTTP,
+                handoff(3, Some(t0)),
+                t0 + Duration::from_secs(181),
+            )
+            .expect("hand-off notice");
+        let id = String::from_utf8(first.sequence_id.clone()).expect("utf-8");
+        assert_eq!(sequences.held_since("s", &[]), Some(t0));
+        assert!(sequences.turn_started(&id));
+        assert_eq!(
+            sequences.held_since("s", &[]),
+            None,
+            "the new turn's first request counts from its own first overload"
+        );
+        let t1 = t0 + Duration::from_secs(3_600);
+        let next = sequences
+            .delivered(
+                "s",
+                &[],
+                transports::MITM_HTTP,
+                handoff(1, Some(t1)),
+                t1 + Duration::from_secs(10),
+            )
+            .expect("the new turn's hand-off");
+        assert_eq!(next.sequence_id, first.sequence_id, "the same sequence");
+        assert_eq!(next.handoffs, 2);
+        assert_eq!(
+            next.held_ms(),
+            3_610_000,
+            "the sequence is held since its first overload"
+        );
+        assert_eq!(
+            sequences.held_since("s", &[]),
+            Some(t1),
+            "the new turn's re-sends count from its first overload"
+        );
+        // A re-send of the same turn handed back in its turn: the turn's
+        // re-sends still count together from that first overload.
+        let t2 = t1 + Duration::from_secs(60);
+        sequences.delivered(
+            "s",
+            &[],
+            transports::MITM_HTTP,
+            handoff(1, Some(t2)),
+            t2 + Duration::from_secs(1),
+        );
+        assert_eq!(
+            sequences.held_since("s", &[]),
+            Some(t1),
+            "a re-send's hand-off does not restart the turn"
+        );
+        assert!(!sequences.turn_started("unknown"));
+        sequences.delivered(
+            "s",
+            &[],
+            transports::MITM_HTTP,
+            Delivered::Answered,
+            t1 + Duration::from_secs(20),
+        );
+        assert!(!sequences.turn_started(&id), "the answer ended it");
     }
 
     /// A sub-agent's or a side call's request neither opens, extends nor ends

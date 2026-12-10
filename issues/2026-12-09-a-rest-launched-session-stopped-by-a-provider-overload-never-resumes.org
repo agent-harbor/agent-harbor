@@ -1,0 +1,56 @@
+#+TITLE: A REST-launched session stopped by a provider overload never resumes
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-09
+  :observed_in: agent-harbor =overload-resume= at =3813e2448d= (Halt-Discovery H6 D4 part C and D4D)
+  :area: =crates/ah-rest-server/src/executor.rs= (recorder launch), =crates/ah-core/src/agent_executor.rs= (=--passthrough --headless= flags), =crates/ah-tui/src/record.rs= (=execute_with_passthrough_api=, =crates/ah-tui/src/record/overload_resume_driver.rs=)
+  :END:
+
+* Observed
+
+  - The REST executor launches the recorder with =headless: true= and a
+    session socket (=crates/ah-rest-server/src/executor.rs=, around line 7543
+    and 7547). =agent_executor.rs= turns that into =--passthrough
+    --session-socket ... --headless= (around lines 830-838).
+  - With both flags the recorder returns into =execute_with_passthrough_api=
+    (=crates/ah-tui/src/record.rs=, around line 11386). That path builds the
+    overload-resume tracker, so episodes open and close on
+    =llm_traffic_succeeded=, but it never runs the resume driver, which lives
+    only in =execute= (around line 13985 onward).
+  - So a REST-launched (and =ah agent start=) Codex session whose turn was
+    ended by an overload the proxy handed back gets an open resume episode,
+    and nothing wakes, probes the provider or types the resume prompt. The
+    session stays stopped until a human types.
+  - The per-turn =max_hold= cap (HD-AREQ7) is not declared to those
+    sessions' proxies either, because nothing would resume the handed-back
+    turn.
+
+  Found while implementing Halt-Discovery H6 D4 part C; recorded in
+  [[file:../specs/Halt-Discovery.md][Halt-Discovery.md]] § "Where the
+  schedule runs". The manager ruled REST resume out of H6's scope
+  (2026-12-09) and asked for this issue.
+
+* Expected
+
+  HD-AREQ6 in [[file:../specs/Halt-Discovery.md][Halt-Discovery.md]]: a
+  session stopped by a provider overload resumes on its own. The requirement
+  names no launch path, so a session launched through the REST server should
+  resume as an interactively recorded one does.
+
+* Notes
+
+  - The passthrough recorder relays the agent's terminal through the session
+    socket, so input can reach the agent there (the session socket's
+    =InjectInput= frames do). Running the same driver in
+    =execute_with_passthrough_api= and typing through that path is the
+    likely fix; =record.rs= is close to the 1 MiB file-size guard, so the
+    wiring belongs in a submodule.
+  - Once the driver runs there, declare =max_hold= to those proxies too, and
+    let the episode close as =session_ended= at the passthrough recording's
+    end.
+  - The e2e cells in
+    =crates/ah-command-trace-e2e-tests/tests/codex_overload_resume_episode.rs=
+    cover only =ah agent record='s interactive TUI; a REST-launched cell is
+    needed.
