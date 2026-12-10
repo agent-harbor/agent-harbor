@@ -1,0 +1,42 @@
+#+TITLE: The Extensions.md status banner says it plans an unbuilt feature; EX0-EX17 are completed
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: specs/Extensions.md
+  :kind: stale
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =specs/Extensions.md:5-6@3f2dea326c= (the status banner) says "Plans an
+  unbuilt feature"; =milestones/Extras.milestones.org= marks EX0-EX4 and
+  EX7-EX17 completed (EX5/EX6 partial).
+
+* Expected
+
+  The banner states what is built and what is planned.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only. Audit item EXT-5 in
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate this: it is documentation text the code
+  has moved past. It is confirmed by an independent reader re-checking the
+  quotes in * Observed against the cited code at the current tip, and
+  closed by the edit to the document.

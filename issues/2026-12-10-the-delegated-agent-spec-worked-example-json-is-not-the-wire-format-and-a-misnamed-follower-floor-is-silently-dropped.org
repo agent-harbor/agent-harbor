@@ -1,0 +1,58 @@
+#+TITLE: The Delegated-Agent-Layer worked-example JSON is not the wire format, and its =min_author_followers= is silently dropped
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: specs/Delegated-Agent-Layer.md, crates/ah-domain-types/src/delegated_agent.rs
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The example (=specs/Delegated-Agent-Layer.md:1237-1372@3f2dea326c=)
+  writes ='session_scope': 'Thread'=, ={'Hybrid': {...}}=,
+  ={'PiiPattern': {...}}=, ={'Keyword': {...}}=,
+  =autonomous_kinds: ['Boost','Like']= and
+  =engagement_filter.min_author_followers=. The types
+  (=crates/ah-domain-types/src/delegated_agent.rs=) use
+  =rename_all = "snake_case"= and adjacently tagged
+  ={"kind":...,"value":...}= (=OutboundPolicy= :372, =OutputFilter= :406,
+  =TriggerPattern= :313); =EngagementFilter= (:333) names the field
+  =min_followers= and is not =deny_unknown_fields=.
+
+  Severity: medium. A safety filter is silently lost.
+
+* Expected
+
+  The spec's example should post as written. Once the enum casing is
+  fixed, =min_author_followers= is ignored without error, so an operator
+  copying the example loses the follower floor (spec :241-247 defines
+  =min_followers=). Either fix the example or make =EngagementFilter=
+  =deny_unknown_fields=.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only.
+
+* Related
+
+  - =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, finding DAL-9.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A unit test in =crates/ah-domain-types/src/delegated_agent.rs= (or
+  under =crates/ah-domain-types/tests/=) deserializes the spec's example
+  JSON, extracted verbatim from the document so the test follows it.
+  Expected: it deserializes (fails today on the enum casing and tagging).
+  A second case deserializes an =engagement_filter= carrying
+  =min_author_followers: 5=. Expected: an unknown-field error, or a
+  follower floor of 5 (fails today: accepted with =min_followers = None=).
+  Control: =min_followers: 5= sets the floor.

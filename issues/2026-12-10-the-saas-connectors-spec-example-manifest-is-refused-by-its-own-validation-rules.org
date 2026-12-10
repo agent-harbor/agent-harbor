@@ -5,10 +5,10 @@
   :status: provisional
   :recorded: 2026-12-10
   :observed_in: agent-harbor @ 3f2dea326c
-  :area: =specs/Department-SaaS-Connectors.md= § "Extension Manifest Schema"; =crates/ah-extensions/src/schema.rs=
+  :area: specs/Department-SaaS-Connectors.md, crates/ah-extensions/src/schema.rs
   :kind: contradiction
   :severity: medium
-  :source: audit-ah-top-3, spec-vs-implementation audit (=docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, SAAS-1), 2026-12-10
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
   :END:
 
 * Observed
@@ -36,7 +36,7 @@
   The shipped =ah-lib/extensions/stripe-finance/extension.toml= uses the
   table and =capability= forms.
 
-  Severity: medium. Spec defect.
+  Severity: medium. Spec defect; the audit's verdict: contradicts.
 
 * Expected
 
@@ -49,7 +49,8 @@
 
   Found by reading code at 3f2dea326c; nothing was run.
 
-  Read only (no build).
+  Read only (no build). Audit item SAAS-1 in
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
 
 * Related
 
@@ -60,7 +61,11 @@
 
   Not yet confirmed.
 
-  Test idea: parse the example TOML with
-  =ExtensionManifest::from_str=; it fails at the bare read entry, then at
-  =approval_category=, then at the missing adapter =capability=. A doc test
-  that parses every =toml= block in the spec would keep it honest.
+  Test: a doc test in =crates/ah-extensions/tests/= that extracts every
+  =toml= block of =specs/Department-SaaS-Connectors.md= that is a whole
+  manifest and parses it with =ExtensionManifest::from_str=, asserting
+  each parses. It fails today on the § "Extension Manifest Schema"
+  example: at the bare read entry, then at =approval_category=, then at
+  the missing adapter =capability=. It passes under either resolution
+  that makes the example and the rules agree. Control: the shipped
+  =ah-lib/extensions/stripe-finance/extension.toml= parses today.

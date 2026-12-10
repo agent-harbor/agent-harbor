@@ -1,0 +1,49 @@
+#+TITLE: The Compact activity style folds a failed call (and time gaps) into a tool group
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: webui/shared/src/lib/activity-feed/gui-styles.ts
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =coalesceCompact= (=gui-styles.ts:167-192@3f2dea326c=) breaks a run only
+  on a change of author, a non-call item or a visible hidden marker;
+  neither a failed call nor a time gap breaks it.
+
+  Severity: medium (a failure is hidden inside a group).
+
+* Expected
+
+  =specs/Executive-Turn-Summary.md= ETS-AREQ1 (:94-96@3f2dea326c): "A run
+  is still broken by the AFP-AREQ3 rules (a message, a failure, a
+  question, a sub-agent's start, a gap)"; also AREQ16 (:797-799).
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only. Audit item ETS-2 of
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A test in
+  =webui/app/src/components/activity-feed/__tests__/gui-styles.test.ts=:
+  calls A, B (failed), C by one author, through =coalesceCompact=; expect
+  three rows (A's group, the failure, C). It fails today with one group.
+  A second case: calls A and B separated by a time gap past the AFP-AREQ3
+  threshold; expect two rows. Control: A, B, C all succeeded and close
+  together give one group.
