@@ -271,6 +271,7 @@ export type {
   AuthUser,
   BrowserSignInResponse,
   AcceptInvitationResponse,
+  InvitationDetailsResponse,
   RefreshTokenRequest,
   ResetPasswordRequest,
   ResetPasswordConfirmRequest,

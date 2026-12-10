@@ -2,25 +2,31 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The invitation page: the shared sign-in view with Accept, sign-in and
- * sign-up links, on a deployment with hosted auth (`PlatformOnly`).
+ * The invitation page: the shared sign-in view with the invitation's details,
+ * Accept (or, under another account, "Sign in as <invited email>"), sign-in
+ * and sign-up links, on a deployment with hosted auth (`PlatformOnly`). It
+ * reads the invitation once, on mount.
  */
 
-import type { JSX } from 'solid-js';
+import { onMount, type JSX } from 'solid-js';
 import { InviteAcceptView } from '@agent-harbor/webui-shared/components/sign-in/index';
 
 import { PlatformOnly } from '../../components/platform/PlatformOnly';
 import type { InviteAcceptPageVM } from './invite-accept-page-vm';
 
 export function InviteAcceptPageView(props: { vm: InviteAcceptPageVM }): JSX.Element {
+  onMount(() => void props.vm.load());
   return (
     <PlatformOnly feature="auth" featureLabel="Authentication">
       <InviteAcceptView
         state={props.vm.state()}
         hasToken={props.vm.hasToken()}
         message={props.vm.message()}
+        invitation={props.vm.invitation()}
+        signedInEmail={props.vm.signedInEmail()}
         needsAccount={props.vm.needsAccount()}
         onAccept={() => void props.vm.accept()}
+        onSwitchAccount={() => void props.vm.switchAccount()}
         signInHref={props.vm.signInHref()}
         signUpHref={props.vm.signUpHref()}
       />
