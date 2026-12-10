@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
+  :resolved: 2026-12-09
   :recorded: 2026-10-31
   :observed_in: agent-harbor @ 46df383aae
   :area: `crates/ah-rest-server/src/config.rs`, `AH_API_KEYS_DIR`
@@ -27,3 +28,14 @@ Self-Hosted-Fleet M22 (=milestones/2026-10-13-Self-Hosted-Fleet.milestones.org=)
 because every harness that provisions the directory
 (=crates/ah-cli/tests/common/oss_hub_harness.rs= and others) writes its keys with the
 default mode and must change with it. A deployment that sets only =AH_API_KEY_FILE= is unaffected.
+
+* Resolution
+Resolved by Self-Hosted-Fleet M22. =NamedApiKeys::load_dir= reads each key through
+=read_private_secret_file=, so it is held to =AH_API_KEY_FILE='s rule, and refuses a
+directory not owned by the server's user or root, or accessible to its group or others
+(=key_directory_access_problem=, decided on the opened directory). A refusal names the file or
+directory, never a key, and the server does not start. The harnesses that provision a key
+directory write it 0700 and its keys 0600. Regression test
+=test_named_api_key_files_must_be_private_and_owned=
+(=crates/ah-rest-server/src/auth/named_api_keys.rs=); with the check removed from =load_dir= it
+fails (a 0640 key loads). Spec: =specs/Self-Hosted-Fleet.md= §3.3.
