@@ -63,14 +63,21 @@ mod tests {
         /// Create every parent table, partitioned by `LIST (tenant_id)`
         /// unless it is named in `unpartitioned`.
         async fn create_parents(&self, unpartitioned: &[&str]) {
+            self.create_parents_keyed(|table| {
+                (!unpartitioned.contains(&table)).then_some("tenant_id")
+            })
+            .await;
+        }
+
+        /// Create every parent table, partitioned by `LIST` on the column
+        /// `key_for` names for it, or not partitioned when it names none.
+        async fn create_parents_keyed(&self, key_for: impl Fn(&str) -> Option<&'static str>) {
             for table in PARENTS {
-                let clause = if unpartitioned.contains(&table) {
-                    ""
-                } else {
-                    " PARTITION BY LIST (tenant_id)"
-                };
+                let clause = key_for(table)
+                    .map(|key| format!(" PARTITION BY LIST ({key})"))
+                    .unwrap_or_default();
                 sqlx::query(&format!(
-                    "CREATE TABLE {table} (id bigint, tenant_id text){clause}"
+                    "CREATE TABLE {table} (id bigint, tenant_id text, org_id text, kind text){clause}"
                 ))
                 .execute(&self.pool)
                 .await
@@ -123,13 +130,21 @@ mod tests {
     }
 
     /// Get PostgreSQL connection pool for testing.
+    ///
+    /// `None` only when no PostgreSQL test server is configured. A server
+    /// that is configured but unreachable fails the test: skipping then
+    /// would report the database tests as passed without running them.
     async fn get_test_pool() -> Option<PgPool> {
         if !is_postgres_test_env() {
             return None;
         }
 
         let url = std::env::var("TEST_DATABASE_URL").ok()?;
-        PgPool::connect(&url).await.ok()
+        Some(
+            PgPool::connect(&url)
+                .await
+                .expect("TEST_DATABASE_URL is set but PostgreSQL is unreachable"),
+        )
     }
 
     /// Regression: the tenant id used to be bound as `$1` of a `DO` block,
@@ -255,6 +270,63 @@ mod tests {
         let child = partition_name_for_tenant(&org_id, "tasks");
         assert_eq!(db.partition_bound("tasks", &child).await, None);
 
+        db.drop().await;
+    }
+
+    /// Only a `LIST` key on `tenant_id` or `org_id` isolates tenants: a
+    /// parent partitioned on another column fails the call and is named,
+    /// and leaves no partition behind; a parent keyed on `org_id` is served.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_create_tenant_partition_partition_key_column() {
+        let Some(db) = ScratchDb::create().await else {
+            eprintln!(
+                "Skipping PostgreSQL partition test: TEST_DATABASE_URL not set or not PostgreSQL"
+            );
+            return;
+        };
+        let org_id = TenantId::new("eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee").unwrap();
+
+        db.create_parents_keyed(|table| {
+            Some(if table == "events" {
+                "kind"
+            } else {
+                "tenant_id"
+            })
+        })
+        .await;
+        let err = create_tenant_partition(&db.pool, &org_id)
+            .await
+            .expect_err("a parent keyed on a non-tenant column must fail the call");
+        assert!(err.to_string().contains("public.events"), "got: {err}");
+        for table in PARENTS {
+            let child = partition_name_for_tenant(&org_id, table);
+            assert_eq!(
+                db.partition_bound(table, &child).await,
+                None,
+                "{child} rolled back"
+            );
+        }
+        db.drop().await;
+
+        let Some(db) = ScratchDb::create().await else {
+            return;
+        };
+        db.create_parents_keyed(|_| Some("org_id")).await;
+        let result = create_tenant_partition(&db.pool, &org_id).await;
+        assert!(
+            result.is_ok(),
+            "org_id-keyed parents must be served: {result:?}"
+        );
+        let expected_bound = format!("FOR VALUES IN ('{}')", org_id.as_str());
+        for table in PARENTS {
+            let child = partition_name_for_tenant(&org_id, table);
+            assert_eq!(
+                db.partition_bound(table, &child).await.as_deref(),
+                Some(expected_bound.as_str()),
+                "{child} must be a partition of {table} for the tenant"
+            );
+        }
         db.drop().await;
     }
 
