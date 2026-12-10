@@ -31,7 +31,7 @@ use super::delivery::{
 };
 use super::keyed_files::{KeyedFile, KeyedFormat};
 
-const CANARY: &[u8] = b"the user's own file, outside every delivery root\n";
+pub(super) const CANARY: &[u8] = b"the user's own file, outside every delivery root\n";
 
 const HOME_SITES: NativeSites = NativeSites {
     launch: None,
@@ -47,12 +47,12 @@ const WORKSPACE_SITES: NativeSites = NativeSites {
 
 /// The race hook of one test: it runs a swap once, the first time teardown
 /// reaches the point at the path, and is removed when this is dropped.
-struct Race {
+pub(super) struct Race {
     fired: Rc<Cell<bool>>,
 }
 
 impl Race {
-    fn at(point: RacePoint, at: PathBuf, swap: impl FnOnce() + 'static) -> Self {
+    pub(super) fn at(point: RacePoint, at: PathBuf, swap: impl FnOnce() + 'static) -> Self {
         let fired = Rc::new(Cell::new(false));
         let seen = Rc::clone(&fired);
         let mut swap = Some(swap);
@@ -67,7 +67,7 @@ impl Race {
         Self { fired }
     }
 
-    fn fired(&self) -> bool {
+    pub(super) fn fired(&self) -> bool {
         self.fired.get()
     }
 }
@@ -79,14 +79,14 @@ impl Drop for Race {
 }
 
 /// Write the canary at `path`.
-fn canary_at(path: &Path) -> PathBuf {
+pub(super) fn canary_at(path: &Path) -> PathBuf {
     std::fs::create_dir_all(path.parent().expect("a file path")).expect("create its directory");
     std::fs::write(path, CANARY).expect("write the canary");
     path.to_path_buf()
 }
 
 /// Replace the file at `path` with a link to `target`.
-fn swap_file_for_link(path: PathBuf, target: PathBuf) -> impl FnOnce() {
+pub(super) fn swap_file_for_link(path: PathBuf, target: PathBuf) -> impl FnOnce() {
     move || {
         std::fs::remove_file(&path).expect("remove the delivered file");
         std::os::unix::fs::symlink(&target, &path).expect("plant the link");
@@ -94,7 +94,7 @@ fn swap_file_for_link(path: PathBuf, target: PathBuf) -> impl FnOnce() {
 }
 
 /// Move the directory at `dir` aside and link its name to `target`.
-fn swap_dir_for_link(dir: PathBuf, target: PathBuf) -> impl FnOnce() {
+pub(super) fn swap_dir_for_link(dir: PathBuf, target: PathBuf) -> impl FnOnce() {
     move || {
         let mut aside = dir.clone().into_os_string();
         aside.push("-moved");

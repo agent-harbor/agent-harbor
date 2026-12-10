@@ -69,6 +69,7 @@ use ah_extensions::{
     Credential, CredentialKind, Extension, InjectTarget, McpServer, Plugin, interpolate_options,
 };
 
+use crate::agent_config::delivery::{PlantedLinks, Removal, confined};
 use crate::mcp_config::{McpServerConfig, McpTransportType, merge_and_write_mcp_config};
 use crate::traits::{AgentLaunchConfig, SkillConfig};
 
@@ -596,22 +597,56 @@ pub fn materialize(
 /// Remove exactly the artifacts [`materialize`] would write for this outcome,
 /// leaving a clean tree. Missing artifacts are ignored (teardown is safe to run
 /// without a preceding materialize, or twice). Returns the paths removed.
+///
+/// Teardown runs after the agent, outside its sandbox, in a root the agent
+/// could write while it ran (the workspace, or its home). Each artifact is
+/// therefore removed as agent-config teardown removes what it delivered
+/// (`agent_config::delivery::confined::remove`): reached from `root` one
+/// component at a time without following a symbolic link, and removed with
+/// `unlinkat` in the directory that holds it (on Windows, with every
+/// directory on the way held open, so none can be swapped for a link: the
+/// held walk, `agent_config::held_walk`). A link at an artifact's own
+/// name is removed itself, never its target. A link on the way to one (say
+/// `.claude/skills` replaced by a link to a directory of the user's) is
+/// reported and left, with whatever lies beyond it, and teardown then
+/// returns an error naming it, after removing the other artifacts.
 pub fn teardown(
     outcome: &TranslationOutcome,
     root: &Path,
 ) -> Result<Vec<PathBuf>, TranslationError> {
     let mut removed = Vec::new();
+    let mut links = PlantedLinks::default();
+    let result = remove_artifacts(outcome, root, &mut removed, &mut links);
+    links.report();
+    result?;
+    if let Some(link) = links.left().next() {
+        return Err(TranslationError::Materialize {
+            path: link.to_path_buf(),
+            message: "a symbolic link stands on the way to a materialized artifact; teardown \
+                      did not follow it and left the artifact beyond it in place"
+                .to_string(),
+        });
+    }
+    Ok(removed)
+}
 
+/// [`teardown`]'s removals: each one removed goes into `removed`, and each
+/// symbolic link met into `links`.
+fn remove_artifacts(
+    outcome: &TranslationOutcome,
+    root: &Path,
+    removed: &mut Vec<PathBuf>,
+    links: &mut PlantedLinks,
+) -> Result<(), TranslationError> {
     if let Some(skills_root) = skills_root_for(outcome.agent, root) {
         for skill in &outcome.skills {
             let skill_dir = skills_root.join(&skill.name);
             let skill_file = skill_dir.join("SKILL.md");
-            if skill_file.exists() {
-                remove_file(&skill_file)?;
+            if remove_confined(root, &skill_file, Removal::File, links)? {
                 removed.push(skill_file);
             }
             // Best-effort cleanup of the now-empty per-skill directory.
-            let _ = std::fs::remove_dir(&skill_dir);
+            let _ = confined::remove(root, &skill_dir, Removal::EmptyDirectory, links);
         }
     }
 
@@ -619,14 +654,31 @@ pub fn teardown(
     // path, if any, is not ours to remove (a repository's tracked `.mcp.json`).
     if !outcome.mcp_servers.is_empty() && outcome.mcp_delivery == McpDelivery::NativeFile {
         if let Some(McpConfigTarget { path, .. }) = mcp_config_target(outcome.agent, root) {
-            if path.exists() {
-                remove_file(&path)?;
+            if remove_confined(root, &path, Removal::File, links)? {
                 removed.push(path);
             }
         }
     }
+    Ok(())
+}
 
-    Ok(removed)
+/// Remove the artifact `path` under `root` without following a link
+/// (`confined::remove`): `true` once it is gone, `false` when it was missing
+/// or a link on the way kept it.
+fn remove_confined(
+    root: &Path,
+    path: &Path,
+    removal: Removal,
+    links: &mut PlantedLinks,
+) -> Result<bool, TranslationError> {
+    match confined::remove(root, path, removal, links) {
+        Ok(removed) => Ok(removed),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(TranslationError::Materialize {
+            path: path.to_path_buf(),
+            message: format!("failed to remove file: {error}"),
+        }),
+    }
 }
 
 /// Fold a translation outcome's non-file contributions into an
@@ -988,13 +1040,6 @@ pub(crate) fn write_file(path: &Path, bytes: &[u8]) -> Result<(), TranslationErr
     std::fs::write(path, bytes).map_err(|e| TranslationError::Materialize {
         path: path.to_path_buf(),
         message: format!("failed to write file: {e}"),
-    })
-}
-
-pub(crate) fn remove_file(path: &Path) -> Result<(), TranslationError> {
-    std::fs::remove_file(path).map_err(|e| TranslationError::Materialize {
-        path: path.to_path_buf(),
-        message: format!("failed to remove file: {e}"),
     })
 }
 
