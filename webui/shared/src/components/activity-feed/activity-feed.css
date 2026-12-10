@@ -79,6 +79,50 @@
    */
   --af-work-fg: color-mix(in oklch, var(--text-secondary) 82%, var(--text-primary));
   --af-work-icon: color-mix(in oklch, var(--text-secondary) 78%, var(--surface-page));
+
+  /*
+   * FEED-40: a row after a pending fork (`.af[data-dimmed]`) keeps its text,
+   * drawn in --text-muted, and fades only its marks, avatars, rails and card
+   * fills, to --af-dimmed-fade of their strength. The faded fills and edges
+   * are computed here, from the full-strength values, and swapped in by the
+   * dimmed rule, so a dimmed row inside a dimmed row fades once.
+   */
+  --af-dimmed-fade: 0.45;
+  --af-dimmed-surface: color-mix(
+    in oklch,
+    var(--af-surface) calc(var(--af-dimmed-fade) * 100%),
+    transparent
+  );
+  --af-dimmed-surface-2: color-mix(
+    in oklch,
+    var(--af-surface-2) calc(var(--af-dimmed-fade) * 100%),
+    transparent
+  );
+  --af-dimmed-edge: color-mix(
+    in oklch,
+    var(--af-edge) calc(var(--af-dimmed-fade) * 100%),
+    transparent
+  );
+  --af-dimmed-guide: color-mix(
+    in oklch,
+    var(--af-guide) calc(var(--af-dimmed-fade) * 100%),
+    transparent
+  );
+  --af-dimmed-question-bg: color-mix(
+    in oklch,
+    var(--question-bg) calc(var(--af-dimmed-fade) * 100%),
+    transparent
+  );
+  --af-dimmed-question-border: color-mix(
+    in oklch,
+    var(--question-border) calc(var(--af-dimmed-fade) * 100%),
+    transparent
+  );
+  --af-dimmed-border-interactive: color-mix(
+    in oklch,
+    var(--border-interactive) calc(var(--af-dimmed-fade) * 100%),
+    transparent
+  );
 }
 
 /* ---- The feed ------------------------------------------------------------ */
@@ -562,8 +606,9 @@
   padding: 6px 12px;
   border-radius: 12px;
   border-top-right-radius: 4px;
-  background: color-mix(in oklch, var(--af-author) 8%, transparent);
-  border: 1px solid color-mix(in oklch, var(--af-author) 32%, transparent);
+  /* --af-fill: the share of its strength a fill keeps (1; FEED-40 dims it). */
+  background: color-mix(in oklch, var(--af-author) calc(8% * var(--af-fill, 1)), transparent);
+  border: 1px solid color-mix(in oklch, var(--af-author) calc(32% * var(--af-fill, 1)), transparent);
 }
 
 /* The question stays the agent's: left, its tail on the left. */
@@ -1015,8 +1060,9 @@ button.af-divider-label:hover {
   min-width: 0;
   padding: 3px 12px;
   border-radius: 14px;
-  background: color-mix(in oklch, var(--af-author) 8%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--af-author) 28%, transparent);
+  background: color-mix(in oklch, var(--af-author) calc(8% * var(--af-fill, 1)), transparent);
+  box-shadow: inset 0 0 0 1px
+    color-mix(in oklch, var(--af-author) calc(28% * var(--af-fill, 1)), transparent);
   font-size: 13px;
   line-height: 22px;
   color: var(--text-primary);
@@ -1517,9 +1563,56 @@ button.af-divider-label:hover {
   padding-block: 2px;
 }
 
-/* Rows after a chosen fork point (the branch insertion points). */
+/*
+ * Rows after a chosen fork point (the branch insertion points; FEED-40).
+ * Their text is drawn in --text-muted, which every theme holds at >= 4.5:1
+ * on the page (THM-6); only what is not text fades, to --af-dimmed-fade:
+ * the fills and edges of cards and bubbles and the guide rails (their tokens
+ * swapped for the faded ones), the marks and avatars (below). The row is
+ * never faded as a whole with `opacity`: 45 % of a text token over the page
+ * is under 3:1 in every theme (webui/app/src/__tests__/theme-contrast.test.ts).
+ */
 .af[data-dimmed] {
-  opacity: 0.45;
+  color: var(--text-muted);
+  --af-fill: var(--af-dimmed-fade);
+  --af-surface: var(--af-dimmed-surface);
+  --af-surface-2: var(--af-dimmed-surface-2);
+  --af-edge: var(--af-dimmed-edge);
+  --af-guide: var(--af-dimmed-guide);
+  --af-d-surface: var(--af-surface);
+  --af-d-surface-raised: var(--af-surface-2);
+  --af-d-border: var(--af-edge);
+  --af-d-rule: var(--af-edge);
+  --af-d-border-strong: var(--border-interactive);
+  --question-bg: var(--af-dimmed-question-bg);
+  --question-border: var(--af-dimmed-question-border);
+  /* Controls' edges: the feed's own (choices) and the page cards' frames (Tailwind's alias). */
+  --border-interactive: var(--af-dimmed-border-interactive);
+  --color-bdr-interactive: var(--border-interactive);
+}
+
+/*
+ * Every text in the row, whatever colour its part sets (an author's verb
+ * inline, a status word, a link, highlighted code): --text-muted. Marks keep
+ * their colours and fade instead.
+ */
+.af[data-dimmed] :not(:is(.af-mark, .af-lead), :is(.af-mark, .af-lead) *) {
+  color: var(--text-muted) !important;
+}
+
+/* Marks and avatars: the avatar, a work line's dot or glyph, a question's mark. */
+.af[data-dimmed] :is(.af-mark, .af-lead),
+.af[data-dimmed] .af-question-label::before {
+  opacity: var(--af-dimmed-fade);
+}
+
+/*
+ * A page card dims itself with a whole-card opacity where it stands alone;
+ * in the feed its row is dimmed as above, so the card is not faded again.
+ */
+.af[data-dimmed] [data-testid='activity-card'] {
+  opacity: 1;
+  filter: none;
 }
 
 /* The inline fork composer (TDP-AREQ7, FST-B-57): while a fork is pending

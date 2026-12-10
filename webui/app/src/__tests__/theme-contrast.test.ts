@@ -601,11 +601,10 @@ describe('themes', () => {
  * `opacity` (1 when it sets none) is blended over the page with each text
  * token, or with the rule's own `color` when it sets one.
  *
- * `it.fails`: today's rule fades the whole row to 45 %, which takes primary
- * text to 2.55..2.92:1 in the light themes and secondary and muted text under
- * 3:1 in every theme (WBG-M7 in
- * milestones/2026-11-30-WebUI-Brief-Gaps.milestones.org). The fix flips it to
- * `it`.
+ * A rule that faded the whole row to 45 % would take primary text to
+ * 2.55..2.92:1 in the light themes and secondary and muted text under 3:1 in
+ * every theme; the rule draws the text in --text-muted and fades only the
+ * row's marks, avatars, rails and card fills.
  */
 describe('dimmed fork rows (FEED-40)', () => {
   const FEED_CSS = readFileSync(
@@ -622,7 +621,7 @@ describe('dimmed fork rows (FEED-40)', () => {
     expect(rule).not.toBeNull();
   });
 
-  it.fails('keeps every text token at 3:1 on the page in every theme', () => {
+  it('keeps every text token at 3:1 on the page in every theme', () => {
     const opacity = Number(declared('opacity') ?? '1');
     const ownColour = declared('color');
     const failures: string[] = [];
