@@ -64,6 +64,8 @@ vi.mock('../../../contexts/BreadcrumbContext', () => ({
 vi.mock('../../../contexts/PlatformContext', () => ({
   usePlatform: () => ({
     webSession: () => null,
+    // A local daemon identifies no one (the feed's viewer: none).
+    user: () => null,
     capabilities: () => ({
       mode: 'local',
       auth: false,

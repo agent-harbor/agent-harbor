@@ -417,6 +417,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     sharingPolicy,
     openFeedbackId,
     focusedFeedbackRequests,
+    focusedAnsweredRequests,
+    feedViewer,
     feedbackRequestAsker,
     stopManagerComposing,
     reframed: reframedState,
@@ -1626,6 +1628,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                                 sessionStatus={focusedSessionStatus()!}
                                 initialEvents={initialActivityEvents}
                                 initialEventsOwnerSessionId={initialActivityEventsOwnerSessionId}
+                                self={feedViewer()}
+                                answeredQuestions={focusedAnsweredRequests}
                                 leading={
                                   <>
                                     <Present when={startingPointEvent()}>

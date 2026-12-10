@@ -12,7 +12,9 @@
  * lifecycle and the activity cards the view draws for the rows it does not
  * draw itself (`renderCard`: an open question, a plan, a sub-agent's or a
  * delegation's events), the fork point (and the place of the inline fork
- * composer, `ForkSlot`), and the running session's Stop.
+ * composer, `ForkSlot`), the rows of the session's answered questions
+ * (feedback.md FB-20: one row per answer, authored by whoever answered it),
+ * and the running session's Stop.
  * Following the bottom, Jump to latest and a seek to a moment are the
  * scroller's.
  */
@@ -81,7 +83,11 @@ import { subscribeToSession } from '../../lib/sse-manager.js';
 import type { SessionEventSubscriber } from '@agent-harbor/webui-shared/lib/sse-manager';
 // Import the runtime guard from the package directly (not the app's `lib/api`
 // re-export) so tests that mock `lib/api` still see the real, pure guard.
-import { isLinkSpansEvent, type LinkSpansEvent } from '@agent-harbor/rest-client';
+import {
+  isLinkSpansEvent,
+  type FeedbackResponseItem,
+  type LinkSpansEvent,
+} from '@agent-harbor/rest-client';
 import type { AgentQuestionAnswer, SessionEvent, SessionStatus } from '../../lib/api';
 import { SPAN_ACTIVITY } from '@agent-harbor/webui-shared/lib/hit-test';
 import { scrollBehavior, scrollIntoView } from '@agent-harbor/webui-shared/lib/motion';
@@ -89,6 +95,8 @@ import {
   forkComposerEdge,
   type ForkComposerEdge,
 } from '@agent-harbor/webui-shared/lib/activity-feed/fork-composer';
+import { withAnsweredQuestions } from '../../viewmodel/answered-question-vm';
+import { AnsweredQuestionRow } from './AnsweredQuestionRow';
 
 /**
  * The pending fork's place in the feed (TDP-AREQ7, FST-B-57): the element the
@@ -166,7 +174,13 @@ export interface ActivityFeedProps {
   /** FST-B-52: the current GUI style's spacing; default `comfortable`. */
   spacing?: FeedSpacing;
   /** The viewer: user inputs with this id or name are "you" (FST-1). */
-  self?: { id?: string; name?: string };
+  self?: { id?: string; name?: string } | undefined;
+  /**
+   * The session's feedback requests (FB-20): each answered one leaves one row
+   * in the feed, at the time of its answer, authored by its `respondedBy`
+   * ("You" when that is `self`); requests in any other status draw nothing.
+   */
+  answeredQuestions?: readonly FeedbackResponseItem[] | Accessor<readonly FeedbackResponseItem[]>;
   /**
    * The events are a conversation's turns (`lib/conversation-events.ts`): the
    * last reply is not a completion summary (FEED-34).
@@ -618,13 +632,22 @@ export function ActivityFeed(props: ActivityFeedProps) {
   const live = () => !sessionIsTerminal();
   // The rows: Executive builds them at Default so a turn expands in the
   // Compact form (FST-B-19).
-  const items = createMemo(() =>
+  const eventItems = createMemo(() =>
     toFeedItems(presentedEvents(), ITEMS_VERBOSITY_FOR_STYLE[guiStyle()], {
       live: live(),
       ...(props.self ? { self: props.self } : {}),
       ...(props.conversation ? { completion: false } : {}),
     }),
   );
+  const answeredRequests = (): readonly FeedbackResponseItem[] => {
+    const configured = props.answeredQuestions;
+    return typeof configured === 'function' ? configured() : (configured ?? []);
+  };
+  /** FB-20: the events' rows with one row per answered question, by the time of its answer. */
+  const answered = createMemo(() =>
+    withAnsweredQuestions(eventItems(), answeredRequests(), props.self ?? {}),
+  );
+  const items = () => answered().items;
   const source = createMemo(() => ({
     sessionId: props.sessionId ?? '',
     events: presentedEvents(),
@@ -660,6 +683,8 @@ export function ActivityFeed(props: ActivityFeedProps) {
   const renderCard = (item: FeedItem): JSX.Element | undefined => {
     if (item.kind === 'group' || item.kind === 'hidden' || item.kind === 'summary')
       return undefined;
+    const answeredRow = untrack(() => answered().rows.get(item.id));
+    if (answeredRow) return <AnsweredQuestionRow row={answeredRow} timeTitle={item.timeTitle} />;
     const card = untrack(() => cardOf(item));
     if (!card) return undefined;
     if (!CARD_ROW_TYPES.has(card.type)) return undefined;
@@ -932,7 +957,7 @@ export function ActivityFeed(props: ActivityFeedProps) {
     ),
   );
 
-  const empty = () => presentedEvents().length === 0;
+  const empty = () => presentedEvents().length === 0 && answered().rows.size === 0;
   const elapsed = () => {
     const seconds = Math.floor(heroElapsedMs() / 1000);
     if (seconds < 60) return `${seconds}s`;

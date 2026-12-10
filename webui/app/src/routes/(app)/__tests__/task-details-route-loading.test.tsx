@@ -346,9 +346,9 @@ describe('TaskDetails route loading', () => {
     );
     expect(apiClientMock.getTaskSessions, `log: ${logPath}`).toHaveBeenCalledTimes(1);
     expect(apiClientMock.listFeedback, `log: ${logPath}`).toHaveBeenCalledTimes(1);
-    expect(apiClientMock.listFeedback, `log: ${logPath}`).toHaveBeenCalledWith('task-loop-1', {
-      status: 'pending',
-    });
+    // One read of the task's requests in every status: the open ones are the
+    // question rows, the answered ones the feed's answered rows (FB-20).
+    expect(apiClientMock.listFeedback, `log: ${logPath}`).toHaveBeenCalledWith('task-loop-1');
   });
 
   it('keeps task context visible while the session graph is slow', async () => {

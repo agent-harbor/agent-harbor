@@ -564,7 +564,8 @@ export function formatMs(ms: number): string {
   return `${minutes} m ${((n % 60_000) / 1000).toFixed(3).padStart(6, '0')} s`;
 }
 
-function timeTitleOf(startMs: number, durationMs: number): string {
+/** The full local date and time of `startMs`, plus the duration when > 0 (an item's `timeTitle`). */
+export function timeTitleOf(startMs: number, durationMs: number): string {
   if (!(startMs > 0)) return '';
   const when = DATE_TIME_FORMAT.format(new Date(startMs));
   return durationMs > 0 ? `${when} · took ${formatMs(durationMs)}` : when;
@@ -1028,6 +1029,11 @@ function subagentModels(events: readonly AnyEvent[]): Map<string, string> {
   return out;
 }
 
+/** The viewer as an author (FST-1): "You", marked with the viewer's own initials. */
+export function selfAuthor(self: { name?: string }): FeedAuthor {
+  return { role: 'self', name: 'You', initials: initialsOf(self.name ?? 'You') };
+}
+
 function humanAuthor(event: AnyEvent, ctx: Context): FeedAuthor {
   const userId = str(event['user_id']).trim();
   const userName = str(event['user_name']).trim();
@@ -1035,14 +1041,12 @@ function humanAuthor(event: AnyEvent, ctx: Context): FeedAuthor {
     (ctx.self.id !== undefined && userId === ctx.self.id) ||
     (ctx.self.name !== undefined && userName === ctx.self.name) ||
     (!userId && SELF_NAMES.has(userName.toLowerCase()));
-  if (isSelf) {
-    return { role: 'self', name: 'You', initials: initialsOf(ctx.self.name ?? 'You') };
-  }
+  if (isSelf) return selfAuthor(ctx.self);
   const id = userId || userName;
   return operatorAuthor(id, userName || userId, ctx);
 }
 
-function operatorAuthor(id: string, name: string, ctx: Context): FeedAuthor {
+function operatorAuthor(id: string, name: string, ctx: Pick<Context, 'operatorIndex'>): FeedAuthor {
   let index = ctx.operatorIndex.get(id);
   if (index === undefined) {
     const taken = new Set(ctx.operatorIndex.values());
@@ -1351,6 +1355,65 @@ function markRuns(items: FeedItem[], parent?: FeedItem): void {
     }
     markRuns(item.children, item.author.role === 'system' ? undefined : item);
   }
+}
+
+// =============================================================================
+// Rows the events do not carry
+// =============================================================================
+
+/**
+ * The authors of human acts the session's events do not carry — an answered
+ * feedback request's `respondedBy` (feedback.md FB-20) — keyed by identity:
+ * `self` ("You") for the viewer's identity (its id or its name), otherwise
+ * an operator named by `nameOf(identity)`, in the colour the feed's own rows
+ * already gave that identity, else the next free one by the feed's rule
+ * (FST-4, FEED-4), so one person keeps one colour across the feed.
+ */
+export function humanAuthorsAmong(
+  items: readonly FeedItem[],
+  identities: readonly string[],
+  self: { id?: string; name?: string },
+  nameOf: (identity: string) => string = identity => identity,
+): Map<string, FeedAuthor> {
+  const operatorIndex = new Map<string, number>();
+  walkItems(items, item => {
+    const { role, id, operatorIndex: index } = item.author;
+    if (role === 'operator' && id !== undefined && index !== undefined && !operatorIndex.has(id))
+      operatorIndex.set(id, index);
+  });
+  const authors = new Map<string, FeedAuthor>();
+  for (const identity of identities) {
+    if (authors.has(identity)) continue;
+    const isSelf =
+      (self.id !== undefined && identity === self.id) ||
+      (self.name !== undefined && identity === self.name);
+    authors.set(
+      identity,
+      isSelf ? selfAuthor(self) : operatorAuthor(identity, nameOf(identity), { operatorIndex }),
+    );
+  }
+  return authors;
+}
+
+/**
+ * The feed with rows the host built (rows the events do not carry, FB-20)
+ * placed by time: each before the first top-level row that starts after it,
+ * at the end when none does; rows of unknown time (0) never decide a place.
+ * The runs are marked again on the rows themselves (FST-9), so the row after
+ * an inserted one shows its author's mark; the array `items` is not changed.
+ */
+export function insertItemsByTime(
+  items: readonly FeedItem[],
+  extra: readonly FeedItem[],
+): FeedItem[] {
+  const out = [...items];
+  if (extra.length === 0) return out;
+  for (const item of [...extra].sort((a, b) => a.startMs - b.startMs)) {
+    const at = out.findIndex(row => row.startMs > item.startMs && row.startMs > 0);
+    out.splice(at < 0 ? out.length : at, 0, item);
+  }
+  markRuns(out);
+  return out;
 }
 
 /**

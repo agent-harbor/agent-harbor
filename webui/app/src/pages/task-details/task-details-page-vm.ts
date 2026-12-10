@@ -1332,13 +1332,15 @@ export function createTaskDetailsPageVM(
   });
   const [showTaskProgress, setShowTaskProgress] = createSignal(options.progressOpen ?? false);
 
-  // Fetch pending feedback from the REST API
+  // The task's feedback requests, in every status, in one read: the open ones
+  // are the centre column's question rows (TDP-AREQ22), the answered ones the
+  // feed's answered rows (feedback.md FB-20).
   const [feedbackData, { refetch: refetchFeedback }] = createResource(
     taskScopedId,
     async id => {
       if (!id) return null;
       try {
-        return await services.api.listFeedback(id, { status: 'pending' });
+        return await services.api.listFeedback(id);
       } catch {
         return null;
       }
@@ -1915,6 +1917,27 @@ export function createTaskDetailsPageVM(
         item.reframes?.sessionId === focused,
     );
   });
+
+  /**
+   * The focused session's answered requests (FB-20), for its feed's answered
+   * rows: the same session rule as the open ones.
+   */
+  const focusedAnsweredRequests = createMemo((): FeedbackResponseItem[] => {
+    const focused = focusedSessionId();
+    const items = feedbackData.latest?.items ?? [];
+    return items.filter(
+      item =>
+        item.status === 'answered' &&
+        (!item.sessionId ||
+          !focused ||
+          item.sessionId === focused ||
+          item.reframes?.sessionId === focused),
+    );
+  });
+
+  /** The viewer (FST-1): the feed's "You"; none on a hub that identifies no one. */
+  const feedViewer = (): { id?: string; name?: string } | undefined =>
+    services.platform.viewer?.() ?? undefined;
 
   const recentSessionEvents = createMemo((): SessionEvent[] => {
     const currentTask = task();
@@ -2944,6 +2967,10 @@ export function createTaskDetailsPageVM(
     sharingPolicy,
     openFeedbackId,
     focusedFeedbackRequests,
+    /** The focused session's answered requests: its feed's answered rows (FB-20). */
+    focusedAnsweredRequests,
+    /** The viewer the feed calls "You" (FST-1, FB-20). */
+    feedViewer,
     stopManagerComposing,
     reframed,
     /**

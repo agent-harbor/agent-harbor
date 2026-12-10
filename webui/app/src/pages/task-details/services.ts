@@ -173,5 +173,12 @@ export interface TaskDetailsServices {
     capabilities: Accessor<PlatformCapabilities>;
     /** A browser signed in to a hub: the menu offers Sign out (WSIGN-AREQ3), as the Navbar's does. */
     signedInToHub?: Accessor<boolean>;
+    /**
+     * The viewer the feed calls "You" (activity-feed.md FST-1; feedback.md
+     * FB-20): the authenticated user's id (the identity a feedback request's
+     * `respondedBy` records) and name. Absent, or undefined: a hub that
+     * identifies no one.
+     */
+    viewer?: Accessor<{ id?: string; name?: string } | undefined>;
   };
 }

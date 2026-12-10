@@ -96,7 +96,7 @@ describe('FB-20: the feed row of an answered question', () => {
     vi.restoreAllMocks();
   });
 
-  it.fails('a_question_answered_by_another_operator_is_not_shown_as_yours', async () => {
+  it('a_question_answered_by_another_operator_is_not_shown_as_yours', async () => {
     const logPath = writeTestLog(
       'a_question_answered_by_another_operator_is_not_shown_as_yours',
       [

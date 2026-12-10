@@ -7369,6 +7369,12 @@ export interface FeedbackResponseItem {
   response?: unknown;
   /** Optional user response comment */
   comment?: string;
+  /**
+   * The authenticated user that answered (`specs/Agent-Feedback.md` § "Read
+   * the response"). Absent while pending, for a Manager answer, and on a
+   * single-user daemon that authenticates nobody.
+   */
+  respondedBy?: string;
   /** Human-friendly timeout metadata */
   timeout?: string;
   /** ISO 8601 creation timestamp */

@@ -102,7 +102,7 @@ export function createLiveTaskDetailsServices(): TaskDetailsServices {
   const params = useParams();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { capabilities, webSession } = usePlatform();
+  const { capabilities, webSession, user } = usePlatform();
   return {
     api: apiClient,
     // The composer's completion over the REST routes (WAC-AREQ6).
@@ -169,7 +169,15 @@ export function createLiveTaskDetailsServices(): TaskDetailsServices {
       searchParams: () => searchParams as Record<string, string | string[] | undefined>,
       setSearchParams: (next, options) => setSearchParams(next, options),
     },
-    platform: { capabilities, signedInToHub: () => webSession() !== null },
+    platform: {
+      capabilities,
+      signedInToHub: () => webSession() !== null,
+      viewer: () => {
+        const current = user();
+        if (!current?.id) return undefined;
+        return { id: current.id, ...(current.name ? { name: current.name } : {}) };
+      },
+    },
     workspaceSwitcher: createLiveWorkspaceSwitcherServices(),
     changes: createLiveTaskChangesApi(),
   };

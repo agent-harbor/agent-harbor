@@ -22,6 +22,11 @@ import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { expect, screen, userEvent, waitFor, within } from 'storybook/test';
 
 import { richFeedbackRequests } from '../fixtures/feedback';
+import {
+  ANSWERED_FEEDBACK_OPERATOR,
+  ANSWERED_FEEDBACK_VIEWER,
+  answeredFeedbackRequests,
+} from '../fixtures/answered-feedback';
 import { TaskDetailsPageView } from '../../pages/task-details/TaskDetailsPageView';
 import { planSessionSummary } from '@agent-harbor/webui-shared/viewmodel/__fixtures__/usage-summary';
 import {
@@ -408,6 +413,43 @@ export const FeedbackAnswerFails: Story = {
     await userEvent.click(canvas.getByTestId('feedback-response-submit'));
     await canvas.findByTestId('feedback-request-row-error-fb-rotation-window');
     await canvas.findByTestId('feedback-request-retry-fb-rotation-window');
+  },
+};
+
+/**
+ * Answered questions in the feed (feedback.md FB-20): each leaves one row at
+ * the moment of its answer, authored by whoever answered it — "You" for the
+ * viewer's own answers, the other operator's name in the operator colour for
+ * theirs — with the question, the answer and the time; a form's answer is
+ * "Form answered" with its summary and a control that shows the JSON.
+ */
+export const FeedbackAnsweredInFeed: Story = {
+  render: () => {
+    const base = defaultTaskDetailsFixture();
+    const events = (base.session as { recent_events?: unknown[] }).recent_events ?? [];
+    return page({
+      ...base,
+      viewer: ANSWERED_FEEDBACK_VIEWER,
+      feedback: [...(base.feedback ?? []), ...answeredFeedbackRequests(base.session.id, events)],
+    });
+  },
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const rows = await waitFor(() => {
+      const found = canvasElement.querySelectorAll<HTMLElement>('[data-answered-question]');
+      expect(found).toHaveLength(3);
+      return found;
+    });
+    const byId = (id: string) =>
+      [...rows].find(row => row.getAttribute('data-answered-question') === id)!;
+    await expect(byId('fb-answered-token-store').getAttribute('data-author')).toBe('self');
+    const theirs = byId('fb-answered-rotation');
+    await expect(theirs.getAttribute('data-author')).toBe('operator');
+    await expect(theirs.textContent).toContain(ANSWERED_FEEDBACK_OPERATOR);
+    await expect(theirs.textContent).toContain('Approved');
+    const form = byId('fb-answered-limits');
+    await expect(form.textContent).toContain('Form answered');
+    await userEvent.click(within(form).getByRole('button', { name: 'Show JSON' }));
+    await within(form).findByText(/"maxFamilySize": 12/);
   },
 };
 

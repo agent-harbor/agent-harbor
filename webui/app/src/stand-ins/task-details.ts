@@ -147,6 +147,12 @@ export interface TaskDetailsFixture {
    */
   feedback?: FeedbackResponseItem[];
   /**
+   * The signed-in viewer (the feed's "You", FST-1 and FB-20): an answer given
+   * here records its id as the request's `respondedBy`. Absent: a hub that
+   * identifies no one.
+   */
+  viewer?: { id: string; name?: string };
+  /**
    * The session's recorded changes (`GET /api/v1/sessions/{id}/fs-snapshots`):
    * its snapshots, and whether it runs with snapshots disabled. The footprint
    * is their count and bytes. Absent: none yet, snapshots on (the instructions
@@ -626,14 +632,20 @@ function createMockApi(fixture: TaskDetailsFixture, bus: MockEventBus): TaskDeta
   let shareCount = 0;
   const shares: ShareGrant[] = [];
   // The feedback requests answered here, and the answers that failed so far.
-  const answered = new Map<string, unknown>();
+  const answered = new Map<string, { response: unknown; at: string }>();
   let feedbackFailures = 0;
   const feedback = (): FeedbackResponseItem[] =>
-    (fixture.feedback ?? []).map(item =>
-      answered.has(item.id)
-        ? { ...item, status: 'answered', response: answered.get(item.id) }
-        : item,
-    );
+    (fixture.feedback ?? []).map(item => {
+      const answer = answered.get(item.id);
+      if (!answer) return item;
+      return {
+        ...item,
+        status: 'answered',
+        response: answer.response,
+        updatedAt: answer.at,
+        ...(fixture.viewer ? { respondedBy: fixture.viewer.id } : {}),
+      };
+    });
   const now = () => new Date().toISOString();
   const momentSnapshot = (momentId: string | undefined) =>
     fixture.timeline?.moments.find(moment => moment.id === momentId)?.snapshotId ??
@@ -883,7 +895,7 @@ function createMockApi(fixture: TaskDetailsFixture, bus: MockEventBus): TaskDeta
         feedbackFailures += 1;
         throw new Error(fixture.feedbackRespondFails);
       }
-      answered.set(feedbackId, body.response);
+      answered.set(feedbackId, { response: body.response, at: new Date().toISOString() });
       return { id: feedbackId, taskId, status: 'answered', response: body.response };
     },
     reclaimSessionFsSnapshots: async (_id: string, request: { snapshotIds: string[] }) => ({
@@ -1426,7 +1438,7 @@ export function createMockTaskDetailsServices(
       searchParams: () => ({}),
       setSearchParams: () => undefined,
     },
-    platform: { capabilities: () => fixture.capabilities },
+    platform: { capabilities: () => fixture.capabilities, viewer: () => fixture.viewer },
     // The LLM view: the recorded traffic, or none.
     llmTraffic: createStandInLlmTraffic(fixture.llmTraffic, fixture.terminalLines ?? []),
     // The TUI view's backlog of an ended session: the recorded frames, at once,
