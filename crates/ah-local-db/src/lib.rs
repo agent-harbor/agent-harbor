@@ -19,6 +19,7 @@ pub mod chat_history;
 pub mod chat_history_keys;
 pub mod chat_history_lock;
 pub mod chat_install_resolvers;
+pub mod claude_reset_claims;
 pub mod cloud_launcher;
 pub mod cloud_session_watch;
 pub mod cloud_sessions;
@@ -359,6 +360,11 @@ pub use account_standings::AccountStandingStore;
 /// which the cache-warmth estimate fits a surface's lifetime
 /// (specs/Inbox-Prioritization.md).
 pub use cache_gap_samples::{CacheGapSampleRow, CacheGapSampleStore};
+/// The claim log of Claude's banked resets (CLD-AREQ17, CLD-M11).
+pub use claude_reset_claims::{
+    NewResetClaim, ResetClaimAnswer, ResetClaimRow, ResetClaimState, ResetClaimStore,
+    ResetClaimTrigger, ResetReserveOutcome,
+};
 /// The cloud-session launcher's account records and launch log
 /// (Claude-Code-Web.md § Design: preflight, launcher and depletion policy, CLD-M3).
 pub use cloud_launcher::{

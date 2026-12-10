@@ -210,6 +210,18 @@ pub struct CloudLaunchConfig {
     /// Key: `cloud.launch.session-share`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_share: Option<f64>,
+    /// An account holding a banked reset that expires within this long is
+    /// drained first (default `24h`; CLD-AREQ10, CLD-AREQ17).
+    ///
+    /// Key: `cloud.launch.drain-horizon`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_horizon: Option<String>,
+    /// The most sessions one account runs at once, so that several accounts
+    /// drain together (default 4; CLD-AREQ10).
+    ///
+    /// Key: `cloud.launch.max-running-per-account`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_running_per_account: Option<u32>,
 }
 
 /// `[cloud.accounts.<label>]`: one account the launcher may use.
@@ -239,6 +251,12 @@ pub struct CloudAccountConfig {
     /// Key: `cloud.accounts.<label>.session-share`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_share: Option<f64>,
+    /// This account's cap on running sessions (overrides
+    /// `cloud.launch.max-running-per-account`).
+    ///
+    /// Key: `cloud.accounts.<label>.max-running`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_running: Option<u32>,
 }
 
 /// `[cloud.events]`: where `ah cloud watch` delivers its events, and its

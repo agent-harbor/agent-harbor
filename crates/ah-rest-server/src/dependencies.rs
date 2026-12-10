@@ -207,7 +207,9 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// the open server only (`handlers::llm_proxy`). So are the claim authority's
 /// claims of credential pool members
 /// (`20261119000300_credential_pool_claims`), which only the claim owner, a
-/// local daemon or the open server, keeps. So are the account limits
+/// local daemon or the open server, keeps, and the claim log of Claude's
+/// banked resets (`20261210000100_claude_reset_claims`), which only the host
+/// holding the account's login keeps. So are the account limits
 /// dashboard's tables (`20261021000100_account_limits`), which only the local
 /// daemon and the open server use. So are the learned prompt-cache lifetime
 /// samples (`20261024000600_cache_gap_samples`), which the cache-warmth
@@ -257,7 +259,7 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 58] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 59] = [
     "agents",
     "runtimes",
     "operations",
@@ -288,6 +290,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 58] = [
     "cloud_event_sink_checkpoints",
     "cloud_account_records",
     "cloud_launches",
+    "claude_reset_claims",
     "cache_gap_samples",
     "direct_sessions",
     "direct_session_deletions",

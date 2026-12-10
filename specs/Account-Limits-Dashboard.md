@@ -116,7 +116,7 @@ dependency of a deployment.
 | Fallback exercise                                       | ⚠     | AL23 implemented: `[credentials.account-limits.fallback-exercise]` (`device-class`, `ratio` through the policy floor, `max-per-day`); one seeded Bernoulli draw per successful scheduled refresh, the least recently exercised fallback, its reading compared (`ah_account_limits::exercise::compare`) and discarded; the exercise columns in the collector state, REST `collectors[]`, `ah credentials status <account>` and the WebUI note. The `just` recipe leg and the live step have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | Staleness-triggered refresh and the setup-token probe   | ⚠     | AL25 (AL-AUTO-REFRESH) implemented: a stale window triggers a refresh through the account's quota-free path with no flag (`auto-refresh`); `anthropic.unified_probe` reads a Claude setup-token account's unified headers from one bounded probe, unattended only where `[credentials.account-limits.probe]` allows it and on `--refresh` always, throttled per account; `refreshing` in REST, the CLI and the WebUI card. The live step is pending                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | Fallback chain, refresh record and live WebUI refresh   | ⚠     | AL26 (AL-FALLBACK-TELEMETRY) implemented: an active refresh (a stale turn or an operator's) passes a failed path (transport, throttle, drift) on to the next, in the order usage API, browser page, agent screen, probe (`active_paths`), under every path's own standing, pacing, per-host cap and the probe's bounds; each turn that called a path is recorded in memory as the account's `last_refresh` and `last_fallback` (REST, the SSE `snapshot` and `refresh_recorded`, the view model and the card's line); a fallback the primary's failure caused is handed to `SchedulerBreakage::observe_fallback_taken`, which builds nothing while `REPORT_FALLBACK_TAKEN` is off (no report class); the WebUI marks every refresh live from `refresh_started` and `refresh_finished` and never POSTs one on its own; the long-running proxy's prepared sessions report breakage over the outbox route. The just-recipe leg and the NEEDS-LIVE step remain.                                                                                                                                                          |
-| Banked resets (Codex count, Claude availability)        | ⚠     | AL27 (AL-RESET-CREDITS) implemented: the bankable resets of an account, read passively from the usage bodies the proxy and the provider-API collectors already see (Codex `rate_limit_reset_credits.available_count`; Claude `juniper_tide` / `cedar_ember`, unconfirmed U), stored as the `credits` / `reset_credits` row, served as `reset_credits` (REST, SSE), the CLI OTHER note and the WebUI card and view-model field `bankableResets`. No request is added; no claim, list or reserve opt-in is ever sent. See [Banked resets](#banked-resets).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| Banked resets (Codex count, Claude availability)        | ⚠     | AL27 (AL-RESET-CREDITS) implemented: the bankable resets of an account, read passively from the usage bodies the proxy and the provider-API collectors already see (Codex `rate_limit_reset_credits.available_count`; Claude `juniper_tide` / `cedar_ember`, unconfirmed U), stored as the `credits` / `reset_credits` row, served as `reset_credits` (REST, SSE), the CLI OTHER note and the WebUI card and view-model field `bankableResets`. CLD-M10 (AL-AREQ17) implemented: Claude's grants are read by the cloud launcher with the full login (`?cedar_ember=1`), and the banked-expiry row (`reset_credits_expiry`) is served as `banked_count` / `expires_at_ms` and shown as `<n> banked · expires <time>`; live confirmation pending. No collector or proxy request is added; no claim, list or reserve opt-in is ever sent from here. See [Banked resets](#banked-resets).                                                                                                                                                                                                                                |
 | Dense table and the 5h underutilization sort            | ⚠     | AL28 (AL-WEBUI-SORT with AL-WEBUI-DENSE) implemented: `ah_account_limits::pacing` (the score, the ideal-burn marker, the nearest reset; shared vectors with the view model), `pacing` and `created_at_ms` on every REST account (OpenAPI regenerated), the WebUI sort control (default 5h underutilization; nearest reset, alphabetical, account age, availability, provider; kept in `localStorage`) and the dense one-row-per-account table with bars, markers, compact resets, the bankable column, liveness and a single-open accordion; its unit, component and REST tests pass. The `just` recipe leg and the visual check have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | WebUI polish, the ETA to a limit, "Refresh all" per row | ⚠     | AL44 (AL-WEBUI-POLISH, operator request 2026-10-30) implemented: `ah_account_limits::limit_eta` / `limit_etas` beside `pacing`, served as `limit_eta`; the WebUI's provider icons, the "Resets" column, no percentages beside the bars, the ETA under each bar, friendly local times and the table restyle; an accepted manual refresh waits for the per-host cap instead of ending `host_cap`, the merge rule's idle instance lets an idle reading replace a rolled-over row, and every account "Refresh all" does not refresh says why in its row. The addendum of 2026-11-02 makes the dense table the one adaptive layout of every data state ([One adaptive layout](#one-adaptive-layout-operator-principle-2026-11-02)). Open: the NEEDS-LIVE checks (the element the operator questioned is decided, Open Question 23, and changed by AL51)                                                                                                                                                                                                                                                                   |
 | Electron menu entry and notifications                   | ⚠     | AL21 implemented: "Account limits" in the application menu and the Tier-1 tray (`agent-harbor://account-limits`), and optional notifications for pinned accounts (`gui.accountLimitsNotifications`, `gui.pinnedAccounts`, off by default) from the SSE stream, debounced; its unit and Electron tests pass. The live check has not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
@@ -299,8 +299,10 @@ what it needs.
 
 The read and display part is milestone AL27 ([Banked resets](#banked-resets)), for Codex and, from
 the Claude Code bundle (unconfirmed), for Claude: the count and its `as_of_ms` are stored per
-account and shown; the list read (OD-33), the claim and the reserve opt-in stay out, and the
-selection snapshot keeps `available_resets` at 0, so AL-AREQ8 stands.
+account and shown; the list read (OD-33), the claim and the reserve opt-in stay out of this store,
+and the selection snapshot keeps `available_resets` at 0, so AL-AREQ8 stands. Claude's resets are
+claimed by the cloud launcher under CLD-AREQ17 (milestone CLD-M11), from a reading it makes at claim
+time; this store only shows their expiry (AL-AREQ17).
 
 The operator added the next three goals on 2026-10-23, when the follow-ups
 of the Claude manual-refresh path were scheduled. None of them delays the
@@ -469,6 +471,17 @@ brings it back at once. Observed once AL55-hub lands: an account whose only
 holder stopped pushing weeks ago is in the group too, and forgetting it
 removes it from the hub's listing until a device names it again. Design:
 [Dead accounts](#dead-accounts-al55-planned).
+
+### AL-AREQ17: Banked resets with expiry
+
+For every Claude account with a full login, the dashboard shows the resets
+it has banked, what they clear, whether one is usable now, and when the
+soonest expires. Rationale: the expiry drives the cloud launcher's draining
+and claiming ([Claude-Code-Web.md](3rd-Party-Agents/Claude-Code-Web.md)
+CLD-AREQ10 and CLD-AREQ17). Observed: `ah account-limits` shows
+`<n> banked · expires <time>` under RESETS, never `—`, for an account with a
+full login that has been read. Design: [Banked resets](#banked-resets),
+milestone CLD-M10.
 
 ## Current state
 
@@ -705,23 +718,27 @@ surface renders them as windows.
 
 #### Banked resets
 
-Serves: AL-AREQ1, AL-AREQ6, AL-AREQ11; milestone AL27 (AL-RESET-CREDITS). Read and display only:
-spending a reset stays outside this campaign (AL-AREQ8), and the claim belongs to account
-selection ([Credentials-Management.md § Banked reset credits](Credentials-Management.md#mas-reset-credits)).
+Serves: AL-AREQ1, AL-AREQ6, AL-AREQ11, AL-AREQ17; milestones AL27 (AL-RESET-CREDITS) and CLD-M10.
+This store reads and displays the resets; it never spends one (AL-AREQ8). A Claude reset is
+claimed by the cloud launcher under CLD-AREQ17, through credentials
+([Credentials-Management.md § Banked reset credits](Credentials-Management.md#mas-reset-credits)),
+and a Codex reset by account selection.
 
 Two providers let an account bank rate-limit resets, and both state them in the usage answer the
 proxy already observes and the provider-API collectors already fetch:
 
-| Provider           | Member of the usage body                                                                                                                                                                   | Source of the mapping                                                                                                                                 | Status |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- | ------ |
-| Codex (ChatGPT)    | `wham/usage` `rate_limit_reset_credits: {available_count: i64}` (optional), beside `rate_limit_upsell` (optional, opaque)                                                                  | `RateLimitStatusWithResetCredits` in `third-party/codex/codex-rs/backend-client/src/types.rs`, read by `get_rate_limits_with_reset_credits`           | source |
-| Claude (Claude.ai) | `/api/oauth/usage` `juniper_tide: {eligible, available?, next_available_at?, resets_per_week?, …}` and `cedar_ember: {eligible, grants[]?, next_grant_id?, cooldown_until?, …}` (optional) | The Claude Code 2.1.300 bundle's own schemas for the body it fetches as `/api/oauth/usage?at_wall=1&skip_spend=1` (and `?cedar_ember=1&skip_spend=1`) | **U**  |
+| Provider           | Member of the usage body                                                                                                                                                                                                                                                                      | Source of the mapping                                                                                                                                                                                                                | Status |
+| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------ |
+| Codex (ChatGPT)    | `wham/usage` `rate_limit_reset_credits: {available_count: i64}` (optional), beside `rate_limit_upsell` (optional, opaque)                                                                                                                                                                     | `RateLimitStatusWithResetCredits` in `third-party/codex/codex-rs/backend-client/src/types.rs`, read by `get_rate_limits_with_reset_credits`                                                                                          | source |
+| Claude (Claude.ai) | `/api/oauth/usage` `juniper_tide: {eligible, available?, next_available_at?, resets_per_week?, …}` and `cedar_ember: {eligible, at_limit?, grants[]?: [{id, type, resets_left, ends_at, clears, usable_now, use_requires_limit, paused?, …}], next_grant_id?, cooldown_until?, …}` (optional) | The Claude Code 2.1.300 and 2.1.322 bundles' own schemas for the body they fetch as `/api/oauth/usage?at_wall=1&skip_spend=1` and `?cedar_ember=1&skip_spend=1`; the grants' fields seen live on claude.ai's usage page (2026-12-10) | **U**  |
 
 **U** means unconfirmed on the wire: no provider document states these members, the bundle shows
 only how Claude Code reads them, and whether a plain `/api/oauth/usage` request (the provider-API
-collector's) carries them is not known. A live observation (AL27's NEEDS-LIVE step) confirms which
-member distinguishes "usable now" from "next available at" on a limited and on an unlimited
-account. Until then the served value says `confirmed: false`.
+collector's) carries them is not known. On 2026-12-10 the grants' fields were seen live in the body
+claude.ai's usage page reads (`/api/organizations/<org>/usage?cedar_ember=1&skip_spend=1`), with
+`use_requires_limit: false` on every grant; the bearer request is confirmed by CLD-M10's live check
+`live_usage_request_variants_compared` (plain, `cedar_ember=1` and `at_wall=1`, on a limited and an
+unlimited account). Until then the served value says `confirmed: false`.
 
 **Not a grant: `representative-claim`.** `anthropic-ratelimit-unified-representative-claim` names
 the window the aggregate `-status` and `-reset` describe, which the header table already reads as
@@ -743,9 +760,25 @@ grant, and this spec does not read it as one.
   `proxy_body` or `provider_api` (or `browser_page` for the ChatGPT page, which reads the same
   JSON), `source_detail` the endpoint path.
 
+**The banked-expiry row** (milestone CLD-M10, AL-AREQ17). Beside it, a Claude `cedar_ember`
+body gives a second `credits` row, scope `reset_credits_expiry`
+(`ah_account_limits::RESET_CREDITS_EXPIRY_SCOPE`):
+
+- `limit_value`: every banked reset, usable now or not: `resets_left` summed over the grants;
+- `reset_at_ms`: the soonest `ends_at` of a grant with resets left (when the soonest banked reset
+  expires); `NULL` when none states one;
+- `label`: the windows that grant clears; `unit` `resets`, `status` `ok`.
+
+Each grant's own `ends_at`, `type`, `clears`, `usable_now` and `use_requires_limit` are kept in the
+reading itself (`ah_account_limits::ClaudeResetGrant`), which `ah cloud resets read` prints; the store
+keeps the soonest expiry, which is what the surfaces show and the depletion policy reads. The row is
+read with the banked-reset row only when both have one `observed_at_ms` (the same body), so an old
+expiry is never shown beside a newer count. `juniper_tide` states no grants and gives no expiry row.
+
 An account that is not eligible (`eligible: false`), or whose body has neither member, gets no
 row: the feature does not exist for it. 0 is a reading of its own and is stored. Nothing else of
-the members is kept: no grant id, no label text, no `event_props`, no upsell content. Codex's
+the members is stored: no grant id (the claim reads it again at claim time), no label text, no
+`event_props`, no upsell content. Codex's
 `rate_limit_upsell` is noted by the parser (`ChatgptResetCredits::upsell_present`) and not
 stored: Codex shows it only for the signed-in account, and its content is the backend's banner.
 
@@ -782,14 +815,19 @@ recorded, and the drift is reported as a breakage event of the body's surface an
 variant naming the member's path (the proxy and the scheduler alike; the collector's outcome is
 `ok`). No variant id is added.
 
-**Passive only.** No collector, proxy path or scheduler sends a request for the resets: the
-count rides the usage answer the agent or the collector already gets. In particular:
+**Passive only, with one reader that asks.** No collector, proxy path or scheduler sends a request
+for the resets: the count rides the usage answer the agent or the collector already gets. The one
+exception is the cloud launcher (Open Question 14, Option B): with an account's full login it sends
+`/api/oauth/usage?cedar_ember=1&skip_spend=1` (`at_wall=1` at a limit) and records the body's rows
+here ([Claude-Code-Web.md § Design: banked resets](3rd-Party-Agents/Claude-Code-Web.md#design-banked-resets-cld-m10-cld-m11)).
+In particular:
 
 - the provider-API collectors never send Codex's Luna Reserve opt-in
   (`x-openai-codex-luna-reserve: 1`; their request builder drops it even when a credential's
   headers carry it), never call Codex's list (`GET …/rate-limit-reset-credits`, CRED-SEL OD-33:
   only after probe P4) or claim (`POST …/rate-limit-reset-credits/consume`), and never call
-  Claude's claim (`POST /api/organizations/{orgId}/reset_rate_limits`);
+  Claude's claim (`POST /api/organizations/{orgId}/reset_rate_limits`), which only the login's
+  holder sends, under CLD-AREQ17;
 - the proxy adds no header and no request; an agent's own opt-in header passes unchanged (the
   agent is then the client that applies the reserve);
 - the agent-screen collector's collection-mode allow-lists hold no claim or list path. Its Codex
@@ -807,8 +845,11 @@ account selection's decision.
 
 **Served form.** `AccountResetCredits` (REST, SSE, the CLI's `--json`) normalizes both providers:
 `available_count`, `next_available_at_ms`, `window`, `observed_at_ms`, `freshness`, `source`,
-`device_id`, `confirmed`. Surfaces word it by provider: Codex `3 banked`; Claude `1 available`,
-`next: 18:00`, or `0 available`.
+`device_id`, `confirmed`, and, from the banked-expiry row, `banked_count`, `expires_at_ms` and
+`expiring_window`. Surfaces word it by provider: Codex `3 banked`; Claude with grants
+`2 banked · expires 18:00` (with `· 1 usable` when one is usable now, and `expired 18:00` once the
+expiry has passed unobserved); Claude without grants `1 available`, `next: 18:00`, or
+`0 available`.
 
 #### `account_limit_windows`: latest state per window
 
@@ -7290,10 +7331,13 @@ token>`. The collector sends the stored GitHub token as `Bearer`,
       shape, gated like any new read by AL-AREQ11 and CRED-SEL OD-1, and is not taken before the
       live step shows it spends nothing and changes nothing.
 
-    **Decided for now (operator, 2026-11-04): Option A, the current
-    behaviour.** AL27's NEEDS-LIVE step still confirms the mapping. If it
-    shows that the collector's plain request never carries the members,
-    Option B is a new decision.
+    **Decided (cloud-mgr under the operator's decision, 2026-12-10): Option B for full
+    logins.** The cloud launcher reads every account with a full login (`user:profile`)
+    with `?cedar_ember=1&skip_spend=1`, and with `at_wall=1&skip_spend=1` at a limit, and
+    records the body here (milestone CLD-M10); Claude Code itself sends both. The
+    provider-API collector's plain request is unchanged, and setup tokens (no
+    `user:profile`) are never sent it. `live_usage_request_variants_compared` records
+    what each variant answers on a limited and an unlimited account.
 
 15. **Open (AL27): Codex's `rate_limit_upsell`.** The parser notes its presence; nothing stores it.
     Storing it would need a column (it is no window value), and Codex shows it only for the
