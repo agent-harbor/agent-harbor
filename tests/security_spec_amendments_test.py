@@ -4,7 +4,7 @@
 
 """The security amendments of 2026-12-10 keep their wording.
 
-Three design-level security findings of 2026-12-10 amended the specs they
+Four design-level security findings of 2026-12-10 amended the specs they
 concern. Each amendment is Proposed and waits for the owner's approval; this
 check holds the wording each one put in place, so that a later edit cannot
 quietly restore the defect the finding named.
@@ -44,9 +44,24 @@ quietly restore the defect the finding named.
     in BP-6, acceptance invariant 11 and
     ``specs/Sandboxing/Privileged-Daemon.md`` that point at it.
 
+(d) Kiosk remote debugging: the kiosk lock of (b) set no policy that keeps
+    the restricted browser from opening a DevTools-protocol (CDP) endpoint,
+    and no rule against the switches that open one, so a client on such an
+    endpoint read every cookie without DevTools ever opening. The amendment
+    ("No remote debugging") adds ``RemoteDebuggingAllowed=false`` beside
+    ``DeveloperToolsAvailability=2``, has the kiosk launcher refuse
+    ``--remote-debugging-port``, ``--remote-debugging-address`` and
+    ``--remote-debugging-socket-name`` in either spelling, keeps every CDP
+    endpoint out of the agent domain's reach, and gives milestone M2
+    ``test_kiosk_policy_disallows_remote_debugging`` and
+    ``test_kiosk_launcher_refuses_remote_debugging_switches``. The tree scan of
+    (b) also fails on a file that gives ``RemoteDebuggingAllowed`` any value
+    but the boolean false.
+
 No mocks: the checks read the real tree. ``case_checks_catch_the_old_wording``
 runs the same checkers on the wording each amendment replaced, to show that each
-one fails on it. ``case_controls_find_their_anchors`` is the vacuity guard: the
+one fails on it; ``case_remote_debugging_checks_catch_a_revert`` does that for
+(d). ``case_controls_find_their_anchors`` is the vacuity guard: the
 checkers read the files that hold the amended sections, so a moved or renamed
 file is an error here and not a silent pass.
 
@@ -61,6 +76,7 @@ commit as the spec: it holds the agreed wording, whatever that becomes.
 from __future__ import annotations
 
 import argparse
+import functools
 import os
 import re
 import subprocess
@@ -232,7 +248,16 @@ def tracked_files(root: Path) -> list[str]:
         return names
 
 
-def tree_devtools_violations(root: Path) -> list[str]:
+# The Chrome policies whose value anywhere in the tree this check holds: (b)'s
+# and (d)'s.
+SCANNED_POLICIES = (b"DeveloperToolsAvailability", b"RemoteDebuggingAllowed")
+
+
+@functools.lru_cache(maxsize=None)
+def policy_texts(root: Path) -> tuple[tuple[str, str], ...]:
+    """Each file of the checkout at ``root`` (``platform/`` and this file
+    aside) that names one of ``SCANNED_POLICIES``, with its text. Cached, so
+    the two scans read the tree once."""
     found = []
     files = tracked_files(root)
     assert len(files) > 1000, f"only {len(files)} files listed under {root}; the scan would prove nothing"
@@ -243,8 +268,16 @@ def tree_devtools_violations(root: Path) -> list[str]:
             data = (root / rel).read_bytes()
         except OSError:  # a deleted-but-tracked file, a dangling symlink
             continue
-        if b"DeveloperToolsAvailability" in data:
-            found += devtools_policy_violations(rel, data.decode("utf-8", "replace"))
+        if any(name in data for name in SCANNED_POLICIES):
+            found.append((rel, data.decode("utf-8", "replace")))
+    return tuple(found)
+
+
+def tree_devtools_violations(root: Path) -> list[str]:
+    found = []
+    for rel, text in policy_texts(root):
+        if "DeveloperToolsAvailability" in text:
+            found += devtools_policy_violations(rel, text)
     return found
 
 
@@ -409,6 +442,222 @@ def case_elevation_stays_off_the_snapshot_daemon(root: Path) -> None:
     assert not found, "\n  " + "\n  ".join(found)
 
 
+# -- (d) the kiosk lock bans remote debugging ---------------------------------
+
+NO_REMOTE_DEBUGGING = "No remote debugging"
+# The switches that open a debugging endpoint another process can connect to,
+# as `refuse_debugging_port` in crates/ah-approval-surface/src/browser.rs
+# lists them. `--remote-debugging-pipe` is not among them: it opens no
+# endpoint, and the policy turns it off.
+REMOTE_DEBUGGING_SWITCHES = (
+    "--remote-debugging-port", "--remote-debugging-address", "--remote-debugging-socket-name")
+# An assignment of the policy, in the shapes DEVTOOLS_ASSIGNMENT reads.
+REMOTE_DEBUGGING_ASSIGNMENT = re.compile(
+    r"""RemoteDebuggingAllowed["']?[ \t]*[:=][ \t]*(?P<value>"[^"\n]*"|'[^'\n]*'|[^\s,;)}\]`|]+)"""
+    r"""|RemoteDebuggingAllowed["']?\s+/t\s+REG_DWORD\s+/d\s+(?P<reg>\S+)""")
+KIOSK_PARAGRAPH = re.compile(
+    r"^The restricted browser is additionally \*\*kiosk-locked\*\*.*?(?=\n[ \t]*\n|\Z)", re.MULTILINE | re.DOTALL)
+
+
+def remote_debugging_policy_violations(rel: str, text: str) -> list[str]:
+    """Each place in one file that sets RemoteDebuggingAllowed to anything but
+    the boolean false: JSON, YAML or Nix ``false``, or a ``REG_DWORD`` of 0."""
+    found = []
+    for match in REMOTE_DEBUGGING_ASSIGNMENT.finditer(text):
+        value, reg = match.group("value"), match.group("reg")
+        if value == "false" or reg in ("0", "0x0", "0x00000000"):
+            continue
+        line = text.count("\n", 0, match.start()) + 1
+        found.append(f"{rel}:{line}: RemoteDebuggingAllowed is set to {value or reg}; only the boolean false "
+                     "keeps remote debugging from starting")
+    return found
+
+
+def remote_debugging_violations(spec: str, milestones: str) -> list[str]:
+    """What the remote-debugging amendment requires of the spec and of M2."""
+    found = remote_debugging_policy_violations(RESTRICTED_SESSIONS, spec)
+    found += remote_debugging_policy_violations(RESTRICTED_MILESTONES, milestones)
+    match = KIOSK_PARAGRAPH.search(spec)
+    if not match:
+        found.append(f"{RESTRICTED_SESSIONS}: no kiosk-lock paragraph")
+    paragraph = flat(match.group(0)) if match else ""
+    if "by the mandatory policy `RemoteDebuggingAllowed=false`" not in paragraph:
+        found.append(f"{RESTRICTED_SESSIONS}: the kiosk paragraph does not set RemoteDebuggingAllowed=false")
+    for switch in REMOTE_DEBUGGING_SWITCHES:
+        if f"`{switch}`" not in paragraph:
+            found.append(f"{RESTRICTED_SESSIONS}: the kiosk paragraph does not refuse {switch}")
+
+    policy = flat_section(found, RESTRICTED_SESSIONS, spec, NO_REMOTE_DEBUGGING)
+    found += missing_phrases(RESTRICTED_SESSIONS, NO_REMOTE_DEBUGGING, policy, {
+        "Proposed, awaiting the owner": "☐ Proposed, 2026-12-10, awaiting the owner's approval",
+        "the policy is the boolean false in the mandatory file":
+            "**`RemoteDebuggingAllowed` is the JSON boolean `false`**, in the same mandatory, root-owned "
+            "managed policy file as `DeveloperToolsAvailability`.",
+        "the policy turns off the port and the pipe":
+            "names `--remote-debugging-port` and `--remote-debugging-pipe` as what it turns off",
+        "the file sits where the launched browser reads it":
+            "The file sits in the directory the launched browser reads, which depends on its branding",
+        "the launcher refuses the three switches in either spelling":
+            "**The kiosk launcher refuses every switch that opens a debugging endpoint:** "
+            "`--remote-debugging-port`, `--remote-debugging-address` and `--remote-debugging-socket-name`, "
+            "in either spelling (`--switch=value` and `--switch value`)",
+        "a refused switch stops the launch": "A refused switch stops the launch before the browser starts.",
+        "the single-dash spelling is refused too": "**The rule also refuses the single-dash spelling.**",
+        "the rule is refuse_debugging_port's":
+            "This is the rule of `refuse_debugging_port` in `crates/ah-approval-surface/src/browser.rs`",
+        "no CDP endpoint is reachable from the agent domain":
+            "**No CDP endpoint is reachable from the agent domain.**",
+        "a listening port or a DevToolsActivePort file stops the instance":
+            "the browser domain stops the instance if a browser process listens on a TCP port, or if the "
+            "browser writes `DevToolsActivePort`",
+        "the pipe's descriptors stay in the browser domain":
+            "stay in the browser domain and never reach the agent",
+        "a policy without it keeps the instance from starting":
+            "The browser domain refuses to start a restricted instance whose managed policy file does not "
+            "hold `RemoteDebuggingAllowed=false`",
+    })
+    if not re.search(r"^\| KIOSK-T7 +\| The agent opens a CDP endpoint instead of DevTools", spec, re.MULTILINE):
+        found.append(f"{RESTRICTED_SESSIONS}: threat row KIOSK-T7 (a CDP endpoint instead of DevTools) is missing")
+    for threat in (8, 9, 10):
+        if f"| KIOSK-T{threat} " not in spec:
+            found.append(f"{RESTRICTED_SESSIONS}: threat row KIOSK-T{threat} is missing")
+    criteria = {
+        4: "**KIOSK-AC4.** The kiosk paragraph names `RemoteDebuggingAllowed=false`",
+        5: "**KIOSK-AC5.** M2's `test_kiosk_policy_disallows_remote_debugging`",
+        6: "**KIOSK-AC6.** M2's `test_kiosk_launcher_refuses_remote_debugging_switches`",
+        7: "**KIOSK-AC7.** M2's `e2e_kiosk_no_clickpath_reveals_cookie` covers a CDP attempt",
+    }
+    for criterion, phrase in criteria.items():
+        if phrase not in policy:
+            found.append(f"{RESTRICTED_SESSIONS}: acceptance criterion KIOSK-AC{criterion} is missing")
+
+    m2 = re.search(r"^\*\* M2: Kiosk lockdown of the restricted browser\n(.*?)(?=^\*\* )", milestones,
+                   re.MULTILINE | re.DOTALL)
+    if not m2:
+        return found + [f"{RESTRICTED_MILESTONES}: no M2 kiosk milestone"]
+    deliverable = re.search(r"^ +- \[ \] Remote debugging disabled by the mandatory policy "
+                            r"`RemoteDebuggingAllowed=false`.*$", m2.group(1), re.MULTILINE)
+    if not deliverable:
+        found.append(f"{RESTRICTED_MILESTONES}: M2 does not name RemoteDebuggingAllowed=false")
+    for switch in REMOTE_DEBUGGING_SWITCHES:
+        if not deliverable or f"`{switch}`" not in deliverable.group(0):
+            found.append(f"{RESTRICTED_MILESTONES}: M2's launcher deliverable does not refuse {switch}")
+    for test in ("test_kiosk_policy_disallows_remote_debugging",
+                 "test_kiosk_launcher_refuses_remote_debugging_switches"):
+        if f"- test_name: {test}\n" not in m2.group(1):
+            found.append(f"{RESTRICTED_MILESTONES}: M2 has no {test}")
+    e2e = re.search(r"- test_name: e2e_kiosk_no_clickpath_reveals_cookie\n(.*?)(?=- test_name: |\Z)",
+                    m2.group(1), re.DOTALL)
+    if not e2e or "a CDP attempt" not in e2e.group(1):
+        found.append(f"{RESTRICTED_MILESTONES}: M2's e2e_kiosk_no_clickpath_reveals_cookie does not cover a "
+                     "CDP attempt")
+    return found
+
+
+def tree_remote_debugging_violations(root: Path) -> list[str]:
+    found = []
+    for rel, text in policy_texts(root):
+        if "RemoteDebuggingAllowed" in text:
+            found += remote_debugging_policy_violations(rel, text)
+    return found
+
+
+def case_kiosk_lock_bans_remote_debugging(root: Path) -> None:
+    found = remote_debugging_violations(read(root, RESTRICTED_SESSIONS), read(root, RESTRICTED_MILESTONES))
+    assert not found, "\n  " + "\n  ".join(found)
+
+
+def case_no_file_allows_remote_debugging(root: Path) -> None:
+    found = tree_remote_debugging_violations(root)
+    assert not found, "\n  " + "\n  ".join(found)
+
+
+# The kiosk paragraph as (b) left it, before (d) amended it.
+KIOSK_PARAGRAPH_BEFORE_D = """\
+The restricted browser is additionally **kiosk-locked** so that _no sequence of
+clicks/keystrokes_ can reach a secret: DevTools disabled by the mandatory
+Chrome policy `DeveloperToolsAvailability=2` (`DeveloperToolsDisallowed`, see
+[Kiosk lock policy](#kiosk-lock-policy)), URL
+blocklist for `javascript:`/`view-source:`/`chrome://`/`file:`, no extensions, no
+address-bar scripting, downloads routed to the broker path. This closes the
+"vision agent opens DevTools and reads `document.cookie`" hole."""
+
+# Policy files as M2 might generate them, each with one defect the tree scan
+# must find, and correct ones it must pass.
+REMOTE_DEBUGGING_POLICIES = {
+    '{"DeveloperToolsAvailability": 2, "RemoteDebuggingAllowed": true}': "set to true",
+    '{"RemoteDebuggingAllowed": "false"}': 'set to "false"',
+    '{"RemoteDebuggingAllowed": 0}': "set to 0",
+    "RemoteDebuggingAllowed: True": "set to True",
+    'reg add HKLM\\Software\\Policies\\Chromium /v RemoteDebuggingAllowed /t REG_DWORD /d 1': "set to 1",
+    'programs.chromium.extraOpts = { "RemoteDebuggingAllowed" = true; };': "set to true",
+}
+GOOD_REMOTE_DEBUGGING_POLICIES = (
+    '{"DeveloperToolsAvailability": 2, "RemoteDebuggingAllowed": false}',
+    "RemoteDebuggingAllowed: false",
+    'reg add HKLM\\Software\\Policies\\Chromium /v RemoteDebuggingAllowed /t REG_DWORD /d 0',
+    'programs.chromium.extraOpts = { "RemoteDebuggingAllowed" = false; };',
+    "The lock sets `RemoteDebuggingAllowed=false`; `RemoteDebuggingAllowed` controls whether it starts.",
+)
+
+
+def case_remote_debugging_checks_catch_a_revert(root: Path) -> None:
+    """Falsification for (d): the checker fails on the kiosk paragraph as (b)
+    left it, on the wording before both amendments, on one-line reverts of the
+    amended tree, and on policy files with a wrong value, while it passes the
+    amended tree itself and the correct policy files (the control)."""
+    del root  # fixture text and this checkout only
+    spec, milestones = read(ROOT, RESTRICTED_SESSIONS), read(ROOT, RESTRICTED_MILESTONES)
+    control = remote_debugging_violations(spec, milestones)
+    assert not control, f"control: the amended tree is refused: {control}"
+
+    match = KIOSK_PARAGRAPH.search(spec)
+    assert match, f"no kiosk paragraph in {RESTRICTED_SESSIONS}"
+    reverted = spec.replace(match.group(0), KIOSK_PARAGRAPH_BEFORE_D, 1)
+    found = remote_debugging_violations(reverted, milestones)
+    assert any("kiosk paragraph does not set RemoteDebuggingAllowed=false" in v for v in found), found
+    assert all(any(f"kiosk paragraph does not refuse {s}" in v for v in found) for s in REMOTE_DEBUGGING_SWITCHES), found
+
+    old = remote_debugging_violations(OLD_RESTRICTED_SESSIONS, OLD_RESTRICTED_MILESTONES)
+    assert any(f"no heading {NO_REMOTE_DEBUGGING!r}" in v for v in old), old
+    assert any("threat row KIOSK-T7" in v for v in old), old
+    assert any("M2 has no test_kiosk_policy_disallows_remote_debugging" in v for v in old), old
+    assert any("M2 has no test_kiosk_launcher_refuses_remote_debugging_switches" in v for v in old), old
+    assert any("does not cover a CDP attempt" in v for v in old), old
+
+    mutations = {
+        "the policy allows remote debugging": (RESTRICTED_SESSIONS,
+            "by the mandatory policy `RemoteDebuggingAllowed=false`", "by the mandatory policy `RemoteDebuggingAllowed=true`"),
+        "one spelling only": (RESTRICTED_SESSIONS,
+            "`--remote-debugging-socket-name`, in either spelling", "`--remote-debugging-socket-name`, in the `--switch=value` spelling"),
+        "an endpoint reachable from the agent domain": (RESTRICTED_SESSIONS,
+            "**No CDP endpoint is reachable from the agent domain.**",
+            "**A CDP endpoint is reachable from the agent domain only through the broker.**"),
+        "the pipe's descriptors handed to the agent": (RESTRICTED_SESSIONS,
+            "  and never reach the agent: no process of the agent domain inherits, receives",
+            "  and reach the agent too: a process of the agent domain inherits, receives"),
+        "the single-dash spelling let through": (RESTRICTED_SESSIONS,
+            "**The rule also refuses the single-dash spelling.**", "**The rule matches the two-dash names.**"),
+        "the CDP threat row dropped": (RESTRICTED_SESSIONS, "| KIOSK-T7 ", "| KIOSK-T70 "),
+        "the launcher test dropped from M2": (RESTRICTED_MILESTONES,
+            "- test_name: test_kiosk_launcher_refuses_remote_debugging_switches",
+            "- test_name: test_kiosk_launcher_checks_its_switches"),
+        "the e2e no longer tries CDP": (RESTRICTED_MILESTONES, "and neither does a CDP attempt", "and that is all"),
+    }
+    texts = {RESTRICTED_SESSIONS: spec, RESTRICTED_MILESTONES: milestones}
+    for what, (rel, good, bad) in mutations.items():
+        assert texts[rel].count(good) == 1, f"mutation {what!r}: {good!r} is not once in {rel}"
+        mutated = dict(texts, **{rel: texts[rel].replace(good, bad, 1)})
+        assert remote_debugging_violations(mutated[RESTRICTED_SESSIONS], mutated[RESTRICTED_MILESTONES]), \
+            f"mutation {what!r} was not caught"
+
+    for policy, expected in REMOTE_DEBUGGING_POLICIES.items():
+        found = remote_debugging_policy_violations("policy.json", policy)
+        assert any(expected in v for v in found), f"{policy!r} was not caught: {found}"
+    for policy in GOOD_REMOTE_DEBUGGING_POLICIES:
+        assert not remote_debugging_policy_violations("policy.json", policy), f"{policy!r} was refused"
+
+
 # -- guards -------------------------------------------------------------------
 
 
@@ -420,7 +669,8 @@ def case_controls_find_their_anchors(root: Path) -> None:
                     "## Verification by the daemon"),
         COMPUTE_REMEDIES: ("### Attestation",),
         EXECUTOR_ENROLLMENT: ("3. **K3**: the executor generates its key and sends a CSR, so the server",),
-        RESTRICTED_SESSIONS: ('### Restricted ("kiosk") session', "## Open questions"),
+        RESTRICTED_SESSIONS: ('### Restricted ("kiosk") session', "## Open questions",
+                              "The restricted browser is additionally **kiosk-locked** so that _no sequence of"),
         RESTRICTED_MILESTONES: ("** M2: Kiosk lockdown of the restricted browser",),
         PRIVILEGED_PREREQUISITES: ("### BP-6: Bootstrap privileged, then drop immediately",
                                    "## 8. Acceptance invariants"),
@@ -657,6 +907,9 @@ CASES = (
     case_kiosk_lock_disallows_devtools,
     case_no_file_gives_devtools_another_value,
     case_elevation_stays_off_the_snapshot_daemon,
+    case_remote_debugging_checks_catch_a_revert,
+    case_kiosk_lock_bans_remote_debugging,
+    case_no_file_allows_remote_debugging,
     case_ci_runs_this_check,
 )
 
