@@ -462,6 +462,20 @@ mod tests {
             .collect()
     }
 
+    /// Writes a gzipped tar of regular files, in the order given.
+    fn write_archive(archive_path: &Path, files: &[(&str, &[u8])]) {
+        let encoder = GzEncoder::new(File::create(archive_path).unwrap(), Compression::default());
+        let mut tar = Builder::new(encoder);
+        for (name, payload) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o600);
+            header.set_cksum();
+            tar.append_data(&mut header, name, *payload).unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap();
+    }
+
     /// Adapter contract (how-to-add-support-for-new-agents.md § 5.2): an
     /// export leaves out every file `credential_paths()` names. Claude's
     /// list names `.claude/.credentials.json`, and its export archives
@@ -511,26 +525,16 @@ mod tests {
     async fn claude_session_import_refuses_credential_files() {
         use crate::claude::ClaudeAgent;
         use crate::traits::AgentExecutor;
-        use tar::Header;
 
         let temp = TempDir::new().unwrap();
         let archive_path = temp.path().join("claude-session.tar.gz");
-        {
-            let encoder =
-                GzEncoder::new(File::create(&archive_path).unwrap(), Compression::default());
-            let mut tar = Builder::new(encoder);
-            for (name, payload) in [
-                ("./.credentials.json", &br#"{"secret":"from-archive"}"#[..]),
-                ("./projects/session.jsonl", &b"{}\n"[..]),
-            ] {
-                let mut header = Header::new_gnu();
-                header.set_size(payload.len() as u64);
-                header.set_mode(0o600);
-                header.set_cksum();
-                tar.append_data(&mut header, name, payload).unwrap();
-            }
-            tar.into_inner().unwrap().finish().unwrap();
-        }
+        write_archive(
+            &archive_path,
+            &[
+                ("./.credentials.json", br#"{"secret":"from-archive"}"#),
+                ("./projects/session.jsonl", b"{}\n"),
+            ],
+        );
 
         let home = temp.path().join("home");
         let credential = home.join(".claude/.credentials.json");
@@ -621,5 +625,172 @@ mod tests {
             !entries.iter().any(|e| e.starts_with(".config/gcloud")),
             "export must leave out the credential directory; entries: {entries:?}"
         );
+    }
+
+    /// Credential paths match with ASCII case folded: on a case-insensitive
+    /// filesystem `.Credentials.json` is Claude's `.credentials.json`, so an
+    /// import refuses it and an export leaves it out, on every platform.
+    #[cfg(feature = "claude")]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn claude_session_archives_match_credential_paths_ignoring_case() {
+        use crate::claude::ClaudeAgent;
+        use crate::traits::AgentExecutor;
+
+        let temp = TempDir::new().unwrap();
+        let agent = ClaudeAgent::new();
+
+        let archive_path = temp.path().join("cased.tar.gz");
+        write_archive(
+            &archive_path,
+            &[("./.Credentials.JSON", br#"{"secret":"from-archive"}"#)],
+        );
+        let home = temp.path().join("import-home");
+        let credential = home.join(".claude/.credentials.json");
+        fs::create_dir_all(credential.parent().unwrap()).unwrap();
+        write(&credential, r#"{"secret":"original"}"#).unwrap();
+        assert!(
+            agent.import_session(&archive_path, &home).await.is_err(),
+            "import must refuse a credential path that differs only in case"
+        );
+        assert_eq!(
+            fs::read_to_string(&credential).unwrap(),
+            r#"{"secret":"original"}"#
+        );
+        assert!(!home.join(".claude/.Credentials.JSON").exists());
+
+        let home = temp.path().join("export-home");
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        write(home.join(".claude/.Credentials.json"), "secret").unwrap();
+        write(home.join(".claude/settings.json"), "{}").unwrap();
+        let entries = archive_entry_paths(&agent.export_session(&home).await.unwrap());
+        assert!(
+            entries.contains(&PathBuf::from("settings.json")),
+            "{entries:?}"
+        );
+        assert!(
+            !entries.contains(&PathBuf::from(".Credentials.json")),
+            "export must leave out a credential path that differs only in case; entries: {entries:?}"
+        );
+    }
+
+    /// A refused import writes nothing: every entry is checked before any
+    /// is extracted, so a session file ahead of the credential entry does
+    /// not reach the destination either.
+    #[cfg(feature = "claude")]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn claude_session_refused_import_writes_nothing() {
+        use crate::claude::ClaudeAgent;
+        use crate::traits::AgentExecutor;
+
+        let temp = TempDir::new().unwrap();
+        let archive_path = temp.path().join("claude-session.tar.gz");
+        write_archive(
+            &archive_path,
+            &[
+                ("./projects/session.jsonl", b"{}\n"),
+                ("./.credentials.json", br#"{"secret":"from-archive"}"#),
+            ],
+        );
+        let home = temp.path().join("home");
+        fs::create_dir_all(home.join(".claude")).unwrap();
+
+        let result = ClaudeAgent::new().import_session(&archive_path, &home).await;
+        assert!(result.is_err(), "import must refuse the archive");
+        assert!(
+            !home.join(".claude/projects").exists(),
+            "a refused import must not extract the entries ahead of the refused one"
+        );
+        assert!(!home.join(".claude/.credentials.json").exists());
+    }
+
+    /// ZCode has its own exporter; it leaves out the files its
+    /// `credential_paths()` names too, and keeps the session database.
+    #[cfg(feature = "zcode")]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn zcode_session_export_leaves_out_credential_files() {
+        use crate::traits::AgentExecutor;
+        use crate::zcode::{CREDENTIALS_FILE, PROVIDER_CONFIG, ZcodeAgent};
+
+        let temp = TempDir::new().unwrap();
+        let home = temp.path();
+        for (path, payload) in [
+            (CREDENTIALS_FILE, "secret"),
+            (PROVIDER_CONFIG, "secret"),
+            (".zcode/cli/db/db.sqlite", "state"),
+        ] {
+            fs::create_dir_all(home.join(path).parent().unwrap()).unwrap();
+            write(home.join(path), payload).unwrap();
+        }
+        let agent = ZcodeAgent::new();
+        assert!(agent.credential_paths().contains(&PathBuf::from(CREDENTIALS_FILE)));
+        assert!(agent.credential_paths().contains(&PathBuf::from(PROVIDER_CONFIG)));
+
+        let entries = archive_entry_paths(&agent.export_session(home).await.unwrap());
+        assert!(
+            entries.contains(&PathBuf::from(".zcode/cli/db/db.sqlite")),
+            "{entries:?}"
+        );
+        for credential in [CREDENTIALS_FILE, PROVIDER_CONFIG] {
+            assert!(
+                !entries.contains(&PathBuf::from(credential)),
+                "export must leave out {credential}; entries: {entries:?}"
+            );
+        }
+    }
+
+    /// MiniMax Code has its own exporter; it leaves out its credential
+    /// file and credential directory, and keeps the session transcript.
+    #[cfg(feature = "minimax-code")]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn minimax_code_session_export_leaves_out_credential_files() {
+        use crate::minimax_code::{AUTH_DIR, CONFIG_FILE, MinimaxCodeAgent};
+        use crate::traits::AgentExecutor;
+
+        let temp = TempDir::new().unwrap();
+        let home = temp.path();
+        let agent = MinimaxCodeAgent::new();
+        assert!(agent.credential_paths().contains(&PathBuf::from(CONFIG_FILE)));
+        assert!(agent.credential_paths().contains(&PathBuf::from(AUTH_DIR)));
+        let auth_dir = PathBuf::from(AUTH_DIR);
+        let session = ".minimax/v2/sessions/2026/12/10/session_x/messages.jsonl";
+        for (path, payload) in [
+            (PathBuf::from(CONFIG_FILE), "secret"),
+            (auth_dir.join("token.json"), "secret"),
+            (PathBuf::from(session), "{}"),
+        ] {
+            fs::create_dir_all(home.join(&path).parent().unwrap()).unwrap();
+            write(home.join(&path), payload).unwrap();
+        }
+
+        let entries = archive_entry_paths(&agent.export_session(home).await.unwrap());
+        assert!(entries.contains(&PathBuf::from(session)), "{entries:?}");
+        assert!(
+            !entries.contains(&PathBuf::from(CONFIG_FILE)),
+            "export must leave out {CONFIG_FILE}; entries: {entries:?}"
+        );
+        assert!(
+            !entries.iter().any(|entry| entry.starts_with(&auth_dir)),
+            "export must leave out the credential directory {auth_dir:?}; entries: {entries:?}"
+        );
+    }
+
+    /// The case-folded match covers each component, and only whole
+    /// components.
+    #[test]
+    fn session_credential_path_match_ignores_ascii_case() {
+        let credential = [PathBuf::from(".config/Gcloud")];
+        assert!(is_credential_path(
+            Path::new("./.CONFIG/gcloud/token"),
+            &credential
+        ));
+        assert!(!is_credential_path(
+            Path::new(".config/gcloud2"),
+            &credential
+        ));
+        assert!(!is_credential_path(Path::new(".config"), &credential));
     }
 }
