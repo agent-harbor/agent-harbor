@@ -190,6 +190,29 @@ fn while_staging() {
 #[cfg(not(test))]
 fn while_staging() {}
 
+/// Whether the `-wal` beside the store at `store` can hold a frame: it is
+/// longer than a write-ahead log's 32-byte header
+/// (<https://www.sqlite.org/fileformat.html#the_write_ahead_log>), or it is
+/// not a plain file.
+fn wal_holds_frames(store: &Path) -> bool {
+    let mut wal = store.as_os_str().to_owned();
+    wal.push("-wal");
+    std::fs::symlink_metadata(PathBuf::from(wal))
+        .is_ok_and(|meta| !meta.is_file() || meta.len() > 32)
+}
+
+/// The message of a failed backup step. SQLite leaves a step's error on
+/// neither connection (`sqlite3_backup_finish` stores it on the destination,
+/// <https://www.sqlite.org/c3ref/backup_finish.html>), so the message rusqlite
+/// reads with it is the destination's previous one, often "not an error":
+/// name the result code instead.
+fn backup_step_error(error: rusqlite::Error) -> String {
+    match error {
+        rusqlite::Error::SqliteFailure(code, _) => code.to_string(),
+        other => other.to_string(),
+    }
+}
+
 /// `<prefix>_<base-36 milliseconds>_<uuid>`, ZCode's message and part id form
 /// (`msg_mwv8exsk_4895f423-…`): ids sort by creation time.
 fn zcode_row_id(prefix: &str, created_ms: i64) -> String {
@@ -633,21 +656,25 @@ impl ZcodeSessionWriter {
     /// missing, or with pages of one moment pointing at pages of another. The
     /// backup copies the pages that one read transaction sees, which are one
     /// state of the store, its committed `-wal` frames included. ZCode can keep
-    /// writing meanwhile: its later frames are not in that snapshot, and no
-    /// checkpoint moves them into `db.sqlite`, or restarts the `-wal`, while the
-    /// snapshot is open (<https://www.sqlite.org/wal.html#concurrency>). The
-    /// read transaction is begun before the copy and held across it, so the
-    /// snapshot does not depend on how many steps the copy takes.
+    /// writing meanwhile: its later frames are not in that snapshot, and while
+    /// the snapshot is open no checkpoint copies frames past it into
+    /// `db.sqlite` or overwrites the frames it reads
+    /// (<https://www.sqlite.org/wal.html#concurrency>). The read transaction is
+    /// begun before the copy and held across it, so the snapshot does not
+    /// depend on how many steps the copy takes.
     ///
     /// The connection is the open every reader of a third-party agent's store
     /// uses ([`ForeignOpenOptions::without_side_files`]): read-only, hardened
     /// for an untrusted file and scanned with `quick_check`, and creating or
     /// writing no file beside the store. It reads a live store's `-wal`
     /// through ZCode's `-shm`, and a store ZCode closed (no `-wal`) as its main
-    /// file. A `-wal` whose `-shm` was deleted is not read: that open then reads
-    /// the main file alone ([`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`]).
-    /// The copy is opened with the same hardening, and scanned, before anything
-    /// parses it ([`Self::with_staged_store`]).
+    /// file. Where the `-shm` of a `-wal` is missing or unusable, that open
+    /// reads the main file alone
+    /// ([`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`]), which would leave
+    /// out the rows of that `-wal` without a word: such a store is refused
+    /// while its `-wal` holds frames. The copy is opened with the same
+    /// hardening, and scanned, before anything parses it
+    /// ([`Self::with_staged_store`]).
     fn back_up_recorded_store(original: &Path, staged: &Path) -> AhResult<()> {
         let context = || format!("back up the ZCode store {}", original.display());
         let mut source =
@@ -664,13 +691,26 @@ impl ZcodeSessionWriter {
         snapshot
             .query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0))
             .map_err(|e| generic(&context(), e))?;
-        while_staging();
-        // Every page in one step. A step copies within the read transaction
-        // its source connection holds, and opens none of its own
-        // (<https://www.sqlite.org/c3ref/backup_finish.html#sqlite3backupstep>).
-        let step = Backup::new(&snapshot, &mut copy)
-            .and_then(|backup| backup.step(-1))
+        // `wal` when the snapshot reads the `-wal`, through the `-shm`; any
+        // other mode reads the main file alone.
+        let journal_mode = snapshot
+            .query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
             .map_err(|e| generic(&context(), e))?;
+        if !journal_mode.eq_ignore_ascii_case("wal") && wal_holds_frames(original) {
+            return Err(generic(
+                &context(),
+                "its -wal holds rows that a read-only open cannot read, the -shm beside it \
+                 being missing or unusable (ZCode recovers them when it next opens the store)",
+            ));
+        }
+        while_staging();
+        // Every page in one step, within the read transaction `snapshot`
+        // holds: a step opens a read transaction of its own only when its
+        // source connection has none (`sqlite3_backup_step`,
+        // <https://sqlite.org/src/file?name=src/backup.c>).
+        let backup = Backup::new(&snapshot, &mut copy).map_err(|e| generic(&context(), e))?;
+        let step = backup.step(-1).map_err(|e| generic(&context(), backup_step_error(e)))?;
+        drop(backup);
         if step != StepResult::Done {
             return Err(generic(
                 &context(),
@@ -1406,19 +1446,22 @@ mod tests {
         (integrity, store_rows(&conn))
     }
 
-    /// A recorded store as a running ZCode keeps it: WAL mode, automatic
-    /// checkpoints off, `wal_sessions` sessions committed only to the `-wal`,
-    /// and ZCode's connection still open (returned), so the `-wal` and `-shm`
-    /// stay beside the store. The connection does not wait on a busy lock: a
-    /// checkpoint a reader blocks returns at once.
-    fn live_store(dir: &Path, wal_sessions: usize) -> (PathBuf, Connection) {
+    /// A recorded store, `db.sqlite` in `dir`, as the writer generates it.
+    fn recorded_store(dir: &Path) -> PathBuf {
         let timeline = timeline(dir);
         let full = ZcodeSessionWriter::new()
             .generate_session_file(&timeline, timeline.len(), &timeline.session)
             .expect("generate");
         let store = dir.join("db.sqlite");
         std::fs::write(&store, &full.bytes).expect("write the store");
-        let zcode = Connection::open(&store).expect("ZCode's connection");
+        store
+    }
+
+    /// Make `zcode` the connection of a running ZCode: WAL mode, automatic
+    /// checkpoints off, and three sessions committed only to the `-wal`. It
+    /// does not wait on a busy lock: a checkpoint a reader blocks returns at
+    /// once.
+    fn run_as_zcode(zcode: &Connection) {
         let mode: String = zcode
             .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
             .expect("WAL mode");
@@ -1427,9 +1470,30 @@ mod tests {
             .query_row("PRAGMA wal_autocheckpoint = 0", [], |_| Ok(()))
             .expect("no automatic checkpoints");
         zcode.busy_timeout(std::time::Duration::ZERO).expect("no busy wait");
-        for index in 0..wal_sessions {
-            insert_other_session(&zcode, &format!("sess_wal_{index}"));
+        for index in 0..3 {
+            insert_other_session(zcode, &format!("sess_wal_{index}"));
         }
+    }
+
+    /// ZCode writes a session, then runs `PRAGMA wal_checkpoint(TRUNCATE)`.
+    /// The checkpoint's row: (busy, frames in the `-wal`, frames
+    /// checkpointed).
+    fn write_and_checkpoint(zcode: &Connection) -> (i64, i64, i64) {
+        insert_other_session(zcode, "sess_written_while_staging");
+        zcode
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .expect("checkpoint")
+    }
+
+    /// A recorded store as a running ZCode keeps it ([`run_as_zcode`]), with
+    /// ZCode's connection still open (returned), so the `-wal` and `-shm`
+    /// stay beside the store.
+    fn live_store(dir: &Path) -> (PathBuf, Connection) {
+        let store = recorded_store(dir);
+        let zcode = Connection::open(&store).expect("ZCode's connection");
+        run_as_zcode(&zcode);
         let mut wal = store.as_os_str().to_owned();
         wal.push("-wal");
         let wal_len = std::fs::metadata(PathBuf::from(wal)).map(|m| m.len()).unwrap_or(0);
@@ -1456,7 +1520,7 @@ mod tests {
 
         let log = test_log("zcode_writer_stages_one_snapshot_of_a_store_written_meanwhile");
         let home = tempfile::tempdir().expect("tempdir");
-        let (store, zcode) = live_store(home.path(), 3);
+        let (store, zcode) = live_store(home.path());
         let zcode = Rc::new(zcode);
         let before = store_rows(&zcode);
         type During = Option<(StoreRows, (i64, i64, i64))>;
@@ -1465,13 +1529,7 @@ mod tests {
             let zcode = Rc::clone(&zcode);
             let during = Rc::clone(&during);
             let write = move || {
-                insert_other_session(&zcode, "sess_written_while_staging");
-                // (busy, frames in the -wal, frames checkpointed)
-                let checkpoint = zcode
-                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                    })
-                    .expect("checkpoint");
+                let checkpoint = write_and_checkpoint(&zcode);
                 *during.borrow_mut() = Some((store_rows(&zcode), checkpoint));
             };
             WHILE_STAGING.with(|seam| seam.set(Some(Box::new(write))));
@@ -1490,7 +1548,7 @@ mod tests {
             ),
         )
         .expect("write test log");
-        let (after, _) = ran.expect("the write ran while the store was staged");
+        let (after, checkpoint) = ran.expect("the write ran while the store was staged");
         assert!(
             after != before,
             "the write added a session; log: {}",
@@ -1507,6 +1565,20 @@ mod tests {
             row_counts(&after),
             log.display()
         );
+        // The seam runs inside the copy's snapshot, so the moment is the one
+        // before the write, and the checkpoint could not take the `-wal` past
+        // it (busy).
+        assert_eq!(
+            checkpoint.0,
+            1,
+            "the checkpoint ran while the copy held its snapshot; log: {}",
+            log.display()
+        );
+        assert!(
+            staged == before,
+            "the staged copy is the store before the write; log: {}",
+            log.display()
+        );
     }
 
     /// The control of the test above: with no write while it is staged, the
@@ -1518,7 +1590,7 @@ mod tests {
     fn zcode_writer_stages_a_live_store_with_its_wal_rows() {
         let log = test_log("zcode_writer_stages_a_live_store_with_its_wal_rows");
         let home = tempfile::tempdir().expect("tempdir");
-        let (store, zcode) = live_store(home.path(), 3);
+        let (store, zcode) = live_store(home.path());
         let source = store_rows(&zcode);
         let staged =
             ZcodeSessionWriter::with_staged_store(StoreSource::Recorded(&store), |_| Ok(()))
@@ -1568,6 +1640,259 @@ mod tests {
                 assert_eq!(trimmed.native_session_id.as_deref(), Some(SESSION_ID));
             },
         );
+    }
+
+    /// The variable that makes [`zcode_store_writer_process`] the running
+    /// ZCode of the store it names.
+    const ZCODE_STORE_VARIABLE: &str = "AH_ZCODE_TEST_WRITER_STORE";
+
+    /// What each answer of [`zcode_store_writer_process`] starts with.
+    const ZCODE_SAYS: &str = "ah-zcode-test-writer:";
+
+    /// ZCode running on a store in another process: this test binary, re-run
+    /// as [`zcode_store_writer_process`]. SQLite shares one `-shm` mapping
+    /// among the connections of a process (the unix VFS keeps one
+    /// shared-memory node per file), so a writer in the test's own process
+    /// would hand the copy its writable mapping. ZCode is another process;
+    /// the copy then reads the `-wal` through a read-only `-shm`, and its
+    /// snapshot holds against ZCode's checkpoint through the locks on it.
+    struct ZcodeProcess {
+        child: std::process::Child,
+        requests: Option<std::process::ChildStdin>,
+        answers: std::io::Lines<std::io::BufReader<std::process::ChildStdout>>,
+    }
+
+    impl ZcodeProcess {
+        /// Start ZCode on `store` ([`run_as_zcode`]), once it has committed
+        /// its sessions to the `-wal`.
+        fn start(store: &Path) -> Self {
+            use std::io::BufRead as _;
+            let mut child =
+                std::process::Command::new(std::env::current_exe().expect("the test binary"))
+                    .args([
+                        "zcode_session::session_writer::tests::zcode_store_writer_process",
+                        "--exact",
+                        "--nocapture",
+                        "--test-threads=1",
+                    ])
+                    .env(ZCODE_STORE_VARIABLE, store)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .spawn()
+                    .expect("start ZCode's process");
+            let requests = child.stdin.take();
+            let answers = std::io::BufReader::new(child.stdout.take().expect("ZCode's stdout"));
+            let mut zcode = Self {
+                child,
+                requests,
+                answers: answers.lines(),
+            };
+            assert_eq!(zcode.answer(), "ready");
+            zcode
+        }
+
+        /// ZCode's next answer, without [`ZCODE_SAYS`].
+        fn answer(&mut self) -> String {
+            self.answers
+                .by_ref()
+                .map_while(Result::ok)
+                // libtest prints the test's name first, on the same line.
+                .find_map(|line| Some(line.split_once(ZCODE_SAYS)?.1.trim().to_string()))
+                .expect("ZCode's process answered")
+        }
+
+        /// [`write_and_checkpoint`] in ZCode's process.
+        fn write_and_checkpoint(&mut self) -> (i64, i64, i64) {
+            use std::io::Write as _;
+            let requests = self.requests.as_mut().expect("ZCode's stdin");
+            writeln!(requests, "write")
+                .and_then(|()| requests.flush())
+                .expect("ask ZCode to write");
+            let answer = self.answer();
+            let row: Vec<i64> = answer
+                .split_whitespace()
+                .map(|number| number.parse().expect("a checkpoint number"))
+                .collect();
+            match row[..] {
+                [busy, log, checkpointed] => (busy, log, checkpointed),
+                _ => panic!("ZCode answered {answer:?}, not a checkpoint row"),
+            }
+        }
+    }
+
+    impl Drop for ZcodeProcess {
+        fn drop(&mut self) {
+            // Closing its stdin ends ZCode, which closes the store.
+            drop(self.requests.take());
+            let _ = self.child.wait();
+        }
+    }
+
+    /// The ZCode of [`ZcodeProcess`]; without [`ZCODE_STORE_VARIABLE`], it
+    /// does nothing. It runs on the store ([`run_as_zcode`]), says `ready`,
+    /// answers each `write` line with the row of [`write_and_checkpoint`],
+    /// and closes the store when its stdin closes.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn zcode_store_writer_process() {
+        use std::io::{BufRead as _, Write as _};
+        let Some(store) = std::env::var_os(ZCODE_STORE_VARIABLE) else {
+            return;
+        };
+        let say = |said: &str| {
+            let mut stdout = std::io::stdout().lock();
+            writeln!(stdout, "{ZCODE_SAYS} {said}")
+                .and_then(|()| stdout.flush())
+                .expect("answer");
+        };
+        let zcode = Connection::open(&store).expect("ZCode's connection");
+        run_as_zcode(&zcode);
+        say("ready");
+        for request in std::io::stdin().lock().lines().map_while(Result::ok) {
+            if request.trim() == "write" {
+                let (busy, log, checkpointed) = write_and_checkpoint(&zcode);
+                say(&format!("{busy} {log} {checkpointed}"));
+            }
+        }
+    }
+
+    /// [`zcode_writer_stages_one_snapshot_of_a_store_written_meanwhile`] with
+    /// ZCode in its own process, as it runs ([`ZcodeProcess`]): the copy reads
+    /// the `-wal` through a read-only `-shm`, and ZCode's checkpoint comes
+    /// from another process.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn zcode_writer_stages_one_snapshot_of_a_store_another_process_writes() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let log = test_log("zcode_writer_stages_one_snapshot_of_a_store_another_process_writes");
+        let home = tempfile::tempdir().expect("tempdir");
+        let store = recorded_store(home.path());
+        let zcode = Rc::new(RefCell::new(ZcodeProcess::start(&store)));
+        // Read without side files, as the copy does, so that this process
+        // maps no writable `-shm` the copy would share.
+        let read = || {
+            let conn = open_foreign_sqlite(&store, ForeignOpenOptions::new().without_side_files())
+                .expect("read the store");
+            store_rows(&conn)
+        };
+        let before = read();
+        let checkpoint: Rc<RefCell<Option<(i64, i64, i64)>>> = Rc::default();
+        {
+            let zcode = Rc::clone(&zcode);
+            let checkpoint = Rc::clone(&checkpoint);
+            let write = move || {
+                *checkpoint.borrow_mut() = Some(zcode.borrow_mut().write_and_checkpoint());
+            };
+            WHILE_STAGING.with(|seam| seam.set(Some(Box::new(write))));
+        }
+        let staged =
+            ZcodeSessionWriter::with_staged_store(StoreSource::Recorded(&store), |_| Ok(()));
+        // Clear the seam even if staging never reached it.
+        WHILE_STAGING.with(|seam| seam.set(None));
+        let after = read();
+        drop(zcode);
+        let checkpoint = checkpoint.borrow_mut().take();
+        let staged = staged.map(|bytes| integrity_and_rows(&bytes));
+        std::fs::write(
+            &log,
+            format!(
+                "before: {before:#?}\nafter: {after:#?}\ncheckpoint (busy, log, \
+                 checkpointed): {checkpoint:?}\nstaged (integrity_check, rows): {staged:#?}\n"
+            ),
+        )
+        .expect("write test log");
+        let checkpoint = checkpoint.expect("ZCode wrote while the store was staged");
+        assert!(
+            after != before,
+            "the write added a session; log: {}",
+            log.display()
+        );
+        let (integrity, staged) = staged.expect("stage the store");
+        assert_eq!(integrity, "ok", "log: {}", log.display());
+        assert!(
+            staged == before || staged == after,
+            "the staged copy holds the rows of no moment of the store (rows per table: staged \
+             {:?}, before the write {:?}, after it {:?}); log: {}",
+            row_counts(&staged),
+            row_counts(&before),
+            row_counts(&after),
+            log.display()
+        );
+        assert_eq!(
+            checkpoint.0,
+            1,
+            "the checkpoint ran while the copy held its snapshot; log: {}",
+            log.display()
+        );
+        assert!(
+            staged == before,
+            "the staged copy is the store before the write; log: {}",
+            log.display()
+        );
+    }
+
+    /// A store whose `-wal` lost its `-shm` (deleted, or left out of a copy)
+    /// cannot have that `-wal` read by an open that writes nothing beside it.
+    /// Staging it must not leave out the rows of that `-wal` without a word:
+    /// the staged copy holds them, or staging fails, naming the `-wal`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn zcode_writer_never_stages_a_store_without_the_rows_of_its_wal() {
+        let log = test_log("zcode_writer_never_stages_a_store_without_the_rows_of_its_wal");
+        let home = tempfile::tempdir().expect("tempdir");
+        let (live, zcode) = live_store(home.path());
+        let rows = store_rows(&zcode);
+        // ZCode is idle: its main file and its `-wal` are one state of the
+        // store. Copy them without the `-shm`.
+        let without_shm = home.path().join("without-shm");
+        std::fs::create_dir_all(&without_shm).expect("create the copy's directory");
+        for name in ["db.sqlite", "db.sqlite-wal"] {
+            std::fs::copy(live.with_file_name(name), without_shm.join(name))
+                .expect("copy a store file");
+        }
+        drop(zcode);
+        let store = without_shm.join("db.sqlite");
+        let staged =
+            ZcodeSessionWriter::with_staged_store(StoreSource::Recorded(&store), |_| Ok(()))
+                .map(|bytes| integrity_and_rows(&bytes));
+        std::fs::write(
+            &log,
+            format!("store: {rows:#?}\nstaged (integrity_check, rows): {staged:#?}\n"),
+        )
+        .expect("write test log");
+        match staged {
+            Ok((integrity, staged)) => {
+                assert_eq!(integrity, "ok", "log: {}", log.display());
+                assert!(
+                    staged == rows,
+                    "the staged copy left out rows (rows per table: staged {:?}, store {:?}); \
+                     log: {}",
+                    row_counts(&staged),
+                    row_counts(&rows),
+                    log.display()
+                );
+            }
+            Err(error) => assert!(
+                error.to_string().contains("-wal"),
+                "staging failed without naming the -wal: {error}; log: {}",
+                log.display()
+            ),
+        }
+    }
+
+    /// A failed backup step is reported by its result code, not by the
+    /// message rusqlite reads with it (the destination's previous one).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn zcode_writer_reports_a_failed_backup_step_by_its_code() {
+        let message = backup_step_error(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+            Some("not an error".to_string()),
+        ));
+        assert!(message.contains("full"), "{message}");
+        assert!(!message.contains("not an error"), "{message}");
     }
 
     /// An injected message is the session's last user prompt.

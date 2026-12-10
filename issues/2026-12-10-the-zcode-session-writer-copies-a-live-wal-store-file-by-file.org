@@ -1,7 +1,7 @@
 #+TITLE: The ZCode session writer copies a live WAL-mode store file by file instead of with the SQLite backup API
 * Issue
   :PROPERTIES:
-  :status: resolved -- the writer stages a recorded store with SQLite's online backup API, in one read transaction over a hardened read-only connection that creates no side file (crates/ah-agents/src/zcode_session/session_writer.rs: back_up_recorded_store)
+  :status: resolved -- the writer stages a recorded store with SQLite's online backup API, in one read transaction over a hardened read-only connection that creates no side file, and refuses a -wal that connection cannot read (crates/ah-agents/src/zcode_session/session_writer.rs: back_up_recorded_store)
   :recorded: 2026-12-10
   :observed_in: agent-harbor agents 0abed1535a29 (read, not run)
   :area: =specs/3rd-Party-Agents/Zai-ZCode.md= (§ Session storage); =with_staged_store= in =crates/ah-agents/src/zcode_session/session_writer.rs=
@@ -49,9 +49,17 @@
   its target, and the hardened connection allows no =ATTACH= ("too many
   attached databases - max 0"). =export_session= in =zcode.rs= is unchanged.
 
-  A =-wal= whose =-shm= was deleted is not read: the hardened open then
-  reads the main file alone, as the watcher does. A running ZCode always has
-  its =-shm=.
+  Where the =-shm= of a =-wal= is missing or unusable, the hardened open
+  reads the main file alone (an immutable snapshot, as the watcher does), and
+  the copy would leave out the rows of that =-wal= without a word. Staging
+  then fails, naming the =-wal=, while the =-wal= holds frames (longer than
+  its 32-byte header); the open's =journal_mode= tells the two reads apart
+  (=wal= through the =-shm=). A running ZCode always has its =-shm=, so this
+  is a store whose =-shm= was deleted or not copied; the copy taken file by
+  file before the fix read such a =-wal= on its private copy. A failed
+  backup step is reported by its SQLite result code: SQLite leaves a step's
+  error on neither connection, so rusqlite's message for it is the
+  destination's previous one ("not an error").
 
 * Test
 
@@ -62,16 +70,30 @@
     open). A test seam (=WHILE_STAGING=) has that connection insert a session
     and run =PRAGMA wal_checkpoint(TRUNCATE)= in the middle of staging. The
     staged copy must pass =PRAGMA integrity_check=, and every table of it
-    must hold the rows the store held before that write or after it. Red
-    with the file-by-file copy, the seam between its two copies: the staged
-    copy passed =integrity_check= but held only the main file's session,
-    none of the three in the =-wal=.
+    must hold the rows the store held before that write or after it; with
+    the seam inside the copy's snapshot, the rows from before it, the
+    checkpoint answering busy. Red with the file-by-file copy, the seam
+    between its two copies: the staged copy passed =integrity_check= but
+    held only the main file's session, none of the three in the =-wal=.
+  - =zcode_writer_stages_one_snapshot_of_a_store_another_process_writes=:
+    the same, with ZCode in another process (the test binary re-run as
+    =zcode_store_writer_process=), as in production: SQLite shares a
+    process's =-shm= mapping among its connections, so only a writer in
+    another process has the copy read the =-wal= through a read-only
+    =-shm=. Red the same way with the file-by-file copy.
   - =zcode_writer_stages_a_live_store_with_its_wal_rows= (control): with no
     write while staging, the staged copy holds the store's rows, every
     table's, the =-wal='s included, before the fix and after it.
   - =zcode_writer_staging_leaves_the_recorded_store_untouched=: staging
     creates or changes no file beside a closed store, or beside one with
     stray empty =-wal= and =-shm= files.
+  - =zcode_writer_never_stages_a_store_without_the_rows_of_its_wal=: a
+    store's main file and =-wal=, without the =-shm=, stage with every row
+    or fail naming the =-wal=. Green before the fix (its private copy read
+    the =-wal=), red with the backup alone (one session staged of four),
+    green with the refusal.
+  - =zcode_writer_reports_a_failed_backup_step_by_its_code=: the message of
+    a failed step names its result code.
 
 * Related
 
