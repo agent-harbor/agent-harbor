@@ -103,6 +103,12 @@
     =.codex= (the login is copied there and the copy removed), and the
     removal only ever unlinks =auth.json= in the managed home's own =.codex=,
     without following a link at =.codex=.
+  - *=mcp-config.json= (Claude Code, Copilot).* The file a launch names with
+    =--mcp-config <file>= or =--additional-mcp-config @<file>= is written by
+    =mcp_config::write_launch_mcp_config=: in a managed home through the
+    helper (a link refuses the launch, and the file is made =0600=, since a
+    server definition can carry header and environment values); in the
+    caller's own home as before (see "Open").
   - *Behaviour changes.* New directories are =0700= and new files =0600=
     (before: the umask). A link planted in a managed home fails the launch
     (before: the write went through it). A host-home launch no longer
@@ -141,6 +147,9 @@
   | green, Codex login      | c7df2450b8 (6afba9d311 + this fix)      | =codex::= and =acp::=: 132 passed                             |
   | mutation E              | the exported login's home used directly | fails: Codex ran on it (the removal guard kept the login)     |
   | green, pushed head      | 6a8e51a846                              | =qwen=: 34 passed; =codex::= and =acp::=: 132 passed          |
+  | red, MCP config         | 9ee3f40b6d (84784f626d + tests)         | both fail: the file behind the link was rewritten             |
+  | mutation F              | the plain write at both call sites      | both fail as on the base                                      |
+  | green, MCP config       | 39d64ffbe1 (9ee5188a1b + this fix)      | =claude::=, =copilot::=, =mcp_config::=: 142 passed           |
 
   The two failures of green 4 are older Copilot tests
   (=placeholder_after_agent_launch_config_preserves_both_copilot_credential_roles=,
@@ -175,6 +184,11 @@
   errors, and =cargo clippy -p ah-agents -- -D warnings= stops before
   =ah-agents=, in the dependency =ah-account-limits= (=clippy::question_mark=).
 
+  The "MCP config" rows (=mcp-config.json=, Claude Code and Copilot) came
+  after the pushed head: the red tree is =agents= 84784f626d with only the
+  two new tests, and mutation F passes =managed_home = false= at both call
+  sites, which is the plain write again.
+
   The tests, in the module of the code they cover:
   - =qwen.rs=: =qwen_refuses_a_link_planted_at_the_qwen_dir_of_a_managed_home=,
     =qwen_refuses_a_link_planted_at_the_settings_file_of_a_managed_home=,
@@ -188,8 +202,10 @@
     =claude.rs=, =gemini.rs=, =goose/mod.rs=, =acp.rs=, =opencode.rs=,
     =grok.rs=, =muse.rs=, =copilot.rs=, =amp.rs= and =codex.rs=, with
     =goose_launch_in_the_callers_own_home_copies_nothing_into_it=,
-    =copilot_never_writes_through_a_config_json_link_in_a_managed_home= and
-    =codex_custom_api_launch_never_removes_the_operators_exported_login=.
+    =copilot_never_writes_through_a_config_json_link_in_a_managed_home=,
+    =codex_custom_api_launch_never_removes_the_operators_exported_login=, and
+    =claude_never_writes_mcp_config_through_a_link_planted_in_a_managed_home=
+    and =copilot_never_writes_mcp_config_through_a_link_planted_in_a_managed_home=.
 
 * Sweep: every launcher in =crates/ah-agents=
 
@@ -200,14 +216,14 @@
   | Launcher          | At the base      | Now                                                                                                                                                                                                                                 |
   |-------------------+------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
   | Qwen Code         | link, host       | fixed                                                                                                                                                                                                                               |
-  | Claude Code       | link, host       | fixed: session home directories, hook settings, =.claude.json=, skills; open: =mcp-config.json=, the prompt directory, the resumed transcript                                                                                       |
+  | Claude Code       | link, host       | fixed: session home directories, hook settings, =.claude.json=, skills, =mcp-config.json= in a managed home; open: =mcp-config.json= on a host-home launch, the prompt directory, the resumed transcript                            |
   | Gemini CLI        | link             | fixed: =settings.json= (auth, hooks), skills; MCP excluded (its own rework); open: the resumed session, the Windows exit-race script, the prompt directory                                                                          |
   | Goose             | link, host       | fixed: the session home is prepared only when isolated, its directories through the helper; open: the resumed session store                                                                                                         |
   | ACP               | host             | fixed: the bridged agents' homes are prepared only when isolated; a host-home codex-acp runs on the launch's =CODEX_HOME=                                                                                                          |
   | opencode          | link             | fixed: the data directory; open: the snapshot plugin in the working tree                                                                                                                                                            |
   | Grok              | link             | fixed: =config.toml=, the proxy model config, session settings, the login projection, a launch =GROK_HOME=                                                                                                                         |
   | Muse              | link             | fixed: =settings.json= seeding, the snapshot plugin bundle                                                                                                                                                                          |
-  | Copilot CLI       | link, host       | fixed: =config.json= (Copilot's own migration link is left alone and the rewrite skipped), skills; open: =mcp-config.json=                                                                                                         |
+  | Copilot CLI       | link, host       | fixed: =config.json= (Copilot's own migration link is left alone and the rewrite skipped), skills, =mcp-config.json= in a managed home; open: =mcp-config.json= on a host-home launch                                               |
   | Amp               | link, host       | fixed: the data and config directories, skills                                                                                                                                                                                      |
   | Codex CLI         | link, host       | fixed: the login and config copy, MCP =config.toml= (host home: =-c= overrides), skills, the =auth.json= removal from an exported login's =CODEX_HOME=; open: the resumed rollout, the prompt directory                       |
   | Antigravity CLI   | link (partly)    | the credential copy and turn hooks go through the fixed shared writers; open: the home directory, the settings seed (it checks the directories before writing, not the files), the keyring markers                                  |
@@ -218,9 +234,14 @@
 
 * Open
 
-  - *=mcp-config.json= (Claude Code, Copilot).* Written with
-    =std::fs::write= in the launch home: it follows a leaf link in a managed
-    home, and a host-home launch leaves =~/mcp-config.json= behind.
+  - *=mcp-config.json= on a host-home launch (Claude Code, Copilot).* The
+    launch still writes =~/mcp-config.json= into the operator's home, where
+    it outlives the session and replaces a file of that name. It cannot
+    simply be left out: Claude Code's carries the safety-prompt relay that
+    =--permission-prompt-tool= names. Its rule-1 place is the session's own
+    directory (=$AH_HOME/agent-config/sessions/<unique>/=), which
+    =AgentLaunchConfig= does not carry, so the fix needs that directory from
+    the launch's callers in other crates.
   - *Prompt directories* (Claude Code, Gemini CLI, Codex):
     =create_dir_all(<home>/.<agent>/agent-harbor-prompts)= follows a link;
     the prompt file itself is =O_EXCL=, =0600=.
