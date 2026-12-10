@@ -1426,6 +1426,12 @@ security_critical_keys! {
     /// is no rung to clamp to, and an untrusted layer's value is ignored and
     /// reported, whatever it is ([`Monotonicity::TrustedScopesOnly`]).
     ///
+    /// A launcher reads the four through one entry point,
+    /// [`crate::silence_detection::SilenceDetectionSettings::from_floor`],
+    /// which resolves both spellings as one setting from this floor's
+    /// effective values; never one of these keys alone, and never the parsed
+    /// merged table.
+    ///
     /// Issue: `issues/2026-12-10-a-repository-can-switch-off-the-investigation-a-trusted-scope-asked-for-by-turning-silence-detection-off.org`.
     AntiHaltingEnabled => "anti_halting.enabled",
         Monotonicity::TrustedScopesOnly,
@@ -2236,74 +2242,10 @@ security_critical_keys! {
         GrantFloor::LatticeOnly;
 }
 
-/// The spellings the `[anti_halting]` table is read under: the underscore one
-/// and its kebab alias (`ah_cli::live_anti_halting::ANTI_HALTING_KEY` and
-/// `ANTI_HALTING_KEBAB_KEY`). When the merged document carries both, the
-/// launcher reads the underscore table and drops the other whole
-/// (`ah_cli::live_anti_halting::anti_halting_table_key`).
-pub const ANTI_HALTING_TABLES: [&str; 2] = ["anti_halting", "anti-halting"];
-
-/// A setting of `[anti_halting]` that decides whether, and how soon, a
-/// session's silence is detected (HD-AREQ2, `specs/Halt-Discovery.md` §
-/// "Session silence detection"), and so whether the investigation a trusted
-/// scope asked for with `on_silence = "investigate"` can run at all.
-///
-/// Each one is a [`SecurityCriticalKey`] under both spellings of the table,
-/// read from trusted scopes only; [`SecurityCriticalKey::AntiHaltingEnabled`]
-/// says why. This is the accessor a consumer reads them through. It names each
-/// setting once, so a consumer that matches on it exhaustively must decide
-/// what to do with a setting added later, and [`Self::key_under`] gives the
-/// key under the spelling the merged read used, so the floor's answer comes
-/// from the same table as the merged value it replaces.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub enum SilenceDetectionSetting {
-    /// `[anti_halting] enabled`, a boolean, default `true`: the table's own
-    /// switch, which the detector needs too.
-    AntiHaltingEnabled,
-    /// `[anti_halting.proxy_silence] enabled`, a boolean, default `false`.
-    ProxySilenceEnabled,
-    /// `[anti_halting.proxy_silence] threshold`, duration text with a unit,
-    /// default `"10m"`.
-    ProxySilenceThreshold,
-    /// `[anti_halting.proxy_silence] unattended_only`, a boolean, default
-    /// `true`.
-    ProxySilenceUnattendedOnly,
-}
-
-impl SilenceDetectionSetting {
-    /// Every setting.
-    pub const ALL: &'static [Self] = &[
-        Self::AntiHaltingEnabled,
-        Self::ProxySilenceEnabled,
-        Self::ProxySilenceThreshold,
-        Self::ProxySilenceUnattendedOnly,
-    ];
-
-    /// The setting's dotted path inside the `[anti_halting]` table.
-    pub const fn path(self) -> &'static str {
-        match self {
-            Self::AntiHaltingEnabled => "enabled",
-            Self::ProxySilenceEnabled => "proxy_silence.enabled",
-            Self::ProxySilenceThreshold => "proxy_silence.threshold",
-            Self::ProxySilenceUnattendedOnly => "proxy_silence.unattended_only",
-        }
-    }
-
-    /// The security-critical key that holds this setting in the
-    /// `[anti_halting]` table spelled `table`, one of
-    /// [`ANTI_HALTING_TABLES`] (the spelling
-    /// `ah_cli::live_anti_halting::anti_halting_table_key` says the merged read
-    /// used), or `None` for any other spelling.
-    ///
-    /// Looked up through [`SecurityCriticalKey::from_dotted`], so it names a
-    /// key exactly while the closed set declares one at that path.
-    pub fn key_under(self, table: &str) -> Option<SecurityCriticalKey> {
-        if !ANTI_HALTING_TABLES.contains(&table) {
-            return None;
-        }
-        SecurityCriticalKey::from_dotted(&format!("{table}.{}", self.path()))
-    }
-}
+/// The silence detector's settings and the two spellings of their table live
+/// with the accessor that reads them ([`crate::silence_detection`]), and are
+/// re-exported here beside the keys they name.
+pub use crate::silence_detection::{ANTI_HALTING_TABLES, SilenceDetectionSetting};
 
 /// The fields of a `[data-sources.<source>]` table that are security-critical
 /// keys, longest suffix first so `read-budget.*` is matched before a shorter
@@ -5046,76 +4988,6 @@ mod tests {
         let (value, constraint) = apply_scope_floor(&extend);
         assert_eq!(value, Some(SecurityValue::list(["~/.ssh", "~/.aws"])));
         assert_eq!(constraint, Constraint::Honoured);
-    }
-
-    /// The silence-detection accessor names a trusted-scopes-only key for
-    /// each setting under both spellings of `[anti_halting]`, and nothing
-    /// for another spelling; and every key the closed set declares in the
-    /// detector's subsection is a setting or `on_silence`, so a detector key
-    /// declared later cannot be missing from the accessor its consumers read
-    /// (the 2026-12-10 issue: a repository could switch off the
-    /// investigation a trusted scope asked for by turning detection off).
-    #[test]
-    fn silence_detection_key_scope_the_accessor_names_each_setting_under_both_spellings() {
-        let mut keys = Vec::new();
-        for setting in SilenceDetectionSetting::ALL {
-            for table in ANTI_HALTING_TABLES {
-                let dotted = format!("{table}.{}", setting.path());
-                let key = setting
-                    .key_under(table)
-                    .unwrap_or_else(|| panic!("{dotted} is not security-critical"));
-                assert_eq!(key.dotted(), dotted);
-                assert_eq!(classify_key(&dotted), KeyClass::SecurityCritical(key));
-                assert_eq!(key.lattice(), Monotonicity::TrustedScopesOnly, "{dotted}");
-                assert_eq!(key.grant_floor(), GrantFloor::LatticeOnly, "{dotted}");
-                // A repository's value is ignored over the user's, and alone.
-                let (value, constraint) = apply_scope_floor(&KeyRequest {
-                    key,
-                    history: vec![
-                        (configured("user"), SecurityValue::Bool(true)),
-                        (untrusted("repo"), SecurityValue::Bool(false)),
-                    ],
-                });
-                assert_eq!(value, Some(SecurityValue::Bool(true)), "{dotted}");
-                assert_eq!(
-                    constraint,
-                    Constraint::UntrustedValueIgnored {
-                        by_scope: "repo".to_string(),
-                        trusted_scope: Some("user".to_string()),
-                    },
-                    "{dotted}"
-                );
-                let (value, _) = apply_scope_floor(&KeyRequest::single(
-                    key,
-                    untrusted("repo"),
-                    SecurityValue::text("9999h"),
-                ));
-                assert_eq!(value, None, "{dotted}");
-                keys.push(key);
-            }
-            assert_eq!(setting.key_under("anti_halting.proxy_silence"), None);
-            assert_eq!(setting.key_under("antihalting"), None);
-        }
-        let distinct: HashSet<SecurityCriticalKey> = keys.iter().copied().collect();
-        assert_eq!(distinct.len(), 8);
-
-        for key in SecurityCriticalKey::ALL {
-            for table in ANTI_HALTING_TABLES {
-                let Some(path) = key.dotted().strip_prefix(&format!("{table}.")) else {
-                    continue;
-                };
-                let detector = path == "enabled"
-                    || (path.starts_with("proxy_silence.")
-                        && !path.starts_with("proxy_silence.investigator."));
-                if detector && path != "proxy_silence.on_silence" {
-                    assert!(
-                        distinct.contains(key),
-                        "{} is a detector key the accessor does not name",
-                        key.dotted()
-                    );
-                }
-            }
-        }
     }
 
     /// `command-execution-shell` and every `command-execution-shell-<os>` the
