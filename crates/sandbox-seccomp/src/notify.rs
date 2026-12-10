@@ -461,7 +461,10 @@ impl NotificationHandler {
 
         // Process the notification based on syscall type. The filter's own
         // table (`crate::filter`) names the handler of every syscall it sends
-        // here, so the two cannot disagree.
+        // here, so the filter and this dispatch cannot disagree on which
+        // handler answers a syscall. Each handler still decides by itself
+        // which argument holds the pathname (`stat_or_access_pathname_arg`
+        // for the stat and access handlers).
         // `handle_open_request` returns `Option<seccomp_notif_resp>`:
         //   - `Some(resp)`: We need to send the response
         //   - `None`: Response was already sent via ADDFD with FLAG_SEND

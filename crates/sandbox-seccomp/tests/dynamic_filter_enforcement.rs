@@ -309,18 +309,28 @@ fn run_probes_under_dynamic_filter(path: &CStr, log: &mut TestLog) -> Outcome {
     };
     start_tx.send(()).expect("start the probes on the filtered thread");
     let results = results_rx.recv_timeout(WAIT);
+    // Once it has reported, the filtered thread only drops the filter and
+    // exits. It is joined while the supervisor still answers, so a notified
+    // call on its way out shows up in `answered` instead of blocking the join
+    // forever. A filtered thread that did not report may still be blocked in
+    // a call; it is not joined then, and the assertion below names the log.
+    let filtered_exit = if results.is_ok() {
+        Some(filtered.join())
+    } else {
+        None
+    };
     stop.store(true, Ordering::Release);
     let answered = supervisor.join().expect("the supervisor thread panicked");
     log.note(format!("the supervisor answered: {answered:?}"));
-    // A filtered thread that did not report may still be blocked in a call;
-    // it is not joined then, and the assertion below names the log.
     let results = results.unwrap_or_else(|_| {
         panic!(
             "the filtered thread did not report within {WAIT:?}; {}",
             log.hint()
         )
     });
-    filtered.join().expect("the filtered thread panicked");
+    if matches!(filtered_exit, Some(Err(_))) {
+        panic!("the filtered thread panicked; {}", log.hint());
+    }
     log.note(format!("under the filter: {results:?}"));
     Outcome { results, answered }
 }
