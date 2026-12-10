@@ -1,0 +1,68 @@
+#+TITLE: Every snapshots-daemon build accepted the test daemon's default-open mode, which only the checkout's root test daemon needs
+* Issue
+  :PROPERTIES:
+  :status: fixed on =claude/ah-fs-snapshots-root-daemon-cer4ca= (36aa9ea1c5, 472ba477cb, 0ae515b1db); landing held for the operator
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 6b7148259a (=crates/ah-fs-snapshots-daemon/src/main.rs=: =--unrestricted= and =dev_mode_default_open_for=)
+  :area: =crates/ah-fs-snapshots-daemon= (dev/test daemon mode); =scripts/start-ah-fs-snapshots-daemon.sh=; =scripts/build-fuse-test-binaries.sh=
+  :kind: defect
+  :severity: unrated here (no shipped unit, package or NixOS module passes =--unrestricted=)
+  :source: review record finding (c), 6a576841b0 on =claude/agent-harbor-security-fixes-b1akpi=; landing review rework, 2026-12-10
+  :class: security
+  :END:
+
+* Observed
+  Every build of =ah-fs-snapshots-daemon=, release builds included, accepted
+  =--unrestricted=. With =AH_DEV_MODE= set, every build also opened its ZFS and
+  Btrfs validators on a per-user socket when no allowlist was configured. Only
+  the checkout's root test daemon needs that mode, and nothing kept it out of a
+  release build. The public =DaemonState::new_with_options= took =unrestricted=
+  unchecked as well.
+
+* Expected
+  The default-open switches exist only in a daemon built with the
+  =dev-test-daemon= cargo feature, which the two test-daemon scripts enable. A
+  production build refuses to start with =--unrestricted=, reads =AH_DEV_MODE= as
+  unset for the validators, drops an =unrestricted= given to
+  =DaemonState::new_with_options=, and logs its build once at startup. A
+  release-channel build (~AH_BUILD_CHANNEL=release~) that enables the feature
+  does not compile.
+
+* Fix
+  On the branch named in =:status:=. The specs state the split as current
+  behaviour: =specs/FS-Snapshots/FS-Snapshots-Overview.md= (Development Mode),
+  =specs/Local-State-Channels.md= and =specs/Sandboxing/Privileged-Daemon.md=
+  (Unrestricted mode). The tests are =tests/dev_mode_build_gate.rs= and the
+  =daemon_build_gate_tests= module in =src/server.rs=, run with
+  =cargo test -p ah-fs-snapshots-daemon dev_mode=, with and without
+  =--features dev-test-daemon=. They fail at 6b7148259a (the constructor test
+  at 25ff04954a) and pass on the branch.
+
+* Not fixed here
+  Root-daemon findings raised against this change that belong to other work.
+  They are recorded here so that a review of this change does not raise them
+  again.
+  - Same-uid =RunElevated= and =RegisterDecisionToken=, which every build
+    serves: audit-mgr #362, owned by cloud task
+    =1-ahsec-fsdaemon-path-containment= (fsdaemon task A).
+  - =ah= starting the checkout's test-daemon script when the daemon is down:
+    owned by the dev-autostart unit (ahfix-b, brief
+    =briefs/ahsec-dev-autostart.md=). See
+    [[file:2026-11-17-ah-autostarts-the-snapshots-daemon-with-the-checkouts-test-daemon-script.org]].
+  - Open, with no owner yet, and outside this change (other files and crates):
+    - audit-mgr #328: the root test daemon runs a developer-writable build as
+      root. =scripts/start-ah-fs-snapshots-daemon.sh= starts the
+      =$TARGET_ROOT/$BUILD_MODE/= binaries through =sudo=.
+    - The agent-iteration sudoers drop-in
+      (=scripts/manage-agent-iteration-sudoers.sh=) grants passwordless root to
+      the worktree's own scripts. The fix for #328 narrows it to a fixed,
+      root-owned path.
+    - =ah-sudo-broker= runs a =-u= user it cannot resolve as uid 0
+      (=target_identity= in =crates/ah-sudo-broker/src/pty_exec.rs=).
+  - Spec text that still differs from the code and is left to its owner:
+    BP-6 in =specs/Privileged-Session-Prerequisites.md= (the daemon's public
+    protocol must not expose =RunElevated=), and that spec's rule that no
+    developer-writable artifact runs as host root.
+
+* Related
+  [[file:2026-11-17-ah-autostarts-the-snapshots-daemon-with-the-checkouts-test-daemon-script.org]]
