@@ -117,12 +117,13 @@
 
 * Confirmation
 
-  Red at the base: scratch commit b7185ec42b, which is =agents= 1fc91cf349
-  plus only the new test file (not pushed). The command was
+  Every run below used the same command:
   =cargo test -p ah-agents --lib --test agent_config_delivery_teardown delivery=.
-  It exited 101.
 
-  - The 11 existing =delivery= unit tests passed.
+  Red at the base: scratch commit 0e1a7b496a, which is =agents= 1fc91cf349
+  plus only the new test file (not pushed). It exited 101.
+
+  - The 11 library tests whose names match =delivery= passed.
   - The control test passed:
     =delivery_teardown_without_planted_links_removes_everything_it_delivered=.
   - Five tests failed. Three canaries were deleted, each with the message
@@ -136,5 +137,17 @@
     - =…_removes_links_in_the_session_directory_without_following_them=
     - =…_unlinks_a_link_planted_at_a_delivered_file=
 
-  The green run and the falsifying mutation are recorded by the commit after
-  the fix.
+  Green at the fix, 1e7f147cba: exit 0. The 11 library tests and all 6 tests
+  of the new file passed.
+
+  The falsifying mutation was run once, on 1e7f147cba. Teardown's three
+  removals were put back to =std::fs::remove_file=, =std::fs::remove_dir=
+  and =std::fs::remove_dir_all= on the joined path. The run exited 101 with
+  the same five failures as at the base, and the control still passed. The
+  change was then reverted.
+
+  These runs used a local tree that cannot be committed: the =llm-api-proxy=
+  dev-dependency of =ah-agents= was dropped from =Cargo.toml= and
+  =Cargo.lock=. It pulls in =ah-server= and =ah-rest-server=, which that
+  session was not allowed to build. Of the =ah-agents= tests, only
+  =extensions_translation.rs= uses it.
