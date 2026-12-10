@@ -14,9 +14,11 @@
 //!   were measured end to end from inside the sandbox
 //!   (`crates/ah-sandbox/tests/spec_admission_linux.rs`; the path classes by
 //!   `crates/ah-cli/tests/sandbox_path_classes.rs`, `mode` by
-//!   `crates/ah-cli/tests/sandbox_isolation_linux.rs`); admission returns
+//!   `crates/ah-cli/tests/sandbox_isolation_linux.rs`, `tmpfs_size` on each
+//!   launch path by `crates/ah-cli/tests/sandbox_unenforced_refusals_linux.rs`);
+//!   admission returns
 //!   its lowering ([`LinuxLocalLowering`]), which every Linux `local` launch
-//!   path consumes. Its `tmpfs_size`, nesting and `process` cells are
+//!   path consumes. Its nesting and `process` cells are
 //!   [`Cell::UntilEnforced`]: a value other than the field's default is
 //!   admitted only where its launch path ([`LinuxLocalLaunchPath`]) was
 //!   measured to enforce it, and refused otherwise. Its `escape` cell is
@@ -111,8 +113,8 @@ pub enum Cell {
     /// (`specs/REST-Service/Direct-Sandbox-Launch.md`) has every job pass it;
     /// see SBP-M4 in `milestones/2026-09-29-Sandbox-Profiles.milestones.org`.
     AdmittedUnmeasured,
-    /// Linux `local`'s `tmpfs_size`, nesting and `process`: the field's
-    /// default is admitted, and so is each other value the launch path was
+    /// Linux `local`'s nesting and `process`: the field's default is
+    /// admitted, and so is each other value the launch path was
     /// measured to enforce; any other value is refused, naming the field and
     /// the value (`sandbox_field_not_enforced`), never ignored. What each
     /// launch path enforces is [`linux_local_unenforced`]'s table.
@@ -174,7 +176,12 @@ pub enum LinuxLocalLaunchPath {
 /// the enforcement. Linux `local`'s `mode` cell is observed by
 /// `static_mode_filesystem_default_deny`
 /// (`crates/ah-cli/tests/sandbox_isolation_linux.rs`: writes outside the
-/// workspace denied under `static`, reaching the host under `dynamic`).
+/// workspace denied under `static`, reaching the host under `dynamic`), its
+/// `tmpfs_size` cell by `ah_sandbox_enforces_tmpfs_size` and
+/// `ah_agent_start_enforces_tmpfs_size`
+/// (`crates/ah-cli/tests/sandbox_unenforced_refusals_linux.rs`: a write
+/// beyond the size fails in the private `/tmp` of either launch path, and
+/// succeeds at the default and on the host).
 pub const fn linux_host_cell(backend: LinuxHostBackend, row: MatrixRow) -> Cell {
     match (backend, row) {
         (
@@ -182,6 +189,7 @@ pub const fn linux_host_cell(backend: LinuxHostBackend, row: MatrixRow) -> Cell 
             MatrixRow::PathClasses
             | MatrixRow::HostView
             | MatrixRow::Mode
+            | MatrixRow::TmpfsSize
             | MatrixRow::NetworkAllowlist
             | MatrixRow::NetworkBrokered
             | MatrixRow::Limits,
@@ -189,10 +197,7 @@ pub const fn linux_host_cell(backend: LinuxHostBackend, row: MatrixRow) -> Cell 
         (LinuxHostBackend::Local, MatrixRow::Confinement) => Cell::Gated,
         // The values each launch path does not enforce are refused; see
         // [`linux_local_unenforced`].
-        (
-            LinuxHostBackend::Local,
-            MatrixRow::TmpfsSize | MatrixRow::Nesting | MatrixRow::Process,
-        ) => Cell::UntilEnforced,
+        (LinuxHostBackend::Local, MatrixRow::Nesting | MatrixRow::Process) => Cell::UntilEnforced,
         (LinuxHostBackend::Local, MatrixRow::Escape) => Cell::AdmittedUnmeasured,
         // io.max needs the `io` controller in the delegated cgroup and a
         // device to throttle; no Linux launch path enforces it.
@@ -414,7 +419,6 @@ impl Unenforced {
 ///
 /// | Field                  | Not enforced by `ah sandbox` | Not enforced by `ah agent start` |
 /// | ---------------------- | ---------------------------- | -------------------------------- |
-/// | `filesystem.tmpfs_size`| (enforced)                   | every value                      |
 /// | `nesting.containers`   | `false`                      | every value                      |
 /// | `nesting.vms`          | every value                  | every value                      |
 /// | `nesting.kvm`          | `false`                      | `false`                          |
@@ -422,9 +426,8 @@ impl Unenforced {
 /// | `process.mmap_exec`    | a policy other than `allow`, any allowlist | the same           |
 ///
 /// A default that is itself in the table (`kvm = false`, `vms = true`,
-/// `containers = true` under `ah agent start`, `ah agent start`'s default
-/// `tmpfs_size`) cannot be refused: it is what a spec that sets nothing
-/// holds.
+/// `containers = true` under `ah agent start`) cannot be refused: it is what
+/// a spec that sets nothing holds.
 fn linux_local_unenforced(
     spec: &SandboxSpec,
     row: MatrixRow,
@@ -433,17 +436,6 @@ fn linux_local_unenforced(
 ) -> Option<Unenforced> {
     let agent_start = path != Some(LinuxLocalLaunchPath::Sandbox);
     match row {
-        MatrixRow::TmpfsSize => {
-            let (size, default) = (spec.filesystem.tmpfs_size, defaults.filesystem.tmpfs_size);
-            (size != default && agent_start).then(|| {
-                Unenforced::new(
-                    "filesystem.tmpfs_size",
-                    size.bytes().to_string(),
-                    default.bytes().to_string(),
-                    "ah agent start mounts its private /tmp at a fixed size",
-                )
-            })
-        }
         MatrixRow::Nesting => {
             let (nesting, default) = (&spec.nesting, &defaults.nesting);
             if nesting.containers != default.containers && (!nesting.containers || agent_start) {
@@ -517,9 +509,9 @@ fn linux_local_unenforced(
 /// the backend's default (`defaults`). Linux `local`'s defaults have
 /// `host_view = full`, no allowlist, no broker, no io.max and no
 /// confinement, so those rows name their field only when the spec restricts
-/// it; its path classes, `mode` and limits are admitted whatever their value,
-/// and its [`Cell::UntilEnforced`] rows are decided by
-/// [`linux_local_unenforced`] instead.
+/// it; its path classes, `mode`, `tmpfs_size` and limits are admitted
+/// whatever their value, and its [`Cell::UntilEnforced`] rows are decided
+/// by [`linux_local_unenforced`] instead.
 fn non_default_field(
     spec: &SandboxSpec,
     row: MatrixRow,

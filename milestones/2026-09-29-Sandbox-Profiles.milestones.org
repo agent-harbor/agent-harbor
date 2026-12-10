@@ -665,9 +665,7 @@
       configuration key or a profile: =--allow-containers no= /
       =containers = false=, =--allow-vms no= / =vm = false=, =--debug no= /
       =debug = false= (=AH_SANDBOX_DEBUG=no=), =--mmap-exec-policy deny= or
-      =deny-with-allowlist= and =--mmap-exec-allow=, and on =ah agent start=
-      (and the direct launchers, =ah task create=) a =--tmpfs-size= /
-      =tmpfs-size= other than the default. Among them: the TUI's launch
+      =deny-with-allowlist= and =--mmap-exec-allow=. Among them: the TUI's launch
       options, whose =Allow Containers= and =Allow VMs= default to =no=
       (=specs/TUI-PRD.md=) and are passed to every launch, so a TUI launch
       under a sandbox profile is refused until the user sets both to =yes=;
@@ -678,13 +676,13 @@
     - Linux =local='s unenforced values are refused (2026-12-09). The one
       check is =linux_local_unenforced= in
       =crates/ah-sandbox/src/spec_admission.rs=, reached from
-      =admit_on_linux_host= for the cells =Cell::UntilEnforced= (=tmpfs_size=,
-      nesting, =process=); it refuses a value other than the default that the
+      =admit_on_linux_host= for the cells =Cell::UntilEnforced= (nesting,
+      =process=); it refuses a value other than the default that the
       launch path (=LinuxLocalLaunchPath=, =Sandbox= or =AgentStart=; unnamed:
       refuse what either leaves unenforced) does not enforce:
       | Field                  | =ah sandbox=              | =ah agent start=      |
       |------------------------+---------------------------+-----------------------|
-      | =tmpfs_size=           | ✓                         | refused: any non-default |
+      | =tmpfs_size=           | ✓                         | ✓                     |
       | =nesting.containers=   | refused: =false=          | refused: =false=      |
       | =nesting.vms=          | refused: =false=          | refused: =false=      |
       | =nesting.kvm=          | =true= admitted           | =true= admitted       |
@@ -704,6 +702,18 @@
       =AgentStart=; the direct launchers and =ah task create= run it). Flags,
       =AH_SANDBOX_*= variables, configuration keys and profiles all reduce to
       the spec first, so each is refused the same way.
+    - =tmpfs_size= is ✓ on both Linux =local= launch paths
+      (=Cell::Admitted=, 2026-12-10). =ah agent start= builds its agent's
+      =ProcessConfig= in =AgentStartArgs::sandbox_process_config=
+      (=start_sandbox.rs=, from the lowered =[sandbox]= settings), whose
+      =tmpfs_size= is =sandbox::resolved_tmpfs_size= of them, as =ah sandbox=
+      passes it: sandbox-core sizes the private =/tmp= (and the static
+      posture's =/dev/shm= and overlay scratch) from =ProcessConfig::tmpfs_size=
+      alone. =SandboxArgs::tmpfs_size=, which =create_sandbox= never read, is
+      removed, and =launch_resources= returns only the cgroup. With nothing
+      set, the agent's =/tmp= is half the resolved =memory-max= (52638824 KiB
+      on the measuring host), as =specs/Configuration.md= § Host-relative
+      resource defaults says, where it was sandbox-core's 256 MiB fallback.
     - In-tree callers that passed a refused value themselves, no-ops before:
       =tests/cgroup-enforcement/src/test_orchestrator_unix.rs=
       (=common_ah_arguments=: =--allow-containers no --allow-vms no= on every
@@ -738,8 +748,7 @@
         ignores it: its =/tmp= is sandbox-core's 256 MiB fallback whatever
         =tmpfs-size= says (=SandboxArgs::tmpfs_size= is never read by
         =create_sandbox=, and =ah agent start='s =ProcessConfig= passes
-        =tmpfs_size: None=). Still open in
-        =issues/2026-10-13-configured-sandbox-limits-never-reach-an-agent-start-sandbox.org=.
+        =tmpfs_size: None=). Fixed 2026-12-10 (the slice below).
       - nesting: =containers = false= hides =/dev/fuse= under =ah sandbox=
         but a nested user namespace (=unshare -U=) is still created; under
         =ah agent start= =/dev/fuse= is hidden whatever =containers= says
@@ -772,15 +781,19 @@
         (=issues/2026-12-09-ah-agent-start-ignores-containers-true-and-always-hides-dev-fuse.org=).
       - [ ] The Linux =local= launchers read =vms=, =mmap_exec= and =escape=
         (=issues/2026-12-09-no-linux-local-launcher-reads-vms-mmap-exec-or-escape.org=).
-      - [ ] =ah agent start= applies =tmpfs_size=
-        (=issues/2026-10-13-configured-sandbox-limits-never-reach-an-agent-start-sandbox.org=).
+      - [x] =ah agent start= applies =tmpfs_size=
+        (=issues/2026-10-13-configured-sandbox-limits-never-reach-an-agent-start-sandbox.org=,
+        which stays open for its REST half). Done 2026-12-10:
+        =ah_agent_start_enforces_tmpfs_size= and the admitted =--tmpfs-size=
+        cases of =ah_agent_start_refuses_each_unenforced_value_before_launching=
+        (=crates/ah-cli/tests/sandbox_unenforced_refusals_linux.rs=); see
+        Implementation Details.
       - [ ] =kvm = false= hides the host's =/dev/kvm=
         (=issues/2026-12-01-ah-sandbox-keeps-the-hosts-dev-so-kvm-tun-vsock-gpu-and-the-callers-terminals-are-reachable.org=).
       Defaults that are not enforced, which admission cannot refuse (a spec
       that sets nothing holds them): =kvm = false= (=/dev/kvm= opens on both
       paths), =vms = true= (read by no launcher), =containers = true= under =ah
-      agent start=, =escape = allowed= (no escape hatch exists), and =ah agent
-      start='s default =tmpfs_size= (its =/tmp= is a fixed 256 MiB). The slices
+      agent start= and =escape = allowed= (no escape hatch exists). The slices
       above close them.
     - Blocked (needs an operator decision): refusing =escape = denied=
       (=--no-escape=). The REST =local-sandbox= substrate passes =--no-escape=
@@ -827,7 +840,7 @@
       file: crates/ah-sandbox/src/spec_admission_tests.rs
       status: passed 2026-12-09
     - test_name: linux_local_refuses_each_value_its_launch_path_does_not_enforce
-      description: Each value of Linux local's until-enforced fields on ah sandbox, ah agent start and an unnamed path: tmpfs_size admitted only on ah sandbox; containers = false, vms = false, debug = false, a mmap_exec policy other than allow and an allowlist refused on both, naming the field and the value and saying it is not enforced on this backend yet; kvm = true and both escape values admitted; the defaults admitted.
+      description: Each value of Linux local's until-enforced fields on ah sandbox, ah agent start and an unnamed path: tmpfs_size (0 and 1 GiB) admitted on every path and lowered; containers = false, vms = false, debug = false, a mmap_exec policy other than allow and an allowlist refused on both, naming the field and the value and saying it is not enforced on this backend yet; kvm = true and both escape values admitted; the defaults admitted.
       file: crates/ah-sandbox/src/spec_admission_tests.rs
       status: passed 2026-12-09
       falsifying_mutation: linux_local_unenforced returning no refusal turns this test, linux_local_compares_with_the_defaults_it_is_given and every_linux_host_cell_admits_or_refuses_its_field red (demonstrated 2026-12-09; reverted).
@@ -842,10 +855,10 @@
       vacuity_guard: The launched command creates a marker file; it is absent after every refusal, and present after the control with no setting and after --tmpfs-size 8M, --allow-kvm yes and --no-escape.
       falsifying_mutation: linux_local_unenforced returning no refusal: the first refused case runs its command (demonstrated 2026-12-09; reverted).
     - test_name: ah_agent_start_refuses_each_unenforced_value_before_launching
-      description: Through the real ah binary, ah agent start (a stand-in claude) with --allow-containers no, --allow-vms no, --debug no, --mmap-exec-policy deny or deny-with-allowlist, --mmap-exec-allow, --tmpfs-size, a configured tmpfs-size or AH_SANDBOX_DEBUG=no exits 2 with sandbox_field_not_enforced, the field and "not enforced on this backend yet".
+      description: Through the real ah binary, ah agent start (a stand-in claude) with --allow-containers no, --allow-vms no, --debug no, --mmap-exec-policy deny or deny-with-allowlist, --mmap-exec-allow or AH_SANDBOX_DEBUG=no exits 2 with sandbox_field_not_enforced, the field and "not enforced on this backend yet"; --tmpfs-size 8M and a configured tmpfs-size are admitted and run.
       file: crates/ah-cli/tests/sandbox_unenforced_refusals_linux.rs
-      status: passed 2026-12-09
-      vacuity_guard: The stand-in agent creates a marker file; it is absent after every refusal, and present after the control with no setting and after --memory-max 2G.
+      status: passed 2026-12-10
+      vacuity_guard: The stand-in agent creates a marker file; it is absent after every refusal, and present after the control with no setting, after --tmpfs-size 8M, a configured tmpfs-size and --memory-max 2G.
       falsifying_mutation: linux_local_unenforced returning no refusal: the first refused case runs its agent (demonstrated 2026-12-09; reverted).
     - test_name: t_ah_rest_job_with_an_unenforced_setting_is_refused
       description: The REST local-sandbox substrate: a job with sandbox.allowContainers false ends with its launcher's exit code 2, sandbox_field_not_enforced naming nesting.containers in its stderr, and no command status; its command printed nothing.
@@ -853,15 +866,21 @@
       status: passed 2026-12-09
       negative_control: The same job without allowContainers prints the command's output and exits 0.
       falsifying_mutation: linux_local_unenforced returning no refusal: the refused job runs its command and exits 0 (demonstrated 2026-12-09; reverted).
-    - test_name: tmpfs_size_is_refused_only_where_unenforced_and_only_when_set
-      description: Admission through ah-cli's admit_sandbox: --memory-max alone is admitted on ah agent start (tmpfs-size's default follows memory-max), --tmpfs-size is refused there naming filesystem.tmpfs_size and admitted on ah sandbox.
+    - test_name: tmpfs_size_is_admitted_on_both_launch_paths_and_lowered
+      description: Admission through ah-cli's admit_sandbox, on ah agent start and ah sandbox: --memory-max 1G alone lowers tmpfs-size to its default, half that limit; --tmpfs-size 64m is admitted and lowered as given.
       file: crates/ah-cli/src/sandbox_selection_tests.rs
-      status: passed 2026-12-09
+      status: passed 2026-12-10
     - test_name: ah_sandbox_enforces_tmpfs_size
       description: ah sandbox's tmpfs_size cell: under --tmpfs-size 8M a 16 MiB write into /tmp fails.
       file: crates/ah-cli/tests/sandbox_unenforced_refusals_linux.rs
       status: passed 2026-12-09
       negative_control: The same write succeeds in a sandbox at the default size and on the host.
+    - test_name: ah_agent_start_enforces_tmpfs_size
+      description: ah agent start's tmpfs_size cell, through the real ah binary with a stand-in claude that probes /tmp: under --tmpfs-size 8M the agent's /tmp is 8192 KiB and a 16 MiB write into it fails; with --memory-max 2G alone it is 1048576 KiB (tmpfs-size's default, half the limit); with nothing set it is the size ah sandbox's /tmp has.
+      file: crates/ah-cli/tests/sandbox_unenforced_refusals_linux.rs
+      status: passed 2026-12-10
+      negative_control: The same write succeeds in the agent's sandbox at the default size and on the host.
+      falsifying_mutation: sandbox_process_config passing tmpfs_size None (sandbox-core's 256 MiB fallback, as before): the 8M launch's /tmp is 262144 KiB and the write succeeds, so the test fails (demonstrated 2026-12-10; reverted).
     - test_name: e2e_ah_sandbox_brokered_terminal_approval
       description: A standalone ah sandbox with a brokered spec, driven through a pseudo-terminal, runs a probe that requests two domains with ah agent request-domain; the test approves one at the terminal prompt and denies the other. Bytes reach the listener behind the approved name and none reach the one behind the denied name. (Planned location: crates/ah-cli/tests/sandbox_brokered_egress.rs.)
       status: pending
@@ -878,18 +897,18 @@
 *** Spec Changes
     - spec: specs/Sandboxing/Sandbox-Spec.md
       sections: The type (HostView none); Backend admission; Implementation; Key Integration Tests
-      summary: The matrix's devcontainer and vm columns read "refused"; rows for mode (filesystem.access), tmpfs_size, nesting, process and escape (✓ for mode on Linux local, "☐ measure" for the others on every local, "refused" on devcontainer and vm); limits.io_max is its own row, refused on Linux local (no launch path enforces io.max; the old limits row claimed it); a "refused" or "☐ measure" cell admits only the field's default, defined as what the kind's built-in profile resolves to on the launching host, except Linux local's "☐ measure" cells, which admit every value; fields outside the table are not decided by admission; disabled admits every spec; how Linux local realizes host_view, allowlist (CIDRs admitted whole; intersection with an Extension restriction), brokered (no direct egress; every brokered launch runs the egress broker, approvals go to the session's queue or the standalone ah sandbox's terminal, and a launch with neither is refused naming network) and limits; confinement admitted only with a witness for the spec's exact profile and version. host_view = none keeps the program runtime read-only (the system's binaries and shared libraries, the Nix store) besides the workspace and scratch: the old text ("the workspace and a fresh scratch area only") let no program start, and contradicted the third-party "scratch plus a read-only minimal runtime" it says it realizes. Since 2026-12-09 (operator ruling: refuse until enforced) Linux local has no "☐ measure" cells, and its only cell admitting every value is escape (the REST local-sandbox substrate runs every job with --no-escape, as Direct-Sandbox-Launch requires; its refusal is blocked on an operator decision, Outstanding Tasks): each Linux local launch path (ah sandbox with the REST local-sandbox substrate; ah agent start with the direct launchers and ah task create) refuses before launch, with sandbox_field_not_enforced naming the field and the value, each non-default value of tmpfs_size, nesting and process it does not enforce (a per-path table: containers = false, vms = false, debug = false, a mmap_exec policy other than allow or an allowlist on both, tmpfs_size on ah agent start); ah sandbox's tmpfs_size is ✓; kvm = true and both escape values are admitted; the local defaults are listed (containers, vms and debug on, kvm off, mappings allowed, the escape hatch allowed, tmpfs_size half the spec's own memory_max) and admission never refuses a default.
-      commits: the commit that settles backend admission and brokered egress for SBP-M4 (docs(specs): settle backend admission and brokered egress for SBP-M4); the commit that refuses Linux local's unenforced sandbox settings (2026-12-09)
+      summary: The matrix's devcontainer and vm columns read "refused"; rows for mode (filesystem.access), tmpfs_size, nesting, process and escape (✓ for mode on Linux local, "☐ measure" for the others on every local, "refused" on devcontainer and vm); limits.io_max is its own row, refused on Linux local (no launch path enforces io.max; the old limits row claimed it); a "refused" or "☐ measure" cell admits only the field's default, defined as what the kind's built-in profile resolves to on the launching host, except Linux local's "☐ measure" cells, which admit every value; fields outside the table are not decided by admission; disabled admits every spec; how Linux local realizes host_view, allowlist (CIDRs admitted whole; intersection with an Extension restriction), brokered (no direct egress; every brokered launch runs the egress broker, approvals go to the session's queue or the standalone ah sandbox's terminal, and a launch with neither is refused naming network) and limits; confinement admitted only with a witness for the spec's exact profile and version. host_view = none keeps the program runtime read-only (the system's binaries and shared libraries, the Nix store) besides the workspace and scratch: the old text ("the workspace and a fresh scratch area only") let no program start, and contradicted the third-party "scratch plus a read-only minimal runtime" it says it realizes. Since 2026-12-09 (operator ruling: refuse until enforced) Linux local has no "☐ measure" cells, and its only cell admitting every value is escape (the REST local-sandbox substrate runs every job with --no-escape, as Direct-Sandbox-Launch requires; its refusal is blocked on an operator decision, Outstanding Tasks): each Linux local launch path (ah sandbox with the REST local-sandbox substrate; ah agent start with the direct launchers and ah task create) refuses before launch, with sandbox_field_not_enforced naming the field and the value, each non-default value of tmpfs_size, nesting and process it does not enforce (a per-path table: containers = false, vms = false, debug = false, a mmap_exec policy other than allow or an allowlist on both, tmpfs_size on ah agent start); ah sandbox's tmpfs_size is ✓; kvm = true and both escape values are admitted; the local defaults are listed (containers, vms and debug on, kvm off, mappings allowed, the escape hatch allowed, tmpfs_size half the spec's own memory_max) and admission never refuses a default. Since 2026-12-10 tmpfs_size is ✓ on both launch paths (ah agent start sizes its private /tmp from it, its default half the resolved memory_max as on ah sandbox), and both paths' size is stated.
+      commits: the commit that settles backend admission and brokered egress for SBP-M4 (docs(specs): settle backend admission and brokered egress for SBP-M4); the commit that refuses Linux local's unenforced sandbox settings (2026-12-09); the commit that applies tmpfs-size on ah agent start (feat(sandbox): ah agent start applies tmpfs-size)
       approval: _Approved 2026-12-06 by ZK (SBP-M4 Q1, Q2, Q3)._ _Approved 2026-12-06 by ZK (SBP-M4 Q5)._ _Approved 2026-12-09 by ZK (SBP-M4 Linux local enforcement and refusals)._
     - spec: specs/Sandboxing/Local-Sandboxing-on-Linux.md
       sections: 5.1 Baseline (Host view); 7 Networking requirements (The spec's network); 6 Process & debugging requirements; 9 Nested virtualization; 13 CLI & configuration defaults
-      summary: States how the spec's host_view and network lower onto the Linux sandbox, as in Sandbox-Spec (brokered: the launch runs the egress broker; approvals go to the session's queue or the standalone ah sandbox's terminal; a launch with neither is refused). Since 2026-12-09: debug = false, a mmap-exec policy other than allow or an allowlist, containers = false and vms = false are refused before launch with sandbox_field_not_enforced on every Linux launch path, and tmpfs-size other than its default on ah agent start, as Sandbox-Spec's per-path table states; --allow-kvm yes is admitted and ah sandbox applies --tmpfs-size.
-      commits: the commit that settles backend admission and brokered egress for SBP-M4 (docs(specs): settle backend admission and brokered egress for SBP-M4); the commit that refuses Linux local's unenforced sandbox settings (2026-12-09)
+      summary: States how the spec's host_view and network lower onto the Linux sandbox, as in Sandbox-Spec (brokered: the launch runs the egress broker; approvals go to the session's queue or the standalone ah sandbox's terminal; a launch with neither is refused). Since 2026-12-09: debug = false, a mmap-exec policy other than allow or an allowlist, containers = false and vms = false are refused before launch with sandbox_field_not_enforced on every Linux launch path, and tmpfs-size other than its default on ah agent start, as Sandbox-Spec's per-path table states; --allow-kvm yes is admitted and ah sandbox applies --tmpfs-size. Since 2026-12-10 ah agent start applies --tmpfs-size too, and is no longer listed as refusing it.
+      commits: the commit that settles backend admission and brokered egress for SBP-M4 (docs(specs): settle backend admission and brokered egress for SBP-M4); the commit that refuses Linux local's unenforced sandbox settings (2026-12-09); the commit that applies tmpfs-size on ah agent start (feat(sandbox): ah agent start applies tmpfs-size)
       approval: _Approved 2026-12-06 by ZK (SBP-M4 Q6)._ _Approved 2026-12-06 by ZK (SBP-M4 Q5)._ _Approved 2026-12-09 by ZK (SBP-M4 Linux local enforcement and refusals)._
     - spec: specs/CLI/sandbox.md
       sections: Sandbox Profile Selection and Shared Flags (refusals); Execution Mode & Security; Memory & Executable Protection; Filesystem Isolation & Snapshots
-      summary: On a Linux host local enforces the path classes, host-view, mode, allowlist, brokered egress and the pids/memory/cpu limits, admits every value of its unmeasured fields (tmpfs-size, nesting, debug, mmap-exec, allow-escape) and refuses io-max and a confinement; devcontainer and vm admit only their kind's defaults (mode, tmpfs-size, nesting, debug, the mmap-exec policy and allow-escape among them); macOS and Windows refuse what their launch paths do not enforce; a brokered spec always runs the egress broker (under a session its requests go to the session's queue without --allow-dynamic-domains, a standalone ah sandbox asks in its terminal), and a launch with neither a session nor a terminal is refused naming network. Since 2026-12-09: on Linux local, allow-containers no, allow-vms no, debug no, a mmap-exec policy other than allow and a mmap-exec allowlist are refused with sandbox_field_not_enforced on ah sandbox and ah agent start, and a tmpfs-size other than the default on ah agent start, from a flag, an AH_SANDBOX_* variable, a configuration key or a profile; ah sandbox applies tmpfs-size; allow-kvm yes and both allow-escape values are admitted; the --allow-containers, --allow-vms, --debug, --no-escape, --mmap-exec-* and --tmpfs-size entries say so.
-      commits: the commit that settles backend admission and brokered egress for SBP-M4 (docs(specs): settle backend admission and brokered egress for SBP-M4); the commit that refuses Linux local's unenforced sandbox settings (2026-12-09)
+      summary: On a Linux host local enforces the path classes, host-view, mode, allowlist, brokered egress and the pids/memory/cpu limits, admits every value of its unmeasured fields (tmpfs-size, nesting, debug, mmap-exec, allow-escape) and refuses io-max and a confinement; devcontainer and vm admit only their kind's defaults (mode, tmpfs-size, nesting, debug, the mmap-exec policy and allow-escape among them); macOS and Windows refuse what their launch paths do not enforce; a brokered spec always runs the egress broker (under a session its requests go to the session's queue without --allow-dynamic-domains, a standalone ah sandbox asks in its terminal), and a launch with neither a session nor a terminal is refused naming network. Since 2026-12-09: on Linux local, allow-containers no, allow-vms no, debug no, a mmap-exec policy other than allow and a mmap-exec allowlist are refused with sandbox_field_not_enforced on ah sandbox and ah agent start, and a tmpfs-size other than the default on ah agent start, from a flag, an AH_SANDBOX_* variable, a configuration key or a profile; ah sandbox applies tmpfs-size; allow-kvm yes and both allow-escape values are admitted; the --allow-containers, --allow-vms, --debug, --no-escape, --mmap-exec-* and --tmpfs-size entries say so. Since 2026-12-10 ah agent start applies tmpfs-size as ah sandbox does (default half the resolved memory-max; 0 mounts no private /tmp), and is no longer listed as refusing it.
+      commits: the commit that settles backend admission and brokered egress for SBP-M4 (docs(specs): settle backend admission and brokered egress for SBP-M4); the commit that refuses Linux local's unenforced sandbox settings (2026-12-09); the commit that applies tmpfs-size on ah agent start (feat(sandbox): ah agent start applies tmpfs-size)
       approval: _Approved 2026-12-06 by ZK (SBP-M4 Q7)._ _Approved 2026-12-06 by ZK (SBP-M4 Q5)._ _Approved 2026-12-09 by ZK (SBP-M4 Linux local enforcement and refusals)._
     - spec: specs/Sandboxing/Egress-Broker.md
       sections: Implementation Status; Overview; One request socket (EG2a); The config knob (Who arms the broker); Session modification

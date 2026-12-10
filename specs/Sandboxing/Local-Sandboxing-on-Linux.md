@@ -594,9 +594,8 @@ fails with `EROFS`, and passes after.
   before launch with exit code `2` (`sandbox_field_not_enforced`), naming the
   field and the value, never ignored: `--debug no`, `--allow-containers no`,
   `--allow-vms no`, a `--mmap-exec-policy` other than `allow` and
-  `--mmap-exec-allow` on every launch path, and `--tmpfs-size` (other than
-  its default) on `ah agent start`, whose `/tmp` keeps a fixed size;
-  `ah sandbox` applies `--tmpfs-size`. The same values are refused from
+  `--mmap-exec-allow` on every launch path. Both `ah sandbox` and
+  `ah agent start` apply `--tmpfs-size`. The same values are refused from
   `AH_SANDBOX_*` variables, configuration keys and profiles
   ([CLI/sandbox.md](../CLI/sandbox.md),
   [Sandbox-Spec § Backend admission](Sandbox-Spec.md#backend-admission)).

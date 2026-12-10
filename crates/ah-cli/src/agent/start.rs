@@ -12041,7 +12041,7 @@ impl AgentStartArgs {
             #[cfg(target_os = "linux")]
             {
                 // Linux sandbox implementation for real agents
-                use sandbox_core::{ProcessConfig, ProcessEnvironmentPolicy};
+                use sandbox_core::ProcessEnvironmentPolicy;
 
                 tracing::debug!("Linux sandbox: starting sandbox setup");
 
@@ -12781,37 +12781,15 @@ impl AgentStartArgs {
                 // The spec allowlist's address ranges (the hosts are above).
                 let spec_networks = self.spec_egress_networks(&extras_sandbox_posture)?;
 
-                let process_config = ProcessConfig {
-                    command: full_cmd,
-                    working_dir: Some(config.working_dir.to_string_lossy().to_string()),
-                    env: env_vars,
-                    tmpfs_size: None,    // Use default tmpfs size for /tmp isolation
-                    net_isolation: true, // Network isolation enabled by default
-                    // Restricted sessions also use slirp, but only when an
-                    // enforceable deny-by-default LLM/broker policy is present.
-                    allow_internet: egress_plan.allow_internet || !spec_networks.is_empty(),
-                    agentharborfs_overlay: None, // AgentHarborFS bind-mount not configured for agent start
-                    agentharborfs_interpose_runtime_dir: None,
-                    allow_containers: false, // Container workloads not configured for agent start
-                    init_files: vec![],
-                    // IP-literal endpoints cannot populate the DNS-informed
-                    // dynamic sets, so the egress planner routes them through
-                    // the static launch-time allowlist.
-                    egress_allowlist_ips: egress_plan.allowlist_ips,
-                    // EX8b/EG3: deny-by-default DNS-informed dynamic per-host
-                    // egress allowlist. Assembled above from any third-party-Extension
-                    // declared MCP hosts PLUS — whenever the egress firewall is
-                    // active — the agent's own LLM endpoint host (EG3), so the
-                    // sandboxed agent can always reach its model. Empty when the
-                    // firewall is inactive. When set, the sandbox installs the
-                    // dynamic-set nftables `output` chain + an in-netns filtering
-                    // DNS resolver that admits only these hosts' resolved IPs
-                    // (tracking CDN rotation on every re-resolution).
-                    egress_allowlist_hosts: egress_plan.allowlist_hosts,
-                    dns_upstream: None,
-                    dns_min_ttl_secs: None,
-                    resolver_control_fd,
-                };
+                let process_config =
+                    self.sandbox_process_config(sandbox_spec::AgentSandboxProcess {
+                        command: full_cmd,
+                        working_dir: config.working_dir.to_string_lossy().to_string(),
+                        env: env_vars,
+                        egress: egress_plan,
+                        spec_networks: !spec_networks.is_empty(),
+                        resolver_control_fd,
+                    })?;
 
                 // M-S4 (a)+(b): measure this sandbox from inside it, with the
                 // agent's own final environment, before the agent runs in it.

@@ -1790,10 +1790,7 @@ impl SandboxRunArgs {
         let blacklist: Vec<PathBuf> =
             effective_config.blacklist_paths.iter().map(PathBuf::from).collect();
         #[allow(unused_variables)]
-        let tmpfs_size = effective_config
-            .tmpfs_size
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("sandbox tmpfs-size was not resolved for this host"))?;
+        let tmpfs_size = resolved_tmpfs_size(&effective_config)?;
         #[allow(unused_variables)]
         let mmap_exec_policy = effective_config.effective_mmap_exec_policy();
         #[allow(unused_variables)]
@@ -2443,7 +2440,6 @@ impl SandboxRunArgs {
                 mount_rw: &mount_rw,
                 overlay: &overlay,
                 working_dir: Some(sandbox_working_dir.as_path()),
-                tmpfs_size: Some(&tmpfs_size),
                 cgroup: cgroup_config,
                 static_mode: effective_config.effective_mode() == SandboxMode::Static,
                 blacklist: &blacklist,
@@ -5199,11 +5195,9 @@ pub struct SandboxArgs<'a> {
     pub mount_rw: &'a [PathBuf],
     pub overlay: &'a [PathBuf],
     /// The process cwd, bound writable; `mount_rw` also binds the workspace.
+    /// The private `/tmp`'s size is not set here: sandbox-core reads it from
+    /// the process's `ProcessConfig::tmpfs_size` ([`resolved_tmpfs_size`]).
     pub working_dir: Option<&'a Path>,
-    /// Size limit for isolated /tmp tmpfs mount (e.g., "256m", "1G").
-    /// Set to "0" to disable /tmp isolation entirely.
-    /// Default: "256m"
-    pub tmpfs_size: Option<&'a str>,
     /// Writable cgroup-v2 root delegated exclusively to this invocation and
     /// the exact effective resource limits to enforce below it.
     pub cgroup: CgroupConfig,
@@ -5713,21 +5707,32 @@ pub fn create_sandbox_from_args(
     )
 }
 
-/// The cgroup limits and `/tmp` size of an `ah agent start` sandbox, from
-/// `resources`: the `[sandbox]` settings its resolved spec lowers to
+/// The cgroup limits of an `ah agent start` sandbox, from `resources`: the
+/// `[sandbox]` settings its resolved spec lowers to
 /// (`crate::sandbox_selection::lower_to_sandbox_config`), whose resource keys
 /// are already resolved against the host.
 #[cfg(target_os = "linux")]
 fn launch_resources(
     delegated_cgroup_root: PathBuf,
     resources: &SandboxConfig,
-) -> Result<(CgroupConfig, String)> {
-    let cgroup = cgroup_config_for_limits(delegated_cgroup_root, &resources.effective_limits())?;
-    let tmpfs_size = resources
+) -> Result<CgroupConfig> {
+    cgroup_config_for_limits(delegated_cgroup_root, &resources.effective_limits())
+}
+
+/// The size of a sandbox's private `/tmp` (`tmpfs-size`, `"0"` for none),
+/// from `[sandbox]` settings whose resource keys are resolved against the
+/// host. Each Linux launch path hands it to sandbox-core as
+/// `ProcessConfig::tmpfs_size`, which sizes the mount
+/// (`specs/Configuration.md` § Host-relative resource defaults).
+///
+/// # Errors
+///
+/// The settings were not resolved for this host (no `tmpfs-size`).
+pub(crate) fn resolved_tmpfs_size(resources: &SandboxConfig) -> Result<String> {
+    resources
         .tmpfs_size
         .clone()
-        .ok_or_else(|| anyhow::anyhow!("sandbox tmpfs-size was not resolved for this host"))?;
-    Ok((cgroup, tmpfs_size))
+        .ok_or_else(|| anyhow::anyhow!("sandbox tmpfs-size was not resolved for this host"))
 }
 
 /// Build the local namespace sandbox from an already-acquired delegated cgroup.
@@ -5758,7 +5763,7 @@ pub(crate) fn create_sandbox_from_args_with_cgroup_root(
     mode: SandboxMode,
     agent_harbor_daemon_dir: Option<&Path>,
 ) -> Result<sandbox_core::Sandbox> {
-    let (cgroup, tmpfs_size) = launch_resources(delegated_cgroup_root, resources)?;
+    let cgroup = launch_resources(delegated_cgroup_root, resources)?;
     create_sandbox(SandboxArgs {
         allow_network,
         allow_containers,
@@ -5768,7 +5773,6 @@ pub(crate) fn create_sandbox_from_args_with_cgroup_root(
         mount_rw,
         overlay,
         working_dir,
-        tmpfs_size: Some(&tmpfs_size),
         cgroup,
         // The posture `ah agent start` builds. It defaults to DYNAMIC, and
         // for the reason this comment carried before it was a parameter:
@@ -10812,8 +10816,9 @@ mod tests {
     fn agent_start_sandbox_gets_host_relative_resource_defaults() {
         let args = sandbox_run_args_for_test();
         let resources = lowered_for_test(&args, &Default::default(), incident_host());
-        let (cgroup, tmpfs_size) = launch_resources(PathBuf::from("/delegated"), &resources)
+        let cgroup = launch_resources(PathBuf::from("/delegated"), &resources)
             .expect("resolve agent sandbox resources");
+        let tmpfs_size = resolved_tmpfs_size(&resources).expect("resolve agent sandbox /tmp");
         let memory_max = (128u64 << 30) * 8 / 10;
         assert_eq!(cgroup.cpu.max, None, "no cpu.max quota by default");
         assert_eq!(cgroup.memory.max, Some(memory_max));
@@ -12188,7 +12193,6 @@ exit 0"#;
             mount_rw: &[],
             overlay: &[],
             working_dir: Some(&workspace),
-            tmpfs_size: None,
             cgroup: CgroupConfig {
                 cgroup_root: cgroup_root.clone(),
                 ..CgroupConfig::default()

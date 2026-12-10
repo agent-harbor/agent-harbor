@@ -324,6 +324,77 @@ impl AgentStartArgs {
     }
 }
 
+/// What the launch itself decides about the agent's process in its Linux
+/// `local` sandbox; the rest of its `sandbox_core::ProcessConfig` comes
+/// from the lowered spec ([`AgentStartArgs::sandbox_process_config`]).
+#[cfg(target_os = "linux")]
+pub(super) struct AgentSandboxProcess {
+    /// The agent's command line.
+    pub(super) command: Vec<String>,
+    /// The agent's working directory.
+    pub(super) working_dir: String,
+    /// The agent's complete environment.
+    pub(super) env: Vec<(String, String)>,
+    /// The session's egress plan (`necessary_services::sandbox_egress_plan`).
+    pub(super) egress: crate::agent::necessary_services::SandboxEgressPlan,
+    /// Whether the spec's allowlist names address ranges, which need an
+    /// uplink as its hosts do.
+    pub(super) spec_networks: bool,
+    /// The egress broker's resolver control channel, when it is armed.
+    pub(super) resolver_control_fd: Option<std::os::unix::io::RawFd>,
+}
+
+#[cfg(target_os = "linux")]
+impl AgentStartArgs {
+    /// The agent's `sandbox_core::ProcessConfig` in its Linux `local`
+    /// sandbox: `process`, plus what the lowered spec
+    /// ([`Self::sandbox_settings`]) says of the process's own mounts. Its
+    /// private `/tmp` takes the spec's `tmpfs-size` (default: half the
+    /// resolved `memory-max`), which sandbox-core reads from here alone.
+    ///
+    /// # Errors
+    ///
+    /// The lowered settings carry no resolved `tmpfs-size`.
+    pub(super) fn sandbox_process_config(
+        &self,
+        process: AgentSandboxProcess,
+    ) -> anyhow::Result<sandbox_core::ProcessConfig> {
+        Ok(sandbox_core::ProcessConfig {
+            command: process.command,
+            working_dir: Some(process.working_dir),
+            env: process.env,
+            tmpfs_size: Some(crate::sandbox::resolved_tmpfs_size(&self.sandbox_settings)?),
+            // The agent always gets its own network namespace.
+            net_isolation: true,
+            // Restricted sessions also use slirp, but only when an
+            // enforceable deny-by-default LLM/broker policy is present.
+            allow_internet: process.egress.allow_internet || process.spec_networks,
+            // No AgentHarborFS bind-mount for agent start.
+            agentharborfs_overlay: None,
+            agentharborfs_interpose_runtime_dir: None,
+            allow_containers: false, // Container workloads not configured for agent start
+            init_files: vec![],
+            // IP-literal endpoints cannot populate the DNS-informed dynamic
+            // sets, so the egress planner routes them through the static
+            // launch-time allowlist.
+            egress_allowlist_ips: process.egress.allowlist_ips,
+            // EX8b/EG3: the deny-by-default, DNS-informed per-host egress
+            // allowlist: a third-party Extension's declared MCP hosts plus,
+            // whenever the egress firewall is active, the agent's own LLM
+            // endpoint host (EG3), so the agent can always reach its model.
+            // Empty when the firewall is inactive. When set, the sandbox
+            // installs the dynamic-set nftables `output` chain and an
+            // in-netns filtering DNS resolver that admits only these hosts'
+            // resolved addresses (tracking CDN rotation on every
+            // re-resolution).
+            egress_allowlist_hosts: process.egress.allowlist_hosts,
+            dns_upstream: None,
+            dns_min_ttl_secs: None,
+            resolver_control_fd: process.resolver_control_fd,
+        })
+    }
+}
+
 /// Whether the allowlist pattern `pattern` (an exact host or `*.suffix`)
 /// admits every name `host` (an exact host or `*.suffix`) admits, matching as
 /// the filtering resolver does: case-insensitively, a wildcard covering the

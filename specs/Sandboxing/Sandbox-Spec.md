@@ -193,7 +193,7 @@ capability.
 | `filesystem` path classes                    | ✓                                                   | ✓             | ✓               | refused        | refused |
 | `filesystem.host_view`                       | ✓                                                   | ☐ measure     | ☐ measure       | refused        | refused |
 | `filesystem.access` (`mode`)                 | ✓                                                   | ☐ measure     | ☐ measure       | refused        | refused |
-| `filesystem.tmpfs_size`                      | ✓ `ah sandbox`; refused on `ah agent start` ¹       | ☐ measure     | ☐ measure       | refused        | refused |
+| `filesystem.tmpfs_size`                      | ✓                                                   | ☐ measure     | ☐ measure       | refused        | refused |
 | `network: Allowlist`                         | ✓ dns+nft                                           | ☐ measure     | ☐ measure       | refused        | refused |
 | `network: Brokered`                          | ✓ egress broker                                     | ☐ measure     | ☐ measure       | refused        | refused |
 | `nesting` (`containers`, `vms`, `kvm`)       | refused: `containers` or `vms` off ¹                | ☐ measure     | ☐ measure       | refused        | refused |
@@ -233,18 +233,19 @@ says that the value is not enforced on this backend yet, and names the
 default it would admit. It never ignores the value. A value a path enforces
 is admitted on that path.
 
-| Field                   | `ah sandbox`                                       | `ah agent start`                   |
-| ----------------------- | -------------------------------------------------- | ---------------------------------- |
-| `filesystem.tmpfs_size` | ✓ every value                                      | refused: any value but the default |
-| `nesting.containers`    | refused: `false`                                   | refused: `false`                   |
-| `nesting.vms`           | refused: `false`                                   | refused: `false`                   |
-| `nesting.kvm`           | `true` admitted                                    | `true` admitted                    |
-| `process.debug`         | refused: `false`                                   | refused: `false`                   |
-| `process.mmap_exec`     | refused: a policy other than `allow`, an allowlist | the same                           |
-| `escape`                | both values admitted; no launcher reads it         | the same                           |
+| Field                   | `ah sandbox`                                       | `ah agent start` |
+| ----------------------- | -------------------------------------------------- | ---------------- |
+| `filesystem.tmpfs_size` | ✓ every value                                      | ✓ every value    |
+| `nesting.containers`    | refused: `false`                                   | refused: `false` |
+| `nesting.vms`           | refused: `false`                                   | refused: `false` |
+| `nesting.kvm`           | `true` admitted                                    | `true` admitted  |
+| `process.debug`         | refused: `false`                                   | refused: `false` |
+| `process.mmap_exec`     | refused: a policy other than `allow`, an allowlist | the same         |
+| `escape`                | both values admitted; no launcher reads it         | the same         |
 
-`ah sandbox`'s `tmpfs_size` is the size of its private `/tmp`: a write
-beyond it fails, and the same write succeeds at the default.
+On both paths `tmpfs_size` is the size of the private `/tmp`: a write
+beyond it fails, and the same write succeeds at the default, which is half
+the resolved `memory_max` on both.
 
 `escape` is the one field Linux `local` admits whatever its value, although
 no launcher reads it. Neither launch path has an escape hatch, so `allowed`
@@ -403,7 +404,8 @@ Windows admission is SBP-M5 and SBP-M6.
 - `ah sandbox` (`crates/ah-cli/src/sandbox.rs`) and `ah agent start`
   (`crates/ah-cli/src/agent/start_sandbox.rs`) apply the Linux lowering's
   host view and egress settings; `ah sandbox` takes its cgroup limits from
-  it.
+  it. Both size the private `/tmp` from the lowered `tmpfs-size`, which
+  sandbox-core reads from the process's `ProcessConfig::tmpfs_size`.
 - [`crates/ah-core/src/agent_executor.rs`](../../crates/ah-core/src/agent_executor.rs):
   `TaskLaunchParams::sandbox_spec` is written to the session directory and
   handed to the agent process with `--resolved-sandbox-spec`.
@@ -449,15 +451,17 @@ Windows admission is SBP-M5 and SBP-M6.
   every cell of the three Linux-host backends, and each value of a Linux
   `local` launch path's table.
 - `ah_sandbox_refuses_each_unenforced_value_before_launching`,
-  `ah_agent_start_refuses_each_unenforced_value_before_launching` and
-  `ah_sandbox_enforces_tmpfs_size`
+  `ah_agent_start_refuses_each_unenforced_value_before_launching`,
+  `ah_sandbox_enforces_tmpfs_size` and `ah_agent_start_enforces_tmpfs_size`
   ([`sandbox_unenforced_refusals_linux.rs`](../../crates/ah-cli/tests/sandbox_unenforced_refusals_linux.rs)):
   through the real `ah` binary, each refused value, from a flag, an
   `AH_SANDBOX_*` variable or the configuration, exits `2` with
   `sandbox_field_not_enforced` and the field, and the command it was given
-  never runs, while the same launch without it does; `ah sandbox`'s private
-  `/tmp` refuses a write beyond `--tmpfs-size` that it takes at the
-  default.
+  never runs, while the same launch without it does; the private `/tmp` of
+  `ah sandbox` and of `ah agent start` refuses a write beyond
+  `--tmpfs-size` that it takes at the default, and `ah agent start`'s
+  default is half its `--memory-max` and, with nothing set, the same as
+  `ah sandbox`'s.
 
 ## Workspace write boundary
 

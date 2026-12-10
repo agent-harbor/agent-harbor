@@ -369,30 +369,31 @@ fn linux_local_admits_its_measured_fields_and_refuses_io_max() {
 }
 
 /// `tmpfs-size` defaults relative to the spec's own `memory-max`, so a
-/// launch that sets only `--memory-max` has not set it and `ah agent start`
-/// admits it; an explicit `--tmpfs-size`, which `ah agent start` does not
-/// apply, is refused there naming the field, and `ah sandbox`, which applies
-/// it, admits it (SBP-M4).
+/// launch that sets only `--memory-max` has not set it and its default is
+/// half that limit; an explicit `--tmpfs-size` is admitted on both launch
+/// paths, which both size their private `/tmp` from it (SBP-M4), and lowered
+/// as given.
 #[cfg(target_os = "linux")]
 #[test]
-fn tmpfs_size_is_refused_only_where_unenforced_and_only_when_set() {
-    let memory_only = resolve(&["--memory-max", "1G"]).expect("resolves");
-    admit_sandbox(&memory_only.spec, &sensitive_data_paths(), AGENT_START)
-        .expect("an unset tmpfs-size is its default");
-    let sized = resolve(&["--tmpfs-size", "64m"]).expect("resolves");
-    let refused = admit_sandbox(&sized.spec, &sensitive_data_paths(), AGENT_START)
-        .expect_err("ah agent start does not apply it");
-    assert_eq!(refused.ids(), vec![NOT_ENFORCED_ID]);
-    assert!(
-        refused.to_string().contains("`filesystem.tmpfs_size`"),
-        "{refused}"
-    );
-    admit_sandbox(
-        &sized.spec,
-        &sensitive_data_paths(),
-        LinuxLocalLaunchPath::Sandbox,
-    )
-    .expect("ah sandbox applies it");
+fn tmpfs_size_is_admitted_on_both_launch_paths_and_lowered() {
+    for path in [AGENT_START, LinuxLocalLaunchPath::Sandbox] {
+        let memory_only = resolve(&["--memory-max", "1G"]).expect("resolves");
+        let admitted = admit_sandbox(&memory_only.spec, &sensitive_data_paths(), path)
+            .expect("an unset tmpfs-size is its default");
+        assert_eq!(
+            admitted.settings.tmpfs_size.as_deref(),
+            Some("536870912"),
+            "{path:?}: half of --memory-max 1G"
+        );
+        let sized = resolve(&["--tmpfs-size", "64m"]).expect("resolves");
+        let admitted = admit_sandbox(&sized.spec, &sensitive_data_paths(), path)
+            .unwrap_or_else(|refused| panic!("{path:?} applies --tmpfs-size: {refused}"));
+        assert_eq!(
+            admitted.settings.tmpfs_size.as_deref(),
+            Some("67108864"),
+            "{path:?}: --tmpfs-size 64m"
+        );
+    }
 }
 
 /// A devcontainer spec with an egress allowlist is refused naming `network`

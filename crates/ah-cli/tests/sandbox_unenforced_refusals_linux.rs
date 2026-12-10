@@ -13,8 +13,7 @@
 //! false` (nested user namespaces are still created), `vms = false` (no
 //! launcher reads it), `debug = false` (ptrace is not denied), a
 //! `mmap-exec` policy other than `allow` or an allowlist (no launcher reads
-//! them) and, under `ah agent start`, `tmpfs-size` (its `/tmp` keeps a fixed
-//! size). The setting comes from a flag, from an `AH_SANDBOX_*` variable or
+//! them). The setting comes from a flag, from an `AH_SANDBOX_*` variable or
 //! from the user configuration. Each must exit `2` with
 //! `sandbox_field_not_enforced`, the field's name and "not enforced on this
 //! backend yet", and the command it was given must not have run: it would
@@ -23,16 +22,18 @@
 //! Controls: the same launch with no setting runs the command (the marker
 //! appears), so an absent marker is the refusal, not a command that could
 //! never run; and the values the path enforces are admitted and run:
-//! `ah sandbox --tmpfs-size`, `--allow-kvm yes`, and `--no-escape`, whose
+//! `--tmpfs-size` on both paths, `--allow-kvm yes`, and `--no-escape`, whose
 //! refusal waits on the REST `local-sandbox` substrate's specification.
-//! `ah_sandbox_enforces_tmpfs_size` observes the one value admitted because
-//! it is enforced: `ah sandbox`'s private `/tmp` refuses a write beyond
-//! `--tmpfs-size` that it takes at the default size, and the host takes.
+//! `ah_sandbox_enforces_tmpfs_size` and `ah_agent_start_enforces_tmpfs_size`
+//! observe the value admitted because it is enforced: each path's private
+//! `/tmp` refuses a write beyond `--tmpfs-size` that it takes at the default
+//! size, and the host takes.
 //!
 //! **Mocks, and why.** `ah agent start` launches a stand-in `claude`
 //! (`AH_CLAUDE_BINARY`, a shell script) whose only act is to create the
-//! marker, as `agent_start_configured_limits_linux.rs` does: the question is
-//! whether the launch reaches the agent at all. Everything else is real:
+//! marker or run a probe, as `agent_start_configured_limits_linux.rs` does:
+//! the question is whether the launch reaches the agent at all, and what the
+//! sandbox around it allows, not what the agent does. Everything else is real:
 //! the `ah` binary, the resolver, admission, and for the controls the
 //! sandbox and its delegated cgroup.
 //!
@@ -197,63 +198,70 @@ enum Launcher {
     AgentStart,
 }
 
+/// The `ah agent start` command that launches, in `ws`, a stand-in `claude`
+/// (`AH_CLAUDE_BINARY`, a shell script named after `label`) whose only act
+/// is `body`.
+fn agent_start(h: &Harness, ws: &Path, label: &str, flags: &[&str], body: &str) -> Command {
+    let agent = h.scratch.path().join("bin").join(format!("claude-{label}"));
+    std::fs::write(
+        &agent,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--version\" ]; then echo '1.2.3 (Claude Code)'; exit 0; fi\n\
+             {body}\n"
+        ),
+    )
+    .expect("stand-in agent");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    let mut command = h.ah(ws);
+    command
+        .args(["agent", "start", "--agent", "claude", "--sandbox"])
+        .args(flags)
+        .args([
+            "--non-interactive",
+            "--no-record",
+            "--working-copy",
+            "in-place",
+            "--prompt",
+            "hi",
+            "--cwd",
+        ])
+        .arg(ws)
+        .env("AH_CLAUDE_BINARY", &agent)
+        .env("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key");
+    command
+}
+
 /// Run one launch of `path` with `source` in a fresh workspace; the command
 /// it runs creates [`MARKER`] there. Returns the output and whether the
 /// marker exists afterwards.
 fn launch(h: &mut Harness, label: &str, path: Launcher, source: Source<'_>) -> (Output, bool) {
     let ws = h.workspace(label);
     let marker = ws.join(MARKER);
-    let mut command = h.ah(&ws);
     let (flags, env, config): (&[&str], Option<(&str, &str)>, Option<&str>) = match source {
         Source::Flags(flags) => (flags, None, None),
         Source::Env(name, value) => (&[], Some((name, value)), None),
         Source::Config(text) => (&[], None, Some(text)),
     };
     h.user_config(config);
-    if let Some((name, value)) = env {
-        command.env(name, value);
-    }
-    match path {
+    let touch = format!("touch {}", marker.display());
+    let mut command = match path {
         Launcher::Sandbox => {
+            let mut command = h.ah(&ws);
             command
                 .arg("sandbox")
                 .args(flags)
                 .args(["--fs-snapshots", "disable", "--", "/bin/sh", "-c"])
-                .arg(format!("touch {}", marker.display()));
-        }
-        Launcher::AgentStart => {
-            let agent = h.scratch.path().join("bin").join(format!("claude-{label}"));
-            std::fs::write(
-                &agent,
-                format!(
-                    "#!/bin/sh\n\
-                     if [ \"$1\" = \"--version\" ]; then echo '1.2.3 (Claude Code)'; exit 0; fi\n\
-                     touch {}\n",
-                    marker.display()
-                ),
-            )
-            .expect("stand-in agent");
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755))
-                    .expect("chmod");
-            }
+                .arg(touch);
             command
-                .args(["agent", "start", "--agent", "claude", "--sandbox"])
-                .args(flags)
-                .args([
-                    "--non-interactive",
-                    "--no-record",
-                    "--working-copy",
-                    "in-place",
-                    "--prompt",
-                    "hi",
-                    "--cwd",
-                ])
-                .arg(&ws)
-                .env("AH_CLAUDE_BINARY", &agent)
-                .env("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key");
         }
+        Launcher::AgentStart => agent_start(h, &ws, label, flags, &touch),
+    };
+    if let Some((name, value)) = env {
+        command.env(name, value);
     }
     let out = command.reliable_output().expect("ah");
     h.record(&format!("{path:?} [{label}] {source:?}"), &out);
@@ -393,21 +401,20 @@ fn ah_agent_start_refuses_each_unenforced_value_before_launching() {
             field,
         );
     }
-    // `ah agent start` keeps a fixed-size /tmp: `tmpfs-size` is refused
-    // there, from a flag or the configuration.
-    expect_refused(
+    // `ah agent start` sizes its private /tmp from `tmpfs-size`
+    // (`ah_agent_start_enforces_tmpfs_size`): admitted, from a flag or the
+    // configuration.
+    expect_launched(
         &mut h,
         "agent-tmpfs",
         Launcher::AgentStart,
         Source::Flags(&["--tmpfs-size", "8M"]),
-        "filesystem.tmpfs_size",
     );
-    expect_refused(
+    expect_launched(
         &mut h,
         "agent-config-tmpfs",
         Launcher::AgentStart,
         Source::Config("[sandbox]\ntmpfs-size = \"64m\"\n"),
-        "filesystem.tmpfs_size",
     );
     expect_refused(
         &mut h,
@@ -492,6 +499,119 @@ fn ah_sandbox_enforces_tmpfs_size() {
     if small != "fill=failed" {
         h.fail(format!(
             "--tmpfs-size 8M: a 16 MiB write into /tmp gave {small:?}, not fill=failed"
+        ));
+    }
+}
+
+/// The `/tmp` probe, as a shell script: the size of `/tmp` in KiB (`df -Pk`)
+/// and whether a 16 MiB write into it succeeds, as `tmp_kb=` and `fill=`
+/// lines in `out`. Every tool is named by its absolute path, so the
+/// sandbox's `PATH` does not matter.
+fn tmp_probe(out: &Path) -> String {
+    let (df, tail, dd, rm) = (tool("df"), tool("tail"), tool("dd"), tool("rm"));
+    format!(
+        "set -- $({df} -Pk /tmp | {tail} -n 1); echo \"tmp_kb=$2\" > {out}\n\
+         if {dd} if=/dev/zero of=/tmp/ah-tmpfs-fill bs=1M count=16 2>/dev/null; \
+         then echo fill=ok; else echo fill=failed; fi >> {out}\n\
+         {rm} -f /tmp/ah-tmpfs-fill",
+        out = out.display()
+    )
+}
+
+/// What [`tmp_probe`] saw: the size of `/tmp` in KiB and the write's
+/// outcome. A probe that never ran fails the test (vacuity).
+fn tmp_seen(h: &mut Harness, label: &str, out_file: &Path) -> (u64, String) {
+    let text = std::fs::read_to_string(out_file).unwrap_or_default();
+    h.note(format!("{label}: {text}"));
+    let field = |key: &str| {
+        text.lines()
+            .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+            .map(str::to_string)
+    };
+    match (
+        field("tmp_kb").and_then(|kb| kb.parse().ok()),
+        field("fill"),
+    ) {
+        (Some(kb), Some(fill)) => (kb, fill),
+        _ => h.fail(format!(
+            "{label}: the /tmp probe did not run ({}): {text:?}",
+            out_file.display()
+        )),
+    }
+}
+
+/// `ah agent start`'s `tmpfs_size` cell is ✓: under `--tmpfs-size 8M` the
+/// agent's private `/tmp` is 8192 KiB and a 16 MiB write into it fails;
+/// with `--memory-max 2G` alone it is the default that limit gives (half of
+/// it, 1 GiB); with nothing set it is the same default `ah sandbox` gives
+/// (half of the host-relative `memory-max`). Controls: the write succeeds
+/// at the default size and on the host.
+#[test]
+fn ah_agent_start_enforces_tmpfs_size() {
+    let mut h = Harness::new("ah_agent_start_enforces_tmpfs_size");
+    let observe = |h: &mut Harness, label: &str, launcher: Option<Launcher>, flags: &[&str]| {
+        let ws = h.workspace(label);
+        let out_file = ws.join("tmp.out");
+        let probe = tmp_probe(&out_file);
+        let out = match launcher {
+            Some(Launcher::AgentStart) => agent_start(h, &ws, label, flags, &probe)
+                .reliable_output()
+                .expect("ah agent start"),
+            Some(Launcher::Sandbox) => h
+                .ah(&ws)
+                .arg("sandbox")
+                .args(flags)
+                .args(["--fs-snapshots", "disable", "--", "/bin/sh", "-c"])
+                .arg(&probe)
+                .reliable_output()
+                .expect("ah sandbox"),
+            None => Command::new("/bin/sh")
+                .args(["-c", &probe])
+                .current_dir(&ws)
+                .reliable_output()
+                .expect("host control"),
+        };
+        h.record(label, &out);
+        tmp_seen(h, label, &out_file)
+    };
+    let (_, host_fill) = observe(&mut h, "tmp-host", None, &[]);
+    let (sandbox_kb, _) = observe(&mut h, "tmp-sandbox-default", Some(Launcher::Sandbox), &[]);
+    let (default_kb, default_fill) =
+        observe(&mut h, "tmp-agent-default", Some(Launcher::AgentStart), &[]);
+    let (memory_kb, _) = observe(
+        &mut h,
+        "tmp-agent-memory-2g",
+        Some(Launcher::AgentStart),
+        &["--memory-max", "2G"],
+    );
+    let (small_kb, small_fill) = observe(
+        &mut h,
+        "tmp-agent-8m",
+        Some(Launcher::AgentStart),
+        &["--tmpfs-size", "8M"],
+    );
+    if host_fill != "ok" || default_fill != "ok" {
+        h.fail(format!(
+            "control: a 16 MiB write into /tmp must succeed on the host ({host_fill:?}) and in \
+             the agent's sandbox at the default size ({default_fill:?}) (vacuity)"
+        ));
+    }
+    if (small_kb, small_fill.as_str()) != (8 * 1024, "failed") {
+        h.fail(format!(
+            "--tmpfs-size 8M: the agent's /tmp is {small_kb} KiB and a 16 MiB write gave \
+             fill={small_fill}, not 8192 KiB and fill=failed"
+        ));
+    }
+    if memory_kb != 1024 * 1024 {
+        h.fail(format!(
+            "--memory-max 2G: the agent's /tmp is {memory_kb} KiB, not the 1048576 KiB \
+             (half of memory-max) tmpfs-size defaults to"
+        ));
+    }
+    if default_kb != sandbox_kb {
+        h.fail(format!(
+            "with nothing set the agent's /tmp is {default_kb} KiB, but ah sandbox's is \
+             {sandbox_kb} KiB: both take tmpfs-size's default"
         ));
     }
 }

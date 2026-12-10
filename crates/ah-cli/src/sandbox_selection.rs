@@ -933,7 +933,7 @@ pub struct AdmittedSandbox {
 /// On a Linux host the backend decides through
 /// `ah_sandbox::spec_admission::admit_on_linux_host`, against the defaults of
 /// the spec's kind ([`kind_defaults`]): `local` admits what its end-to-end
-/// tests measured, refuses each value of `tmpfs-size`, nesting and `process`
+/// tests measured, refuses each value of nesting and `process`
 /// that `launch_path` was measured not to enforce, and lowers the spec
 /// (`ah_sandbox::linux_local`); `devcontainer` and `vm` admit only their
 /// kind's defaults in every matrix row. macOS and Windows have no admission

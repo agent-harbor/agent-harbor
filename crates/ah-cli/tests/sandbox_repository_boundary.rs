@@ -168,7 +168,6 @@ fn sandbox_command_child() {
         mount_rw: &git_binds,
         overlay: &[],
         working_dir: Some(&cwd),
-        tmpfs_size: None,
         cgroup,
         static_mode: std::env::var("AH_TEST_STATIC").unwrap() == "1",
         blacklist: &[],
