@@ -70,7 +70,7 @@ Talking to Agent Harbor's **Manager Agent** is framed as **talking to a coordina
 
 ### 2.4 Three-Tier Fleet Architecture
 
-1. **Central Hub (`agent-harbor.com` or self-hosted `ah server start`)**: Identity, semantic project memory, encrypted `.ahr` event routing, and chat bridges.
+1. **Central Hub (`agent-harbor.com` or self-hosted `ah server start`)**: Identity, semantic project memory, `.ahr` event routing (recordings are not yet encrypted at rest, [Encrypted-Chat-History-Database.md § Known Defects](Encrypted-Chat-History-Database.md#known-defects) 6), and chat bridges.
 2. **Enlisted Executors (`ah login`)**: Workstations, headless Linux/macOS/Windows servers, and auto-scaled cloud VMs (`ah-cloud-*`) connected over outbound mTLS 1.3 QUIC (zero inbound firewall ports).
 3. **Personal Control Surfaces**: Web UI (`agent-harbor.com`), Desktop App (`ah desktop`), Terminal Dashboard (`ah tui`), Mobile PWA, Chat Bridges (`ah manager join` for Slack, Discord, Teams, Telegram, Email), and Voice Mode (`ah voice`).
 

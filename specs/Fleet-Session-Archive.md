@@ -110,8 +110,11 @@ Measured on the operator's fleet on 2026-10-21:
   re-import from it is possible while it does.
 - Two-way sync, and writing to a host's native store during import.
 - Redacting secrets in transcripts. The server holds what the hosts already
-  hold. Access control, and encryption at rest where the server has it, are
-  the protection.
+  hold. Access control, file modes and the host's own disk encryption are the
+  protection: Agent Harbor does not seal recordings at rest yet, so the
+  server keeps every tenant's archive in plaintext
+  ([Encrypted-Chat-History-Database.md § Known Defects](Encrypted-Chat-History-Database.md#known-defects)
+  6).
 
 ## 3. Import flow
 

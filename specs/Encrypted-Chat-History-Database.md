@@ -1,4 +1,4 @@
-# Unified Encrypted Session & Chat History Database, `.ahr` Encryption at Rest, Blind-Index Search & Background LLM Backfill
+# Unified Encrypted Session & Chat History Database, Planned `.ahr` Encryption at Rest, Blind-Index Search & Background LLM Backfill
 
 **Status:** Draft / Foundational Implementation  
 **Primary Crates:** `ah-local-db` (`chat_history`), `ah-config-types` (`ask`), `ah-vault-crypto`, `ah-vault`, `ah-rest-server` (`handlers::chat_history`), `ah-cli` (`ask`, `threads`, `cloud_coding`)  
@@ -52,20 +52,37 @@ well as the recorder; its issue lists the work.
    `recording_summaries`
    ([Session-Activity-States.md § Recording summaries are kept as recordings are written](Session-Activity-States.md#recording-summaries-are-kept-as-recordings-are-written);
    operator decision, 2026-11-11).
-6. ☐ Open. **`.ahr` recordings are not sealed at rest.** Every writer of a
-   recording (`ah agent record`, the daemon's `events.ahr` writers, imports)
-   writes a plain `AHRC` block stream. Brotli is compression, not protection:
-   anyone who can read the file decodes its transcript and tool output with
-   the public reader, no key needed. Nothing seals with either `AHRE`
-   library of §3.2 (the one non-test reader of either,
-   `ah_recorder::coding_transcript` through `open_recording`, is not wired),
-   and no production code provisions a key meant for recordings. Until a
-   writer seals, §2.1 lists recordings as not defended. A recording is
-   protected only by file-system permissions (the writer applies none of its
-   own: it creates files with the process umask) and, against sandboxed
-   agents, by the sandbox's hiding of `recordings/`
-   ([Sensitive-Data-Sources.md](Sensitive-Data-Sources.md#current-state)),
-   which has gaps the issue lists.
+6. ☐ Open. **`.ahr` recordings are not sealed at rest.** Today every
+   recording is plaintext at rest, on every path:
+   - `ah agent record` (`recording.ahr`, `{id}.ahr`, `--out-file`) and the
+     in-VM `PassthroughRecorder`;
+   - the `events.ahr` and `recording.ahr` files of the daemon and of a
+     server (`ah server`, the hosted hub), including what a server stores
+     from `recording/append` uploads;
+   - imports, `resume-ahr` downloads and AgentHarborFS snapshot export
+     payloads.
+
+   Brotli is compression, not protection: anyone who can read the file
+   decodes its transcript and tool output with the public reader, no key
+   needed. A server keeps every tenant's recordings in one `recordings/`
+   tree, apart only by access control, so one backup or one read of its
+   disk exposes all tenants. Nothing seals with either `AHRE` library of
+   §3.2 (the one non-test reader of either, `ah_recorder::coding_transcript`
+   through `open_recording`, is not wired), and no production code
+   provisions a key meant for recordings, local or per tenant. Until a
+   writer seals, §2.1 lists recordings as not defended. Meanwhile a
+   recording is protected by:
+   - file modes: `AhrWriter` creates a recording and its tail hint `0600`
+     and the directories it creates for them `0700`, and narrows an
+     existing file to its owner before writing into it
+     (`crates/ah-recorder/src/private_fs.rs`). Writers that do not go
+     through it, such as the `resume-ahr` download, and directories other
+     code creates still follow the process umask; the issue lists them;
+   - who can reach the host, its disk and its backups;
+   - against sandboxed agents, the sandbox's hiding of `recordings/`
+     ([Sensitive-Data-Sources.md](Sensitive-Data-Sources.md#current-state)),
+     which has gaps the issue lists.
+
    See [the issue](../issues/2026-12-10-the-chat-history-threat-model-says-ahr-recordings-are-sealed-at-rest-but-nothing-seals-them.org).
 
 ---
@@ -193,7 +210,7 @@ Agent Harbor unifies **coding sessions** (`.ahr` terminal/event recordings and s
 
 1. **Coding Sessions (`session_kind = "coding"`):**
    - Supervised Agent Harbor coding tasks and `.ahr` session recordings (`events.ahr` / `recording.ahr`).
-   - `.ahr` files are Brotli-compressed block streams (`AHRC` magic). ☐ They are **not sealed at rest**: the `AHRE` envelope of §3.2 exists only as library code and no writer calls it, so anyone who can read a recording can read the transcript and tool output it holds ([Known Defects](#known-defects) 6). Every reader reads plain `AHRC`, and both envelope libraries pass a plain `AHRC` file through, so recordings written today can stay readable once sealing lands.
+   - `.ahr` files are Brotli-compressed block streams (`AHRC` magic). ☐ They are **not sealed at rest**: the `AHRE` envelope of §3.2 exists only as library code and no writer calls it, so anyone who can read a recording can read the transcript and tool output it holds ([Known Defects](#known-defects) 6). Every reader reads plain `AHRC`, and both envelope libraries pass a plain `AHRC` file through, so recordings written today can stay readable once sealing lands. That passthrough is also the downgrade path: once recordings are sealed, a reader that expects a sealed recording must refuse a plain one, or a planted `AHRC` file is read as genuine.
    - Normalized prompts, assistant turns, and command/event summaries extracted from coding sessions are indexed into the exact same encrypted `chat_sessions` + `chat_blind_index` tables with `session_kind = "coding"`.
    - ✓ Every recorded session of a server, live or imported from a native store ([`Fleet-Session-Archive.md`](./Fleet-Session-Archive.md) §4, FSA5), has one coding-session entry here: its whole `events.ahr`, tool calls and bounded tool output included, rebuilt when its upload is finalized, extended when a live session's recording is appended, and brought up to date before a search. FSA5 gave `chat_sessions` and `chat_blind_index` a tenant column (`org_id`) and `chat_sessions` the recording sequence an entry covers (`index_source_seq`), and created the three tables the index uses by migration `20261028000100_chat_history_session_index` in both database dialects; each session is indexed under its tenant and searched only by it (`GET /api/v1/search/sessions`). The session index's entries, ranking and bounds are specified there.
 2. **Human-facing interactive chat surfaces (`session_kind = "chat"`, `origin_kind = "human"`):**
@@ -224,6 +241,7 @@ At the same time, Agent Harbor strictly separates **coding sessions**, **human-t
 | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Offline disk / backup compromise of the history store** (stolen laptop disk, Time Machine backup, cloud backups of `~/.local/share/agent-harbor/*.db`, leftover SQLite `-wal` / `-shm` pages) | **Yes**       | Every conversation title, snippet, turn payload, and FTS segment snapshot is `zstd`-compressed and sealed with key-committing AEAD (`AES-256-GCM` or `XChaCha20-Poly1305`) using keys derived from a 256-bit Master Key.                                                                                                                                                                                                                                                     |
 | **Offline disk / backup compromise of recordings** (the same stolen disk or backup holding `recordings/<session_id>/*.ahr`)                                                                     | **No**        | ☐ Recordings are written unsealed: a plain Brotli `AHRC` block stream that the public reader decodes with no key ([Known Defects](#known-defects) 6). The `AHRE` envelope of §3.2 is designed, not wired; until it is, only encryption outside Agent Harbor (full-disk, encrypted backups) protects a copied recording.                                                                                                                                                      |
+| **A server's recordings** (`ah server` or the hosted hub: every tenant's `events.ahr` in one `recordings/` tree, a backup of it, one tenant's breakout, an operator's disk access)              | **No**        | ☐ A server stores every tenant's recordings unsealed in that one tree, apart only by access control and file modes, so one backup or one read of its disk exposes all tenants. Sealing to a key per tenant is planned, not built ([Known Defects](#known-defects) 6).                                                                                                                                                                                                        |
 | **Plaintext leakage via SQLite FTS5 tables** (standard SQLite `USING fts5(...)` writes unencrypted inverted token lists to disk)                                                                | **Yes**       | Unencrypted SQLite `fts5` tables are **prohibited** for chat and coding payloads. On-disk token filtering uses an **HMAC-SHA-256 blind index** keyed with an HKDF subkey (`K_idx`), and full BM25/phrase ranking uses encrypted segment snapshots decrypted only in daemon RAM.                                                                                                                                                                                              |
 | **Cross-row ciphertext swapping / tampering** (attacker swaps encrypted blobs between session rows or modifies `origin` / `session_kind` metadata in SQLite)                                    | **Yes**       | Every AEAD seal binds canonical metadata (`session_id`, `origin`, `session_kind`, `provider`, `schema_version`) into the AEAD Additional Authenticated Data (AAD, §3.1) and derives a per-session DEK via HKDF salted with `session_id`.                                                                                                                                                                                                                                     |
 | **Multi-key / invisible salamander attacks**                                                                                                                                                    | **Yes**       | Reuses `ah_vault_crypto::aead::{seal, open}`, which prepends a 32-byte HKDF key-commitment tag (`INFO_COMMIT = "AH/vault/commit/v1"`) verified in constant time before AEAD decryption.                                                                                                                                                                                                                                                                                      |
@@ -4287,8 +4305,9 @@ continue while history is locked.
   ☐ Not wired ([Known Defects](#known-defects) 6). As built, the key pair is
   minted only when a passphrase lock is set (`lock_history_key`), and nothing
   in the history path sets one, so a history without a lock has no key to
-  seal to. As planned, recordings are sealed only while history is locked, so
-  one made while history is unlocked would still be written unsealed. The
+  seal to. The plan can be read as sealing recordings only while history is
+  locked; read that way, one made while history is unlocked would still be
+  written unsealed (the issue of Known Defect 6 asks the owner). The
   recorder also appends blocks that the daemon reads while the session runs,
   which a seal over the whole stream cannot serve.
 
