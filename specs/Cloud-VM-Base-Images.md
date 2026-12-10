@@ -232,14 +232,16 @@ every Ubuntu (Family B) session guest, so the AMI, the Family B OCI image
 (§3.1) and a local test VM cannot drift apart: `infra/packer/scripts/install-ah.sh`
 installs `ah` (from the release channel, or a given build), and
 `packaging/sc27-base-images/ubuntu/install-ah-session-services.sh` creates
-the accounts, the sudoers bridge and the units; `harden-ssh.sh` and
+the accounts, the sudoers bridge and the units, and installs the IMDS
+firewall (the table above), which the enrollment agent is bound to and
+verifies before it starts; `harden-ssh.sh` and
 `cleanup.sh` then remove cloud-init state, host keys and the build's SSH
 key. The template validates offline (`tests/packer-session-image/run.sh`),
 and the scripts are proven on a local VM booted from the same Ubuntu cloud
 image, whose guest enrolls with a local server and runs a session
 (`tests/nsp10-session-guest/run.sh`). The other components of the table
-above (Nix toolchain closure, spire-agent, metadata shim, IMDS firewall)
-are not yet part of this image.
+above (Nix toolchain closure, spire-agent, metadata shim) are not yet part
+of this image.
 
 #### Agent CLIs
 
