@@ -115,3 +115,25 @@
   ("the DNF repo file has repo_gpgcheck=1, gpgcheck=0, and =rpm --import=
   comes first") is written first. A8 awaits the operator's approval, so the
   choice between (a) and (b) is still the operator's.
+
+* Status after the operator's decision (2026-12-10)
+
+  Option (a): the operator decided on 2026-12-10 to sign the RPMs with the
+  current release key and keep =gpgcheck=1= (Zahary Karadjov, relayed by
+  voice-mgr). [[file:../specs/Packaging.md][Packaging.md]] § RPM package
+  signatures records it (approved 2026-12-10). Implemented on branch
+  =bpp-rpm-signing=:
+  - =scripts/build-yum-repo.sh= signs each =.rpm= (=rpmsign=, SHA-256)
+    before =createrepo_c=, and refuses the build unless every package
+    verifies against the repository's own =gpg-key.asc=
+    (=scripts/check-rpm-signatures.sh=, which requires "signatures OK",
+    since =rpmkeys -K= passes an unsigned package);
+  - the published =agent-harbor.repo=, its README and
+    =scripts/verify-yum-repo.sh= now set =gpgcheck=1= and =repo_gpgcheck=1=,
+    as the installer already did;
+  - =tests/yum-repo-rpm-signing-test= (=just test-yum-repo-rpm-signing=, in
+    =ci.yml=) and an installer assertion in
+    =tests/install-script-native-routes-test= cover it.
+
+  Still open until a release serves signed RPMs and the distro test's Fedora
+  row installs.

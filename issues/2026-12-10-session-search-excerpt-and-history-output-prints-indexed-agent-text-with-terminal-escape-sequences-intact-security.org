@@ -1,0 +1,140 @@
+#+TITLE: Session search, excerpt and history output prints indexed agent text with terminal escape sequences intact, so an agent (or a hub) drives a later reader's terminal
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ daf6460d2b
+  :area: crates/ah-cli/src/session_search_cmd.rs, crates/ah-cli/src/history_cmd/render.rs, crates/ah-cli/src/chat_history_cmd.rs, crates/ah-cli/src/rest_cli.rs, crates/ah-local-db/src/chat_history/session_index.rs
+  :kind: gap
+  :severity: medium
+  :source: tm-ah-relay, threat-model audit, 2026-12-10
+  :class: security
+  :END:
+
+* Observed
+
+  Actors:
+  - a prompt-injected or malicious agent, through any text it prints in a
+    session that is indexed;
+  - another member of the org, whose sessions a hub indexes alongside the
+    reader's;
+  - a hostile hub, which writes the hit fields that =--server= searches
+    return.
+
+  Gain: escape sequences and control characters reach the terminal of
+  whoever later searches or reads that session, someone who never attached
+  to it, and the terminal acts on them.
+
+  Where the bytes come from:
+  - Tool output is kept as is (for example Claude Code's Bash result,
+    =crates/ah-agents/src/claude_code/hooks.rs:690@daf6460d2b=).
+  - The session index converts it with lossy UTF-8
+    (=crates/ah-rest-server/src/session_index.rs:940-942=, =:1005-1007@daf6460d2b=).
+  - Snippets and excerpts only fold whitespace (=collapse_whitespace=,
+    =crates/ah-local-db/src/chat_history/session_index.rs:762-777@daf6460d2b=,
+    used at =:1035-1036= and =:2184-2188=). ESC, BEL and C1 controls survive.
+  - Masking replaces secret spans only (=crates/ah-rest-server/src/data_access/masking.rs:30-44=).
+
+  Where they are printed raw, in the default text formats:
+  - =ah search --sessions= (default =text=, =crates/ah-cli/src/search.rs:113,196-199=):
+    =crates/ah-cli/src/session_search_cmd.rs:550= (title, via =shorten=, which
+    also keeps =\n=), =:553= (the matched snippet), =:555= (cwd), =:558=
+    (provenance), =:597-602= (hub-supplied coverage strings), and =:436=
+    (=--ids-only=).
+  - =ah session show --around=: =render_excerpt= prints the title (=:716-720=)
+    and every turn line (=:733-735=). The bytes then go out through a plain
+    =write_all= (=crates/ah-cli/src/rest_cli.rs:676-685=).
+  - =ah history search|show=: =inline= only joins on whitespace
+    (=crates/ah-cli/src/history_cmd/render.rs:21-24@daf6460d2b=); the message
+    body at =:80= and the snippet at =:182= are raw.
+  - =ah chat-history search|show=: =crates/ah-cli/src/chat_history_cmd.rs:1944-1945=,
+    =:1997=, =:2020=. =shown()= (=:1765-1771=) masks secrets only.
+
+  The helper that makes text inert already exists and is not used on any of
+  these paths: =inert_text= (=crates/ah-cli/src/session_report.rs:88-102@daf6460d2b=,
+  "What a report quotes from an agent or its log is external content ...
+  Printed raw, it could drive the reader's terminal").
+
+  Reach: =ah search --sessions= and =ah session show --around= go to a hub with
+  =--server= / =--remote-server= (=session_search_cmd.rs:393-398=, =:676-681=),
+  where the index covers the org's sessions. =ah history= and
+  =ah chat-history= read locally. JSON and JSONL output is safe, because serde
+  escapes control characters.
+
+  Severity: medium, at its low end. It needs a reader to search or open the
+  session in a text format, and the JSON forms are safe. It reaches every
+  later reader of a search, including other members of the org through the
+  hub's index, and anyone a hostile hub chooses. Live.
+
+* Expected
+
+  No spec line governs these commands' rendering (=specs/CLI/search.md:99-105@daf6460d2b=,
+  "Session search output", is silent on control characters), so this is a
+  missing control. The product's own rule for the same class of text is
+  explicit elsewhere:
+  - =specs/CLI/session.md:769-772@daf6460d2b= (=ah session report=): "every
+    escape sequence and control character other than newline and tab is
+    removed from it both when it is stored and when it is rendered, so an
+    agent's words cannot drive the reader's terminal";
+  - =specs/CLI/server.md:2239-2241@daf6460d2b= (=ah agent pty-snapshot=):
+    printed inert.
+
+  The threat model treats session content as external and agent-controlled
+  (=specs/Credential-Threat-Model.md:73-77=, T5), and the hub as untrusted for
+  what it carries (=specs/Hub-Trust.md:25-28=).
+
+* Evidence
+
+  Found by reading code at daf6460d2b; nothing was run.
+
+  - Read at daf6460d2b: every file and line above.
+  - I looked for sanitizing at index time, in the snippet builder, in masking,
+    in the table renderer and in the output writer, and found none.
+  - Not verified: the PostgreSQL snippet path (=pg_session_index.rs=); inferred
+    to be the same.
+  - Confirmed by a second, independent reader, who corrected the spec
+    citations, which do not cover these commands, and added the chat-history
+    search sink.
+  - The main cites (=collapse_whitespace=, the search and excerpt renderers,
+    =inline=, the chat-history sink and =inert_text=) were re-read unchanged
+    at origin/agents c6725f1631.
+
+* Suggested direction
+
+  Apply =inert_text= to every field these renderers print from a session, a
+  recording or a hub response: titles, snippets, turn text, cwd, provenance,
+  coverage strings and ids. Make =shorten= and =inline= fold =\n= and =\r= in
+  single-line fields. Better, strip controls once where snippets and excerpts
+  are built. Add the rule to =specs/CLI/search.md= and the history and
+  chat-history CLI specs, as =ah session report= has it.
+
+* Related
+
+  - =issues/2026-12-10-ah-tui-draws-agent-supplied-text-with-ratatui-paragraphs-that-keep-control-characters-so-the-text-reaches-the-terminal-as-escape-sequences.org=
+    (the same class in ah-tui; that record covers ratatui only).
+  - a security record held until its fix lands.
+  - =docs/audits/2026-12-10-threat-audit-tm-ah-relay.md= (finding 4).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Unit tests in =crates/ah-cli=, next to each renderer, assert the expected
+  behaviour, so they fail today and pass once fixed. Each feeds the renderer
+  a value whose text fields contain an ESC-introduced sequence, a BEL, a C1
+  control and a carriage return, and renders it in the default text format:
+  - a session search hit (title, matched snippet, cwd, provenance, coverage
+    strings, and the =--ids-only= form);
+  - a session excerpt (title and turn text) through =render_excerpt=;
+  - an =ah history= message and snippet;
+  - an =ah chat-history= hit and message.
+
+  Each asserts, byte-exactly, that the output holds no C0 control other than
+  newline and tab and no C1 control, and that single-line fields hold no
+  newline or carriage return. A test in =crates/ah-local-db= asserts the same
+  of the snippets and excerpts the SQLite session index builds; the
+  PostgreSQL index gets the same test where the suite runs PostgreSQL.
+
+  Controls: the same values with plain text render exactly as today, and the
+  JSON and JSONL forms are unchanged.
