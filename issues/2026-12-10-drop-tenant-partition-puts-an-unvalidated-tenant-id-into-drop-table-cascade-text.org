@@ -1,0 +1,84 @@
+#+TITLE: drop_tenant_partition puts an unvalidated tenant id into DROP TABLE … CASCADE text, so a crafted id drops the shared parent table
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 77812d49b; branch claude/create-tenant-partition-literal at ced0e72a2
+  :area: crates/ah-core/src/db/partitions.rs (drop_tenant_partition)
+  :kind: mistake
+  :severity: medium
+  :source: found while fixing create_tenant_partition (the record it replaced was closed by "fix(ah-core): embed the tenant UUID in partition DDL as a %L literal")
+  :END:
+
+* Observed
+
+  ~drop_tenant_partition~ builds, per parent table,
+
+  #+begin_example
+  let partition_name = partition_name_for_tenant(org_id, table);
+  let sql = format!("DROP TABLE IF EXISTS {} CASCADE", partition_name);
+  sqlx::query(&sql).execute(pool).await
+  #+end_example
+
+  The partition name is the table name, =_tenant_=, and the tenant id with
+  its hyphens removed. Nothing validates the id and nothing quotes the
+  name. ~TenantId::new~ validates a UUID, but ~TenantId~ derives
+  ~Deserialize~, which does not: a ~TenantId~ read from JSON, a token or a
+  request body can hold any string. A deserialized id =x, tasks= gives
+
+  #+begin_example
+  DROP TABLE IF EXISTS tasks_tenant_x, tasks CASCADE
+  #+end_example
+
+  which is one statement (the prepared-statement protocol sqlx uses does
+  not stop it) and drops the shared =tasks= parent with every tenant's
+  partition. Even a valid UUID in a form ~uuid::Uuid::parse_str~ accepts
+  but the hyphen removal does not normalise (braced, =urn:uuid:=, upper
+  case) gives a name that is a syntax error, or that is folded to lower
+  case and so differs from the canonical name ~create_tenant_partition~
+  now creates.
+
+  The function has no caller outside =crates/ah-core/src/db=, so the risk
+  is latent.
+
+* Expected
+
+  As for ~create_tenant_partition~: parse the id as a UUID and canonicalise
+  it before any SQL runs, refusing anything else; build each statement
+  with PostgreSQL's ~format()~, the partition name with =%I= and
+  schema-qualified; drop only a relation that is the tenant's partition of
+  the listed parent (checked in =pg_inherits=); and drop all five in one
+  transaction.
+
+* Evidence
+
+  On PostgreSQL 16.15, in a scratch database, 2026-12-10:
+
+  #+begin_example
+  CREATE TABLE tasks (id bigint, tenant_id text) PARTITION BY LIST (tenant_id);
+  CREATE TABLE tasks_tenant_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa PARTITION OF tasks
+    FOR VALUES IN ('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa');
+  DROP TABLE IF EXISTS tasks_tenant_x, tasks CASCADE;
+  NOTICE:  table "tasks_tenant_x" does not exist, skipping
+  SELECT count(*) FROM pg_class WHERE relname LIKE 'tasks%';
+   0
+  #+end_example
+
+  The statement is the one the function builds for the id =x, tasks=. The
+  function itself was not driven with that id: a test demonstrating the
+  weakness lands only together with its fix.
+
+* Related
+
+  The record closed by "fix(ah-core): embed the tenant UUID in partition
+  DDL as a %L literal" (~create_tenant_partition~, the same module).
+
+* Confirmation
+
+  The regression test owed by the fix, in
+  =crates/ah-core/src/db/partitions_test.rs=: a deserialized non-UUID id
+  is refused before any SQL runs (a lazy pool on an unreachable port opens
+  no connection), and on a scratch database with partitioned parents a
+  drop for one tenant leaves the parents and the other tenants' partitions
+  in place.
