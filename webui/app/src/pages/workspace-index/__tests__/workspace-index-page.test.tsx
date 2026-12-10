@@ -278,6 +278,21 @@ describe('workspace index page', () => {
     ).toBeTruthy();
   });
 
+  it('a truncated AREQ list counts its spec files, not its AREQs, against the limit', async () => {
+    const api = standInWorkspaceIndexApi();
+    renderPage('areqs', undefined, 'ws-agent-harbor', undefined, {
+      ...api,
+      listAreqs: async id => ({ ...(await api.listAreqs(id)), truncated: true }),
+    });
+    await waitFor(() => expect(rows().length).toBeGreaterThan(0));
+    expect(screen.getByTestId('workspace-index-count').textContent).toMatch(
+      /^[\d,]+ AREQs in the first 5,000 spec files$/,
+    );
+    expect(screen.getByTestId('workspace-index-truncated').textContent).toMatch(
+      /first 5,000 spec files/,
+    );
+  });
+
   it('an_untruncated_issue_list_shows_n_of_m_and_no_index_limit_notice', async () => {
     const api = standInWorkspaceIndexApi();
     renderPageWith({

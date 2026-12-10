@@ -360,7 +360,10 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
             </For>
           </div>
           {/* No count while the listing loads or failed (WSI-12): never `0 of 0`.
-              Never truncated: below 1024 px the noun yields, the tab names it. */}
+              Never truncated: below 1024 px the noun yields, the tab names it;
+              a truncated count (WSI-13) keeps only `N of 5,000` there (the
+              note under the toolbar says the rest), read whole by a screen
+              reader. */}
           <span
             class="ml-auto flex-none whitespace-nowrap font-mono text-[11px] tabular-nums text-secondary"
             aria-live="polite"
@@ -372,12 +375,29 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
                 fallback={
                   <>
                     {shown()} of {total()}
+                    <span class="max-lg:sr-only"> {total() === 1 ? noun() : `${noun()}s`}</span>
                   </>
                 }
               >
-                {shown()} of the first {INDEX_LIMIT.toLocaleString('en-US')} indexed
+                {/* The limit counts files: issue files are issues, while one
+                    spec file holds many AREQs. */}
+                <Show
+                  when={vm.tab() === 'issues'}
+                  fallback={
+                    <>
+                      {shown().toLocaleString('en-US')}
+                      <span class="max-lg:sr-only"> AREQs</span> in{' '}
+                      <span class="max-lg:sr-only">the first </span>
+                      {INDEX_LIMIT.toLocaleString('en-US')} spec files
+                    </>
+                  }
+                >
+                  {shown().toLocaleString('en-US')} of{' '}
+                  <span class="max-lg:sr-only">the first </span>
+                  {INDEX_LIMIT.toLocaleString('en-US')}
+                  <span class="max-lg:sr-only"> indexed issues</span>
+                </Show>
               </Show>
-              <span class="max-lg:sr-only"> {total() === 1 ? noun() : `${noun()}s`}</span>
             </Show>
           </span>
           <label class="flex flex-none items-center gap-1.5 text-xs text-secondary">
