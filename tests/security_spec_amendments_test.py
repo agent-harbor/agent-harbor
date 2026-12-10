@@ -26,7 +26,8 @@ quietly restore the defect the finding named.
     ``DeveloperToolsDisallowed``, as a mandatory JSON integer with no
     allowlist, and milestone M2 gains ``test_kiosk_policy_disallows_devtools``.
     No code writes a Chrome policy yet, so the check also scans every file the
-    checkout tracks (``platform/`` aside, which is another repository): a
+    checkout tracks (``platform/`` aside, which is another repository, and the
+    issue records under ``issues/``, which quote the wording they report): a
     policy that gives ``DeveloperToolsAvailability`` any value but the integer
     2, or fills ``DeveloperToolsAvailabilityAllowlist``, fails here the day it
     is written.
@@ -259,18 +260,27 @@ def tracked_files(root: Path) -> list[str]:
 # The Chrome policies whose value anywhere in the tree this check holds: (b)'s
 # and (d)'s.
 SCANNED_POLICIES = (b"DeveloperToolsAvailability", b"RemoteDebuggingAllowed")
+# What the tree scan skips, beside this file. ``platform/`` is another
+# repository. An issue record under ``issues/`` quotes the defective wording it
+# reports, and its Org markup (``=DeveloperToolsAvailability= or``) reads like
+# an assignment to the scan; neither configures a browser.
+SCAN_EXEMPT_PREFIXES = ("platform/", "issues/")
+
+
+def is_scanned(rel: str) -> bool:
+    return rel != THIS_FILE and not rel.startswith(SCAN_EXEMPT_PREFIXES)
 
 
 @functools.lru_cache(maxsize=None)
 def policy_texts(root: Path) -> tuple[tuple[str, str], ...]:
-    """Each file of the checkout at ``root`` (``platform/`` and this file
-    aside) that names one of ``SCANNED_POLICIES``, with its text. Cached, so
-    the two scans read the tree once."""
+    """Each file of the checkout at ``root`` that ``is_scanned`` and names one
+    of ``SCANNED_POLICIES``, with its text. Cached, so the two scans read the
+    tree once."""
     found = []
     files = tracked_files(root)
     assert len(files) > 1000, f"only {len(files)} files listed under {root}; the scan would prove nothing"
     for rel in files:
-        if rel == THIS_FILE or rel.startswith("platform/"):
+        if not is_scanned(rel):
             continue
         try:
             data = (root / rel).read_bytes()
@@ -848,6 +858,14 @@ def case_remote_debugging_checks_catch_a_revert(root: Path) -> None:
         assert any(expected in v for v in found), f"{rel}: {policy!r} was not caught: {found}"
     for rel, policy in GOOD_REMOTE_DEBUGGING_POLICIES:
         assert not remote_debugging_policy_violations(rel, policy), f"{rel}: {policy!r} was refused"
+
+    # The tree scan skips the issue records and the other repository, and
+    # nothing else: a path that only starts or ends like them is scanned.
+    for rel in ("issues/2026-12-10-a-finding.org", "platform/policy.json", THIS_FILE):
+        assert not is_scanned(rel), f"{rel} is scanned"
+    for rel in ("issues.json", "issues-policy.json", "docs/issues/policy.json", "nix/policy.nix",
+                RESTRICTED_SESSIONS, RESTRICTED_MILESTONES):
+        assert is_scanned(rel), f"{rel} is not scanned"
 
 
 # -- guards -------------------------------------------------------------------

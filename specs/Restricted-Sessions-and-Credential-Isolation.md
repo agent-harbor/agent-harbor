@@ -366,8 +366,10 @@ Acceptance criteria:
   `--remote-debugging-socket-name`, this section and milestone M2 hold them,
   and no file in the tree gives `RemoteDebuggingAllowed` another value in the
   shapes the check reads (a prose, JSON, YAML, Nix or Python assignment, a
-  `reg add` command and a `.reg` line). `tests/security_spec_amendments_test.py`
-  checks this and fails on the wording before this section.
+  `reg add` command and a `.reg` line), the issue records under `issues/`
+  aside, which quote the wording they report.
+  `tests/security_spec_amendments_test.py` checks this and fails on the wording
+  before this section.
 - **KIOSK-AC5.** M2's `test_kiosk_policy_disallows_remote_debugging`: the
   managed policy the browser domain generates holds
   `"RemoteDebuggingAllowed": false` as a JSON boolean, beside
