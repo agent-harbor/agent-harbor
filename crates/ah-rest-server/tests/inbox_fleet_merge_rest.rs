@@ -314,6 +314,28 @@ async fn e2e_daemon_inbox_merges_the_hub_inbox() {
     assert_eq!(positions, [1, 2, 3, 4]);
     assert!(merged.get("degraded").is_none(), "{merged}");
 
+    // Each hub item carries the hub's base URL, under which a client opens
+    // an item with no session (a note) without a session on the hub
+    // (`specs/REST-Service/API.md` § Inbox, `serverOrigin`); the daemon's own
+    // item carries neither field.
+    let origins: Vec<(Option<&str>, Option<&str>)> = merged["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|item| (item["server"].as_str(), item["serverOrigin"].as_str()))
+        .collect();
+    let hub_origin = hub.rest_url.trim_end_matches('/');
+    assert_eq!(
+        origins,
+        [
+            (Some("hub"), Some(hub_origin)),
+            (None, None),
+            (Some("hub"), Some(hub_origin)),
+            (Some("hub"), Some(hub_origin)),
+        ],
+        "{merged}"
+    );
+
     // A read narrowed to an organization is the daemon's own.
     let scoped = http
         .get(format!("{}/api/v1/inbox?org_id=default", daemon.rest_url))

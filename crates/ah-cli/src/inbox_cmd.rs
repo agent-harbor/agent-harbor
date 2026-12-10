@@ -162,9 +162,13 @@ pub fn plan_approve(items: &[InboxItem], item_id: &str) -> Result<InboxAct> {
             "inbox item {item_id} is a call_verdict: the user confirms, edits or discards it, \
              POST /api/v1/voice/calls/{{callId}}/verdicts/{{n}}, or in the call's panel"
         ),
+        // A connected server's note opens on its own hub, under the item's
+        // `serverOrigin` (specs/Inbox-Prioritization.md § "A fleet's inbox
+        // through the local daemon", "Acting on an item").
         InboxItemKind::UnreviewedNote => anyhow::bail!(
             "inbox item {item_id} is an unreviewed_note: the user reviews it on the WebUI's Notes \
-             page, /notes?note={}",
+             page, {}/notes?note={}",
+            item.server_origin.as_deref().unwrap_or_default(),
             item.note.as_ref().map_or("<id>", |note| note.id.as_str())
         ),
         InboxItemKind::ApprovalRequest
@@ -735,6 +739,55 @@ mod tests {
         assert!(!json.to_string().contains("visual_handoff_url"), "{json}");
     }
 
+    /// `ah inbox approve` on an `unreviewed_note` names the page that
+    /// reviews it: this hub's `/notes?note=<id>`, or, for a connected
+    /// server's note on a daemon's merged inbox, that hub's page under the
+    /// item's `serverOrigin` (specs/Inbox-Prioritization.md § "A fleet's
+    /// inbox through the local daemon", "Acting on an item").
+    #[test]
+    fn a_note_is_refused_naming_the_page_on_its_own_hub() {
+        let note = |extra: serde_json::Value| -> InboxItem {
+            let mut wire = serde_json::json!({
+                "id": "note:n-1",
+                "kind": "unreviewed_note",
+                "priority": "low",
+                "effectivePriority": "low",
+                "position": 1,
+                "explanation": "Note · rotate the key",
+                "enteredAt": "2026-12-07T08:00:00Z",
+                "note": {
+                    "id": "n-1",
+                    "capturedAt": "2026-12-07T08:00:00Z",
+                    "surface": "phone-app",
+                    "excerpt": "rotate the key"
+                }
+            });
+            for (key, value) in extra.as_object().expect("object") {
+                wire[key] = value.clone();
+            }
+            serde_json::from_value(wire).expect("an InboxItem")
+        };
+        let refusal = |item: InboxItem| {
+            plan_approve(&[item], "note:n-1")
+                .expect_err("a note is not approved")
+                .to_string()
+        };
+        assert!(
+            refusal(note(serde_json::json!({}))).ends_with("Notes page, /notes?note=n-1"),
+            "{}",
+            refusal(note(serde_json::json!({})))
+        );
+        let remote = note(serde_json::json!({
+            "server": "hub",
+            "serverOrigin": "https://hub.example/ah"
+        }));
+        let message = refusal(remote);
+        assert!(
+            message.ends_with("Notes page, https://hub.example/ah/notes?note=n-1"),
+            "{message}"
+        );
+    }
+
     /// G4 of the Bridge Manager step-0 smoke (2026-12-04): two waiting
     /// questions, one from a session that consented to the Manager and one
     /// from a session that did not, listed identically. An item that
@@ -770,6 +823,7 @@ mod tests {
             cache_warmth: None,
             budget: None,
             server: None,
+            server_origin: None,
             request_id: None,
             manager,
             manager_role: None,

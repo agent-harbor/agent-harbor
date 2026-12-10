@@ -1160,6 +1160,33 @@ fn test_inbox_title_skips_placeholder_prompts() {
     );
 }
 
+/// `serverOrigin` is the catalog entry's base URL: scheme, host, port and any
+/// path prefix, with no userinfo, query, fragment or trailing `/`
+/// (`specs/REST-Service/API.md` § Inbox). A URL a browser could not open (not
+/// `http`/`https`, no host, unparseable) gives none, rather than a link that
+/// leads nowhere.
+#[test]
+fn server_origin_is_the_catalog_base_url() {
+    for (url, origin) in [
+        ("https://hub.example", Some("https://hub.example")),
+        ("https://hub.example/", Some("https://hub.example")),
+        ("http://10.0.0.5:8080", Some("http://10.0.0.5:8080")),
+        ("https://h.example/ah/", Some("https://h.example/ah")),
+        ("https://h.example/a/b", Some("https://h.example/a/b")),
+        (
+            "https://user:secret@h.example/ah?token=t#frag",
+            Some("https://h.example/ah"),
+        ),
+        ("HTTPS://Hub.Example:443/", Some("https://hub.example")),
+        ("ftp://h.example", None),
+        ("unix:/run/ah.sock", None),
+        ("not a url", None),
+        ("", None),
+    ] {
+        assert_eq!(server_origin(url).as_deref(), origin, "{url:?}");
+    }
+}
+
 /// A wire item for the merge tests: `id` on its server, at `priority`,
 /// boosted until `boost_until` (seconds after T0) when given, entered at
 /// `entered` seconds.
@@ -1190,6 +1217,7 @@ fn wire(id: &str, priority: SessionPriority, boost_until: Option<u64>, entered: 
         cache_warmth: None,
         budget: None,
         server: None,
+        server_origin: None,
         request_id: None,
         manager: None,
         manager_role: None,

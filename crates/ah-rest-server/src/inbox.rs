@@ -2837,6 +2837,7 @@ fn wire_item(item: RankedItem, context: ItemContext) -> InboxItem {
         cache_warmth: context.cache_warmth,
         budget: context.budget,
         server: None,
+        server_origin: None,
         request_id: context.request_id,
         manager: context.manager,
         manager_role: context.manager_role,
@@ -3440,6 +3441,29 @@ pub(crate) async fn with_fleet(state: &AppState, local: InboxResponse) -> InboxR
     merge_fleet_inboxes(local, reads)
 }
 
+/// A connected server's `serverOrigin`: its catalog `url` as a base URL a
+/// browser opens an item under (`specs/REST-Service/API.md` § Inbox;
+/// approved 2026-12-10). Scheme, host, port and any path prefix are kept;
+/// userinfo, query, fragment and a trailing `/` are dropped. The catalog
+/// already lists the URL so (`GET /api/v1/fleet/servers`); it is parsed again
+/// here so that no credential can reach a client through this field whatever
+/// the catalog holds. A URL a browser could not open (not `http`/`https`, no
+/// host, unparseable) gives none rather than a link that leads nowhere.
+///
+/// URL parsing follows the WHATWG URL Standard (<https://url.spec.whatwg.org/>),
+/// which also lowercases the scheme and host and drops a default port.
+pub(crate) fn server_origin(url: &str) -> Option<String> {
+    let mut parsed = url::Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
+        return None;
+    }
+    parsed.set_username("").ok()?;
+    parsed.set_password(None).ok()?;
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    Some(parsed.as_str().trim_end_matches('/').to_string())
+}
+
 /// Every connected server's inbox, read side by side, each within
 /// [`FLEET_INBOX_TIMEOUT`], or the reason it could not be read.
 async fn read_fleet_inboxes(
@@ -3451,7 +3475,16 @@ async fn read_fleet_inboxes(
             let read =
                 tokio::time::timeout(FLEET_INBOX_TIMEOUT, upstream.inbox(&server.name)).await;
             let result = match read {
-                Ok(Ok(inbox)) => Ok(inbox),
+                Ok(Ok(mut inbox)) => {
+                    // Each of the server's items opens under its base URL;
+                    // whatever the server itself set is replaced, as `server`
+                    // is in the merge.
+                    let origin = server_origin(&server.url);
+                    for item in &mut inbox.items {
+                        item.server_origin.clone_from(&origin);
+                    }
+                    Ok(inbox)
+                }
                 Ok(Err(error)) => Err(crate::error::ServerError::from(error).to_string()),
                 Err(_) => Err(format!(
                     "its inbox did not answer within {} s",

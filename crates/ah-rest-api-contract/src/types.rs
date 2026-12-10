@@ -4030,6 +4030,14 @@ pub struct InboxItem {
     /// the daemon's own items. The pair (`server`, `id`) identifies an item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<String>,
+    /// The base URL of the connected server the item lives on, alongside
+    /// `server`: the catalog entry's `url` with any path prefix, and no
+    /// userinfo, query, fragment or trailing `/`. A client opens an item with
+    /// no `session` under it (an `unreviewed_note` at
+    /// `<serverOrigin>/notes?note=<id>`). Absent for the daemon's own items
+    /// (`specs/REST-Service/API.md` § Inbox; approved 2026-12-10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_origin: Option<String>,
     /// The request the agent parked under, when it named one: the feedback
     /// request an answer to the item resolves (not an LLM request id). A
     /// Manager's scheduler on another server reads it, and so this and the

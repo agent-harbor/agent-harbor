@@ -51,6 +51,7 @@ fn item(session: &str, position: u32, server: Option<&str>) -> InboxItem {
         cache_warmth: None,
         budget: None,
         server: server.map(str::to_string),
+        server_origin: None,
         request_id: None,
         manager: None,
         manager_role: None,

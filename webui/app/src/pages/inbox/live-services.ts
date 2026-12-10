@@ -20,7 +20,7 @@ import { inboxItemPath, useInbox } from '../../contexts/InboxContext';
 import { usePlatform } from '../../contexts/PlatformContext';
 import { apiClient } from '../../lib/api';
 import { createRestSessionSearchServices } from '@agent-harbor/webui-shared/lib/session-search-results';
-import { requestScopeQuery } from '../../lib/inbox-page-path';
+import { followInboxHref, requestScopeQuery } from '../../lib/inbox-page-path';
 import { getAppMenuSections } from '../../lib/nav-registry';
 import { createLiveWorkspaceSwitcherServices } from '../../lib/workspace-switcher-live';
 import { currentRequestScope } from '../../state/live-store';
@@ -38,7 +38,7 @@ export function createLiveInboxPageServices(
   const [searchParams, setSearchParams] = useSearchParams();
   return {
     readInbox: () => apiClient.getInbox(currentRequestScope()),
-    openItem: item => (inbox ? inbox.open(item) : navigate(inboxItemPath(item))),
+    openItem: item => (inbox ? inbox.open(item) : followInboxHref(inboxItemPath(item), navigate)),
     ...(inbox ? { approveBudget: inbox.approveBudget } : {}),
     changes: createLiveTaskChangesApi(),
     cards: createLiveInboxCardServices(),

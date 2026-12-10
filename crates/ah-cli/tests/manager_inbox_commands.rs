@@ -158,6 +158,7 @@ fn item(id: &str, kind: InboxItemKind, session: &str, request_id: Option<&str>) 
         cache_warmth: None,
         budget: None,
         server: None,
+        server_origin: None,
         request_id: request_id.map(str::to_string),
         manager: None,
         manager_role: None,

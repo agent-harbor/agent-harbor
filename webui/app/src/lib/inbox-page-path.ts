@@ -34,19 +34,41 @@ export function inboxPageHref(item?: string, scope: Record<string, string> = {})
  * - an `unreviewed_note` of this hub: the Notes page focused on the note,
  *   `/notes?note=<note id>` (specs/Inbox-Prioritization.md § Inbox Items,
  *   "Only the user acts on it");
- * - any other item without a session (a connected server's note, whose hub
- *   this page cannot open; a call's verdict no session raised): the inbox
- *   page focused on it, where its card shows it.
+ * - a connected server's `unreviewed_note`, on a daemon's merged inbox: that
+ *   hub's Notes page, `<serverOrigin>/notes?note=<note id>`, an absolute URL
+ *   ({@link followInboxHref}; § "A fleet's inbox through the local daemon",
+ *   "Acting on an item"). The hub asks the user to sign in if it needs to;
+ * - any other item without a session (a connected server's note with no
+ *   `serverOrigin`; a call's verdict no session raised): the inbox page
+ *   focused on it, where its card shows it.
  */
 export function inboxItemHref(item: InboxItem, scope: Record<string, string> = {}): string {
   if (item.session) {
     const query = new URLSearchParams(scope).toString();
     return `/tasks/${encodeURIComponent(item.session.id)}${query ? `?${query}` : ''}`;
   }
-  if (item.kind === 'unreviewed_note' && item.note && !item.server) {
-    return `/notes?${new URLSearchParams({ note: item.note.id }).toString()}`;
+  if (item.kind === 'unreviewed_note' && item.note) {
+    const notePath = `/notes?${new URLSearchParams({ note: item.note.id }).toString()}`;
+    if (!item.server) return notePath;
+    // The page's scope is this daemon's, not the hub's, so it is not carried.
+    if (item.serverOrigin) return `${item.serverOrigin}${notePath}`;
   }
   return inboxPageHref(inboxItemKey(item), scope);
+}
+
+/**
+ * Follow an href {@link inboxItemHref} built: this app's own path through
+ * the router (`route`), and another hub's page, an absolute `http(s)` URL the
+ * router cannot open, as a document load (`load`, by default
+ * `window.location.assign`).
+ */
+export function followInboxHref(
+  href: string,
+  route: (path: string) => void,
+  load: (url: string) => void = url => window.location.assign(url),
+): void {
+  if (/^https?:\/\//i.test(href)) load(href);
+  else route(href);
 }
 
 /**
