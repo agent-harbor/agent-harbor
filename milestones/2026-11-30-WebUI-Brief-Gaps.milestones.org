@@ -162,6 +162,8 @@
 *** Outstanding Tasks
     - [X] Make the test above pass and change its =it.fails= to =it=.
     - [ ] Question for the spec owner: the task page passes neither the viewer (=self=) nor the owner to =ActivityFeed=. The owner is served by =GET /api/v1/sessions/{id}/participants= (a roster entry of kind =owner= with =ah_user_id=) but the REST =Session= carries no owner, and no response names the viewer's account id to the page. Should the task page read the roster for the owner, and where should the viewer's account id come from? Until then the page relies on the stream's =participant= events.
+    - [ ] Decision for the spec owner (FST-1 does not make it): is the session's owner "another human participant" when the viewer's account id is unknown (every page today)? The code says no (the owner may be the viewer) unless the viewer is a shared link's guest or a known different account. But owner roster entries are not one person per session: any authenticated REST caller that prompts without =from= is recorded as kind =owner= under its own principal, and deliveries record a placeholder owner (=participant_id= =owner=, no =ah_user_id=). So two teammates prompting the same session leave every unattributed row reading You. One option is that two or more distinct owner =ah_user_id=s make the session shared, ignoring entries without one.
+    - [ ] Note for the spec owner: with =guest=, every unattributed row is an operator's, including a co-driver's own messages through =POST /shared/{id}/drive= if they are recorded without a =user_id=, and the owner opening their own share link. Both follow FST-1 as written.
     - [ ] Run the =ah=-recorded feed suites named above on a fleet host.
 
 ** WBG-M7: Rows after a pending fork keep readable text
