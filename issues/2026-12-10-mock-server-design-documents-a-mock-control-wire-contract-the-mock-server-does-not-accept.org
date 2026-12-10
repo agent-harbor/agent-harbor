@@ -1,0 +1,71 @@
+#+TITLE: Mock-Server-Design.md documents a mock-control wire contract (=tenant_id=, a nested =matcher=) that the mock server does not accept
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
+  :area: =specs/Mock-Server-Design.md=, =specs/WebUI-Testing-Architecture.md= §mock server; =crates/ah-rest-server/src/mock_control.rs=
+  :severity: medium
+  :END:
+
+* Observed
+
+  The =/__mock__/*= control routes exist (=mock_control_router= in
+  =crates/ah-rest-server/src/mock_control.rs=), but their request
+  shapes are not the ones the spec documents:
+
+  - Every body and query (=ExpectRequestBody=, =StateRequestBody=,
+    =ResetQuery=, =RequestsQuery=) requires =org_id=. No struct has
+    a =tenant_id= field, so a request written from the spec is
+    rejected with a deserialization error (missing =org_id=).
+  - =POST /__mock__/expect= takes a *flat* body
+    ={org_id, project_id?, owner?, method?, url_pattern: <string>, response: {status, body, headers?}}=.
+    The spec's nested =matcher: {method, url_pattern: {type, value}, headers}=
+    and =response.lifecycle= are not read.
+  - =DELETE /__mock__/reset= also returns =tenant_removed= and
+    =owners_remaining=, and takes an =owner= that scopes the reset to
+    one test context. The spec mentions neither the response fields
+    nor the =owner= parameter (UNSPECIFIED).
+  - The server has more control routes than the spec lists
+    (=GET /__mock__/state=, =push-events=, =push-pty=,
+    =terminal-input=, =emit-link-spans=; =account-limits=,
+    =ui-login-code= and =spend-turns= in sibling modules). None are
+    in Mock-Server-Design.md (UNSPECIFIED).
+
+  The TypeScript helper (=webui/e2e-tests/test-helpers/mock-server.ts=)
+  sends =org_id=, so the code and its client agree with each other.
+  Only the spec is out of step.
+
+* Expected
+
+  [[file:../specs/Mock-Server-Design.md][Mock-Server-Design.md]] §"API Endpoints" specifies =tenant_id=
+  (required) and =project_id= for =expect=, =state=, =reset= and
+  =requests=, and a nested =matcher= object for =expect=.
+  [[file:../specs/WebUI-Testing-Architecture.md][WebUI-Testing-Architecture.md]] repeats the =tenant_id= model
+  and sends readers to Mock-Server-Design.md "for full API
+  documentation". The spec's §"Implementation Phases" lists every
+  phase as unchecked (=[ ]=), but phases 1 and 2 are implemented.
+
+* Evidence
+
+  Inferred from source at =agents= 18049258: the =*RequestBody= /
+  =*Query= structs and =mock_control_router= in
+  =crates/ah-rest-server/src/mock_control.rs=. The spec has not
+  changed since the 2026-09-18 restructure (=401c94800c=).
+
+  Test idea: =curl -X POST $MOCK/__mock__/expect -d '<the spec's example body>'=
+  against =ah-rest-server='s =mock_server= binary. It returns 4xx
+  (missing field =org_id=). The same call with =org_id= and a flat
+  =url_pattern= returns ={expectation_id, status: "created"}=.
+
+* Suggested direction
+
+  The code and its helper are consistent, so the likely fix is to
+  rewrite the spec's endpoint section to the implemented contract
+  (=org_id=, flat expectation, =owner=-scoped reset, the extra
+  routes) and to update its phase checklist. The missing matcher and
+  lifecycle features are a separate question: see the related issue.
+
+* Related
+
+  - =issues/2026-12-10-mock-expectations-match-only-method-and-a-url-substring-not-the-specified-matchers-lifecycles-and-delays.org=
