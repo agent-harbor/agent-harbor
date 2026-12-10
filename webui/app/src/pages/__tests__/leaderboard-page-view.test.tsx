@@ -31,13 +31,13 @@ import type { LeaderboardServices } from '../leaderboard/services';
 
 afterEach(cleanup);
 
-/** Each test's own log, written on every run (AGENTS.md "Test writing guidelines"). */
+/** A unique log file for one test; its path goes in the assertion messages. */
 function writeTestLog(name: string, lines: string[]): string {
-  const dir = resolve(process.cwd(), 'test-results', 'logs');
-  mkdirSync(dir, { recursive: true });
-  const path = resolve(dir, `leaderboard-page-view-${name}-${randomUUID()}.log`);
+  const logDir = resolve(process.cwd(), '../../target/test-logs/webui');
+  mkdirSync(logDir, { recursive: true });
+  const path = resolve(logDir, `leaderboard-${name}-${Date.now()}-${randomUUID()}.log`);
   writeFileSync(path, `${lines.join('\n')}\n`);
-  return path;
+  return `log: ${path}`;
 }
 
 function renderPage(
@@ -67,10 +67,13 @@ describe('LeaderboardPageView', () => {
       },
     );
     const banner = await screen.findByTestId('leaderboard-error');
-    writeTestLog('error', [banner.textContent ?? '']);
-    expect(banner.getAttribute('role')).toBe('alert');
-    expect(banner.textContent).toContain('The hub answered 503');
-    expect(screen.queryByText('No battles yet')).toBeNull();
+    const log = writeTestLog('error', [
+      'services=the first read rejects, a retry succeeds, a later read rejects',
+      `banner=${banner.textContent ?? ''}`,
+    ]);
+    expect(banner.getAttribute('role'), log).toBe('alert');
+    expect(banner.textContent, log).toContain('The hub answered 503');
+    expect(screen.queryByText('No battles yet'), log).toBeNull();
     expect(screen.queryByTestId('leaderboard-table')).toBeNull();
 
     fail = false;
@@ -84,26 +87,30 @@ describe('LeaderboardPageView', () => {
     fireEvent.change(screen.getByLabelText('Period'), { target: { value: '30d' } });
     fireEvent.change(screen.getByLabelText('Period'), { target: { value: 'all' } });
     const stale = await screen.findByTestId('leaderboard-error');
-    expect(stale.textContent).toContain(STAND_IN_LEADERBOARDS.coding!.lastUpdated);
-    expect(screen.getByTestId('leaderboard-table').hasAttribute('data-stale')).toBe(true);
-    expect(screen.queryByText('No battles yet')).toBeNull();
+    expect(stale.textContent, log).toContain(STAND_IN_LEADERBOARDS.coding!.lastUpdated);
+    expect(screen.getByTestId('leaderboard-table').hasAttribute('data-stale'), log).toBe(true);
+    expect(screen.queryByText('No battles yet'), log).toBeNull();
   });
 
   it('shows skeleton rows while the first read runs, and the empty board only after an empty read', async () => {
+    const log = writeTestLog('loading', [
+      'services=a read that never answers; control: a read with no ratings',
+    ]);
     renderPage({ category: 'coding' }, { pending: true });
     const table = screen.getByTestId('leaderboard-table');
-    expect(table.getAttribute('aria-busy')).toBe('true');
-    expect(table.querySelectorAll('[data-skeleton]').length).toBeGreaterThan(0);
-    expect(screen.queryByText('No battles yet')).toBeNull();
+    expect(table.getAttribute('aria-busy'), log).toBe('true');
+    expect(table.querySelectorAll('[data-skeleton]').length, log).toBeGreaterThan(0);
+    expect(screen.queryByText('No battles yet'), log).toBeNull();
     cleanup();
 
     // Control: a read that succeeds with no ratings is the empty board.
     renderPage({ category: 'coding' }, { empty: true });
-    expect(await screen.findByText('No battles yet')).toBeTruthy();
-    expect(screen.queryByTestId('leaderboard-error')).toBeNull();
+    expect(await screen.findByText('No battles yet'), log).toBeTruthy();
+    expect(screen.queryByTestId('leaderboard-error'), log).toBeNull();
   });
 
   it('sorts by a clicked header, which names its direction in aria-sort', async () => {
+    writeTestLog('sort', ['stand-in coding ratings; click Win rate twice']);
     renderPage({ category: 'coding' });
     await screen.findByText(CODING_RATINGS[0]!.modelName);
     expect(headerOf('ELO').getAttribute('aria-sort')).toBe('descending');
@@ -125,6 +132,7 @@ describe('LeaderboardPageView', () => {
   });
 
   it('filters coding by task type; Research has its own ratings and no coding filters', async () => {
+    writeTestLog('filters', ['stand-in ratings; the coding filters, then the Research tab']);
     renderPage({ category: 'coding' });
     await screen.findByText(CODING_RATINGS[0]!.modelName);
     const taskType = screen.getByLabelText('Task type') as HTMLSelectElement;
