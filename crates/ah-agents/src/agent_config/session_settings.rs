@@ -49,6 +49,7 @@ use ah_scenario_format::agent_question::config_facet::session_settings::{
 use ah_scenario_format::agent_question::config_facet::{ConfigFacet, ConfigSupport, NativeForm};
 use serde_json::{Map, Value};
 
+use super::agent_sandbox::FieldLoss;
 use super::delivery::{
     AgentHome, DeliveryPlanner, LaunchSite, NO_SESSION_PRIVATE_LOCATION, NativeSites,
 };
@@ -219,6 +220,24 @@ impl Effect {
 pub(super) struct Planned {
     pub(super) line: ReportLine,
     pub(super) effects: Vec<Effect>,
+    /// How the line reads if delivery cannot place its effects after all:
+    /// set for an `agent-sandbox` field ([`FieldLoss`]), whose narrowing
+    /// value lost is a weakening; `None` for every other line, which is then
+    /// plain `unsupported` with the reason.
+    loss: Option<FieldLoss>,
+}
+
+impl Planned {
+    /// The line's value does not reach the agent after all, for `reason`.
+    fn lose(&mut self, reason: &str) {
+        match self.loss {
+            Some(loss) => loss.refuse(&mut self.line, reason),
+            None => {
+                self.line.result = ReportResult::Unsupported;
+                self.line.detail = reason.to_string();
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -259,6 +278,7 @@ impl Outputs {
         self.planned.push(Planned {
             line: line(key, name, layer, result, detail),
             effects: Vec::new(),
+            loss: None,
         });
     }
 
@@ -279,7 +299,16 @@ impl Outputs {
         self.planned.push(Planned {
             line: line(key, name, layer, result, detail),
             effects,
+            loss: None,
         });
+    }
+
+    /// How the last planned line reads if delivery cannot place its effects
+    /// after all ([`Planned::lose`]).
+    pub(super) fn on_loss(&mut self, loss: FieldLoss) {
+        if let Some(planned) = self.planned.last_mut() {
+            planned.loss = Some(loss);
+        }
     }
 
     /// Plan `writes` for one line: render them, or report the line
@@ -409,9 +438,7 @@ impl Outputs {
                     for placement in &placed {
                         delivery.withdraw(placement);
                     }
-                    let planned = &mut self.planned[index];
-                    planned.line.result = ReportResult::Unsupported;
-                    planned.line.detail = reason;
+                    self.planned[index].lose(&reason);
                     break;
                 }
             }
@@ -628,8 +655,7 @@ impl Outputs {
                 _ => None,
             });
             if let Some(reason) = refusal {
-                planned.line.result = ReportResult::Unsupported;
-                planned.line.detail = reason;
+                planned.lose(&reason);
             }
         }
     }
@@ -662,19 +688,17 @@ impl Outputs {
                 }
             });
             if let Some(reason) = refusal {
-                planned.line.result = ReportResult::Unsupported;
-                planned.line.detail = reason;
+                planned.lose(&reason);
             }
         }
     }
 
     /// Turn every delivering line with an effect matching `needs` into an
-    /// `unsupported` line with `reason`.
+    /// `unsupported` line with `reason` ([`Planned::lose`]).
     fn refuse_where(&mut self, needs: impl Fn(&Effect) -> bool, reason: &str) {
         for planned in &mut self.planned {
             if planned.line.result.reached_agent() && planned.effects.iter().any(&needs) {
-                planned.line.result = ReportResult::Unsupported;
-                planned.line.detail = reason.to_string();
+                planned.lose(reason);
             }
         }
     }

@@ -306,13 +306,32 @@ childProcess.execFileSync = function patchedExecFileSync(file, args, options) {
         Ok(false)
     }
 
+    /// The sandbox mode `agent-config.agent-sandbox` chose for this launch:
+    /// the value of its `--sandbox enabled|disabled` argument among the
+    /// agent-config arguments (`crate::agent_config::agent_sandbox`), the last
+    /// one when repeated. Only the two modes Cursor's `cli-config.json`
+    /// accepts are taken: an unknown value there makes Cursor discard the
+    /// whole file.
+    fn agent_config_sandbox_mode(agent_config_args: &[String]) -> Option<&str> {
+        agent_config_args
+            .windows(2)
+            .rev()
+            .find(|pair| pair[0] == "--sandbox")
+            .map(|pair| pair[1].as_str())
+            .filter(|mode| matches!(*mode, "enabled" | "disabled"))
+    }
+
     /// Write the minimal Cursor CLI config needed for the local mock server.
     ///
     /// Cursor's agent stream prefers HTTP/2 unless `network.useHttp1ForAgent`
     /// is set. The mock server intentionally serves HTTP/1.1, so tests opt in
     /// with `AH_CURSOR_FORCE_HTTP1_AGENT=1` rather than mutating real user
     /// Cursor configuration.
-    fn configure_mock_cli_config(home_dir: &Path) -> AgentResult<()> {
+    ///
+    /// `sandbox_mode` is the mode `agent-config.agent-sandbox` chose
+    /// ([`Self::agent_config_sandbox_mode`]); without one the launcher keeps
+    /// its own choice, the sandbox off.
+    fn configure_mock_cli_config(home_dir: &Path, sandbox_mode: Option<&str>) -> AgentResult<()> {
         let cursor_dir = home_dir.join(".cursor");
         std::fs::create_dir_all(&cursor_dir).map_err(|e| {
             AgentError::ConfigCreationFailed(format!(
@@ -394,7 +413,19 @@ childProcess.execFileSync = function patchedExecFileSync(file, args, options) {
             .remove("sandbox")
             .and_then(|value| value.as_object().cloned())
             .unwrap_or_default();
-        sandbox.insert("mode".to_string(), serde_json::json!("disabled"));
+        // The launcher's own choice turns Cursor's sandbox off: Agent Harbor
+        // confines the session (`specs/Shared-Agent-Configuration/Agent-Sandbox.md`).
+        // When `agent-config.agent-sandbox` set the mode, the launch carries it
+        // as `--sandbox <mode>`, and `sandbox.mode` here, Cursor's other source
+        // of the mode (`docs/research/Agent-Configuration-Survey-2026-12/
+        // Agent-Specific-Concepts.md` § Cursor CLI), agrees with the flag
+        // instead of contradicting it: no measurement of which of the two
+        // Cursor honours first is recorded. The network stays the launcher's,
+        // as the spec's Cursor CLI row says.
+        sandbox.insert(
+            "mode".to_string(),
+            serde_json::json!(sandbox_mode.unwrap_or("disabled")),
+        );
         sandbox.insert("networkAccess".to_string(), serde_json::json!("allow_all"));
         config.insert("sandbox".to_string(), serde_json::Value::Object(sandbox));
 
@@ -883,7 +914,10 @@ impl AgentExecutor for CursorAgent {
                 || force_file_credentials
                 || cursor_endpoint.is_some())
         {
-            Self::configure_mock_cli_config(&config.home_dir)?;
+            Self::configure_mock_cli_config(
+                &config.home_dir,
+                Self::agent_config_sandbox_mode(&config.agent_config_args),
+            )?;
         }
 
         if let Some(model) = &config.model {
@@ -959,6 +993,13 @@ impl AgentExecutor for CursorAgent {
         // native-TUI harness instead pre-seeds cursor's `.workspace-trusted` marker
         // in the workspace's `.cursor/` dir (see the harness's
         // `write_cursor_native_tui_config`), which cursor honors without a flag.
+
+        // Shared Agent Configuration's launch arguments (`crate::agent_config`:
+        // the agent's own sandbox as `--sandbox enabled|disabled`, additional
+        // directories as `--add-dir`), which the launch report calls
+        // delivered. After the launcher's own flags and before the operator's,
+        // so an operator argument for the same flag has the last word.
+        cmd.args(&config.agent_config_args);
 
         // The operator's arguments after `--`, verbatim, ahead of the
         // positional prompt below.

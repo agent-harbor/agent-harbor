@@ -22,6 +22,14 @@
 //! loosens (a writable path, an allowed domain, `enabled = false`) and has no
 //! form leaves the agent stricter than asked: `unsupported`, never a
 //! weakening.
+//!
+//! A field planned in the agent's form can still be lost at delivery: the
+//! agent's settings have no location this launch can use (MiniMax Code's
+//! runtime settings, a settings file in the user's own home), or this
+//! launch's command takes no such flag (an ACP launch, a flag of the other
+//! launch mode). Delivery then reports it as this module reports a field
+//! with no form ([`FieldLoss`]), never as plain `unsupported`: a narrowing
+//! value lost is a weakening all the same.
 
 use std::path::PathBuf;
 
@@ -37,7 +45,7 @@ use serde_json::{Value, json};
 
 use super::delivery::NativeSites;
 use super::promoted_forms::{PlanContext, promoted_form, toml_inline};
-use super::report::ReportResult;
+use super::report::{ReportLine, ReportResult};
 use super::session_settings::{Effect, Facets, Outputs, doc_label, dotted};
 
 /// One field's plan: its effects, how the report names them, and its loss.
@@ -54,6 +62,43 @@ struct FieldRefusal {
 }
 
 type Planned = Result<FieldPlan, FieldRefusal>;
+
+/// How a planned field reads if delivery loses it after all (no location
+/// for the agent's settings, a flag this launch's command does not take):
+/// as a field with no form does (§ Translation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FieldLoss {
+    /// The field's value narrows the agent, so losing it weakens the sandbox.
+    weakening: bool,
+    /// The table's `strict = true` is in effect: a weakening fails the launch.
+    strict: bool,
+}
+
+impl FieldLoss {
+    /// Report `line` as not reaching the agent, for `reason`.
+    pub(super) fn refuse(self, line: &mut ReportLine, reason: &str) {
+        line.result = ReportResult::Unsupported;
+        line.detail = lost_detail(reason, self.weakening);
+        if self.strict && self.weakening {
+            require(line);
+        }
+    }
+}
+
+/// The detail of a field that does not reach the agent, for `reason`.
+fn lost_detail(reason: &str, weakening: bool) -> String {
+    if weakening {
+        format!("weakening: {reason}")
+    } else {
+        format!("{reason} (the agent stays stricter than asked)")
+    }
+}
+
+/// Make a weakening line fail the launch (`strict = true`).
+fn require(line: &mut ReportLine) {
+    line.required = true;
+    line.detail.push_str("; `strict = true` fails the launch");
+}
 
 fn fs_id(value: SandboxFilesystem) -> &'static str {
     match value {
@@ -174,13 +219,16 @@ pub(super) fn plan(
             // A partial feature names what some values lose; the shape
             // reports the loss of the value at hand (an allow-list delivered
             // as off), so a value the agent carries exactly is delivered.
-            Ok(plan) => out.deliver(key, name, &layer, plan.loss, plan.native, plan.effects),
+            // Delivery may still lose it (see the module documentation).
+            Ok(plan) => {
+                out.deliver(key, name, &layer, plan.loss, plan.native, plan.effects);
+                out.on_loss(FieldLoss {
+                    weakening: weakens,
+                    strict,
+                });
+            }
             Err(refusal) => {
-                let reason = if refusal.weakening {
-                    format!("weakening: {}", refusal.reason)
-                } else {
-                    format!("{} (the agent stays stricter than asked)", refusal.reason)
-                };
+                let reason = lost_detail(&refusal.reason, refusal.weakening);
                 out.refuse(key, name, &layer, ReportResult::Unsupported, reason);
                 mark_required(out, strict && refusal.weakening);
             }
@@ -209,8 +257,7 @@ pub(super) fn plan(
 fn mark_required(out: &mut Outputs, required: bool) {
     if required {
         if let Some(planned) = out.planned.last_mut() {
-            planned.line.required = true;
-            planned.line.detail.push_str("; `strict = true` fails the launch");
+            require(&mut planned.line);
         }
     }
 }

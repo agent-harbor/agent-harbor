@@ -664,6 +664,18 @@ impl MinimaxCodeAgent {
         }
     }
 
+    /// Append the arguments that follow the launcher's own and precede the
+    /// prompt: Shared Agent Configuration's launch arguments
+    /// (`crate::agent_config`: `--max-steps` and `--timeout` for `mcode exec`,
+    /// `--tui-mode` for the TUI, each planned for this launch's mode), which
+    /// the launch report calls delivered, then the operator's own
+    /// (`ah minimax-code … -- ARGS`), so an operator argument for the same
+    /// flag has the last word.
+    fn append_launch_arguments(cmd: &mut Command, config: &AgentLaunchConfig) {
+        cmd.args(&config.agent_config_args);
+        crate::passthrough_args::append(cmd, &config.passthrough_args);
+    }
+
     /// Build the command for `mode` without spawning it.
     pub async fn prepare_launch_mode(
         &self,
@@ -696,7 +708,7 @@ impl MinimaxCodeAgent {
                 if let Some(id) = session {
                     cmd.arg("--session").arg(id);
                 }
-                crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
+                Self::append_launch_arguments(&mut cmd, &config);
                 if let Some(prompt) = prompt {
                     // `--` keeps a prompt that starts with `-` a positional.
                     cmd.arg("--").arg(prompt);
@@ -716,14 +728,14 @@ impl MinimaxCodeAgent {
                 if let Some(id) = session {
                     cmd.arg("--session").arg(id);
                 }
-                crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
+                Self::append_launch_arguments(&mut cmd, &config);
                 if let Some(prompt) = prompt {
                     cmd.arg("--").arg(prompt);
                 }
             }
             MinimaxCodeLaunchMode::Acp => {
                 cmd.arg("acp");
-                crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
+                Self::append_launch_arguments(&mut cmd, &config);
             }
         }
         Self::apply_env(&mut cmd, &config);

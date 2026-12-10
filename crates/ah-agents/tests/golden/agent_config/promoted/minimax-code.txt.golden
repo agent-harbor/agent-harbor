@@ -34,10 +34,10 @@ report:
   ui.tips | unsupported | unverified: `showTips` lives in a TUI settings file read after login
   ui.screen | unsupported | this is a non-interactive launch, and `--tui-mode` is taken by an interactive launch only
   ui.transcript-detail | unsupported | no MiniMax Code transcript detail setting was found
-  agent-sandbox.enabled | unsupported | MiniMax Code reads it from its runtime settings, whose session-private location is not known (`mcode exec --config` names one for `exec` only and was not measured)
-  agent-sandbox.filesystem | unsupported | MiniMax Code reads it from its runtime settings, whose session-private location is not known (`mcode exec --config` names one for `exec` only and was not measured)
-  agent-sandbox.denied-paths | unsupported | MiniMax Code reads it from its runtime settings, whose session-private location is not known (`mcode exec --config` names one for `exec` only and was not measured)
-  agent-sandbox.network | unsupported | MiniMax Code reads it from its runtime settings, whose session-private location is not known (`mcode exec --config` names one for `exec` only and was not measured)
+  agent-sandbox.enabled | unsupported | weakening: MiniMax Code reads it from its runtime settings, whose session-private location is not known (`mcode exec --config` names one for `exec` only and was not measured)
+  agent-sandbox.filesystem | unsupported | weakening: MiniMax Code reads it from its runtime settings, whose session-private location is not known (`mcode exec --config` names one for `exec` only and was not measured)
+  agent-sandbox.denied-paths | unsupported | weakening: MiniMax Code reads it from its runtime settings, whose session-private location is not known (`mcode exec --config` names one for `exec` only and was not measured)
+  agent-sandbox.network | unsupported | weakening: MiniMax Code reads it from its runtime settings, whose session-private location is not known (`mcode exec --config` names one for `exec` only and was not measured)
   agent-sandbox.allowed-domains | unsupported | MiniMax Code's sandbox has no allowed-domain list (the agent stays stricter than asked)
   lsp.enabled | unsupported | MiniMax Code has no language-server support
   lsp.servers.rust-analyzer | unsupported | MiniMax Code has no language-server support

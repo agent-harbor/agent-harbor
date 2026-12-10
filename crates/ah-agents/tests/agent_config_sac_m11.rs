@@ -1695,3 +1695,325 @@ fn sac_m11_promoted_goldens_per_agent() {
         assert_eq!(actual, expected, "the plan differs from {}", path.display());
     }
 }
+
+// ---------------------------------------------------------------------------
+// The launch carries what the report delivers
+// ---------------------------------------------------------------------------
+//
+// A line the report calls delivered through a launch argument must be on the
+// agent's command line
+// (`issues/2026-12-10-the-cursor-cli-and-minimax-code-launchers-drop-the-agent-config-launch-arguments-the-report-calls-delivered.org`).
+// These tests plan with the real translator, hand the plan's arguments to the
+// real launcher the way `ah` does (`AgentLaunchConfig::agent_config_args`,
+// `ah-cli`'s `apply_to_launch`), and read the command the launcher builds;
+// nothing is started.
+
+/// The prompt every launch below carries, last on its command line.
+const PROMPT: &str = "fix the failing test";
+
+/// An argument of the operator's (`ah <agent> … -- ARGS`), which the
+/// launchers place after the agent-config arguments.
+const OPERATOR_ARG: &str = "--operator-argument";
+
+/// The command a launcher built: its arguments, and the names of the
+/// variables it sets or removes. The values are left out: a launcher may hand
+/// the agent a credential from the environment, and these tests print what
+/// they capture.
+#[derive(Debug)]
+struct Built {
+    argv: Vec<String>,
+    env: Vec<String>,
+}
+
+impl Built {
+    fn of(command: &tokio::process::Command) -> Self {
+        let command = command.as_std();
+        Self {
+            argv: command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect(),
+            env: command
+                .get_envs()
+                .map(|(name, _)| name.to_string_lossy().into_owned())
+                .collect(),
+        }
+    }
+
+    /// The JSON documents of the command's `--settings` arguments.
+    fn settings_documents(&self) -> Vec<Value> {
+        self.argv
+            .windows(2)
+            .filter(|pair| pair[0] == "--settings" && pair[1].starts_with('{'))
+            .map(|pair| serde_json::from_str(&pair[1]).expect("a JSON --settings document"))
+            .collect()
+    }
+}
+
+/// The launch configuration `ah` hands the adapter once the plan is made:
+/// `launch`'s managed home and workspace, the operator's argument, the
+/// prompt, and the plan's rule-1 arguments.
+fn launch_config(
+    launch: &Launch,
+    plan: &AgentConfigPlan,
+    interactive: bool,
+) -> ah_agents::AgentLaunchConfig {
+    let home = match &launch.context.home {
+        AgentHome::Managed(path) | AgentHome::Host(path) => path.clone(),
+    };
+    fs::create_dir_all(&home).expect("create the managed home");
+    let mut config = ah_agents::AgentLaunchConfig::new(&home)
+        .working_dir(&launch.context.workspace)
+        .copy_credentials(false)
+        .interactive(interactive)
+        .output_config(ah_domain_types::AgentOutputConfig {
+            output_format: ah_domain_types::OutputFormat::Text,
+            agent_ui_style: ah_domain_types::AgentUiStyle::Native,
+            non_interactive: !interactive,
+        })
+        .prompt(PROMPT);
+    config.passthrough_args = vec![OPERATOR_ARG.to_string()];
+    config.agent_config_args = plan.launch_args().to_vec();
+    config
+}
+
+/// The facts of a launch in the given mode, as `ah` reports them to the
+/// translator.
+fn launch_facts(interactive: bool) -> LaunchFacts {
+    LaunchFacts {
+        non_interactive: Some(!interactive),
+        ..LaunchFacts::default()
+    }
+}
+
+/// `argv` holds the plan's arguments `planned` as one run, in their order,
+/// after the launcher's own and before the operator's argument and the
+/// prompt.
+#[track_caller]
+fn assert_carries_planned_arguments(built: &Built, planned: &[String]) {
+    let argv = &built.argv;
+    assert!(!planned.is_empty(), "the plan has arguments to deliver");
+    let at =
+        argv.windows(planned.len())
+            .position(|window| window == planned)
+            .unwrap_or_else(|| {
+                panic!("the planned arguments {planned:?} are not on the command line {argv:?}")
+            });
+    let operator = argv
+        .iter()
+        .position(|arg| arg == OPERATOR_ARG)
+        .unwrap_or_else(|| panic!("the operator's argument is not in {argv:?}"));
+    let prompt = argv
+        .iter()
+        .rposition(|arg| arg == PROMPT)
+        .unwrap_or_else(|| panic!("the prompt is not in {argv:?}"));
+    assert!(
+        at + planned.len() <= operator && operator < prompt,
+        "the planned arguments come before the operator's and the prompt: {argv:?}"
+    );
+}
+
+/// Cursor CLI's own sandbox is the launch argument `--sandbox
+/// enabled|disabled` (`Agent-Sandbox.md` § Native forms) and its additional
+/// directories are `--add-dir`: the report calls both delivered, so the real
+/// launcher's command carries them, before the operator's arguments and the
+/// prompt.
+#[tokio::test]
+async fn sac_m11_agent_config_sandbox_reaches_the_cursor_cli_launch() {
+    use ah_agents::AgentExecutor as _;
+    let mut log = TestLog::new("sac_m11_agent_config_sandbox_reaches_the_cursor_cli_launch");
+    for (enabled, mode) in [(true, "enabled"), (false, "disabled")] {
+        let resolution = resolve_user(&format!(
+            "[agent-config]\nadditional-directories = [\"/opt/shared\"]\n\n\
+             [agent-config.agent-sandbox]\nenabled = {enabled}\n"
+        ));
+        let launch = Launch::new();
+        let plan = launch.plan(&resolution, AgentSoftware::CursorCli);
+        log.record(&format!("enabled = {enabled}: report"), &plan.report);
+        let sandbox = line(&plan, "agent-sandbox.enabled");
+        assert_eq!(sandbox.result, ReportResult::Delivered, "{sandbox:?}");
+        assert!(sandbox.detail.contains("--sandbox"), "{sandbox:?}");
+        assert_eq!(
+            line(&plan, "additional-directories /opt/shared").result,
+            ReportResult::Delivered
+        );
+        let planned = plan.launch_args();
+        assert!(has_pair(planned, "--sandbox", mode), "{planned:?}");
+        assert!(has_pair(planned, "--add-dir", "/opt/shared"), "{planned:?}");
+
+        let command = ah_agents::cursor::CursorAgent::new()
+            .prepare_launch(launch_config(&launch, &plan, false))
+            .await
+            .expect("prepare the Cursor CLI launch");
+        let built = Built::of(&command);
+        log.record(&format!("enabled = {enabled}: command"), &built);
+        assert!(has_pair(&built.argv, "--sandbox", mode), "{built:?}");
+        assert_carries_planned_arguments(&built, planned);
+    }
+}
+
+/// MiniMax Code takes `max-turns` and `headless-timeout` as the `mcode exec`
+/// flags `--max-steps` and `--timeout`, and `ui.screen` as the TUI's
+/// `--tui-mode` (`config_facet::promoted`): in each launch mode the real
+/// launcher's command carries the flags the plan delivers in that mode, and
+/// none of the other mode's.
+#[tokio::test]
+async fn sac_m11_agent_config_args_reach_the_minimax_code_launch() {
+    use ah_agents::AgentExecutor as _;
+    let mut log = TestLog::new("sac_m11_agent_config_args_reach_the_minimax_code_launch");
+    let resolution = resolve_user(
+        "[agent-config]\nmax-turns = 5\nheadless-timeout = \"30m\"\n\n\
+         [agent-config.ui]\nscreen = \"fullscreen\"\n",
+    );
+    for interactive in [false, true] {
+        let launch = Launch::new();
+        let plan = launch.plan_with(
+            &resolution,
+            AgentSoftware::MinimaxCode,
+            version_of(AgentSoftware::MinimaxCode),
+            &launch_facts(interactive),
+        );
+        log.record(
+            &format!("interactive = {interactive}: report"),
+            &plan.report,
+        );
+        let command = ah_agents::minimax_code::MinimaxCodeAgent::with_binary("mcode")
+            .prepare_launch(launch_config(&launch, &plan, interactive))
+            .await
+            .expect("prepare the MiniMax Code launch");
+        let built = Built::of(&command);
+        log.record(&format!("interactive = {interactive}: command"), &built);
+        let planned = plan.launch_args();
+        if interactive {
+            assert_ne!(built.argv.first().map(String::as_str), Some("exec"));
+            assert_eq!(line(&plan, "ui.screen").result, ReportResult::Delivered);
+            assert!(has_pair(planned, "--tui-mode", "fullscreen"), "{planned:?}");
+            assert!(
+                has_pair(&built.argv, "--tui-mode", "fullscreen"),
+                "{built:?}"
+            );
+            for exec_only in ["--max-steps", "--timeout"] {
+                assert!(!built.argv.iter().any(|arg| arg == exec_only), "{built:?}");
+            }
+        } else {
+            assert_eq!(built.argv.first().map(String::as_str), Some("exec"));
+            assert!(line(&plan, "max-turns").result.reached_agent());
+            assert_eq!(
+                line(&plan, "headless-timeout").result,
+                ReportResult::Delivered
+            );
+            assert!(has_pair(planned, "--max-steps", "5"), "{planned:?}");
+            assert!(has_pair(planned, "--timeout", "1800s"), "{planned:?}");
+            assert!(has_pair(&built.argv, "--max-steps", "5"), "{built:?}");
+            assert!(has_pair(&built.argv, "--timeout", "1800s"), "{built:?}");
+            assert!(
+                !built.argv.iter().any(|arg| arg == "--tui-mode"),
+                "{built:?}"
+            );
+        }
+        assert_carries_planned_arguments(&built, planned);
+    }
+}
+
+/// MiniMax Code reads its own sandbox only from its runtime settings, whose
+/// session-private location is not known (`Agent-Sandbox.md` § Native
+/// forms), so no field reaches the agent. A narrowing field is then a
+/// weakening, never delivered: `unsupported` with that word, and with
+/// `strict = true` the line is required, so the launch fails
+/// (§ Translation). A field that only loosens (`enabled = false`) leaves the
+/// agent stricter than asked: `unsupported`, never a weakening. Nothing of
+/// the table reaches the command.
+#[tokio::test]
+async fn sac_m11_agent_config_sandbox_lost_by_minimax_code_is_a_weakening() {
+    use ah_agents::AgentExecutor as _;
+    let mut log = TestLog::new("sac_m11_agent_config_sandbox_lost_by_minimax_code_is_a_weakening");
+    for strict in [false, true] {
+        let resolution = resolve_user(&format!(
+            "[agent-config.agent-sandbox]\nenabled = true\nfilesystem = \"read-only\"\n\
+             strict = {strict}\n"
+        ));
+        let launch = Launch::new();
+        let plan = launch.plan(&resolution, AgentSoftware::MinimaxCode);
+        log.record(&format!("strict = {strict}: report"), &plan.report);
+        for field in ["enabled", "filesystem"] {
+            let lost = line(&plan, &format!("agent-sandbox.{field}"));
+            assert_eq!(lost.result, ReportResult::Unsupported, "{lost:?}");
+            assert!(lost.detail.starts_with("weakening: "), "{lost:?}");
+            assert!(lost.detail.contains("runtime settings"), "{lost:?}");
+            assert_eq!(lost.required, strict, "{lost:?}");
+            assert_eq!(lost.fails_launch(), strict, "{lost:?}");
+        }
+        assert_eq!(
+            plan.report.launch_failures().len(),
+            if strict { 2 } else { 0 },
+            "{:#?}",
+            plan.report.lines
+        );
+        if !strict {
+            // With `strict = true` `ah` refuses the launch before building it.
+            let command = ah_agents::minimax_code::MinimaxCodeAgent::with_binary("mcode")
+                .prepare_launch(launch_config(&launch, &plan, false))
+                .await
+                .expect("prepare the MiniMax Code launch");
+            let built = Built::of(&command);
+            log.record("strict = false: command", &built);
+            // Nothing of the table reaches the command: no argument and no
+            // variable names a sandbox.
+            let names_sandbox = |text: &str| text.to_ascii_lowercase().contains("sandbox");
+            assert!(
+                !built.argv.iter().any(|arg| names_sandbox(arg)),
+                "{built:?}"
+            );
+            assert!(
+                !built.env.iter().any(|name| names_sandbox(name)),
+                "{built:?}"
+            );
+        }
+    }
+
+    let loosening = resolve_user("[agent-config.agent-sandbox]\nenabled = false\nstrict = true\n");
+    let plan = Launch::new().plan(&loosening, AgentSoftware::MinimaxCode);
+    log.record("enabled = false: report", &plan.report);
+    let lost = line(&plan, "agent-sandbox.enabled");
+    assert_eq!(lost.result, ReportResult::Unsupported, "{lost:?}");
+    assert!(!lost.detail.contains("weakening"), "{lost:?}");
+    assert!(
+        lost.detail.ends_with("(the agent stays stricter than asked)"),
+        "{lost:?}"
+    );
+    assert!(!lost.fails_launch(), "{lost:?}");
+}
+
+/// The control: Claude Code's launcher already carries the plan's arguments
+/// (its sandbox is `sandbox.*` in the `--settings` document it merges into
+/// its own), and keeps doing so: the report calls the sandbox delivered and
+/// the command's settings hold it.
+#[tokio::test]
+async fn sac_m11_agent_config_sandbox_reaches_the_claude_code_launch() {
+    use ah_agents::AgentExecutor as _;
+    let mut log = TestLog::new("sac_m11_agent_config_sandbox_reaches_the_claude_code_launch");
+    let resolution = resolve_user("[agent-config.agent-sandbox]\nenabled = true\n");
+    let launch = Launch::new();
+    let plan = launch.plan(&resolution, AgentSoftware::Claude);
+    log.record("report", &plan.report);
+    let sandbox = line(&plan, "agent-sandbox.enabled");
+    assert_eq!(sandbox.result, ReportResult::Delivered, "{sandbox:?}");
+    assert_eq!(
+        flag_document(&plan, "--settings")["sandbox"]["enabled"],
+        true
+    );
+
+    // A placeholder key passes the launcher's authentication preflight for a
+    // non-interactive launch, which would otherwise look for a login in the
+    // test's empty home (and the process environment is left alone).
+    let config = launch_config(&launch, &plan, false).api_key("not-a-real-key");
+    let command = ah_agents::claude::ClaudeAgent::with_binary_path("true")
+        .prepare_launch(config)
+        .await
+        .expect("prepare the Claude Code launch");
+    let built = Built::of(&command);
+    log.record("command", &built);
+    let settings = built.settings_documents();
+    assert!(
+        settings.iter().any(|document| document["sandbox"]["enabled"] == true
+            && document["sandbox"]["allowUnsandboxedCommands"] == false),
+        "the command's --settings hold the sandbox: {settings:#?}"
+    );
+}
