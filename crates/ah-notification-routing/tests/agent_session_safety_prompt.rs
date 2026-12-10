@@ -96,9 +96,11 @@ async fn test_a_parked_safety_prompt_lands_as_one_substrate_line() {
     );
 
     // The two facts a reader acts on: why the substrate would not answer, and
-    // which removal is waiting.
+    // which removal is waiting. The refusal is checked against its own clause,
+    // not a copy of its wording, so a reworded refusal cannot leave this test
+    // asserting text the summary no longer carries.
     assert!(
-        event.summary.contains("the session does not run in a sandbox")
+        event.summary.contains(GateRefusal::NotWriteConfined.clause())
             && event.summary.contains("rm removal confirmation")
             && event.summary.contains("request q-rm-7")
             && event.summary.contains("in 119s"),
