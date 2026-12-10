@@ -36,7 +36,7 @@
 //! the other objects. A caller that fails closed turns the alerts into
 //! [`SyncError::RelayIntegrity`] with
 //! [`SyncReport::ensure_relay_integrity`](crate::SyncReport::ensure_relay_integrity)
-//! (`ah credentials sync` then exits non-zero).
+//! (`ah credentials sync` does not do so yet).
 //!
 //! ## Floors and concurrent passes
 //!
@@ -50,8 +50,8 @@
 //! explicit user action below.
 //!
 //! An object without a floor at the relay vault the client talks to (never
-//! acknowledged there, a relay the client has just switched to, or one the
-//! ledger no longer holds) is synced as before.
+//! acknowledged there, a relay vault the client's configuration has just
+//! switched to, or one the ledger no longer holds) is synced as before.
 //!
 //! ## What floors cannot see yet
 //!

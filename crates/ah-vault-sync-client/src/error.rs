@@ -102,4 +102,30 @@ pub enum SyncError {
         /// id.
         violations: Vec<crate::integrity::RelayIntegrityViolation>,
     },
+
+    /// **Relay identity alert** (control 8, [`crate::floors`]): the bearer
+    /// token, which the relay's server issues and renews, names another vault
+    /// identity (org or user) than the one recorded for the client's
+    /// configured relay vault. The pass was refused before anything was
+    /// pushed or pulled, and the floors were kept: a token never starts fresh
+    /// floors. `violations` are the alerts the relay's listing raised against
+    /// those floors (a relay serving another vault lacks the objects this one
+    /// acknowledged). A legitimate change is accepted only by explicit user
+    /// action
+    /// ([`VaultSyncClient::accept_relay_identity`](crate::VaultSyncClient::accept_relay_identity));
+    /// configuring another server or vault starts fresh floors instead.
+    #[error(
+        "vault-sync relay identity alert: {relay}: {}; refused, the floors were kept (a \
+         legitimate identity change must be accepted explicitly)",
+        crate::floors::describe_refusal(.changes, .violations)
+    )]
+    RelayIdentityChanged {
+        /// The configured relay vault.
+        relay: crate::floors::RelayIdentity,
+        /// The token claims that name another identity than recorded.
+        changes: Vec<crate::floors::IdentityChange>,
+        /// The relay integrity alerts the relay's listing raised meanwhile,
+        /// ordered by object id.
+        violations: Vec<crate::integrity::RelayIntegrityViolation>,
+    },
 }

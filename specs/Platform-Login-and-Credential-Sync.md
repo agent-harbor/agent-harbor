@@ -640,6 +640,13 @@ membership/device metadata layer.
   authorized refresher's signature
   ([Authorized refresher, shared use](#authorized-refresher-shared-use)), which every member verifies against
   the admin-signed membership chain before accepting it.
+- **Relay integrity.** The server orders the versions, and the client does not
+  take its word for them: the version the server acknowledged for an object is
+  a floor, kept on each device per configured server and vault (never per
+  token claim). An object the server presents below its floor, or no longer
+  holds, is refused with an alert, and a pass whose token names another org or
+  user than the one recorded is refused whole
+  ([Credential-Threat-Model.md control 8](Credential-Threat-Model.md#3-controls-the-product-provides-or-must-provide)).
 - **Transport.** `ah-rest-client` with `AuthMethod::Bearer`; sync runs on `ah
 login`, on demand via `ah credentials sync`, and on a background interval in the
   daemon. SSE pushes invalidations so executors pick up refreshed tokens promptly.

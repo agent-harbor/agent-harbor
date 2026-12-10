@@ -1,4 +1,4 @@
-<!-- cspell:words LUKS exfiltrate exfiltrates Yubi YubiKey ykman -->
+<!-- cspell:words LUKS exfiltrate exfiltrates Yubi YubiKey ykman ahsec -->
 
 # Credential Threat Model — vault, sync relay and executors
 
@@ -113,7 +113,81 @@ rotating it everywhere.
    cross untrusted networks in clear text (T6).
 7. **Sandbox profiles that hide credential directories** from agents (T5).
 8. **Relay integrity:** clients detect version rollback or deletion of vault
-   objects (T6).
+   objects (T6), object by object, against the versions the relay acknowledged
+   (`ah_vault_sync_client::integrity` and `::floors`).
+   - **The floor.** A relay's versions only grow: a write must present the
+     stored version plus one, and the relay has no route that deletes an
+     object. So the version a relay acknowledged for an object (a put it stored
+     at the version asked for, or a copy a pull installed; the sync ledger
+     records it as `synced_version`) is that relay's **floor** for the object.
+     Each device keeps its floors in `vault/relay-floors.json` under an
+     exclusive lock, and a sync pass only raises them: an answer that arrives
+     after another pass recorded a newer version is dropped.
+   - **Refusal per object.** A listing or a fetch that presents an object below
+     its floor is a rollback, and one that leaves out an object with a floor
+     (or answers `404` for it) is a deletion. That object is refused: nothing
+     from the answer is installed or recorded, nothing is uploaded over it, and
+     its local copy, ledger entry and floor stay. A put the relay stores over a
+     base below the floor (it had lost the acknowledged version) is reported
+     the same way, and a put acknowledged at another version than the one
+     asked for is not recorded. Each refusal is a typed alert in the pass
+     report (`SyncReport::relay_integrity`) and an error in the log; the other
+     objects sync as usual, and a caller that fails closed turns the alerts
+     into an error (`SyncReport::ensure_relay_integrity`).
+   - **A sealed tombstone is the only legitimate deletion.** An account is
+     removed from every device by sealing a deletion tombstone at the object's
+     next version
+     ([Credential-Minting-and-Sync.md § Deleting an account across devices](Credential-Minting-and-Sync.md#deleting-an-account-across-devices)).
+     The relay cannot forge one, and nothing in the protocol removes an object
+     from the relay, so an acknowledged object that disappears is never a
+     legitimate deletion.
+   - **Ledgers without a floor store.** A vault synced before floors were kept
+     per relay has no `relay-floors.json`. Its first pass creates it from the
+     ledger: each `synced_version` becomes a floor of the relay vault that pass
+     talks to. An object whose ledger entry has no `synced_version` (a ledger
+     written before that field existed) has no floor until a relay
+     acknowledges it.
+   - **The explicit reset.** A relay that really lost data (reset, replaced or
+     restored from a backup) is synced again only after the user accepts the
+     loss of the alerted objects (`VaultSyncClient::accept_relay_loss`). Their
+     floors at that relay vault are dropped under the store's lock, and the
+     next pass reconciles them: the local copy is uploaded again, or the
+     relay's copy wins the conflict resolution. No sync pass drops a floor.
+   - **The key is the configuration.** Floors are kept per **configured relay
+     vault**: the server origin and the vault the client's local configuration
+     names (by default the tenant the transport is configured to send). Token
+     claims, headers and anything else the relay sends are never part of the
+     key: the platform issues and renews the token, so a relay that could
+     change the key could give itself empty floors. The org (`tenant_id`, else
+     `org_id`) and the user (`sub`) the token names are recorded with the
+     floors on the first pass, and compared on every pass after it. A token
+     that names another identity refuses the whole pass before anything is
+     pushed or pulled (`SyncError::RelayIdentityChanged`, naming the changed
+     claims and the objects the relay's listing contradicts), and the floors
+     are kept. Only the user's explicit acceptance
+     (`VaultSyncClient::accept_relay_identity`) records the new identity, and
+     the floors still apply after it. What a relay says about itself in its
+     answers (that it was reset, or serves another vault) is not read. Only a
+     configuration change, to another configured server or vault, starts fresh
+     floors, for the relay vault it names; its first pass reports it
+     (`SyncReport::fresh_relay`), and the floors left behind apply again when
+     the configuration returns to them.
+   - **Open limits.**
+     - _Per device, trust on first use._ Floors and the recorded token identity
+       are kept per device and start empty: on a new device, on a device that
+       lost its floor store, and for a newly configured relay vault, the first
+       pass trusts what the relay holds then. No device compares its floors
+       with another device's; consistency across devices is an open design
+       decision for the operator.
+     - _Versions are not authenticated._ The AEAD of a sealed object binds
+       neither its object id nor its version, so a relay can present an old
+       ciphertext under a version at or above the floor, or under another
+       object id, and no floor detects it (task
+       `1-ahsec-vault-aead-bind-id-version`).
+     - _The CLI._ `ah credentials sync` and the daemon report an identity
+       refusal as the error it is, but do not yet list the alerts of a pass,
+       fail closed on them, or offer the two acceptances, so an object refused
+       there stays refused until they do.
 9. **Gate before hard credentials:** 1, 3, 5 and 7 available before the product
    enrolls TOTP seeds or passkeys; option to require user presence (Touch ID,
    security-key touch) for releasing them.

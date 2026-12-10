@@ -39,9 +39,11 @@
 //!   [`SyncReport::relay_integrity`];
 //!   [`VaultSyncClient::accept_relay_loss`] is the explicit user action that
 //!   accepts a relay which really lost data.
-//! - [`floors`] — where those floors are kept: per relay vault
-//!   ([`RelayIdentity`]: server origin plus vault scope), in a locked store
-//!   beside the ledger where a floor only rises.
+//! - [`floors`] — where those floors are kept: per configured relay vault
+//!   ([`RelayIdentity`]: the configured server origin and vault, never a
+//!   token claim), in a locked store beside the ledger where a floor only
+//!   rises; a token naming another identity refuses the pass
+//!   ([`SyncError::RelayIdentityChanged`]).
 //!
 //! See `specs/Platform-Login-and-Credential-Sync.md` (§"Sync Protocol").
 
@@ -63,7 +65,7 @@ pub mod wire;
 pub use client::{SyncDirection, SyncReport, VaultSyncClient};
 pub use conflict::{Candidate, Winner, resolve};
 pub use error::{Result, SyncError};
-pub use floors::RelayIdentity;
+pub use floors::{IdentityChange, RelayIdentity};
 pub use integrity::{RelayIntegrityViolation, accept_relay_loss};
 pub use interval::run_interval;
 pub use merge::{ConflictDecision, ObjectMerger, PullDecision};

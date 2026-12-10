@@ -39,8 +39,13 @@
 //! closed turns it into [`SyncError::RelayIntegrity`] with
 //! [`SyncReport::ensure_relay_integrity`]).
 //!
-//! Floors are kept per relay vault ([`crate::RelayIdentity`]), so switching
-//! servers or orgs starts fresh floors. An acknowledgement is recorded, in
+//! Floors are kept per **configured** relay vault ([`crate::RelayIdentity`]:
+//! the configured server origin and vault, never the token's claims or
+//! anything else the relay sends). Only a configuration change starts fresh
+//! floors, reported in [`SyncReport::fresh_relay`]; a token that names another
+//! org or user than the one recorded for the configured relay vault refuses
+//! the pass ([`SyncError::RelayIdentityChanged`]) with the floors kept. An
+//! acknowledgement is recorded, in
 //! the vault and as the floor, under the floor store's lock and only when it
 //! is not below the floor recorded meanwhile: a floor only rises, and an
 //! answer that arrives after another pass of the same vault recorded a newer
@@ -81,7 +86,7 @@ use std::sync::Arc;
 
 use crate::conflict::{Candidate, Winner, resolve};
 use crate::error::{Result, SyncError};
-use crate::floors::{self, RelayIdentity};
+use crate::floors::{self, IdentityChange, RelayIdentity, TokenIdentity};
 use crate::integrity::{self, RelayIntegrityViolation};
 use crate::merge::{ConflictDecision, ObjectMerger, PullDecision};
 use crate::objectkind::{self, WireObject};
@@ -122,6 +127,14 @@ pub struct SyncReport {
     /// [`crate::integrity::ALERT_TARGET`]. Ordered by object id, each distinct
     /// alert once.
     pub relay_integrity: Vec<RelayIntegrityViolation>,
+    /// Set on the first pass against a configured relay vault without floors
+    /// while the floor store holds the floors of other relay vaults: a
+    /// **configuration change** (another server, or another configured vault)
+    /// started fresh floors for it ([`crate::floors`]). The floors of the
+    /// relay vaults left behind are kept, and apply again when the
+    /// configuration returns to them. Nothing a relay sends starts fresh
+    /// floors.
+    pub fresh_relay: Option<RelayIdentity>,
 }
 
 impl SyncReport {
@@ -163,9 +176,9 @@ pub struct VaultSyncClient {
 
 impl VaultSyncClient {
     /// Build a client over a transport. Its floors belong to the relay vault
-    /// the transport names ([`RelayIdentity::of_transport`]).
+    /// the transport is configured for ([`RelayIdentity::configured`]).
     pub fn new(transport: VaultSyncTransport) -> Self {
-        let relay = RelayIdentity::of_transport(&transport);
+        let relay = RelayIdentity::configured(&transport);
         Self {
             transport,
             merger: None,
@@ -173,14 +186,16 @@ impl VaultSyncClient {
         }
     }
 
-    /// Name the relay vault this client syncs, in place of the org and user
-    /// its bearer token's claims name ([`crate::floors`]). For a credential
-    /// that carries no claims (an API key), whose floors would otherwise
-    /// belong to the server origin alone: pass what selects the vault on that
-    /// server (for example the org the key belongs to), so that changing it
-    /// starts fresh floors instead of looking like a relay that lost them.
-    pub fn with_relay_scope(mut self, scope: impl Into<String>) -> Self {
-        self.relay = self.relay.with_named_scope(scope.into());
+    /// Configure the vault this client syncs on its server, by the id the
+    /// client's local configuration names it (the org it belongs to, for the
+    /// platform). With the server origin it keys the floors
+    /// ([`crate::floors`]), in place of the tenant the transport is
+    /// configured to send: changing it is a configuration change, which
+    /// starts fresh floors ([`SyncReport::fresh_relay`]). Never pass a value a
+    /// relay sent (a token claim, a header): a relay able to choose the key
+    /// could give itself fresh floors.
+    pub fn with_configured_vault(mut self, vault: impl Into<String>) -> Self {
+        self.relay = self.relay.with_vault(vault.into());
         self
     }
 
@@ -205,6 +220,29 @@ impl VaultSyncClient {
     /// the ids that had a floor. See [`crate::integrity::accept_relay_loss`].
     pub fn accept_relay_loss(&self, vault: &Vault, object_ids: &[String]) -> Result<Vec<String>> {
         integrity::accept_relay_loss(vault, &self.relay, object_ids)
+    }
+
+    /// Accept, as an explicit user action, the identity this client's token
+    /// names now (its org and user) as the identity of the configured relay
+    /// vault, after a [`SyncError::RelayIdentityChanged`] the user confirmed
+    /// (an account change on the same server and vault, for example). The
+    /// floors are kept: an object the relay vault no longer holds at its
+    /// acknowledged version is still refused, until its loss is accepted
+    /// ([`Self::accept_relay_loss`]). Returns the claims that changed.
+    pub fn accept_relay_identity(&self, vault: &Vault) -> Result<Vec<IdentityChange>> {
+        let presented = TokenIdentity::of(self.transport.bearer());
+        let mut store = floors::lock(vault, &self.relay)?;
+        let changes = store.record_token(&presented);
+        store.save()?;
+        if !changes.is_empty() {
+            tracing::warn!(
+                target: integrity::ALERT_TARGET,
+                relay = %self.relay,
+                changes = %floors::describe_refusal(&changes, &[]),
+                "vault relay identity change accepted by the user; the floors are kept"
+            );
+        }
+        Ok(changes)
     }
 
     /// Install a plaintext-level merge policy for the objects it handles
@@ -274,6 +312,76 @@ impl VaultSyncClient {
         let floors = store.floors();
         store.save()?;
         Ok(floors)
+    }
+
+    /// Open a pass against the configured relay vault: its floors as they
+    /// are before the relay is asked ([`Self::floors`]). The token's identity
+    /// is recorded on the first pass and compared on every pass after it: a
+    /// token that names another identity refuses the pass
+    /// ([`Self::identity_refusal`]) with the floors kept. The first pass after
+    /// a configuration change is reported in [`SyncReport::fresh_relay`].
+    async fn begin(&self, vault: &Vault, report: &mut SyncReport) -> Result<BTreeMap<String, u64>> {
+        let presented = TokenIdentity::of(self.transport.bearer());
+        let (floors, fresh, changes) = {
+            let mut store = floors::lock(vault, &self.relay)?;
+            let changes = store.check_token(&presented);
+            let floors = store.floors();
+            let fresh = store.fresh();
+            store.save()?;
+            (floors, fresh, changes)
+        };
+        self.opened(floors, fresh, changes, report).await
+    }
+
+    /// The rest of [`Self::begin`], shared with the read-only preview.
+    async fn opened(
+        &self,
+        floors: BTreeMap<String, u64>,
+        fresh: bool,
+        changes: Vec<IdentityChange>,
+        report: &mut SyncReport,
+    ) -> Result<BTreeMap<String, u64>> {
+        if !changes.is_empty() {
+            return Err(self.identity_refusal(&floors, changes).await);
+        }
+        if fresh {
+            tracing::warn!(
+                target: integrity::ALERT_TARGET,
+                relay = %self.relay,
+                "vault sync: the configuration names a relay vault this device never synced \
+                 with; its floors start empty"
+            );
+            report.fresh_relay = Some(self.relay.clone());
+        }
+        Ok(floors)
+    }
+
+    /// The refusal of a pass whose token names another identity than the one
+    /// recorded for the configured relay vault (`changes`). The relay is
+    /// listed (read only: nothing is pushed or pulled) so that the refusal
+    /// also names the objects its listing contradicts; a listing that fails
+    /// leaves the identity alert on its own.
+    async fn identity_refusal(
+        &self,
+        floors: &BTreeMap<String, u64>,
+        changes: Vec<IdentityChange>,
+    ) -> SyncError {
+        tracing::error!(
+            target: integrity::ALERT_TARGET,
+            relay = %self.relay,
+            changes = %floors::describe_refusal(&changes, &[]),
+            "vault relay identity alert: the token names another identity than the one \
+             recorded for the configured relay vault; the pass is refused, the floors are kept"
+        );
+        let mut alerts = SyncReport::default();
+        if let Ok(listing) = self.transport.list_objects().await {
+            integrity::record_listing(&mut alerts, floors, &listing.objects);
+        }
+        SyncError::RelayIdentityChanged {
+            relay: self.relay.clone(),
+            changes,
+            violations: alerts.relay_integrity,
+        }
     }
 
     /// The floor of `id` at this relay vault, read as [`Self::floors`] is.
@@ -388,8 +496,11 @@ impl VaultSyncClient {
         let mut report = SyncReport::default();
         let local = vault.read_sync_state()?;
         // The floors as they were before the relay was asked (control 8),
-        // read without writing the floor store.
-        let floors = floors::peek(vault, &self.relay)?;
+        // read without writing the floor store; the pass it previews is
+        // refused the same way when the token names another identity.
+        let presented = TokenIdentity::of(self.transport.bearer());
+        let peeked = floors::peek(vault, &self.relay, &presented)?;
+        let floors = self.opened(peeked.floors, peeked.fresh, peeked.changes, &mut report).await?;
         let remote = self.transport.list_objects().await?;
         // The pass this previews refuses every object the listing contradicts:
         // the preview reports the same alerts, and leaves those objects out of
@@ -456,7 +567,7 @@ impl VaultSyncClient {
     pub async fn push(&self, vault: &mut Vault, report: &mut SyncReport) -> Result<()> {
         let state = vault.read_sync_state()?;
         // The floors as they were before the relay was asked (control 8).
-        let floors = self.floors(vault)?;
+        let floors = self.begin(vault, report).await?;
         let remote = self.transport.list_objects().await?;
         let refused = integrity::record_listing(report, &floors, &remote.objects);
         let mut listed: BTreeMap<String, i64> = BTreeMap::new();
@@ -476,7 +587,7 @@ impl VaultSyncClient {
             })
             .map(|(id, _)| id.clone())
             .collect();
-        self.push_objects(vault, &ids, report).await
+        self.push_ids(vault, &ids, report).await
     }
 
     /// Push only the local objects `ids` (as [`push`](Self::push) does for
@@ -494,6 +605,17 @@ impl VaultSyncClient {
     /// version or gone is a rollback or a deletion, refused without an upload.
     /// Each alert is recorded in [`SyncReport::relay_integrity`].
     pub async fn push_objects(
+        &self,
+        vault: &mut Vault,
+        ids: &[String],
+        report: &mut SyncReport,
+    ) -> Result<()> {
+        self.begin(vault, report).await?;
+        self.push_ids(vault, ids, report).await
+    }
+
+    /// [`Self::push_objects`] in a pass already opened ([`Self::begin`]).
+    async fn push_ids(
         &self,
         vault: &mut Vault,
         ids: &[String],
@@ -739,7 +861,7 @@ impl VaultSyncClient {
     /// ([`Self::acknowledge`]), and reported unchanged.
     pub async fn pull(&self, vault: &mut Vault, report: &mut SyncReport) -> Result<()> {
         // The floors as they were before the relay was asked.
-        let floors = self.floors(vault)?;
+        let floors = self.begin(vault, report).await?;
         let list = self.transport.list_objects().await?;
         let refused = integrity::record_listing(report, &floors, &list.objects);
         for summary in list.objects {
