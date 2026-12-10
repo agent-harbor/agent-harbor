@@ -535,8 +535,17 @@ impl RestClient {
     /// request carries no timeout of its own: the stream lives until the
     /// server ends it, the transport fails, or the caller drops it, so a
     /// caller that needs liveness bounds the time between items itself.
+    ///
+    /// `path` (an absolute `/api/v1/...` path, with a query such as
+    /// `?after=` when resuming) is confined to the base URL exactly as
+    /// [`Self::get_response`] confines its path: a path naming another
+    /// server, holding a dot segment or leaving the base path is refused
+    /// before anything is sent, so a path spliced from a caller's session id
+    /// cannot move this client's credential onto another route (issue
+    /// 2026-11-01, a routed session read amplifies into credentialed upstream
+    /// requests, § 3).
     pub async fn open_event_stream(&self, path: &str) -> RestClientResult<EventStream> {
-        let url = self.base_url.join(path)?;
+        let url = confined_url_on(&self.base_url, path)?;
         let request =
             self.http_client.get(url).header(reqwest::header::ACCEPT, "text/event-stream");
         let response = self.send_authenticated(request).await?;
@@ -1493,7 +1502,7 @@ impl RestClient {
         path: &str,
         query: Option<&SessionFileQuery>,
     ) -> RestClientResult<SessionFileMetadata> {
-        let encoded_path = encode_file_path(path);
+        let encoded_path = encode_file_path(path)?;
         let mut url = self.base_url.join(&format!(
             "/api/v1/sessions/{}/files/{}",
             session_id, encoded_path
@@ -1509,7 +1518,7 @@ impl RestClient {
         path: &str,
         query: Option<&SessionFileDiffQuery>,
     ) -> RestClientResult<SessionFileDiffResponse> {
-        let encoded_path = encode_file_path(path);
+        let encoded_path = encode_file_path(path)?;
         let mut url = self.base_url.join(&format!(
             "/api/v1/sessions/{}/diff/{}",
             session_id, encoded_path
@@ -1706,7 +1715,7 @@ impl RestClient {
         path: &str,
         range: Option<&str>,
     ) -> RestClientResult<AgentHarborFsBranchFileDocument> {
-        let encoded_path = encode_file_path(path);
+        let encoded_path = encode_file_path(path)?;
         let url = self
             .base_url
             .join(&format!("/api/v1/branches/{}/files/{}", id, encoded_path))?
@@ -1747,7 +1756,7 @@ impl RestClient {
         bytes: Vec<u8>,
         expected_head: Option<&str>,
     ) -> RestClientResult<BranchFsMutationResponse> {
-        let encoded_path = encode_file_path(path);
+        let encoded_path = encode_file_path(path)?;
         let url = self.base_url.join(&format!("/api/v1/branches/{}/files/{}", id, encoded_path))?;
         let mut request = self
             .http_client
@@ -1771,7 +1780,7 @@ impl RestClient {
         path: &str,
         expected_head: Option<&str>,
     ) -> RestClientResult<BranchFsMutationResponse> {
-        let encoded_path = encode_file_path(path);
+        let encoded_path = encode_file_path(path)?;
         let url = self.base_url.join(&format!(
             "/api/v1/branches/{}/directories/{}",
             id, encoded_path
@@ -1794,7 +1803,7 @@ impl RestClient {
         path: &str,
         expected_head: Option<&str>,
     ) -> RestClientResult<BranchFsMutationResponse> {
-        let encoded_path = encode_file_path(path);
+        let encoded_path = encode_file_path(path)?;
         let url = self.base_url.join(&format!("/api/v1/branches/{}/files/{}", id, encoded_path))?;
         let mut request = self.http_client.request(Method::DELETE, url);
         if let Some(expected_head) = expected_head {
@@ -1847,7 +1856,7 @@ impl RestClient {
         range: Option<&str>,
         query: Option<&SessionFileQuery>,
     ) -> RestClientResult<SessionFileDocument> {
-        let encoded_path = encode_file_path(path);
+        let encoded_path = encode_file_path(path)?;
         let mut url = self.base_url.join(&format!(
             "/api/v1/sessions/{}/files/content/{}",
             session_id, encoded_path
@@ -1988,7 +1997,7 @@ impl RestClient {
                 "/api/v1/tasks/{}/feedback/{}/content/{}",
                 encode_path_segment(task_id),
                 encode_path_segment(feedback_id),
-                encode_file_path(path)
+                encode_file_path(path)?
             ))?
             .to_string();
         let response = self.send_authenticated(self.http_client.get(&url)).await?;
@@ -3217,13 +3226,14 @@ impl RestClient {
         .await
     }
 
-    /// [`Self::open_event_stream`] carrying `headers` besides the credential.
+    /// [`Self::open_event_stream`] carrying `headers` besides the credential,
+    /// with `path` confined to the base URL in the same way.
     pub async fn open_event_stream_with_headers(
         &self,
         path: &str,
         headers: reqwest::header::HeaderMap,
     ) -> RestClientResult<EventStream> {
-        let url = self.base_url.join(path)?;
+        let url = confined_url_on(&self.base_url, path)?;
         let request = self
             .http_client
             .get(url)
@@ -4398,7 +4408,21 @@ fn encode_path_segment(segment: &str) -> String {
     encoded
 }
 
-fn encode_file_path(path: &str) -> String {
+/// `path`, a file path under a route's file root (`.../diff/`, a branch's
+/// `.../files/`, ...), encoded for that route: every byte outside the RFC 3986
+/// unreserved set except `/` becomes `%XX`, so a nested path such as
+/// `src/main.rs` keeps its directories. A path holding a dot segment (`..`,
+/// `.`, or a percent-encoded spelling of either) is refused before anything
+/// is sent, by the rule of [`confined_url_on`]: `Url::join` would resolve it
+/// and move the credentialed request off its file route onto another route
+/// of the same server (issue 2026-11-01, a routed session read amplifies into
+/// credentialed upstream requests, § 2).
+fn encode_file_path(path: &str) -> RestClientResult<String> {
+    if holds_dot_segment(path) {
+        return Err(RestClientError::UnexpectedResponse(
+            "the file path holds a dot segment".to_string(),
+        ));
+    }
     let mut encoded = String::with_capacity(path.len());
     for byte in path.as_bytes() {
         match *byte {
@@ -4408,7 +4432,19 @@ fn encode_file_path(path: &str) -> String {
             other => encoded.push_str(&format!("%{other:02X}")),
         }
     }
-    encoded
+    Ok(encoded)
+}
+
+/// Whether `path` holds a dot segment (`..`, `.`, or a percent-encoded
+/// spelling such as `%2e%2e` or `.%2E`, which the URL standard resolves
+/// exactly like `..` and `.`), splitting on `/` and on `\`, which a special
+/// URL's parser also treats as a separator
+/// (<https://url.spec.whatwg.org/#double-dot-path-segment>).
+fn holds_dot_segment(path: &str) -> bool {
+    path.split(['/', '\\']).any(|segment| {
+        let decoded = segment.to_ascii_lowercase().replace("%2e", ".");
+        decoded == "." || decoded == ".."
+    })
 }
 
 fn count_length_prefixed_frames(buf: &[u8]) -> Option<usize> {
@@ -4440,11 +4476,7 @@ fn count_length_prefixed_frames(buf: &[u8]) -> Option<usize> {
 fn confined_url_on(base_url: &Url, path: &str) -> RestClientResult<Url> {
     let refuse = |why: &str| Err(RestClientError::UnexpectedResponse(why.to_string()));
     let path_part = path.split(['?', '#']).next().unwrap_or_default();
-    let is_dot_segment = |segment: &str| {
-        let decoded = segment.to_ascii_lowercase().replace("%2e", ".");
-        decoded == "." || decoded == ".."
-    };
-    if path_part.split(['/', '\\']).any(is_dot_segment) {
+    if holds_dot_segment(path_part) {
         return refuse("the request path holds a dot segment");
     }
     let url = base_url.join(path)?;
@@ -5668,5 +5700,203 @@ mod tests {
         assert_eq!(captured[0].path, "dir/with space.txt");
         assert_eq!(captured[0].range.as_deref(), Some("bytes=2-4"));
         assert_eq!(captured[1].range.as_deref(), Some("bytes=99-100"));
+    }
+
+    /// Every request a stand-in server received, as `(method, raw path and
+    /// query)`, so a test can prove where a request landed, or that none was
+    /// sent at all.
+    type ReceivedRequests = Arc<Mutex<Vec<(String, String)>>>;
+
+    /// A server that answers every request with `404` and records it.
+    async fn spawn_recording_server() -> (String, ReceivedRequests) {
+        let received: ReceivedRequests = Arc::default();
+        let log = received.clone();
+        let app = Router::new().fallback(move |method: Method, uri: axum::http::Uri| {
+            let log = log.clone();
+            async move {
+                let target = uri
+                    .path_and_query()
+                    .map_or_else(|| uri.path().to_string(), |pq| pq.as_str().to_string());
+                log.lock().expect("received requests").push((method.to_string(), target));
+                AxumStatusCode::NOT_FOUND
+            }
+        });
+        (serve(app).await, received)
+    }
+
+    /// The `RestClient` methods that splice a caller's file `path` into a
+    /// route, each called with `path`, and the method and route a well-formed
+    /// `path` must reach.
+    const FILE_PATH_METHODS: [&str; 8] = [
+        "diff_session_file",
+        "get_session_file_metadata",
+        "read_session_file_with_range",
+        "read_feedback_content",
+        "read_agentharborfs_branch_file_with_range",
+        "write_agentharborfs_branch_file",
+        "create_agentharborfs_branch_directory",
+        "delete_agentharborfs_branch_path",
+    ];
+
+    async fn call_file_path_method(
+        client: &RestClient,
+        method: &str,
+        path: &str,
+    ) -> RestClientResult<()> {
+        match method {
+            "diff_session_file" => client.diff_session_file("s-1", path, None).await.map(drop),
+            "get_session_file_metadata" => {
+                client.get_session_file_metadata("s-1", path, None).await.map(drop)
+            }
+            "read_session_file_with_range" => {
+                client.read_session_file_with_range("s-1", path, None, None).await.map(drop)
+            }
+            "read_feedback_content" => {
+                client.read_feedback_content("t-1", "f-1", path).await.map(drop)
+            }
+            "read_agentharborfs_branch_file_with_range" => client
+                .read_agentharborfs_branch_file_with_range("b-1", path, None)
+                .await
+                .map(drop),
+            "write_agentharborfs_branch_file" => client
+                .write_agentharborfs_branch_file("b-1", path, b"bytes".to_vec(), None)
+                .await
+                .map(drop),
+            "create_agentharborfs_branch_directory" => {
+                client.create_agentharborfs_branch_directory("b-1", path, None).await.map(drop)
+            }
+            "delete_agentharborfs_branch_path" => {
+                client.delete_agentharborfs_branch_path("b-1", path, None).await.map(drop)
+            }
+            other => panic!("no such method {other}"),
+        }
+    }
+
+    /// The method and route `src/main.rs` must reach through `method`.
+    fn expected_file_route(method: &str) -> (&'static str, &'static str) {
+        match method {
+            "diff_session_file" => ("GET", "/api/v1/sessions/s-1/diff/src/main.rs"),
+            "get_session_file_metadata" => ("GET", "/api/v1/sessions/s-1/files/src/main.rs"),
+            "read_session_file_with_range" => {
+                ("GET", "/api/v1/sessions/s-1/files/content/src/main.rs")
+            }
+            "read_feedback_content" => {
+                ("GET", "/api/v1/tasks/t-1/feedback/f-1/content/src/main.rs")
+            }
+            "read_agentharborfs_branch_file_with_range" => {
+                ("GET", "/api/v1/branches/b-1/files/src/main.rs")
+            }
+            "write_agentharborfs_branch_file" => ("PUT", "/api/v1/branches/b-1/files/src/main.rs"),
+            "create_agentharborfs_branch_directory" => {
+                ("POST", "/api/v1/branches/b-1/directories/src/main.rs")
+            }
+            "delete_agentharborfs_branch_path" => {
+                ("DELETE", "/api/v1/branches/b-1/files/src/main.rs")
+            }
+            other => panic!("no such method {other}"),
+        }
+    }
+
+    /// Issue 2026-11-01 (a routed session read amplifies into credentialed
+    /// upstream requests) § 2: a file `path` holding a dot segment, literal or
+    /// percent-encoded, must not move a credentialed request off its file
+    /// route (`/api/v1/sessions/<id>/diff/`, a branch's `/files/`, …) onto
+    /// another route of the same server. It is refused before anything is
+    /// sent, for the reads and for the branch writes alike.
+    #[tokio::test]
+    async fn a_file_path_with_a_dot_segment_cannot_leave_its_route() {
+        let (base_url, received) = spawn_recording_server().await;
+        let client = RestClient::from_url(&base_url, AuthConfig::with_api_key("k")).unwrap();
+        // Every escape is collected before the test fails, so a failure names
+        // each method and path that left its route, and where it went.
+        let mut escapes = Vec::new();
+        for method in FILE_PATH_METHODS {
+            for path in [
+                "../../x",
+                "..",
+                ".",
+                "a/%2e%2e/b",
+                "a/%2E%2e/../../../admin",
+                "src/./main.rs",
+                "src/../../../../api/v1/admin",
+                "%2e%2e/%2e%2e/x",
+                ".%2e",
+                "a/..",
+            ] {
+                let outcome = call_file_path_method(&client, method, path).await;
+                let sent = std::mem::take(&mut *received.lock().expect("received requests"));
+                if !sent.is_empty()
+                    || !matches!(outcome, Err(RestClientError::UnexpectedResponse(_)))
+                {
+                    escapes.push(format!("{method}({path:?}) sent {sent:?}, got {outcome:?}"));
+                }
+            }
+        }
+        assert!(escapes.is_empty(), "not refused:\n{}", escapes.join("\n"));
+    }
+
+    /// The same methods still reach their own route for a nested path, and a
+    /// name that merely contains dots is a file name, not a dot segment.
+    #[tokio::test]
+    async fn a_nested_file_path_reaches_its_route() {
+        let (base_url, received) = spawn_recording_server().await;
+        let client = RestClient::from_url(&base_url, AuthConfig::with_api_key("k")).unwrap();
+        for method in FILE_PATH_METHODS {
+            let _ = call_file_path_method(&client, method, "src/main.rs").await;
+            let (verb, route) = expected_file_route(method);
+            let sent = std::mem::take(&mut *received.lock().expect("received requests"));
+            assert_eq!(
+                sent,
+                vec![(verb.to_string(), route.to_string())],
+                "{method}"
+            );
+
+            let _ = call_file_path_method(&client, method, "a/..b/.c/d..").await;
+            let sent = std::mem::take(&mut *received.lock().expect("received requests"));
+            let expected = route.replace("src/main.rs", "a/..b/.c/d..");
+            assert_eq!(sent, vec![(verb.to_string(), expected)], "{method}");
+        }
+    }
+
+    /// Issue 2026-11-01 § 3: `open_event_stream` and
+    /// `open_event_stream_with_headers` confine their path like
+    /// `get_response` does, so an events path spliced from a dot-laden
+    /// session id (ah-server's `events_path.replace("{id}", …)`) is refused
+    /// before anything is sent, while the absolute `/api/v1/...` paths and
+    /// `?after=` queries their callers pass still resolve on the base URL.
+    #[tokio::test]
+    async fn an_event_stream_path_with_a_dot_segment_is_refused() {
+        let (base_url, received) = spawn_recording_server().await;
+        let client = RestClient::from_url(&base_url, AuthConfig::with_api_key("k")).unwrap();
+        for id in ["..", ".", "%2e%2e", "%2E.", "../../admin", "a/../.."] {
+            let path = "/api/v1/sessions/{id}/events".replace("{id}", id);
+            let plain = client.open_event_stream(&path).await;
+            let with_headers = client
+                .open_event_stream_with_headers(&path, reqwest::header::HeaderMap::new())
+                .await;
+            let sent = std::mem::take(&mut *received.lock().expect("received requests"));
+            assert!(sent.is_empty(), "{path:?} sent {sent:?}");
+            for (name, outcome) in [("plain", plain), ("with_headers", with_headers)] {
+                assert!(
+                    matches!(outcome, Err(RestClientError::UnexpectedResponse(_))),
+                    "{name} {path:?} was not refused: {:?}",
+                    outcome.err()
+                );
+            }
+        }
+
+        for path in [
+            "/api/v1/sessions/s-1/events",
+            "/api/v1/sessions/s-1/events?after=1700000000-0",
+            "/api/v1/session-lifecycle/events?after=..",
+        ] {
+            let _ = client.open_event_stream(path).await;
+            let _ = client
+                .open_event_stream_with_headers(path, reqwest::header::HeaderMap::new())
+                .await;
+            let sent = std::mem::take(&mut *received.lock().expect("received requests"));
+            let expected = ("GET".to_string(), path.to_string());
+            assert_eq!(sent, vec![expected.clone(), expected], "{path}");
+        }
     }
 }
