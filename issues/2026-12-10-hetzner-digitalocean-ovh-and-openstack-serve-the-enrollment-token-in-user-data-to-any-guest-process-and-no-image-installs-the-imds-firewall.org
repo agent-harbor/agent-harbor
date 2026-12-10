@@ -1,0 +1,144 @@
+#+TITLE: Hetzner, DigitalOcean, OVH and OpenStack serve the enrollment token in user-data to any guest process, and no image installs the IMDS firewall
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor 84784f626 (=origin/agents=, 2026-12-10) merged with =claude/imdsv2-aws-default-ueqee7= (079e18131); found by the metadata-exposure sweep of =crates/ah-cloud-vm= that accompanies the OCI legacy-IMDS fix (branch =claude/oci-legacy-imds-disable-u5iuvk=)
+  :area: =crates/ah-cloud-vm/src/{hetzner,digitalocean,ovh,openstack,nomad}.rs=, =crates/ah-cloud-bootstrap/src/platforms.rs= (OVH and OpenStack rows), the base images (=nix/ah-linux-nixos-base.nix=, =packaging/sc27-base-images/ubuntu/=)
+  :severity: high (security: a session's enrollment JWT is readable by every process in the guest, an SSRF-forged request included, until it is redeemed or expires)
+  :END:
+
+* Observed
+
+  The AWS and OCI adapters close their metadata service's unauthenticated
+  endpoints at launch (=MetadataOptions.HttpTokens=required=;
+  =instanceOptions.areLegacyImdsEndpointsDisabled=true=). Four other
+  adapters cannot: their providers offer no such launch setting, and the
+  guest-side guard the specs require instead is not installed.
+
+  1. The token travels in user-data. Each adapter puts the in-band
+     =#cloud-config= in the instance's user-data: Hetzner =user_data=
+     (=hetzner.rs:403=), DigitalOcean =user_data= (=digitalocean.rs:342=),
+     OVH =userData= (=ovh.rs:349=), OpenStack =server.user_data=
+     (=openstack.rs:433=). Its =write_files= entry
+     =/var/lib/ah/bootstrap.json= is the whole =BootstrapPayload= JSON,
+     =enrollment.token= included (=render_cloud_init_yaml=,
+     =crates/ah-cloud-bootstrap/src/lib.rs:556=). Second-stage pickup is
+     never used: every adapter renders with =RenderContext::default()=,
+     which carries no pickup ticket.
+
+  2. The metadata service serves it with no credential, and the create API
+     cannot close it:
+     - Hetzner: =http://169.254.169.254/hetzner/v1/userdata=. The API
+       spec's "Server Metadata" section shows a plain =curl= with no header
+       (<https://docs.hetzner.cloud/cloud.spec.json>), the official Go
+       client's metadata client sends none
+       (=hcloud-go/hcloud/metadata/client.go=), and its
+       =ServerCreateRequest= (=hcloud/schema/server.go=) has no field that
+       touches the metadata service.
+     - DigitalOcean: =http://169.254.169.254/metadata/v1/user-data=, a
+       plain =curl=
+       (<https://docs.digitalocean.com/reference/api/metadata/droplet-properties/>);
+       =POST /v2/droplets= has no metadata-service parameter.
+     - OpenStack, and OVH Public Cloud, which runs Nova:
+       =http://169.254.169.254/openstack/latest/user_data=, no guest
+       credential (<https://docs.openstack.org/nova/latest/user/metadata.html>).
+       The =config_drive: true= the OpenStack adapter already sends
+       (=openstack.rs:434=) adds a copy on a block device and closes
+       nothing: "you can access this data from the instance using either
+       the metadata service or the config drive" (same page). Turning the
+       service off is the cloud operator's setting, not the server's. (OVH's
+       own pages did not render when checked; the project's research says
+       standard Nova metadata, no auth: =docs/research/Cloud-VM-OVH.md=.)
+
+  3. No image installs the guard. =Cloud-VM-Bootstrap-Wire.md= §6
+     firewalls =169.254.169.254= for every user but the enrollment ones, and
+     its Hetzner and DigitalOcean rows say the bootstrap "MUST scrub".
+     =scripts/install-imds-firewall.sh= and
+     =packaging/systemd/ah-imds-firewall.service= exist, and
+     =packaging/systemd/ah-bootstrap.service= =Wants== the latter, but
+     neither base image installs them: =nix/ah-linux-nixos-base.nix=
+     defines its own bootstrap unit with no IMDS rule, and nothing under
+     =packaging/sc27-base-images/= names them or =169.254.169.254=. Where
+     installed, the unit is only =Wants==, so the bootstrap runs when it
+     fails, and the script fails (=resolve_uids= returns 1) when an allowed
+     user such as =spire-agent= does not exist.
+
+  4. The platform table under-reports OVH and OpenStack. Their rows say
+     =user_data_imds_leakable: false= (=platforms.rs:239=, =:264=), against
+     Nova's documentation above and the project's research
+     (=docs/research/Cloud-VM-OpenStack.md=, "No auth header required");
+     =Cloud-VM-Adapter-Protocol.md= §3.2.3 rule 3 names only "Hetzner /
+     DigitalOcean / IMDSv1 AWS", and the Bootstrap-Wire §3 note for
+     OpenStack/OVH says config drive keeps user-data off the metadata
+     service, which it does not. The bit reaches only =spec_to_caps= today;
+     nothing branches on it.
+
+  5. Nomad, a different channel for the same token: =nomad.rs:268=
+     discards the rendered carrier, and the payload JSON, token included,
+     becomes the job's =Templates[0].EmbeddedTmpl=, rendered to
+     =secrets/ah-bootstrap.env= with =Envvars: true= (=nomad.rs:327-332=).
+     Whoever can read the job through the Nomad API reads the token (with
+     ACLs off, whoever can reach the API), which Bootstrap-Wire §3's Nomad
+     note rules out: "do not try to fit the payload in task env vars
+     (visible via =nomad inspect=)".
+
+  What bounds the exposure: the JWT is single-use
+  (=ConsumeJtiOutcome::AlreadyConsumed=,
+  =crates/ah-rest-server/src/handlers/executor_enrollment.rs:1540=) and
+  expires at most 15 minutes after issuance (Bootstrap-Wire §2). A reader
+  who redeems it before the bootstrap does enrolls in the session's place;
+  one who reads it after redemption holds a spent token. The window is boot
+  to redemption, or to expiry when the guest never redeems it.
+
+* Expected
+
+  On a platform whose metadata service cannot be closed at launch, either
+  the enrollment token does not travel in user-data, or nothing but the
+  bootstrap can read the metadata service before the token is spent.
+
+* Proposed fixes
+
+  For the owner to choose and order:
+
+  1. Install the IMDS firewall in both base images, ordered before the
+     bootstrap and =Requires== by it rather than =Wants==, with the script
+     tolerating an absent optional user; prove it with the §6
+     =bootstrap-leak= sentinel-token smoke test on a real Hetzner or
+     DigitalOcean VM.
+  2. Or keep the token out of user-data on these clouds: second-stage
+     pickup (§5) by default, so user-data holds only a single-use pickup
+     token of at most 5 minutes. That needs a pickup-ticket issuer and a
+     certificate the guest can pin (the AWS note under §3 explains why AWS
+     declined it).
+  3. Correct the OVH and OpenStack rows to =user_data_imds_leakable: true=,
+     extend the leaky-row control of
+     =platforms::tests::aws_user_data_is_not_imds_leakable_only_because_launches_require_imdsv2=
+     to all four, and fix the §3 OpenStack/OVH note and §3.2.3 rule 3.
+  4. Nomad: deliver the payload as §3 says (NoCloud ISO for qemu; for
+     docker/raw_exec a Nomad Variable read through workload identity), not
+     as an embedded template in the job.
+
+* Notes
+
+  - Swept and not exposed: GCP keeps =user-data= in =metadata.items=, which
+    the v1 metadata server serves only with =Metadata-Flavor: Google= ("If
+    you don't provide this header, the metadata server denies your
+    request",
+    <https://docs.cloud.google.com/compute/docs/metadata/querying-metadata>);
+    the header-less v0.1 and v1beta1 endpoints were shut down on 2020-09-30
+    (<https://docs.cloud.google.com/compute/docs/deprecations/v0.1-v1beta1-metadata-server>).
+    Azure sends the payload as =osProfile.customData=, which "isn't surfaced
+    through the Azure Instance Metadata Service"
+    (<https://learn.microsoft.com/en-us/azure/virtual-machines/custom-data>),
+    and never sets the IMDS-readable =userData=. KubeVirt and the kube-pod
+    adapter use Kubernetes Secrets and no metadata service.
+  - Side finding: the KubeVirt adapter names the bootstrap Secret after
+    =bootstrap.vm_id= (=kubevirt.rs:402=) but deletes it by the VMI's name
+    (=kubevirt.rs:319=), which differs for an idempotent create's
+    deterministic name, so a Secret holding a (spent or expired) token can
+    outlive its VM. Not verified by a test.
+  - To check against the live API: the OVH adapter base64-encodes
+    =userData=, while the research describes the OVH wrapper as taking plain
+    cloud-init (=docs/research/Cloud-VM-OVH.md=); if so, cloud-init never
+    consumes the payload and the token sits unredeemed until it expires.
