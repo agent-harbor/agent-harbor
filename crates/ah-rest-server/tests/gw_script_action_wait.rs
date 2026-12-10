@@ -711,7 +711,15 @@ async fn create_task(replica: &Replica, workspace: &Path) -> anyhow::Result<Stri
         origin: Some(ah_rest_api_contract::channels::ChannelOrigin::surface(
             "webui",
         )),
-        sub_session_launch: None,
+        // Operations run under the sandbox the task's agents run under, and a
+        // task that names none runs them under `local` (SBP-M4). This suite is
+        // about the operation machinery, not the sandbox, so its task asks for
+        // none the way a task with no session of its own does (`ah exec
+        // --no-sandbox`): its launch envelope turns the sandbox off.
+        sub_session_launch: Some(ah_rest_api_contract::SubSessionLaunchEnvelope {
+            sandbox: false,
+            ..Default::default()
+        }),
         allowed_tools: None,
         completion_criteria: None,
     };

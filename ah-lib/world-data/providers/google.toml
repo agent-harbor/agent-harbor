@@ -107,8 +107,8 @@ source = "Gemini CLI 0.68.0 models.js (DEFAULT_GEMINI_MODEL)"
 
 # fast: gemini-4-hydrogen for a launcher that offers it (agy, per the
 # operator; agy 1.5.18 offers it under its aliases, gemini-4-hydrogen-low
-# among them), else gemini-3.1-flash-lite (Gemini CLI, as the shipped
-# ah-lib://agent-config/model-tiers.toml had it).
+# among them), else gemini-3.1-flash-lite (Gemini CLI, as SAC-M4's shipped
+# model-tier defaults, which this catalog replaces, had it).
 [tiers.fast]
 models = ["gemini-4-hydrogen", "gemini-3.1-flash-lite"]
 as-of = 2026-12-08

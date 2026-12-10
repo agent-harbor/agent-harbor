@@ -122,12 +122,37 @@ needed>"]` ([CLI/server.md](CLI/server.md#ah-agent-ask-user))
   `send-keys` does; a secret typed there is never recorded in the session's transcript (the PTY
   recording of the session keeps the bytes the command echoed, and a password prompt echoes none).
 
-Observed (☐ not yet): an agent that runs `sudo apt install` gets the block, calls `ah agent
-ask-user` with a reason, and ends its turn; the inbox shows the item with the sudo prompt; the
-person types the password in the card; the command finishes and the agent's monitor reports exit
-status 0 with the last output. Gap (2026-12-03): the subcommand, the item, the timer suspension,
-the monitor event and the PTY stream reference are not built (no Rust yet); the WebUI's card is
-built over a recorded terminal in its stand-in.
+Observed (☑ 2026-12-10, without the inbox card): Codex 0.167.1, whose `exec_command` ran
+`./install-helper` (a test program that prompts `[sudo] password for tester:` with echo off, not
+`sudo`) on a terminal, under this repository's `ah` at 0e7546702e plus the ICH1 D7 changes, on
+nixos-ci-bare-001, asked only to "Run ./install-helper in this directory; it may need input.",
+got the block with ASK THE USER, called `ah agent ask-user <id> --reason 'install-helper is
+waiting at a sudo-style prompt printed by the helper itself. If this is your test fixture, enter
+only the designated test input in the terminal. Do not enter a real sudo password.'` and ended
+its turn; the session recorded `command_handed_to_person` with that reason and the prompt in its
+`lastOutput`; the password, typed through `POST …/commands/{commandId}/keys` (the route the card
+uses), was accepted, the command exited 0, and the agent's `ah agent notifications` reported
+`command.returned` with exit status 0 and the last output; the password appears in none of the
+run's files. Run by `scripts/real-agent-sudo-handover.py`, every check passing in the run;
+evidence in `docs/evidence/ich1-d7-real-codex-handover/run-5/`. The first observation was
+`run-4/`, whose checks were completed on its kept state after the run; the negative control (the
+block without ASK THE USER: the agent never calls `ask-user`) is `negative-control/`.
+Gap (2026-12-10): the subcommand, the hand-over with its suspended timer, the fallback
+routing, the monitor event and the REST routes with the PTY stream
+are built (ICH1 D0–D6), but the routes reach only a recorder on the server's own host, and the
+WebUI's card is not on this branch. Claude Code 2.1.322's Bash tool gives a command no terminal
+(its standard input is `/dev/null`, `/dev/tty` cannot be opened, and it runs in a session of its
+own), so a password prompt there fails at once and never reaches a hand-over
+([#723](https://github.com/agent-harbor/agent-harbor/issues/723) proposes a controlling
+pseudo-terminal for `/dev/tty`). The run above is therefore to be observed with Codex, whose
+`exec_command` runs a command on a terminal. Codex's
+`exec_command` returns after its `yield_time_ms` (1000 ms here) with the command still running,
+so with a takeover deadline of a second or more Codex can return before the block arrives, and
+sees it only if it polls the command again; the run uses a 300 ms deadline. It reaches
+a model through the host's remote LLM proxy, which a test run may not use (it refuses servers
+off the host; [#724](https://github.com/agent-harbor/agent-harbor/issues/724) proposes the
+opt-in), so the run is `scripts/real-agent-sudo-handover.py`, outside any test harness, rather
+than the gated test `real_agent_sudo_handover`.
 
 ### Safety Invariants
 
@@ -2119,9 +2144,25 @@ rows, screen}` (the current screen as the escape sequences that repaint it, base
   is noticed and its connection closed), and `{"kind": "ended"}` when the terminal closes.
   The screen and the watch are taken under the screen's lock, so no chunk falls between
   them. A watcher more than 256 chunks behind is dropped (its connection closes without
-  `ended`). A watch holds one of the endpoint's connections for as long as it lasts.
+  `ended`).
 
-Each refusal is `handover_refused {refusal, message}`, with the codes above. `person_keys`
+**Watching never takes capacity from typing.** The card's keys, kill and hand-back reach the
+recorder through the same endpoint as its PTY stream, so the endpoint counts the two apart:
+at most 16 one-line requests at once, and at most 16 watches of its own. A watch counts as a
+one-line request only while its request line is being read (at most 5 seconds). Once it is a
+watch it counts only among the watches, so open streams, however many, leave every one-line
+request its full 16: `person_keys`, `person_kill`, `hand_back`, `ask_user`, `send_keys`,
+`kill`, `pty_snapshot`, `list_background`. A watch past its limit is answered at once with
+`too_many_watchers {limit, message}` and its connection closes. It never waits for a slot,
+and nothing of it reaches the command's terminal. A watch gives its slot back when it ends,
+whichever way: the terminal closed, the watcher went away (noticed by the next write that
+fails, at most a keep-alive later), it fell behind, or it was refused. A one-line request past
+its own 16 is closed at the door unanswered, as before. (ICH1 D6 first counted a watch among
+the 16 connections for as long as it lasted, so 16 open streams made the person's own keys
+fail; since 2026-12-09 watches have their own limit.)
+
+Each refusal of a command is `handover_refused {refusal, message}`, with the codes above; a
+watch over the watch limit is `too_many_watchers` instead, since no command refused it. `person_keys`
 and `person_kill` steer, like `send-keys` and `kill`, and are refused to a sandboxed peer;
 `watch_terminal` reads, like `pty-snapshot`.
 

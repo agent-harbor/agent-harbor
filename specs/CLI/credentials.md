@@ -153,7 +153,11 @@ FULL-LOGIN CONSENT MINT (claude; Cloud Sessions CLD-M1)
                                 the profile read. The login is held on this vault device (a
                                 `rotating-token` entry with a holder record, never synced) and
                                 recorded in the vault; it is refused before a browser starts when
-                                this host is not an enrolled vault device (`ah credentials init`).
+                                this host is not an enrolled vault device (`ah credentials init`),
+                                or when <ACCOUNT> holds a setup token (`setup-token-account`: mint
+                                under `<ACCOUNT>-cloud` and link it with
+                                `cloud.accounts.<ACCOUNT>-cloud.limits-account = "claude:<ACCOUNT>"`),
+                                is held by another device or is encrypted at rest.
                                 Into an existing account held here it is a re-authentication: the
                                 login is replaced under the credential-file lock, the refresh journal
                                 removed and the recorded refresh failure cleared.
@@ -164,19 +168,36 @@ FULL-LOGIN CONSENT MINT (claude; Cloud Sessions CLD-M1)
                                 nothing (`wrong-account`). Minting into an existing account always
                                 compares with the account it records; one that records none (a
                                 login imported before this design) needs this flag.
+  --consent-by person|click     Who clicks Authorize on the recognised consent page (env:
+                                AH_CLAUDE_CONSENT_BY; default person). `person`: the mint tells
+                                stderr which window to use and to check "Logged in as", then waits
+                                for the click without clicking; claude.ai's Authorize requires an
+                                hCaptcha attestation automation does not get, and Agent Harbor does
+                                not work around it. Refused with --headless. `click`: the driver
+                                clicks (a provider page without an attestation, such as the
+                                simulated one of the tests). Also taken by `relogin` and
+                                `materialize --relogin`.
+  --consent-wait-minutes <N>    How long a person has to click Authorize (default 10); after that
+                                the mint fails `consent-not-given`.
   --authorize-url <URL>         The authorize page (env: AH_CLAUDE_OAUTH_AUTHORIZE_URL; default
-                                https://claude.com/cai/oauth/authorize).
+                                https://claude.com/cai/oauth/authorize, which redirects to
+                                https://claude.ai/oauth/authorize).
+  --claude-ai-origin <URL>      The second origin the consent page may be served from (env:
+                                AH_CLAUDE_AI_ORIGIN; default https://claude.ai, or the overridden
+                                authorize page's own origin).
   --token-url <URL>             The token endpoint (env: AH_CLAUDE_OAUTH_TOKEN_URL; default
                                 https://platform.claude.com/v1/oauth/token). The held refresh uses
                                 the same host, so an override must end with /v1/oauth/token.
   --profile-url <URL>           The profile endpoint (env: AH_CLAUDE_OAUTH_PROFILE_URL; default
                                 https://api.anthropic.com/api/oauth/profile).
-                                An override of any of the three must be on a loopback address
+                                An override of any of the four must be on a loopback address
                                 (http or https): the token host receives the held refresh token.
                                 Redirects are never followed. They are test and diagnostic knobs.
 
   Failures store nothing and name a code in brackets: `not-signed-in` (the profile is signed
-  out; the re-login answers it), `unexpected-page`, `consent-refused`, `unexpected-redirect`
+  out; the re-login answers it), `reauth-required` (claude.ai's sign-in page instead of the
+  consent page, even with the profile signed in; the re-login answers it with a forced email
+  sign-in), `consent-not-given`, `setup-token-account`, `not-held`, `unexpected-page`, `consent-refused`, `unexpected-redirect`
   (the loopback listener received anything but one `/callback` with this request's `state`),
   `no-callback`, `exchange-failed`, `malformed-answer`, `insufficient-scope` (the grant lacks
   `user:profile` or `user:sessions:claude_code`), `profile-failed`, `wrong-account`,

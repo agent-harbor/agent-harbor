@@ -25,7 +25,12 @@ use ah_credentials::login_driver::{HttpLoginTransport, LoginTransport};
 use ah_credentials::two_factor::{AutonomyLevel, AutonomyPolicy, RecordingLoginRequestSink};
 use chrono::{Duration, Utc};
 
-const CLAUDE_SENDER: &str = "mail.anthropic.com";
+/// The mock provider's sender domain. Not `mail.anthropic.com`: mail
+/// authenticated for Claude's real sender yields only Claude's
+/// `/magic-link` shape (`login_sender_profiles::CLAUDE_MAGIC_LINK`), and
+/// this mock mails a generic `/email/verify` link, so these provider-neutral
+/// tests use a sender with no known shape.
+const CLAUDE_SENDER: &str = "mail.mock-provider.example";
 
 async fn spawn_mock(config: ServerConfig) -> (String, tokio::task::JoinHandle<()>) {
     let state = AppState::new(config);
@@ -76,6 +81,7 @@ fn forwarded_email(link: &str) -> InboundEmail {
         subject: "Sign in to Claude".to_string(),
         body: format!("Click {link} to finish signing in. This link expires soon."),
         received_at: Utc::now(),
+        recipients: Vec::new(),
     }
 }
 

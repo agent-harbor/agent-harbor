@@ -836,9 +836,23 @@ The details below were settled in implementing these requirements (M4 P3,
   larger than the cap is still kept, alone, so the cap never costs the latest
   report. A runner that starts finds its session's spool and replays its
   latest report first. A spool whose last report was delivered is gone when
-  the runner exits; one whose last report never reached a daemon stays, for
-  the session's next runner. _Amendments (M4 P3 review, 2026-11-25): the
+  the runner exits; one whose last report never reached a daemon stays, as
+  evidence only (next paragraph). _Amendments (M4 P3 review, 2026-11-25): the
   encoded name, the single-report case and the undelivered spool._
+  **What the spool is for.** _Operator decision 2026-12-09; this text is
+  pending the operator's review of this edit._ The spool covers only the
+  daemon's absences while the runner is alive: a runner that is still running
+  when a daemon comes back delivers its kept report through Replay. It is not
+  the path by which the end record of a runner that has exited reaches the
+  daemon: a later runner runs under a later epoch and stores nothing of an
+  earlier one. The end record of a gone runner is the `ExecutionEndRecord` the
+  runner writes in its manifest (§3.4), which recovery (milestone M5) reads
+  from there. An undelivered spool that outlives its runner is evidence only,
+  removed by the spool cleanup below. Rationale: the manifest already holds
+  that record, and a second store of it would have to agree with the first.
+  Observation: an agent that ends while no daemon runs leaves its end record
+  in the manifest, and a daemon that returns while the runner is still alive
+  stores the runner's kept report.
 - **Spool cleanup.** _Manager decision 2026-11-26, not yet seen by the
   operator._ Rehydration removes the spool of a session whose obligation is
   terminal when the file holds no report or its latest report was delivered

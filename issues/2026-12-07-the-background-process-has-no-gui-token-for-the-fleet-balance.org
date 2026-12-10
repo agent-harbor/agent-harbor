@@ -1,0 +1,55 @@
+#+TITLE: The Background Process has no GUI token, so the fleet popup cannot read the fleet balance
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-07
+  :observed_in: agent-harbor @ 6c6e372462 (FBAL-M2 landed)
+  :area: crates/ah-background, crates/ah-rest-server/src/data_auth.rs
+  :owner: fleet-popup (STL-M14); the Slint Tray and Launcher plan
+  :END:
+
+* Observed
+
+  =GET /api/v1/fleet/balance= and =GET /api/v1/fleet/events= are
+  =account-limits= data endpoints (SDS-AREQ5; decided 2026-12-06 by
+  agent-upgrades), because the snapshot names accounts. On a single-user
+  daemon a data endpoint answers only a caller with the GUI token or a REST
+  credential; an uncredentialed caller gets 401 =data-auth-required=
+  (=crates/ah-rest-server/src/data_auth.rs=).
+
+  The Background Process sends no credential on any request. Its existing tray
+  reads (=crates/ah-background/src/activity_feed.rs=) carry only
+  =X-AH-Client: tray=, which marks tray traffic for the idle timer and grants
+  no access. The fleet popup's reads (=crates/ah-background/src/fleet_popup/reads.rs=)
+  load fixtures today; once STL-M14 reads the daemon, every read of the
+  balance gets 401.
+
+  The desktop app (Electron) sends the GUI token on these routes since FBAL-M2.
+
+* Expected
+
+  =specs/Fleet-Balance/Fleet-Popup.md= § Data feed: the Background Process
+  reads =GET /api/v1/fleet/balance= and its =balance= SSE event from the local
+  daemon, and (amended 2026-12-07) needs the GUI token to read them, tagging
+  the requests as tray traffic (=specs/Auto-Daemonization.md=, Tray traffic).
+
+* Decision
+
+  agent-upgrades, 2026-12-07: giving the Background Process the GUI token
+  belongs to the consumer (STL / fleet-popup), not to FBAL-M3. FBAL-M3 makes
+  the daemon honour the tray tag on the two routes.
+
+* Suggested direction
+
+  Have the Background Process obtain the daemon's GUI token the way the
+  desktop app does (=electron-app/src/main/daemon-ui-token.ts=), send it only
+  on the data endpoints it reads, and keep =X-AH-Client: tray= on them. Test
+  that a popup read of the balance succeeds against a single-user daemon with
+  no REST credential configured and does not hold the daemon awake.
+
+* Related
+
+  - =milestones/2026-11-18-Fleet-Balance-Feed.milestones.org= (FBAL-M3).
+  - =milestones/2026-11-18-Slint-Tray-and-Launcher.milestones.org= (STL-M3, STL-M14).
+  - =issues/2026-12-06-the-desktop-app-sends-no-gui-token-to-the-account-picker.org=.

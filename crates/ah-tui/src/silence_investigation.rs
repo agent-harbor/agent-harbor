@@ -884,7 +884,9 @@ pub fn investigation_prompt(brief: &InvestigationBrief, settings: &InvestigatorS
     task.push_str(&format!("- Silent for: {} s\n", brief.silent.as_secs()));
     if !brief.linked_intervention_id.is_empty() {
         task.push_str(&format!(
-            "- The Anti-Halting Monitor already has an open incident that may explain it: {}\n",
+            // An Anti-Halting Monitor `interventionId`, or a provider
+            // overload (`overload-resume:` / `overload-sequence:`).
+            "- An open incident may already explain it: {}\n",
             brief.linked_intervention_id
         ));
     }
