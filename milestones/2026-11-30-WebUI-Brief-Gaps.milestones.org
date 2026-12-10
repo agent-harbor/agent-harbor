@@ -120,6 +120,13 @@
 *** Outstanding Tasks
     - [X] Build the row with the attribution above, and its story (feedback.md section 9).
     - [ ] Capture =pages-taskdetails--feedback-answered-in-feed= (dark, light) and run its play on the fleet host.
+    - [ ] Gates the cloud session did not run (no Nix dev shell, no =ah= binary), for the fleet host or the lander:
+      - Storybook builds: =just webui-storybook-build-check=.
+      - The story's play: =just webui-test-storybook=.
+      - The captures: =just webui-screenshot-stories --story pages-taskdetails--feedback-answered-in-feed --themes dark,light --round <round> --storybook-url <url>=.
+      - The WebUI Playwright suite: =just webui-test-e2e=.
+      - The four vitest files that record their fixtures with =ah= (=gui-styles.test.ts=, =pipe-bytes.test.tsx=, =activity-feed-recordings.test.tsx=, =halts-popup-cross-surface.test.tsx=): =timeout 1800 yarn workspace ah-webui-ssr-sidecar run test:run <file>= with =ah= on =PATH=.
+      - The pre-push gate, with its whole-workspace clippy and the milestone lint through =ah=: =prek run --hook-stage pre-push --files <changed files>= in the dev shell, and =just lint-milestone-files=.
     - [ ] Decision: an answerer who never wrote in the session is named by =respondedBy=, a user id; no member directory reaches the feed. Should the row look the name up (which source?), or is the id acceptable?
     - [ ] Decision: with no =respondedBy= (a Manager's answer, or a daemon that authenticates nobody) the row is "You" when the viewer has no identity and an unattributed "Answered" otherwise. The specs do not say how a Manager's answer is shown.
     - [ ] Decision: the row's time is the request's =updatedAt=; Agent-Feedback.md shows a =respondedAt= that the server's =FeedbackResponse= does not carry.
