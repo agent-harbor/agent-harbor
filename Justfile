@@ -968,6 +968,12 @@ test-check-cache-substitution:
 test-measure-manager-fork-live:
     cd "{{root-dir}}" && python3 -m unittest -q scripts.test_measure_manager_fork_live
 
+# The IMDS-leak guard installer's tests (specs/Cloud-VM-Bootstrap-Wire.md § 6):
+# the chain it installs, a re-run and the accounts it exempts, against stub
+# iptables, ip6tables and id.
+test-install-imds-firewall:
+    cd "{{root-dir}}" && python3 -m unittest -q scripts.test_install_imds_firewall
+
 # The app-icon master's tests: rendering, the WCAG contrast measurement and
 # the Dock-size legibility of the icon (specs/Brand-Style-Guide.md).
 test-app-icon:

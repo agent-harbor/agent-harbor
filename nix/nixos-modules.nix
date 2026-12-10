@@ -21,6 +21,8 @@
 # - checks.ah-fleet-hub-volume-eval-test: evaluation test of the hub's appliance mode
 # - checks.ah-oss-hub-appliance-eval-test: evaluation test of the OSS Hub appliance
 #   image configurations (nix/ah-oss-hub-images.nix), both architectures
+# - checks.ah-imds-firewall-eval-test: evaluation test that the NixOS session images
+#   (nix/ah-linux-nixos-base.nix) carry the IMDS-leak guard
 # - checks.ah-oss-hub-image-formats-test: runs the provider disk format conversions
 #   (nix/image-formats.nix) on a 64 MiB synthetic disk and verifies each output
 # - checks.ah-fleet-hub-volume-test: NixOS VM test of the hub's appliance mode (separate data volume)
@@ -188,6 +190,15 @@
             inherit pkgs;
             configurations = self.nixosConfigurations;
             inherit (self) packages;
+          };
+
+          # Evaluation test (no VM, nothing built) that the NixOS session images
+          # carry the IMDS-leak guard (Cloud-VM-Bootstrap-Wire.md § 6): the
+          # ah-imds-firewall oneshot, its ordering, the installer it runs and
+          # the accounts it exempts.
+          ah-imds-firewall-eval-test = import ./nixos-modules/tests/ah-imds-firewall-eval-test.nix {
+            inherit pkgs system;
+            configurations = self.nixosConfigurations;
           };
 
           # Conversion check of the OSS Hub image's provider disk formats (raw,

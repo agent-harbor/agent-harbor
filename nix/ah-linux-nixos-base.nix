@@ -17,6 +17,9 @@
 # - A `bootstrap-from-carrier` oneshot systemd unit that mirrors the
 #   shape of `packaging/macos/com.agent-harbor.bootstrap.plist`.
 # - cloud-init enabled so cloud BI1 carriers work.
+# - The `ah-imds-firewall` oneshot (Cloud-VM-Bootstrap-Wire.md § 6), which
+#   rejects every account's packets to the instance-metadata service but the
+#   enrollment daemon's.
 #
 # This module is consumed in two ways:
 #
@@ -94,6 +97,7 @@ in
   imports = [
     ./nixos-modules/ah-enrollment-daemon.nix
     ./nixos-modules/agentharborfs-daemon.nix
+    ./nixos-modules/ah-imds-firewall.nix
   ];
 
   # --------------------------------------------------------------------
@@ -392,6 +396,14 @@ in
       SyslogIdentifier = "ah-bootstrap";
     };
   };
+
+  # --------------------------------------------------------------------
+  # IMDS-leak guard (Cloud-VM-Bootstrap-Wire.md § 6)
+  # --------------------------------------------------------------------
+  # Every configuration built from this module is a session guest that can
+  # reach an instance-metadata service: on a cloud directly, and on a cloud
+  # host through QEMU's or pasta's user-mode network or Incus's NAT.
+  services.agent-harbor.imds-firewall.enable = lib.mkDefault true;
 
   # --------------------------------------------------------------------
   # Networking

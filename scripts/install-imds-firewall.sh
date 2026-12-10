@@ -29,7 +29,15 @@
 # REQUIRES
 #   - root (for iptables/ip6tables and useradd lookups)
 #   - the `ah-enroll` and `spire-agent` users to already exist
-#     (created by the base-image postinstall script).
+#     (created by the base-image postinstall script). A missing user is
+#     not exempted (logged); the guard is installed all the same, because
+#     a guard that is not installed exempts everyone.
+#
+# ENVIRONMENT
+#   AH_IMDS_ALLOWED_USERS  whitespace-separated users to exempt instead of
+#                          `ah-enroll` and `spire-agent`, for an image whose
+#                          service accounts differ (the NixOS session image,
+#                          nix/nixos-modules/ah-imds-firewall.nix).
 #
 # EXIT CODES
 #   0   rules installed (or re-installed) successfully
@@ -50,6 +58,9 @@ AH_CHAIN="AH_IMDS_GUARD"
 IPV4_IMDS="169.254.169.254"
 IPV6_IMDS="fd00:ec2::254"
 ALLOWED_USERS=("ah-enroll" "spire-agent")
+if [[ -n "${AH_IMDS_ALLOWED_USERS:-}" ]]; then
+  read -r -a ALLOWED_USERS <<<"$AH_IMDS_ALLOWED_USERS"
+fi
 
 usage() {
   cat <<EOF
@@ -95,18 +106,20 @@ done
 # ---------------------------------------------------------------------------
 # Resolve UIDs for the allowed service users.
 # ---------------------------------------------------------------------------
+# Prints the UID of each allowed user that exists, one per line. A missing
+# user is logged and skipped: it is not exempted, every other user still
+# is, and the guard rejects everyone else. This function used to return at
+# the first missing user, before printing any UID, so the guard then
+# exempted no user at all.
 resolve_uids() {
-  local uids=()
-  local u
+  local u uid
   for u in "${ALLOWED_USERS[@]}"; do
-    if id -u "$u" >/dev/null 2>&1; then
-      uids+=("$(id -u "$u")")
+    if uid="$(id -u "$u" 2>/dev/null)"; then
+      printf '%s\n' "$uid"
     else
-      log "user '$u' not found (postinstall script should create it)"
-      return 1
+      log "user '$u' not found (postinstall script should create it); not exempted"
     fi
   done
-  printf '%s\n' "${uids[@]}"
 }
 
 # ---------------------------------------------------------------------------
@@ -120,12 +133,14 @@ emit_rules() {
   shift 2
   local -a uids=("$@")
 
-  # 1. Flush + delete the chain if it already exists (idempotency).
+  # 1. Detach any prior jump from OUTPUT to the chain. First: a chain
+  #    OUTPUT still jumps to cannot be deleted, and a re-run then died at
+  #    `-N` below after flushing the chain, leaving it empty (no REJECT).
+  printf '%s -D OUTPUT -d %s -j %s 2>/dev/null || true\n' "$ipt" "$target_ip" "$AH_CHAIN"
+
+  # 2. Flush + delete the chain if it already exists (idempotency).
   printf '%s -F %s 2>/dev/null || true\n' "$ipt" "$AH_CHAIN"
   printf '%s -X %s 2>/dev/null || true\n' "$ipt" "$AH_CHAIN"
-
-  # 2. Detach any prior jump from OUTPUT to the chain.
-  printf '%s -D OUTPUT -d %s -j %s 2>/dev/null || true\n' "$ipt" "$target_ip" "$AH_CHAIN"
 
   # 3. Create a fresh chain.
   printf '%s -N %s\n' "$ipt" "$AH_CHAIN"
@@ -186,7 +201,7 @@ fi
 command -v iptables >/dev/null 2>&1 || die "iptables not on PATH"
 command -v ip6tables >/dev/null 2>&1 || die "ip6tables not on PATH"
 
-mapfile -t UIDS < <(resolve_uids) || die "failed to resolve service users"
+mapfile -t UIDS < <(resolve_uids)
 
 log "installing IPv4 rules for $IPV4_IMDS (allowed UIDs: ${UIDS[*]})"
 while IFS= read -r cmd; do
