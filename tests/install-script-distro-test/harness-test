@@ -115,10 +115,13 @@ if [ "$rc" -eq 0 ]; then pass; else fail "[refused] exit $rc: $out"; fi
 run_harness FAKE_DOCKER_OUTPUT="Verified: agentharborfs-fuse --help" -- run gentoo/stage3:latest
 if [ "$rc" -eq 1 ]; then pass; else fail "[refused but installed] exit $rc, want 1"; fi
 # A known failure that now passes: the row must be updated, so the test fails.
-run_harness FAKE_DOCKER_OUTPUT="Verified: agentharborfs-fuse --help" -- run archlinux:latest
+run_harness FAKE_DOCKER_OUTPUT="Verified: agentharborfs-fuse --help" -- run alpine:3.20
 if [ "$rc" -eq 1 ]; then pass; else fail "[known failure passes] exit $rc, want 1"; fi
-run_harness FAKE_DOCKER_STATUS=1 FAKE_DOCKER_OUTPUT="[ERROR] Command failed: pacman -Syu --needed --noconfirm" -- run archlinux:latest
+run_harness FAKE_DOCKER_STATUS=1 FAKE_DOCKER_OUTPUT="[ERROR] Could not fetch https://apk.agent-harbor.com/keys/agent-harbor.rsa.pub" -- run alpine:3.20
 if [ "$rc" -eq 0 ]; then pass; else fail "[known failure] exit $rc: $out"; fi
+# Arch installs since v0.6.19 published agent-harbor.db: an installed row.
+run_harness FAKE_DOCKER_OUTPUT="Verified: agentharborfs-fuse --help" -- run archlinux:latest
+if [ "$rc" -eq 0 ]; then pass; else fail "[arch installed] exit $rc: $out"; fi
 # Every image is run, and each failure counted.
 run_harness FAKE_DOCKER_OUTPUT="nothing" -- run ubuntu:24.04 debian:12
 expect_contains "two failures" "$out" "2 distribution(s) did not have the expected outcome"

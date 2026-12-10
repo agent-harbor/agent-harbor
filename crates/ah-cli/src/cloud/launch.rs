@@ -93,8 +93,8 @@ pub struct PreflightArgs {
     /// The repositories of the batch (URLs)
     #[arg(long, value_name = "REPO", num_args = 1.., required = true)]
     pub repos: Vec<String>,
-    /// The batch size the headroom is checked against (default: the number
-    /// of repositories)
+    /// The launches the headroom is checked against (default 1: one launch;
+    /// the number of repositories is not the number of launches)
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
     pub batch_size: Option<u32>,
     /// How often the canary's session is read, in milliseconds
@@ -1244,9 +1244,7 @@ pub(super) async fn preflight(ctx: &Ctx, args: &PreflightArgs) -> CmdResult<()> 
     let s = settings(ctx)?;
     let registry = ctx.registry().await?;
     let logins = s.logins();
-    let batch_size = args
-        .batch_size
-        .unwrap_or_else(|| u32::try_from(args.repos.len()).unwrap_or(u32::MAX));
+    let batch_size = args.batch_size.unwrap_or(1);
     let mut answers = Vec::new();
     let mut all_passed = true;
     for account in &args.accounts {
@@ -1334,13 +1332,14 @@ async fn account_input(
     s: &Settings,
     registry: &Registry,
     account: &str,
-    repos: &[String],
 ) -> CmdResultInner<AccountInput> {
     if let Some(reason) = registry.refresh_account(account).await.map_err(|e| e.to_string())? {
         tracing::warn!(%reason, account, "cloud launch: the hub's account records were not read");
     }
     let preflights = registry.preflights(account).await.map_err(|e| e.to_string())?;
-    let fresh = launch_gate(&preflights, repos, now_ms(), s.preflight_max_age_ms).is_ok();
+    // The task's repositories are settled at the launch, which adds any the
+    // preflight did not check (`ensure_preflight`).
+    let fresh = launch_gate(&preflights, &[], now_ms(), s.preflight_max_age_ms).is_ok();
     let reading = account_reading(s, registry, account).await;
     let grant_expires_at_ms = match s.limits_account_of(account) {
         Some(id) => banked_expiry(registry, id, now_ms()).await,
@@ -1468,6 +1467,79 @@ async fn probe(
     }
 }
 
+/// The launch gate for `login`'s account over `repos` (spec § "A repository
+/// on its first launch"): the account's newest preflight must have passed
+/// and be fresh. A repository it did not check is checked now with the
+/// `repo-access` check, and the preflight is recorded again with it, one
+/// millisecond newer so this copy wins the registry's merge; a repository
+/// that fails refuses the launch as `repo_access_failed`.
+async fn ensure_preflight(
+    ctx: &Ctx,
+    s: &Settings,
+    registry: &Registry,
+    login: &AccountLogin,
+    repos: &[String],
+) -> CmdResult<()> {
+    let account = &login.account;
+    let preflights = registry.preflights(account).await.map_err(|e| ctx.fail_registry(&e))?;
+    let refusal = match launch_gate(&preflights, repos, now_ms(), s.preflight_max_age_ms) {
+        Ok(_) => return Ok(()),
+        Err(refusal) if refusal.code == "repo_not_preflighted" => refusal,
+        Err(refusal) => return Err(refuse(ctx, refusal.code, refusal.message)),
+    };
+    let newest = launch_gate(&preflights, &[], now_ms(), s.preflight_max_age_ms)
+        .map_err(|r| refuse(ctx, r.code, r.message))?
+        .clone();
+    let missing: Vec<String> = {
+        let mut m: Vec<String> = repos
+            .iter()
+            .map(|r| ah_claude_cloud::repo_url::repo_identity(r))
+            .filter(|identity| !newest.repos.contains(identity))
+            .collect();
+        m.sort();
+        m.dedup();
+        m
+    };
+    let failed = |why: String| {
+        refuse(
+            ctx,
+            "repo_access_failed",
+            format!("{} ({})", why, refusal.message),
+        )
+    };
+    let org = login
+        .organization_uuid
+        .as_deref()
+        .ok_or_else(|| failed("the account's .claude.json names no organizationUuid".to_owned()))?;
+    let client = client_of(ctx, login).map_err(|e| failed(e.to_string()))?;
+    let token_synced = matches!(
+        client.github_connection(org).await,
+        Ok(connection) if connection.is_authenticated
+    );
+    let detail =
+        ah_claude_cloud::preflight::check_repo_access(&client, org, &missing, token_synced)
+            .await
+            .map_err(failed)?;
+    let mut extended = newest;
+    extended.host = fit_text(&s.host, MAX_FACT_CHARS);
+    extended.checked_at_ms += 1;
+    extended.repos.extend(missing.iter().cloned());
+    extended.repos.sort();
+    extended.repos.dedup();
+    if let Some(check) = extended.checks.iter_mut().find(|c| c.name == "repo-access") {
+        check.detail = ah_claude_cloud::preflight::fit_detail(&format!(
+            "{}; at launch: {detail}",
+            check.detail
+        ));
+    }
+    let sharing = registry
+        .record_account(&[CloudAccountRecord::Preflight(extended)])
+        .await
+        .map_err(|e| ctx.fail_registry(&e))?;
+    warn_unshared(&sharing);
+    Ok(())
+}
+
 fn refuse(ctx: &Ctx, code: &str, message: String) -> CloudCommandFailed {
     if ctx.json {
         let _ = ctx.print_json(&json!({"status": "refused", "refusal": code, "message": message}));
@@ -1529,7 +1601,7 @@ pub(super) async fn launch(ctx: &Ctx, args: &LaunchArgs) -> CmdResult<()> {
             let mut inputs = Vec::new();
             for label in &labels {
                 inputs.push(
-                    account_input(&s, &registry, label, &args.repos)
+                    account_input(&s, &registry, label)
                         .await
                         .map_err(|e| registry_failure(ctx, &e))?,
                 );
@@ -1621,12 +1693,10 @@ pub(super) async fn launch(ctx: &Ctx, args: &LaunchArgs) -> CmdResult<()> {
             tracing::warn!(%reason, "cloud launch: the hub's account records were not read");
         }
         let preflights = registry.preflights(&label).await.map_err(|e| ctx.fail_registry(&e))?;
-        if let Err(refusal) =
-            launch_gate(&preflights, &args.repos, now_ms(), s.preflight_max_age_ms)
-        {
+        if let Err(refusal) = launch_gate(&preflights, &[], now_ms(), s.preflight_max_age_ms) {
             return Err(refuse(ctx, refusal.code, refusal.message));
         }
-        let input = account_input(&s, &registry, &label, &args.repos)
+        let input = account_input(&s, &registry, &label)
             .await
             .map_err(|e| registry_failure(ctx, &e))?;
         if input.waiting_limit {
@@ -1639,15 +1709,13 @@ pub(super) async fn launch(ctx: &Ctx, args: &LaunchArgs) -> CmdResult<()> {
         label
     };
 
-    // The chosen account passes the same gate.
-    let preflights = registry.preflights(&account).await.map_err(|e| ctx.fail_registry(&e))?;
-    if let Err(refusal) = launch_gate(&preflights, &args.repos, now_ms(), s.preflight_max_age_ms) {
-        return Err(refuse(ctx, refusal.code, refusal.message));
-    }
+    // The chosen account passes the same gate, its preflight covering every
+    // repository of the task (a repository it did not check is checked now).
     let login = logins
         .login(&account)
         .await
         .map_err(|e| refuse(ctx, "no_login", e.to_string()))?;
+    ensure_preflight(ctx, &s, &registry, &login, &args.repos).await?;
     let launched = launch_one(
         &s,
         &registry,

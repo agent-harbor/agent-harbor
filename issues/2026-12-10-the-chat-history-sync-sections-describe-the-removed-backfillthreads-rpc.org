@@ -1,0 +1,46 @@
+#+TITLE: Encrypted-Chat-History-Database §6.4/§6.6 describe the removed =backfillThreads= RPC and its 50-conversation chunks
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: specs/Encrypted-Chat-History-Database.md, electron-app/src/main/automation-rpc.ts, crates/ah-cli/src/chat_history_sync.rs
+  :kind: stale
+  :severity: medium
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =specs/Encrypted-Chat-History-Database.md@3f2dea326c= :1017, :1043, the
+  wire table :1470-1481 and :1407. =electron-app/src/main/automation-rpc.ts:1214-1232=
+  has only =listConversationEnvelopes= and =fetchConversations=;
+  =run_sweep= / =sweep_with_host= (=crates/ah-cli/src/chat_history_sync.rs=)
+  fetch one conversation at a time, and the throttle is per account, not
+  per (provider, profile). =specs/Chat-History-Sync-State.md= §5.7 says
+  the method is gone.
+
+* Expected
+
+  §6 describes the envelope/fetch protocol and the per-account throttle.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only.
+
+* Related
+
+  - =specs/Chat-History-Sync-State.md= §5.7 (HBR8), which records the removal.
+  - =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, finding ECHD-5.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate this: it is documentation text the code
+  has moved past. It is confirmed by an independent reader re-checking the
+  quotes in * Observed against the cited code at the current tip, and
+  closed by the edit to the document.

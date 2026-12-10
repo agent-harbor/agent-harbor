@@ -51,6 +51,17 @@ pub struct StoredCallRecord {
     pub decisions_json: String,
     /// The verdicts, a JSON array.
     pub verdicts_json: String,
+    /// The ring's details, a JSON object: `situation`, and for an urgent call
+    /// `reason`, `urgency` and `whyNow` (migration
+    /// `20261210070000_voice_call_record_details`).
+    pub details_json: String,
+    /// The user's "was this urgent?" mark of an urgent call (`yes` or `no`).
+    /// Written only by [`CallRecordStore::set_urgent_mark`]: a whole-record
+    /// write inserts it but never changes it, so a later write keeps the mark.
+    pub urgent_mark: Option<String>,
+    /// The call's spoken turns, a JSON array of `role`, `turn` and `text`
+    /// (migration `20261210110000_voice_call_record_transcript`).
+    pub transcript_json: String,
     /// Unix milliseconds.
     pub rang_at_ms: i64,
     pub answered_at_ms: Option<i64>,
@@ -75,7 +86,7 @@ impl std::fmt::Debug for CallRecordStore<'_> {
 
 const COLUMNS: &str = "org_id, record_id, kind, call_id, title, outcome, answered_on, \
      end_reason, origin_json, decisions_json, verdicts_json, rang_at_ms, answered_at_ms, \
-     ended_at_ms, updated_at_ms";
+     ended_at_ms, updated_at_ms, details_json, urgent_mark, transcript_json";
 
 impl<'a> CallRecordStore<'a> {
     /// A store over `pool`, unsigned: for the local SQLite database only (a
@@ -114,13 +125,15 @@ impl<'a> CallRecordStore<'a> {
             tx.as_mut(),
             &format!(
                 "INSERT INTO voice_call_records ({COLUMNS}) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT (org_id, record_id) DO UPDATE SET \
                    kind = excluded.kind, call_id = excluded.call_id, title = excluded.title, \
                    outcome = excluded.outcome, answered_on = excluded.answered_on, \
                    end_reason = excluded.end_reason, origin_json = excluded.origin_json, \
                    decisions_json = excluded.decisions_json, \
                    verdicts_json = excluded.verdicts_json, \
+                   details_json = excluded.details_json, \
+                   transcript_json = excluded.transcript_json, \
                    answered_at_ms = excluded.answered_at_ms, \
                    ended_at_ms = excluded.ended_at_ms, updated_at_ms = excluded.updated_at_ms \
                  WHERE voice_call_records.updated_at_ms <= excluded.updated_at_ms"
@@ -142,6 +155,9 @@ impl<'a> CallRecordStore<'a> {
             .bind(record.answered_at_ms)
             .bind(record.ended_at_ms)
             .bind(record.updated_at_ms)
+            .bind(&record.details_json)
+            .bind(&record.urgent_mark)
+            .bind(&record.transcript_json)
             .execute(tx.as_mut())
             .await?;
         tx.commit().await?;
@@ -175,6 +191,26 @@ impl<'a> CallRecordStore<'a> {
             .await?;
         tx.commit().await?;
         rows.iter().map(from_row).collect()
+    }
+
+    /// Sets the "was this urgent?" mark of `org_id`'s urgent call `record_id`;
+    /// `false` when it has no such urgent call. The caller checks the value.
+    pub async fn set_urgent_mark(&self, org_id: &str, record_id: &str, mark: &str) -> Result<bool> {
+        let mut tx = self.begin_operation(org_id).await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            "UPDATE voice_call_records SET urgent_mark = ? \
+             WHERE org_id = ? AND record_id = ? AND kind = 'urgent_call'",
+        );
+        let changed = sqlx::query(&sql)
+            .bind(mark)
+            .bind(org_id)
+            .bind(record_id)
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected();
+        tx.commit().await?;
+        Ok(changed > 0)
     }
 
     /// The record `record_id` of `org_id`, if any.
@@ -211,5 +247,8 @@ fn from_row(row: &sqlx::any::AnyRow) -> Result<StoredCallRecord> {
         answered_at_ms: row.try_get("answered_at_ms")?,
         ended_at_ms: row.try_get("ended_at_ms")?,
         updated_at_ms: row.try_get("updated_at_ms")?,
+        details_json: row.try_get("details_json")?,
+        urgent_mark: row.try_get("urgent_mark")?,
+        transcript_json: row.try_get("transcript_json")?,
     })
 }

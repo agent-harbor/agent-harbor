@@ -1,0 +1,49 @@
+#+TITLE: =ah login= subcommands take a per-invocation =--state-dir= / =--control-socket= that Executor-Enrollment §2.2 says should not exist
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: crates/ah-cli/src/login/enrollment.rs
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =crates/ah-cli/src/login/enrollment.rs:36-60@3f2dea326c= defines
+  location args (=EnrollmentLocationArgs=, global =--state-dir= and
+  =--control-socket=) documented as "for hosts and tests that relocate
+  them".
+
+* Expected
+
+  =specs/Executor-Enrollment.md:100-103@3f2dea326c=: the operator
+  "declares it with the =enrollment.state-dir= configuration key rather
+  than with a per-invocation =--state-dir= flag, so that every process on
+  the host resolves the same file". Hide the flags (test-only) or amend
+  the spec.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only. Audit item EE-4 of
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A CLI parse test in =crates/ah-cli/tests=: assert that the help of each
+  =ah login= enrollment subcommand does not offer =--state-dir= or
+  =--control-socket=, and that =ah login status --state-dir /tmp/x= is
+  refused as an unknown argument in a release build. It fails today: both
+  flags are listed and accepted. If the owner amends the spec instead,
+  the record closes with that edit and the test is not written.

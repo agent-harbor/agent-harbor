@@ -1,0 +1,40 @@
+#+TITLE: + New's selected state keeps the --text-primary label where LSB-3 asks for a full-strength brand label (and LSB-42 contradicts LSB-2 on the label colour)
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/components/fleet-pulse/FleetPulseStrip.tsx= (=NewConversationButton=); =specs/Design-System/WebUI/left-sidebar.md=
+  :spec: =specs/Design-System/WebUI/left-sidebar.md= LSB-2, LSB-3, LSB-42, § 2.1 Header block / § 4 Typography
+  :severity: low -- colour of one label in one state; the spec text needs reconciling
+  :END:
+
+* Observed
+
+  FleetPulseStrip.tsx:415@0abed1535a: the button always has =text-primary=; selected only switches the
+  frame: =props.selected ? 'border-brand bg-brand/10' : 'border-bdr-interactive bg-transparent'=. The
+  =+= glyph alone is =text-brand= (line 420).
+
+* Expected
+
+  left-sidebar.md:143-145@0abed1535a, LSB-3: "**New Conversation selected** ... a brand-tinted fill and
+  full-strength brand label, distinct from its hover state." LSB-2 (left-sidebar.md:135-136) gives only
+  "the `+` glyph in the brand colour and the word **New** (12 px / 500)", but the LSB-42 table
+  (left-sidebar.md:352@0abed1535a) says "New Conversation label | 12 px / 500 | brand ≥ 4.5:1". So the spec
+  disagrees with itself about the rest label (LSB-2 vs LSB-42), and the code matches neither LSB-3 nor LSB-42.
+
+* Evidence
+
+  Read of =NewConversationButton=. baseline-review.md:1251 proposed the =--text-primary= rest label with a
+  brand glyph, which LSB-2 adopted and LSB-42 did not. Inferred from code reading.
+
+* Reproduction / test idea
+
+  =pages-home--new-conversation=: =[data-testid=sidebar-new-conversation][aria-current=page]= computed
+  =color= equals =--brand-primary= (if LSB-3 stands). Spec fix: LSB-42's row should read "primary (rest),
+  brand (selected); glyph brand".
+
+* Related
+
+  baseline-review.md:1251.

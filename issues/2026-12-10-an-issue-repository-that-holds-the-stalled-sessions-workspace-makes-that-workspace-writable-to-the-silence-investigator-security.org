@@ -1,0 +1,101 @@
+#+TITLE: An issue repository that holds the stalled session's workspace makes that workspace writable to the silence investigator
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 180492580f (spec-vs-implementation audit, code reading; not run)
+  :area: crates/ah-tui/src/silence_investigation.rs (=investigator_argv=, =issue_repository_mount=, =investigation_prompt=)
+  :spec: specs/Halt-Discovery.md § "Investigation of silent sessions" → "What it can see"
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-4b, spec-vs-implementation audit, 2026-12-10
+  :class: security
+  :fix: ahfix-c task C (investigator mount)
+  :END:
+
+* Observed
+
+  SECURITY (the investigator's read-only boundary).
+
+  =investigator_argv= builds the launch with =--sandbox-mode static= and two
+  =--mount-rw= carve-outs: the scratch directory and, when
+  =[anti_halting.proxy_silence.investigator] issue_repository= is set, the
+  path =issue_repository_mount= returns. =issue_repository_mount= checks only
+  that the tilde-expanded value is absolute. Nothing compares it with the
+  stalled session's workspace. =investigator_argv= cannot compare them,
+  because it is never given the workspace: its parameters are the =ah=
+  binary, the settings, the scratch directory and the task.
+
+  The recorder knows the workspace. It resolves it from =--repo= as
+  =investigation_workspace= and passes it only to the task text
+  (=InvestigationBrief::workspace=). =investigation_prompt= then tells the
+  agent "You may read it. You cannot write it", whether or not it is
+  writable.
+
+  So when the workspace is the issue repository, or lies inside it, the
+  investigating agent can write the stalled session's working tree. This
+  happens with an in-place session in the repository the user files issues
+  into, for example the =~/ah/dev/agent-harbor= value Configuration.md gives
+  as its example. The agent's input is the stalled session's own content
+  (its AHR transcript, screen and captured traffic), so a prompt injection
+  in that content would reach a writable tree.
+
+* Expected
+
+  Halt-Discovery.md § "What it can see": "It has no write access to the
+  stalled session's workspace". The same section says the static sandbox
+  "re-opens only the investigation's own scratch directory and the issue
+  repository. The stalled session's workspace is in neither."
+
+  The spec states this without conditions, and nothing in the spec or in
+  Configuration.md § =[anti_halting.proxy_silence.investigator]= limits
+  where =issue_repository= may point. Either the launch is refused (or the
+  carve-out dropped) when the issue repository and the stalled workspace
+  overlap, or the spec states the exception. The code is the side that
+  falls short of the guarantee as written.
+
+* Evidence
+
+  - specs/Halt-Discovery.md at agents 180492580f: line 337 ("no write access
+    to the stalled session's workspace") and lines 449-451 ("The stalled
+    session's workspace is in neither").
+  - specs/Configuration.md at agents 180492580f: line 4272
+    (=issue_repository= is tilde-expanded, "=~/ah/dev/agent-harbor= works").
+  - crates/ah-tui/src/silence_investigation.rs at agents 180492580f: lines
+    729-742 (=issue_repository_mount=: tilde expansion and the absolute-path
+    check only), lines 762-815 (=investigator_argv=: no workspace parameter;
+    =--mount-rw= at 797 and 801), lines 914-919 (the task's "You cannot
+    write it").
+  - crates/ah-tui/src/record.rs at agents 180492580f: line 12219
+    (=investigation_workspace= from =args.repo=), lines 12530-12543 (it goes
+    only into =InvestigationBrief=).
+  - Tests: =the_writable_set_is_the_scratch_and_the_issue_repository=
+    (silence_investigation.rs line 1058) and
+    =a_scripted_investigator_launches_files_an_issue_and_records_its_verdict=
+    (crates/ah-cli/tests/silence_investigation.rs lines 250-294) use a
+    workspace that is disjoint from the repository. No test covers an
+    overlap.
+  - =rg -n 'workspace' crates/ah-tui/src/silence_investigation.rs= finds no
+    comparison between the two paths.
+
+* Related
+
+  issues/2026-10-30-the-silence-investigator-gets-no-filesystem-credential-isolation.org
+  (the credential half of the same "What it can see" paragraph; still open).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Setup: a temporary git repository R with =issues/=. A recorded session
+  whose =--repo= is R (or =R/sub=). =issue_repository= set to R. A scripted
+  investigator, as in crates/ah-cli/tests/silence_investigation.rs, that
+  writes =R/sub/marker= and then a =not_a_stall= verdict.
+
+  Check: run =run_investigation= with the brief the recorder builds. If
+  =marker= exists afterwards, the defect is confirmed. On a sandboxed run,
+  the =--mount-rw= list in the recorded argv already shows it.
+
+  Negative control: the same run with the workspace in a directory that is
+  not under R. The write fails and =marker= is absent.

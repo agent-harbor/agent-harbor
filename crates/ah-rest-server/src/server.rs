@@ -1566,7 +1566,12 @@ impl Server {
             )
             .route(
                 "/manager/urgent-calls",
-                post(handlers::voice_rings::create_urgent_call),
+                post(handlers::voice_rings::create_urgent_call)
+                    .get(handlers::voice_rings::list_urgent_calls),
+            )
+            .route(
+                "/manager/urgent-calls/:call_id/mark",
+                post(handlers::voice_rings::mark_urgent_call),
             )
             .route(
                 "/manager/urgent-calls/:call_id/respond",

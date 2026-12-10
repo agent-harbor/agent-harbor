@@ -1,0 +1,56 @@
+#+TITLE: The fleet tools use three incompatible config schemas, and none loads the spec's =fleet.toml=
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: crates/ah-fleet-orchestrator/src/config.rs, crates/ah-mutagen-sync, crates/ah-vm-provision
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The orchestrator
+  (=crates/ah-fleet-orchestrator/src/config.rs:69-330@3f2dea326c=) reads
+  =[[vms]]=, so the spec's example fails with =EmptyFleet=;
+  =ah-mutagen-sync= uses another schema; =ah-vm-provision= takes a single
+  =[target]= and treats =--host= as a literal hostname (no lookup by
+  name). =darwin= is not accepted as an OS (=OperatingSystem= is
+  lowercase =linux= / =macos= / =windows=), and the orchestrator's tags
+  are plain strings that =domain_tags= (=config.rs:328=) turns into
+  =Tag { key: "tag", value: <the whole string> }=, so ="arch=x86_64"= is
+  not split into a key and a value.
+
+* Expected
+
+  =specs/Existing-VM-Fleet-Setup.md=: one =fleet.toml= read by all three
+  tools.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only (the section-8 reviewer's report). Audit item VF-5 in
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=. The record said
+  the tags were ={key, value}= structs; at 3f2dea326c the orchestrator's
+  TOML tags are strings and only the conversion builds =Tag= values, as
+  stated above.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test: load the spec's example =fleet.toml= (the =[[remote-hosts]]=
+  block of =specs/Existing-VM-Fleet-Setup.md=) with each tool's loader
+  (the orchestrator's config parser, =ah-mutagen-sync='s fleet config,
+  =ah-vm-provision='s =ProvisionConfig= with =--host linux-vm=) and assert
+  that each yields both hosts, with =os= =darwin= accepted and the tag
+  ="arch=x86_64"= read as key =arch=, value =x86_64=. Each fails today.
+  Control: the orchestrator's own =[[vms]]= example still loads.

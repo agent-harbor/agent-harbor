@@ -1,0 +1,82 @@
+#+TITLE: kitty =split_pane= matches the target pane's window id against kitty's tab ids, so a split lands in another tab or fails
+# cspell:ignore hsplit
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726
+  :area: crates/ah-mux/src/kitty.rs (=split_pane=)
+  :spec: =specs/Terminal-Multiplexers/Kitty.md= § Capabilities Summary (Addressability, splits); =specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md= § Low-Level Trait (=split_pane=)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-tmux, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  =split_pane= adds =--match id:<target>= (or =id:<window>= when only the window is given) to
+  =kitty @ launch --type window --location hsplit|vsplit= (=crates/ah-mux/src/kitty.rs:790-795@6f500b6726=).
+  For =launch=, =--match= selects the *tab* to open the new window in, using the tab fields that
+  Kitty.md:48 lists: =id= is the tab's own id and =window_id= a window in it. The new window is then
+  placed beside that tab's active window, not beside a given window.
+
+  Agent Harbor's pane ids are kitty window ids (=parse_pane_id_from_output=, :280-285). kitty counts
+  tabs and windows separately, so =id:<window id>= names the intended tab only while every tab still
+  holds just the window it was created with, in step with the tab numbering. After the first split
+  (a second window in some tab), a later window id names another tab, or no tab, and
+  =kitty @ launch= fails.
+
+  Callers that pass a target:
+  - split launches and split attachments: target = =current_pane=
+    (=crates/ah-tui-multiplexer/src/lib.rs:586-612@6f500b6726=);
+  - the second and later sessions of a multi-agent launch: target = the previous session's pane
+    (=crates/ah-tui-multiplexer/src/session_launcher.rs:613-623@6f500b6726=);
+  - the viewer's split routine: target = the viewer's own pane or a side pane
+    (=crates/ah-tui-multiplexer/src/view_placement.rs:197-231@6f500b6726=), used by workspace tools
+    with =placement = split=.
+  A failed split launch or attachment falls back to a new window (=lib.rs:149-171=); a failed side
+  split is an error.
+
+  The test =test_split_pane= splits the window =open_window= has just made in a fresh kitty, where tab
+  2 holds window 2 (=kitty.rs:1921-1946=), and treats =CommandFailed= as a pass (:1944).
+
+  Impact: Once any kitty tab holds two windows, tab and window ids differ: a split launch, a split
+  attachment or a side split under kitty opens in an unrelated tab or fails and falls back to a new
+  window.
+
+* Expected
+  - =specs/Terminal-Multiplexers/Kitty.md:48@6f500b6726=: "Addressability: Windows by =id=, ... tabs by
+    =id=, =index=, =title=, =window_id=, ..." -- for =launch= the tab holding a window is
+    =--match window_id:<id>=, and kitty's =--next-to id:<id>= places the new window beside that window.
+  - =specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md:55@6f500b6726= and
+    =crates/ah-mux-core/src/lib.rs:227@6f500b6726=: "Split the given target pane".
+  - =specs/CLI/session.md:577-578@6f500b6726=: an attachment's split opens "below the current one" or
+    "beside it".
+
+* Evidence
+  Nothing was run: the finding is inferred from reading the code and the specifications at
+  agent-harbor 6f500b6726.
+  Inferred from code reading and from the sources of kitty 0.47.0 as installed on the audit host (the
+  page tested 0.43.1), not executed.
+  - =sed -n 755,834p crates/ah-mux/src/kitty.rs=
+  - kitty =kitty/rc/launch.py=: "match/str: The tab to open the new window in", options built from
+    =MATCH_TAB_OPTION=; =kitty/rc/base.py= =MATCH_TAB_OPTION= ("The tab to match ... =id=, =index=,
+    =title=, =window_id=, ...") and =tabs_for_match_payload= (=raise MatchError(match, 'tabs')= when no
+    tab matches); =kitty/launch.py= =--next-to= ("the window next to which the new window is created
+    ... ignored unless the matched window is in the target tab").
+
+* Suggested direction
+  Pass =--match window_id:<id> --next-to id:<id>=, and assert the neighbour in the test.
+
+* Related
+  - =issues/2026-12-10-under-kitty-iterm2-windows-terminal-and-tilix-the-split-routine-splits-the-sessions-pane-again-for-every-view.org=
+  - =issues/2026-12-10-kitty-list-panes-returns-every-kitty-window-so-a-new-tab-is-recorded-and-focused-as-an-unrelated-window.org=
+
+* Confirmation
+  Not yet confirmed.
+
+  In the test kitty (tab 1 holds window 1): =open_window= gives window 2 in tab 2; =split_pane= with
+  target 2 gives window 3 in tab 2; =open_window= gives window 4 in tab 3; =split_pane= with target
+  4 then runs =launch --match id:4=: no tab 4, and the call fails (with four or more tabs it opens
+  in tab 4). Expected: the new window is in the tab that holds window 4, beside it (check with
+  =kitty @ ls=).

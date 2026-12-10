@@ -1163,7 +1163,7 @@ enroll`, `join_vault`, `vault_fingerprint` and `device_name`; every
   `[enrollment]` key and `network.quic-handshake-timeout`;
   `cloud.public-address` and `cloud.aws`; every `[fleet-balance]` key; every
   `[credentials.account-limits]` key; the `[inbox]` ordering keys (not
-  `default-priority`); the `[supervision]` runner keys (not `launch`). The
+  `default-priority`); every `[supervision]` key except `launch`. The
   complete table is
   [configuration-keys-inventory.md § Key scopes](configuration-keys-inventory.md#key-scopes).
   `llm-proxy.allow-plain-http` is `task`: every launch through a remote
@@ -2768,9 +2768,11 @@ checked: a misspelled one applies to no agent.
 
 ### `[supervision]` Section
 
-Agent Session Supervision's launch and runner keys
+Agent Session Supervision's launch, runner and recovery keys
 ([Agent-Session-Supervision.md §3.2 and §3.3](Agent-Session-Supervision.md#33-runner-heartbeats-and-lifecycle-reports);
-operator decision 2026-11-26: every knob of §3.3 is a configuration key).
+operator decision 2026-11-26: every knob of §3.3 is a configuration key; the
+recovery keys are §4's supervisor cadence and SS-19's attempt limit and
+backoff, operator decisions of 2026-12-09).
 Each key declares its scope, as the per-key scopes require (CKS-AREQ2; the
 `host`, `task` and `invocation` scopes of
 [Key scopes](#key-scopes-daemon-wide-and-task-scoped-keys)).
@@ -2784,17 +2786,25 @@ report-spool-dir = "/run/user/1000/ah/spool"   # default: beside the runner mani
 heartbeat-interval = "5s"
 stale-after = "15s"               # default: three heartbeat intervals
 report-spool-retention = "7d"
+recovery-max-attempts = 3
+recovery-backoff-initial = "5s"
+recovery-backoff-max = "5m"
+reconcile-interval = "30s"
 ```
 
-| Key                                  | Type, default             | Scope  | Flag                               | What it does                                                                                                                                                                                                           |
-| ------------------------------------ | ------------------------- | ------ | ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `supervision.launch`                 | boolean, `false`          | `task` | `--supervised` (`ah <agent>`)      | Launch a direct launcher's session through the daemon's supervised launch (§3.2) and view it. Read from the launch's own resolution (its working directory's layers); Linux only until M4m and M4w, refused elsewhere. |
-| `supervision.report-spool`           | boolean, `false`          | `host` | runner: `--report-spool`           | Whether a runner spools its reports to disk while no daemon takes them.                                                                                                                                                |
-| `supervision.report-spool-max-bytes` | integer, `65536`          | `host` | runner: `--report-spool-max-bytes` | The spool's cap, 4096 to 16777216 bytes. One report is always kept.                                                                                                                                                    |
-| `supervision.report-spool-dir`       | absolute path, unset      | `host` | runner: `--report-spool-dir`       | Where spool files live; unset, beside the runner manifest. A relative path is refused.                                                                                                                                 |
-| `supervision.heartbeat-interval`     | duration, `5s`            | `host` | runner: `--heartbeat-interval`     | How often a runner sends a heartbeat, 1 s to 30 s, whole seconds.                                                                                                                                                      |
-| `supervision.stale-after`            | duration, three intervals | `host` | none                               | When a runner with no stored heartbeat is stale: at least two intervals and under 120 s, inside the salvage window. Staleness never proves a runner gone.                                                              |
-| `supervision.report-spool-retention` | duration, `7d`            | `host` | none                               | How old an undelivered spool of a terminal session must be before rehydration removes it, 1 h to 365 d (manager decision 2026-11-26, not yet seen by the operator).                                                    |
+| Key                                    | Type, default             | Scope  | Flag                               | What it does                                                                                                                                                                                                                                                          |
+| -------------------------------------- | ------------------------- | ------ | ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `supervision.launch`                   | boolean, `false`          | `task` | `--supervised` (`ah <agent>`)      | Launch a direct launcher's session through the daemon's supervised launch (§3.2) and view it. Read from the launch's own resolution (its working directory's layers); Linux only until M4m and M4w, refused elsewhere.                                                |
+| `supervision.report-spool`             | boolean, `false`          | `host` | runner: `--report-spool`           | Whether a runner spools its reports to disk while no daemon takes them.                                                                                                                                                                                               |
+| `supervision.report-spool-max-bytes`   | integer, `65536`          | `host` | runner: `--report-spool-max-bytes` | The spool's cap, 4096 to 16777216 bytes. One report is always kept.                                                                                                                                                                                                   |
+| `supervision.report-spool-dir`         | absolute path, unset      | `host` | runner: `--report-spool-dir`       | Where spool files live; unset, beside the runner manifest. A relative path is refused.                                                                                                                                                                                |
+| `supervision.heartbeat-interval`       | duration, `5s`            | `host` | runner: `--heartbeat-interval`     | How often a runner sends a heartbeat, 1 s to 30 s, whole seconds.                                                                                                                                                                                                     |
+| `supervision.stale-after`              | duration, three intervals | `host` | none                               | When a runner with no stored heartbeat is stale: at least two intervals and under 120 s, inside the salvage window. Staleness never proves a runner gone.                                                                                                             |
+| `supervision.report-spool-retention`   | duration, `7d`            | `host` | none                               | How old an undelivered spool of a terminal session must be before rehydration removes it, 1 h to 365 d (manager decision 2026-11-26, not yet seen by the operator).                                                                                                   |
+| `supervision.recovery-max-attempts`    | integer, `3`              | `host` | none                               | How many automatic recovery attempts a session makes in a row before recovery is blocked with `automatic_attempts_exhausted` (Agent-Session-Supervision.md SS-19), 1 to 20 (bounds proposed by sup-recover; the operator approved the defaults on 2026-12-09).        |
+| `supervision.recovery-backoff-initial` | duration, `5s`            | `host` | none                               | The delay after the first failed recovery attempt, doubled after each further one, with full jitter (SS-19), 1 s to 5 min (bounds proposed by sup-recover; the operator approved the defaults on 2026-12-09).                                                         |
+| `supervision.recovery-backoff-max`     | duration, `5m`            | `host` | none                               | The cap on the recovery backoff delay, and how long a recovered execution stays live before its attempt count resets (SS-19), at least `recovery-backoff-initial` and at most 1 h (bounds proposed by sup-recover; the operator approved the defaults on 2026-12-09). |
+| `supervision.reconcile-interval`       | duration, `30s`           | `host` | none                               | How often the daemon runs a periodic supervisor pass, besides the pass on every stored `ended` runner report (Agent-Session-Supervision.md §4), 5 s to 10 min.                                                                                                        |
 
 The `host` keys are read by the daemon, once, when it starts, from the host's
 own layers (system, managed and user files), never a workspace, repository or
@@ -2804,7 +2814,11 @@ hands a runner the values it resolved, not a way to set them, and the runner
 reads nothing else (no environment variable configures a runner). The loader
 refuses a `host` key's value from the environment layer (`AH_SUPERVISION_*`
 here) as from a workspace, database or repository layer (approval: pending). A value that is malformed or out of bounds is
-logged by key and its default kept. The execution epoch a runner reports is
+logged by key and its default kept; a `recovery-backoff-max` below the
+resolved `recovery-backoff-initial` is out of bounds. The four recovery keys
+(`recovery-max-attempts`, `recovery-backoff-initial`, `recovery-backoff-max`,
+`reconcile-interval`) configure the daemon's own supervisor, so no runner
+receives them. The execution epoch a runner reports is
 not a key: the daemon passes it as `ah agent record --execution-epoch`, from
 the launch fence it consumed.
 
@@ -2814,7 +2828,8 @@ supervised launch runs under the same admission as `POST /api/v1/tasks`.
 
 The section is not in the configuration schema's root (like `[daemon]` and
 `[network]`), so its readers validate it: `ah_session_supervision::runner_settings`
-for the `host` keys and `ah_cli::supervised_cli_launch` for `launch`.
+for the runner keys, the daemon's supervisor for the four recovery keys, and
+`ah_cli::supervised_cli_launch` for `launch`.
 
 ### `[notifications]` Section
 
@@ -2824,13 +2839,15 @@ on the agent notification channel
 from sessions this agent spawned"), and the bounds on the LLM API proxy's
 re-arm of an ended monitor watch
 ([Agent-Notification-Channel.md](Agent-Notification-Channel.md) § "Keeping the
-monitor armed: proxy re-arm after expiry").
+monitor armed: proxy re-arm after expiry"), and the idle backstop's wait
+(ANC-AREQ7).
 
 ```toml
 [notifications]
 slow-threshold = "1h"                       # every command
 monitor-rearm-min-interval = "5m"           # never two re-arms of one session within this
 monitor-rearm-max = 200                     # re-arms per session
+idle-backstop = "10s"                       # type a channel event at an idle prompt after this
 
 [notifications.slow-threshold-per-command]
 review = "2h"                               # a slow-by-design command raises its own
@@ -2841,6 +2858,16 @@ review = "2h"                               # a slow-by-design command raises it
 - `notifications.slow-threshold-per-command`: a table keyed by command name. More
   specific than the global key, so it wins against it — this is how a command that
   is slow by design raises its threshold **without disabling the signal**.
+- `notifications.idle-backstop`: a duration in the same syntax, default 10
+  seconds. How long a session must sit idle at its prompt, with no turn
+  started, after a `session.messaged` event is appended before TUI injection
+  types that event ([Agent-Notification-Channel.md](Agent-Notification-Channel.md)
+  ANC-AREQ7, "Every channel has an idle backstop"). `ah agent start`
+  resolves it through the file layers only (it has no flag or environment
+  variable) and hands it to the session's recorder, which applies it in its
+  TUI-injection decision. A malformed value is reported against the layer
+  that set it. `0` means no grace: the event is typed as soon as the session
+  is idle at its prompt.
 
 Flag / ENV mapping:
 
@@ -4309,6 +4336,61 @@ because it holds the session's AHR file and is the only process that exists
 for exactly one stalled session and for the whole of its life — which is also
 what makes `max_concurrent` and `cooldown`, both per stalled session,
 enforceable.
+
+### `[anti_halting.overload_resume]` Section
+
+How the recorder resumes a session that a provider overload stopped after
+the proxy handed the overload back to the agent
+([Halt-Discovery.md § Resuming after an overload the proxy could not absorb](Halt-Discovery.md#resuming-after-an-overload-the-proxy-could-not-absorb),
+HD-AREQ6), typed by `OverloadResumeSettings` beside `ProxySilenceSettings`.
+
+| Key                                           | Type                                       | Purpose                                                                 | Default           |
+| --------------------------------------------- | ------------------------------------------ | ----------------------------------------------------------------------- | ----------------- |
+| `anti_halting.overload_resume.max_attempts`   | integer (0 to 4294967295)                  | Scheduled wakes an episode may take; `0` disables overload resume       | `1000`            |
+| `anti_halting.overload_resume.first_interval` | duration text (`"30s"`, `"2m"`, `"1h30m"`) | The first wait after the stopped turn; the wait doubles after each wake | `"2m"`            |
+| `anti_halting.overload_resume.max_interval`   | duration text                              | The longest wait; the schedule stays here once the doubling reaches it  | `"15m"`           |
+| `anti_halting.overload_resume.prompt`         | string                                     | What the recorder types into the session to resume it                   | the spec's prompt |
+| `anti_halting.overload_resume.max_hold`       | duration text                              | The longest the proxy holds one agent turn on overloads, all re-sends   | `"60m"`           |
+
+Every duration **requires a unit**, like every other `[anti_halting]`
+duration: a bare number is refused. The table also refuses a
+`first_interval` of zero, a `first_interval` longer than `max_interval`, a
+`max_hold` under 1 ms (zero included: the cap reaches the proxy in whole
+milliseconds, where a shorter one would read `0`, which means no cap), an
+empty `prompt` and a `max_attempts` that is not a whole number in range.
+
+`max_hold` (HD-AREQ7) is not part of the recorder's schedule: `ah agent
+record` declares it to the capture proxy of the command it records, which
+hands each overload of a turn held that long back to the agent at once, so
+the resume takes over
+([Halt-Discovery.md § One turn's hold is capped](Halt-Discovery.md#one-turns-hold-is-capped)).
+Each turn has the whole of it: the recorder tells the proxy when it types
+the resume prompt or a human types, and the proxy counts that turn afresh.
+It is declared only while the resume is on (`max_attempts` above zero).
+A refused value makes the `[anti_halting]` table unusable, as any value of
+the wrong type there does: the recorder says so, naming the key, and runs
+with the defaults (overload resume on). A key the table does not know is
+reported through `settings_notices`.
+
+`prompt`, `max_attempts` and `max_hold` are **read from trusted scopes
+only**, by the same mechanism as
+[`[anti_halting.proxy_silence.investigator]`](#anti_haltingproxy_silenceinvestigator-section):
+for each, the value of the highest-precedence layer that is not untrusted
+(the `repo`, `repo-user` and un-enrolled workspace-file layers are dropped),
+or the default. `prompt` is typed into the session as Agent Harbor's own
+input, `max_attempts = 0` turns the resume off, and `max_hold` trades the
+proxy's absorption against the resume in either direction, so a
+repository's `.agents/config.toml` may set none of them: its value is
+ignored and reported, naming the key. The user's and the system's
+configuration and the invoking user's `ah --config` may set them. `first_interval` and `max_interval` carry
+no floor. The **underscore spelling is the only one** the table accepts, for
+the same reason `[anti_halting.proxy_silence]` gives: the floor matches the
+literal dotted path. A kebab spelling is reported and ignored.
+
+The launcher reads the table with the rest of `[anti_halting]`, applies the
+floor, and hands the recorder the validated values (`ah agent record` and the direct launchers
+alike); with `max_attempts = 0` a turn that ends after a hand-off opens no
+episode.
 
 ### `[breakage-reports]` Section
 

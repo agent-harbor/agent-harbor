@@ -312,7 +312,7 @@
       status: passing (15 of 51 checks failed on 877c335c63b; all 51 pass at the IS-M3 commit (2026-11-19), with the real repo-add); the probe fixture test tests/check-public-channels-test: 11 of 960 checks failed on 877c335c63b, all 960 pass at the IS-M3 commit (2026-11-19)
     - test_name: ci.yml verify-install-script and nix-ci test-distro
       description: IS-M1's and IS-M2's end-to-end runs, now passing on every listed distribution.
-      status: pending (not run for IS-M3; Arch and Alpine still wait on A9/Q1 and on a release that publishes agent-harbor.db)
+      status: pending (not run for IS-M3; Alpine still waits on A9/Q1. v0.6.19 published agent-harbor.db as a regular file, and pacman syncs it: the distro test installs on archlinux:latest, 2026-12-10)
 
 *** Outstanding Tasks
     - [X] Operator approval of S4 and the row-6 change: Approved by Zahary Karadjov, 2026-11-20. Decision Q1: option (a), carried out in IS-M4.
@@ -322,7 +322,7 @@
     - [ ] Q13 (a non-latest --version also exits 2 on NixOS): no answer yet.
     - [ ] S8 names unit-test recipes -repo-lines, -prerequisites and -dry-run, which IS-M3 asserted in tests/install-script-native-routes-test instead (see Verification). Either add the recipes or bring S8 back for approval with the names that exist.
     - [X] Marked resolved 2026-11-19 (IS-M3 on agents at ded2ad7cd54): the A11, A13 and A14 issues and the completion-text issue below.
-    - [ ] Mark the Arch agent-harbor.db issue resolved once a release publishes the file.
+    - [X] Mark the Arch agent-harbor.db issue resolved once a release publishes the file (v0.6.19, 2026-12-10: release run 48330124163 published it, and the distro test installs on archlinux:latest; the test's row is now =installed=).
     - [X] Record the issues listed for IS-M3 in the draft's §5. Recorded 2026-11-19 in issues/:
       - 2026-11-19-the-installer-treats-derivative-distributions-such-as-linux-mint-as-unsupported.org (resolved, c04e819ff2f)
       - 2026-11-19-the-installers-opensuse-branch-is-unreachable-and-would-add-the-fedora-rpm-repository.org (resolved, c04e819ff2f)

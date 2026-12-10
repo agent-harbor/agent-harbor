@@ -450,6 +450,24 @@ and destroying it is data loss. `ah health` reports such objects instead, and
 `ah branch rm` or `ah gc zfs-snapshots` removes them on an operator's decision.
 A clone carrying the retained-snapshot lifecycle is never selected either.
 
+**Leases alone never destroy a branch.** The lease-expiry collector
+(`ah gc zfs-snapshots`, which hosts run hourly as root) holds to the same rule:
+an expired lease never selects a branch workspace (an `ephemeral-workspace`
+clone or its origin snapshot) on its own, whatever its age and whatever free
+space the host has. A lease expires whenever its renewer is gone, and a lane
+restored without its branch (2026-12-09, after a power event) left live
+branches with unsaved work behind expired leases; the reaper destroyed them
+the next time the disk fell below its floor. Only an operator's explicit
+`--include-branch-clones` makes them candidates, and even then only those whose
+branch the invoking user's own catalog records as deleted (`ah branch rm` ran):
+the owner's decision, never the absence of a record. Only that user's catalog
+is consulted, read-only; a branch it does not know (another user's) is kept,
+and a run as root, which owns no user's catalog, or one whose catalog cannot be
+read keeps every branch workspace ([CLI/gc.md](CLI/gc.md#ah-gc-zfs-snapshots)).
+A branch record whose ZFS workspace is not there (unmounted, or destroyed
+outside `ah branch rm`) says so in `ah branch list` and `ah branch show`,
+rather than listing the branch as if nothing had happened.
+
 Destruction goes through the privileged snapshots daemon's exact operations
 (which re-check the AH properties under the daemon's mutation fence), so the
 GC works for an unprivileged user wherever `ah branch rm` does. A snapshot whose
@@ -750,6 +768,37 @@ snapshot.
   substrate control plane (cloud API / kernel) is the arbiter — never the agent's
   own cooperation. Order: bump epoch → issue idempotent terminate → confirm
   terminated → launch replacement.
+
+  **Which instance is the stale one (substrate birth identity).** _Operator
+  decision 2026-12-09; this text is pending the operator's review of this
+  edit._ This is an authoritative requirement for every substrate STONITH:
+  - **Outcome.** The stale instance is the one under the lease's recorded id
+    that carries the stale lease's own R3 owning-lease tag (`ah-lease-id`).
+    The terminate acts only on that instance, and the confirmation that the
+    stale instance is gone holds when no instance under the id carries that
+    tag. An instance under the same id without that tag, or with another
+    lease's, is not the stale one: it is never terminated by this fence, and
+    its presence does not keep the stale instance from counting as absent.
+  - **Known limit (accepted).** GCE and Incus delete an instance by name with
+    no precondition, so between the tag check and the delete another instance
+    can take the name and be deleted in the stale one's place. The fence
+    re-reads the instance's tag immediately before the delete and again after
+    it, and records both readings with the outcome; the window that remains is
+    accepted by the operator's decision of 2026-12-09.
+  - **Untagged instance.** _Proposal, pending the operator's decision:_ an
+    instance created before R3 tagging carries no owning-lease tag, so it can
+    be neither confirmed as the stale one nor told apart from a newcomer. The
+    fence does not terminate it and does not count the stale instance absent
+    while it is there: the replacement stays blocked (rule 8.6), and the
+    instance is reported to the operator as unverifiable, as R3 treats an
+    unassignable resource.
+  - **Rationale.** Where an instance's id is its name, an id alone cannot tell
+    the stale instance from a recreation that reused it, and the lease tag is
+    already written on every create.
+  - **Observation.** Satisfaction is observed when a recreated instance that
+    takes the stale one's id under another lease survives the fence while the
+    stale one is confirmed gone, on the stateful simulator keyed by name and on
+    Incus.
 
 - **8.4 Resume from a fenced snapshot, not from live state.** The replacement
   resumes the branch from its **last fenced snapshot**

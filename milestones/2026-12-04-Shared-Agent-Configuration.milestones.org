@@ -1232,25 +1232,29 @@ capture or the agent's recorded session, never only on the written file).
   summary: Input typed before the agent reports its first turn boundary may have been taken by a startup dialog (Grok Build's and Cursor CLI's folder-trust =y= / =a=, which no submit follows). Once that boundary is reported, such input holds the gate only while the screen does not read the composer empty (read by the declaration, Grok Build's inside its box); a screen that shows text, cannot be read, or belongs to an agent with no declaration (Cursor CLI) keeps it counted until the next submit, and any input after the first boundary makes the composer model's count authoritative again.
   why: the gate counted a dialog's answer as unsent composer text for the rest of the session, so the launch prompt (=specs/Configuration.md= § "The launch prompt of an =assembly= launch": typed once "its composer holds nothing unsent"), delivered messages and notices were never typed after a dialog answered by key (=issues/2026-12-09-a-key-that-answers-an-agents-startup-dialog-holds-the-typed-launch-prompt.org=). The section said the model alone decides when the screen cannot, and was silent on keys a dialog consumed.
   commits: feat(ah-cli): SAC-M8 launch-prompt hold, notice, startup-dialog key
-  approval: pending
+  approval: approved 2026-12-10 by ZK (relayed by sac-mgr)
+  approval-scope: _Approved 2026-12-10 by ZK (SAC-M8 spec changes)._
 - spec: specs/Agent-Notification-Channel.md, specs/Live-Upgrades.md, specs/3rd-Party-Agents/Cursor-CLI.md
   sections: Agent-Notification-Channel.md TUI injection, "The operator is not composing" (the startup-input paragraph); Live-Upgrades.md Safe checkpoint, "Capture" (a Cursor CLI sentence), and Per-agent declarations (a Cursor CLI row in the summary table); Cursor-CLI.md a new "Live-upgrade declaration" section
   summary: Cursor CLI has a live-upgrade declaration that holds only what was measured, its composer's screen (2026.11.10-731fb78): the prompt =→ = after the row's indentation, in a composer drawn as a block of background colour whose input row sits between two blank padding rows; the placeholder =Add a follow-up= reads as an empty composer, a typed line as text, a menu's pointer row, the trust dialog and a draft of several rows as not readable. The gate reads Cursor CLI's composer by it, so a key that answered its trust dialog no longer holds the launch prompt once the composer reads empty; the section no longer names Cursor CLI as an agent with no declaration. A Cursor CLI draft of several rows blocks the checkpoint (no edge glyph tells it from a menu). Resume =cursor-agent --resume <chatId>=; =quit=, =resume_behavior=, the activity classes and =tested_versions= unmeasured.
   why: the residual of the dialog-key round: with no declaration the screen could never read Cursor CLI's composer as empty, so its launch prompt stayed held for the whole session after the user answered its trust dialog with =a= (measured, Implementation Details), against =specs/Configuration.md= § "The launch prompt of an =assembly= launch" (typed once "its composer holds nothing unsent"). Live-Upgrades.md says each agent's spec carries its declaration and that a draft of any height never blocks the checkpoint, which does not hold for a composer with no edge glyph.
   commits: feat(ah-cli): SAC-M8 launch-prompt hold, notice, startup-dialog key
-  approval: pending
+  approval: approved 2026-12-10 by ZK (relayed by sac-mgr)
+  approval-scope: _Approved 2026-12-10 by ZK (SAC-M8 spec changes)._
 - spec: specs/Configuration.md, specs/Shared-Agent-Configuration/Commands.md
   sections: Configuration.md "The launch prompt of an `assembly` launch" (the hold-bound paragraph, split out of the gate paragraph); Commands.md Template language, "A command as the launch prompt" (the launch-report sentences)
   summary: The launch prompt's two-minute hold starts at the agent's start, not at the hand-over: =ah agent start= tells the recorder when it starts the agent (the recorder's =LaunchPromptAgentStarted= request, with the launch prompt token), and a recorder that is not told starts the hold at the agent's first reported turn boundary. A prompt dropped at the end of the hold is logged and shown on the session's status row as =launch prompt not typed (<why>); type it again: <prompt>= (the prompt on one line, cut at 60 characters) until the person submits something to the agent. In a headless launch whose prompt is a command line, the command the line names is reported =partial= (with the loss as its detail), not =delivered=, when the launch's one turn carries anything in front of the line (the session preamble or first-turn instructions); an agent with a system-prompt channel gets the line alone, so its command stays =delivered=, and a command already reported otherwise keeps its line.
   why: operator decisions of 2026-12-09, relayed by sac-mgr: (3) "ACCEPTED: a command given as a headless launch prompt is reported partial", since the headless turn is the preamble followed by the line, which an agent that recognises a command only at the start of a turn does not expand, so =delivered= overstated it; (4) "ACCEPTED: the two-minute hold starts once the agent process has started, and a dropped prompt shows a notice in the session", since a hold counted from the hand-over is used up by whatever the launch does before the agent runs (a consent question answered slowly), and a dropped prompt was reported only in the log, where the person waiting for it does not look.
   commits: feat(ah-cli): SAC-M8 launch-prompt hold, notice, startup-dialog key
-  approval: pending
+  approval: approved 2026-12-10 by ZK (relayed by sac-mgr)
+  approval-scope: _Approved 2026-12-10 by ZK (SAC-M8 spec changes)._
 - spec: specs/Agent-Notification-Channel.md, specs/3rd-Party-Agents/Grok-Build.md
   sections: Agent-Notification-Channel.md TUI injection, the table of verified versions (Grok row) and "Turn-boundary hooks for the other next-turn agents" (the folder-trust sentence); Grok-Build.md Hooks, "Configuration locations" (Global row) and its Notes
   summary: Grok's TUI-injection row is 1.0.40..=1.0.77 (was ..=1.0.52), the same range as =VERIFIED_TUI_INJECTION=. Gemini CLI and Grok Build 1.0.77 load the turn-boundary hooks only in a folder the user trusts, asking first in one they have not been told to trust, so the recorder sees no turn end until that question is answered. Grok-Build.md: from 1.0.77 global hooks need folder trust too (1.0.52: no); the notes name the trust store (=~/.grok/trusted_folders.toml=, one =[folders."<path>"]= table per folder) and the dialog.
   why: operator decision (2) of 2026-12-09, relayed by sac-mgr: "Grok: VERIFY FIRST. Verify Grok 1.0.77's turn-end detection in the recorder so the launch prompt is typed as its own turn on Grok too, with a test, then widen Grok's verified range." Measured (Implementation Details: Grok Build 1.0.77's turn end): the recorder did see 1.0.77's first turn end; the earlier run's prompt was held by the trust dialog's =y=, which the recorder's composer model counted as unsent text. With the folder trusted, the real 1.0.77 had its launch prompt typed as a turn of its own and expanded. Grok's embedded hook guide moved global hooks behind folder trust after 1.0.52, which the spec said nothing about (it said global hooks need no trust). The approved 2026-12-09 entry's "Grok stays 1.0.40..=1.0.52" is superseded by this one for the Grok row only.
   commits: feat(ah-agents): SAC-M8 verify Grok Build 1.0.77 turn detection; feat(ah-cli): SAC-M8 launch-prompt hold, notice, startup-dialog key
-  approval: pending
+  approval: approved 2026-12-10 by ZK (relayed by sac-mgr)
+  approval-scope: _Approved 2026-12-10 by ZK (SAC-M8 spec changes)._
 - spec: specs/Shared-Agent-Configuration/README.md
   sections: Key Integration Tests (the SAC-M8 paragraph)
   summary: The SAC-M8 matrix checks what each installed agent sends, not what a model answers. Each agent is launched through =ah <agent>= in a private home and under its own session bus with dummy credentials only, never a real key, login or keyring; the transparent request capture routes every host of the agent's provider model to a local stand-in provider (=llm-api-proxy test-server= playing a scenario that, on the command's turn, calls the agent's own file-reading tool on the file the deny rule protects) and refuses every other outside connection; the checks read the requests the agent sent from that capture; an agent that will not start against the stand-in with dummy credentials is reported blocked by name with the error it showed. The paragraph also names =sac_m8_launch_prompt_command_expands_in_real_agent= now. It said (2026-12-08) that the matrix ran against the agents with a test credential in the development-credentials set =agent-harbor-sac-e2e=, and before that against the agents installed and logged in on the host. (Amended in review: the capture refuses every other outside connection of a process its connect shim loads into; a statically linked agent, which it cannot load into, reaches the stand-in only through its base-URL variables.)
@@ -1339,7 +1343,8 @@ capture or the agent's recorded session, never only on the written file).
   summary: The session preamble (what an =assembly= launch puts in front of the initial user turn: the snapshot's system text and task fragments, the notification section, the sub-session reporting fragment, the broker preambles, first-turn instructions) stays in the first turn. The launch prompt of an interactive launch is delivered as a separate user message: the first turn carries the preamble alone, and the recorder that owns the agent's terminal types the prompt into the running session once the agent's first turn has ended, exactly as the user would type it, by the gate, paste, submit and confirmation rules of Session-Lifecycle.md § Unified Delivery, first in its queue, with its outcome logged (a prompt the gate kept closed for the two-minute hold is not typed and is logged as a warning). =ah agent start= hands it over before the agent starts with a token only the recorded launch holds (=AH_RECORDER_LAUNCH_PROMPT_TOKEN=, taken out of =ah agent start='s environment as soon as it is read, so neither the agent nor its =--version= probe inherits it; the recorder compares it in constant time, and a request without it is refused without using up the recording's one launch prompt); a recording takes one. It applies only where the recorder can see the agent's turn end (its TUI-injection contract verified for the reported version, hooks Agent Harbor installs needing a managed home; the launch installs them for it); otherwise, and for a headless launch (no running session to type into: its one turn is the preamble then the prompt), a =--no-record= launch, a continuation or an empty start, the turn is as before. Commands.md says a command line given as the launch prompt reaches the agent as that line in a turn of its own under those conditions, and otherwise follows the preamble, where an agent that recognises a command only at a turn's start does not expand it.
   why: operator decision 2026-12-09 (relayed by sac-mgr), replacing the 2026-12-08 instruction-file preamble (reverted; its pending Configuration.md and Instructions-and-Rules.md texts are withdrawn): "Using the instructions file is not a smart idea. I thought you meant the message would be delivered as something that the user types after launching the session". Behind the preamble, Copilot CLI invoked a skill with an empty =$ARGUMENTS= (=issues/2026-12-08-a-launch-prompt-that-is-a-command-loses-its-arguments-behind-the-session-preamble.org=).
   commits: feat(ah-cli): SAC-M8 type the launch prompt as its own turn
-  approval: pending
+  approval: approved 2026-12-10 by ZK (relayed by sac-mgr)
+  approval-scope: _Approved 2026-12-10 by ZK (SAC-M8 spec changes)._
 
 ** SAC-M9: macOS legs
 :PROPERTIES:
@@ -1795,7 +1800,7 @@ Source issue: issues/2026-12-07-the-shipped-model-tiers-leave-out-codex-whose-ow
   schema versions with a report line), and a provider model catalog in ah-lib
   world data: per provider, its current models with tier (=fast=, =balanced=,
   =strongest=), prices and the date and source of each fact.
-- [ ] Code: the tier resolver (SAC-M4) resolves a tier for an agent version as
+- [X] Code: the tier resolver (SAC-M4) resolves a tier for an agent version as
   the world data's tier model for the agent's provider, limited to the models
   that agent version can select (its static ACM record, read from the
   harness's own catalog where it ships one: Codex =models.json=, agy's
@@ -1805,7 +1810,7 @@ Source issue: issues/2026-12-07-the-shipped-model-tiers-leave-out-codex-whose-ow
   launchers' providers. OpenCode follows its configured provider. The
   operator's =model-tiers= configuration still overrides; the shipped
   =model-tiers.toml= values move into world data.
-- [ ] Upkeep: the ACM upkeep check (ACM-AREQ1) reports an agent version whose
+- [X] Upkeep: the ACM upkeep check (ACM-AREQ1) reports an agent version whose
   built-in catalog offers no model for a tier the world data names; a
   world-data freshness check reports a provider catalog older than its stated
   refresh interval.
@@ -1813,9 +1818,9 @@ Source issue: issues/2026-12-07-the-shipped-model-tiers-leave-out-codex-whose-ow
 *** Spec Changes
 - spec: specs/ah-lib/ah-lib-overview.md
   sections: Authoritative Requirements; 2. Directory Topology & Resource Taxonomy; 5. World Data (new; later sections renumbered 6-9); 9. Cross-Reference Table
-  summary: New AHLIB-AREQ1 [status:proposed], quoting the operator's two 2026-12-08 statements verbatim: ah-lib carries world data (providers' current models and prices, browser-automation scripts), updated independently of Agent Harbor releases behind a schema version per data kind; an unknown version is refused and reported, never guessed; observed when a provider's new model or price reaches a running Agent Harbor by updating ah-lib alone. A fourth resource class, World Data (world-data/, one directory per data kind; providers/<provider>.toml). § 5 states the contract: schema and schema-version in every file, unknown version or unparsable file refused and reported with the next layer down the overlay chain left in effect, read through the ah-lib overlay chain the trusted layers select (linked, not restated) on every use, as-of date and source per fact, refresh-interval-days per catalog checked by a freshness check that reports and does not refuse; and the provider-models catalog (models, prices, tier models in order of preference).
-  commits: 77098a060a
-  approval: approved 2026-12-08 by sac-mgr and ZK (relayed by sac-mgr)
+  summary: New AHLIB-AREQ1 [status:proposed], quoting the operator's two 2026-12-08 statements verbatim: ah-lib carries world data (providers' current models and prices, browser-automation scripts), updated independently of Agent Harbor releases behind a schema version per data kind; an unknown version is refused and reported, never guessed; observed when a provider's new model or price reaches a running Agent Harbor by updating ah-lib alone. A fourth resource class, World Data (world-data/, one directory per data kind; providers/<provider>.toml). § 5 states the contract: schema and schema-version in every file, unknown version or unparsable file refused and reported with the next layer down the overlay chain left in effect, read through the ah-lib overlay chain the trusted layers select (linked, not restated) on every use, as-of date and source per fact, refresh-interval-days per catalog checked by a freshness check that reports and does not refuse; and the provider-models catalog (models, prices, tier models in order of preference). Amended after the 2026-12-08 approval (pending re-approval): 9220b3d743c adds the schema-version-1 key table of provider-models, refuses a file that breaks its version's rules (a tier naming a model the catalog does not list, a file not named after its provider), says keys a reader does not know are ignored, states why the embedded copy ends the chain even under a configured base, and gives Google's fast list (gemini-4-hydrogen, offered by agy 1.5.18 as its alias gemini-4-hydrogen-low, before gemini-3.1-flash-lite) as the example; 097136d6ed91 says the freshness check reads the copy of each catalog in effect, against a day its caller gives (ah_world_data::check_provider_catalog_freshness).
+  commits: 77098a060a 9220b3d743c 097136d6ed91
+  approval: pending
   approval-scope: _Approved 2026-12-08 by sac-mgr on the operator's decisions of 2026-12-07/08 (AHLIB-AREQ1 quotes, the code-vs-world split, the approved tier resolver, the Codex and agy seeds), checked against the diff._ _Approved 2026-12-08 by ZK (world-data contract: schema versioning, overlay fallback to the embedded copy, stale facts stay in use and are only reported)._
 - spec: specs/ah-lib/ah-lib-file-inventory.md
   sections: 13. World Data (new)
@@ -1824,15 +1829,15 @@ Source issue: issues/2026-12-07-the-shipped-model-tiers-leave-out-codex-whose-ow
   approval: editorial
 - spec: specs/Shared-Agent-Configuration/Session-Settings.md
   sections: Model and reasoning effort
-  summary: The split: a tier resolves to the operator's agent-config.model-tiers value when configured (the launch report names the override), otherwise to the first of the world data's tier models for the agent's provider that the agent version's built-in catalog (its static ACM record) offers; OpenCode follows its configured provider; an unknown provider, missing or refused catalog, or no offered tier model is partial with the reason. The shipped ah-lib://agent-config/model-tiers.toml defaults and the "Codex and OpenCode have none" text are replaced by world data; examples (Codex gpt-6-luna / gpt-6.1-sol / gpt-6-astra, Antigravity CLI fast hydrogen) are labelled world data as of 2026-12-08.
-  commits: 77098a060a
-  approval: approved 2026-12-08 by sac-mgr and ZK (relayed by sac-mgr)
+  summary: The split: a tier resolves to the operator's agent-config.model-tiers value when configured (the launch report names the override), otherwise to the first of the world data's tier models for the agent's provider that the agent version's built-in catalog (its static ACM record) offers; OpenCode follows its configured provider; an unknown provider, missing or refused catalog, or no offered tier model is partial with the reason. The shipped ah-lib://agent-config/model-tiers.toml defaults and the "Codex and OpenCode have none" text are replaced by world data; examples (Codex gpt-6-luna / gpt-6.1-sol / gpt-6-astra, Antigravity CLI fast hydrogen) are labelled world data as of 2026-12-08. Amended after the 2026-12-08 approval (pending re-approval): 6aae581106e adds the matching rule (a tier model matches the catalog by world-data name, then id, then aliases, and is spelled as the catalog spells it; OpenCode as <provider>/<id>), where OpenCode's provider comes from (its configured model), that a version the probe cannot read matches only all-version catalog records, the partial reason when no tier model is offered, a note on thinking-level variants, and the report lines (world-data tier models used, refused copies); 097136d6ed91 dates the example world data as of 2026-12-09, matching openai.toml.
+  commits: 77098a060a 6aae581106e 097136d6ed91
+  approval: pending
   approval-scope: _Approved 2026-12-08 by sac-mgr on the operator's decisions of 2026-12-07/08 (AHLIB-AREQ1 quotes, the code-vs-world split, the approved tier resolver, the Codex and agy seeds), checked against the diff._ _Approved 2026-12-08 by ZK (world-data contract: schema versioning, overlay fallback to the embedded copy, stale facts stay in use and are only reported)._
 - spec: specs/Agent-Capability-Model.md
   sections: Configuration Facet (introduction; The upkeep check)
-  summary: The facet holds only facts stemming from the agent's code (keys a version accepts, native forms, its model provider where the code fixes one, the models its built-in catalog offers, read from Codex models.json or agy's catalog); tier models and the providers' current models and prices are world data (AHLIB-AREQ1). The upkeep check reports a release whose built-in catalog offers none of the models the world data names for a tier.
-  commits: 77098a060a
-  approval: approved 2026-12-08 by sac-mgr and ZK (relayed by sac-mgr)
+  summary: The facet holds only facts stemming from the agent's code (keys a version accepts, native forms, its model provider where the code fixes one, the models its built-in catalog offers, read from Codex models.json or agy's catalog); tier models and the providers' current models and prices are world data (AHLIB-AREQ1). The upkeep check reports a release whose built-in catalog offers none of the models the world data names for a tier. Amended after the 2026-12-08 approval (pending re-approval): 6aae581106e adds the built-in catalog record shape (each model's id and other names, effort levels where the catalog records them; OpenCode records that it passes any model id), that a running Codex replaces its shipped catalog with the server's /models answer cached in $CODEX_HOME/models_cache.json, that the records live in config_facet::model_catalog, and that they replaced MODEL_EFFORT_LEVELS; 097136d6ed91 makes the upkeep line fire when none of a tier's world-data models is offered (all named, in order), matches as the resolver does, names tier_coverage/recorded_tier_coverage in ah_agents::agent_config::model_tiers, leaves OpenCode out of the sweep, and adds a "model tiers not checked" line when the provider has no world-data copy in effect.
+  commits: 77098a060a 6aae581106e 097136d6ed91
+  approval: pending
   approval-scope: _Approved 2026-12-08 by sac-mgr on the operator's decisions of 2026-12-07/08 (AHLIB-AREQ1 quotes, the code-vs-world split, the approved tier resolver, the Codex and agy seeds), checked against the diff._ _Approved 2026-12-08 by ZK (world-data contract: schema versioning, overlay fallback to the embedded copy, stale facts stay in use and are only reported)._
 - spec: specs/Configuration.md
   sections: Configuration Layers and Precedence (layer 14, Built-in defaults)
@@ -1852,26 +1857,75 @@ Source issue: issues/2026-12-07-the-shipped-model-tiers-leave-out-codex-whose-ow
   commits: 77098a060a
   approval: approved 2026-12-08 by sac-mgr and ZK (relayed by sac-mgr)
   approval-scope: _Approved 2026-12-08 by sac-mgr on the operator's decisions of 2026-12-07/08 (AHLIB-AREQ1 quotes, the code-vs-world split, the approved tier resolver, the Codex and agy seeds), checked against the diff._ _Approved 2026-12-08 by ZK (world-data contract: schema versioning, overlay fallback to the embedded copy, stale facts stay in use and are only reported)._
+- spec: specs/Shared-Agent-Configuration/README.md
+  sections: the SAC-M4 implementation notes (the model-tier resolver and its tests)
+  summary: Points the resolver's description at world data limited to the version's built-in catalog (model_catalog) instead of the retired model-tiers.toml, its defaults check and its shipped_model_tiers_are_the_lowest_layer test. No behaviour change beyond Session-Settings.
+  commits: 6aae581106e
+  approval: editorial
+- spec: specs/One-Shot-LLM-Calls.md
+  sections: The launch (the one-shot table's upkeep sentence)
+  summary: The one-shot table is compared to the agents' built-in model catalogs in the Agent Capability Model instead of the removed model-tiers.toml. Wording only.
+  commits: 097136d6ed91
+  approval: editorial
 
 *** Verification
 - test_name: sac_m14_world_data_schema_version_refused
   description: a world-data file with an unknown schema version is refused, reported, and leaves the previous data in effect
-  status: pending
+  file: crates/ah-world-data/tests/sac_m14_world_data.rs
+  status: passing 2026-12-10 (gpu-server-002, dev shell, at 097136d6ed91: cargo test -p ah-world-data: 5 passed, exit 0; first passed 2026-12-08 at 9220b3d743c in just test-rust-package ah-world-data)
 - test_name: sac_m14_world_data_update_without_release
   description: replacing the provider catalog in an ah-lib overlay changes the resolved fast model with no Agent Harbor rebuild
-  status: pending
+  file: crates/ah-agents/tests/agent_config_sac_m14.rs
+  status: passing 2026-12-10 (gpu-server-002, dev shell, at 097136d6ed91: cargo test -p ah-agents --test agent_config_sac_m14: 7 passed, exit 0; cargo test -p ah-world-data: 5 passed, exit 0; the step-4 review restored its assertion that the overlay reads refuse nothing)
 - test_name: sac_m14_codex_tiers
   description: fast/balanced/strongest resolve to gpt-6-luna/gpt-6.1-sol/gpt-6-astra for the installed Codex, limited to its models.json
-  status: pending
+  file: crates/ah-agents/tests/agent_config_sac_m14.rs
+  status: passing 2026-12-10 (gpu-server-002, dev shell, at 097136d6ed91: cargo test -p ah-agents --test agent_config_sac_m14: 7 passed, exit 0; cargo test -p ah-world-data: 5 passed, exit 0; reads the installed Codex 0.154.0 and 0.167.1 package files; negative control: replacing the catalog filter by "first world-data name" fails it ("fast: gpt-6-luna is not in the installed Codex 0.154.0"); file restored, cmp identical)
 - test_name: sac_m14_agy_fast_tier_is_hydrogen
   description: agy's fast tier resolves to hydrogen, and the model is in agy's own catalog
-  status: pending
+  file: crates/ah-agents/tests/agent_config_sac_m14.rs
+  status: passing 2026-12-10 (gpu-server-002, dev shell, at 097136d6ed91: cargo test -p ah-agents --test agent_config_sac_m14: 7 passed, exit 0; cargo test -p ah-world-data: 5 passed, exit 0; resolves exactly gemini-4-hydrogen-low for agy 1.5.18 and finds it in the installed binary; same negative control fails it ("gemini-4-hydrogen"); file restored, cmp identical)
 - test_name: sac_m14_opencode_tier_follows_provider
   description: OpenCode with an Anthropic provider resolves fast through that provider's world data; an unknown provider is partial with the reason
-  status: pending
+  file: crates/ah-agents/tests/agent_config_sac_m14.rs
+  status: passing 2026-12-10 (gpu-server-002, dev shell, at 097136d6ed91: cargo test -p ah-agents --test agent_config_sac_m14: 7 passed, exit 0; cargo test -p ah-world-data: 5 passed, exit 0)
 - test_name: sac_m14_upkeep_flags_missing_tier_model
   description: a synthetic agent version whose catalog lacks the world data's tier model is reported by the upkeep check
-  status: pending
+  file: crates/ah-agents/tests/agent_config_sac_m14.rs
+  status: passing 2026-12-10 (gpu-server-002, dev shell, at 097136d6ed91: cargo test -p ah-agents --test agent_config_sac_m14: 7 passed, exit 0; cargo test -p ah-world-data: 5 passed, exit 0; asserts the exact line "codex 0.999.0: model tier strongest, world data: gpt-6-astra, not in the release's catalog"; mutations: tier_coverage reporting nothing fails it ("the missing strongest model is one line: []"), and tier_coverage also reporting an offered tier fails its negative control ("every tier is offered: [codex 0.999.1 ...]"); files restored, cmp identical)
 - test_name: sac_m14_operator_override_wins
   description: the operator's model-tiers configuration beats the world data and the launch report names the override
-  status: pending
+  file: crates/ah-agents/tests/agent_config_sac_m14.rs
+  status: passing 2026-12-10 (gpu-server-002, dev shell, at 097136d6ed91: cargo test -p ah-agents --test agent_config_sac_m14: 7 passed, exit 0; cargo test -p ah-world-data: 5 passed, exit 0)
+- test_name: sac_m14_world_data_freshness_reports_stale_catalog
+  description: a catalog holding a fact older than its refresh-interval-days is reported for a given day, a fresh one is not, and the stale data is still what the loader returns
+  file: crates/ah-world-data/tests/sac_m14_world_data.rs
+  status: passing 2026-12-10 (gpu-server-002, dev shell, at 097136d6ed91: cargo test -p ah-world-data: 5 passed, exit 0; mutations: "never stale" fails it ("every shipped catalog has a 2026-12-08 fact: []"), "always stale" and age >= interval fail it ("nothing is stale yet"); files restored, cmp identical)
+- test_name: sac_m14_upkeep_tier_coverage_of_recorded_catalogs
+  description: the sweep over every recorded catalog reports exactly today's gaps (Codex 0.144.0/0.150.0 strongest; Antigravity CLI 1.5.5 every tier; Antigravity CLI 1.5.18 balanced and strongest), so a change to world data or records shows as a changed list
+  file: crates/ah-agents/tests/agent_config_sac_m14.rs
+  status: passing 2026-12-10 (gpu-server-002, dev shell, at 097136d6ed91: cargo test -p ah-agents --test agent_config_sac_m14: 7 passed, exit 0; mutation: tier_coverage reporting nothing fails it ("the sweep's lines changed"))
+
+*** Supplementary verification
+- Step 3 (9220b3d743c, 2026-12-08, bare-001): just test-rust-package ah-world-data, exit 0; ah-lib-loader tests for the lazy path layers and the embedded layer, exit 0.
+- Step 4 review (6aae581106e, 2026-12-09/10, bare-001): ah-agents focused (SAC-M14/M4/M12, model_tiers, commands): 33 passed, exit 0; ah-world-data 4 passed; ah-scenario-format config_facet/model_catalog/session_settings: 23 passed; ah-config-types agent_config: 17 passed; config-core: 161 passed; ah-cli focused (agent_config_sac_m4/m12/m2, config_commands, config::, agent_config_launch): 60 of 61 passed, exit 100, the one failure a_host_key_resolves_the_same_in_every_directory, reproduced on a clean origin/agents (e51759d9ca9) and recorded in 2c65104bce5; full ah-agents 2349 of 2352, the 3 failures (claude_local_credential_precedence x2, test_sandboxed_terminal_with_network_enabled) reproduced on clean origin/agents and already in issues. Clippy -D warnings on the six changed crates, all targets: exit 0. The bundled models.json of every Codex release tag 0.144.0..0.175.0 was read and matches the 9 recorded ranges (0.165.0..0.169.0 identical and holding gpt-6-luna, gpt-6.1-sol, gpt-6-astra); agy 1.5.18's binary holds gemini-4-hydrogen-low and all 68 recorded names; agy 1.5.5 holds no hydrogen.
+- Step 5 review (097136d6ed91, 2026-12-10, gpu-server-002 since bare-001 went light-only): ah-agents --lib agent_config: 103 passed, exit 0; clippy -p ah-agents -p ah-world-data --all-targets -D warnings: exit 0; cargo fmt --check, markdownlint on the 4 changed specs and cspell: exit 0; pre-commit hooks and the pre-push gate (whole-workspace clippy): passed.
+- No real agent was launched; every catalog fact rests on the agents' installed package files or release-tag sources.
+
+*** Implementation Details
+- World data (step 3, 9220b3d743c). New crate ah-world-data: load_world_data<T: WorldDataKind>(&AhLib, asset) reads one asset through the ah-lib overlay chain on every call, newest layer first, and always ends at the embedded copy (ah-lib-loader gained load_path_layers, lazy, and embedded_layer). A copy with an unknown schema or schema-version, an unparsable copy or one breaking its version's rules is refused with a report line and the next layer down is used. load_provider_catalog(&AhLib, provider) guards the provider name; ProviderCatalog offers model (by id or alias), tier, facts and refresh_interval_days. Catalogs: ah-lib/world-data/providers/{openai,anthropic,google}.toml, every fact with as-of and source.
+- Built-in catalogs (step 4). config_facet::model_catalog in ah-scenario-format holds per-version records: Codex per release range read from models.json at every tag 0.144.0..0.175.0 (with reasoning levels; it replaced MODEL_EFFORT_LEVELS), Antigravity CLI 1.5.5 and 1.5.18 from the installed binaries, Claude Code's aliases and 2.1.322, Gemini CLI from 0.66.0, and OpenCode as "any model of its configured provider".
+- Resolver (step 4, crates/ah-agents/src/agent_config/model_tiers.rs). Configured model-tiers value first (reported as the override); otherwise catalog_provider picks the provider (fixed by the agent's code, or OpenCode's configured model) and first_offered_tier_model returns the first world-data tier model the version's catalog offers, matched by world-data name, id, then alias, spelled as the catalog spells it (OpenCode <provider>/<id>); otherwise partial with the reason. The version comes from probe_agent_version; an unknown version matches only all-version records. Reports name each world-data tier model used and every refused copy. openai.toml lists fallbacks (fast gpt-6-luna, gpt-5.6-luna; balanced gpt-6.1-sol, gpt-6-sol, gpt-5.6-sol) for Codex releases without gpt-6. ah-lib/agent-config/model-tiers.toml, ah-config-types' defaults.rs, config-core's builtin_model_tiers test and ah-cli's builtin defaults-layer entry were removed.
+- Upkeep (step 5). tier_coverage(catalog, version, configured_model, &AhLib) uses the resolver's own first_offered_tier_model and gives one line per tier none of whose world-data models the version offers; recorded_tier_coverage sweeps every recorded catalog whose provider the code fixes (OpenCode excepted). .github/workflows/capability-model-upkeep.yml runs the sac_m14_upkeep tests in step 2; as for the earlier facet checks, its detect step is still the new_versions=[] stub. ah_world_data::check_provider_catalog_freshness(&AhLib, today) reports each catalog in effect holding a fact older than its refresh-interval-days (strictly older); it refuses nothing, and has no caller outside tests yet, since no CLI or workflow lists world-data reports.
+- Gaps the sweep reports today, left reported: Codex 0.144.0/0.150.0 offer no gpt-6-astra (strongest); Antigravity CLI 1.5.5 offers none of Google's tier models; 1.5.18 offers hydrogen (fast) but neither gemini-3.5-flash nor gemini-2.5-pro, and offers 3.5 Flash only as gemini-3.5-flash-low. Only agy's fast tier is settled by the operator, so google.toml's balanced and strongest lists were not changed.
+- Issues recorded: 2c65104bce5 (two ah-cli failures on a clean origin/agents), 14e2d7d2e627 (a one-shot call by tier reads only configured model-tiers and never the world data).
+- Commits: 77098a060a (specs), 9220b3d743c (world-data loader and catalogs), 6aae581106e (tier resolver and version catalogs), 097136d6ed91 (upkeep and freshness checks).
+
+*** Key Source Files
+- crates/ah-world-data/src/lib.rs - world-data loader, provider catalogs
+- crates/ah-world-data/src/provider_models.rs - provider-models schema version 1
+- crates/ah-world-data/src/freshness.rs - the freshness check
+- crates/ah-lib-loader/src/lib.rs - load_path_layers, embedded_layer
+- crates/ah-scenario-format/src/agent_question/config_facet/model_catalog.rs - per-version built-in model catalogs
+- crates/ah-agents/src/agent_config/model_tiers.rs - tier resolver, shared matching, tier_coverage
+- ah-lib/world-data/providers/{openai,anthropic,google}.toml - provider catalogs

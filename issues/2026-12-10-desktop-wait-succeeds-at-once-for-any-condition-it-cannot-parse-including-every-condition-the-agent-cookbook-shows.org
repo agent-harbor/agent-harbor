@@ -1,0 +1,87 @@
+#+TITLE: desktop_wait succeeds at once for any condition it cannot parse, including every condition the agent cookbook shows
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: crates/ah-cli/src/use_cmd/desktop/elements.rs (=ElementFilter::parse=, =ElementFilter::matches=, =WaitArgs::run=), crates/ah-cli/src/use_cmd/desktop/mcp_tools.rs (=desktop_wait=), specs/Computer-Use/Agent-Cookbook.md, specs/Computer-Use/Computer-Use.md
+  :spec: specs/Computer-Use/Agent-Cookbook.md § Waiting for Screen Reader Output / State Changes, § Navigating Menus, § Handling Dialogs, § Multi-Step Workflow with Script; specs/Computer-Use/Computer-Use.md § MCP Tools (=desktop_wait=)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =ah desktop wait <condition>= builds its filter with =ElementFilter::parse=. That
+  function splits the condition on =,=, keeps each part of the form =key:value= whose key is
+  =role=, =name=, =state= or =path=, and silently drops everything else. It returns no error.
+  =ElementFilter::matches= with every field =None= returns =true=, so the root of the fetched tree
+  matches, and =WaitArgs::run= prints "Condition met: found N matching element(s)." and exits 0
+  on its first poll.
+
+  Scope (corrected 2026-12-10 after the Computer-Use.md audit): this is the CLI verb, which
+  scripts and agents call directly. Over MCP, =desktop_wait= does not reach this code today: on
+  the GuiAssert substrate the MCP server refuses it, and on the native path it returns a
+  description of the request (=mcp_server.rs=, =mcp_exec::execute_tool=). The
+  =ah desktop wait {condition} --json= string in =desktop_requests.rs= is only the request's
+  =cli_equivalent= description. Once MCP execution of =desktop_wait= is wired, it inherits the
+  same parser.
+
+  Every condition in Agent-Cookbook.md uses a function syntax:
+  =element_exists(role='dialog', name='Save As')=, =text_contains(path='/Terminal/document[0]', text='Build succeeded')=,
+  =state_equals(path='/App/button[0]', state='enabled')=, =not(element_exists(role='progress_bar'))=.
+  No part of these contains a =:= outside quotes in a recognised key position (=role='dialog'= has
+  no colon), so all of them parse to the empty filter and "succeed" at once. That includes the
+  =not(...)= waits for a dialog or spinner to go away, which therefore return while the dialog is
+  still up. The implemented grammar also has no negation, no text-change and no state-change
+  predicate, so the cookbook's disappearance and text waits cannot be written in it at all.
+
+* Expected
+
+  Computer-Use.md § MCP Tools: =desktop_wait= takes =condition: string, timeout?: number= and will
+  "Wait for an accessibility tree condition (element appears, state changes, text matches)". The
+  cookbook gives the condition language by example (lines 90-91, 246-268, 312-313, 362-363,
+  378-379, 393-394, 414-415, 445-465): =element_exists(...)=, =text_contains(...)=,
+  =state_equals(...)=, =not(...)=. Its principle 3: "use =desktop_wait= with a condition rather
+  than a fixed delay". Whatever the grammar, a condition the tool cannot parse must be refused
+  rather than treated as satisfied. A wait that passes vacuously makes every downstream step race
+  the UI.
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  At agents 3ea0520f:
+  - =specs/Computer-Use/Agent-Cookbook.md=: the lines above; =specs/Computer-Use/Computer-Use.md=: line 296.
+  - =crates/ah-cli/src/use_cmd/desktop/elements.rs=: lines 95-100 (=WaitArgs=, doc "role:button,name:Save"
+    or "path:/app/frame/dialog"), 137-160 (=parse=), 175-198 (=matches=), 202-222
+    (=find_matching_nodes= includes the root), 429-477 (=WaitArgs::run=).
+  - =crates/ah-cli/src/use_cmd/desktop/mcp_tools.rs=: lines 724-731 (=desktop_wait= passes the
+    string through).
+  - =crates/ah-domain-types/src/desktop_requests.rs=: lines 152-158 (doc "role:button,name:Save"),
+    425-432 (CLI command built from the condition).
+
+* Suggested direction
+
+  Two changes, separable. (1) Make =ElementFilter::parse= return an error for an unrecognised
+  part or an empty filter, and have =wait= exit non-zero with the parse error. That stops vacuous
+  success whichever grammar wins. (2) Settle the grammar in Computer-Use.md: either implement the
+  cookbook's predicates (=element_exists=, =not=, =text_contains=, =state_equals=), or rewrite the
+  cookbook in =role:…,name:…= form and add =gone:= / =text:= keys for disappearance and text waits.
+
+* Related
+
+  - =issues/2026-12-10-the-run-script-desktop-api-lacks-launch-and-wait-and-reports-success-for-actions-it-does-not-perform.org=
+  - =issues/2026-12-10-the-agent-cookbook-passes-coordinate-arrays-and-wildcard-names-that-the-desktop-tools-do-not-accept.org=
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A unit test: =ElementFilter::parse("element_exists(role='dialog', name='Save As')")= has all
+  four fields =None=, and =find_matching_nodes(&sample_tree(), &filter)= is non-empty, so a wait on
+  it returns at once. With the fix, parsing fails. Negative control:
+  =ElementFilter::parse("role:push button,name:Submit")= keeps both fields and matches only the
+  Submit button in =sample_tree()=.
