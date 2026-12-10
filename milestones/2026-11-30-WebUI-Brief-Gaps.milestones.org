@@ -317,29 +317,34 @@
     - test_name: sends a typed instruction while processing, with Stop beside it
       file: webui/app/src/components/task-details/__tests__/InstructionsCard.test.tsx
       description: The card with =isProcessing= true and text typed; clicking the primary button calls the submit handler and not =onStop=, and a separate Stop button calls =onStop=. Control: the existing "shows Stop label in the danger style when processing" (empty text area).
-      status: passing 2026-12-10 a4233ec821 (flipped to =it=; run as =it= on agents 0bd84ae1f it failed with "expected "spy" to not be called at all, but actually been called 1 times", =onStop= on the primary click)
+      status: passing 2026-12-10 7b76dbf586 (flipped to =it=; run as =it= on agents 0bd84ae1f it failed with "expected "spy" to not be called at all, but actually been called 1 times", =onStop= on the primary click)
     - test_name: while processing, typing brings Go back with a secondary Stop beside it; clearing restores Stop in its place
       file: webui/app/src/components/task-details/__tests__/InstructionsCard.test.tsx
       description: CARD-23's swap both ways: typed text gives Go (=btn-primary=) and a =btn-secondary= Stop (=stop-button=); whitespace alone brings Stop back in Go's place. Beside it, "the Stop beside Go stops the agent and sends nothing", "Enter while processing sends the typed instruction (queued), not Stop", "says in the placeholder that what is sent while the agent works is queued" (CARD-33) and "clears the text when the send the page marked as submitting is confirmed" (CARD-32; red on efbeb5a1ef: the text stayed, so a second Enter queued it again).
-      status: passing 2026-12-10 a4233ec821
+      status: passing 2026-12-10 7b76dbf586
     - test_name: composer-turn
       file: webui/app/src/pages/task-details/__tests__/composer-turn.test.ts
-      description: The page's binding of the agent's working state and the queue to the session stream: working while =running= and not awaiting input; REST's status and =awaiting_input= until the stream speaks; =send= queues before the post only while the agent works, and drops a refused or failed send; a queued instruction stays until a =user_input= holding its text arrives; a change of session or its end clears the queue; a signal the subscription reads does not re-subscribe. With the shared rules' own tests (=webui/shared/src/lib/queued-instructions.test.ts=, 7 passing).
-      status: passing 2026-12-10 a4233ec821
+      description: The page's binding of the agent's working state and the queue to the session stream: working while =running= and not awaiting input; REST's status and =awaiting_input= until the stream speaks; =send= queues before the post only while the agent works, and drops a refused or failed send; a queued instruction stays until a =user_input= holding its text arrives; a change of session or its end clears the queue; a new REST value overrides the stream's last word; a signal the subscription reads does not re-subscribe. With the shared rules' own tests (=webui/shared/src/lib/queued-instructions.test.ts=, 7 passing).
+      status: passing 2026-12-10 7b76dbf586
+    - test_name: prompt-submission
+      file: webui/app/src/pages/task-details/__tests__/prompt-submission.test.tsx
+      description: The page's send state: =confirmed= shows briefly, then idle; a send begun while the last confirmation shows is not ended by its timer; with the real card, the second of two quick sends clears its text when confirmed (CARD-32 with CARD-33's successive queued sends).
+      status: passing 2026-12-10 7b76dbf586 (failed first with the page's former uncancelled timer: "expected 'Then commit' to be ''")
     - test_name: shows queued instructions as pending rows at the end of the feed until they are taken (CARD-33)
       file: webui/app/src/components/task-details/__tests__/ActivityFeed.test.tsx
-      description: =ActivityFeed= with two queued instructions shows two pending rows (=activity-queued-instruction=, =data-pending=) after the feed's last row, in order; the taken one's row goes.
-      status: passing 2026-12-10 a4233ec821
+      description: =ActivityFeed= with two queued instructions shows two pending rows (=activity-queued-instruction=, =data-pending=) after the feed's last row, in order, in one live region that stays mounted when empty; the taken one's row goes.
+      status: passing 2026-12-10 7b76dbf586
 
 *** Implementation Details
     =InstructionsCard= puts Stop in Go's place (danger style) only while =isProcessing= and the text area is empty or whitespace; with text, Go is the primary and sends (Enter too), and a =btn-secondary= Stop (=stop-button=, "Stop agent") stands before it. While processing, the default placeholder and Go's tooltip say that what is sent is queued (a page's own placeholder is kept). A send the page holds as =submitting= keeps its text until =confirmed= clears it (CARD-32); back to idle without it, the text stays.
-    The rules are pure functions in =webui/shared/src/lib/queued-instructions.ts=: =awaitingInputAfter= (=session_awaiting_input= sets it; =session_resumed=, =user_input=, =tool_use=, =tool_execution= or an inactive status clears it; the dashboard's =useSessionLiveActivity= now uses it too), =agentIsWorking= (=running= and not awaiting input) and =queueAfter= (a =user_input= whose content is a queued text, or else holds queued texts, takes it, or the last one held, and those queued before it). =composer-turn.ts= binds them to the focused session's live stream; REST's status and =awaiting_input= stand until the stream reports its own. Its =send= queues an instruction before the post when the agent works and drops it when the server refuses it or the post fails.
-    The page VM passes =composerAgentWorking= (the agent works, no pending fork, not the Manager's transcript) as =isProcessing=, and =handleSubmitPrompt= sends through =composerTurn.send=. =ActivityFeed= shows the queue as "Queued" rows in one live region at the feed's end, before its "Working · Stop" line.
+    The rules are pure functions in =webui/shared/src/lib/queued-instructions.ts=: =awaitingInputAfter= (=session_awaiting_input= sets it; =session_resumed=, =user_input=, =tool_use=, =tool_execution= or an inactive status clears it; the dashboard's =useSessionLiveActivity= now uses it too), =agentIsWorking= (=running= and not awaiting input) and =queueAfter= (a =user_input= whose content is a queued text, or else holds queued texts of at least 16 characters, takes it, or the last one held, and those queued before it). =composer-turn.ts= binds them to the focused session's live stream; REST's status and =awaiting_input= stand until the stream reports its own, and a new REST value overrides the stream's last word. Its =send= queues an instruction before the post when the agent works and drops it when the server refuses it or the post fails.
+    The page VM passes =composerAgentWorking= (the agent works, no pending fork, not the Manager's transcript) as =isProcessing=, and =handleSubmitPrompt= sends through =composerTurn.send=. Its send state is =prompt-submission.ts=: a send cancels the previous confirmation's return to idle, so a quick second send is not ended early and its text clears when confirmed. =ActivityFeed= shows the queue as "Queued" rows in one live region at the feed's end, before its "Working · Stop" line.
 
 *** Key Source Files
     - webui/shared/src/components/task-details/InstructionsCard.tsx - Go, Stop in its place, Stop beside it.
     - webui/shared/src/lib/queued-instructions.ts - awaiting input, "agent working", the queue's rules.
     - webui/app/src/pages/task-details/composer-turn.ts - the rules bound to the session stream.
+    - webui/app/src/pages/task-details/prompt-submission.ts - the send state the card reads.
     - webui/app/src/pages/task-details/task-details-page-vm.ts - =composerAgentWorking=, =queuedInstructions=, the queued send.
     - webui/app/src/pages/task-details/TaskDetailsPageView.tsx - passes both to the card and the feed.
     - webui/app/src/components/task-details/ActivityFeed.tsx - the pending rows.
@@ -348,7 +353,9 @@
     - [x] Make the test above pass and change its =it.fails= to =it=.
     - [ ] Not run in the cloud VM (fleet host): the WebUI Playwright/e2e suites, the Storybook screenshot captures, and the page tests that import =stand-ins/task-details.ts= (its recorded fixture needs =ah=). The =task-details-instructionscard--session-processing= story passes its own placeholder, so its baseline is unchanged. No page-level test drives the View's wiring (=isProcessing={composerAgentWorking()}=, =queuedInstructions=); its parts are tested, and a page test belongs with the stand-in fixture on the fleet host. The narrow captures (CARD-14) should be checked with text typed while the agent works: the Stop beside Go widens the bottom row by about 60 px.
     - [ ] Decision for the owner: CARD-33 lists no story for "agent working, text typed" (Go with Stop beside it); add =--session-processing-with-text= to instruction-card.md's story list and a baseline, or leave the state to the unit tests?
-    - [ ] Decision for the owner: the queue matches the agent taking an instruction by a =user_input= event that holds its text. An agent that rewrites the text before echoing it leaves the row until the session changes; should =POST /sessions/{id}/prompt= return an id that the =user_input= event carries?
+    - [ ] Decision for the owner: the queue matches the agent taking an instruction by a =user_input= event that equals its text (or holds it, from 16 characters). An agent that rewrites the text before echoing it leaves the row until the session changes; should =POST /sessions/{id}/prompt= return an id that the =user_input= event carries, or should the page match only echoes whose =user_id= is the viewer's (the field exists on =SessionUserInputEvent=; whether the agent's echo carries it is not established)?
+    - [ ] Not in this milestone: the inbox reply card (=InboxCardBody.tsx=) sets only =submitting= and =idle=, never =confirmed=, so its text is not cleared after an accepted reply (CARD-32).
+    - [ ] A REST refetch that returns the same value as before (a missed =running= while REST already said =running=) cannot override the stream's last word; only a changed value does.
 
 ** WBG-M14: A workspace's index page names its own workspace in the crumb
    :PROPERTIES:
