@@ -56,6 +56,7 @@ Fields:
 | `host-view`                                                           | `full` \| `system` \| `none`                    | `full`                  |
 | `image`, `vm-orchestrator`, `vm-guest-os`                             | as for `ah agent start`, by `kind`              | backend default         |
 | `description`                                                         | free text, shown in pickers                     | none                    |
+| `agent-harbor-ui`                                                     | `allowed` \| `refused`                          | `refused`               |
 | every key of [`[sandbox]`](../Configuration.md#sandbox-configuration) | as documented there                             | as documented there     |
 
 The `[sandbox]` key set is reused unchanged (`mode`, `debug`, `containers`,

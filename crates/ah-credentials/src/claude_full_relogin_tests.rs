@@ -70,7 +70,7 @@ impl ReloginDriver for Scripted<'_> {
         mint_full_login(&mut HttpConsent::new(Behaviour::Honest), request).await
     }
 
-    async fn sign_in(&mut self) -> Result<SignInOutcome, SignInFailure> {
+    async fn sign_in(&mut self, _force: bool) -> Result<SignInOutcome, SignInFailure> {
         self.calls.lock().unwrap().push("sign-in");
         match &self.sign_in {
             SignIn::As(account) => {

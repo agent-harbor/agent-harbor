@@ -48,6 +48,10 @@ use crate::inbound_email_support::{
 
 /// The Claude login sender (the built-in `claude` profile).
 pub const CLAUDE_SENDER: &str = "mail.anthropic.com";
+/// A built-in login sender with no sampled link shape (the `cursor`
+/// profile): a provider-neutral mail may carry any link from it, where
+/// `mail.anthropic.com` yields only Claude's `/magic-link`.
+pub const NEUTRAL_SENDER: &str = "cursor.sh";
 /// The sender of a deployment-defined `acceptance` profile.
 pub const ACCEPTANCE_SENDER: &str = "acceptance.example.org";
 /// Gmail's forwarding-confirmation sender (the built-in
@@ -230,6 +234,7 @@ impl Replica {
         let dns = Arc::new(FixtureDns::default());
         for sender in [
             CLAUDE_SENDER,
+            NEUTRAL_SENDER,
             ACCEPTANCE_SENDER,
             GOOGLE_SENDER,
             YAHOO_SENDER,
