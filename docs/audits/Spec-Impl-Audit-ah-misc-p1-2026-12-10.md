@@ -40,8 +40,8 @@ owner (see Questions).
 | Document | Lines | Read | Checked | IMPL | DIFFERS | MISSING | UNSPEC | CONTRA | Filed |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `specs/Editor-Support/Editor-Support.md` | 266 | in full | 36 | 26 | 6 | 3 | 0 | 1 | 2 |
-| `specs/Editor-Support/Emacs-Extension-PRD.md` | 736 | pending | | | | | | | |
-| `specs/Editor-Support/VS-Code-Extension-PRD.md` | 830 | in full | ~194 | 87 | 48 | 54 | see below | 5 | 6 |
+| `specs/Editor-Support/Emacs-Extension-PRD.md` | 736 | in full | ~188 | 80 | 61 | 41 | 10 | 4 | 3 (+1 shared) |
+| `specs/Editor-Support/VS-Code-Extension-PRD.md` | 830 | in full | ~194 | 87 | 48 | 54 | 9 | 5 | 6 |
 | `specs/Editor-Support/Vim-Extension-PRD.md` | 790 | pending | | | | | | | |
 
 ### specs/Editor-Support/Editor-Support.md (read in full, lines 1-266)
@@ -280,6 +280,98 @@ unless noted):
   `ah editor install vscode` defaults to the Marketplace, where nothing is
   published while M42 is blocked; VSCodium / Cursor / Windsurf untested.
 
+### specs/Editor-Support/Emacs-Extension-PRD.md (read in full, lines 1-736)
+
+Audited by an Opus sub-agent at high effort; the coordinator re-checked
+every filed finding. About 190 statements: IMPLEMENTED ~80, DIFFERS ~61,
+MISSING ~41, CONTRADICTS 4, plan-open 2, UNSPECIFIED 10 (below). The
+`[status:implemented]` items (`:107` resume, `:174-230` task-prompt mode,
+`:644-704` packaging and versioning) are all IMPLEMENTED. Code read:
+`ide-plugins/emacs/*.el` (all but parts of `agent-harbor-rest.el` and
+`agent-harbor-branchfs.el`, which were checked by symbol), its ERT tests,
+`tests/ide-e2e/emacs/`, the Doom and Spacemacs wrappers,
+`crates/ah-cli/src/editor_mux.rs`, `editor.rs`, `autocomplete.rs`, and the
+packaging scripts.
+
+Filed (re-verified at `e6e2e741a2`):
+
+| Spec | Statement | Class | Code | Claimed by | Issue |
+| --- | --- | --- | --- | --- | --- |
+| `:136` | one reply overlay at the bottom while input is pending | DIFFERS | `agent-harbor-sidebar.el:1363-1364` (`erase-buffer` + mode re-entry), `agent-harbor-reply.el:34,208-224` (`agent-harbor-reply--overlay` reset, overlay leaked) | M11 `:724` | `issues/2026-12-10-the-emacs-sidebar-leaks-a-reply-overlay-on-every-render-so-feedback-prompts-pile-up-and-outlive-the-answer.org` |
+| `:103`, `:48` | RET on a task row focuses that task and re-roots | DIFFERS | `agent-harbor-sidebar.el:1503-1533` (`agent-harbor-sidebar-select-task` prompts with the first task as default) | M10, M12 | `issues/2026-12-10-ret-on-an-emacs-sidebar-task-row-ignores-the-row-and-a-bare-ret-focuses-the-first-task.org` |
+| `:104` | under a multiplexer, a new pane with `emacsclient -t`, current frame untouched | DIFFERS | `agent-harbor-mux.el:35-38` default args `("-n" ".")` | M18 `:989-991` | `issues/2026-12-10-emacs-open-in-new-instance-under-a-terminal-multiplexer-runs-emacsclient-n-which-opens-no-new-instance.org` |
+| `:436` | `agent-harbor-voice-mode` default `'disabled` | DIFFERS | `agent-harbor-voice.el:23` `'click-to-talk` | M27 | `issues/2026-12-10-all-three-editor-plugins-default-voice-input-to-click-to-talk-where-their-prds-say-disabled.org` (cross-editor) |
+
+Not filed, claimed by a completed milestone but over the cap (see "Extra
+gaps over the caps"):
+
+| Spec | Statement | Class | Code | Claimed by |
+| --- | --- | --- | --- | --- |
+| `:131` | `f` toggles auto-follow | DIFFERS | `agent-harbor-timeline.el:20-21,309-314`: the buffer-local flag is reset by the mode re-entry on every render (`agent-harbor-sidebar.el:1364`), and `goto-char point-was` (`:1432`) overrides the follow anyway; same cause as the overlay issue | M10 `:673-675` |
+| `:294` | SSE cleanup tied to the side window's buffer-kill hooks | DIFFERS | only the curl process buffers have a `kill-buffer-hook` (`agent-harbor-sse.el:122-123`); `agent-harbor-sidebar-stop-refresh` (`agent-harbor-sidebar.el:1459-1466`) is called only from tests, so killing `*Agent Harbor*` leaves the 0.5 s poll and SSE running | M9 `:613-614` (borderline: may mean the curl buffer) |
+| `:343`, `:346`, `:352-353` | per-buffer prompt with Cancel; `kill` reverts after saving; `added` refreshes Dired; `deleted` honours `keep-orphan-buffers` | DIFFERS / MISSING | `agent-harbor-workspace.el:180-201` (one choice for all buffers), `:246-250` (`kill` discards edits, as its docstring `:28-30` says), `:282-292` | M12 `:763-765` |
+| `:399` | selecting a Magit Agent Harbor entry opens Ediff | DIFFERS | `agent-harbor-scm.el:484-485` (no section keymap; Ediff only via `d` in the fallback buffer, `:129,398-408`) | M19 `:1030` |
+| `:119`, `:122` | timeline cards are magit-sections, compact by default | DIFFERS | `agent-harbor-timeline.el:265-270` (both branches use the fallback renderer; cards expanded unless collapsed) | M10 `:673-675` |
+| `:300` | header line `AH ●` / `AH ◐` / `AH ✗` | DIFFERS | `ide-plugins/emacs/agent-harbor.el:66-74` uses ● for all three | M9 `:595` |
+| `:298`, `:427` | `agent-harbor-auto-start-daemon` default `t`, `ah webui --background`, 250 ms / 10 s poll | DIFFERS (spec stale; plan note `:616-619` names the shipped variable) | `agent-harbor-daemon.el:47-61` (`agent-harbor-daemon-auto-start` nil, `ah daemon serve --daemon-child …`); `crates/ah-cli/src/webui.rs:39-59` has no `--background` | M9 `:615` |
+| `:416` vs `:50`, `:411` | `[[agent-harbor:task/<id>]]` vs `[[ah:task/<id>]]` | CONTRADICTS (internal) | `agent-harbor-uri.el:294-296` registers `ah` only | M24 |
+| `:416` | OS `emacsclient` handler registration "is documented in Handling-AH-URL-Scheme.md" | CONTRADICTS | `specs/Handling-AH-URL-Scheme.md:740-748` allows only `ide=vscode\|cursor\|windsurf\|ask` and never mentions Emacs | not claimed |
+| `:320` vs `:333` | sandboxed mode "Linux/Windows only" vs "no longer a product mode" | CONTRADICTS (internal) | `agent-harbor.el:63-64` still appends " sandboxed" | M52 retired it |
+| `:487` vs `:636` | Layer 2 runs the real daemon; Layer 3 swaps in "the mock daemon fixture" | CONTRADICTS (internal) | — | not claimed |
+
+Ledger only, proposed and not claimed by a completed milestone (MISSING
+unless noted):
+
+- Keybindings (`:446-455`): `C-c h o/t/r/s/w/d` unbound;
+  `agent-harbor-new-task` (shipped as `agent-harbor-task-entry-open`),
+  `-switch-task`, `-reply`, `-open-agent-shell`, `-open-in-webui` absent
+  (`ide-plugins/emacs/agent-harbor.el:52-58`); `agent-harbor-daemon-status`
+  exists but is unbound; `/` and `g r` absent.
+- Configuration (`:422-438`): `sidebar-side`, `keep-orphan-buffers`,
+  `activity-card-density`, an `auto-follow` defcustom, `new-instance-target`,
+  `voice-record-program`, `notifications`; `sidebar-width` is 82 columns,
+  not 0.30; the daemon and REST groups sit under `tools`, not
+  `agent-harbor`.
+- Sidebar and timeline UI (`:58-132`): magit-section accordion, glyphs,
+  badges, tooltip, faint rule, the stream picker as a clickable widget,
+  `[Open WebUI] [Open Diff Browser] [Open Agent Shell]`, `g r`, `D`, `o` (the
+  key is `O`), `M-RET` / `mouse-2`, `j`, `M-n`/`M-p`, `/` search, Ediff from
+  `edited` cards, the `ran` output buffer, the `*Agent Harbor Logs*` click;
+  `agent-harbor-stash-on-switch` (`:48`) does not exist.
+- Reply (`:136-138`): `C-c C-c` / `C-c C-k` in the overlay and `M-RET` for
+  the popup (shipped as `C-c C-r`, `C-c C-m`); `agent-harbor-voice-toggle`;
+  the voice read-back sent only on OK (amended 2026-11-21; voice replies
+  submit at once, `agent-harbor-voice.el:138-151`).
+- Task entry (`:142-165`): buffer name `*Agent Harbor: New Task*` (shipped
+  without the colon), bottom side window 0.40, Repository / Base branch /
+  Agents / Runtime / Delivery / "open in frame" fields, `+`/`-`, Save Draft
+  (`POST /drafts`); repository default from git toplevel, not
+  `project-root`; no re-root after submit. M11 claims only the field buffer.
+- Re-root (`:324-364`): project.el forget/remember, Dired refresh, re-adding
+  watches and pausing auto-revert, killing compilation/grep/xref buffers,
+  eglot/lsp restart, the virtual-root fallback, `vc-dir` refresh, the
+  `transient` buffer group, stashing to `~/.cache/agent-harbor/emacs-stash/`
+  (the daemon `/stash` route is used), and per-frame re-root (state is
+  global, `agent-harbor-workspace.el:42-44,325-334,405`, so "Multiple frames
+  at different tasks are supported", `:363`, cannot hold); `C-c h s`.
+- BranchFS (`:327-380`): the TRAMP-style `/agent-harbor:<bid>:/…` name;
+  `file-notify-add-watch` from daemon events ("when available"); process
+  operations on virtual names fall through to `temporary-file-directory`
+  (`agent-harbor-branchfs.el:302-309`).
+- URI (`:406-418`): `:follow agent-harbor-uri-follow` and `:export` (the
+  code uses another function and has no exporter); the deferred
+  "Fetching… / Branch ready" import (synchronous `message`).
+- Testing (`:476-640`): Layer 1 Vitest view models, `emacs_host.rs` PTY host
+  (batch Emacs is used), `fixtures/init`, insta snapshots,
+  `just ide-test-emacs-*`, the Emacs 29/30 matrix, Layer 3,
+  `test/manual-checklist.org`.
+- Dependencies (`:468`): `Package-Requires` lists neither plz nor
+  magit-section (`ide-plugins/emacs/agent-harbor.el:7`).
+- Plan lists as not done (not gaps): the virtual cross-task preview and the
+  URI BranchFS fallback (M23 `[ ]`, `:1172-1175`); MELPA / Doom / Spacemacs
+  upstream publication (M43 `[ ]`, `:2361,2364,2366`); cold-start and stress
+  budgets (M47 `[-]`, `:2712-2718`).
+
 ## Status-line corrections
 
 - `specs/Editor-Support/Editor-Support.md:3` front matter `status: proposed`
@@ -310,6 +402,22 @@ unless noted):
 - VS Code PRD `:326-338` Editor-level refresh correctly stays proposed (its
   milestone M37 is superseded).
 
+- `specs/Editor-Support/Emacs-Extension-PRD.md:3` front matter `status:
+  proposed`: the package ships (M9-M12, M18, M19, M24, M27, M31, M51, M55
+  completed).
+- Emacs PRD `[status:proposed]` sections that ship under completed
+  milestones: Goals `:17`, `:21`; Key Use Cases `:46-50`; the side window,
+  header, Active Tasks accordion, focused-task header and activity timeline
+  (M10, `[X]` `:672-676`); Reply input (M11, `:724`); Task Entry Flow (M11,
+  `:722-723`); module layout, REST, SSE and daemon discovery (M9,
+  `:607-615`); "The Emacs advantage" and the BranchFS file-name handler (M51,
+  `:3056-3058`); "What re-root the frame means" (M12, `:762-767`); Magit / vc
+  (M19, `:1028-1030`); URI handling (M24, M31, M55); Doom / Spacemacs
+  artifacts `:466` (M43 `[X]` `:2363,2365`); `ah editor install emacs` `:675`
+  (M43 `[X]` `:2367-2369`). Cross-task file open (`:389-393`) ships for local
+  branches only (M23 `[X]` `:1167,1176-1179`; the virtual preview is `[ ]`),
+  so its marker should be split.
+
 ## Unspecified behaviour noticed
 
 - VS Code registers about 15 hidden `agentHarbor.test.*` commands in
@@ -336,6 +444,26 @@ unless noted):
 - The webview Resume button is disabled while its own request is in flight
   (`task-status.tsx:69`), a narrower guard than the spec's; recorded in the
   VS Code resume issue.
+
+- Emacs retries every POST on any error, `POST /api/v1/tasks` included
+  (`ide-plugins/emacs/agent-harbor-rest.el:205-218,725-730`): a timeout after
+  the daemon accepted the request can create a duplicate task. No spec says
+  whether task creation is retried; worth an owner look.
+- Emacs: the whole "Actions: [Share Task] [Reply] [New Task]" span carries
+  `agent-harbor-action share-task` (`agent-harbor-sidebar.el:1266-1271`), so
+  RET or a click on [Reply] or [New Task] creates a share URL; the
+  feedback banner's `[Approve] [Reject]` text is not clickable (RET falls
+  through to the task prompt, `:1298-1304`). No spec states these, but the
+  labels promise other actions.
+- Emacs: each 0.5 s sidebar refresh runs a synchronous daemon probe (up to
+  three health URLs plus capabilities, `agent-harbor-sidebar.el:1050`,
+  `agent-harbor-daemon.el:129-149`) on top of the 1 s monitor (relevant to
+  `:460`, idle CPU); the SSE backoff never resets after a successful
+  reconnect (`agent-harbor-sse.el:89-96`); the BranchFS handler makes
+  `set-file-modes` a silent no-op (`agent-harbor-branchfs.el:540-541`); the
+  Spacemacs `agent-harbor-enable-daemon-auto-start` variable is never read
+  (`ide-plugins/emacs/spacemacs/layers/agent-harbor/config.el:6`);
+  `C-c C-k` in task-prompt mode asks `yes-or-no-p` first.
 
 ## Questions for the owner
 

@@ -1,0 +1,84 @@
+#+TITLE: Emacs open-in-new-instance under a terminal multiplexer runs emacsclient -n, which opens no new instance
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, code reading; not run)
+  :area: ide-plugins/emacs/agent-harbor-mux.el (=agent-harbor-mux-emacs-client-args=, =agent-harbor-open-in-new-instance=, =agent-harbor-mux--call-cli=)
+  :spec: specs/Editor-Support/Emacs-Extension-PRD.md § Active Tasks accordion (=o= / new instance); specs/Editor-Support/Editor-Support.md § Opening tasks in new editor instances
+  :kind: differs
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p1
+  :END:
+
+* Expected
+
+  =specs/Editor-Support/Emacs-Extension-PRD.md:104@e6e2e741a2=, under
+  "### Active Tasks accordion [status:proposed]":
+
+  #+begin_quote
+  =o= — open this task in a /new instance/, do not touch the current frame.
+  … in terminal Emacs running under a multiplexer, the action routes through
+  the AH multiplexer adapter to spawn a new pane/tab/window with
+  =emacsclient -t= (or =emacs -nw=) rooted at the branch
+  #+end_quote
+
+  and =specs/Editor-Support/Editor-Support.md:127@e6e2e741a2= ("same
+  multiplexer path when Emacs is in =-nw= mode inside a multiplexer").
+
+  The plan claims it: M18 =:status: completed=
+  (=milestones/Editor-Support/Editor-Support.milestones.org:977-980@e6e2e741a2=),
+  goal "From an Emacs running inside tmux, =C-c h O= on a task opens a new
+  tmux window rooted at that task's branch with an =emacsclient= started
+  there" (lines 989-991).
+
+* Observed
+
+  - =agent-harbor-open-in-new-instance=
+    (=ide-plugins/emacs/agent-harbor-mux.el:142-168@e6e2e741a2=) takes the
+    multiplexer path whenever it is not a GUI frame and calls
+    =agent-harbor-mux--call-cli= with =agent-harbor-mux-emacs-client-command=
+    and =agent-harbor-mux-emacs-client-args= (lines 155-162), which becomes
+    =ah editor-mux open-new --host <mux> --cwd <branch> --title "AH <id>"
+    emacsclient -n .= (lines 116-140).
+  - The default arguments are ='("-n" ".")=
+    (=agent-harbor-mux.el:35-38@e6e2e741a2=). =emacsclient= with neither =-t=
+    (=--tty=) nor =-c= (=--create-frame=) creates no frame: it asks the running
+    server to visit the file (=.=, the branch directory) in the server's
+    current frame, and with =-n= returns at once. So the new tmux window
+    runs a client that changes the user's existing frame (the one the spec
+    says not to touch) and exits, and the window closes; no new instance
+    appears. With no server running, =emacsclient= fails instead.
+  - The M18 e2e test sets =(setq agent-harbor-mux-emacs-client-args nil)= and
+    a fixture client command
+    (=tests/ide-e2e/emacs/tests/multiplexer_dispatch.rs:306-307@e6e2e741a2=),
+    so the shipped default is never exercised.
+
+  The GNU Emacs manual, "emacsclient Options"
+  (https://www.gnu.org/software/emacs/manual/html_node/emacs/emacsclient-Options.html):
+  "-t … Create a new client frame on the current text terminal"; without
+  =-c= or =-t= the files are visited in an existing frame.
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor; platform: Linux, tmux.
+  - Unit (fast): an ERT in =ide-plugins/emacs/tests/= that stubs
+    =call-process= inside =agent-harbor-mux--call-cli= (and the target
+    resolution), runs =agent-harbor-open-in-new-instance= with
+    =agent-harbor-mux-detect-host= returning ="tmux"= and the default
+    customisations, and asserts the client argv contains =-t= (or =-nw= with
+    =emacs=). Observed today (expected failure): the argv ends
+    =emacsclient -n .=.
+  - End to end: =tests/ide-e2e/emacs/tests/multiplexer_dispatch.rs= without
+    the =agent-harbor-mux-emacs-client-args= override, with a real
+    =emacsclient= and =server-start= in the Emacs under test. Expected (spec):
+    a new tmux window holding a tty client (=server-clients= grows by one)
+    rooted at the branch, and the original frame's buffer unchanged.
+    Observed today (expected failure): no new client, the original frame
+    visits the branch directory, the tmux window exits.
+
+* Notes
+
+  - Not recorded before (=rg -il 'emacs-client-args|emacsclient -n' issues/= at
+    e6e2e741a2 and on =origin/audit/*=: no match).

@@ -1,0 +1,91 @@
+#+TITLE: The Emacs sidebar leaks a reply overlay on every render, so feedback prompts pile up and outlive the answer
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, code reading; not run)
+  :area: ide-plugins/emacs/agent-harbor-sidebar.el (=agent-harbor-sidebar-render=), ide-plugins/emacs/agent-harbor-reply.el (=agent-harbor-reply-render-overlay=, =agent-harbor-reply--overlay=)
+  :spec: specs/Editor-Support/Emacs-Extension-PRD.md § Reply input
+  :kind: differs
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p1
+  :END:
+
+* Expected
+
+  =specs/Editor-Support/Emacs-Extension-PRD.md:136@e6e2e741a2=, under
+  "### Reply input [status:proposed]":
+
+  #+begin_quote
+  A two-line minibuffer-like overlay pinned to the bottom of the side
+  window … When the focused task accepts input, the overlay is active
+  #+end_quote
+
+  One overlay, present while the focused task accepts input. The plan
+  claims it: M11 =:status: completed=
+  (=milestones/Editor-Support/Editor-Support.milestones.org:708-711@e6e2e741a2=),
+  "[X] … overlay-based reply input at the bottom of the side window"
+  (line 724).
+
+* Observed
+
+  - The overlay handle is buffer-local and not permanent:
+    =(defvar-local agent-harbor-reply--overlay nil)=
+    (=ide-plugins/emacs/agent-harbor-reply.el:34@e6e2e741a2=); nothing in
+    =ide-plugins/emacs/= marks it =permanent-local= or calls =remove-overlays=
+    / =delete-all-overlays=.
+  - Every render of =*Agent Harbor*= runs =(erase-buffer)= and then re-enters
+    the major mode, =(agent-harbor-sidebar-mode)=
+    (=ide-plugins/emacs/agent-harbor-sidebar.el:1363-1364@e6e2e741a2=, in
+    =agent-harbor-sidebar-render=). =erase-buffer= does not delete overlays
+    (it collapses them to empty ones), and the mode change runs
+    =kill-all-local-variables=, which resets =agent-harbor-reply--overlay= to
+    nil while the overlay object stays in the buffer.
+  - At the end of the render, =agent-harbor-reply-render-overlay=
+    (=agent-harbor-reply.el:214-224@e6e2e741a2=, called from
+    =agent-harbor-sidebar.el:1429-1431=) calls
+    =agent-harbor-reply-clear-overlay= (=agent-harbor-reply.el:208-212=), which
+    finds nil and deletes nothing, then makes a new overlay with an
+    =after-string= "Feedback required … Reply:" block.
+  - The old overlays were made with front- and rear-advance
+    (=make-overlay (point-max) (point-max) nil t t)=), so the text the render
+    inserts pushes them to the end of the buffer, where each still shows its
+    =after-string=.
+  - The sidebar re-renders from its refresh timer
+    (=agent-harbor-sidebar-start-refresh=, =agent-harbor-sidebar.el:1451-1457=,
+    =agent-harbor-sidebar-refresh-interval=). So while feedback is pending the
+    prompt is drawn once more per render, and when the task no longer accepts
+    input (=feedback= nil) the leaked overlays stay: the side window keeps
+    showing "Feedback required" for a question already answered.
+
+  The e2e tests read the sidebar's state through
+  =agent-harbor-test-side-panel-state= in batch Emacs, never the rendered
+  buffer, which is why this went unseen.
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor; platform: Linux or macOS, batch Emacs 29+.
+  - Test home: a new ERT file =ide-plugins/emacs/tests/agent-harbor-sidebar-render-test.el=,
+    run through =ide-plugins/emacs/tests/run-isolated.sh=, modelled on
+    =agent-harbor-sidebar-resume-test.el= (its task fixtures).
+  - Provocation: one task, selected, with
+    ='(((id . "f1") (status . "pending") (type . "question")))= in its pending
+    feedback; create =*Agent Harbor*= and call =(agent-harbor-sidebar-render)=
+    three times; count overlays with the =agent-harbor-reply-overlay= property
+    in =(overlays-in (point-min) (point-max))=. Then clear the feedback and
+    render once more.
+  - Expected (spec): 1 overlay after three renders; 0 after the feedback is
+    cleared.
+  - Observed today (expected failure): 3, then still 3.
+
+* Notes
+
+  - The same render-re-enters-the-mode pattern also resets the buffer-local
+    =agent-harbor-timeline-auto-follow= that the =f= key toggles
+    (=agent-harbor-timeline.el:20-21,309-314=), recorded in the audit ledger
+    (=docs/audits/Spec-Impl-Audit-ah-misc-p1-2026-12-10.md=); one fix
+    (render without re-running the major mode, or delete the reply overlays
+    by property before erasing) covers both.
+  - Not recorded before (=rg -il 'reply--overlay|reply overlay' issues/= at
+    e6e2e741a2 and on =origin/audit/*=: no match).

@@ -1,0 +1,76 @@
+#+TITLE: RET on an Emacs sidebar task row ignores the row, and a bare RET focuses the first task
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, code reading; not run)
+  :area: ide-plugins/emacs/agent-harbor-sidebar.el (=agent-harbor-sidebar-select-task=, =agent-harbor-sidebar-mouse-1=)
+  :spec: specs/Editor-Support/Emacs-Extension-PRD.md § Active Tasks accordion; § Key Use Cases, item 3
+  :kind: differs
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p1
+  :END:
+
+* Expected
+
+  =specs/Editor-Support/Emacs-Extension-PRD.md:103@e6e2e741a2=, under
+  "### Active Tasks accordion [status:proposed]", "Keybindings on a task
+  row":
+
+  #+begin_quote
+  - =RET= — focus this task in the timeline and re-root the frame.
+  #+end_quote
+
+  and line 48@e6e2e741a2 (Key Use Cases, item 3): "Selecting a task in the
+  accordion flips the frame to that task's branch". The plan claims the
+  accordion and the re-root: M10 =:status: completed=
+  (=milestones/Editor-Support/Editor-Support.milestones.org:656-663@e6e2e741a2=,
+  "the … Active Tasks accordion"), M12 =:status: completed= (line 746, the
+  re-rooting state machine driven by task selection).
+
+* Observed
+
+  RET in =*Agent Harbor*= is =agent-harbor-sidebar-select-task=
+  (=ide-plugins/emacs/agent-harbor-sidebar.el:110@e6e2e741a2=). Task rows
+  carry =agent-harbor-task-id= as a text property
+  (=agent-harbor-sidebar.el:1240-1245=) but no card data and no action, so
+  =agent-harbor-sidebar-select-task= (=agent-harbor-sidebar.el:1503-1533@e6e2e741a2=)
+  skips =agent-harbor-sidebar-open-card-at-point= and
+  =agent-harbor-sidebar--run-action-at-point= and always prompts:
+
+  #+begin_src emacs-lisp
+  (completing-read "Agent Harbor task: " (mapcar #'car candidates)
+                   nil t nil nil (caar candidates))
+  #+end_src
+
+  It never reads the row's =agent-harbor-task-id=. The default is the first
+  candidate, so RET on the third row followed by a bare RET (accepting the
+  default) focuses the first task and re-roots the frame to the first
+  task's branch. =mouse-1= on a row falls through to the same command
+  (=agent-harbor-sidebar-mouse-1=, =agent-harbor-sidebar.el:1535-1541=).
+
+  The e2e test for selection (=scenario_emacs_accordion_collapsed_dropdown=,
+  =Editor-Support.milestones.org:684-688=) drives the collapsed-header
+  dropdown through a stubbed =completing-read=; the per-row RET is not
+  exercised.
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor; platform: Linux or macOS, batch Emacs 29+.
+  - Test home: =ide-plugins/emacs/tests/= (a new ERT, with the task fixtures of
+    =agent-harbor-sidebar-resume-test.el=), run through =run-isolated.sh=.
+  - Provocation: two tasks =t1=, =t2=; render the sidebar; put point on
+    =t2='s row (the text with =agent-harbor-task-id= = ="t2"=); stub
+    =completing-read= to return its DEF argument (what a bare RET does) and
+    =agent-harbor-workspace-reroot= to record its task id; call
+    =agent-harbor-sidebar-select-task=.
+  - Expected (spec): no prompt, =agent-harbor-sidebar--selected-task-id= is
+    ="t2"=, and the re-root is for =t2=.
+  - Observed today (expected failure): =completing-read= is called, and the
+    selection and re-root are for =t1=.
+
+* Notes
+
+  - Not recorded before (=rg -il 'sidebar-select-task' issues/= at e6e2e741a2
+    and on =origin/audit/*=: no match).
