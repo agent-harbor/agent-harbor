@@ -13,7 +13,11 @@
  * box is given no session search here (its sources are the tree's
  * conversations), since only its shortcuts are tested; the box itself is
  * tested in `SessionSearchBox.test.tsx` and, on this page, in the Playwright
- * spec `session-search-box.spec.ts`.
+ * spec `session-search-box.spec.ts`. The workspace switcher is the stories'
+ * fake (`stand-ins/workspaces.ts`), because the live services hold no
+ * selection to observe; the switcher itself is tested in
+ * `WorkspaceSwitcher-counters.test.tsx`. The left sidebar is its stand-in over
+ * the fixture tree (`stand-ins/sidebar.ts`), tested in its own suites.
  */
 
 import { MetaProvider } from '@solidjs/meta';
@@ -410,9 +414,36 @@ describe('the crumb names the page workspace (WSIX-AREQ8)', () => {
     expect(switcher.current!()?.id).toBe(HARBOR.id);
     cleanup();
 
-    // A fresh tab: the live switcher lists no workspaces and selects none; the
-    // crumb still names B (by its id) with B's counters.
-    renderCrumbPage(PLATFORM.id, { loadIndexSummary: w => standInIndexSummary(w.id) });
+    // A fresh tab: the live switcher lists no workspaces and selects none (the
+    // default workspace stands for the selection); the crumb reads B by id and
+    // names it, with B's counters, and opening the popup asks for B's counts.
+    const summaries: string[] = [];
+    renderCrumbPage(PLATFORM.id, {
+      loadIndexSummary: w => {
+        summaries.push(w.id);
+        return standInIndexSummary(w.id);
+      },
+      loadWorkspace: async id => (id === PLATFORM.id ? PLATFORM : null),
+    });
+    await waitFor(() => expect(crumbName()).toBe(PLATFORM.name));
+    expect(await issueCounter(live)).toBe('/workspaces/ws-platform/issues');
+    expect(
+      within(counters())
+        .getByRole('link', { name: /outstanding AREQ/ })
+        .getAttribute('href'),
+    ).toBe('/workspaces/ws-platform/areqs');
+    summaries.length = 0;
+    expect(popupCurrent()).toEqual([expect.stringContaining('Agent Harbor')]);
+    expect(summaries).toContain(PLATFORM.id);
+    cleanup();
+
+    // A workspace the read cannot find is named by its id.
+    renderCrumbPage(PLATFORM.id, {
+      loadIndexSummary: w => standInIndexSummary(w.id),
+      loadWorkspace: async id => {
+        throw notFound(id);
+      },
+    });
     await waitFor(() => expect(crumbName()).toBe(PLATFORM.id));
     expect(await issueCounter(live)).toBe('/workspaces/ws-platform/issues');
     cleanup();

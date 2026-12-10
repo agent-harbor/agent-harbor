@@ -18,14 +18,15 @@
  * dialog, since a listbox option may not contain links.
  *
  * The trigger itself (the breadcrumb's workspace item, TOP-60) leads with its
- * ▾ (TOP-64: the chevron on the left of the label) and shows the current
- * workspace's two counters after its name, asked for when it mounts and
- * whenever the current workspace changes or the popup opens:
+ * ▾ (TOP-64: the chevron on the left of the label) and shows its workspace's
+ * two counters after its name: the current workspace's, or on a page about
+ * another workspace that one's (`crumbWorkspace`, WSIX-AREQ8), asked for when
+ * it mounts and whenever that workspace changes or the popup opens:
  * [▾ avatar name] [issues] [AREQs]. The trigger (▾ and name) opens the popup;
  * each counter is a link to its browse page.
  */
 
-import { createEffect, createSignal, For, on, onCleanup, Show } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from 'solid-js';
 import { Portal } from 'solid-js/web';
 import type { Workspace, WorkspaceIndexSummary } from '@agent-harbor/rest-client';
 
@@ -104,6 +105,9 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
   const [isOpen, setOpenSignal] = createSignal(false);
   /** The workspace the trigger names (WSIX-AREQ8): the page's, else the current one. */
   const crumb = () => props.crumbWorkspace ?? props.currentWorkspace;
+  // The counts' key: a new crumb object for the same workspace (a selection
+  // change on another workspace's page) asks for nothing and keeps the counts.
+  const crumbId = createMemo(() => crumb().id);
   const [counts, setCounts] = createSignal<Record<string, WorkspaceCountsState>>({});
   let generation = 0;
 
@@ -130,14 +134,14 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
   // the page names another), asked for on mount and when that workspace
   // changes; opening the popup refreshes them too. Kept while a new answer
   // loads, so the crumb does not flash back to a skeleton.
-  const [currentCounts, setCurrentCounts] = createSignal<WorkspaceCountsState | undefined>();
-  let currentGeneration = 0;
-  const loadCurrentCounts = (workspace: Workspace) => {
+  const [crumbCounts, setCrumbCounts] = createSignal<WorkspaceCountsState | undefined>();
+  let crumbGeneration = 0;
+  const loadCrumbCounts = (workspace: Workspace) => {
     const load = props.loadIndexSummary;
     if (!load) return;
-    const mine = ++currentGeneration;
+    const mine = ++crumbGeneration;
     const set = (state: WorkspaceCountsState) => {
-      if (mine === currentGeneration) setCurrentCounts(state);
+      if (mine === crumbGeneration) setCrumbCounts(state);
     };
     askIndexSummary(load, workspace).then(
       summary => set(summary ? { kind: 'ready', summary } : { kind: 'unavailable' }),
@@ -146,14 +150,14 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
   };
   createEffect(
     on(
-      () => [props.loadIndexSummary, crumb().id] as const,
+      () => [props.loadIndexSummary, crumbId()] as const,
       ([load]) => {
         if (!load) {
-          setCurrentCounts(undefined);
+          setCrumbCounts(undefined);
           return;
         }
-        setCurrentCounts({ kind: 'loading' });
-        loadCurrentCounts(crumb());
+        setCrumbCounts({ kind: 'loading' });
+        loadCrumbCounts(crumb());
       },
     ),
   );
@@ -162,7 +166,7 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
   const setIsOpen = (open: boolean) => {
     if (open && !isOpen()) {
       loadCounts();
-      loadCurrentCounts(crumb());
+      loadCrumbCounts(crumb());
     }
     if (!open) generation++;
     setOpenSignal(open);
@@ -281,9 +285,9 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
         <span
           class="hidden flex-none items-center gap-1 pl-0.5 sm:flex"
           data-testid="workspace-crumb-counters"
-          data-state={currentCounts()?.kind ?? 'none'}
+          data-state={crumbCounts()?.kind ?? 'none'}
         >
-          <WorkspaceIndexCounters workspaceId={crumb().id} state={currentCounts()} dense />
+          <WorkspaceIndexCounters workspaceId={crumb().id} state={crumbCounts()} dense />
         </span>
       </Show>
 

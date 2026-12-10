@@ -13,6 +13,7 @@
 
 import { Title } from '@solidjs/meta';
 import { Show, type JSX } from 'solid-js';
+import type { Workspace } from '@agent-harbor/rest-client';
 import { PageTopBar } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 import { SessionSearchBox } from '@agent-harbor/webui-shared/components/task-details/SessionSearchBox';
 import { PageStatusBar } from '@agent-harbor/webui-shared/components/task-details/PageStatusBar';
@@ -35,7 +36,7 @@ export interface BrowsePageFrameProps {
    * The workspace the page is about, named by the breadcrumb's workspace item
    * though it may not be the selected one (WSIX-AREQ8); absent: the selected one.
    */
-  workspaceId?: string | undefined;
+  workspace?: Workspace | undefined;
   /** The test ids' prefix: `<testId>-page`, `-top-bar`, `-shell`, `-status-bar` (the search box is `session-search`, as on every page). */
   testId: string;
   /** The right toggle's tooltip: what the right sidebar shows. */
@@ -73,7 +74,7 @@ export function BrowsePageFrame(props: BrowsePageFrameProps): JSX.Element {
           <PageTitleCrumbs
             services={shell.workspaceSwitcher}
             title={props.title}
-            workspaceId={props.workspaceId}
+            workspace={props.workspace}
           />
         }
         actions={

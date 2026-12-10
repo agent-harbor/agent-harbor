@@ -32,6 +32,12 @@ export interface WorkspaceSwitcherServices {
    * WSIX-AREQ1); absent: the rows show no counters.
    */
   loadIndexSummary?: (workspace: Workspace) => Promise<WorkspaceIndexSummary | null>;
+  /**
+   * Reads one workspace by id (`GET /api/v1/workspaces/{id}`), for a page
+   * about a workspace the switcher does not list (WSIX-AREQ8); a rejection or
+   * `null`: the page names it by its id.
+   */
+  loadWorkspace?: (id: string) => Promise<Pick<Workspace, 'id' | 'name'> | null>;
 }
 
 /** The workspace shown when no workspace data is loaded (the old navbar's default). */
@@ -69,15 +75,21 @@ export function resolveWorkspaces(
  * The workspace a page is about (a workspace's index pages,
  * `/workspaces/:id/issues|areqs`), which its breadcrumb item names whether or
  * not it is the selected one (specs/Workspace-Index.md, WSIX-AREQ8;
- * workspace-index.md WSI-47). A workspace the switcher does not list (one the
- * operator cannot read, or a pasted id) is named by its id.
+ * workspace-index.md WSI-47): the switcher's entry for it, else the one read
+ * by id (`found`, from `loadWorkspace`), else one named by its id (a workspace
+ * the operator cannot read, or while the read is pending).
  */
-export function pageWorkspace(listed: readonly Workspace[], workspaceId: string): Workspace {
+export function pageWorkspace(
+  listed: readonly Workspace[],
+  workspaceId: string,
+  found?: Pick<Workspace, 'id' | 'name'> | null,
+): Workspace {
+  const named = found && found.id === workspaceId ? found.name : workspaceId;
   return (
     listed.find(w => w.id === workspaceId) ?? {
       ...DEFAULT_WORKSPACE,
       id: workspaceId,
-      name: workspaceId,
+      name: named,
       slug: workspaceId,
       isDefault: false,
     }

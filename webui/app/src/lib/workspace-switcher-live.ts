@@ -42,5 +42,7 @@ export function createLiveWorkspaceSwitcherServices(): WorkspaceSwitcherServices
   return {
     templatePicker: { loadTemplates: loadWorkspaceTemplates, onSubmit: submitWorkspaceTemplate },
     loadIndexSummary: loadWorkspaceIndexSummary,
+    // The crumb's name for a workspace's own index pages (WSIX-AREQ8).
+    loadWorkspace: id => apiClient.getWorkspace(id),
   };
 }

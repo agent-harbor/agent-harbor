@@ -12,8 +12,17 @@
  * It reaches the world only through {@link WorkspaceIndexServices}.
  */
 
-import { createMemo, createResource, createSignal, type Accessor } from 'solid-js';
+import {
+  createEffect,
+  createMemo,
+  createResource,
+  createSignal,
+  on,
+  onCleanup,
+  type Accessor,
+} from 'solid-js';
 import type {
+  Workspace,
   WorkspaceAreq,
   WorkspaceAreqDetail,
   WorkspaceAreqList,
@@ -40,7 +49,7 @@ import {
   type IssueSort,
   type WorkspaceIndexTab,
 } from '../../viewmodel/workspace-index-vm';
-import { pageWorkspace } from '../../viewmodel/workspace-switcher-services';
+import { pageWorkspace, resolveWorkspaces } from '../../viewmodel/workspace-switcher-services';
 import type { WorkspaceIndexServices } from './services';
 
 export interface WorkspaceIndexPageOptions {
@@ -80,6 +89,34 @@ export function createWorkspaceIndexPageVM(
   /** The current tab's loaded answer; absent while it loads the first time or failed. */
   const loaded = (): WorkspaceIssueList | WorkspaceAreqList | undefined =>
     opts.tab() === 'issues' ? issuesLoaded() : areqsLoaded();
+
+  // The page's workspace, which the crumb names though it may not be the
+  // selected one (WSIX-AREQ8): the switcher's entry, else the one read by id.
+  const switcher = services.workspaceSwitcher;
+  const listedWorkspaces = () => resolveWorkspaces(switcher).workspaces;
+  // A signal, not a resource: the read never suspends the page, and the crumb
+  // names the id until (or unless) it answers.
+  const [readWorkspace, setReadWorkspace] = createSignal<Pick<Workspace, 'id' | 'name'> | null>(
+    null,
+  );
+  createEffect(
+    on(opts.workspaceId, id => {
+      const load = switcher?.loadWorkspace;
+      if (!load || listedWorkspaces().some(w => w.id === id)) return;
+      let current = true;
+      onCleanup(() => (current = false));
+      // A rejection (404, 409) leaves the id as the name.
+      void Promise.resolve()
+        .then(() => load(id))
+        .then(
+          found => current && setReadWorkspace(found),
+          () => undefined,
+        );
+    }),
+  );
+  const shownWorkspace = createMemo(() =>
+    pageWorkspace(listedWorkspaces(), opts.workspaceId(), readWorkspace()),
+  );
 
   // The task page's layout: the left sidebar is its task list, the right one
   // its files column, here the selected item's contents (browse-shell-vm.ts).
@@ -198,9 +235,9 @@ export function createWorkspaceIndexPageVM(
       list().error ? (notHosted(list().error) ? 'not-hosted' : 'failed') : null,
     /** Asks for the current tab's listing again (after a failed request). */
     retry: () => void (opts.tab() === 'issues' ? refetchIssues() : refetchAreqs()),
-    /** The workspace's name, as the crumb names it (WSIX-AREQ8): the switcher's, else the page's id. */
-    workspaceName: () =>
-      pageWorkspace(services.workspaceSwitcher?.workspaces?.() ?? [], opts.workspaceId()).name,
+    pageWorkspace: shownWorkspace,
+    /** The workspace's name, as the crumb names it (WSIX-AREQ8). */
+    workspaceName: () => shownWorkspace().name,
 
     filter,
     setFilter,

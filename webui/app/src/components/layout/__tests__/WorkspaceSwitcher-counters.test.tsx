@@ -247,6 +247,39 @@ describe("the crumb's own counters (TOP-60..TOP-62, WSIX-AREQ8)", () => {
     ).toBeTruthy();
   });
 
+  it('wsix_areq8_the_crumb_names_its_page_workspace_and_keeps_its_counts_across_a_switch', async () => {
+    const load = vi.fn(loader);
+    const [current, setCurrent] = createSignal(HARBOR);
+    render(() => (
+      <WorkspaceSwitcher
+        compact
+        workspaces={[HARBOR, PLATFORM, LOADING]}
+        currentWorkspace={current()}
+        // A page's workspace, derived anew whenever the selection changes.
+        crumbWorkspace={{ ...PLATFORM, slug: `platform-${current().id}` }}
+        onSwitch={setCurrent}
+        loadIndexSummary={load}
+      />
+    ));
+    const counters = () => screen.getByTestId('workspace-crumb-counters');
+    expect(screen.getByTestId('workspace-switcher-name').textContent).toBe('platform');
+    expect(await within(counters()).findByRole('link', { name: '0 live issues' })).toBeTruthy();
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(load.mock.calls[0]![0].id).toBe(PLATFORM.id);
+    // Another selection: the crumb's workspace is the same, so its counts stay
+    // and nothing is asked for again.
+    setCurrent(LOADING);
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(counters().getAttribute('data-state')).toBe('ready');
+    expect(screen.getByTestId('workspace-switcher-name').textContent).toBe('platform');
+    // The popup marks the selection, not the crumb's workspace.
+    fireEvent.click(screen.getByTestId('workspace-switcher-trigger'));
+    const marked = screen
+      .getAllByTestId('workspace-switcher-row')
+      .filter(r => r.querySelector('[aria-current="true"]'));
+    expect(marked.map(r => r.textContent)).toEqual([expect.stringContaining('Loading')]);
+  });
+
   it('without loadIndexSummary the crumb shows no counters', () => {
     render(() => (
       <WorkspaceSwitcher compact workspaces={[HARBOR, PLATFORM]} currentWorkspace={HARBOR} />

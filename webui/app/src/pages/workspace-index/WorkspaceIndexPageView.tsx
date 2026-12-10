@@ -516,7 +516,7 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
       shell={vm}
       title={TAB_TITLES[vm.tab()]}
       // The crumb names this page's workspace, selected or not (WSIX-AREQ8).
-      workspaceId={vm.workspaceId()}
+      workspace={vm.pageWorkspace()}
       testId="workspace-index"
       rightToggleLabel="Toggle the contents sidebar"
       center={listing}
