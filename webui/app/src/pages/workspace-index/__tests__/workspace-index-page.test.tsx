@@ -360,7 +360,7 @@ describe('a workspace index page and the selected workspace', () => {
     for (const href of links) expect(href).toMatch(new RegExp(`^/workspaces/${expected.id}/`));
   }
 
-  it.fails('a_workspace_index_page_names_its_own_workspace_in_the_crumb', async () => {
+  it('a_workspace_index_page_names_its_own_workspace_in_the_crumb', async () => {
     const { selected, onSwitch } = renderSelected(() => B.id);
     await waitFor(() => expect(rows().length).toBeGreaterThan(0));
     await expectCrumbNames(B);
@@ -377,36 +377,30 @@ describe('a workspace index page and the selected workspace', () => {
     expect(current?.textContent).toContain(A.name);
   });
 
-  it.fails(
-    'after Back from B to A, the page names A, and the selection never changed',
-    async () => {
-      const [page, setPage] = createSignal(A.id);
-      const { selected, onSwitch } = renderSelected(page);
-      // A (the platform's index) has no org issues: its page lists none.
-      await expectCrumbNames(A);
-      setPage(B.id); // a counter link to B's page
-      await expectCrumbNames(B);
-      setPage(A.id); // Back
-      await expectCrumbNames(A);
-      expect(selected().id).toBe(A.id);
-      expect(onSwitch).not.toHaveBeenCalled();
-    },
-  );
+  it('after Back from B to A, the page names A, and the selection never changed', async () => {
+    const [page, setPage] = createSignal(A.id);
+    const { selected, onSwitch } = renderSelected(page);
+    // A (the platform's index) has no org issues: its page lists none.
+    await expectCrumbNames(A);
+    setPage(B.id); // a counter link to B's page
+    await expectCrumbNames(B);
+    setPage(A.id); // Back
+    await expectCrumbNames(A);
+    expect(selected().id).toBe(A.id);
+    expect(onSwitch).not.toHaveBeenCalled();
+  });
 
-  it.fails(
-    "a page whose workspace's index answers 404 shows its unavailable state and keeps the selection",
-    async () => {
-      const api = standInWorkspaceIndexApi();
-      const { selected, onSwitch } = renderSelected(() => B.id, {
-        ...api,
-        listIssues: async () => {
-          throw Object.assign(new Error('workspace not found'), { status: 404 });
-        },
-      });
-      expect(await screen.findByTestId('workspace-index-unavailable')).toBeTruthy();
-      expect(crumbName()).toBe(B.name);
-      expect(selected().id).toBe(A.id);
-      expect(onSwitch).not.toHaveBeenCalled();
-    },
-  );
+  it("a page whose workspace's index answers 404 shows its unavailable state and keeps the selection", async () => {
+    const api = standInWorkspaceIndexApi();
+    const { selected, onSwitch } = renderSelected(() => B.id, {
+      ...api,
+      listIssues: async () => {
+        throw Object.assign(new Error('workspace not found'), { status: 404 });
+      },
+    });
+    expect(await screen.findByTestId('workspace-index-unavailable')).toBeTruthy();
+    expect(crumbName()).toBe(B.name);
+    expect(selected().id).toBe(A.id);
+    expect(onSwitch).not.toHaveBeenCalled();
+  });
 });

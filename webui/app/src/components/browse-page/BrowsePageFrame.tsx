@@ -39,6 +39,12 @@ export interface BrowsePageFrameProps {
   center: JSX.Element;
   /** The right sidebar. */
   contents: JSX.Element;
+  /**
+   * The workspace the page is about (a workspace's index page): the crumb
+   * names it and its counters, while the selected workspace stays as it was
+   * (WSIX-AREQ8). Absent: the selected workspace.
+   */
+  workspaceId?: string | undefined;
 }
 
 export function BrowsePageFrame(props: BrowsePageFrameProps): JSX.Element {
@@ -64,7 +70,13 @@ export function BrowsePageFrame(props: BrowsePageFrameProps): JSX.Element {
             </Show>
           </>
         }
-        crumbs={<PageTitleCrumbs services={shell.workspaceSwitcher} title={props.title} />}
+        crumbs={
+          <PageTitleCrumbs
+            services={shell.workspaceSwitcher}
+            title={props.title}
+            pageWorkspaceId={props.workspaceId}
+          />
+        }
         actions={
           // The task page's search box (specs/Hub-Synced-Session-Search.md,
           // HSS4): the hub's sessions and the tree's conversations.
