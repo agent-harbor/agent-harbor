@@ -417,7 +417,8 @@ impl EgressGuard {
     /// never answers (IPv6 black-holed, say) costs [`ATTEMPT_DELAY`] rather
     /// than [`CONNECT_TIMEOUT`]. The addresses are tried in
     /// [`interleave_families`] order. While an attempt is pending, the next
-    /// starts after [`ATTEMPT_DELAY`], or at once when one fails. The first
+    /// starts once [`ATTEMPT_DELAY`] has passed with no attempt starting or
+    /// failing; when none is pending, it starts at once. The first
     /// connection made is used, and the attempts still pending are dropped.
     /// The whole is bounded by [`CONNECT_TIMEOUT`], as each attempt is.
     async fn connect(&self, addresses: &[VettedAddress], port: u16) -> Result<TcpStream, u8> {
