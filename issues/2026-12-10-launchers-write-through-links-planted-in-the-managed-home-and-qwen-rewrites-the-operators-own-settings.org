@@ -116,6 +116,15 @@
     =write_if_absent=, so a link on the way refuses the launch instead of
     carrying the prompt into the directory it names; in the caller's own
     home as before.
+  - *Antigravity keyring markers.* =mark_os_keyring_unavailable= makes
+    agy's four keyring-unavailable markers with the helper's new =touch=:
+    the same walk, then =openat(O_WRONLY|O_CREAT|O_NOFOLLOW|O_NONBLOCK)=
+    without =O_TRUNC=, a regular file only, and =futimens=. It used to follow
+    a link on the way or at a marker, creating directories and empty files
+    wherever the link pointed or setting the modification time of the file
+    there. A refusal fails the launch, as a marker that could not be written
+    already did; the host-home projection (=ah-cli=) makes its marker
+    directories real directories of its own, so it is unaffected.
   - *Behaviour changes.* New directories are =0700= and new files =0600=
     (before: the umask). A link planted in a managed home fails the launch
     (before: the write went through it). A host-home launch no longer
@@ -160,6 +169,9 @@
   | red, prompt file        | 6e004c2d30 (91f9e53ae1 + tests)         | all three fail: the file was created behind the link          |
   | mutation G              | =create_dir_all= at all three sites     | all three fail as on the base                                 |
   | green, prompt file      | 25165d29d0 (9921b321be + this fix)      | the four modules' tests: 284 passed                           |
+  | red, keyring markers    | 3cd75ccc5a (e2eab90b2e + test)          | fails: the markers were created behind the link               |
+  | mutation H              | =touch= without =O_NOFOLLOW=            | both fail: the link was followed                              |
+  | green, keyring markers  | 078b3b6dc0 (6214239ac1 + this fix)      | =antigravity::=, =managed_home_files::=: 35 passed            |
 
   The two failures of green 4 are older Copilot tests
   (=placeholder_after_agent_launch_config_preserves_both_copilot_credential_roles=,
@@ -205,6 +217,11 @@
   which is the plain =create_dir_all= again, and the green run covers the
   =claude::=, =gemini::=, =codex::= and =prompt_stdin::= tests.
 
+  The "keyring markers" rows (Antigravity CLI) came last: the red tree is
+  =agents= e2eab90b2e with only the new launcher test, mutation H drops
+  =O_NOFOLLOW= from =touch='s open of the marker, and the green run covers
+  the =antigravity::= and =managed_home_files::= tests.
+
   The tests, in the module of the code they cover:
   - =qwen.rs=: =qwen_refuses_a_link_planted_at_the_qwen_dir_of_a_managed_home=,
     =qwen_refuses_a_link_planted_at_the_settings_file_of_a_managed_home=,
@@ -213,7 +230,7 @@
   - =notification_capability/tui.rs=:
     =hooks_are_never_written_through_a_link_planted_in_the_managed_home=;
   - =credentials.rs=: =a_destination_planted_as_a_link_elsewhere_is_refused=;
-  - =managed_home_files.rs=: seven unit tests of the helper;
+  - =managed_home_files.rs=: eight unit tests of the helper;
   - the =<agent>_refuses_...= and =<agent>_host_home_launch_...= tests in
     =claude.rs=, =gemini.rs=, =goose/mod.rs=, =acp.rs=, =opencode.rs=,
     =grok.rs=, =muse.rs=, =copilot.rs=, =amp.rs= and =codex.rs=, with
@@ -223,7 +240,9 @@
     =claude_never_writes_mcp_config_through_a_link_planted_in_a_managed_home=,
     =copilot_never_writes_mcp_config_through_a_link_planted_in_a_managed_home=
     and the three =<agent>_never_writes_a_prompt_file_through_a_link_planted_in_a_managed_home=
-    tests (=claude.rs=, =gemini.rs=, =codex.rs=).
+    tests (=claude.rs=, =gemini.rs=, =codex.rs=);
+  - =antigravity.rs=:
+    =antigravity_keyring_markers_never_follow_a_link_planted_in_a_managed_home=.
 
 * Sweep: every launcher in =crates/ah-agents=
 
@@ -244,7 +263,7 @@
   | Copilot CLI       | link, host       | fixed: =config.json= (Copilot's own migration link is left alone and the rewrite skipped), skills, =mcp-config.json= in a managed home; open: =mcp-config.json= on a host-home launch                                               |
   | Amp               | link, host       | fixed: the data and config directories, skills                                                                                                                                                                                      |
   | Codex CLI         | link, host       | fixed: login and config copy, MCP =config.toml= (host home: =-c=), skills, the =auth.json= removal, the prompt file in a managed home; open: the resumed rollout, the host-home prompt file                                         |
-  | Antigravity CLI   | link (partly)    | the credential copy and turn hooks go through the fixed shared writers; open: the home directory, the settings seed (it checks the directories before writing, not the files), the keyring markers                                  |
+  | Antigravity CLI   | link (partly)    | the credential copy and turn hooks go through the fixed shared writers, the keyring markers through =touch=; open: the home directory and the settings seed (see "Open")                                                            |
   | Antigravity GUI   | host             | open: =resolve_project= writes =~/.gemini/config/projects/<uuid>.json= (all policies =ALLOW=) and =projects.json= into the home of the running desktop app, which is the operator's own by construction; needs a design decision |
   | Cursor, Cursor GUI | --              | excluded (covered by =ahsec-agent-sandbox-cursor-minimax-delivery=); their turn hooks and credential copy go through the fixed shared writers                                                                                       |
   | MiniMax Code      | --               | excluded (=ahsec-agent-sandbox-cursor-minimax-delivery=)                                                                                                                                                                            |
@@ -277,7 +296,15 @@
   - *Grok's launch =GROK_HOME=*: a link at the root itself is followed (it
     is the operator's choice); a host-home launch that names the real
     =~/.grok= still gets the minimal config written into it.
-  - *Antigravity* (see "Sweep").
+  - *Antigravity CLI.* =prepare_session_home= creates
+    =.gemini/antigravity-cli= with =create_dir_all=: through a link at
+    =.gemini= (an empty directory wherever it points), and on a host-home
+    launch in the operator's home, where =--log-file= then puts agy's log.
+    The settings seed checks its directories for links before it writes
+    (a link swapped in meanwhile is followed) and reads the model through a
+    link at =settings.json=. The existing seed test expects a launch with a
+    link at =.gemini= to go on, so refusing it is the owner's call.
+    Antigravity GUI: see "Sweep".
   - *Codex host-home MCP overrides* put a server's command, arguments and
     URL on Codex's command line, where every local user can read them while
     it runs (header values travel as variables). The overrides were checked
