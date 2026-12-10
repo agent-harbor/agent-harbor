@@ -27,7 +27,7 @@ export const capabilities: Capability[] = [
     ],
     image: '/showcase/webui-branch-here.png',
     imageAlt: 'Copy-on-write filesystem branching and in-timeline fork point in Agent Harbor WebUI',
-    badge: 'Copy-on-Write Branches · Kernel Sandboxed',
+    badge: 'Copy-on-Write Branches · Sandboxed Sessions',
   },
   {
     label: 'Anti-halting harness',

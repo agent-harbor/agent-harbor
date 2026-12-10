@@ -72,11 +72,19 @@ export const pillars: Pillar[] = [
     eyebrow: 'Permission gating',
     title: 'Access you grant, not access it assumes',
     summary:
-      'An agent starts with your tools and its workspace, not your keys or the network. What it needs beyond that, you decide.',
+      'An agent starts with your tools and its workspace, not the open network, and on Linux not your keys. What it needs beyond that, you decide.',
     points: [
       {
         availability: 'shipped',
-        text: 'SSH, GPG, cloud and Kubernetes credentials are hidden from every sandbox. On Linux, so are browser profiles and Agent Harbor’s own credential stores.',
+        text: (
+          <>
+            On Linux, {code('~/.ssh')}, {code('~/.gnupg')}, {code('~/.aws')},{' '}
+            {code('~/.config/gcloud')}, {code('~/.kube')} and {code('~/.docker')} are hidden, and so
+            are browser profiles and Agent Harbor’s own credential stores. Other tokens in your home
+            directory stay readable. On macOS, {code('ah sandbox')} hides credential directories as
+            well, while agent launches hide only the Keychains and Agent Harbor’s own state.
+          </>
+        ),
       },
       {
         availability: 'shipped',
@@ -91,8 +99,8 @@ export const pillars: Pillar[] = [
         availability: 'shipped',
         text: (
           <>
-            With {code('--mode static')}, the host is read-only: writes outside the workspace and
-            the directories you name are refused.
+            On Linux, with {code('--mode static')}, the host is read-only: writes outside the
+            workspace and the directories you name are refused.
           </>
         ),
       },
@@ -120,7 +128,7 @@ export const pillars: Pillar[] = [
       },
       {
         availability: 'shipped',
-        text: 'Defaults scale with the machine: 80% of its memory and 256 processes per CPU (at least 1024), with a fair share of CPU between sessions.',
+        text: 'Defaults scale with the machine: 80% of its memory and 256 processes per CPU (at least 1024), for each sandbox. Several sessions together can still use more memory than the machine has, so set a lower ceiling when you run many.',
       },
       {
         availability: 'shipped',
@@ -131,8 +139,8 @@ export const pillars: Pillar[] = [
         text: (
           <>
             Override any of them per launch: {code('--pids-max')}, {code('--memory-max')},{' '}
-            {code('--memory-high')}, {code('--cpu-max')}. Windows applies the same limits through
-            Job Objects.
+            {code('--memory-high')}, {code('--cpu-max')}. macOS and Windows sandboxes run without
+            resource limits.
           </>
         ),
       },

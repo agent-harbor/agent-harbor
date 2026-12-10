@@ -31,13 +31,13 @@ export const linuxLayers: Layer[] = [
     id: 'filesystem',
     name: 'Filesystem view',
     what: 'Your tools where you expect them, your secrets nowhere.',
-    how: 'The host appears at its usual paths. Credential directories are covered, /tmp is private, and the workspace can be a copy-on-write branch. Static mode seals everything else read-only.',
+    how: 'The host appears at its usual paths. Six credential directories (~/.ssh, ~/.gnupg, ~/.aws, ~/.config/gcloud, ~/.kube, ~/.docker) are covered, an agent launch gets a private 256 MiB /tmp, and the workspace can be a copy-on-write branch. In the default dynamic mode the rest of the host stays writable and /dev/shm is the host’s; static mode seals everything else read-only.',
   },
   {
-    id: 'syscalls',
-    name: 'System calls',
-    what: 'Close the doors a build never needs.',
-    how: 'Delegated agent sessions run under a seccomp filter that refuses kernel keyrings, bpf, io_uring, module loading, new namespaces and terminal input injection. Workloads run with no capabilities and no_new_privs.',
+    id: 'privileges',
+    name: 'Privileges',
+    what: 'Nothing to escalate with.',
+    how: 'Workloads run with no capabilities and with no_new_privs set, so a setuid program inside the sandbox cannot raise them.',
   },
   {
     id: 'resources',
@@ -64,17 +64,17 @@ export const platforms: Platform[] = [
   {
     id: 'linux',
     name: 'Linux',
-    how: 'The native engine above: namespaces, mount sealing and cgroups v2, with a seccomp filter on delegated sessions, and no external sandbox binary.',
+    how: 'The native engine above: namespaces, mount sealing and cgroups v2, with no external sandbox binary.',
   },
   {
     id: 'macos',
     name: 'macOS',
-    how: 'Generated Seatbelt profiles with credential paths denied, a private temporary directory per launch and AgentHarborFS branches through FSKit.',
+    how: 'Generated Seatbelt profiles and a private temporary directory per launch. ah sandbox denies the credential paths; agent launches read the whole disk and deny only the Keychains and Agent Harbor’s own state. No resource limits. AgentHarborFS branches through FSKit.',
   },
   {
     id: 'windows',
     name: 'Windows',
-    how: 'Detours hooks that confine the session’s file access by default, AppContainer isolation as an opt-in hardened mode, Job Objects for process, memory and CPU limits, and AgentHarborFS branches through WinFsp.',
+    how: 'Detours hooks inside the session’s processes, and a session Job Object. Agent launches turn the file hooks off and leave the host’s loopback reachable; no resource limits are set. Code that makes system calls directly can bypass the hooks, so treat the Windows sandbox as a guard against mistakes, not a boundary against hostile code. AgentHarborFS branches through WinFsp.',
   },
 ];
 

@@ -10,14 +10,14 @@ import Navbar from '../../components/layout/Navbar';
 import Footer from '../../components/layout/Footer';
 import ArchitectureLayers from '../../components/security/ArchitectureLayers';
 import AvailabilityBadge from '../../components/security/AvailabilityBadge';
-import { Code } from '../../components/security/InlineCode';
+import { Code, withCode } from '../../components/security/InlineCode';
 import type { Availability } from '../../components/security/comparison-data';
 import { installDocsUrl, sandboxingDocsUrl } from '../../lib/constants';
 
 export const metadata: Metadata = {
   title: 'Secure Autonomy for AI Agents — Agent Harbor',
   description:
-    'A solution brief: how Agent Harbor lets coding agents work unattended inside a sandbox, with copy-on-write workspaces, resource limits, hidden credentials and network access you approve.',
+    'A solution brief: how Agent Harbor lets coding agents work unattended inside a sandbox, with copy-on-write workspaces and network access you approve, and on Linux resource limits and hidden credential directories.',
 };
 
 function Section({ id, title, children }: { id: string; title: string; children: ReactNode }) {
@@ -31,20 +31,22 @@ function Section({ id, title, children }: { id: string; title: string; children:
 
 const code = (text: string) => <Code>{text}</Code>;
 
-/** The threats the sandbox is built against, and what answers each. */
+/** The threats the sandbox is built against, and what answers each. Spans in backticks are set in monospace. */
 const threats: { threat: string; answer: string }[] = [
   {
     threat: 'A prompt injection or a malicious dependency reads your keys',
-    answer: 'Credential directories are covered inside the sandbox; the files never appear.',
+    answer:
+      'On Linux, `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config/gcloud`, `~/.kube` and `~/.docker` are covered inside the sandbox. Other tokens in your home directory, and environment variables, stay readable.',
   },
   {
     threat: 'It sends your code or secrets somewhere',
     answer:
-      'No general egress by default, only the model endpoint; on Linux, an allowlist lets only the hosts you named resolve and route.',
+      'No general egress by default: on Linux and macOS only the model endpoint, on Windows, only the host’s loopback. On Linux, an allowlist lets only the hosts you named resolve and route.',
   },
   {
     threat: 'A hallucinated command deletes or rewrites files',
-    answer: 'Work on a copy-on-write branch, and in static mode the rest of the host is read-only.',
+    answer:
+      'Work on a copy-on-write branch, and on Linux, in static mode, the rest of the host is read-only.',
   },
   {
     threat: 'A fork bomb or a leaking build takes the machine down',
@@ -56,7 +58,8 @@ const threats: { threat: string; answer: string }[] = [
   },
   {
     threat: 'A container inside reaches the host’s Docker daemon',
-    answer: 'Root-run daemon sockets are never carried into the sandbox; rootless Podman is.',
+    answer:
+      'On Linux, root-run daemon sockets are never carried into the sandbox; rootless Podman runs under `ah sandbox --allow-containers`.',
   },
 ];
 
@@ -68,16 +71,16 @@ const availability: { item: string; availability: Availability }[] = [
     availability: 'shipped',
   },
   {
-    item: 'cgroups v2 process, memory and CPU limits with machine-scaled defaults',
+    item: 'cgroups v2 process, memory and CPU limits with machine-scaled defaults, on Linux',
     availability: 'shipped',
   },
-  { item: 'Hidden credential directories', availability: 'shipped' },
+  { item: 'Hidden credential directories, on Linux', availability: 'shipped' },
   { item: 'No general egress by default; host-name allowlist, on Linux', availability: 'shipped' },
   {
     item: 'Runtime approval of network domains (egress broker), on Linux',
     availability: 'shipped',
   },
-  { item: 'Rootless containers inside the sandbox, on Linux', availability: 'shipped' },
+  { item: 'Rootless containers under ah sandbox, on Linux', availability: 'shipped' },
   { item: 'Approval of individual file accesses while the agent waits', availability: 'planned' },
 ];
 
@@ -130,15 +133,16 @@ export default function SecureAutonomyPage() {
                 repository’s own path. Discard the branch and nothing on the host changed.
               </li>
               <li>
-                <strong className="text-on-surface">Limits it cannot exceed.</strong> On Linux each
-                sandbox gets a cgroup v2 subtree with a process ceiling and a memory ceiling sized
-                to the machine, and a CPU quota when you set one. If they cannot be applied, the
-                sandbox does not start.
+                <strong className="text-on-surface">Limits on every launch, on Linux.</strong> Each
+                Linux sandbox gets a cgroup v2 subtree with a process ceiling and a memory ceiling
+                sized to the machine, and a CPU quota when you set one. If they cannot be applied,
+                the sandbox does not start. macOS and Windows sandboxes have no resource limits.
               </li>
               <li>
-                <strong className="text-on-surface">Access you grant.</strong> Credentials are
-                hidden, and the agent reaches its own model endpoint and nothing else. Allow egress,
-                or, on Linux, list the hosts an agent may reach or let it request a domain with{' '}
+                <strong className="text-on-surface">Access you grant.</strong> On Linux, credential
+                directories are hidden. On Linux and macOS the agent reaches its own model endpoint
+                and nothing else; on Windows, only the host’s loopback. Allow egress, or, on Linux,
+                list the hosts an agent may reach or let it request a domain with{' '}
                 {code('--allow-dynamic-domains')} and approve each request as it comes.
               </li>
             </ul>
@@ -152,8 +156,8 @@ export default function SecureAutonomyPage() {
           <Section id="architecture" title="Security architecture">
             <p>
               On Linux the sandbox is Agent Harbor’s own engine, built directly on kernel
-              interfaces. Each layer below does one job, and a launch that cannot set up its limits,
-              its hidden paths or its network rules fails instead of running without them.
+              interfaces. Each layer below does one job, and a launch that cannot set up its limits
+              or its network rules fails instead of running without them.
             </p>
             <div className="pt-4">
               <ArchitectureLayers />
@@ -190,7 +194,7 @@ export default function SecureAutonomyPage() {
                       <th scope="row" className="px-4 py-3 align-top font-bold text-on-surface">
                         {row.threat}
                       </th>
-                      <td className="px-4 py-3 align-top">{row.answer}</td>
+                      <td className="px-4 py-3 align-top">{withCode(row.answer)}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -200,6 +204,11 @@ export default function SecureAutonomyPage() {
               Out of scope: paths you mount writable and hosts you allow are reachable by design,
               and a flaw in the kernel itself is beyond any namespace sandbox. Run a supported
               kernel with current security fixes.
+            </p>
+            <p>
+              On Windows the hooks run inside the sandboxed processes; code that makes system calls
+              directly can bypass them, so treat the Windows sandbox as a guard against mistakes,
+              not a boundary against hostile code.
             </p>
           </Section>
 
@@ -221,13 +230,13 @@ export default function SecureAutonomyPage() {
             </p>
             <p>
               <strong className="text-on-surface">Platform teams</strong> get one set of sandbox
-              flags and profiles across Linux, macOS and Windows, with limits set once in a profile,
-              and on Linux network allowlists too.
+              flags and profiles across Linux, macOS and Windows, and on Linux, resource limits and
+              network allowlists set once in a profile.
             </p>
             <p>
-              <strong className="text-on-surface">Security teams</strong> get a boundary that does
-              not depend on the agent’s cooperation (on Linux, the kernel enforces it), credentials
-              that never enter it, and a written statement of what it does not stop.
+              <strong className="text-on-surface">Security teams</strong> get, on Linux and macOS, a
+              boundary that does not depend on the agent’s cooperation, and on every platform a
+              written statement of what it does not stop.
             </p>
           </Section>
 

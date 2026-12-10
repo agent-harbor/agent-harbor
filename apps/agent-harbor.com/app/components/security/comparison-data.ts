@@ -191,9 +191,10 @@ export const comparisonRows: ComparisonRow[] = [
         text: 'Host files stay out, so the toolchain must be rebuilt in the image.',
       },
       'agent-harbor': {
-        support: 'yes',
+        support: 'partial',
         availability: 'shipped',
-        text: 'The host stays readable in place; SSH, GPG and cloud keys are hidden, and on Linux browser profiles too.',
+        platforms: 'linux',
+        text: 'The host stays readable in place; `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config/gcloud`, `~/.kube`, `~/.docker` and browser profiles are hidden. Other tokens and environment variables stay readable.',
       },
     },
   },
@@ -210,6 +211,7 @@ export const comparisonRows: ComparisonRow[] = [
       'agent-harbor': {
         support: 'yes',
         availability: 'shipped',
+        platforms: 'linux',
         text: '`pids.max` on every sandbox: 256 per CPU, at least 1024, unless you set `--pids-max`.',
       },
     },
@@ -225,7 +227,8 @@ export const comparisonRows: ComparisonRow[] = [
       'agent-harbor': {
         support: 'yes',
         availability: 'shipped',
-        text: '`memory.max` on every sandbox (80% of host memory by default) with swap off; `memory.high` when you set it.',
+        platforms: 'linux',
+        text: '`memory.max` on every sandbox (80% of host memory each, by default) with swap off; `memory.high` when you set it.',
       },
     },
   },
@@ -240,7 +243,8 @@ export const comparisonRows: ComparisonRow[] = [
       'agent-harbor': {
         support: 'yes',
         availability: 'shipped',
-        text: '`cpu.max` with `--cpu-max`; a fair share between sessions otherwise.',
+        platforms: 'linux',
+        text: '`cpu.max`, when you set `--cpu-max`.',
       },
     },
   },
@@ -260,7 +264,7 @@ export const comparisonRows: ComparisonRow[] = [
       'agent-harbor': {
         support: 'yes',
         availability: 'shipped',
-        text: 'Only the agent’s own model endpoint by default; other egress is an explicit opt-in.',
+        text: 'On Linux and macOS, only the agent’s own model endpoint by default; on Windows, only the host’s loopback. Other egress is an explicit opt-in.',
       },
     },
   },
@@ -308,10 +312,10 @@ export const comparisonRows: ComparisonRow[] = [
         text: 'Needs a privileged container or the host’s Docker socket.',
       },
       'agent-harbor': {
-        support: 'yes',
+        support: 'partial',
         availability: 'shipped',
         platforms: 'linux',
-        text: 'Rootless Podman through `/dev/fuse`; the host’s Docker socket is never exposed.',
+        text: 'Rootless Podman under `ah sandbox --allow-containers`; agent launches hide `/dev/fuse`. The host’s Docker socket is never exposed.',
       },
     },
   },
@@ -329,7 +333,7 @@ export const comparisonRows: ComparisonRow[] = [
       'agent-harbor': {
         support: 'yes',
         availability: 'shipped',
-        text: 'Namespaces on Linux, Seatbelt on macOS, Detours hooks and Job Objects on Windows. Network allowlists are Linux only.',
+        text: 'Namespaces on Linux, Seatbelt on macOS, Detours hooks on Windows. Resource limits and network allowlists are Linux only.',
       },
     },
   },

@@ -210,7 +210,7 @@ test('the architecture overview names each layer and each platform', () => {
     'launcher',
     'namespaces',
     'filesystem',
-    'syscalls',
+    'privileges',
     'resources',
     'network',
   ]) {
@@ -271,6 +271,19 @@ test('the forbidden-phrase lists catch what they are meant to catch', () => {
     'no publicly known escapes',
     'boot-up 10x faster',
     '>100x less disk usage',
+    // Windows sets no resource limit: the session Job Object is created with
+    // JobObjectConfig::default(). The three phrasings the pages once used:
+    'Windows applies the same limits through Job Objects',
+    'and Windows applies limits through Job Objects;',
+    'Job Objects for process, memory and CPU limits',
+    // AppContainer mode cannot be selected (`--sandbox-mode` is `--mode`).
+    'AppContainer isolation as an opt-in hardened mode',
+    // Windows isolates with user-mode hooks, so not every sandbox is
+    // kernel-enforced; nor is "kernel/VM sandboxing" what a local launch does.
+    'kernel-enforced local OS sandbox',
+    'Copy-on-Write Branches · Kernel Sandboxed',
+    'Kernel sandboxes (`local`, `devcontainer`, `vm`)',
+    'enforces kernel/VM sandboxing and Outbound Secret Shielding',
   ]) {
     assert.ok(findForbiddenPhrases(sample).length > 0, sample);
   }
@@ -427,6 +440,10 @@ test('Linux-only capabilities are labelled Linux only', () => {
     'egress-allowlist',
     'nested-containers',
     'process-isolation',
+    'credentials-hidden',
+    'process-limit',
+    'memory-limit',
+    'cpu-limit',
   ];
   for (const id of linuxOnly) {
     const row = comparisonRows.find(r => r.id === id);
@@ -450,8 +467,8 @@ test('Linux-only capabilities are labelled Linux only', () => {
  * do not come back: copy-on-write branches need the privileged snapshots
  * daemon on Linux and macOS, so the page cannot promise "no root daemon"; the
  * Git fallback is a worktree, not a copy-on-write branch; Windows isolates
- * with user-mode hooks by default (AppContainer is opt-in), so not every
- * sandbox is kernel-enforced; and an agent always reaches its own model
+ * with user-mode Detours hooks (AppContainer mode cannot be selected), so
+ * not every sandbox is kernel-enforced; and an agent always reaches its own model
  * endpoint, so the network is never simply "off".
  */
 test('the pages make none of the claims found unbacked in review', () => {
@@ -482,8 +499,75 @@ test('the pages make none of the claims found unbacked in review', () => {
   // The model endpoint is named wherever the default network is described.
   assert.match(landing(), /model endpoint/);
   assert.match(brief(), /model endpoint/);
-  // Windows: the default mode, and AppContainer as the opt-in.
+  // Windows: Detours hooks, and no AppContainer mode to choose.
   const arch = renderToStaticMarkup(<ArchitectureLayers />);
   assert.match(arch, /Detours/);
-  assert.match(arch, /AppContainer[^<]*opt-in|opt-in[^<]*AppContainer/);
+  assert.doesNotMatch(arch, /AppContainer/);
+});
+
+/**
+ * Claims the landing review of this page found unbacked on the agents tip it
+ * reviewed (2026-12-10), pinned so they do not come back:
+ * - No seccomp filter runs on any normal launch path: ah-cli's filter block
+ *   sits behind a `seccomp` feature the crate does not define, and delegated
+ *   sessions have no runtime wired (ah-rest-server dependencies.rs).
+ * - Credential hiding is Linux's six directories (sandbox-core
+ *   `hide_sensitive_paths`); macOS agent launches deny only the Keychains and
+ *   Agent Harbor's state, and Windows agent launches turn the file hooks off.
+ * - Windows isolates with Detours hooks inside the sandboxed processes, which
+ *   code making system calls directly can bypass; its network default is the
+ *   host's loopback, not the model endpoint; its Job Object sets no limit.
+ * - Agent launches hide /dev/fuse, so rootless Podman runs under
+ *   `ah sandbox --allow-containers` only.
+ * - cpu.weight is never written, so there is no CPU fair share to claim.
+ */
+test('the pages make none of the claims found unbacked in the landing review', () => {
+  const matrix = renderToStaticMarkup(<ComparisonMatrix />);
+  const pillars = renderToStaticMarkup(<SecurityPillars />);
+  const arch = renderToStaticMarkup(<ArchitectureLayers />);
+  const pages = [landing(), brief(), renderToStaticMarkup(<HomePage />)].join('\n');
+  const log = logged('landing-review-claims', pages);
+  for (const pattern of [
+    /seccomp/i,
+    /hidden from every sandbox/i,
+    /the files never appear/i,
+    /credentials that never enter/i,
+    /fair share/i,
+    /Rootless Podman works inside the sandbox\./i,
+    /Limits it cannot exceed/i,
+    /its hidden paths or its network rules/i,
+    /AppContainer/,
+  ]) {
+    assert.doesNotMatch(pages, pattern, `${pattern}; see ${log}`);
+  }
+  assert.doesNotMatch(arch, /seccomp/i);
+
+  // Windows is described as a guard against mistakes, on both pages.
+  for (const markup of [landing(), brief()]) {
+    assert.match(markup, /guard against mistakes, not a boundary against hostile code/, log);
+  }
+  // The brief scopes its boundary claim and its profile claim.
+  assert.match(
+    brief(),
+    /[Oo]n Linux and macOS, a\s+boundary that does not depend on the agent’s cooperation/,
+  );
+  assert.match(
+    brief(),
+    /across Linux, macOS and Windows, and on Linux, resource limits and network allowlists set\s+once in a profile/,
+  );
+  // The default network is qualified for Windows wherever it is described.
+  const network = comparisonRows.find(r => r.id === 'network-default');
+  assert.ok(network);
+  assert.match(network.cells['agent-harbor'].text, /Windows/);
+  assert.match(brief(), /on Windows, only the host’s loopback/);
+  assert.match(landing(), /On Windows[^<]*loopback/);
+  // The six covered directories are named, not "credentials" in general.
+  for (const dir of ['ssh', 'gnupg', 'aws', 'config/gcloud', 'kube', 'docker']) {
+    assert.ok(landing().includes(`~/.${dir}`), dir);
+  }
+  assert.match(pillars, /On Linux, /);
+  // Rootless Podman is placed under `ah sandbox`; agent launches hide /dev/fuse.
+  for (const markup of [landing(), matrix]) {
+    assert.match(markup, /agent launches hide <code[^>]*>\/dev\/fuse<\/code>/);
+  }
 });

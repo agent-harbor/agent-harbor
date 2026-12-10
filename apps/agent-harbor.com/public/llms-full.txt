@@ -1,6 +1,6 @@
 # Agent Harbor (`ah`) — Complete LLM & Agent Reference (`llms-full.txt`)
 
-> Agent Harbor (`ah`) is the operating system and control plane for managing hundreds of concurrent AI agents on tasks across development, marketing, finance, and legal—a one-stop solution for building fully agentic companies. Talking to Agent Harbor is like talking to a C-suite of executives: you brief the Manager Agent (or department executive roles), which decomposes objectives, dispatches specialist agents (`claude`, `codex`, `gemini`, `grok`, `copilot`, `amp`, `cursor`, `opencode`, `qwen`, `goose`, `agy`) across a multi-host fleet of local workstations and cloud VMs, enforces kernel/VM sandboxing and Outbound Secret Shielding, records every terminal byte and tool call into `.ahr` archives paired with Copy-on-Write filesystem branches (`ah branch`), and runs adversarial multi-agent reviews (`ah review`).
+> Agent Harbor (`ah`) is the operating system and control plane for managing hundreds of concurrent AI agents on tasks across development, marketing, finance, and legal—a one-stop solution for building fully agentic companies. Talking to Agent Harbor is like talking to a C-suite of executives: you brief the Manager Agent (or department executive roles), which decomposes objectives, dispatches specialist agents (`claude`, `codex`, `gemini`, `grok`, `copilot`, `amp`, `cursor`, `opencode`, `qwen`, `goose`, `agy`) across a multi-host fleet of local workstations and cloud VMs, runs agents in OS or VM sandboxes with Outbound Secret Shielding, records every terminal byte and tool call into `.ahr` archives paired with Copy-on-Write filesystem branches (`ah branch`), and runs adversarial multi-agent reviews (`ah review`).
 
 ---
 
@@ -32,9 +32,9 @@ Agent Harbor separates **where you issue intent**, **where coordination state li
 │    • Enrolled via `ah login` (automatic per-user fleet) or unattended form  │
 │    • Auto-scaled Cloud VMs: AWS EC2, GCP, Azure, Hetzner, DigitalOcean,     │
 │      OCI, OpenStack, Kubernetes Pods, KubeVirt, Nomad                       │
-│    • Execution Security: Custom Cross-Platform Sandbox (Linux namespaces &   │
-│      Linux, Seatbelt on macOS, Job Objects on Windows), Devcontainers,      │
-│      or microVMs (QEMU/KVM, Tart, Gosti)                                    │
+│    • Execution Security: Custom Cross-Platform Sandbox (namespaces and      │
+│      cgroups v2 on Linux, Seatbelt on macOS, Detours hooks on Windows),     │
+│      Devcontainers, or microVMs (QEMU/KVM, Tart, Gosti)                     │
 │    • Outbound Secret Shielding MITM Proxy & Dynamic Egress Broker           │
 │    • Copy-on-Write Filesystem Branches (`ah branch`: APFS, Btrfs, ZFS,      │
 │      ReFS, AgentHarborFS) + Anti-Halting Supervisor                         │

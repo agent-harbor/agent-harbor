@@ -13,7 +13,7 @@ Agent Harbor supports **three ways to get started**:
    - Launch and supervise tasks across all enlisted machines via `https://agent-harbor.com`, the native Agent Harbor Desktop App, or `ah tui`.
 2. **Change Nothing About Your Workflow — Prepend `ah` (`ah <agent>` Minimal-Impact Mode)**:
    - Prefix any existing agent command with `ah`, e.g. `ah claude "Fix the auth race condition"` or `ah codex "Add parser unit tests"`.
-   - **Minimal-Impact Mode defaults**: native agent TUI (`--agent-ui-style native`), kernel-enforced local OS sandbox (the built-in `local` profile, `--sandbox-profile local`), in-place working copy (`--working-copy in-place`), live anti-halting supervision, and automatic remote control + `.ahr` session persistence when a remote server is configured and you are logged in (`ah login`).
+   - **Minimal-Impact Mode defaults**: native agent TUI (`--agent-ui-style native`), local OS sandbox (the built-in `local` profile, `--sandbox-profile local`), in-place working copy (`--working-copy in-place`), live anti-halting supervision, and automatic remote control + `.ahr` session persistence when a remote server is configured and you are logged in (`ah login`).
    - **Native Sandbox Bypass Mirroring**: If you pass a native sandbox/permission-bypass flag on the `ah <agent>` command line (e.g. `ah claude --dangerously-skip-permissions ...` or `ah codex -- --yolo` / `--dangerously-bypass-approvals-and-sandbox` / `--allow-all`), Agent Harbor automatically disables its own sandbox (`--no-sandbox`) for that invocation while still forwarding the flag to the third-party agent.
 3. **Self-Host the Agent Harbor Hub via Prepared Cloud Images**:
    - Deploy a private hub using pre-baked cloud images (AWS AMI, GCP, Azure, Hetzner Cloud, DigitalOcean, OCI, Docker, or NixOS) or run `ah server start`, then connect executors with `ah login --server https://harbor.example.com`.
@@ -37,7 +37,7 @@ Agent Harbor supports **three ways to get started**:
 
 - [Direct Agent Launchers (`ah <agent>`)](https://docs.agent-harbor.com/docs/guides/direct-launchers): Minimal-impact mode, supported agents (`claude`, `codex`, `gemini`, `grok`, `copilot`, `amp`, `cursor`, `opencode`, `qwen`, `goose`, `agy`), `--detach`, empty starts, and native sandbox bypass mirroring.
 - [Copy-on-Write Branches & Time-Travel (`ah branch`)](https://docs.agent-harbor.com/docs/guides/branches-and-snapshots): Sub-second APFS, Btrfs, ZFS, ReFS, and AgentHarborFS snapshots, parallel branch isolation, diffing, and per-tool-call rollback.
-- [Sandboxing, Outbound Secret Shielding & Egress Broker](https://docs.agent-harbor.com/docs/guides/sandboxing-and-security): Kernel sandboxes (`local`, `devcontainer`, `vm`), wire-level MITM secret substitution (`--secret-shield`, `--shield-from`), and dynamic domain approval.
+- [Sandboxing, Outbound Secret Shielding & Egress Broker](https://docs.agent-harbor.com/docs/guides/sandboxing-and-security): Sandbox profiles (`local`, `devcontainer`, `vm`), wire-level MITM secret substitution (`--secret-shield`, `--shield-from`), and dynamic domain approval.
 - [Anti-Halting & Session Supervision](https://docs.agent-harbor.com/docs/guides/anti-halting-and-supervision): Live stall recovery, question routing (`--auto-answer`), and `.ahr` session recording and replay.
 
 ## Multi-Agent Workflows, Fleet & Self-Hosting

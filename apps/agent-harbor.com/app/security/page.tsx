@@ -15,18 +15,18 @@ import { sandboxingDocsUrl } from '../lib/constants';
 export const metadata: Metadata = {
   title: 'Sandboxing & Security — Agent Harbor',
   description:
-    'Agent Harbor runs every coding agent in a sandbox, on a copy-on-write workspace, under resource limits, with your credentials hidden and no network access beyond its model endpoint until you allow it.',
+    'Agent Harbor runs every coding agent in a sandbox, on a copy-on-write workspace, with no general network access until you allow it; on Linux, under resource limits and with your credential directories hidden.',
 };
 
-/** What a sandbox does before you configure anything. */
+/** What a Linux sandbox does before you configure anything. Spans in backticks are set in monospace. */
 const defaults: { title: string; text: string }[] = [
   {
     title: 'Network closed',
-    text: 'The agent reaches its own model endpoint and nothing else. Egress, an allowlist of hosts or brokered requests are opt-ins you choose per launch or per profile.',
+    text: 'The agent reaches its own model endpoint and nothing else. Egress, an allowlist of hosts or brokered requests are opt-ins you choose per launch or per profile. (On Windows the default is the host’s loopback, with no model endpoint.)',
   },
   {
-    title: 'Credentials hidden',
-    text: 'SSH, GPG, cloud and Kubernetes credentials are covered before the agent starts, and so are Agent Harbor’s own keys and recordings.',
+    title: 'Credential directories hidden',
+    text: '`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config/gcloud`, `~/.kube` and `~/.docker` are covered before the agent starts, and so are Agent Harbor’s own keys and recordings.',
   },
   {
     title: 'Processes contained',
@@ -34,11 +34,11 @@ const defaults: { title: string; text: string }[] = [
   },
   {
     title: 'Limits applied',
-    text: 'A process ceiling and a memory ceiling scaled to your machine, on every launch, whether or not you set one.',
+    text: 'A process ceiling and a memory ceiling scaled to your machine, on every launch, whether or not you set one. Each sandbox may use 80% of memory, so set a lower ceiling when you run several.',
   },
   {
-    title: 'Containers without the host’s daemon',
-    text: 'Rootless Podman works inside the sandbox. The host’s Docker socket and other root-run daemons stay out of reach.',
+    title: 'The host’s container daemon out of reach',
+    text: 'The host’s Docker socket and other root-run daemons stay out of reach. Rootless Podman runs under `ah sandbox --allow-containers`; agent launches hide `/dev/fuse`.',
   },
   {
     title: 'No external sandbox runtime',
@@ -51,8 +51,10 @@ const boundary: string[] = [
   // A span in backticks is a flag, set in monospace.
   'Paths you mount writable, and the hosts you allow, are reachable: the sandbox enforces the access you grant, not the judgement behind it.',
   'The agent’s model provider receives whatever the agent sends it.',
+  'Only the six credential directories are hidden. Other tokens in your home directory, such as `~/.netrc` or the GitHub CLI’s, and the agent’s environment variables stay readable.',
   'A session you start with `--no-sandbox` runs directly on your machine.',
-  'In the default dynamic mode the host’s files stay writable outside the hidden paths; choose `--mode static` for a read-only host.',
+  'In the default dynamic mode the host’s files stay writable outside the hidden paths; on Linux, choose `--mode static` for a read-only host.',
+  'On Windows the hooks run inside the sandboxed processes, and code that makes system calls directly can bypass them: treat the Windows sandbox as a guard against mistakes, not a boundary against hostile code.',
   'A flaw in the kernel itself is outside what any namespace sandbox can contain. Run a supported kernel with current security fixes.',
 ];
 
@@ -72,8 +74,8 @@ export default function SecurityPage() {
           </h1>
           <p className="mt-6 text-lg sm:text-xl text-on-surface-variant leading-relaxed text-balance">
             Agent Harbor runs every coding agent in a sandbox, on a workspace it can throw away,
-            under limits that keep a runaway build to itself. Your keys stay hidden, and the network
-            stays closed, beyond the agent’s model endpoint, until you allow it.
+            with the network closed until you allow it. On Linux, limits keep a runaway build to
+            itself and your credential directories stay hidden.
           </p>
           <div className="mt-10 flex flex-col sm:flex-row items-center justify-center gap-4">
             <Link
@@ -111,16 +113,20 @@ export default function SecurityPage() {
             Safe before you configure anything
           </h2>
           <p className="mt-3 max-w-3xl text-on-surface-variant leading-relaxed">
-            What a Linux sandbox does with no options set. On macOS and Windows the filesystem and
-            credential boundaries are drawn with each system’s own mechanisms, and Windows applies
-            limits through Job Objects; network allowlists and containers inside the sandbox are
-            Linux only.
+            What a Linux sandbox does with no options set. macOS sandboxes use Seatbelt and Windows
+            sandboxes use Detours hooks; neither sets resource limits, and network allowlists and
+            containers inside the sandbox are Linux only. On macOS, agent launches hide only the
+            Keychains and Agent Harbor’s own state. On Windows, agent launches leave file access
+            open and the host’s loopback reachable; treat that sandbox as a guard against mistakes,
+            not a boundary against hostile code.
           </p>
           <div className="mt-8 grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
             {defaults.map(item => (
               <div key={item.title} className="border-l-2 border-primary/60 pl-4">
                 <h3 className="font-headline text-lg font-bold text-on-surface">{item.title}</h3>
-                <p className="mt-2 text-on-surface-variant leading-relaxed">{item.text}</p>
+                <p className="mt-2 text-on-surface-variant leading-relaxed">
+                  {withCode(item.text)}
+                </p>
               </div>
             ))}
           </div>

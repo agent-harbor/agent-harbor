@@ -58,6 +58,21 @@ export const unbackedClaims: ForbiddenPhrase[] = [
     pattern: /(?:&gt;|>)?\s*\b\d+\s*x\s+(?:faster|less|smaller|cheaper)\b/i,
     reason: 'no benchmark records this ratio',
   },
+  {
+    // The Windows session Job Object is created with its default
+    // configuration and sets no process, memory or CPU limit.
+    pattern: /Job Objects?\b[^<.]*\blimits|\blimits\b[^<.]*\bJob Objects?/i,
+    reason: 'Windows applies no resource limits',
+  },
+  {
+    pattern: /AppContainer[^<.]*\b(?:opt-in|hardened mode)\b/i,
+    reason: 'AppContainer mode cannot be selected',
+  },
+  {
+    // Windows isolates with user-mode hooks, and a local launch is no VM.
+    pattern: /\bkernel[- ]enforced\b|\bkernel(?:\/VM)? sandbox(?:ed|es|ing)?\b/i,
+    reason: 'not every sandbox is enforced by the kernel',
+  },
   { pattern: /\bno publicly known (?:sandbox )?escapes?\b/i, reason: 'a goal, not a result' },
 ];
 
