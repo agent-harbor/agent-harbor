@@ -583,7 +583,31 @@ pub fn source_capture_aad(session_id: &str, provider: &str) -> Vec<u8> {
     format!("AH/chat-history/source/v1|{session_id}|{provider}").into_bytes()
 }
 
+/// The AAD every summary and payload blob is sealed under (`v2`, spec
+/// `Encrypted-Chat-History-Database.md` § 3.1): binds the blob to its role
+/// (`summary` or `payload`) and to the row's plaintext `session_id`,
+/// `origin_kind`, `session_kind`, `provider` and `schema_version` columns.
+/// `session_kind` must be the value written to the row's column: a row
+/// whose column is changed without the key then fails authentication
+/// (§ 2.1), where `v1` let it move between the `kind` listings.
 pub fn build_session_aad(
+    blob_role: &str,
+    session_id: &str,
+    origin_kind: &str,
+    session_kind: &str,
+    provider: &str,
+    schema_version: u32,
+) -> Vec<u8> {
+    format!(
+        "AH/chat-history/{blob_role}/v2|{session_id}|{origin_kind}|{session_kind}|{provider}|{schema_version}"
+    )
+    .into_bytes()
+}
+
+/// The `v1` AAD, which leaves out `session_kind`. Only opens use it, for a
+/// row sealed before `v2` ([`open_session_blob`]); the row's next write
+/// re-seals it under [`build_session_aad`].
+pub fn build_session_aad_v1(
     blob_role: &str,
     session_id: &str,
     origin_kind: &str,
@@ -592,6 +616,51 @@ pub fn build_session_aad(
 ) -> Vec<u8> {
     format!("AH/chat-history/{blob_role}/v1|{session_id}|{origin_kind}|{provider}|{schema_version}")
         .into_bytes()
+}
+
+/// The plaintext row columns a session blob's AAD binds, as the row holds
+/// them.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SessionAadColumns<'a> {
+    pub(crate) session_id: &'a str,
+    pub(crate) origin_kind: &'a str,
+    pub(crate) session_kind: &'a str,
+    pub(crate) provider: &'a str,
+    pub(crate) schema_version: u32,
+}
+
+/// Open the `blob_role` blob of the row described by `columns`: under the
+/// `v2` AAD, then, when that fails authentication, under the `v1` AAD of a
+/// row sealed before `v2` (spec § 3.1). A `v2` blob never opens under `v1`
+/// (the version is part of the AAD), so the fallback cannot accept a
+/// flipped `session_kind` on a row sealed under `v2`.
+pub(crate) fn open_session_blob(
+    dek: &SymmetricKey,
+    blob: &[u8],
+    blob_role: &str,
+    columns: &SessionAadColumns<'_>,
+) -> ChatHistoryResult<Vec<u8>> {
+    let v2 = build_session_aad(
+        blob_role,
+        columns.session_id,
+        columns.origin_kind,
+        columns.session_kind,
+        columns.provider,
+        columns.schema_version,
+    );
+    match decrypt_and_decompress_bytes(dek, blob, &v2) {
+        Err(ChatHistoryError::Crypto(CryptoError::Decryption)) => {
+            let v1 = build_session_aad_v1(
+                blob_role,
+                columns.session_id,
+                columns.origin_kind,
+                columns.provider,
+                columns.schema_version,
+            );
+            decrypt_and_decompress_bytes(dek, blob, &v1)
+        }
+        other => other,
+    }
 }
 
 /// Seal an already Brotli-compressed `.ahr` archive (`AHRC` block stream) in a
@@ -1876,10 +1945,13 @@ impl EncryptedChatHistoryStore {
 
         let dek = self.keys.conversation_dek(&effective_session_id);
         let schema_version = 1u32;
+        // Sealed under the `session_kind` written to the row's column below.
+        let session_kind = prepared.session_kind.as_str();
         let summary_aad = build_session_aad(
             "summary",
             &effective_session_id,
             origin_kind,
+            session_kind,
             &req.provider,
             schema_version,
         );
@@ -1887,6 +1959,7 @@ impl EncryptedChatHistoryStore {
             "payload",
             &effective_session_id,
             origin_kind,
+            session_kind,
             &req.provider,
             schema_version,
         );
@@ -1960,7 +2033,7 @@ impl EncryptedChatHistoryStore {
             "#,
         )
         .bind(&effective_session_id)
-        .bind(prepared.session_kind.as_str())
+        .bind(session_kind)
         .bind(&req.provider)
         .bind(&req.profile_name)
         .bind(&account_email)
@@ -2247,25 +2320,11 @@ impl EncryptedChatHistoryStore {
         columns.cipher()?;
 
         let dek = self.keys.conversation_dek(&columns.session_id);
-        let summary_aad = build_session_aad(
-            "summary",
-            &columns.session_id,
-            &columns.origin_kind,
-            &columns.provider,
-            columns.schema_version as u32,
-        );
-        let payload_aad = build_session_aad(
-            "payload",
-            &columns.session_id,
-            &columns.origin_kind,
-            &columns.provider,
-            columns.schema_version as u32,
-        );
-
+        let aad_columns = columns.aad_columns()?;
         let summary_bytes =
-            decrypt_and_decompress_bytes(&dek, &encrypted_summary_blob, &summary_aad)?;
+            open_session_blob(&dek, &encrypted_summary_blob, "summary", &aad_columns)?;
         let payload_bytes =
-            decrypt_and_decompress_bytes(&dek, &encrypted_payload_blob, &payload_aad)?;
+            open_session_blob(&dek, &encrypted_payload_blob, "payload", &aad_columns)?;
 
         let summary: ChatSessionSummary = serde_json::from_slice(&summary_bytes)?;
         let payload: ChatConversationPayload = serde_json::from_slice(&payload_bytes)?;
@@ -3278,6 +3337,26 @@ impl SessionColumns {
         })
     }
 
+    /// The columns the AAD of the row's blobs binds. A row read without its
+    /// `session_kind` column (which [`Self::from_row`] reads as `None`) is
+    /// an error: the blobs cannot be authenticated against a kind the read
+    /// did not see.
+    pub(crate) fn aad_columns(&self) -> ChatHistoryResult<SessionAadColumns<'_>> {
+        let session_kind = self.session_kind.as_deref().ok_or_else(|| {
+            ChatHistoryError::InvalidArgument(format!(
+                "session {} was read without its session_kind column",
+                self.session_id
+            ))
+        })?;
+        Ok(SessionAadColumns {
+            session_id: &self.session_id,
+            origin_kind: &self.origin_kind,
+            session_kind,
+            provider: &self.provider,
+            schema_version: self.schema_version as u32,
+        })
+    }
+
     /// The cipher the row names; an unknown one is an error.
     pub(crate) fn cipher(&self) -> ChatHistoryResult<ChatAeadCipher> {
         ChatAeadCipher::parse(&self.aead_alg).ok_or_else(|| {
@@ -3950,7 +4029,7 @@ mod tests {
     #[test]
     fn test_zstd_compress_then_encrypt_roundtrip_and_tamper_rejection() {
         let dek = SymmetricKey::generate();
-        let aad = build_session_aad("payload", "sess-123", "human", "claude", 1);
+        let aad = build_session_aad("payload", "sess-123", "human", "chat", "claude", 1);
 
         // Construct a realistic multi-turn payload with repetitive text to verify zstd compression.
         let mut turns = Vec::new();
@@ -4008,7 +4087,8 @@ mod tests {
             assert!(decrypt_and_decompress_bytes(&wrong_dek, &sealed, &aad).is_err());
 
             // Tampered AAD (e.g. swapping origin from 'human' to 'agent_ask') must fail authentication.
-            let tampered_aad = build_session_aad("payload", "sess-123", "agent_ask", "claude", 1);
+            let tampered_aad =
+                build_session_aad("payload", "sess-123", "agent_ask", "chat", "claude", 1);
             assert!(decrypt_and_decompress_bytes(&dek, &sealed, &tampered_aad).is_err());
         }
     }
@@ -4948,5 +5028,235 @@ mod tests {
         )
         .unwrap();
         assert!(legacy.citations.is_empty());
+    }
+
+    /// A session of a provider without accounts (not a backfill provider),
+    /// so the same session id can be written as a chat and as a coding
+    /// session. `kind` goes into the payload's `session_kind`, which decides
+    /// the `session_kind` column.
+    fn session_kind_request(kind: Option<&str>) -> UpsertChatSessionRequest {
+        let mut extra_metadata = BTreeMap::new();
+        if let Some(kind) = kind {
+            extra_metadata.insert("session_kind".to_string(), kind.to_string());
+        }
+        UpsertChatSessionRequest {
+            session_id: "sess-kind-1".to_string(),
+            provider: "mistral".to_string(),
+            profile_name: "default".to_string(),
+            provider_conversation_id: Some("mistral-conv-1".to_string()),
+            origin: ChatOrigin::Human {
+                surface: ChatSurface::Cli,
+            },
+            cipher: ChatAeadCipher::Aes256Gcm,
+            account: None,
+            source: None,
+            created_at: "2026-12-01T10:00:00Z".to_string(),
+            updated_at: "2026-12-01T10:05:00Z".to_string(),
+            payload: ChatConversationPayload {
+                title: "Session kind binding".to_string(),
+                provider_url: None,
+                model: Some("mistral-large-kind-probe".to_string()),
+                turns: sample_turns(),
+                extra_metadata,
+            },
+        }
+    }
+
+    /// The row's `(encrypted_summary_blob, encrypted_payload_blob)`.
+    async fn session_blobs(db: &Database, session_id: &str) -> (Vec<u8>, Vec<u8>) {
+        let row = sqlx::query(
+            "SELECT encrypted_summary_blob, encrypted_payload_blob FROM chat_sessions \
+             WHERE session_id = ?",
+        )
+        .bind(session_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        (
+            row.try_get("encrypted_summary_blob").unwrap(),
+            row.try_get("encrypted_payload_blob").unwrap(),
+        )
+    }
+
+    /// Overwrite the row's blobs with plain SQL, as a writer to the
+    /// database file without the key can.
+    async fn set_session_blobs(db: &Database, session_id: &str, summary: &[u8], payload: &[u8]) {
+        sqlx::query(
+            "UPDATE chat_sessions SET encrypted_summary_blob = ?, encrypted_payload_blob = ? \
+             WHERE session_id = ?",
+        )
+        .bind(summary)
+        .bind(payload)
+        .bind(session_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    }
+
+    /// Whether `facets` counts the probe session's model, which it learns
+    /// only by opening that session's summary.
+    async fn facets_count_probe_model(
+        store: &EncryptedChatHistoryStore,
+        cache: &ChatModelFacetCache,
+    ) -> bool {
+        let facets = store.facets(cache).await.unwrap();
+        facets.models.iter().any(|m| m.value == "mistral-large-kind-probe")
+    }
+
+    fn is_authentication_failure(result: &ChatHistoryResult<Option<DecryptedChatSession>>) -> bool {
+        matches!(
+            result,
+            Err(ChatHistoryError::Crypto(CryptoError::Decryption))
+        )
+    }
+
+    /// Issue 2026-11-30 (the AAD does not bind `session_kind`), spec
+    /// `Encrypted-Chat-History-Database.md` § 2.1 and § 3.1: a writer to the
+    /// database file who flips a row's plaintext `session_kind` column moves
+    /// the session between the `kind` listings, so the AAD of both the
+    /// summary and the payload binds `session_kind`, and the flipped row
+    /// fails authentication.
+    #[tokio::test]
+    async fn flipped_session_kind_column_fails_authentication() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = EncryptedChatHistoryStore::open_with_master_key(
+            db.pool().clone(),
+            SymmetricKey::generate(),
+        )
+        .await
+        .unwrap();
+        let cache = ChatModelFacetCache::new();
+        let id = "sess-kind-1";
+
+        store.upsert_session(&session_kind_request(None)).await.unwrap();
+        let stored = store.get_session(id).await.unwrap().expect("chat session stored");
+        assert_eq!(stored.session_kind(), SessionKind::Chat);
+        assert!(facets_count_probe_model(&store, &cache).await);
+
+        // Control: the account label is a mutable routing column outside
+        // the AAD; changing it still reads.
+        sqlx::query("UPDATE chat_sessions SET account_email = 'relabelled@example.com'")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let relabelled = store.get_session(id).await.unwrap().expect("relabelled session reads");
+        assert_eq!(
+            relabelled.payload.extra_metadata.get("account_email").map(String::as_str),
+            Some("relabelled@example.com")
+        );
+
+        // The attack: flip the kind column with plain SQL.
+        let (chat_summary, chat_payload) = session_blobs(&db, id).await;
+        sqlx::query("UPDATE chat_sessions SET session_kind = 'coding'")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let flipped = store.get_session(id).await;
+        assert!(
+            is_authentication_failure(&flipped),
+            "a chat row whose session_kind column was flipped to coding must fail \
+             authentication, got {flipped:?}"
+        );
+        let coding = store
+            .list_sessions_filtered(
+                SessionKindFilter::Coding,
+                ChatOriginFilter::All,
+                None,
+                None,
+                10,
+            )
+            .await
+            .unwrap();
+        assert!(
+            coding.iter().all(|s| s.session_id != id),
+            "the flipped chat session must not appear among coding sessions"
+        );
+        // The summary-only open of the model facet (with the cache filled
+        // before the flip) no longer counts the session.
+        assert!(!facets_count_probe_model(&store, &cache).await);
+
+        // Each blob is bound on its own. Rewrite the row as a real coding
+        // session, then put back one chat-sealed blob at a time: the row
+        // fails authentication whichever blob is the chat one.
+        store.upsert_session(&session_kind_request(Some("coding"))).await.unwrap();
+        let (coding_summary, coding_payload) = session_blobs(&db, id).await;
+        let coding_row = store.get_session(id).await.unwrap().expect("coding session reads");
+        assert_eq!(coding_row.session_kind(), SessionKind::Coding);
+
+        set_session_blobs(&db, id, &chat_summary, &coding_payload).await;
+        let chat_summary_result = store.get_session(id).await;
+        assert!(
+            is_authentication_failure(&chat_summary_result),
+            "a chat-sealed summary under a coding column must fail authentication, \
+             got {chat_summary_result:?}"
+        );
+
+        set_session_blobs(&db, id, &coding_summary, &chat_payload).await;
+        let chat_payload_result = store.get_session(id).await;
+        assert!(
+            is_authentication_failure(&chat_payload_result),
+            "a chat-sealed payload under a coding column must fail authentication, \
+             got {chat_payload_result:?}"
+        );
+
+        // Control: the coding row's own blobs read again.
+        set_session_blobs(&db, id, &coding_summary, &coding_payload).await;
+        assert!(store.get_session(id).await.unwrap().is_some());
+    }
+
+    /// Spec § 3.1: a row sealed under the `v1` AAD (before `session_kind`
+    /// was bound) still opens, and its next write re-seals both blobs under
+    /// `v2`, after which they open only under `v2`.
+    #[tokio::test]
+    async fn v1_sealed_session_opens_and_is_resealed_under_v2() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = EncryptedChatHistoryStore::open_with_master_key(
+            db.pool().clone(),
+            SymmetricKey::generate(),
+        )
+        .await
+        .unwrap();
+        let id = "sess-kind-1";
+        let request = session_kind_request(None);
+        store.upsert_session(&request).await.unwrap();
+
+        let dek = store.keys.conversation_dek(id);
+        let v2 = |role: &str| build_session_aad(role, id, "human", "chat", "mistral", 1);
+        let v1 = |role: &str| build_session_aad_v1(role, id, "human", "mistral", 1);
+
+        // Re-seal the stored blobs under `v1`, as a store written before
+        // `v2` holds them.
+        let (summary, payload) = session_blobs(&db, id).await;
+        let reseal_v1 = |blob: &[u8], role: &str| {
+            let plain = decrypt_and_decompress_bytes(&dek, blob, &v2(role)).unwrap();
+            compress_and_encrypt_bytes(ChatAeadCipher::Aes256Gcm, &dek, &plain, &v1(role))
+                .unwrap()
+                .0
+        };
+        let v1_summary = reseal_v1(&summary, "summary");
+        let v1_payload = reseal_v1(&payload, "payload");
+        assert!(decrypt_and_decompress_bytes(&dek, &v1_summary, &v2("summary")).is_err());
+        assert!(decrypt_and_decompress_bytes(&dek, &v1_payload, &v2("payload")).is_err());
+        set_session_blobs(&db, id, &v1_summary, &v1_payload).await;
+
+        // The `v1` row still opens: the full read and the summary-only read.
+        let opened = store.get_session(id).await.unwrap().expect("v1 row opens");
+        assert_eq!(opened.payload.title, request.payload.title);
+        assert!(facets_count_probe_model(&store, &ChatModelFacetCache::new()).await);
+
+        // Its next write re-seals it under `v2` only.
+        store.upsert_session(&request).await.unwrap();
+        let (summary, payload) = session_blobs(&db, id).await;
+        for (role, blob) in [("summary", &summary), ("payload", &payload)] {
+            assert!(
+                decrypt_and_decompress_bytes(&dek, blob, &v2(role)).is_ok(),
+                "the rewritten {role} opens under v2"
+            );
+            assert!(
+                decrypt_and_decompress_bytes(&dek, blob, &v1(role)).is_err(),
+                "the rewritten {role} no longer opens under v1"
+            );
+        }
+        assert!(store.get_session(id).await.unwrap().is_some());
     }
 }

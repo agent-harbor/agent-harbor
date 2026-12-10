@@ -597,7 +597,6 @@ without the key fails authentication when its summary or payload is opened. The
 summary (`encrypted_summary_blob`) is sealed with the same AAD under its own
 role in place of `blob`. A row sealed under `v1` is opened with the `v1` AAD
 and re-sealed under `v2` on its next write.
-☐ Not implemented: [the AAD does not bind `session_kind`](../issues/2026-11-30-the-chat-history-threat-model-says-the-aad-defends-session-kind-tampering-but-the-aad-does-not-bind-session-kind.org).
 
 **Decompression Bomb Defense:**
 On `decrypt_and_decompress_payload`:

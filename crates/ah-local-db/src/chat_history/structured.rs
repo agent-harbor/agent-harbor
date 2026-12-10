@@ -32,8 +32,8 @@ use sqlx::any::AnyRow;
 
 use super::{
     ChatHistoryResult, ChatSearchHit, ChatSessionSummary, DecryptedChatSession,
-    EncryptedChatHistoryStore, SessionKind, build_session_aad, decrypt_and_decompress_bytes,
-    format_chat_timestamp, hmac_sha256, rank_decrypted_candidates, sort_sessions_newest_first,
+    EncryptedChatHistoryStore, SessionAadColumns, SessionKind, format_chat_timestamp, hmac_sha256,
+    open_session_blob, rank_decrypted_candidates, sort_sessions_newest_first,
 };
 
 /// Columns read for a full session decryption (see `decrypt_session_row`).
@@ -646,8 +646,10 @@ async fn model_facet_cache_key(
     pool: &sqlx::AnyPool,
     store_identity: [u8; 16],
 ) -> ChatHistoryResult<ModelFacetCacheKey> {
+    // Every column the summary's AAD binds (§ 7.1): a change to any of them
+    // decides whether the summary still opens, so it changes the key.
     let rows = sqlx::query(
-        "SELECT session_id, content_hash, provider, origin_kind, schema_version \
+        "SELECT session_id, content_hash, provider, origin_kind, session_kind, schema_version \
          FROM chat_sessions ORDER BY session_id",
     )
     .fetch_all(pool)
@@ -657,7 +659,7 @@ async fn model_facet_cache_key(
     for row in &rows {
         // Length-prefix the variable-width fields so adjacent values
         // cannot run into each other.
-        for field in ["session_id", "provider", "origin_kind"] {
+        for field in ["session_id", "provider", "origin_kind", "session_kind"] {
             let value: String = row.try_get(field)?;
             hasher.update((value.len() as u64).to_le_bytes());
             hasher.update(value.as_bytes());
@@ -777,7 +779,8 @@ impl EncryptedChatHistoryStore {
             &self.pool,
             cache,
             store_identity,
-            "session_id, provider, origin_kind, schema_version, encrypted_summary_blob",
+            "session_id, session_kind, provider, origin_kind, schema_version, \
+             encrypted_summary_blob",
             &decode,
         )
         .await
@@ -785,19 +788,21 @@ impl EncryptedChatHistoryStore {
 
     fn decrypt_summary_only(&self, row: &AnyRow) -> ChatHistoryResult<ChatSessionSummary> {
         let session_id: String = row.try_get("session_id")?;
+        // Strict, unlike `SessionColumns::from_row`: the AAD binds it.
+        let session_kind: String = row.try_get("session_kind")?;
         let provider: String = row.try_get("provider")?;
         let origin_kind: String = row.try_get("origin_kind")?;
         let schema_version: i64 = row.try_get("schema_version")?;
         let blob: Vec<u8> = row.try_get("encrypted_summary_blob")?;
         let dek = self.keys.conversation_dek(&session_id);
-        let aad = build_session_aad(
-            "summary",
-            &session_id,
-            &origin_kind,
-            &provider,
-            schema_version as u32,
-        );
-        let bytes = decrypt_and_decompress_bytes(&dek, &blob, &aad)?;
+        let columns = SessionAadColumns {
+            session_id: &session_id,
+            origin_kind: &origin_kind,
+            session_kind: &session_kind,
+            provider: &provider,
+            schema_version: schema_version as u32,
+        };
+        let bytes = open_session_blob(&dek, &blob, "summary", &columns)?;
         Ok(serde_json::from_slice(&bytes)?)
     }
 }

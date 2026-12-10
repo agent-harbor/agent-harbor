@@ -68,6 +68,10 @@ use crate::history::segments::ClassMask;
 /// [`EncryptedChatHistoryStore::index_coding_session`] writes have.
 pub const SESSION_INDEX_PROFILE: &str = "coding";
 
+/// The `session_kind` of every session-index entry: its row's column and the
+/// kind its blobs are sealed under (`seal_entry`).
+const SESSION_INDEX_KIND: SessionKind = SessionKind::Coding;
+
 /// The most text one entry holds (bytes of turn content). Events past it are
 /// counted as indexed but leave no text; the entry is marked truncated.
 pub const SESSION_INDEX_MAX_TEXT_BYTES: usize = 16 * 1024 * 1024;
@@ -1602,8 +1606,24 @@ impl EncryptedChatHistoryStore {
             surface: ChatSurface::Cli,
         }
         .origin_kind_str();
-        let summary_aad = build_session_aad("summary", session_id, origin_kind, provider, 1);
-        let payload_aad = build_session_aad("payload", session_id, origin_kind, provider, 1);
+        // The `session_kind` `write_entry_row` writes to the row's column.
+        let session_kind = SESSION_INDEX_KIND.as_str();
+        let summary_aad = build_session_aad(
+            "summary",
+            session_id,
+            origin_kind,
+            session_kind,
+            provider,
+            1,
+        );
+        let payload_aad = build_session_aad(
+            "payload",
+            session_id,
+            origin_kind,
+            session_kind,
+            provider,
+            1,
+        );
         let (summary_blob, _) =
             compress_and_encrypt_bytes(cipher, &dek, &summary_json, &summary_aad)?;
         let (payload_blob, compressed_bytes) =
@@ -1689,7 +1709,7 @@ impl EncryptedChatHistoryStore {
                      aead_alg, schema_version, created_at, updated_at, last_synced_at, \
                      content_hash, encrypted_summary_blob, encrypted_payload_blob, org_id, \
                      index_source_seq) \
-                 VALUES (?, 'coding', ?, ?, NULL, ?, ?, 'human', 'cli', 0, 0, NULL, ?, ?, ?, ?, \
+                 VALUES (?, ?, ?, ?, NULL, ?, ?, 'human', 'cli', 0, 0, NULL, ?, ?, ?, ?, \
                          'aes-256-gcm', 1, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT (session_id) DO UPDATE SET \
                      session_kind = excluded.session_kind, provider = excluded.provider, \
@@ -1713,6 +1733,7 @@ impl EncryptedChatHistoryStore {
             );
             sqlx::query(&sql)
                 .bind(session_id)
+                .bind(SESSION_INDEX_KIND.as_str())
                 .bind(&sealed.provider)
                 .bind(SESSION_INDEX_PROFILE)
                 .bind(&task_id)
