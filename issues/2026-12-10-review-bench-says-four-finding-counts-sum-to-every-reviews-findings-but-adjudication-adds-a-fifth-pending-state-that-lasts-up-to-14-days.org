@@ -1,0 +1,59 @@
+#+TITLE: Review-bench says four finding counts sum to every review's findings, but Adjudication adds a fifth, pending state that lasts up to 14 days
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: specs only
+  :spec: specs/Review-Bench/Requirements.md RVB-AREQ2 (Observed); specs/Review-Bench/Adjudication.md § Undecided findings; specs/Review-Bench/Results-Store.md (=bench_decisions=); specs/Review-Bench/Score-Contract.md (=findings=)
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-rb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Adjudication.md:129-132: "While a run can still resume, its findings are
+  =pending=, not undecided. … A pending finding becomes undecided when its run is
+  cleaned up or after a timeout (=[review.bench] pending-timeout=, default 14
+  days)."
+
+* Expected
+
+  RVB-AREQ2 (Requirements.md:51-57): AH reports "how many of its findings were
+  valid, invalid, duplicate and undecided", and "for every measured review, the
+  four counts per contestant sum to the number of its findings". The index
+  (Adversarial-Review-Measurement.md:78) says "A finding no decision covers is
+  =undecided=". The results store's outcome column lists only =accepted=,
+  =rejected=, =duplicate= and =undecided= (Results-Store.md:19), and the
+  contract's =findings= object has no =pending= count (Score-Contract.md:67-73).
+
+  A snapshot computed while a run is paused or detached either breaks the sum,
+  or counts its findings in a state the store cannot hold. The spec should
+  either add =pending= to the store and the contract (and to the sum), or say
+  that snapshots exclude runs that still have pending findings.
+
+* Evidence
+
+  Found by reading the specifications at 3ea0520f05; nothing was run.
+  Review-bench is planned and not implemented.
+
+  At agents 3ea0520f05:
+  - specs/Review-Bench/Requirements.md:51-57.
+  - specs/Review-Bench/Adjudication.md:116-132.
+  - specs/Review-Bench/Results-Store.md:19.
+  - specs/Review-Bench/Score-Contract.md:67-79.
+  - specs/Adversarial-Review-Measurement.md:78.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Once implemented: pause a measured run with =--detach= before its supervisor
+  decides, then run =ah review bench score=. Check that its findings are counted
+  consistently and that AREQ2's sum holds.

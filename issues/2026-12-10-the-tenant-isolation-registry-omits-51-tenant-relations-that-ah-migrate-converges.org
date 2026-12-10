@@ -97,7 +97,7 @@
 * Related
 
   - The companion draft
-    =2026-12-10-a-hosted-server-boots-with-a-drifted-approval-front-ends-posture-because-no-boot-check-lists-it.org=
+    =2026-12-10-a-hosted-server-boots-with-a-drifted-approval-front-ends-posture-because-no-boot-check-lists-it-security.org=
     (one of the omitted relations also lacks its boot check).
   - The companion draft
     =2026-12-10-the-tenant-isolation-registry-understates-the-request-roles-privileges-on-workspaces-and-fs-snapshots.org=.
@@ -105,6 +105,8 @@
     (the posture of =session_recovery_evidence=).
 
 * Confirmation
+
+  Not yet confirmed.
 
   A spec-lint check: parse the first column of the registry tables in
   specs/Hosted-Tenant-Isolation.md and compare it with the union of

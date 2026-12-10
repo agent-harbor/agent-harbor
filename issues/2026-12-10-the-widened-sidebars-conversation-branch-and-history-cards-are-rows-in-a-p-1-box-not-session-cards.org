@@ -1,0 +1,34 @@
+#+TITLE: The widened sidebar's conversation, branch and History cards are rows in a p-1 box, not session-card-shaped cards
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/components/sidebar/WorkspaceSidebar.tsx= (=CardFrame=, initiative card)
+  :spec: =specs/Design-System/WebUI/dashboard.md= DASH-33, DASH-71, § 2.6
+  :severity: medium -- the anti-pattern DASH-71 names (two card styles in one grid) is what ships
+  :END:
+
+* Observed
+
+  =CardFrame= renders =class={`${SESSION_CARD_FRAME} ${SESSION_CARD_SURFACE} space-y-0.5 p-1!`}=
+  (=webui/app/src/components/sidebar/WorkspaceSidebar.tsx:94-105@0abed1535a=); the initiative card does the same
+  (line 669). The 16 × 12 px frame padding is overridden to 4 px and the content is the list-mode =Row=s
+  (=text-xs= titles, 12 px), not a 13 px semibold card header.
+
+* Expected
+
+  specs/Design-System/WebUI/dashboard.md:220-225@0abed1535a (DASH-33): "Conversation, branch and History cards today are rows inside the card frame with `p-1` — they must have the same outer padding (12–16 px), title size (13 px semibold) and header structure ... as a session card". DASH-71 (specs/Design-System/WebUI/dashboard.md:409-411@0abed1535a).
+
+* Evidence
+
+  Read of WorkspaceSidebar.tsx:94-121, 669@0abed1535a. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  Storybook =components-workspacesidebar--width-960=: computed padding of =[data-testid=sidebar-card]= equals that of a =task-card= (16 px / 12 px), and its title is 13 px / 600.
+
+* Related
+
+  LSB-31 (left-sidebar.md:290-294); spec-audit.md DASH-33 (PRD gap only, not the implementation).

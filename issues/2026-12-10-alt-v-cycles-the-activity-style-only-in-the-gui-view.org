@@ -1,0 +1,44 @@
+#+TITLE: =Alt+V= cycles the activity style only in the GUI view, not from any view
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: webui/app/src/pages/task-details/TaskDetailsPageView.tsx
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The handler (=TaskDetailsPageView.tsx:778@3f2dea326c=) returns early
+  unless =centerView() === 'activity'=.
+
+* Expected
+
+  =specs/Executive-Turn-Summary.md= ETS-AREQ2 (:131-132@3f2dea326c): "from
+  any view of the page, and shows the GUI".
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only (the section-7 reviewer's report). Audit item ETS-3 of
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A WebUI test of the task-details page (vitest component test, or a
+  Playwright test in =webui/e2e-tests=): switch the centre view to
+  Terminal, press =Alt+V=, and assert that the GUI style moves to the next
+  one (Executive to Compact) and that the centre view becomes the GUI
+  (=activity=) view. It fails today: nothing changes. Control: the same
+  key in the GUI view cycles the style. Repeat from the LLM Traffic view.

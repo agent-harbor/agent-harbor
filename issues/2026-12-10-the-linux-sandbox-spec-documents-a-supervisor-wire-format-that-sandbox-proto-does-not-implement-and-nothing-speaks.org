@@ -1,0 +1,98 @@
+#+TITLE: The Linux sandbox spec documents a supervisor wire format that sandbox-proto does not implement and nothing speaks
+# cspell:words NDJSON
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/sandbox-proto/src/lib.rs (=Message=, =FilesystemRequest=, =FilesystemResponse=, =AuditEntry=, =SupervisorRequest=, =SupervisorResponse=); crates/sandbox-proto/src/supervisor.rs (=SupervisorChannel=); crates/sandbox-proto/src/supervisor_service.rs (=SupervisorService=)
+  :spec: specs/Sandboxing/Local-Sandboxing-on-Linux.md § 25 Supervisor protocol (wire format), § 15 Design & Mechanics — Architecture
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-sandboxing, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The spec's Implementation Status marks the interactive dynamic read
+  allow-list supervisor =🚧=, but § 25 is written as the protocol, and the
+  in-tree protocol is a different one:
+
+  - Transport: =SupervisorChannel::new= pairs a client and a server over
+    in-process tokio =mpsc= channels. There is no Unix-domain socket and no
+    newline-delimited JSON framing.
+  - Request: =SupervisorRequest { request_id, payload: FilesystemRequest { path, operation, pid } }=.
+    § 25's =event.fs_request= carries =id, pid, exe, cwd, op, path, flags=;
+    =exe=, =cwd= and =flags= have no field.
+  - Decision: =SupervisorResponse { request_id, payload: FilesystemResponse { allow, reason } }=.
+    There is no =cmd.approve { id, scope: "file"|"dir", persist }= nor
+    =cmd.deny { id }=: no file/directory scope and no persist flag.
+  - Audit: =AuditEntry { timestamp, event, details }=, not
+    =event.audit { id, decision, scope, ts }=.
+  - =cmd.policy.save { scope }= has no counterpart.
+  - The tagged =Message= enum names =fs_request=, =fs_response=, =audit=,
+    =escape_request= and =escape_response=; the last two (the M22 escape
+    hatch) are not in § 25.
+
+  Nothing outside tests constructs =SupervisorChannel= or =SupervisorService=
+  (=crates/sandbox-core/tests/acceptance_e2e.rs= and the =sandbox-seccomp=
+  notify tests do), and =SupervisorService= treats every
+  =RequiresApproval= as a denial ("Interactive approval will be added in a
+  future milestone").
+
+  § 15 likewise names the supervisor a "Ruby UI/daemon"; no such component
+  exists. The Windows supervisor protocol (=ah-sandbox-supervisor-proto=) is a
+  third shape again (=AccessRequest= / =AccessResponse= over a named pipe).
+
+  The one rule of § 25 that holds is the timeout: a request that times out is
+  denied (=DEFAULT_SUPERVISOR_TIMEOUT_MS=, and =ChannelSupervisorClient= in
+  =sandbox-seccomp= answers a timeout with =allow: false=).
+
+* Expected
+
+  specs/Sandboxing/Local-Sandboxing-on-Linux.md § 25: "Transport: UNIX domain
+  socket; newline‑delimited JSON." Messages =event.fs_request { id, pid, exe,
+  cwd, op, path, flags }=, =cmd.approve { id, scope: "file"|"dir", persist:
+  bool }=, =cmd.deny { id }=, =event.audit { id, decision, scope, ts }=,
+  =cmd.policy.save { scope: user|project|org }=.
+
+  Either § 25 (and § 15) describe the protocol sandbox-proto defines, marked
+  as part of the =🚧= supervisor, or sandbox-proto carries the fields § 25
+  needs (=exe=, =cwd=, =flags=, a file/dir scope, persistence).
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - crates/sandbox-proto/src/lib.rs:69-90 (=Message=), 93-112
+    (=FilesystemRequest=, =FilesystemResponse=, =AuditEntry=), 214-219
+    (=SupervisorRequest=), 261-266 (=SupervisorResponse=), 414
+    (=DEFAULT_SUPERVISOR_TIMEOUT_MS=).
+  - crates/sandbox-proto/src/supervisor.rs:155-190 (=SupervisorChannel::new=,
+    tokio channels).
+  - crates/sandbox-proto/src/supervisor_service.rs:25-34 (=RequiresApproval=
+    is a denial).
+  - crates/sandbox-seccomp/src/notify.rs:174-215 (timeout → deny).
+  - specs/Sandboxing/Local-Sandboxing-on-Linux.md:9, 630, 1245-1263.
+
+* Related
+
+  - issues/2026-12-09-ah-cli-never-compiles-its-seccomp-setup-so-debug-no-and-dynamic-mode-install-no-filter.org
+    (dynamic mode runs with no notify filter, so no supervisor is reached).
+  - The dynamic-mode notify filter's syscall gap, filed the same day
+    (=openat2=, =statx=, =faccessat2=).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A protocol test that starts the supervisor on a Unix socket, writes one
+  =event.fs_request= line with =exe=, =cwd= and =flags=, answers with
+  =cmd.approve {scope: "dir", persist: true}=, and checks that the rule is
+  saved at the requested scope and that an =event.audit= line with =id=,
+  =decision=, =scope= and =ts= is emitted. Today it cannot be written against
+  the tree: there is no socket transport, and the request has no =exe=,
+  =cwd= or =flags=. Negative control: the timeout rule passes today (a
+  request with no answer is denied after the timeout).

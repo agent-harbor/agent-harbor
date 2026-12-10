@@ -1,0 +1,54 @@
+#+TITLE: Design-System.md's Spacing and Buttons rules (px-6 py-3 headers, px-4 py-2 buttons, disabled opacity-50 "always") disagree with its own inset tokens and with =.btn=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =specs/Design-System/Design-System.md= (§ Spacing, § Component Patterns → Buttons); =webui/app/src/app.css= (=.btn=, =.btn-sm=, =.btn-primary:disabled=)
+  :spec: =specs/Design-System/Design-System.md= (no id), § Spacing → Card Patterns / Component Spacing; § Buttons; § Insets and gutters
+  :severity: low -- stale numbers in the canonical spec; reviewers judging screenshots against them will report false defects
+  :END:
+
+* Observed
+
+  1. Header padding. Design-System.md:234@0abed1535a: "**Header padding**: `px-6 py-3` — sidebar/nav
+     header areas", but the same file's § Insets and gutters, Design-System.md:314: =inset-panel=
+     8 px is used by "Both sidebars: the top row, the filter box, the tab bar ..."; the sidebar
+     header band is =--spacing-sidebar-header= 2.625rem (webui/app/src/app.css:1785) with
+     =inset-panel= insets (app.css:1760 =--spacing-inset-panel: 0.5rem=).
+  2. Button padding. Design-System.md:239: "**Button padding**: `px-4 py-2` standard, `px-3 py-1`
+     compact". The one button class, webui/app/src/app.css:2491-2525@0abed1535a (=.btn=): =height: 2rem;
+     padding: 0 0.75rem;= (px-3, 32 px tall) and =.btn-sm=: =height: 1.5rem; padding: 0 0.5rem;=
+     (px-2, 24 px).
+  3. Disabled. Design-System.md:265: "- Always: `cursor-pointer`, `disabled:opacity-50
+     disabled:cursor-not-allowed`". =.btn:disabled= has =opacity: 0.5= (app.css:2515-2518), but
+     =.btn-primary:is(:disabled, [aria-disabled='true'])= (app.css:2540-2545) sets
+     =background-color: var(--surface-hover); border-color: var(--border-subtle); color:
+     var(--text-muted); opacity: 1;= — a neutral fill, deliberately not 50 % ("so it never reads
+     as half-enabled", app.css comment above it). settings.md SET-21 also says "disabled is 50 %
+     opacity" (specs/Design-System/WebUI/settings.md:182-183).
+  4. Card padding. Design-System.md:231 "`p-4` (16px) standard" vs the session card
+     (webui/shared/src/components/task-feed/session/SessionCardView.tsx:53 =px-4 py-3=) and
+     =inset-card= 10 px for compact cards (Design-System.md:315).
+
+* Expected
+
+  Not decided between the sections. Proposed: rewrite § Spacing → Component Spacing as
+  "Buttons: `.btn` 32 px tall, 12 px side padding, 13 px; `.btn-sm` 24 px, 8 px, 12 px";
+  delete the header-padding line in favour of § Insets and gutters; state the disabled primary
+  ("a neutral fill, muted label, full opacity; other roles 50 % opacity") in § Buttons and SET-21.
+
+* Evidence
+
+  Read of Design-System.md 227-266 and 307-317 and app.css 2476-2590. Inferred from code reading.
+
+* Reproduction / test idea
+
+  Storybook play on a Button story: assert =getComputedStyle(btn).paddingLeft= / height match the
+  spec numbers once reconciled; assert disabled primary's opacity per the chosen rule.
+
+* Related
+
+  specs/Design-System/WebUI/settings.md SET-10..SET-24 (spec-audit.md proposes a shared
+  form-control spec with heights 36/32/40 px, specs/Design-System/WebUI/spec-audit.md:758-763).

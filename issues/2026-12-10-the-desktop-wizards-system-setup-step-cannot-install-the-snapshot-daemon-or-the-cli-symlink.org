@@ -1,0 +1,103 @@
+#+TITLE: The Desktop App wizard's System Setup step cannot install the snapshot daemon or the CLI symlink: its endpoint is a placeholder that answers "System setup not yet implemented"
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f0
+  :area: crates/ah-rest-server/src/handlers/onboard.rs (=system_setup=), electron-app/src/main/onboarding-wizard/wizard-window.ts (=wizard:system-setup=), electron-app/src/renderer/onboarding/system-setup-screen.tsx, electron-app/src/main/index.ts (the disabled first-launch installers)
+  :spec: specs/User-Onboarding.md § GUI Step 5 "System Setup (macOS only)", § REST API Endpoints (=POST /api/onboard/system-setup=)
+  :kind: gap
+  :severity: high
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  On macOS the GUI wizard shows "System Setup Required" whenever the daemon
+  plist or =/usr/local/bin/ah= is missing
+  (=electron-app/src/main/onboarding-wizard/step-plan.ts:214@3ea0520f0=). Its
+  "Install" button calls =wizard:system-setup=
+  (=electron-app/src/main/onboarding-wizard/wizard-window.ts:277-302@3ea0520f0=),
+  which posts to =POST /api/onboard/system-setup=. The handler is a placeholder
+  (=crates/ah-rest-server/src/handlers/onboard.rs:739-756@3ea0520f0=):
+
+  #+begin_example
+  // TODO: Implement daemon installation and CLI symlink creation
+  ...
+  Ok(Json(SystemSetupResponse {
+      daemon_installed: false,
+      cli_symlink_created: false,
+      errors: vec!["System setup not yet implemented".to_string()],
+  }))
+  #+end_example
+
+  =system-setup-screen.tsx:35-37= shows the =errors= as the step's error. So
+  every "Install" shows "System setup not yet implemented", nothing asks for
+  the password, and the user can only press "Not Now". Off macOS the handler
+  answers 501.
+
+  The osascript installers the spec describes do exist in the Electron main
+  process (=electron-app/src/main/daemon-installer.ts=,
+  =electron-app/src/main/cli-symlink.ts=, both with
+  =do shell script ... with administrator privileges=), but nothing calls them:
+  their imports and calls in =electron-app/src/main/index.ts:66,68,1524-1532@3ea0520f0=
+  are commented out, "now handled by the wizard".
+
+  The step's input is also wrong in part: =GET /api/onboard/status= reports
+  =daemon.running= as a constant =false=
+  (=crates/ah-rest-server/src/handlers/onboard.rs:590@3ea0520f0=,
+  "TODO: Check if daemon is running").
+
+  So no onboarding surface on macOS installs the privileged
+  =ah-fs-snapshots-daemon=, which sandboxing on macOS needs (the install script
+  does not either; see Related).
+
+* Expected
+
+  =specs/User-Onboarding.md:1642-1715@3ea0520f0= (GUI Step 5): "Install
+  =ah-fs-snapshots-daemon= as a LaunchDaemon and create CLI symlink". The
+  Installation Flow (=:1676-1707=) builds the command
+  (=ah-fs-snapshots-daemon-{arch} install=, =ln -sf ... /usr/local/bin/ah=), runs
+  it through =osascript ... with administrator privileges=, waits up to 30 s for
+  the daemon socket, verifies the symlink, and on success shows "Daemon
+  installed ✅" / "CLI available at /usr/local/bin/ah ✅"; on failure it offers
+  "Retry" and "Skip for Now", with the messages of the Error Handling table
+  (=:1710-1715=).
+
+  =specs/User-Onboarding.md:483@3ea0520f0= and =:558-570=: =POST
+  /api/onboard/system-setup= "Install daemon and/or create CLI symlink (macOS)",
+  answering ={ "daemon_installed": true, "cli_symlink_created": true, "errors": [] }=.
+
+  =specs/Packaging.md= § LaunchDaemon Installation chooses the same mechanism:
+  "Daemon binary includes =install= subcommand; Electron app uses =osascript=
+  to request privileges".
+
+* Evidence
+
+  Found by reading code at 3ea0520f0; nothing was run.
+
+  - Code read: the handler, the IPC handler, the screen, =index.ts:66-68= and
+    =1519-1533=; =rg -n "from './daemon-installer'|cli-symlink'" electron-app/src=
+    finds only the commented imports.
+  - Inferred from code, not measured.
+
+* Related
+
+  - issues/2026-12-10-the-macos-install-script-does-not-install-the-snapshot-daemons-launchdaemon.org
+  - issues/2026-11-23-the-privileged-daemons-macos-installer-needs-an-arch-suffixed-binary-no-bundle-ships-and-rewrites-the-signed-bundle.org (the installer code this step would call)
+  - issues/2026-11-06-ah-branch-create-agentharborfs-fails-on-macos-because-the-fs-snapshots-daemon-is-not-running-and-cannot-be-spawned-on-demand.org
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Reproduction: on a Mac without
+  =/Library/LaunchDaemons/com.agentharbor.daemon.plist=, open the Desktop App
+  with no onboarding record, reach "System Setup Required", press "Install": the
+  step shows "System setup not yet implemented" and no password prompt appears.
+
+  Test idea: the existing =onboarding-wizard.spec.ts= only presses "Not Now".
+  A test with the privileged command stubbed (the =osascript= call injected)
+  that presses "Install" and asserts the daemon install and the symlink
+  command are requested, and that the step then advances, would fail today.

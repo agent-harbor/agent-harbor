@@ -1,0 +1,82 @@
+#+TITLE: An idle account never reports quota resetting unused or a surplus, because Signal 2's burn needs two limit observations within 30 minutes
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-rest-server/src/fleet_balance/signal2.rs (=window_burn=, =window_has_surplus=, =model_windows=), crates/ah-fleet-balance/src/inference.rs (=quota_resetting_unused=), crates/ah-account-limits/src/runway.rs (=burn_rate_pct_per_ms=)
+  :spec: specs/Fleet-Balance/Balance-Model.md § Perishable surplus (quota resetting unused); specs/Fleet-Capacity.md § Signal 2
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-fb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The balance takes Signal 2's =burn= from the served runway
+  (=signal2::window_burn=): the =rate_pct_per_hour= of the account's
+  =rolling_5h= or =weekly= runway, divided by 100. The runway rate
+  (=ah_account_limits::runway::burn_rate_pct_per_ms=) is a decayed mean over
+  the *last 30 minutes*, and it is =None= "with fewer than two observations in
+  the last 30 minutes". A window whose burn is =None=:
+  - is never =surplus= (=window_has_surplus= returns =false=), so the account's
+    verdict is =ok=;
+  - gets =burn_per_hour = NaN= (=model_windows=), which
+    =quota_resetting_unused= skips, so it has no =quota_resetting_unused= entry.
+
+  An account nobody is using has no observations from proxy traffic. With the
+  account-limits scheduler on, it is polled at the 30-minute base interval, and
+  every 2 hours once idle (=schedule.rs=), so it rarely or never has two
+  observations within 30 minutes, while its rows stay fresh for twice the
+  interval (=freshness_budget_ms=). Such an account counts in the inference
+  supply, but its unused quota is never listed as perishable and it is never
+  =surplus=: the quota the perishable surplus exists to show. (With the
+  scheduler off, the default, an idle account goes stale after 15 minutes and
+  is =unknown=, which the spec handles separately; an account observed once in
+  the last 15 minutes is still fresh and still has no burn.)
+
+  =signal2.rs= documents the 30-minute runway as "not the spec's last hour";
+  neither spec records that choice or the "two observations" rule.
+
+* Expected
+
+  Fleet-Capacity.md line 129: "=burn= — the account's observed consumption
+  rate over the last hour, in window fractions per hour"; line 132: "The
+  projected unused quota at reset is =1 − used − burn × resets_in=, floored at
+  0"; line 136: =surplus= at a projected unused share of at least 0.3 with the
+  reset within 48 h. Balance-Model.md line 405: quota resetting unused is "Per
+  account window, Fleet-Capacity's projected unused fraction at reset, divided
+  by =burn_per_session_w=". An account seen at the same utilization across the
+  last hour has an observed burn of 0, and its unused share is perishable.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - =specs/Fleet-Capacity.md=: lines 129, 132, 136
+  - =specs/Fleet-Balance/Balance-Model.md=: line 405, lines 665-677 (perishable entries; the popup shows quota resetting within 24 h)
+  - =crates/ah-rest-server/src/fleet_balance/signal2.rs=: lines 49-54 (module docs), lines 306-323 (=window_burn=), lines 342-344 (=window_has_surplus= without a burn), lines 393-395 (=model_windows=: =NaN= burn)
+  - =crates/ah-fleet-balance/src/inference.rs=: lines 139-142 (=quota_resetting_unused= skips a burn that is not a number)
+  - =crates/ah-account-limits/src/runway.rs=: lines 10, 45 (=RUNWAY_LOOKBACK_MS= 30 minutes), lines 70-73 (=None= with fewer than two observations)
+  - =crates/ah-account-limits/src/schedule.rs=: line 34 (=IDLE_INTERVAL_MS= 2 h), lines 68-69 (base interval 30 minutes)
+  - =crates/ah-account-limits/src/freshness.rs=: lines 22, 47 (freshness budget: 15 minutes, or twice the interval)
+
+* Related
+
+  None found (searched issues/ for runway, rate_pct_per_hour, quota_resetting_unused, perishable, burn).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  In =crates/ah-rest-server/tests/fleet_balance_live.rs=, with served accounts
+  built as =test_signal2_verdicts_at_every_boundary= builds them: an in-rotation
+  account whose =weekly= window is fresh at 40 % used, resets in 20 h, and was
+  observed at 40 % 50 minutes and 10 minutes ago and not in between. Expect the
+  verdict =surplus= and a =quota_resetting_unused= entry of
+  =(1 − 0.4) / 0.02 = 30= session-hours; today the account is =ok= and
+  =perishable= is empty. Negative control: the same window observed at 40 % 20
+  and 5 minutes ago (runway =idle=, rate 0) gives the entry and =surplus= today
+  and after the fix.

@@ -1,0 +1,66 @@
+#+TITLE: Near the practical limit the tray popup shows the bottleneck sentence as well as the reassurance that should replace it
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-background/src/fleet_popup/view_model.rs (=verdict_rows=)
+  :spec: specs/Fleet-Balance/Fleet-Summary.md § Tray presentation (the bottleneck sentence), § Design status for implementers (Near the practical limit)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-fb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  At =near-practical-limit=, =verdict_rows= pushes two rows:
+  - the reassurance (=RowKind::Verdict=);
+  - a =RowKind::VerdictNote= reading "<the bottleneck sentence> That is
+    expected at this level of autonomy." in the secondary colour.
+  Then comes "✓ Nothing to do: this is a healthy load.". This copies the
+  WebUI dialog's root, which keeps the sentence in the secondary colour.
+  In the 360 px popup, whose content already exceeds the 560 px window
+  (see the scroll draft), it adds two to three wrapped lines above the
+  fold.
+
+* Expected
+
+  The tray's rule is replacement:
+  - Tray presentation (lines 1103-1105): "at =near-practical-limit= …, the
+    reassuring sentence in its place and 'Nothing to do: this is a healthy
+    load.' in the remedies' place";
+  - Design status (line 72): "At =near-practical-limit=, show the
+    reassuring sentence instead of the bottleneck sentence";
+  - Fleet-Popup.md lines 241-242: "=near-practical-limit= (the reassurance
+    and 'Nothing to do: this is a healthy load.')".
+  Only the dialog keeps the bottleneck sentence under the reassurance
+  (lines 1622-1627).
+
+  Either drop the =VerdictNote= in the tray, or amend the tray text to say
+  it keeps the dialog's secondary sentence.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - =specs/Fleet-Balance/Fleet-Summary.md=: lines 72, 1103-1105 (tray), 1622-1627 (dialog)
+  - =specs/Fleet-Balance/Fleet-Popup.md=: lines 238-244
+  - =crates/ah-background/src/fleet_popup/view_model.rs=: lines 975-983 (=verdict_rows=: Verdict plus VerdictNote)
+  - =crates/ah-background/src/fleet_popup/tests.rs=: lines 515-536 (=near_the_practical_limit_reassures_and_lists_nothing_to_do=)
+
+* Related
+
+  None found (searched issues/ for "practical limit", "reassur";
+  audit-claim check on =view_model.rs=).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A =fleet_popup= view-model test on the =limit= scenario asserting there
+  is no =RowKind::VerdictNote= and no row containing "The current
+  bottleneck is". It fails today and passes when the note is dropped.
+  Negative control: the =remedies-left= scenario still shows the
+  bottleneck sentence as its =Verdict=.

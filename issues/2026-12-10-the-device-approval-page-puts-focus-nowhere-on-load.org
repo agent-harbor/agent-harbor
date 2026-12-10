@@ -1,0 +1,34 @@
+#+TITLE: The device approval page sets no initial focus: neither Approve (code pre-filled) nor the code field
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/pages/auth/DeviceVerificationPageView.tsx= (=Content=), =webui/shared/src/components/sign-in/DeviceVerificationView.tsx=
+  :spec: =specs/Design-System/WebUI/auth.md= AUTH-110, § 6 Interaction states
+  :severity: low -- one extra Tab for keyboard users; a numbered requirement unmet
+  :END:
+
+* Observed
+
+  =Content= (webui/app/src/pages/auth/DeviceVerificationPageView.tsx:17-18@0abed1535a) calls only
+  =onMount(() => props.vm.start())=, which copies the link's =user_code= into the field. =DeviceVerificationView=
+  (webui/shared/src/components/sign-in/DeviceVerificationView.tsx) has no =ref=, =autofocus= or =focus()= call.
+
+* Expected
+
+  specs/Design-System/WebUI/auth.md:289-291@0abed1535a (AUTH-110): "Focus starts in the first field (device page:
+  on Approve when the code is pre-filled from the link, else on the code field)."
+
+* Evidence
+
+  =grep -n "focus\|autofocus\|ref=" webui/shared/src/components/sign-in/DeviceVerificationView.tsx webui/app/src/pages/auth/DeviceVerificationPageView.tsx= finds only =focus-ring= classes. Inferred from code reading.
+
+* Reproduction / test idea
+
+  Story play for =pages-auth-deviceverification--default= (pre-filled code): expect the Approve button to be =document.activeElement=; a variant without =user_code= expects =#user-code=.
+
+* Related
+
+  AUTH-111.

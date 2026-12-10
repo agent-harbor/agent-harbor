@@ -1,0 +1,33 @@
+#+TITLE: The "All N" questions list cannot be walked with the arrow keys
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/components/task-details/QuestionStrip.tsx= (=QuestionStrip=)
+  :spec: =specs/Design-System/WebUI/feedback.md= FB-49, § 6
+  :severity: medium -- a =role=menu= without arrow-key support; keyboard users must Tab through up to N items
+  :END:
+
+* Observed
+
+  The list is =<div ... role="menu">= of =role="menuitem"= buttons (webui/app/src/components/task-details/QuestionStrip.tsx:571-617@0abed1535a). The strip's only
+  key handler for it is Escape (=onKey=, webui/app/src/components/task-details/QuestionStrip.tsx:453-459@0abed1535a); there is no ArrowUp/ArrowDown handling and focus
+  is not moved into the list on open.
+
+* Expected
+
+  specs/Design-System/WebUI/feedback.md:354-356@0abed1535a (FB-49): "with the `All N` list open, `Escape` closes the list first; ↑/↓ move in the list, Enter opens."
+
+* Evidence
+
+  =grep -n "Arrow" webui/app/src/components/task-details/QuestionStrip.tsx= finds nothing. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  Story =pages-taskdetails-questions--all-questions-open=: press ↓ twice and expect the second menuitem focused; Enter opens it and pages the strip.
+
+* Related
+
+  WAI-ARIA menu pattern.

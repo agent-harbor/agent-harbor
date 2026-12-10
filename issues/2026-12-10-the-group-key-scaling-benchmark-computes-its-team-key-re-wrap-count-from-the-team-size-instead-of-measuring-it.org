@@ -1,0 +1,86 @@
+#+TITLE: The group-key scaling benchmark computes its Team-Key re-wrap count from the team size instead of measuring it
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f0
+  :area: crates/ah-vault/src/scaling.rs (measure_removal_rewrap, test_rewrap_cost_benchmark_threshold)
+  :spec: specs/Vault-Group-Key-Scaling-Decision.md § Benchmark
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =measure_removal_rewrap= (=crates/ah-vault/src/scaling.rs:105@3ea0520f0=) builds a real
+  team and calls the production =TeamState::remove_member=. It does not count the wraps
+  that call makes. It sets the number from the team size:
+
+  #+begin_src rust
+  let members_after = members_before - 1;
+  let rotated = state.remove_member(&team_key_v1, "member-0000")?;
+  let team_key_wraps = members_after;
+  #+end_src
+
+  (=scaling.rs:132-134=). =remove_member= returns only the old and new keys
+  (=RotatedTeamKeys=, =crates/ah-vault/src/team.rs:418=), so the benchmark has nothing to
+  count from. The DEK term is a loop counter, one per =rewrap_dek= call, which does match
+  the work done.
+
+  =test_rewrap_cost_benchmark_threshold= (=scaling.rs:172=) then asserts
+  =team_key_wraps == n - 1=, that the first difference equals the size difference
+  ("slope 1"), and =largest.team_key_wraps == 511=. Each holds by construction, whatever
+  =remove_member= does. The function's own doc comment says the opposite: "The counts are
+  not formula guesses ... counting each wrap as it happens" (=scaling.rs:94-100=).
+
+  The security property itself is tested elsewhere.
+  =test_remove_member_rotates_team_key_lazy= (=team.rs:891=) checks that the new Team Key
+  reaches the remaining members only and not the removed one. So this is a defect in the
+  M12 evidence, not in revocation.
+
+* Expected
+
+  =specs/Vault-Group-Key-Scaling-Decision.md:50-55@3ea0520f0=: "`measure_removal_rewrap(members,
+  secrets)` ... removes one member through the production M6 `TeamState::remove_member`
+  path ... It returns a `RewrapCost` of **measured wrap-operation counts** — not a formula
+  estimate."
+
+  =:71-77=: "Observations the test asserts: **Linear in team size.** The Team-Key re-wrap
+  count is exactly `N - 1`. The first difference between consecutive sweep points equals
+  the difference in team size (slope 1)".
+
+  The decision record (=:143-166=) rests the "keep M6" decision on this measurement. The
+  decision is probably still right, because the loop in =remove_member= is visibly one wrap
+  per remaining member. But the record presents as measured a number that is not.
+
+* Evidence
+
+  Found by reading code at 3ea0520f0; nothing was run.
+
+  - Read =scaling.rs:60-257= and =team.rs:374-433=. =rg -n 'team_key_wraps' crates/ah-vault=
+    shows the one assignment from =members_after= and the test's reads.
+  - Mutation idea, which shows the gap: change =remove_member= to re-wrap the new key to
+    the removed member as well, or to skip one remaining member. The benchmark still
+    reports =N - 1= and its test still passes. The fix direction: have =remove_member=
+    (or a counting wrapper of =wrap_to_recipient=) report how many wraps it performed, and
+    have =measure_removal_rewrap= use that count.
+  - Inferred from the code, not measured. No build or test was run.
+
+* Related
+
+  - specs/Platform-Login-and-Credential-Sync.md § Team Sharing Model, § True revocation
+  - crates/ah-vault/src/team.rs =test_remove_member_rotates_team_key_lazy= (the revocation property)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  The mutation described in * Evidence demonstrates it: change
+  =TeamState::remove_member= to skip the re-wrap for one remaining member and
+  run =test_rewrap_cost_benchmark_threshold= in
+  =crates/ah-vault/src/scaling.rs=. It still passes and the benchmark still
+  reports =N - 1=, which shows the count is not measured. Control:
+  =test_remove_member_rotates_team_key_lazy= (=team.rs=), which checks delivery
+  to the remaining members, is expected to fail under the same mutation.

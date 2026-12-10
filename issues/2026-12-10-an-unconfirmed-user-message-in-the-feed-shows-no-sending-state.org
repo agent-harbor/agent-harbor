@@ -1,0 +1,41 @@
+#+TITLE: An unconfirmed user message in the feed shows no spinner or "Sending…"
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/shared/src/components/activity-feed/ActivityFeedView.tsx= (=UserBubble=)
+  :spec: =specs/Design-System/WebUI/activity-feed.md= FEED-20, § 2.3 Row kinds
+  :severity: medium -- the operator cannot tell a sent message from one still in flight
+  :END:
+
+* Observed
+
+  =UserBubble= (=webui/shared/src/components/activity-feed/ActivityFeedView.tsx:816-841@0abed1535a=)
+  draws the rail, the bubble's prose, a "+N lines" button and citation chips;
+  it has no state for an optimistic (unconfirmed) message. The feed item
+  carries none either.
+
+* Expected
+
+  =specs/Design-System/WebUI/activity-feed.md:234-237@0abed1535a= (FEED-20):
+  "An optimistic (unconfirmed) user message shows a spinner and "Sending…" in
+  the space of the first line or the mark, and the confirmed state removes it
+  without a height change".
+
+* Evidence
+
+  Inferred from code reading: =grep -rn "Sending\|optimistic\|unconfirmed" webui/shared/src/components/activity-feed webui/shared/src/lib/activity-feed webui/app/src/components/task-details/ActivityFeed.tsx=
+  finds nothing (the only "Sending…" strings are in the composer,
+  QuestionStrip and other components).
+
+* Reproduction / test idea
+
+  Story/vitest: feed with a =user_input= event marked unconfirmed; assert the
+  row shows "Sending…" in its first line; flip it to confirmed and assert the
+  text is gone and the row's height is unchanged.
+
+* Related
+
+  FEED-46 row-actions draft of this audit (Edit and branch, the other FEED-20 gap).

@@ -1,0 +1,71 @@
+#+TITLE: The Windows sandbox lets a network-denied workload listen on every interface
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-sandbox-interpose-shim/src/hooks_net.rs (=sandbox_bind=)
+  :spec: specs/Sandboxing/Local-Sandboxing-on-Windows.md § 1, § 7.1
+  :kind: divergence
+  :severity: medium
+  :class: security
+  :source: audit-ah-sandboxing, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Under =loopback_only=, the policy =--allow-network no= selects for both
+  Windows launch paths, the =bind= hook refuses a non-loopback address
+  except the wildcard: =0.0.0.0= and =::= are let through, with the comment
+  "since the connect hook will block outgoing connections anyway". Nothing
+  hooks =listen=, =accept= or =AcceptEx=, and =send=/=recv= on an accepted
+  socket are not hooked either. So a workload can listen on every interface
+  and exchange data with any host that connects in: an inbound channel, and
+  an outbound one for whatever it writes on the accepted connection. Only the
+  host's firewall stands in the way, and a firewall rule a user once accepted
+  for =node.exe= or =python.exe= admits the sandboxed copy too. No port window
+  is set either (no launch sets =AH_SANDBOX_PORT_BASE=), so any port is
+  usable.
+
+  Severity: the channel needs a peer that connects in and a host firewall that
+  admits the program, so a serious consequence is reached only on that path.
+
+* Expected
+
+  § 1: "Keep internet egress disabled by default; no inbound unless
+  explicitly configured." § 7.1: "Default: no egress, no inbound." ...
+  "Inbound remains off unless explicitly configured." The macOS spec records
+  the same hazard and refuses every bind for it (Local-Sandboxing-on-macOS.md
+  MACSB-AREQ2, "No listening": a wildcard listener "would be an inbound
+  channel from the network, which the Linux namespace never offers").
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - crates/ah-sandbox-interpose-shim/src/hooks_net.rs:266-304 (=bind=: the
+    =allow_any= wildcard exception), 306-329 (port window only when one is
+    configured).
+  - crates/ah-sandbox-interpose-shim/src/config.rs:110-120 (=port_base=
+    defaults to 0, window off); no launch path sets =AH_SANDBOX_PORT_BASE=
+    (crates/ah-cli/src/sandbox.rs:3613-3626,
+    crates/ah-cli/src/agent/start.rs:13039-13056).
+  - specs/Sandboxing/Local-Sandboxing-on-Windows.md:31, 1615, 1627.
+
+* Related
+
+  - The ConnectEx gap of the same DLL (issue filed the same day).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  On Windows x64 with a second machine on the LAN: =ah sandbox
+  --allow-network no -- python -c "import socket;s=socket.socket();s.bind(('0.0.0.0',18080));s.listen();c,_=s.accept();c.sendall(b'hello')"=,
+  with an inbound firewall rule for that =python.exe= (or the firewall off),
+  then =nc <host LAN address> 18080= from the other machine. Check: the bind
+  is refused (=WSAEACCES=) or confined to loopback. Today, by the code, the
+  other machine receives =hello=. Negative control: binding the host's LAN
+  address itself (=s.bind(('<LAN address>',18080))=) is refused today.

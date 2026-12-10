@@ -1,0 +1,93 @@
+#+TITLE: Shared AgentHarborFS identifiers are not the spec's: no =ah1b:= branch identifier is ever issued, and =ah1s:b3:= is computed two incompatible ways, neither of which is the specified Merkle tree
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/agentharborfs-cas/src/lib.rs= (=Snapshot::canonical_merkle_root=, =SnapshotId::from_root=, =Branch::id=); =crates/ah-rest-server/src/agentharborfs_snapshots.rs= (=rehash_persisted_snapshot_content=, =hash_persisted_snapshot_node=, =next_branch_id=, =build_agentharborfs_share_url=); =crates/ah-rest-server/src/handlers/switch_os.rs= (=parse_snapshot_id=); =crates/agentharborfs-core/src/types.rs= (=AgentHarborFsSnapshotIdentifier=, =BranchId=)
+  :spec: =specs/AgentHarborFS/Cross-Machine-Branch-Sharing.md= (§Identifier Scheme: Snapshots, Branches, Snapshot Merkle structure, Branch delta hash; §Sync Protocol step 2 manifest tuple)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - *Branches.*
+    - REST branches get =agentharborfs_core::BranchId::new()=, a =u64= printed as 16
+      hex characters (=agentharborfs_snapshots.rs:754-765@3ea0520f05=;
+      =crates/agentharborfs-core/src/types.rs:226,255@3ea0520f05=).
+    - Share URLs and import URLs carry that local id:
+      =agent-harbor://fs/{scope}/{identifier}= (=agentharborfs_snapshots.rs:5241-5257=).
+    - =ah1b:<uuid>:<base>:<delta>= exists only in =agentharborfs_cas::Branch::id=
+      (=lib.rs:684-691=). A search at the tip finds no production caller of
+      =agentharborfs_cas::Branch= or =delta_hash=. No share response, AHR export or
+      manifest advertises a delta hash.
+  - *Snapshots, REST surface.*
+    - =content_id= is =ah1s:b3:<base32-lower-nopad>:<size>= (=4862-4864=). It hashes
+      =hash_persisted_snapshot_node= (=4874-4947=): a recursive hash of the server's
+      persisted copy, with metadata in little-endian including the root directory's
+      own mode/uid/gid/mtime, file content as one flat streaming BLAKE3 (=4949-4971=,
+      no 1 MiB chunking), and no xattr sub-tree and no =h_inode= layer.
+  - *Snapshots, CAS crate (used by switch-OS fencing).*
+    - =SnapshotId::from_root= prints =ah1s:b3:<64 hex>= (=lib.rs:554-556=). The root
+      is a flat list of =(path, inode_hash)= sorted by full path
+      (=canonical_merkle_root=, =lib.rs:526-542=), so there are no per-directory
+      nodes, and a directory's =data_root= is a constant (=776-778=).
+    - =switch_os.rs:345-356= parses exactly that hex form.
+    - The REST parser =AgentHarborFsSnapshotIdentifier::validate= rejects any root
+      containing =0=, =1=, =8= or =9= (=types.rs:125-131=), so it refuses almost every
+      CAS id.
+  - *Manifest.* Entries carry =(path, kind, hash, size, mode, uid, gid, mtimeNanos)=
+    with no inode hash, and the response has no base-snapshot reference
+    (=crates/ah-rest-api-contract/src/types.rs:18705-18750@3ea0520f05=).
+  - The M28 milestone goal already says "=ah1s:b3:<hex>=" (Editor-Support.milestones.org:1400),
+    against the spec's base32.
+
+  Severity: the spec's central promises ("Stable: any party computing it from
+  the same content arrives at the same string", branch identity carrying a
+  content fingerprint) do not hold on the wire. Two subsystems produce
+  =ah1s:b3:= strings that cannot be compared or parsed by each other, and URL
+  verification (see the related manifest issue) has nothing to check against.
+
+* Expected
+
+  - Spec line 59: "=<root-hash>= — base32 (RFC 4648 no-pad, lower-case) encoding of
+    the snapshot's *Merkle root*".
+  - Lines 76-82: =ah1b:<branch-uuid>:<base-snap-id>:<delta-root-hash>=, a UUIDv7
+    branch id, advertised "during a =sandbox-retarget= response, an AHR export, or a
+    =share= action".
+  - Lines 90-93: blob node with 1 MiB chunking; =h_inode = H(kind || mode || uid || gid || mtime || xattr_root || data_root)=;
+    =h_dir= over the sorted child =h_inode= values; root = =h_dir= of =/=.
+  - Line 189: manifest tuples =(path, kind, h_inode, h_data, size)= "plus the
+    base-snapshot reference".
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  - Which side to fix is a design call: adopt one construction (the CAS crate's is
+    closer to the spec once it is made hierarchical and base32) and use it for
+    =contentId=, the manifest hash and the switch-OS fence. Otherwise amend the
+    spec.
+  - A related fidelity defect makes the REST =contentId= unstable even for
+    identical content (the persisted copy drops modes and mtimes). It is filed
+    separately:
+    =2026-12-10-rest-snapshot-content-is-materialized-without-modes-or-mtimes-so-imports-lose-executable-bits-and-identical-trees-get-new-ids.org=.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  1. Snapshot the same tree through =POST /api/v1/snapshots= and through
+     =agentharborfs_cas::Snapshot::id()=. The strings differ in encoding and value,
+     and each side's parser rejects the other's.
+  2. Create a branch and share it. The URL is
+     =agent-harbor://fs/branch/<16 hex>?host=...=, not =ah1b:...=.
+  3. A conformance test should recompute the root from a manifest by the spec's
+     algorithm and compare it with the snapshot's =contentId=.

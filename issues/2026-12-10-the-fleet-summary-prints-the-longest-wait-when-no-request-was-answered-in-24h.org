@@ -1,0 +1,67 @@
+#+TITLE: Both fleet summary presentations print the longest wait when the server records answers but none was answered in 24 h, where the spec prints nothing
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: webui/app/src/components/fleet-pulse/fleet-pulse-vm.ts (=responseStat=), crates/ah-background/src/fleet_popup/derive.rs (=response_stat=), crates/ah-background/src/fleet_popup/view_model.rs (=Facts::new=)
+  :spec: specs/Fleet-Balance/Fleet-Summary.md § Vital signs → Operator response latency
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-fb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Both presentations pick the glance's latency the same way:
+  - the WebUI's =responseStat= uses G6's median only when
+    =median_seconds !== null=, else the longest wait now (hourglass);
+  - the tray's =response_stat(median, oldest)= gets
+    =reads.response_times.ready().and_then(|r| r.median_seconds)=, so a
+    served G6 with a =null= median also falls through to =Oldest=.
+
+  So once a server serves G6, a day with no answered request shows
+  "longest wait 12m" (tray header), "oldest 12m" (tray and dialog sessions
+  line) and the hourglass with 12m (strip). Per the spec the glance prints
+  nothing then. The fallback was meant only while G6 is a gap.
+
+* Expected
+
+  Lines 524-527: "the glance prints the median after a reply-arrow icon
+  ('4m'). With no answered request in the window it prints nothing."
+
+  Lines 529-534: the longest wait is printed "until" the server records
+  answers (gap G6).
+
+  Design status row (line 57): "the longest wait until G6 is served".
+  Fleet-Popup.md lines 220-222: "('longest wait 12m' until the server
+  records answers)".
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - =specs/Fleet-Balance/Fleet-Summary.md=: lines 57, 519-534
+  - =specs/Fleet-Balance/Fleet-Popup.md=: lines 220-222
+  - =webui/app/src/components/fleet-pulse/fleet-pulse-vm.ts=: lines 553-569 (=responseStat=)
+  - =webui/app/src/components/fleet-pulse/FleetPulseStrip.tsx=: lines 220-231 (the strip prints it)
+  - =crates/ah-background/src/fleet_popup/derive.rs=: lines 872-880 (=response_stat=)
+  - =crates/ah-background/src/fleet_popup/view_model.rs=: lines 462 and 499 (=Facts::new=), 547-551, 718-722
+
+* Related
+
+  None found (searched issues/ for "response time", "longest wait",
+  "median"; audit-claim check on =fleet-pulse-vm.ts=). No server serves G6
+  yet, so nobody sees this today.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A VM test with =responseTimes= ready as ={count: 0, median_seconds: null}=
+  and one inbox item 12 minutes old. It fails today: =responseStat()= is
+  ={kind: 'oldest'}=. It passes when the result is =null=. The same for the
+  tray: =Facts::new= with that G6 gives =response= = =None=. Negative
+  control: with G6 =Unavailable=, both still print the longest wait.

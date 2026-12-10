@@ -1,0 +1,58 @@
+#+TITLE: Windows `~/.config` user-config precedence resolves `~` from `HOME`, which is normally unset on Windows
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a29
+  :area: crates/config-core/src/paths.rs (platform_user_config_path)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-2, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =platform_user_config_path= (=crates/config-core/src/paths.rs:559-572@0abed1535a29=), Windows arm:
+  #+begin_src rust
+  let home_config = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "C:\\".into()))
+      .join(".config").join("agent-harbor").join("config.toml");
+  if home_config.exists() { home_config } else { /* %APPDATA% */ }
+  #+end_src
+  A standard Windows session does not set =HOME=, so the code checks
+  =C:\.config\agent-harbor\config.toml= rather than =%USERPROFILE%\.config\...=. The same
+  file's =home_dir()= (=paths.rs:502=) already falls back from =HOME= to =USERPROFILE=, and
+  the ="xdg"= and =~/= resolution use it, so only this arm is inconsistent.
+
+  Severity: Windows only: a user's ~/.config/agent-harbor/config.toml is
+  silently ignored and %APPDATA% is used instead.
+
+* Expected
+
+  =specs/Configuration.md:10@0abed1535a29= (§Overview): "Precedence for =~/.config= over
+  =%APPDATA%= on Windows only when both are present." =specs/Configuration.md:24@0abed1535a29=
+  (§"Locations (by scope)", Windows user): "=%APPDATA%/agent-harbor/config.toml= (precedence is
+  given to =~/.config= when both exist ...)". On Windows, =~= is the user profile directory.
+
+* Evidence
+
+  Found by reading code at 0abed1535a29; nothing was run. Re-checked unchanged
+  at 3ea0520f0533.
+
+  - Read =paths.rs:500-585=.
+  - Minor, related: the Linux arm uses =XDG_CONFIG_HOME= even when it is set but empty, which
+    gives the relative path =agent-harbor/config.toml=. =xdg_user_config_path= (=paths.rs:509=)
+    ignores an empty value.
+
+* Related
+
+  - specs/Configuration.md §"Choosing the user configuration location" ("platform" value)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea (Windows CI): with =HOME= unset, =USERPROFILE= set to a temp dir that contains
+  =.config\agent-harbor\config.toml=, and =APPDATA= set to another temp dir that contains a
+  config, =platform_user_config_path()= should return the =USERPROFILE= file. Today it returns
+  the =APPDATA= one. This is inferred from the code; no Windows host was used.

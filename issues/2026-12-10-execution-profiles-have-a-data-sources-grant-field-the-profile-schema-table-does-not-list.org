@@ -1,0 +1,45 @@
+#+TITLE: Execution profiles have a =data-sources= grant field (merge: intersect) that the Execution-Profiles schema table does not list
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: crates/ah-execution-profiles/src/rules.rs, specs/Execution-Profiles.md
+  :kind: stale
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =crates/ah-execution-profiles/src/rules.rs:77@3f2dea326c= defines a
+  =data-sources= field with an intersect merge rule (tests:
+  =crates/ah-execution-profiles/tests/sds7_data_source_grant.rs=).
+
+  Severity: low. Unspecified field.
+
+* Expected
+
+  =specs/Execution-Profiles.md= "Profile schema" table (:44-77@3f2dea326c)
+  lists every key and says "an unknown key fails the layer's validation";
+  it should list =data-sources= and its rule.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only.
+
+* Related
+
+  - =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, finding EP-1.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate this: it is documentation text the code
+  has moved past. It is confirmed by an independent reader re-checking the
+  quotes in * Observed against the cited code at the current tip, and
+  closed by the edit to the document.
