@@ -301,7 +301,9 @@ _Approved 2026-12-07 by ZK (mobile-pwa, Phone-PWA design from the plan)._
 
 **Proposed (for operator approval, 2026-12-10; replaces "The screen is off unless needed" and "The
 screen is used for" above, and "keeping only the power menu" in what the Device Owner sets):**
-privacy finding #139b. The terminal listens with its screen off and shows no indicator. Home
+privacy finding #139b
+([record](../issues/2026-12-10-the-android-terminal-listens-with-its-screen-off-and-no-listening-indicator-which-voice-apps-forbids.org)).
+The terminal listens with its screen off and shows no indicator. Home
 turns the screen off seconds after it starts the microphone service, and Lock Task keeps only the
 power menu, which hides the status bar's notification icons. The app also does not hold
 `POST_NOTIFICATIONS`, and without it Android 13 and later list a foreground service's notification

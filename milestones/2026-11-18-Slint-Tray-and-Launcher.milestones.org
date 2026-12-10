@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :next_steps: STL-M1 to STL-M3 are landed; STL-M4 is in flight. OPERATOR PRIORITY (2026-11-19): the fleet-wide live stats and the Fleet popup come next, in this order: STL-M12, STL-M13, STL-M14 and the Fleet-Balance feed plan in parallel (FBAL-M0 to FBAL-M3, then FBAL-M4 and FBAL-M5), then STL-M22 (the popup's remedies). Everything else (STL-M5 to STL-M11, M15 to M19, Windows M20 and M21) waits behind them.
-  :last_updated: 2026-11-19
+  :last_updated: 2026-12-10
   :current_milestone: STL-M0
   :executive_summary: The Slint Background Process (crates/ah-background) already has the launcher, tray icon, fleet menu, voice dictation and autostart; this plan closes the audited gaps: web chat sends nothing, the Fleet popup and its balance feed do not exist, hotkey failure kills the tray, always-on voice predates the Manager-name design.
   :status: planned
@@ -991,6 +991,45 @@
 
 *** Modules to Study & Entry Points
     - =specs/Fleet-Balance/Remedies.md= (Ranking, Prices) and =specs/Fleet-Balance/Fleet-Popup.md= Remedies.
+
+** STL-M23: Always-on input waits for a confirmed read-back, never creates a task
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :requires: os.macos os.linux
+   :END:
+
+   Added 2026-12-10 for the security finding #138
+   (=issues/2026-12-10-auto-submit-and-go-ahead-now-phrases-let-an-ambient-desk-wake-commit-without-waiting-for-ok.org=).
+   The always-on listener (=crates/ah-background/src/audio.rs=,
+   =spawn_always_on_listener_with_capture=) runs
+   =ah task create --voice-prompt-file … --voice-required-leader …=, and
+   =ah-cli= launches the task once the transcript starts with the leader
+   phrase: an utterance heard
+   by the always-on microphone creates an agent task with no read-back and no
+   confirmation. Voice-Activation.md says that utterance "is read back before
+   it is sent", and Voice-Read-Back.md § "Ambient input waits for the enrolled
+   user" (Proposed) says how it is confirmed. A cloud task of its own: it
+   changes =ah-background= and =ah-cli=.
+
+*** Deliverables
+    - [ ] Tests first, with a recording mock =AudioCommandRunner= and a scripted =DesktopAudioCapture=.
+    - [ ] The always-on path hands its transcript to a pending ambient read-back (=input_mode = 'ambient'=) and runs no command that creates a task.
+    - [ ] The task is created only on the confirmation Voice-Read-Back.md requires for ambient input (by default a confirm on the device), with the read-back's latest text; an expired or cancelled read-back creates nothing.
+    - [ ] The =ah-cli= test that asserts the direct launch (=voice_prompt_file_transcript_is_launched_task_content_with_mock_manager=) changes with the fix.
+
+*** Verification
+    - test_name: test_always_on_input_creates_a_pending_read_back_not_a_task
+      description: A capture that starts with the leader phrase leaves a pending ambient read-back and the mock runner records no =task create=. Mutation: restoring the direct =task create= launch makes it fail.
+      status: pending
+
+    - test_name: test_always_on_read_back_creates_the_task_only_on_a_device_confirm
+      description: A confirm on the device creates the task with the read-back's latest text; a spoken OK under the default =ambient_confirm = "device"=, an expired read-back and a cancel create none.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =crates/ah-background/src/audio.rs= (=spawn_always_on_listener_with_capture=, =voice_prompt_file_args=) and =crates/ah-cli/src/task.rs= (=apply_required_voice_leader=).
+    - =specs/Voice-Read-Back.md= § "Ambient input waits for the enrolled user" and its ambient gates.
 
 * References
   - =~/ah/tray-audit.md=: the audit tables this plan is derived from.

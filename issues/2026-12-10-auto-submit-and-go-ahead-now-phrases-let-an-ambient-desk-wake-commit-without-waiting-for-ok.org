@@ -1,0 +1,106 @@
+#+TITLE: Ambient voice input is committed without the enrolled user's confirmation: the always-on listener creates tasks, and auto-submit and go-ahead-now phrases skip the OK
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 84784f626d
+  :area: crates/ah-background/src/audio.rs, crates/ah-cli/src/task.rs, specs/Voice-Read-Back.md, specs/Voice-Activation.md, specs/Voice-Apps.md
+  :kind: divergence
+  :severity: high
+  :source: security finding #138 of the voice-spec campaign, 2026-12-10; the landing review of its amendment (fleet-review-1, 2026-12-10) found the always-on path live
+  :class: security
+  :END:
+
+* Observed
+
+  Read at 84784f626d, in the code:
+
+  1. =crates/ah-background/src/audio.rs=: the always-on listener,
+     =spawn_always_on_listener_with_capture= (line 721), hands each capture
+     that ends a speech segment to the CLI with the arguments
+     =voice_prompt_file_args= builds (lines 314-326) and the configured
+     leader phrase (line 300):
+     =ah task create --voice-prompt-file <capture> --voice-required-leader <leader phrase>=.
+  2. =crates/ah-cli/src/task.rs=: =apply_required_voice_leader= (lines
+     3085-3107) checks only that the transcript starts with the leader
+     phrase and strips it; the rest becomes the prompt of the task that
+     =ah task create= then launches. The test
+     =voice_prompt_file_transcript_is_launched_task_content_with_mock_manager=
+     (line 5219) asserts that the transcript becomes the launched task's
+     content.
+  3. Nothing on that path reads the text back, waits for a confirmation or
+     verifies the speaker, so every captured utterance that starts with the
+     leader phrase creates an agent task, whoever spoke it, wherever the
+     resident-mode key =background.always-on-voice= is on
+     (=crates/ah-background/src/always_on.rs=, =ALWAYS_ON_VOICE_KEY=).
+
+  In the specs, at the branch's base e7c6710207:
+
+  4. =specs/Voice-Read-Back.md= lets =auto_submit = true= and the
+     go-ahead-now closing phrases commit dictated input without an OK, and
+     does not tell input heard by an always-on microphone (ambient input)
+     from input the user started on purpose, so a desk wake heard while
+     the user is present could commit with no confirmation from the user.
+
+* Expected
+
+  =specs/Voice-Activation.md= § "Always-On Listening" (approved 2026-11-27
+  and 2026-11-29, voice-apps questions 2, 3 and 5), on an utterance after
+  the always-on wake: "Either way it is read back before it is sent
+  ([Voice Read-Back](Voice-Read-Back.md))." =specs/Voice-Read-Back.md= §
+  "Going Ahead or Waiting for OK" (approved 2026-11-24): a dictation waits
+  for the user's OK on its read-back unless =auto_submit= says otherwise,
+  and "=false=, the default, waits for OK".
+
+  Proposed for this finding, not approved: =specs/Voice-Read-Back.md= §
+  "Ambient input waits for the enrolled user". Ambient input is committed
+  only on the enrolled user's confirmation of its latest read-back, by
+  default a confirm on the device that heard it; =auto_submit= and the
+  go-ahead-now phrases never apply to it.
+
+* Evidence
+
+  Inferred from reading; nothing was run. The code was read at 84784f626d
+  and, by the landing review, at f358c1fb7f. =crates/ah-background/src/audio.rs=
+  has no read-back step (no match for =read.?back= in the file), and the
+  =--voice-prompt-file= path of =crates/ah-cli/src/task.rs= goes from the
+  transcript, through =apply_required_voice_leader=, to the task's prompt.
+
+* Suggested direction
+
+  A separate cloud task, because it changes =ah-background= and =ah-cli=,
+  which the specification change does not build: the always-on path hands
+  its transcript to a pending ambient read-back (=input_mode = 'ambient'=)
+  and creates nothing until the confirmation the Proposed section requires
+  arrives. Planned as STL-M23 in
+  =milestones/2026-11-18-Slint-Tray-and-Launcher.milestones.org=.
+
+* Related
+
+  - =specs/Voice-Read-Back.md= § "Ambient input waits for the enrolled user"
+    and its ambient gates (Proposed, this finding).
+  - =specs/Voice-Apps.md= § "Threats and Privacy", row T1.
+  - =milestones/2026-11-18-Slint-Tray-and-Launcher.milestones.org=, STL-M23.
+  - =milestones/2026-11-25-Spec-Review-Campaign.data/questions/Q-218.md=,
+    the same question raised by the spec review.
+  - =issues/2026-12-10-the-android-terminal-listens-with-its-screen-off-and-no-listening-indicator-which-voice-apps-forbids.org=,
+    the other voice finding of the same day with live code.
+
+* Confirmation
+
+  Not yet confirmed. The test asserts the expected behaviour, so it fails
+  today for the stated reason. In =crates/ah-background= (the audio
+  module's tests), on Linux and macOS, with a recording mock
+  =AudioCommandRunner= and a scripted =DesktopAudioCapture= whose capture
+  transcribes to a phrase that starts with the configured leader phrase:
+
+  1. The always-on listener runs no command that creates a task: the mock
+     records no =task create= invocation, and the transcript is handed to
+     a pending ambient read-back instead. Today the mock records
+     =task create --voice-prompt-file … --voice-required-leader …=.
+  2. A confirm on the device commits that read-back, and only then is the
+     task created, with the read-back's latest text.
+  3. The mutation that restores the direct =task create= launch makes the
+     test fail. The existing =ah-cli= test that asserts the direct launch
+     changes with the fix.

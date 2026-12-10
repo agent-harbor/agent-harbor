@@ -238,7 +238,10 @@ its input is ambient too, so `auto_submit` and the go-ahead-now phrases are off 
 Explicit input is unchanged.
 
 _Proposed 2026-12-10 for the security finding #138 (the auto-submit and go-ahead-now phrases let an
-ambient desk wake commit without waiting for OK); not approved._
+ambient desk wake commit without waiting for OK); not approved._ The finding's record,
+[#138](../issues/2026-12-10-auto-submit-and-go-ahead-now-phrases-let-an-ambient-desk-wake-commit-without-waiting-for-ok.org),
+names the code that commits ambient input today: the always-on listener creates a task from any
+utterance that starts with the leader phrase, with no read-back.
 
 ## Answering a Read-Back
 

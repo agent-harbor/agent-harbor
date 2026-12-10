@@ -1,0 +1,103 @@
+#+TITLE: The Android terminal listens with its screen off and no visible listening indicator, which Voice Apps forbids
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 84784f626d
+  :area: apps/android-terminal/core/src/main/kotlin/com/agentharbor/terminal/core/Core.kt, apps/android-terminal/app/src/main/kotlin/com/agentharbor/terminal/HomeActivity.kt, apps/android-terminal/app/src/main/AndroidManifest.xml, specs/Phone-PWA.md, specs/Voice-Apps.md
+  :kind: contradiction
+  :severity: medium
+  :source: privacy finding #139b of the voice-spec campaign, 2026-12-10; the landing review of its amendment (fleet-review-1, 2026-12-10)
+  :class: security
+  :END:
+
+* Observed
+
+  Read at 84784f626d:
+
+  1. =apps/android-terminal/core/src/main/kotlin/com/agentharbor/terminal/core/Core.kt=:
+     =BootPolicy.onHomeResumed= (lines 105-110) returns
+     =START_MIC_SERVICE_THEN_SCREEN_OFF= when capture is enabled and the
+     microphone service is not running, and =SCREEN_OFF= when it is
+     (=HomeAction=, line 87). =HomeActivity.kt= (lines 53-55) starts
+     =MicService= and then turns the screen off through
+     =DevicePolicyApplier.screenOff()=, which calls
+     =DevicePolicyManager.lockNow()= (=DevicePolicyApplier.kt=, lines
+     29-30). The service keeps capturing with the screen off.
+  2. =DevicePolicyPlan.forTerminal= (=Core.kt=, lines 70-82) sets the Lock
+     Task features to =GLOBAL_ACTIONS= only (line 73), so the status bar
+     shows neither system information nor notification icons, and sets
+     =stayOnWhilePluggedIn = false= and =screenOffTimeoutMs = 15_000=
+     (lines 77-78).
+  3. =apps/android-terminal/app/src/main/AndroidManifest.xml= does not
+     declare =POST_NOTIFICATIONS= (target SDK 34), so from Android 13 the
+     microphone service's ongoing notification (=MicService.kt=, lines
+     64-69) is listed in the Task Manager only.
+  4. So while the terminal listens, its screen is normally off and no
+     indicator is visible. =CoreTest.kt= (line 69) asserts this behaviour.
+     It implements the approved =specs/Phone-PWA.md= text ("The screen is
+     off unless needed", from the operator's request of 2026-11-29,
+     approved 2026-12-01), which contradicts the approved indicator rule
+     of =specs/Voice-Apps.md=.
+
+* Expected
+
+  =specs/Voice-Apps.md= § "Voice Endpoints" (approved 2026-11-27): "The
+  indicator follows Voice Activation's goal that no audio is captured
+  without a visible recording indicator: a device with a screen shows a
+  persistent listening mark; [...] An always-on endpoint with none of these
+  is not allowed." =specs/Voice-Activation.md=: "No audio is captured
+  without a visible recording indicator."
+
+  Proposed for this finding, not approved: =specs/Phone-PWA.md= § "The
+  listening indicator". The terminal captures only while its screen is on
+  and shows the listening mark, and keeps its notification and Android's
+  microphone indicator visible. Which indicator replaces the dark screen is
+  an open decision for the operator, listed under =specs/Voice-Apps.md= §
+  "Threats and Privacy".
+
+* Evidence
+
+  Inferred from reading; nothing was run (no device or emulator was used).
+  What Android does without =POST_NOTIFICATIONS= and with each Lock Task
+  feature is taken from Android's documentation, cited in the Proposed
+  section.
+
+* Suggested direction
+
+  A separate task in =apps/android-terminal=, once the operator has chosen
+  the indicator: =BootPolicy= never turns the screen off while capture is
+  enabled; =MicService= stops capture within 1 s of the display going off;
+  the policy plan keeps the system-information, notifications and Home
+  Lock Task features; and the manifest declares =POST_NOTIFICATIONS=,
+  which the Device Owner then grants.
+
+* Related
+
+  - =specs/Phone-PWA.md= § "The listening indicator" (Proposed, this
+    finding), acceptance criteria P2a to P2d.
+  - =specs/Voice-Apps.md= § "Threats and Privacy", row P2 and criterion P2e.
+  - =issues/2026-12-10-auto-submit-and-go-ahead-now-phrases-let-an-ambient-desk-wake-commit-without-waiting-for-ok.org=,
+    the other voice finding of the same day with live code.
+
+* Confirmation
+
+  Not yet confirmed. The tests assert the expected behaviour, so the first
+  fails today for the stated reason:
+
+  1. In =apps/android-terminal/core/src/test/kotlin/com/agentharbor/terminal/core/CoreTest.kt=,
+     on the JVM (criterion P2d): with capture enabled, =onHomeResumed=
+     returns no action that turns the screen off, and
+     =DevicePolicyPlan.forTerminal= holds the system-information,
+     notifications and Home features. Today it returns
+     =START_MIC_SERVICE_THEN_SCREEN_OFF= and =GLOBAL_ACTIONS= only. The
+     mutation that restores =START_MIC_SERVICE_THEN_SCREEN_OFF= makes it
+     fail once the fix lands; the test at line 69 changes with the fix.
+  2. On an emulator with the app as Device Owner (P2a): turning the display
+     off while the service captures leaves no active recording
+     configuration within 1 s.
+  3. After provisioning (P2c): the manifest declares
+     =POST_NOTIFICATIONS=, the permission is granted, and the service's
+     notification and Android's microphone indicator show in the status
+     bar while it captures.

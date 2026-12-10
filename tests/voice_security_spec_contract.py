@@ -9,9 +9,11 @@ The findings of 2026-12-10 were answered in the specs as Proposed text:
 * #138 (security): the auto-submit and go-ahead-now phrases let an ambient
   desk wake commit input to an agent session without waiting for OK. The
   amendment: `auto_submit` and the go-ahead-now phrases never apply to
-  ambient input, and only the enrolled user's confirmation (a confirm on the
-  device, or a spoken OK that passes the user's speaker verification) commits
-  it (specs/Voice-Read-Back.md, "Ambient input waits for the enrolled user").
+  ambient input, and only the user's own confirmation of the latest read-back
+  commits it: by default a confirm on the device, never injected input; a
+  spoken OK in the user's verified voice only by the user's opt-in and within
+  30 s; an unconfirmed read-back expires (specs/Voice-Read-Back.md, "Ambient
+  input waits for the enrolled user").
 * #139a (privacy): a child voice-app session's speech reached the hosted
   correction model and the on-disk correction log. The amendment: a
   child-audience session corrects on the device with strategies 1 to 3, writes
@@ -24,6 +26,11 @@ The findings of 2026-12-10 were answered in the specs as Proposed text:
   visible, and a terminal that stops capturing is raised to the operator
   (specs/Phone-PWA.md, "The listening indicator"; specs/Voice-Apps.md, "Voice
   Endpoints" and "Health").
+
+#138 and #139b describe code that runs today, so each has an issue record
+under issues/, which the specs cite and the contract reads like a spec: a
+record that is deleted, or whose confirmation stops asserting the expected
+behaviour, fails it. #139a describes no code yet and has no record.
 
 Each RULE names a spec, the text that must be in it and what that text stands
 for. Text is matched with its whitespace collapsed, so rewrapping a paragraph
@@ -66,8 +73,19 @@ APPS = "specs/Voice-Apps.md"
 ACTIVATION = "specs/Voice-Activation.md"
 TRANSCRIPTION = "specs/Voice-Transcription.md"
 PHONE = "specs/Phone-PWA.md"
+# The issue records of the findings whose behaviour is live in code (#139a
+# has none: no code implements it yet). Read like the specs, so a record that
+# is deleted or loses its expected behaviour fails the contract.
+ISSUE_138 = (
+    "issues/2026-12-10-auto-submit-and-go-ahead-now-phrases-let-a"
+    "n-ambient-desk-wake-commit-without-waiting-for-ok.org"
+)
+ISSUE_139B = (
+    "issues/2026-12-10-the-android-terminal-listens-with-its-scre"
+    "en-off-and-no-listening-indicator-which-voice-apps-forbids.org"
+)
 
-SPECS = (READ_BACK, APPS, ACTIVATION, TRANSCRIPTION, PHONE)
+SPECS = (READ_BACK, APPS, ACTIVATION, TRANSCRIPTION, PHONE, ISSUE_138, ISSUE_139B)
 
 
 @dataclass(frozen=True)
@@ -371,6 +389,57 @@ RULES: tuple[Rule, ...] = (
         "On a fixture clock, an ambient read-back that nothing confirms is cancelled 120 s after "
         "its latest presentation.",
         "an acceptance gate: a pending ambient read-back expires",
+    ),
+    # --- the records of the live findings, and the specs' citations of them ---
+    Rule(
+        "REC.138-cited",
+        READ_BACK,
+        f"[#138](../{ISSUE_138}), names the code that commits ambient input today",
+        "the ambient-input section cites the #138 record",
+    ),
+    Rule(
+        "REC.139b-cited",
+        PHONE,
+        f"privacy finding #139b ([record](../{ISSUE_139B})).",
+        "the listening-indicator section cites the #139b record",
+    ),
+    Rule(
+        "REC.threats-cite-records",
+        APPS,
+        "T1 and P2 describe code that runs today, and their records name it: "
+        f"[#138](../{ISSUE_138}) and [#139b](../{ISSUE_139B}).",
+        "the threat table cites both records",
+    ),
+    Rule(
+        "REC.p1-has-no-record",
+        APPS,
+        "P1 has no record: no code implements a child audience, a correction log or a hosted "
+        "correction pass yet",
+        "the threat table says why #139a has no record",
+    ),
+    Rule(
+        "REC.138-security",
+        ISSUE_138,
+        ":class: security",
+        "the #138 record is a security record",
+    ),
+    Rule(
+        "REC.138-expected",
+        ISSUE_138,
+        "The always-on listener runs no command that creates a task",
+        "the #138 record's confirmation asserts the expected behaviour",
+    ),
+    Rule(
+        "REC.139b-security",
+        ISSUE_139B,
+        ":class: security",
+        "the #139b record is a security record",
+    ),
+    Rule(
+        "REC.139b-expected",
+        ISSUE_139B,
+        "with capture enabled, =onHomeResumed= returns no action that turns the screen off",
+        "the #139b record's confirmation asserts the expected behaviour",
     ),
     # --- #139a: a child-audience session's speech stays on the device ---
     Rule(
@@ -809,6 +878,30 @@ MUTATIONS: tuple[Mutation, ...] = (
         READ_BACK,
         "**Synthetic input is not a device confirm.**",
         "",
+    ),
+    Mutation(
+        "rec-138-citation-dropped",
+        READ_BACK,
+        f"[#138](../{ISSUE_138}),",
+        "#138,",
+    ),
+    Mutation(
+        "rec-139b-citation-dropped",
+        PHONE,
+        f"([record](../{ISSUE_139B})).",
+        ".",
+    ),
+    Mutation(
+        "rec-138-expected-weakened",
+        ISSUE_138,
+        "The always-on listener runs no command that creates a task",
+        "The always-on listener may run a command that creates a task",
+    ),
+    Mutation(
+        "rec-139b-expected-weakened",
+        ISSUE_139B,
+        "returns no action that turns the screen off",
+        "may return an action that turns the screen off",
     ),
     Mutation(
         "p1-correction-anywhere",
