@@ -127,8 +127,71 @@ fn display_name_for_multiplexer(id: &str) -> String {
 /// ([`onboarding_credentials_config`]): a `[credentials] storage-path` moves
 /// them, and the sign-in sync and imports write there. A caller that holds
 /// its own resolution passes it to [`detect_agents_in`] instead.
+///
+/// Resolving the configuration reads and parses the system and user files,
+/// so it runs on the blocking pool, not on the caller's runtime thread.
 pub async fn detect_agents() -> Vec<DetectedAgent> {
-    detect_agents_in(&onboarding_credentials_config()).await
+    let credentials = run_blocking(onboarding_credentials_config).await.unwrap_or_else(|err| {
+        warn!(error = %err, "configuration resolution did not run; credentials are looked for in the default location");
+        ah_credentials::CredentialsConfig::default()
+    });
+    detect_agents_in(&credentials).await
+}
+
+/// The onboarding agents: `(id, binary names, display name)`, in the order
+/// detection reports them.
+const ONBOARD_AGENT_DEFS: &[(&str, &[&str], &str)] = &[
+    ("claude-code", &["claude-code"], "Claude Code"),
+    ("codex", &["codex"], "Codex"),
+    ("copilot", &["github-copilot-cli"], "Copilot"),
+    ("gemini", &["gemini"], "Gemini"),
+    ("amp", &["amp"], "Amp Code"),
+    ("opencode", &["opencode"], "OpenCode"),
+];
+
+/// Run synchronous detection work (file reads, `PATH` lookups, `stat`s) on
+/// Tokio's blocking pool, so a slow or network filesystem never holds the
+/// caller's runtime thread. `get_agent_version` does the same for the version
+/// probe.
+///
+/// A panic in `work` is resumed on the caller, as it would have surfaced had
+/// the work run inline. The error is the one other outcome: the runtime shut
+/// down before the task ran, which each caller answers with the same
+/// fallback it uses for an unreadable store.
+async fn run_blocking<T, F>(work: F) -> Result<T, tokio::task::JoinError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    match tokio::task::spawn_blocking(work).await {
+        Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+        result => result,
+    }
+}
+
+/// Whether an agent's binary is on `PATH`, and whether a raw credential file
+/// of its own is on disk.
+#[derive(Debug, Clone, Copy)]
+struct AgentPresence {
+    available: bool,
+    system_authenticated: bool,
+}
+
+/// The `which` and `exists` checks of every agent in [`ONBOARD_AGENT_DEFS`],
+/// in its order. Synchronous: run it through [`run_blocking`]. A system file
+/// is looked for only when the agent is installed, as detection reports no
+/// credential for an agent that is not.
+fn agent_presence() -> Vec<AgentPresence> {
+    ONBOARD_AGENT_DEFS
+        .iter()
+        .map(|(id, binaries, _)| {
+            let available = binaries.iter().any(|bin| which::which(bin).is_ok());
+            AgentPresence {
+                available,
+                system_authenticated: available && check_agent_authenticated(id),
+            }
+        })
+        .collect()
 }
 
 /// [`detect_agents`] against the credential registry and vault of
@@ -138,23 +201,25 @@ pub async fn detect_agents_in(
 ) -> Vec<DetectedAgent> {
     debug!("Detecting installed agents for onboarding");
 
-    // Agent definitions: (id, binary_names, display_name)
-    let agent_defs = [
-        ("claude-code", vec!["claude-code"], "Claude Code"),
-        ("codex", vec!["codex"], "Codex"),
-        ("copilot", vec!["github-copilot-cli"], "Copilot"),
-        ("gemini", vec!["gemini"], "Gemini"),
-        ("amp", vec!["amp"], "Amp Code"),
-        ("opencode", vec!["opencode"], "OpenCode"),
-    ];
-
     // Read the registry and the sync ledger once for all agents, not per agent.
     let stored = stored_credentials(credentials).await;
 
+    // One trip to the blocking pool for all six agents' PATH and file checks.
+    let presence = run_blocking(agent_presence).await.unwrap_or_else(|err| {
+        warn!(error = %err, "agent PATH checks did not run; no agent is treated as installed");
+        vec![
+            AgentPresence {
+                available: false,
+                system_authenticated: false,
+            };
+            ONBOARD_AGENT_DEFS.len()
+        ]
+    });
+
     let mut detected = Vec::new();
 
-    for (id, binaries, display_name) in agent_defs {
-        let available = binaries.iter().any(|bin| which::which(bin).is_ok());
+    for (&(id, binaries, display_name), presence) in ONBOARD_AGENT_DEFS.iter().zip(presence) {
+        let available = presence.available;
 
         // Credential provenance, strongest first: a credential the vault sync
         // ledger records as synced, then a registry account, then a raw system
@@ -163,7 +228,7 @@ pub async fn detect_agents_in(
             (false, CredentialSource::None)
         } else if let Some(source) = stored.source_for(id) {
             (true, source)
-        } else if check_agent_authenticated(id).await {
+        } else if presence.system_authenticated {
             (true, CredentialSource::SystemImportable)
         } else {
             (false, CredentialSource::None)
@@ -301,7 +366,10 @@ async fn stored_credentials(config: &ah_credentials::CredentialsConfig) -> Store
     };
 
     // The ledger is read, never written, here: detection only reports state.
-    let synced_objects = match config.storage_dir() {
+    // `read_sync_state` is a synchronous file read, so it runs on the blocking
+    // pool.
+    let config = config.clone();
+    let synced_objects = run_blocking(move || match config.storage_dir() {
         Ok(dir) => match ah_vault::Vault::open(dir).read_sync_state() {
             Ok(state) => state.objects.into_keys().collect(),
             Err(err) => {
@@ -313,7 +381,12 @@ async fn stored_credentials(config: &ah_credentials::CredentialsConfig) -> Store
             warn!(error = %err, "credentials directory unknown; no agent is treated as vault-synced");
             Default::default()
         }
-    };
+    })
+    .await
+    .unwrap_or_else(|err| {
+        warn!(error = %err, "vault sync ledger read did not run; no agent is treated as vault-synced");
+        Default::default()
+    });
 
     StoredCredentials {
         accounts,
@@ -324,14 +397,15 @@ async fn stored_credentials(config: &ah_credentials::CredentialsConfig) -> Store
 /// Check if an agent is authenticated.
 ///
 /// This is a simplified check for onboarding purposes. Returns true if
-/// credentials appear to exist for the agent.
-async fn check_agent_authenticated(agent_id: &str) -> bool {
+/// credentials appear to exist for the agent. Synchronous (`Path::exists`):
+/// detection calls it inside [`agent_presence`], on the blocking pool.
+fn check_agent_authenticated(agent_id: &str) -> bool {
     match agent_id {
-        "claude-code" => check_claude_auth().await,
-        "codex" => check_codex_auth().await,
-        "copilot" => check_copilot_auth().await,
-        "gemini" => check_gemini_auth().await,
-        "amp" => check_amp_auth().await,
+        "claude-code" => check_claude_auth(),
+        "codex" => check_codex_auth(),
+        "copilot" => check_copilot_auth(),
+        "gemini" => check_gemini_auth(),
+        "amp" => check_amp_auth(),
         "opencode" => false, // OpenCode doesn't require auth
         _ => false,
     }
@@ -608,9 +682,11 @@ fn detect_browser_family(
 }
 
 // Agent-specific auth checks
-// These are simplified versions - full credential validation is in ah-credentials
+// These are simplified versions - full credential validation is in ah-credentials.
+// They `stat` files, so they are synchronous and run on the blocking pool
+// (through `agent_presence`), never on the runtime thread.
 
-async fn check_claude_auth() -> bool {
+fn check_claude_auth() -> bool {
     // Check for Claude config file
     if let Some(home) = dirs::home_dir() {
         let config_path = home.join(".config").join("claude").join("config.json");
@@ -620,7 +696,7 @@ async fn check_claude_auth() -> bool {
     }
 }
 
-async fn check_codex_auth() -> bool {
+fn check_codex_auth() -> bool {
     // Check for Codex auth file
     if let Some(home) = dirs::home_dir() {
         let auth_path = home.join(".codex").join("auth.json");
@@ -630,7 +706,7 @@ async fn check_codex_auth() -> bool {
     }
 }
 
-async fn check_copilot_auth() -> bool {
+fn check_copilot_auth() -> bool {
     // Check for GitHub Copilot config
     if let Some(home) = dirs::home_dir() {
         let config_path = home.join(".config").join("github-copilot").join("hosts.json");
@@ -640,12 +716,12 @@ async fn check_copilot_auth() -> bool {
     }
 }
 
-async fn check_gemini_auth() -> bool {
+fn check_gemini_auth() -> bool {
     // Check for Gemini API key
     std::env::var("GEMINI_API_KEY").is_ok()
 }
 
-async fn check_amp_auth() -> bool {
+fn check_amp_auth() -> bool {
     // Check for Amp credentials
     if let Some(home) = dirs::home_dir() {
         let config_path = home.join(".amp").join("config.json");
@@ -1025,10 +1101,10 @@ mod tests {
         assert!(claude.authenticated && claude.already_synced);
     }
 
-    // Regression test for
-    // issues/2026-11-16-onboarding-agent-detection-does-blocking-file-io-on-the-async-runtime.org:
-    // detection's synchronous file and PATH I/O must not hold the runtime
-    // thread. The user `config.toml` is a FIFO, so reading it blocks until a
+    // Regression test for the issue "Onboarding agent detection does blocking
+    // file and PATH I/O on the async runtime" (recorded 2026-11-16, closed by
+    // the fix that moved that I/O to the blocking pool): detection's
+    // synchronous file and PATH I/O must not hold the runtime thread. The user `config.toml` is a FIFO, so reading it blocks until a
     // writer opens it -- a stand-in for a configuration on a slow or network
     // filesystem. On a current-thread runtime a second future can only run
     // while detection is parked off the runtime; the writer opens the FIFO
