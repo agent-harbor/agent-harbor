@@ -43,6 +43,8 @@ pub mod llm_traffic_sources;
 pub mod login_mailboxes;
 pub mod manager_decision;
 pub mod named_starting_points;
+/// Per-call-nonce envelopes for untrusted text in an agent prompt.
+pub mod nonce_envelope;
 pub mod org;
 pub mod person_passkeys;
 pub mod plan_worth;
@@ -122,6 +124,9 @@ pub use login_mailboxes::{
 };
 pub use manager_decision::*;
 pub use named_starting_points::*;
+pub use nonce_envelope::{
+    ENVELOPE_NONCE_HEX_DIGITS, NONCE_REMOVED, fresh_envelope_nonce, wrap_in_nonce_envelope,
+};
 pub use person_passkeys::*;
 pub use plan_worth::*;
 pub use proposals::{

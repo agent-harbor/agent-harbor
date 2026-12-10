@@ -214,9 +214,11 @@ pub struct Session {
     roster_seen: std::collections::HashSet<String>,
     /// `true` once the multi-participant preamble has been injected in this
     /// process. Injected lazily by [`Session::deliver_as`] the first time a
-    /// *second* distinct participant is about to appear, so a solo owner session
-    /// with no sharing / bound channel never pays for it (Multi-Participant M1,
-    /// static-framing-first per `specs/Prompt-Engineering.md`).
+    /// *second* distinct participant, or an untrusted one, is about to appear,
+    /// so a solo owner session with no sharing / bound channel never pays for it
+    /// and the agent reads the nonce rule before any untrusted envelope
+    /// (Multi-Participant M1, static-framing-first per
+    /// `specs/Prompt-Engineering.md`).
     preamble_injected: bool,
 }
 
@@ -796,11 +798,19 @@ impl Session {
 
         // Static framing first (cache-stable, per Prompt-Engineering.md §7): the
         // multi-participant preamble is injected once, as a mid-session system
-        // note, the first time a *second* distinct participant is about to appear.
-        // A solo owner session (roster empty until this first sender) never pays
-        // for it.
+        // note, the first time a *second* distinct participant is about to appear,
+        // or an untrusted one. An untrusted sender's message arrives in a
+        // `<participant_message>` block bounded by a per-delivery nonce, and the
+        // preamble states the rule the nonce relies on (a block ends only at the
+        // closing tag carrying its own nonce), so the agent reads it before the
+        // first such block, even when that sender is the session's first (a
+        // session bound to a chat) or was seen before the preamble existed. A solo
+        // owner session (roster empty until this first sender) never pays for it.
         let mut prefix = String::new();
-        if !self.preamble_injected && is_first_appearance && !self.roster_seen.is_empty() {
+        let untrusted = from.trust == ah_rest_api_contract::ParticipantTrust::Untrusted;
+        if !self.preamble_injected
+            && ((is_first_appearance && !self.roster_seen.is_empty()) || untrusted)
+        {
             self.preamble_injected = true;
             prefix.push_str(MULTI_PARTICIPANT_PREAMBLE);
             prefix.push_str("\n\n");
@@ -815,8 +825,9 @@ impl Session {
         // System-authored join announcement, delivered before the joiner's first
         // message so the agent's context reflects the change. Emitted for a
         // participant's first appearance once the session is multi-participant
-        // aware (i.e. the preamble has been injected); the lone session opener
-        // gets no self-announcement.
+        // aware (i.e. the preamble has been injected); the lone trusted session
+        // opener gets no self-announcement, while an untrusted first sender, which
+        // brings the preamble, is announced with it.
         if is_first_appearance && self.preamble_injected {
             let announcement = render_join_announcement(&from);
             prefix.push_str(&announcement);
@@ -835,15 +846,18 @@ impl Session {
 
         // Per-message attribution framing (host-generated, sender-immutable): a
         // `[from: …]` header for trusted senders, or the untrusted
-        // `<participant_message>` envelope. Record the framing marker for audit,
-        // then deliver the framed body so the agent actually receives it.
+        // `<participant_message>` envelope, bounded by a nonce drawn for this
+        // delivery. Render it once, record its first line (the header, or the
+        // opening tag with that nonce) as the framing marker for audit, then
+        // deliver the framed body so the agent actually receives it.
+        let rendered = render_attributed_message(&from, message);
         self.emit(SessionEvent::context_injection(
             ContextInjectionTag::Attribution,
             Some(&from.participant_id),
-            attribution_framing_marker(&from),
+            attribution_framing_marker(&rendered),
             now,
         ));
-        let mut framed = format!("{prefix}{}", render_attributed_message(&from, message));
+        let mut framed = format!("{prefix}{rendered}");
         // Another agent's message opens with its tag line whatever context
         // the host adds ahead of it, so a turn it starts is never read as the
         // operator's own (ANC-AREQ7, "The fallback mimics the fleet tooling").
