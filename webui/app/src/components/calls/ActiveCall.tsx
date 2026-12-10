@@ -25,6 +25,7 @@ import type { CallMedia } from '../../lib/voice/calls/media';
 import { createCallActivation } from '../../lib/voice/calls/activation';
 import type { AnsweredCall } from '../../lib/voice/calls/rings';
 import { CallBar, CallPanel, type CallMicrophoneState } from './CallPanel';
+import { LargeScreenCall } from './large-screen/LargeScreenCall';
 
 export interface ActiveCallProps {
   answered: AnsweredCall;
@@ -45,6 +46,10 @@ export interface ActiveCallProps {
   panelPlace?: (() => HTMLElement | undefined) | undefined;
   /** Whether the panel is open (not collapsed into the bar), so it wants a place. */
   onPanelOpen?: ((open: boolean) => void) | undefined;
+  /** Large-screen mode on this device (WCALL-AREQ9): the call alone, over the page. */
+  largeScreen?: (() => boolean) | undefined;
+  /** In large-screen mode, a ring while the call shows: a banner in the call's flow. */
+  ring?: JSX.Element | undefined;
   /** The call's ViewModel, shared with the shell's pages; `undefined` once it is gone. */
   onCallVM?: ((vm: CallVM | undefined) => void) | undefined;
 }
@@ -138,7 +143,7 @@ export function ActiveCall(props: ActiveCallProps): JSX.Element {
     </>
   );
 
-  return (
+  const docked = () => (
     <Show
       when={panelOpen()}
       fallback={
@@ -198,6 +203,29 @@ export function ActiveCall(props: ActiveCallProps): JSX.Element {
           </Portal>
         )}
       </Show>
+    </Show>
+  );
+  // Large-screen mode shows the call alone, over the page: no panel, no bar.
+  return (
+    <Show when={props.largeScreen?.()} fallback={docked()}>
+      <div
+        class="fixed inset-0 z-[60] overflow-auto bg-surface-page"
+        data-testid="active-call-large"
+      >
+        <LargeScreenCall vm={vm} microphone={microphone()} ring={props.ring} />
+        <Show when={ended()}>
+          <div class="flex justify-center pb-[5vh]" data-display="large">
+            <button
+              type="button"
+              class="inline-flex min-h-[3.75vw] items-center rounded-lg border-[0.2vw] border-border-interactive bg-surface-page px-[1.5vw] text-[1.667vw] font-semibold text-primary focus-ring"
+              onClick={() => props.onDismiss()}
+              data-testid="active-call-large-close"
+            >
+              Close
+            </button>
+          </div>
+        </Show>
+      </div>
     </Show>
   );
 }

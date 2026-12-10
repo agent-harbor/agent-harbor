@@ -291,7 +291,7 @@ The install script currently supports:
 | Distribution       | Package Manager | Status       |
 | ------------------ | --------------- | ------------ |
 | Ubuntu 20.04+      | APT             | Supported    |
-| Debian 11+         | APT             | Supported    |
+| Debian 12+         | APT             | Supported    |
 | Fedora 38+         | DNF             | Supported    |
 | RHEL/CentOS 8+     | DNF/YUM         | Supported    |
 | Rocky/AlmaLinux 8+ | DNF/YUM         | Supported    |

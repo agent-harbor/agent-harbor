@@ -1,0 +1,44 @@
+#+TITLE: The VS Code extension PRD states engine =^1.95.0=, while the extension has required =^1.107.0= since its scaffold
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= @ 77812d49bf; =ide-plugins/vscode/package.json= since 288d52fb60 (2026-05-14)
+  :area: =specs/Editor-Support/VS-Code-Extension-PRD.md= § Compatibility (line 779), =ide-plugins/vscode/package.json= (=engines.vscode=)
+  :kind: spec drift
+  :severity: low
+  :END:
+
+* Observed
+
+  The PRD's Compatibility section says: "*VS Code*: minimum engine =^1.95.0=
+  (December 2024)", marked =[status:proposed]=. The extension that ships declares
+  ="engines": { "vscode": "^1.107.0" }= in =ide-plugins/vscode/package.json=,
+  and has since the M4 daemon scaffold (288d52fb60, "feat(editor): add VS Code M4
+  daemon scaffold", 2026-05-14). That commit is the only one that changed the
+  engine range. The PRD line has read =^1.95.0= since at least 401c94800c
+  (2026-09-18), the restructure that moved it to this path.
+
+  The two disagree, so a reader of the PRD gets a floor the code does not honour:
+  VS Code 1.95 to 1.106 refuse to install the extension.
+
+  Found while writing =specs/Localization.md= (L10N). The localization spec's
+  =vscode.l10n= design needs only VS Code 1.73, so it works under either range;
+  the L10N branch changed the PRD line only to stop citing =vscode.l10n= as a
+  reason for the floor, and left the number alone because it is not a
+  localization change.
+
+* Expected
+
+  The PRD states =^1.107.0=, the range the shipped extension requires, with the
+  reasons that hold for it. If a lower floor is wanted instead, that is a code
+  change to =package.json= and its tests, decided separately.
+
+* Evidence
+
+  - =git log -G'"vscode": "\^' -- ide-plugins/vscode/package.json= lists only
+    288d52fb60.
+  - =git show 77812d49bf:ide-plugins/vscode/package.json= shows ="vscode": "^1.107.0"=.
+  - =specs/Editor-Support/VS-Code-Extension-PRD.md:779= at 77812d49bf shows
+    =^1.95.0=.
