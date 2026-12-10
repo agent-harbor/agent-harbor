@@ -405,6 +405,105 @@ async fn late_patch_id(log: &mut TestLog, db: &Database) {
     assert_eq!(ledger.commits(&alice).await.unwrap().len(), 2);
 }
 
+/// A patch-less observation of a commit id a rebase moved the row away from
+/// (issue 2026-12-04, "a patch-less badge observation of a rebased-away
+/// commit id adds a second ledger row"): the commit event of a session can
+/// reach the server before its patch id event (`specs/Live-Upgrades.md`
+/// LU-AREQ7), after a rebase already moved the row to a newer id. No row
+/// holds the old id any more and the observation carries no patch id, but an
+/// earlier observation of that id gave it one (§2 "Joining a commit's
+/// observations to its row"), so it is the same change: it joins the moved
+/// row instead of counting a second time.
+async fn rebased_away_without_patch_id(log: &mut TestLog, db: &Database) {
+    let ledger = BadgeLedgerStore::new(db.pool());
+    let alice = user();
+    let none = BadgeOrgExclusions::default();
+
+    let original = commit("s1", 'a', '1', Some('p'), (10, 3), 1_000);
+    assert_eq!(
+        ledger.record_commit(&by(&alice), &original).await.unwrap(),
+        CommitLedgerOutcome::Counted
+    );
+    let rebased = commit("s2", 'a', '2', Some('p'), (11, 4), 2_000);
+    assert_eq!(
+        ledger.record_commit(&by(&alice), &rebased).await.unwrap(),
+        CommitLedgerOutcome::SameChange,
+        "the rebase moves the row to the newer id"
+    );
+    // Session 3's commit event for the old id, before its patch id event.
+    let late_bare = commit("s3", 'a', '1', None, (12, 5), 1_500);
+    assert_eq!(
+        ledger.record_commit(&by(&alice), &late_bare).await.unwrap(),
+        CommitLedgerOutcome::SameChange,
+        "the old id's patch id is known from its earlier observation"
+    );
+    let rows = ledger.commits(&alice).await.unwrap();
+    log.record(format!("rebased-away ledger: {rows:#?}"));
+    assert_eq!(rows.len(), 1, "one change, one row: {rows:#?}");
+    let row = &rows[0];
+    assert_eq!(row.patch_id_sha256, Some(hex('p')));
+    assert_eq!(
+        row.commit_sha,
+        sha('2'),
+        "the most recently observed id stays (the late observation is older)"
+    );
+    assert_eq!(
+        (row.lines_added, row.lines_removed),
+        (10, 3),
+        "a later observation never adds lines"
+    );
+    assert_eq!(
+        (row.first_observed_at, row.last_observed_at),
+        (1_000, 2_000)
+    );
+    assert_eq!(row.first_session_id, "s1");
+    assert_eq!(
+        ledger.counted_commits(&alice, &none).await.unwrap().len(),
+        1,
+        "the change counts once"
+    );
+
+    // Its patch id event then arrives: still the same change.
+    let late_patched = commit("s3", 'a', '1', Some('p'), (12, 5), 1_500);
+    assert_eq!(
+        ledger.record_commit(&by(&alice), &late_patched).await.unwrap(),
+        CommitLedgerOutcome::SameChange
+    );
+    assert_eq!(ledger.commits(&alice).await.unwrap().len(), 1);
+
+    // A patch-less observation that is the most recent one moves the row's
+    // id back to the id it names, as any observation of the change would.
+    let newest_bare = commit("s4", 'a', '1', None, (12, 5), 3_000);
+    assert_eq!(
+        ledger.record_commit(&by(&alice), &newest_bare).await.unwrap(),
+        CommitLedgerOutcome::SameChange
+    );
+    let rows = ledger.commits(&alice).await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:#?}");
+    assert_eq!(
+        rows[0].commit_sha,
+        sha('1'),
+        "the most recently observed id"
+    );
+    assert_eq!(
+        (rows[0].first_observed_at, rows[0].last_observed_at),
+        (1_000, 3_000)
+    );
+    assert_eq!((rows[0].lines_added, rows[0].lines_removed), (10, 3));
+
+    // Control: an id never observed, without a patch id, is a new commit.
+    let unseen = commit("s5", 'a', '9', None, (4, 0), 4_000);
+    assert_eq!(
+        ledger.record_commit(&by(&alice), &unseen).await.unwrap(),
+        CommitLedgerOutcome::Counted
+    );
+    assert_eq!(ledger.commits(&alice).await.unwrap().len(), 2);
+    assert_eq!(
+        ledger.counted_commits(&alice, &none).await.unwrap().len(),
+        2
+    );
+}
+
 /// Message digests in the ledger (§ "Commit & PR Deduplication Ledger",
 /// "Commits without a patch id"): a row stores the digest it was first
 /// observed with, and a legacy row without one gains it when a later session
@@ -1498,6 +1597,7 @@ async fn all(log: &mut TestLog, db: &Database) {
     settings(log, db).await;
     commit_ledger(log, db).await;
     late_patch_id(log, db).await;
+    rebased_away_without_patch_id(log, db).await;
     message_digests(log, db).await;
     concurrent_commit_writers(log, db).await;
     request_ledger(log, db).await;

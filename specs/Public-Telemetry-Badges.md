@@ -426,7 +426,12 @@ or `/finalize`:
      recently. Otherwise a row with the same
      `patch_id_sha256` in the same repository is the same change under a new id: nothing more
      counts, and the row's `commit_sha` becomes the id observed most recently (by the event
-     `timestamp`), so replaying sessions in any order leaves the same row. Otherwise the commit
+     `timestamp`), so replaying sessions in any order leaves the same row. An observation
+     without a patch id whose commit id no row holds takes the patch id an earlier observation
+     of that id carried (one commit id has one patch id; "Joining a commit's observations to its
+     row" below) and matches the row of a rebased form by it in the same way, so a commit event
+     that reaches the server before its patch id event, after a rebase moved the row to a newer
+     id, does not count the change again. Otherwise the commit
      is new and counts. A row keeps the line counts of its first observation; the same change
      in another repository (a different `repo_fingerprint`) is a different commit, and commits
      without a patch id never match by change. A commit counts in the rolling windows at the

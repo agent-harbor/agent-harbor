@@ -581,7 +581,9 @@ impl<'a> BadgeLedgerStore<'a> {
     /// In order: the same commit id already in the ledger only widens the
     /// row's first/last observation times (and gains the patch id it lacked);
     /// otherwise the same patch id in the same repository is the same change
-    /// under a new id, whose row moves to whichever id was observed last;
+    /// under a new id, whose row moves to whichever id was observed last (an
+    /// observation without a patch id matches by the one an earlier
+    /// observation of its commit id carried, [`Self::observed_patch_id`]);
     /// otherwise the commit is new and counts. Lines are never re-read from a
     /// later observation, so a rebase never changes what the commit counted.
     ///
@@ -688,7 +690,19 @@ impl<'a> BadgeLedgerStore<'a> {
             // 2. The same change under another id. Every right-hand side
             // reads the row's old values, so the id moves only when this
             // observation is at least as recent as the last one.
-            if let Some(patch_id) = commit.patch_id_sha256.as_deref() {
+            //
+            // An observation without a patch id matches by the one an
+            // earlier observation of its commit id carried (one commit id
+            // has one patch id, §2 "Joining a commit's observations to its
+            // row"): the commit event can reach the server before its patch
+            // id event (`specs/Live-Upgrades.md` LU-AREQ7) after a rebase
+            // moved the row away from this id, and without it step 3 would
+            // count the change a second time.
+            let observed_patch_id = match patch_id {
+                Some(_) => None,
+                None => self.observed_patch_id(user_id, commit).await?,
+            };
+            if let Some(patch_id) = patch_id.or(observed_patch_id.as_deref()) {
                 let sql = portable(
                     self.pool,
                     r#"
@@ -767,6 +781,34 @@ impl<'a> BadgeLedgerStore<'a> {
         Err(Error::generic(format!(
             "badge ledger: commit write still conflicting after {LEDGER_WRITE_ATTEMPTS} attempts"
         )))
+    }
+
+    /// The patch id that an earlier observation of `commit.commit_sha` in
+    /// `commit.repo_fingerprint` by `user_id` carried, from the
+    /// organizations' observations ([`Self::record_commit_observation`]
+    /// gives every observation of a commit id the patch id any of them
+    /// carries); `None` when no observation of the id carried one.
+    async fn observed_patch_id(
+        &self,
+        user_id: &str,
+        commit: &BadgeCommitObservation,
+    ) -> Result<Option<String>> {
+        // MAX: one commit id has one patch id, so any carrier's is the one,
+        // and an aggregate always returns a row (NULL when none carries it).
+        let sql = portable(
+            self.pool,
+            "SELECT MAX(patch_id_sha256) AS patch_id_sha256 \
+             FROM badge_commit_org_observations \
+             WHERE user_id = ? AND repo_fingerprint = ? AND commit_sha = ?",
+        )
+        .await?;
+        let row = sqlx::query(&sql)
+            .bind(user_id)
+            .bind(&commit.repo_fingerprint)
+            .bind(&commit.commit_sha)
+            .fetch_one(self.pool)
+            .await?;
+        Ok(row.try_get("patch_id_sha256")?)
     }
 
     /// Fold the row of `commit.commit_sha` into the row of the repository
