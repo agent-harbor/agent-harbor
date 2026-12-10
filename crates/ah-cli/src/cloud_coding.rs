@@ -4736,28 +4736,56 @@ fn validate_repo_name(repo: &str) -> Result<()> {
 
 /// Execute the CLI wrapper script and parse JSON response
 ///
-/// This function invokes the TypeScript CLI wrapper using npx tsx and parses
-/// the JSON output. It handles errors from both the process execution and
-/// the application logic.
+/// This function invokes the TypeScript CLI wrapper with the workspace's
+/// installed tsx (`npx --no-install tsx`) and parses the JSON output. It fails
+/// with an install hint when the workspace's dependencies are missing, and
+/// handles errors from both the process execution and the application logic.
 async fn execute_cli_wrapper<T: for<'de> Deserialize<'de>>(args: &[String]) -> Result<T> {
-    // Find the script path relative to the workspace root
+    // On Windows, bare "npx" resolves to a bash shim that Rust's
+    // Command (CreateProcessW) cannot execute directly. Use "npx.cmd" instead.
+    let npx = if cfg!(windows) { "npx.cmd" } else { "npx" };
+    execute_cli_wrapper_in(&find_workspace_root()?, std::ffi::OsStr::new(npx), args)
+}
+
+/// [`execute_cli_wrapper`] for a given workspace root and `npx` program.
+fn execute_cli_wrapper_in<T: for<'de> Deserialize<'de>>(
+    workspace_root: &std::path::Path,
+    npx: &std::ffi::OsStr,
+    args: &[String],
+) -> Result<T> {
     // The CLI wrapper is located at: scripts/cloud-agents/cli-wrapper.ts
-    let workspace_root = find_workspace_root()?;
     let script_path = workspace_root.join("scripts/cloud-agents/cli-wrapper.ts");
 
     if !script_path.exists() {
         anyhow::bail!("CLI wrapper script not found at: {}", script_path.display());
     }
 
+    // tsx is a pinned root devDependency (IMPLEMENTATION_SUMMARY.md § External
+    // Dependencies). Without the workspace's installed copy, `npx` would look
+    // it up in the registry and fetch it, so the wrapper stops with the
+    // install step instead; with it, `--no-install` keeps `npx` from ever
+    // fetching. The root uses Yarn's node-modules linker (.yarnrc.yml), whose
+    // `node_modules/.bin` holds `tsx` (and `tsx.cmd` on Windows).
+    let tsx = workspace_root.join("node_modules").join(".bin").join(if cfg!(windows) {
+        "tsx.cmd"
+    } else {
+        "tsx"
+    });
+    if !tsx.is_file() {
+        anyhow::bail!(
+            "tsx is not installed in {}: run `yarn install` there first \
+             (the cloud-coding wrapper does not fetch packages at run time)",
+            workspace_root.join("node_modules").display()
+        );
+    }
+
     // Build command arguments
     let mut cmd_args = vec![script_path.to_string_lossy().to_string()];
     cmd_args.extend(args.iter().cloned());
 
-    // Execute npx tsx
-    // On Windows, bare "npx" resolves to a bash shim that Rust's
-    // Command (CreateProcessW) cannot execute directly. Use "npx.cmd" instead.
-    let npx = if cfg!(windows) { "npx.cmd" } else { "npx" };
+    // Execute the installed tsx through npx, which may not install anything.
     let output = Command::new(npx)
+        .arg("--no-install")
         .arg("tsx")
         .args(&cmd_args)
         .reliable_output()
@@ -9336,5 +9364,143 @@ mod incognito_fallback_tests {
         assert!(should_retry_without_incognito(true, &auth));
         assert!(!should_retry_without_incognito(false, &auth));
         assert!(!should_retry_without_incognito(true, &other));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod cli_wrapper_launch_tests {
+    //! The cloud-coding wrapper runs the workspace's installed tsx and never
+    //! lets `npx` fetch a package (IMPLEMENTATION_SUMMARY.md § External
+    //! Dependencies: tsx is a pinned root devDependency).
+
+    use super::execute_cli_wrapper_in;
+    use std::fs;
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    /// A unique log file for one test; its path goes in the assertion messages.
+    struct TestLog {
+        path: PathBuf,
+        file: fs::File,
+    }
+
+    impl TestLog {
+        fn new(test_name: &str) -> Self {
+            let dir = std::env::temp_dir().join("agent-harbor-test-logs/ah-cli-cloud-coding");
+            fs::create_dir_all(&dir).expect("create the test log directory");
+            let path = dir.join(format!(
+                "{test_name}-{}-{}.log",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ));
+            let file = fs::File::create(&path).expect("create the test log");
+            Self { path, file }
+        }
+
+        fn record(&mut self, message: impl AsRef<str>) {
+            writeln!(self.file, "{}", message.as_ref()).expect("write the test log");
+        }
+
+        fn hint(&self) -> String {
+            format!("log: {}", self.path.display())
+        }
+    }
+
+    /// A workspace root with the wrapper script, and an `npx` stand-in beside
+    /// it that appends its arguments to `npx-calls.log` and answers success.
+    fn workspace(root: &Path) -> PathBuf {
+        let scripts = root.join("scripts/cloud-agents");
+        fs::create_dir_all(&scripts).expect("create scripts/cloud-agents");
+        fs::write(scripts.join("cli-wrapper.ts"), "// stand-in\n").expect("write the wrapper");
+        let npx = root.join("npx-stand-in");
+        fs::write(
+            &npx,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nprintf '{{\"success\":true,\"data\":\"ran\"}}'\n",
+                root.join("npx-calls.log").display()
+            ),
+        )
+        .expect("write the npx stand-in");
+        fs::set_permissions(&npx, fs::Permissions::from_mode(0o755)).expect("chmod the stand-in");
+        npx
+    }
+
+    fn npx_calls(root: &Path) -> String {
+        fs::read_to_string(root.join("npx-calls.log")).unwrap_or_default()
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_cloud_wrapper_does_not_fetch_tsx_when_dependencies_are_missing() {
+        let mut log =
+            TestLog::new("the_cloud_wrapper_does_not_fetch_tsx_when_dependencies_are_missing");
+        let root = tempfile::tempdir().expect("create a workspace root");
+        let npx = workspace(root.path());
+        log.record(format!(
+            "workspace={} (no node_modules)",
+            root.path().display()
+        ));
+
+        let result =
+            execute_cli_wrapper_in::<String>(root.path(), npx.as_os_str(), &["list".into()]);
+        let calls = npx_calls(root.path());
+        log.record(format!("result={result:?}"));
+        log.record(format!("npx calls={calls:?}"));
+
+        let error = result.expect_err(&format!(
+            "the wrapper must refuse to run without installed dependencies; {}",
+            log.hint()
+        ));
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("yarn install") && message.contains("node_modules"),
+            "the error is the install hint, got {message:?}; {}",
+            log.hint()
+        );
+        assert!(
+            calls.is_empty(),
+            "npx must not run (it would fetch tsx), got {calls:?}; {}",
+            log.hint()
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_cloud_wrapper_runs_the_installed_tsx_with_installation_disabled() {
+        let mut log =
+            TestLog::new("the_cloud_wrapper_runs_the_installed_tsx_with_installation_disabled");
+        let root = tempfile::tempdir().expect("create a workspace root");
+        let npx = workspace(root.path());
+        let bin = root.path().join("node_modules/.bin");
+        fs::create_dir_all(&bin).expect("create node_modules/.bin");
+        fs::write(bin.join("tsx"), "#!/bin/sh\n").expect("write the installed tsx");
+        log.record(format!(
+            "workspace={} (tsx installed)",
+            root.path().display()
+        ));
+
+        let result =
+            execute_cli_wrapper_in::<String>(root.path(), npx.as_os_str(), &["list".into()]);
+        let calls = npx_calls(root.path());
+        log.record(format!("result={result:?}"));
+        log.record(format!("npx calls={calls:?}"));
+
+        assert_eq!(
+            result.ok().as_deref(),
+            Some("ran"),
+            "the wrapper runs; {}",
+            log.hint()
+        );
+        let expected = format!(
+            "--no-install tsx {} list",
+            root.path().join("scripts/cloud-agents/cli-wrapper.ts").display()
+        );
+        assert_eq!(
+            calls.trim_end(),
+            expected,
+            "the npx command line; {}",
+            log.hint()
+        );
     }
 }
