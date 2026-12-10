@@ -1385,7 +1385,9 @@ pub enum SameAccount {
 pub struct SessionInfo {
     pub session_id: String,
     pub api_key: String,
-    pub config_hash: u64, // Hash of the routing config for deduplication
+    /// Key of this session's own routing configuration in the session
+    /// manager's `config_cache`; no other session shares it.
+    pub config_hash: u64,
 }
 
 /// Session manager for dynamic routing configurations
@@ -1393,7 +1395,10 @@ pub struct SessionInfo {
 pub struct SessionManager {
     /// Map from API key to session info
     sessions: RwLock<HashMap<String, SessionInfo>>,
-    /// Map from config hash to (config, reference count)
+    /// Map from a session's configuration key to (config, reference count).
+    /// Every session has its own entry, so the count is 1 while the session
+    /// exists; the entry is removed when the session ends, expires or is
+    /// re-prepared.
     config_cache: RwLock<HashMap<u64, (SessionConfig, AtomicU32)>>,
     /// Session expiration timeout (3 days)
     session_timeout: Duration,
@@ -1535,24 +1540,39 @@ impl SessionManager {
         // - credential switching mutates it per session.
         let config_hash = self.calculate_stateful_session_config_hash(&session_config, &session_id);
 
-        // Store or update config in cache
+        // Lock `sessions` before `config_cache`, the order `end_session` and
+        // `cleanup_expired_sessions` use, so the two cannot deadlock.
+        let mut sessions = self.sessions.write().await;
         let mut config_cache = self.config_cache.write().await;
-        config_cache
-            .entry(config_hash)
-            .or_insert_with(|| (session_config, AtomicU32::new(0)))
-            .1
-            .fetch_add(1, Ordering::SeqCst);
 
-        // Create session info
+        // The key is unique per session, so an occupied slot is a 64-bit
+        // hash collision with another session. Refuse it rather than let
+        // this session silently use another session's credential.
+        match config_cache.entry(config_hash) {
+            std::collections::hash_map::Entry::Occupied(_) => {
+                return Err(Error::Config {
+                    message: format!(
+                        "session {session_id}: its routing configuration key is already in use; \
+                         prepare the session again"
+                    ),
+                });
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert((session_config, AtomicU32::new(1)));
+            }
+        }
+
         let session_info = SessionInfo {
             session_id: session_id.clone(),
             api_key: api_key.clone(),
             config_hash,
         };
 
-        // Store session
-        let mut sessions = self.sessions.write().await;
-        sessions.insert(api_key, session_info);
+        // Re-preparing an API key replaces its session: free the replaced
+        // session's configuration and the credential it holds.
+        if let Some(replaced) = sessions.insert(api_key, session_info) {
+            release_session_config(&mut config_cache, replaced.config_hash);
+        }
 
         Ok(session_id)
     }
@@ -1988,15 +2008,8 @@ impl SessionManager {
     pub async fn end_session(&self, api_key: &str) -> Result<()> {
         let mut sessions = self.sessions.write().await;
         if let Some(session_info) = sessions.remove(api_key) {
-            // Decrease reference count
             let mut config_cache = self.config_cache.write().await;
-            if let Some((_, ref_count)) = config_cache.get_mut(&session_info.config_hash) {
-                let new_count = ref_count.fetch_sub(1, Ordering::SeqCst);
-                if new_count == 0 {
-                    // Remove config if no more references
-                    config_cache.remove(&session_info.config_hash);
-                }
-            }
+            release_session_config(&mut config_cache, session_info.config_hash);
         }
         Ok(())
     }
@@ -2026,13 +2039,7 @@ impl SessionManager {
         let expired_count = expired_sessions.len();
         for api_key in expired_sessions {
             if let Some(session_info) = sessions.remove(&api_key) {
-                // Decrease reference count
-                if let Some((_, ref_count)) = config_cache.get_mut(&session_info.config_hash) {
-                    let new_count = ref_count.fetch_sub(1, Ordering::SeqCst);
-                    if new_count == 0 {
-                        config_cache.remove(&session_info.config_hash);
-                    }
-                }
+                release_session_config(&mut config_cache, session_info.config_hash);
             }
         }
 
@@ -2086,6 +2093,25 @@ impl SessionManager {
 impl Default for SessionManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Drop one session's reference to the configuration under `config_hash`,
+/// removing the configuration, and with it the upstream credential in its
+/// provider headers, when that was the last reference.
+///
+/// `fetch_sub` returns the count from before the subtraction, so the last
+/// reference is the one that reads 1. A count already at 0 (never expected)
+/// also removes the entry instead of wrapping around.
+fn release_session_config(
+    config_cache: &mut HashMap<u64, (SessionConfig, AtomicU32)>,
+    config_hash: u64,
+) {
+    let last_reference = config_cache
+        .get(&config_hash)
+        .is_some_and(|(_, ref_count)| ref_count.fetch_sub(1, Ordering::SeqCst) <= 1);
+    if last_reference {
+        config_cache.remove(&config_hash);
     }
 }
 
@@ -2491,15 +2517,13 @@ pub struct LlmApiProxy {
     /// Optional local backend router (health checks + session affinity).
     backend_router: Option<Arc<crate::backends::BackendRouter>>,
     /// Agent Notification Channel M9: each prepared session's first-response
-    /// `ah agent notifications` bootstrap, keyed by the session's API key. Kept
-    /// apart from [`SessionConfig`], which identical routing configurations
-    /// share: the bootstrap's at-most-once latch belongs to one session.
+    /// `ah agent notifications` bootstrap, keyed by the session's API key: the
+    /// bootstrap's at-most-once latch belongs to one session.
     monitor_bootstraps:
         Arc<RwLock<HashMap<String, Arc<crate::monitor_bootstrap::MonitorBootstrap>>>>,
     /// `RAR5`: each prepared session's durable account ledger (its row in the
     /// daemon database and its event log), keyed by the session's API key.
-    /// Like the monitor bootstraps it belongs to one session, not to the
-    /// routing configuration identical sessions may share.
+    /// Like the monitor bootstraps it belongs to one session.
     session_ledgers: Arc<RwLock<HashMap<String, Arc<SessionAccountLedger>>>>,
     /// Account Limits Dashboard AL2: each prepared session's passive recorder of
     /// provider limit headers, keyed by the session's API key. Present only when

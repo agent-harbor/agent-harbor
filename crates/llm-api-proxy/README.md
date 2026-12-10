@@ -20,7 +20,7 @@ Provides runtime configuration of routing rules on a per-session basis through R
 - **Flexible Provider Configuration**: Each provider specifies base URL and custom headers (typically for authentication)
 - **Model Pattern Matching**: Case-insensitive substring matching for routing models to providers
 - **Automatic Application**: Requests with configured API keys automatically use their assigned routing rules
-- **Configuration Caching**: Identical configurations are deduplicated with reference counting
+- **Per-Session Configuration**: Each session keeps its own routing configuration (its credential and account binding are never shared with another session), freed when the session ends, expires or is prepared again
 - **Session Lifecycle**: Automatic expiration after 3 days of inactivity or explicit cleanup via `/end-session`
 
 #### Configuration System
