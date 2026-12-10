@@ -1746,6 +1746,8 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::LlmUsageTiming(_) => "llm_usage_timing",
         SessionEvent::PreventedHalts(_) => "prevented_halts",
         SessionEvent::RunnerReport(_) => "runner_report",
+        SessionEvent::ProxyOverloadHold(_) => "proxy_overload_hold",
+        SessionEvent::OverloadResume(_) => "overload_resume",
         SessionEvent::SessionAccountHandoff(_) => "session_account_handoff",
         SessionEvent::CommandHandedToPerson(_) => "command_handed_to_person",
         SessionEvent::CommandReturned(_) => "command_returned",
@@ -2004,6 +2006,22 @@ fn event_label(event: &SessionEvent) -> String {
         // A runner's report to its daemon (Agent Session Supervision §3.3) is
         // never served; its content (PIDs, a cgroup path) is not shown.
         SessionEvent::RunnerReport(_) => "Runner report".to_string(),
+        SessionEvent::ProxyOverloadHold(event) => format!(
+            "Provider overload {}{}: {} hand-offs, held {} ms",
+            String::from_utf8_lossy(&event.phase),
+            if event.outcome.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", String::from_utf8_lossy(&event.outcome))
+            },
+            event.handoffs,
+            event.held_ms
+        ),
+        SessionEvent::OverloadResume(event) => format!(
+            "Overload resume {}: {}",
+            String::from_utf8_lossy(&event.state),
+            String::from_utf8_lossy(&event.reason)
+        ),
         SessionEvent::SessionSupervision(event) => {
             format!("Supervision: {}", String::from_utf8_lossy(&event.phase))
         }
@@ -2922,17 +2940,34 @@ fn legacy_internal_session_from_events_with_workspace(
 }
 
 fn reconcile_internal_session_with_events(
-    mut internal: InternalSession,
+    internal: InternalSession,
     events: Vec<SessionEvent>,
     agent_config_authority: AgentConfigAuthority,
 ) -> InternalSession {
     if events.is_empty() {
+        return reconcile_internal_session_with_summary(internal, None, agent_config_authority);
+    }
+    let summary = legacy_session_summary_from_events(&events);
+    let mut internal =
+        reconcile_internal_session_with_summary(internal, Some(&summary), agent_config_authority);
+    internal.events = events;
+    internal
+}
+
+/// Reconcile a stored session with what its history says, given as the
+/// history's summary: from its events ([`reconcile_internal_session_with_events`])
+/// or from its recording's folded summary
+/// ([`require_tenant_session_without_history`]); `None` when it has none.
+fn reconcile_internal_session_with_summary(
+    mut internal: InternalSession,
+    summary: Option<&LegacySessionEventSummary>,
+    agent_config_authority: AgentConfigAuthority,
+) -> InternalSession {
+    let Some(summary) = summary else {
         reconcile_session_with_live_recorder_process(&mut internal.session, false);
         return internal;
-    }
-
-    let summary = legacy_session_summary_from_events(&events);
-    reconcile_session_with_event_summary(&mut internal.session, &summary, agent_config_authority);
+    };
+    reconcile_session_with_event_summary(&mut internal.session, summary, agent_config_authority);
     reconcile_session_with_live_recorder_process(
         &mut internal.session,
         summary.recorder_ended_its_execution(),
@@ -2943,8 +2978,48 @@ fn reconcile_internal_session_with_events(
     if let Some(at) = summary.latest_activity_at() {
         internal.touch_at_least(at);
     }
-    internal.events = events;
     internal
+}
+
+/// [`require_tenant_session`] for a view that shows the session but not its
+/// history ([`SessionDetail::Registration`]): the stored session reconciled
+/// with its recording's folded summary (`recording_summaries`), as the
+/// session list reconciles its rows, never with its decoded history.
+///
+/// A registration view is what a daemon sends a server for every session it
+/// owes it, on every upload pass and after every reconnect. Reading the
+/// whole history there decoded a 6 GB recording into memory on each
+/// reconnect, until the memory guard stopped the daemon (gpu-server-002 and
+/// arch, 2026-12-09; `specs/Auto-Daemonization.md` § AHR streaming upstream).
+/// A session whose recording has no summary yet is shown as stored. A session
+/// with no stored row (a recording-only or legacy session) is looked up as
+/// [`require_tenant_session`] does.
+async fn require_tenant_session_without_history(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> ServerResult<InternalSession> {
+    let Some(session) = state
+        .session_store
+        .get_session_for_tenant(
+            session_id,
+            &tenant_id_string(tenant_ctx),
+            allow_unscoped_sessions(state),
+        )
+        .await?
+    else {
+        return require_tenant_session(state, tenant_ctx, session_id).await;
+    };
+    let summary = crate::recording_summaries::listed_summaries(state, &[session_id.to_string()])
+        .await
+        .remove(session_id);
+    let agent_config_authority =
+        persisted_agent_config_authority(state, tenant_ctx, session_id).await?;
+    Ok(reconcile_internal_session_with_summary(
+        session,
+        summary.as_ref(),
+        agent_config_authority,
+    ))
 }
 
 /// Whether `prompt` is a placeholder rather than the task's words: empty, the
@@ -6526,8 +6601,13 @@ pub async fn session_view(
     let state = state.clone();
     let tenant_ctx = tenant_ctx.clone();
     let session_id = session_id.to_string();
-    let mut internal_session = match require_tenant_session(&state, &tenant_ctx, &session_id).await
-    {
+    let found = match detail {
+        SessionDetail::Registration => {
+            require_tenant_session_without_history(&state, &tenant_ctx, &session_id).await
+        }
+        _ => require_tenant_session(&state, &tenant_ctx, &session_id).await,
+    };
+    let mut internal_session = match found {
         Ok(session) => session,
         // Self-Hosted-Fleet M15: a session of one of the daemon's connected
         // servers, as that server reports it, with its origin.

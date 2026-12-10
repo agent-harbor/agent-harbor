@@ -1,0 +1,48 @@
+#+TITLE: A zcode on PATH that the version probe refuses as the desktop app is still launched
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a29 (read, not run)
+  :area: =specs/3rd-Party-Agents/Zai-ZCode.md= (§ Overview, provenance amendment; the "Never probe ZCode with --help" note); =probe_agent_version= in =crates/ah-cli/src/agent/start.rs=; =ZcodeAgent::prepare_launch= in =crates/ah-agents/src/zcode.rs=
+  :END:
+
+* Observed
+
+  The spec: "A =zcode= found only on =PATH= is a candidate: it is used only
+  when it answers with a ZCode CLI version line", and later "a =zcode= on
+  =PATH= that is the desktop app is refused at the version probe, and a
+  launch that skips the probe would still reach it" — read as: a launch that
+  /does/ probe is protected.
+
+  It is not. =probe_agent_version= (=start.rs=) turns a failed or refused
+  =detect_version()= into a =tracing::warn!= ("treating it as unknown") and
+  returns =None=; the launch continues, and =prepare_launch= does not
+  inspect the binary. So the desktop Electron =zcode= the probe identified
+  (=zcode_probe.rs=: =.app= bundle, =resources/app.asar=, wrapper script)
+  is started anyway, with the GUI side effects the spec's warning box
+  describes.
+
+* Expected
+
+  A launch whose version probe refused the binary as the desktop app (as
+  opposed to a timeout or an unknown version) is refused, naming the
+  evidence and =AH_ZCODE_BINARY=, as the probe's own message does.
+
+* Evidence
+
+  - =grep -n -A28 'pub(crate) async fn probe_agent_version' crates/ah-cli/src/agent/start.rs=
+  - =grep -n 'app.asar\|AH_ZCODE_BINARY' crates/ah-agents/src/zcode_probe.rs=
+  - Test idea: a fake =zcode= with =resources/app.asar= beside it first on
+    =PATH=; =ah zcode --non-interactive --prompt x= must fail before
+    spawning it (assert via a marker file the fake writes when run without
+    =--version=).
+
+  Severity: medium.
+
+* Related
+
+  - The health-probe =provenance: unverified= reporting is planned in M15 of
+    =milestones/2026-11-23-Zai-ZCode-Integration.milestones.org=; this is the
+    launch path.
+  - Audit ledger =Measurements/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).

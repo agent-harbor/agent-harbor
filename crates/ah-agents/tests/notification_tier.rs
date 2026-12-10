@@ -168,11 +168,12 @@ async fn test_unverified_agent_version_degrades_rather_than_assuming() {
             );
             // Unproxied, the fallback is TUI injection where the agent's TUI
             // contract is verified for that version (M6: Codex 0.162.0 steers
-            // into a running turn; Gemini CLI 0.63.99 is typed into at its next
+            // into a running turn; Gemini CLI 0.63.99, and 0.67.0 since SAC-M8
+            // extended its TUI row to 0.68.0, is typed into at its next
             // prompt), and human sinks only otherwise.
             let tui_fallback = match (key, version.as_deref()) {
                 ("codex", Some("0.162.0")) => Some(NotificationTier::InjectMidTurn),
-                ("gemini", Some("0.63.99")) => Some(NotificationTier::InjectNextTurn),
+                ("gemini", Some("0.63.99" | "0.67.0")) => Some(NotificationTier::InjectNextTurn),
                 _ => None,
             };
             assert_eq!(

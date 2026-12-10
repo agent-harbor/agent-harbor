@@ -779,7 +779,11 @@ on its `GET /api/v1/inbox`: its own items and every connected server's.
   credential it already uses for that server's sessions, and nothing else of
   the server's: the merge is computed from the served items.
 - **Tagging.** An item from a server carries `server` (the `[servers.<name>]`
-  name); a local item has none. The pair (`server`, `id`) identifies the item,
+  name) and `serverOrigin`
+  (that catalog entry's `url`, a base URL that keeps any path prefix, under which a client
+  opens an item without a session; _Approved 2026-12-10 by ZK (mobile-pwa: serverOrigin,
+  caller-own notes, notes as drafts)._);
+  a local item has neither. The pair (`server`, `id`) identifies the item,
   since ids are unique only on their own server.
 - **Order.** The stake that ranks items within a level never leaves a server
   (it is not part of the response), so the merged order cannot be recomputed
@@ -817,7 +821,8 @@ on its `GET /api/v1/inbox`: its own items and every connected server's.
   the daemon refuses an invalid body itself, and relays the server's refusal
   or answers 503 when the server is not reachable. An item with no `session`
   (_Approved 2026-12-07 by ZK (mobile-pwa, unreviewed_note inbox item)._) is opened on
-  its `server`'s origin (an `unreviewed_note` at `/notes?note=<note id>` there),
+  its `server`'s origin, the item's `serverOrigin` (an `unreviewed_note` at
+  `<serverOrigin>/notes?note=<note id>`),
   and its priority cannot be changed: a priority is a session's, and the item
   has none.
 

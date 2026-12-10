@@ -82,6 +82,22 @@ fn idle_prompt_agy() {
     assert_eq!(classify("agy", screen!("agy-model-picker")), Ui::Unknown);
 }
 
+/// Cursor CLI 2026.11.10-731fb78, captured by the SAC-M8 harness on
+/// 2026-12-10: the composer is the `→` row between the blank padding rows of
+/// its block; the slash-command menu points at its selected row with the same
+/// glyph, among the menu's other rows.
+#[test]
+fn idle_prompt_cursor() {
+    assert_eq!(
+        classify("cursor-cli", screen!("cursor-after-turn")),
+        Ui::IdlePrompt
+    );
+    assert_eq!(
+        classify("cursor-cli", screen!("cursor-slash-menu")),
+        Ui::Unknown
+    );
+}
+
 /// agy's own dialogs use the same `> ` pointer at the start of a row; none of
 /// them is flanked by rules.
 #[test]

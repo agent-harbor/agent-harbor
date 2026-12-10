@@ -1,0 +1,63 @@
+#+TITLE: A foreground ah agent start hands an exported AH_VAULT_PASSPHRASE (and _FILE) to the agent it starts
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= @ 0abed1535a29 (re-checked unchanged at 70a2eb2caeb7)
+  :area: crates/ah-cli/src/agent/start.rs (environment scrub), crates/ah-agents/src/traits.rs (launch), crates/ah-proc-contain/src/server_secrets.rs
+  :severity: high — SECURITY: the passphrase opens the whole vault, and a prompt-injected agent (T5) can read it from its own environment
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-2 (2026-12-10)
+  :END:
+
+* Observed
+  Only a daemon removes the server secrets from its own environment at start:
+  =crates/ah-cli/src/main.rs:306@0abed1535a29= calls
+  =ah_proc_contain::server_secrets::take_at_server_start()= only when
+  =preparse_command_line= returns =runs_the_daemon(..)=
+  (=crates/ah-cli/src/lib.rs:1328@0abed1535a29=). That predicate is true for the daemon run,
+  =acp server --daemon-child= and =agent access-point=. It is false for =ah agent start= and
+  =ah <agent>=.
+
+  A foreground =ah agent start= scrubs its own environment in =scrub_internal_env_vars=
+  (=crates/ah-cli/src/agent/start.rs:4746@0abed1535a29=). That function removes
+  =INTERNAL_ENV_VARS= (=start.rs:4640=: daemon sockets, =AH_HOME=, session ids, ...), the
+  shield values (=withhold_shield_values_from_the_environment=) and the telemetry vendor
+  credentials (=telemetry::withhold_vendor_credentials_from_the_environment=). None of these
+  lists holds =AH_VAULT_PASSPHRASE= or =AH_VAULT_PASSPHRASE_FILE=. Nothing applies
+  =server_secrets::is_server_secret= to the process environment either.
+
+  The agent is then started by =prepare_launch= followed by =exec()= (or =spawn()=) in
+  =crates/ah-agents/src/traits.rs:421-479@0abed1535a29=, with the inherited environment. In
+  =crates/ah-agents/src= only =agent_init.rs=, =installed_version.rs= and =binary_resolver.rs=
+  call =scrub_std=/=scrub_tokio=. The agent launch itself does not, and no =env_clear()= is
+  applied. Only the Linux sandbox arm limits the agent's environment
+  (=SANDBOX_RUNTIME_PARENT_ENV_VARS=, =start.rs:4821=), and that allow-list keeps the secrets
+  out by omission.
+
+* Expected
+  =specs/Credential-Threat-Model.md:196@0abed1535a29=, control 15, "No child inherits Agent
+  Harbor's own secrets": "A process that `ah` starts for an agent ... inherits no `AH_*`
+  variable whose name holds a secret word (`ah_proc_contain::server_secrets`) ... This holds
+  for every launch: ... a foreground `ah agent start` or `ah <agent>` run from a shell that
+  exported `AH_VAULT_PASSPHRASE` or `AH_VAULT_PASSPHRASE_FILE` for unattended unlock."
+  (This was added by 799f4446e, 2026-11-30, a spec-only commit.)
+
+* Evidence
+  - The code paths above were read. These searches found nothing:
+    =rg 'is_server_secret|server_secret_names|scrub_std|scrub_tokio' crates/ah-cli/src/agent/start.rs crates/ah-cli/src/agent_launchers.rs=,
+    =rg 'starts_with\("AH_"\)'= over the same files and ah-agents, and =env_clear()= in ah-agents.
+  - The leak is inferred from the code, not measured. Reproduction: an e2e test in ah-cli that
+    runs =ah agent start --agent <fake agent that prints its env> --sandbox none= with
+    =AH_VAULT_PASSPHRASE=x= and =AH_VAULT_PASSPHRASE_FILE=/tmp/p= exported, and asserts that
+    neither name appears in the child's printed environment. I expect it to fail today. Run it
+    also through =ah claude= / =ah codex= with a fake binary.
+  - Fix direction: in =scrub_internal_env_vars=, withhold every name that
+    =server_secrets::is_server_secret= matches, as =take_at_server_start= does, keeping the
+    values readable through =server_secrets::var= for the launch's own vault unlocks.
+
+* Related
+  - specs/Credential-Threat-Model.md control 15, T4b-4, T5
+  - specs/Self-Hosted-Fleet.md § What a server-launched `ah` receives
+  - issues/2026-10-31-other-spawns-still-inherit-the-servers-secrets.org (server-side spawns only)

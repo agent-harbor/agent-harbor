@@ -139,8 +139,10 @@ recorder's growth was its own. Q1: the last resort is detach, never stop.
 Q2: the agent is told through the class-1 kind `session.memory_pressure`
 ([Agent-Notification-Channel.md](Agent-Notification-Channel.md) § Delivery
 policy). Q3: not for the daemon's guard, for now. The cap is unchanged
-because the growth was the unbounded command-trace queue, bounded in
-`2e8567ec45` (0.6.22 on).
+because the growth was the recorder's own unbounded structures: the events
+it queued while the daemon was away (`DaemonSessionClient.pending`, bounded
+in `2e8567ec45`, 0.6.22 on) and the Claude task ledger's tool-call inputs
+(§ [Other structures](#other-structures), bounded 2026-12-10).
 _Observed by:_ the recorder tests of
 § [Key Integration Tests](#key-integration-tests) (planned).
 
@@ -231,6 +233,20 @@ grow per recorded command with a small constant per entry
 `crates/ah-tui/src/record.rs`) are not yet bounded; they are tracked as
 `issues/2026-11-23-recorder-per-command-sets-grow-for-the-whole-session.org`.
 The memory guard bounds the process meanwhile.
+
+The Claude task ledger (`ClaudeTaskLedger`, `crates/ah-agent-activity`),
+which turns Claude Code's transcript into the session's activity signals,
+remembers each tool call until its result is read, and of its input only
+what the result's reading needs (`command`, `task_id`, `shell_id`). It kept
+every call's whole input for the recorder's life, the content of every file
+a `Write` or `Edit` wrote among them
+(`issues/2026-12-10-the-claude-task-ledger-keeps-every-tool-calls-whole-input-for-the-recorders-life.org`).
+
+No structure of the recorder registers with its memory guard's shed step
+yet (`MemoryGuard::with_shedder`): at the soft limit and at the cap the
+guard only returns freed memory to the system (`malloc_trim`).
+§ [Escalation of the recorder](#escalation-of-the-recorder-pmb-areq6), step 2,
+names what the recorder is to shed.
 
 The daemon growth reported from bare-002 was not reproduced on bare-004,
 where daemons of two builds kept replacing each other every few minutes

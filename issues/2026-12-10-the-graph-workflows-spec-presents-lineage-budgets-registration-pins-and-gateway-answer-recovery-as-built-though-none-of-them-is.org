@@ -1,0 +1,141 @@
+#+TITLE: The Graph-Workflows spec presents lineage budgets, whole-registration pins and gateway-answer recovery as built, though none of them is
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 180492580f (spec-vs-implementation audit, code reading; not run)
+  :area: specs/Graph-Workflows.md (status markers of § Shared operation API, § Operation executions on an organization's executor, § Workflow runs); code in crates/ah-rest-server/src/handlers/workflow_runs.rs (=start_workflow_run=), crates/ah-rest-server/src/operation_registry.rs (=RegisteredWorkflowCommand::pin=, =operation_program_feature=), crates/ah-rest-server/src/operation_effects.rs (=send=)
+  :spec: specs/Graph-Workflows.md § Shared operation API (=integration=, =workflow= bullets), § Operation executions on an organization's executor (Capability, Registered workflow commands), § Workflow runs ("a nested run is bounded by every run in its lineage")
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-top-4b, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Found by reading code and the spec. Nothing was run.
+
+  The spec states three behaviours as current, under =[status:implemented]=
+  markers, with no "☐ Not built" note. The same spec does add that note for
+  the other two unbuilt follow-ups (GW17, GW18). The campaign file records
+  all three as =planned=, and the code at this tip has none of them:
+
+  1. *Lineage budgets (GW13).* =start_workflow_run= computes the nested path
+     from =caller_nesting= and refuses only a depth past =MAX_GRAPH_DEPTH=.
+     No admission step reserves concurrency slots, tokens or elapsed time
+     against an ancestor run. The isolation check (=admission_check= →
+     =check_isolation=) reads only the run's own definition. =cancel_workflow_run=
+     records a cancel on one run and does not cancel runs its executions
+     started. A search of =workflow_run.rs= and =handlers/workflow_runs.rs=
+     for =ancestor= finds nothing. =lineage= appears only where the path is
+     recorded and the depth is checked.
+  2. *Whole-registration pins (GW14).* =RegisteredWorkflowCommand::pin= sets
+     =PinnedExecution.digest= to =program_digest=, the SHA-256 of the program
+     file alone. Fixed arguments, schemas, =idempotent= and =timeoutSeconds=
+     are not part of it. =operation_program_feature= advertises
+     =workflowPins= as =<name>@<program digest>=, and
+     =AdvertisedWorkflowCommand= has no fixed-arguments field. Run admission
+     resolves a =commandGate= with =pin_command= and drops the result
+     (=Ok(_) => {}=). When the body completes, =command_gate= creates the
+     gate operation by command name only, so the gate runs whatever is
+     registered at that moment.
+  3. *Gateway answers (GW15).* =operation_effects::send= returns
+     =SendOutcome::Answered= for every HTTP status. The task-integration path
+     settles every non-2xx answer as =execution_failed= and never retries it,
+     including 502, 503 and 504. Only the connector-proposal path
+     (=handlers/proposals.rs=, =is_gateway_failure=) treats 502–504 as a lost
+     answer.
+
+* Expected
+
+  Each passage below sits under =[status:implemented]=:
+
+  - § Shared operation API, =workflow= bullet: "the command's *registration
+    digest* — the =sha256:= of its canonical registration: program digest,
+    interpreter, fixed arguments, input/output schemas, =idempotent= and
+    =timeoutSeconds= — is pinned when the operation is created … a
+    registration changed since in any of these is =asset_unavailable= at
+    execution."
+  - § Operation executions on an organization's executor: the =workflowCommands=
+    attribute carries "fixed arguments", and =workflowPins= holds
+    "=<name>@<registration digest>=".
+  - § Workflow runs: "its registration digest is pinned on the run at
+    admission: the gate operation created when the body completes runs that
+    pin". Also: "*a nested run is bounded by every run in its lineage.* …
+    admission reserves them against every ancestor before the run is
+    recorded (=limit_exceeded= naming the ancestor) … Cancelling a run
+    cancels every run its executions started, and a run frozen by
+    =budget_exhausted= freezes its descendants."
+  - § Shared operation API, =integration= bullet: "any other answer is
+    =execution_failed=, never retried, except =502=, =503= and =504=, which
+    … are a lost answer".
+
+  The spec should either carry the same "☐ Not built (GWnn)" note it gives
+  GW17 and GW18, or the code should do what it says. The milestones file
+  says the code is behind, so the markers are what is wrong.
+
+* Evidence
+
+  Spec, =specs/Graph-Workflows.md= @ 180492580f:
+  - lines 155–162: =workflow= operation registration digest.
+  - lines 205–216: integration answers, 502/503/504, and lookup =404=.
+  - lines 432–436 and 455–462: =workflowCommands= / =workflowPins=.
+  - lines 832–835: "[status:implemented] for pinning (GW4) … at the
+    registration digest they pin (GW14)".
+  - lines 933–936: =commandGate= pin.
+  - lines 963–973: nested runs bounded by their lineage.
+  - lines 881 and 903–904, 987–989: the "☐ Not built" notes given to GW18
+    and GW17 and to no other item.
+
+  Campaign: =milestones/2026-10-06-Graph-Workflows-and-Triggers.milestones.org=
+  @ 180492580f, GW13 (line 290), GW14 (line 309) and GW15 (line 327), each
+  =:status: planned= with a "Today …" paragraph that matches the code below.
+
+  Code @ 180492580f:
+  - =crates/ah-rest-server/src/handlers/workflow_runs.rs=: 658–668 (gate
+    pin computed and dropped), 670–690 (only the depth check), 894
+    (=cancel_workflow_run=).
+  - =crates/ah-rest-server/src/workflow_run.rs=: 692–752 (=admission_check=,
+    per-run only), 3169 (=command_gate= materializes by name).
+  - =crates/ah-rest-server/src/operation_registry.rs=: 223–238
+    (=RegisteredWorkflowCommand::pin=), 242 (=program_digest=), 391 (pin
+    string built from the program digest).
+  - =crates/ah-executor-control-proto/src/lib.rs=: 799–815
+    (=AdvertisedWorkflowCommand=: no fixed-arguments field).
+  - =crates/ah-rest-server/src/operation_effects.rs=: 157–164 (every answer
+    is =Answered=). =crates/ah-rest-server/src/handlers/operations.rs=:
+    1416–1484 (every non-2xx settles =execution_failed=).
+    =crates/ah-rest-server/src/handlers/proposals.rs=: 1609–1611
+    (=is_gateway_failure=, used only for proposals).
+  - Searches: =rg -n -i 'ancestor' crates/ah-rest-server/src/workflow_run.rs
+    crates/ah-rest-server/src/handlers/workflow_runs.rs= (no hit);
+    =rg -n '502|503|504' crates/ah-rest-server/src/operation_effects.rs= (no
+    hit).
+
+* Related
+
+  - Milestones GW13, GW14 and GW15 in
+    =milestones/2026-10-06-Graph-Workflows-and-Triggers.milestones.org=
+    record the code gaps. This issue is about the spec saying they are
+    closed.
+  - GW17 and GW18 in the same file are the same kind of follow-up, and the
+    spec does mark them "☐ Not built".
+
+* Confirmation
+
+  - Lineage: a parent run with =maxConcurrency: 1= whose registered router
+    starts two child runs through its execution token. The spec says the
+    second child is refused =limit_exceeded= naming the parent. On this tip
+    both are admitted. Negative control: the same two runs started by the
+    Manager as top-level runs are admitted under both readings.
+  - Pins: register a command, start a =workflow= operation, change only the
+    command's fixed =args= in =[operations.workflow-commands]= before the
+    execution starts. The spec says the execution is =asset_unavailable=. On
+    this tip it runs with the new arguments. Negative control: change the
+    program bytes instead. That is refused on both readings.
+  - Gateway: an idempotent integration action whose receiver commits and
+    answers =504=. The spec says the operation is recovered by re-sending
+    under the same key and succeeds with one effect. On this tip it settles
+    =execution_failed= after one send. Negative control: a =400= answer stays
+    =execution_failed= on both readings.
