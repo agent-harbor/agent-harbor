@@ -1,0 +1,99 @@
+#+TITLE: The REST server's [acp] config table silently ignores transport, auth_policy, connection_limit and idle_timeout_secs
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a (spec-vs-implementation audit, code and spec reading; not run)
+  :area: crates/ah-rest-server/src/config.rs (=TomlAcpConfig=, =ServerConfig::merge_toml=, =ServerConfig::load_toml_file=)
+  :spec: specs/REST-Service/Tech-Stack.md § "ACP gateway (JSON-RPC over WebSocket/stdio)"
+  :kind: differs
+  :severity: low
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p7
+  :END:
+
+  Status: provisional, needs a confirmation test.
+
+* Expected
+
+  =specs/REST-Service/Tech-Stack.md:45@e6e2e741a= (§ "ACP gateway (JSON-RPC over
+  WebSocket/stdio)"):
+
+  #+begin_quote
+  Feature-gated =acp= section in the =ah-rest-server= config. Defaults keep the gateway
+  *disabled* (=enabled = false=) with a local-only WebSocket listener at =127.0.0.1:3031=,
+  =transport = websocket=, and =auth_policy = inherit-rest= (reuses API key/JWT validation).
+  Opt into =transport = stdio= for =ah server= sidecars; =auth_policy = anonymous= is reserved
+  for air-gapped local development.
+  #+end_quote
+
+  and the "Example configuration block" at =specs/REST-Service/Tech-Stack.md:51-60@e6e2e741a=:
+
+  #+begin_example
+  [acp]
+  enabled = false
+  bind_addr = "127.0.0.1:3031"
+  transport = "websocket"   # or "stdio"
+  auth_policy = "inherit-rest"  # or "anonymous" (local-only)
+  # Connection guards
+  connection_limit = 32         # max concurrent ACP clients
+  idle_timeout_secs = 30        # close idle sockets defensively
+  #+end_example
+
+  So the six keys of that block are settable from the server's TOML configuration file.
+  =milestones/ACP.server.status.md:66@e6e2e741a= records the same as done ("Extend
+  =ah-rest-server= config ... with an =acp= section (enable flag, bind address/port, auth
+  policy, transport mode =stdio|websocket=)").
+
+* Observed
+
+  The runtime struct has all six fields with the documented defaults
+  (=AcpConfig::default=, =crates/ah-rest-server/src/config.rs:2037-2048@e6e2e741a=), but the
+  TOML side reads only two of them:
+
+  - =TomlAcpConfig= (=crates/ah-rest-server/src/config.rs:3272-3280@e6e2e741a=) declares only
+    =enabled: Option<bool>= and =bind_addr: Option<String>=. It is a plain =Deserialize= without
+    =deny_unknown_fields=, as is =TomlConfig= (=config.rs:2765@e6e2e741a=), so =transport=,
+    =auth_policy=, =connection_limit= and =idle_timeout_secs= in an =[acp]= table parse
+    without error and are dropped.
+  - =ServerConfig::merge_toml= (=config.rs:3764-3773@e6e2e741a=, "Merge ACP config") copies only
+    =enabled= and =bind_addr=; a =bind_addr= that does not parse is also dropped silently
+    (=if let Ok(parsed) = addr.parse()=), leaving =127.0.0.1:3031=.
+  - The only setters of =transport=, =auth_policy= and =idle_timeout_secs= outside tests are
+    the inline =ah acp= access point (=run_inline_access_point=,
+    =crates/ah-cli/src/acp.rs:1477-1483@e6e2e741a=), which hard-codes =Stdio= and =Anonymous=.
+    Nothing sets =connection_limit= except =Default=.
+  - The only TOML test, =test_load_toml_acp_config= (=config.rs:4489-4502@e6e2e741a=), sets
+    =enabled= and =bind_addr= only.
+
+  An operator who follows the documented block and writes =transport = "stdio"= gets a
+  WebSocket listener on =bind_addr= instead, and =connection_limit = 4= or
+  =idle_timeout_secs = 300= have no effect, with no warning. (=auth_policy = "anonymous"= is
+  also ignored; that fails safe, since the default stays =InheritRestAuth=.)
+
+* Reproduction / test idea
+
+  - Repository: agent-harbor. Entry point: =ServerConfig::load_toml_file= (or =merge_toml=).
+  - Provocation: a TOML file holding
+    #+begin_example
+    [acp]
+    enabled = true
+    transport = "stdio"
+    auth_policy = "inherit-rest"
+    connection_limit = 4
+    idle_timeout_secs = 300
+    bind_addr = "not-an-address"
+    #+end_example
+  - Expected today (the failure): =merged.acp.transport == AcpTransportMode::WebSocket=,
+    =connection_limit == 32=, =idle_timeout_secs == 30=, =bind_addr == 127.0.0.1:3031=, and
+    =load_toml_file= returns =Ok=. Per the spec: =Stdio=, =4=, =300=, and either an error or a
+    diagnostic for the unparsable =bind_addr=.
+  - Test home: the =#[cfg(test)]= module of =crates/ah-rest-server/src/config.rs=, next to
+    =test_load_toml_acp_config=. Platform: any.
+
+* Notes
+
+  Either the TOML table gains the four keys (with =inherit-rest= / =anonymous= and
+  =websocket= / =stdio= spellings as the block shows), or the spec's block shrinks to the two
+  keys the file honours; the spec's "Opt into =transport = stdio= for =ah server= sidecars"
+  then needs the real route (today only =ah acp='s inline access point selects stdio).
