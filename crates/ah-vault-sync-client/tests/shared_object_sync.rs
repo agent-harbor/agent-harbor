@@ -39,7 +39,9 @@ use serde_json::{Value, json};
 use tempfile::tempdir;
 use tokio::{net::TcpListener, task::JoinHandle};
 
-use ah_vault_sync_client::{SyncDirection, VaultSyncClient, VaultSyncTransport};
+use ah_vault_sync_client::{
+    SyncDirection, SyncError, VaultSyncClient, VaultSyncTransport, accept_relay_loss,
+};
 
 const PASS_A: &str = "refresher-vault-passphrase";
 const PASS_B: &str = "member-vault-passphrase";
@@ -490,15 +492,31 @@ async fn test_an_unchanged_object_is_not_pushed_again() {
     client.sync_once(&mut vault, SyncDirection::Both).await.expect("quiet pass");
     assert_eq!(mock.puts(), 2);
 
-    // An object the platform lost (a new or reset relay) is pushed again,
-    // although it has not changed here: refused at its local version (the
-    // empty relay wants version 1), then stored at version 1 by the conflict
-    // path. A rare case, worth two requests once.
+    // An object the platform lost (a new or reset relay) after acknowledging
+    // it at version 2 is a relay deletion (Credential-Threat-Model control
+    // 8): the pass refuses it with an alert and uploads nothing, until the
+    // user accepts the loss. Then it is pushed again, although it has not
+    // changed here: refused at its local version (the empty relay wants
+    // version 1), then stored at version 1 by the conflict path. A rare
+    // case, worth two requests once.
     mock.state.objects.lock().expect("lock").clear();
+    let refused = client.sync_once(&mut vault, SyncDirection::Both).await;
+    assert!(
+        matches!(
+            &refused,
+            Err(SyncError::RelayIntegrity { violations })
+                if violations.len() == 1 && violations[0].object_id() == id
+        ),
+        "a reset relay is an alert until the loss is accepted: {refused:?}"
+    );
+    assert_eq!(mock.puts(), 2, "nothing is uploaded over the alert");
+    let accepted =
+        accept_relay_loss(&vault, std::slice::from_ref(&id)).expect("accept the relay loss");
+    assert_eq!(accepted, vec![id.clone()]);
     client
         .sync_once(&mut vault, SyncDirection::Both)
         .await
-        .expect("pass after a reset");
+        .expect("pass after the accepted reset");
     assert_eq!(mock.puts(), 4, "the platform's missing object is pushed");
     assert_eq!(platform_version(&mock, &id), 1, "and stored again");
     client.sync_once(&mut vault, SyncDirection::Both).await.expect("quiet pass");

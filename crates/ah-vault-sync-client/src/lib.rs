@@ -31,6 +31,11 @@
 //!   that turns each platform invalidation into a `pull`, reconnecting with
 //!   backoff when the stream drops (M14).
 //! - [`interval`] — a reusable background-sync interval driver for the daemon.
+//! - [`integrity`] — the relay-integrity floor: every push, pull and preview
+//!   refuses a relay that rolled an object back below, or dropped an object
+//!   at, the version it acknowledged (`specs/Credential-Threat-Model.md`
+//!   control 8), and [`accept_relay_loss`] is the explicit user action that
+//!   accepts a relay which really lost data.
 //!
 //! See `specs/Platform-Login-and-Credential-Sync.md` (§"Sync Protocol").
 
@@ -40,6 +45,7 @@
 pub mod client;
 pub mod conflict;
 pub mod error;
+pub mod integrity;
 pub mod interval;
 pub mod merge;
 pub mod objectkind;
@@ -50,6 +56,7 @@ pub mod wire;
 pub use client::{SyncDirection, SyncReport, VaultSyncClient};
 pub use conflict::{Candidate, Winner, resolve};
 pub use error::{Result, SyncError};
+pub use integrity::{RelayIntegrityViolation, accept_relay_loss};
 pub use interval::run_interval;
 pub use merge::{ConflictDecision, ObjectMerger, PullDecision};
 pub use objectkind::WireObject;

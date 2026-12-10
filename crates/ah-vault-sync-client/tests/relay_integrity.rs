@@ -1,0 +1,645 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Relay integrity through the **real** [`VaultSyncClient`]
+//! (`specs/Credential-Threat-Model.md` control 8, threat T6): the version the
+//! relay acknowledged for an object (the ledger's `synced_version`) is a floor.
+//!
+//! - A pull the relay answers with an acknowledged object **below** its floor
+//!   (listed lower, or listed higher and served lower) is refused with
+//!   [`SyncError::RelayIntegrity`], and the local copy and its ledger entry
+//!   stay as they were.
+//! - A pull the relay answers **without** an acknowledged object (left out of
+//!   the listing, or listed and then not found) is refused the same way.
+//! - The push conflict path (what `ah credentials sync` uses) neither papers a
+//!   dropped object over with an upload at version 1 nor lets a rolled-back
+//!   copy set the next version: both are the same refusal. A put the relay
+//!   stores only because it lost the acknowledged version is reported too.
+//! - A forward pull is applied as before (the control).
+//! - A relay that really lost data is synced again only after the explicit
+//!   user action [`accept_relay_loss`].
+//!
+//! # Mocks
+//!
+//! - **Vault relay**: an in-process `axum` blind object store on an ephemeral
+//!   port, the pattern of `merge_hook.rs` and `shared_object_sync.rs`, with
+//!   the platform's write rules (a write presents `stored + 1` and, when it
+//!   names one, the stored base). Justification: the real relay lives in the
+//!   commercial platform behind Postgres, and these tests must make it lie:
+//!   roll an object back, drop it, or serve another version than it lists,
+//!   which only a test double can be told to do.
+
+#![allow(clippy::disallowed_methods)] // Tests print diagnostics.
+
+use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use ah_vault::Vault;
+use ah_vault_sync_client::{
+    RelayIntegrityViolation, SyncDirection, SyncError, SyncReport, VaultSyncClient,
+    VaultSyncTransport, accept_relay_loss,
+};
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::{get, put},
+};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+
+const PASSPHRASE: &str = "relay-integrity-passphrase";
+
+// ---------------------------------------------------------------------------
+// Relay
+// ---------------------------------------------------------------------------
+
+/// A stored copy: (version, ciphertext hex).
+type StoredCopy = (i64, String);
+
+#[derive(Clone, Default)]
+struct Relay {
+    /// Object id -> the copy the relay lists.
+    objects: Arc<Mutex<BTreeMap<String, StoredCopy>>>,
+    /// What a fetch of an object id answers instead of the stored copy:
+    /// `Some(copy)` serves that copy, `None` answers 404.
+    served: Arc<Mutex<BTreeMap<String, Option<StoredCopy>>>>,
+    /// Every `PUT` received, stored or refused.
+    puts: Arc<Mutex<usize>>,
+}
+
+async fn put_object(
+    State(relay): State<Relay>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    *relay.puts.lock().expect("lock") += 1;
+    let ciphertext = body["ciphertext"].as_str().unwrap_or_default().to_string();
+    let version = body["version"].as_i64().unwrap_or(0);
+    let base = body["baseVersion"].as_i64();
+    let mut objects = relay.objects.lock().expect("lock");
+    let stored = objects.get(&id).map_or(0, |(version, _)| *version);
+    if version != stored + 1 || base.is_some_and(|base| base != stored) {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"detail": format!("stale version: stored {stored}, got {version}")})),
+        )
+            .into_response();
+    }
+    objects.insert(id.clone(), (version, ciphertext));
+    Json(json!({"objectId": id, "version": version})).into_response()
+}
+
+async fn get_object(State(relay): State<Relay>, Path(id): Path<String>) -> Response {
+    let served = relay.served.lock().expect("lock").get(&id).cloned();
+    let copy = match served {
+        Some(copy) => copy,
+        None => relay.objects.lock().expect("lock").get(&id).cloned(),
+    };
+    match copy {
+        Some((version, ciphertext)) => {
+            Json(json!({"objectId": id, "version": version, "ciphertext": ciphertext}))
+                .into_response()
+        }
+        None => (StatusCode::NOT_FOUND, "not found").into_response(),
+    }
+}
+
+async fn list_objects(State(relay): State<Relay>) -> Response {
+    let objects: Vec<Value> = relay
+        .objects
+        .lock()
+        .expect("lock")
+        .iter()
+        .map(|(id, (version, _))| json!({"objectId": id, "version": version}))
+        .collect();
+    Json(json!({"objects": objects})).into_response()
+}
+
+async fn start_relay() -> (String, Relay) {
+    let relay = Relay::default();
+    let app = Router::new()
+        .route("/api/v1/vault/objects", get(list_objects))
+        .route("/api/v1/vault/objects/:id", put(put_object).get(get_object))
+        .with_state(relay.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+    (url, relay)
+}
+
+impl Relay {
+    fn get(&self, id: &str) -> Option<StoredCopy> {
+        self.objects.lock().expect("lock").get(id).cloned()
+    }
+
+    /// Roll the stored copy of `id` back to `version` holding `ciphertext`.
+    fn set(&self, id: &str, version: i64, ciphertext: &str) {
+        self.objects
+            .lock()
+            .expect("lock")
+            .insert(id.to_string(), (version, ciphertext.to_string()));
+    }
+
+    /// Drop `id`, as a relay that deleted or lost it.
+    fn remove(&self, id: &str) {
+        self.objects.lock().expect("lock").remove(id);
+    }
+
+    /// Make a fetch of `id` answer `copy` (`None`: 404), whatever is listed.
+    fn serve(&self, id: &str, copy: Option<(i64, &str)>) {
+        self.served.lock().expect("lock").insert(
+            id.to_string(),
+            copy.map(|(version, ciphertext)| (version, ciphertext.to_string())),
+        );
+    }
+
+    fn puts(&self) -> usize {
+        *self.puts.lock().expect("lock")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Devices
+// ---------------------------------------------------------------------------
+
+struct Device {
+    dir: tempfile::TempDir,
+    vault: Vault,
+    client: VaultSyncClient,
+}
+
+/// The id of the object every scenario syncs.
+fn object() -> String {
+    ah_vault::object_id("work", "claude")
+}
+
+/// The id of a second object, left alone by the relay.
+fn other_object() -> String {
+    ah_vault::object_id("home", "codex")
+}
+
+fn client(url: &str) -> VaultSyncClient {
+    VaultSyncClient::new(VaultSyncTransport::from_url(url, "bearer").expect("transport"))
+}
+
+impl Device {
+    fn new(url: &str) -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut vault = Vault::open(dir.path().join("credentials"));
+        vault.create(PASSPHRASE).expect("create vault");
+        vault.unlock(PASSPHRASE).expect("unlock vault");
+        Self {
+            dir,
+            vault,
+            client: client(url),
+        }
+    }
+
+    /// A second host of the same vault: a copy of this one's directory.
+    fn copy(&self, url: &str) -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        copy_dir(
+            &self.dir.path().join("credentials"),
+            &dir.path().join("credentials"),
+        );
+        let mut vault = Vault::open(dir.path().join("credentials"));
+        vault.unlock(PASSPHRASE).expect("unlock the copy");
+        Self {
+            dir,
+            vault,
+            client: client(url),
+        }
+    }
+
+    fn seal(&mut self, id: &str, token: &str) {
+        self.vault
+            .seal_personal_with_id(id, json!({ "token": token }).to_string().as_bytes())
+            .expect("seal");
+    }
+
+    async fn sync(&mut self, direction: SyncDirection) -> Result<SyncReport, SyncError> {
+        self.client.sync_once(&mut self.vault, direction).await
+    }
+
+    /// The local copy of `id`: its token, its ledger version, and the version
+    /// the relay acknowledged for it.
+    fn local(&mut self, id: &str) -> (String, u64, Option<u64>) {
+        let plaintext = self.vault.open_object(id).expect("open the local copy");
+        let token = serde_json::from_slice::<Value>(&plaintext).expect("a test document")["token"]
+            .as_str()
+            .expect("a token")
+            .to_string();
+        let ledger = self.vault.read_sync_state().expect("ledger");
+        let entry = ledger.get(id).expect("a ledger entry");
+        (token, entry.version, entry.synced_version)
+    }
+}
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).expect("mkdir");
+    for entry in std::fs::read_dir(from).expect("read dir") {
+        let entry = entry.expect("entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("type").is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).expect("copy");
+        }
+    }
+}
+
+/// A device whose object the relay acknowledged at version 2 (token
+/// `second`), and the ciphertext the relay held at version 1 (token `first`),
+/// which a lying relay can serve again.
+async fn acknowledged_at_two(url: &str, relay: &Relay) -> (Device, String) {
+    let mut device = Device::new(url);
+    device.seal(&object(), "first");
+    device.sync(SyncDirection::Push).await.expect("push version 1");
+    let (_, first) = relay.get(&object()).expect("stored at version 1");
+    device.seal(&object(), "second");
+    device.sync(SyncDirection::Push).await.expect("push version 2");
+    assert_eq!(relay.get(&object()).map(|(version, _)| version), Some(2));
+    assert_eq!(
+        device.local(&object()),
+        ("second".to_string(), 2, Some(2)),
+        "the relay acknowledged version 2"
+    );
+    (device, first)
+}
+
+/// The relay-integrity violations `outcome` was refused with; a test failure
+/// when the relay's answer was accepted (or failed otherwise).
+fn refusal<T: std::fmt::Debug>(outcome: Result<T, SyncError>) -> Vec<RelayIntegrityViolation> {
+    match outcome {
+        Err(SyncError::RelayIntegrity { violations }) => violations,
+        other => panic!(
+            "the relay contradicted an acknowledged version, and the client did not refuse it \
+             with a relay integrity alert: {other:?}"
+        ),
+    }
+}
+
+fn rollback(acknowledged: u64, presented: i64) -> RelayIntegrityViolation {
+    RelayIntegrityViolation::Rollback {
+        object_id: object(),
+        acknowledged,
+        presented,
+    }
+}
+
+fn missing(acknowledged: u64) -> RelayIntegrityViolation {
+    RelayIntegrityViolation::Missing {
+        object_id: object(),
+        acknowledged,
+    }
+}
+
+/// A per-test log; its path and size are printed when the test fails.
+struct TestLog {
+    path: PathBuf,
+}
+
+impl TestLog {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join("ah-vault-sync-client-test-logs");
+        std::fs::create_dir_all(&dir).expect("log dir");
+        let path = dir.join(format!("{name}-{}.log", std::process::id()));
+        std::fs::write(&path, format!("test {name}\n")).expect("write log");
+        Self { path }
+    }
+
+    fn line(&self, text: impl AsRef<str>) {
+        let mut file = std::fs::OpenOptions::new().append(true).open(&self.path).expect("open");
+        writeln!(file, "{}", text.as_ref()).expect("append");
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+            eprintln!("test log: {} ({size} bytes)", self.path.display());
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pull
+// ---------------------------------------------------------------------------
+
+/// The control: a newer version another host of the vault pushed is pulled
+/// and installed, and its version becomes the floor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forward_pull_installs_the_newer_version() {
+    let log = TestLog::new("a_forward_pull_installs_the_newer_version");
+    let (url, relay) = start_relay().await;
+    let (mut device, _) = acknowledged_at_two(&url, &relay).await;
+    let mut other_host = device.copy(&url);
+    other_host.seal(&object(), "third");
+    other_host
+        .sync(SyncDirection::Push)
+        .await
+        .expect("the other host pushes version 3");
+    assert_eq!(relay.get(&object()).map(|(version, _)| version), Some(3));
+
+    let report = device.sync(SyncDirection::Pull).await;
+    log.line(format!("forward pull: {report:?}"));
+    let report = report.expect("a forward pull is applied");
+    assert_eq!(report.pulled, vec![object()], "{report:?}");
+    assert_eq!(
+        device.local(&object()),
+        ("third".to_string(), 3, Some(3)),
+        "the newer copy is installed and acknowledged"
+    );
+}
+
+/// A relay that lists an acknowledged object below the version it
+/// acknowledged (a rollback) is refused; the local copy stays. A preview of
+/// the pass refuses it too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pull_refuses_an_object_listed_below_its_acknowledged_version() {
+    let log = TestLog::new("a_pull_refuses_an_object_listed_below_its_acknowledged_version");
+    let (url, relay) = start_relay().await;
+    let (mut device, first) = acknowledged_at_two(&url, &relay).await;
+    relay.set(&object(), 1, &first);
+
+    let outcome = device.sync(SyncDirection::Pull).await;
+    log.line(format!("pull over a rollback: {outcome:?}"));
+    assert_eq!(
+        device.local(&object()),
+        ("second".to_string(), 2, Some(2)),
+        "the local copy and its acknowledged version stay"
+    );
+    assert_eq!(refusal(outcome), vec![rollback(2, 1)]);
+
+    let preview = device.client.dry_run(&device.vault, SyncDirection::Both).await;
+    log.line(format!("preview over a rollback: {preview:?}"));
+    assert_eq!(refusal(preview), vec![rollback(2, 1)]);
+}
+
+/// A relay that lists a newer version but serves an older copy below the
+/// acknowledged version is refused before the copy is installed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pull_refuses_an_older_copy_served_behind_a_newer_listing() {
+    let log = TestLog::new("a_pull_refuses_an_older_copy_served_behind_a_newer_listing");
+    let (url, relay) = start_relay().await;
+    let (mut device, first) = acknowledged_at_two(&url, &relay).await;
+    let (_, current) = relay.get(&object()).expect("stored");
+    relay.set(&object(), 3, &current);
+    relay.serve(&object(), Some((1, &first)));
+
+    let outcome = device.sync(SyncDirection::Pull).await;
+    log.line(format!(
+        "pull of a copy served below the floor: {outcome:?}"
+    ));
+    assert_eq!(
+        device.local(&object()),
+        ("second".to_string(), 2, Some(2)),
+        "the older copy must not replace the local one"
+    );
+    assert_eq!(refusal(outcome), vec![rollback(2, 1)]);
+}
+
+/// A relay that leaves an acknowledged object out of its listing (a
+/// deletion) is refused; the local copy stays, and so does the object the
+/// relay still lists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pull_refuses_a_listing_without_an_acknowledged_object() {
+    let log = TestLog::new("a_pull_refuses_a_listing_without_an_acknowledged_object");
+    let (url, relay) = start_relay().await;
+    let (mut device, _) = acknowledged_at_two(&url, &relay).await;
+    device.seal(&other_object(), "other");
+    device.sync(SyncDirection::Push).await.expect("push the other object");
+    relay.remove(&object());
+
+    let outcome = device.sync(SyncDirection::Pull).await;
+    log.line(format!("pull without an acknowledged object: {outcome:?}"));
+    assert_eq!(
+        device.local(&object()),
+        ("second".to_string(), 2, Some(2)),
+        "the local copy and its acknowledged version stay"
+    );
+    assert_eq!(
+        device.local(&other_object()),
+        ("other".to_string(), 1, Some(1))
+    );
+    assert_eq!(refusal(outcome), vec![missing(2)]);
+}
+
+/// A relay that lists an acknowledged object and then answers 404 for it is
+/// refused the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pull_refuses_an_acknowledged_object_the_relay_no_longer_serves() {
+    let log = TestLog::new("a_pull_refuses_an_acknowledged_object_the_relay_no_longer_serves");
+    let (url, relay) = start_relay().await;
+    let (mut device, _) = acknowledged_at_two(&url, &relay).await;
+    let (_, current) = relay.get(&object()).expect("stored");
+    relay.set(&object(), 3, &current);
+    relay.serve(&object(), None);
+
+    let outcome = device.sync(SyncDirection::Pull).await;
+    log.line(format!("pull of an object answered 404: {outcome:?}"));
+    assert_eq!(
+        device.local(&object()),
+        ("second".to_string(), 2, Some(2)),
+        "the local copy and its acknowledged version stay"
+    );
+    assert_eq!(refusal(outcome), vec![missing(2)]);
+}
+
+// ---------------------------------------------------------------------------
+// Push conflicts (`push_objects`, as `ah credentials sync` drives it)
+// ---------------------------------------------------------------------------
+
+/// A local change whose put meets a relay that dropped the acknowledged
+/// object is refused, not uploaded afresh at version 1 (which would also
+/// lower the floor to 1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_push_conflict_refuses_a_relay_that_dropped_the_object() {
+    let log = TestLog::new("a_push_conflict_refuses_a_relay_that_dropped_the_object");
+    let (url, relay) = start_relay().await;
+    let (mut device, _) = acknowledged_at_two(&url, &relay).await;
+    device.seal(&object(), "local-change");
+    relay.remove(&object());
+
+    let mut report = SyncReport::default();
+    let outcome = device.client.push_objects(&mut device.vault, &[object()], &mut report).await;
+    log.line(format!(
+        "push over a dropped object: {outcome:?} {report:?}"
+    ));
+    assert_eq!(
+        device.local(&object()),
+        ("local-change".to_string(), 3, Some(2)),
+        "the local change and the acknowledged version stay"
+    );
+    assert_eq!(
+        relay.get(&object()),
+        None,
+        "nothing was uploaded over the alert"
+    );
+    assert_eq!(refusal(outcome), vec![missing(2)]);
+}
+
+/// A local change whose put meets a relay rolled back below the acknowledged
+/// version is refused: the rolled-back copy neither wins the conflict nor
+/// sets the version of the next put.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_push_conflict_refuses_a_copy_below_the_acknowledged_version() {
+    let log = TestLog::new("a_push_conflict_refuses_a_copy_below_the_acknowledged_version");
+    let (url, relay) = start_relay().await;
+    let (mut device, first) = acknowledged_at_two(&url, &relay).await;
+    device.seal(&object(), "local-change");
+    relay.set(&object(), 1, &first);
+
+    let mut report = SyncReport::default();
+    let outcome = device.client.push_objects(&mut device.vault, &[object()], &mut report).await;
+    log.line(format!("push over a rollback: {outcome:?} {report:?}"));
+    assert_eq!(
+        device.local(&object()),
+        ("local-change".to_string(), 3, Some(2)),
+        "the local change and the acknowledged version stay"
+    );
+    assert_eq!(
+        relay.get(&object()),
+        Some((1, first)),
+        "nothing was uploaded over the alert"
+    );
+    assert_eq!(refusal(outcome), vec![rollback(2, 1)]);
+}
+
+/// An unchanged object put again (`ah credentials sync` puts every object of
+/// the ledger) to a relay that dropped it is stored: the relay no longer holds
+/// the version that would refuse the put as stale. The put restores the copy,
+/// and the loss is still refused as an alert instead of passing unnoticed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_put_the_relay_stores_over_a_dropped_object_still_alerts() {
+    let log = TestLog::new("a_put_the_relay_stores_over_a_dropped_object_still_alerts");
+    let (url, relay) = start_relay().await;
+    let mut device = Device::new(&url);
+    device.seal(&object(), "only");
+    device.sync(SyncDirection::Push).await.expect("push version 1");
+    assert_eq!(device.local(&object()), ("only".to_string(), 1, Some(1)));
+    relay.remove(&object());
+
+    let mut report = SyncReport::default();
+    let outcome = device.client.push_objects(&mut device.vault, &[object()], &mut report).await;
+    log.line(format!("put over a dropped object: {outcome:?} {report:?}"));
+    assert_eq!(
+        device.local(&object()),
+        ("only".to_string(), 1, Some(1)),
+        "the acknowledged version stays"
+    );
+    assert_eq!(
+        relay.get(&object()).map(|(version, _)| version),
+        Some(1),
+        "the put restored the copy"
+    );
+    assert_eq!(refusal(outcome), vec![missing(1)]);
+}
+
+/// The same for a relay rolled back by exactly one version: the put of the
+/// unchanged copy is stored over the older one, and the rollback is refused
+/// as an alert.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_put_the_relay_stores_over_a_rolled_back_object_still_alerts() {
+    let log = TestLog::new("a_put_the_relay_stores_over_a_rolled_back_object_still_alerts");
+    let (url, relay) = start_relay().await;
+    let (mut device, first) = acknowledged_at_two(&url, &relay).await;
+    relay.set(&object(), 1, &first);
+
+    let mut report = SyncReport::default();
+    let outcome = device.client.push_objects(&mut device.vault, &[object()], &mut report).await;
+    log.line(format!(
+        "put over a rolled-back object: {outcome:?} {report:?}"
+    ));
+    assert_eq!(
+        device.local(&object()),
+        ("second".to_string(), 2, Some(2)),
+        "the acknowledged version stays"
+    );
+    assert_eq!(
+        relay.get(&object()).map(|(version, _)| version),
+        Some(2),
+        "the put restored the copy"
+    );
+    assert_eq!(refusal(outcome), vec![rollback(2, 1)]);
+}
+
+// ---------------------------------------------------------------------------
+// The explicit user action
+// ---------------------------------------------------------------------------
+
+/// A relay that really lost an object (reset or replaced) stays an alert,
+/// with nothing uploaded, until the user accepts the loss; then the next pass
+/// uploads the local copy again, its new version is the floor, and the pass
+/// after that is quiet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_accepted_relay_loss_is_uploaded_again() {
+    let log = TestLog::new("an_accepted_relay_loss_is_uploaded_again");
+    let (url, relay) = start_relay().await;
+    let (mut device, _) = acknowledged_at_two(&url, &relay).await;
+    relay.remove(&object());
+    let puts = relay.puts();
+
+    let refused = device.sync(SyncDirection::Both).await;
+    log.line(format!("pass over the lost object: {refused:?}"));
+    assert_eq!(refusal(refused), vec![missing(2)]);
+    assert_eq!(relay.puts(), puts, "no put over the alert");
+    let again = device.sync(SyncDirection::Both).await;
+    assert_eq!(
+        refusal(again),
+        vec![missing(2)],
+        "the alert stays until accepted"
+    );
+
+    let accepted = accept_relay_loss(&device.vault, &[object(), other_object()]).expect("accept");
+    assert_eq!(
+        accepted,
+        vec![object()],
+        "only an acknowledged object has a floor to drop"
+    );
+    let report = device.sync(SyncDirection::Both).await;
+    log.line(format!("pass after the accepted loss: {report:?}"));
+    let report = report.expect("the accepted loss is synced");
+    assert!(report.pushed.contains(&object()), "{report:?}");
+    assert_eq!(relay.get(&object()).map(|(version, _)| version), Some(1));
+    assert_eq!(
+        device.local(&object()),
+        ("second".to_string(), 1, Some(1)),
+        "the relay's new version is the floor"
+    );
+    let puts = relay.puts();
+    device.sync(SyncDirection::Both).await.expect("a quiet pass");
+    assert_eq!(relay.puts(), puts, "and then left alone");
+}
+
+/// A relay restored from an older copy is reconciled once the user accepts
+/// it: the fresher local copy is pushed over it at the relay's next version.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_accepted_rollback_is_reconciled() {
+    let log = TestLog::new("an_accepted_rollback_is_reconciled");
+    let (url, relay) = start_relay().await;
+    let (mut device, first) = acknowledged_at_two(&url, &relay).await;
+    relay.set(&object(), 1, &first);
+
+    let refused = device.sync(SyncDirection::Both).await;
+    log.line(format!("pass over the rollback: {refused:?}"));
+    assert_eq!(refusal(refused), vec![rollback(2, 1)]);
+
+    accept_relay_loss(&device.vault, &[object()]).expect("accept");
+    let report = device.sync(SyncDirection::Both).await;
+    log.line(format!("pass after the accepted rollback: {report:?}"));
+    report.expect("the accepted rollback is reconciled");
+    assert_eq!(relay.get(&object()).map(|(version, _)| version), Some(2));
+    assert_eq!(
+        device.local(&object()),
+        ("second".to_string(), 2, Some(2)),
+        "the local copy won and is acknowledged again"
+    );
+}

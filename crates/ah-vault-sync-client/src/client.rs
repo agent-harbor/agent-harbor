@@ -28,6 +28,13 @@
 //! is identical for personal and shared objects (the platform never
 //! distinguishes them — they are both opaque rows keyed by object id).
 //!
+//! The last-acknowledged version is also a **floor** ([`crate::integrity`],
+//! `specs/Credential-Threat-Model.md` control 8): a relay listing, fetch or
+//! write acknowledgement that puts an acknowledged object below it, or no
+//! longer holds the object, is refused with
+//! [`SyncError::RelayIntegrity`] before anything from it is written, and no
+//! version the client records can lower it.
+//!
 //! ## Conflict resolution
 //!
 //! When a push is rejected as stale (409), another device advanced the object.
@@ -55,6 +62,7 @@ use std::sync::Arc;
 
 use crate::conflict::{Candidate, Winner, resolve};
 use crate::error::{Result, SyncError};
+use crate::integrity;
 use crate::merge::{ConflictDecision, ObjectMerger, PullDecision};
 use crate::objectkind::{self, WireObject};
 use crate::transport::{PutOutcome, VaultSyncTransport};
@@ -169,6 +177,38 @@ impl VaultSyncClient {
         Self::ensure_object_id_matches(context, expected, actual)
     }
 
+    /// Refuse a relay answer about `id` that contradicts the version the relay
+    /// acknowledged for it ([`crate::integrity`], control 8): `presented` is
+    /// the version it served or stored, `None` when it no longer holds the
+    /// object. Reads the ledger as it is now, so floors this pass already
+    /// advanced count.
+    fn check_presented(vault: &Vault, id: &str, presented: Option<i64>) -> Result<()> {
+        let state = vault.read_sync_state()?;
+        integrity::refuse(
+            integrity::presented_violation(&state, id, presented).into_iter().collect(),
+        )
+    }
+
+    /// A relay version the client is about to record for `id`, checked: never
+    /// below the floor (so the relay's word cannot lower one), and a version a
+    /// relay can hold at all (from 1; a negative one would wrap into a huge
+    /// floor).
+    fn acknowledged_version(vault: &Vault, id: &str, version: i64) -> Result<u64> {
+        Self::check_presented(vault, id, Some(version))?;
+        u64::try_from(version).ok().filter(|version| *version >= 1).ok_or_else(|| {
+            SyncError::Malformed(format!(
+                "{id}: the relay answered version {version}; relay versions start at 1"
+            ))
+        })
+    }
+
+    /// Record the version the relay stored a push of `id` at.
+    fn stamp_stored(vault: &mut Vault, id: &str, version: i64) -> Result<()> {
+        let version = Self::acknowledged_version(vault, id, version)?;
+        vault.set_object_version(id, version)?;
+        Ok(())
+    }
+
     /// Run one full sync pass in the requested direction, returning a report.
     /// Pull/conflict resolution require an unlocked `vault`; a pure `Push` of
     /// already-sealed objects does not decrypt and so does not strictly need an
@@ -194,6 +234,10 @@ impl VaultSyncClient {
     pub async fn dry_run(&self, vault: &Vault, direction: SyncDirection) -> Result<SyncReport> {
         let mut report = SyncReport::default();
         let remote = self.transport.list_objects().await?;
+        let local = vault.read_sync_state()?;
+        // The pass this previews would refuse a listing that contradicts the
+        // acknowledged versions (control 8); so does the preview.
+        integrity::refuse(integrity::listing_violations(&local, &remote.objects))?;
         let mut remote_versions: std::collections::BTreeMap<String, i64> =
             std::collections::BTreeMap::new();
         for object in remote.objects {
@@ -201,7 +245,6 @@ impl VaultSyncClient {
             remote_versions.insert(object.object_id, object.version);
         }
 
-        let local = vault.read_sync_state()?;
         // Push candidates: local objects whose local version exceeds the remote.
         if matches!(direction, SyncDirection::Push | SyncDirection::Both) {
             for (id, state) in &local.objects {
@@ -238,7 +281,9 @@ impl VaultSyncClient {
     /// last confirmed them ([`ah_vault::ObjectState::changed_since_sync`]),
     /// and those it does not hold at all (one listing per pass). A 409 is
     /// handled by fetching the remote copy and resolving
-    /// (last-writer-wins).
+    /// (last-writer-wins). A listing that contradicts the acknowledged
+    /// versions ([`crate::integrity`]) is refused before anything is pushed:
+    /// an acknowledged object the platform lost is an alert, not an upload.
     ///
     /// Pushing every object on every pass made each one a 409 and a re-PUT
     /// at the next version on every daemon pass, and every such bump made the
@@ -247,6 +292,7 @@ impl VaultSyncClient {
     pub async fn push(&self, vault: &mut Vault, report: &mut SyncReport) -> Result<()> {
         let state = vault.read_sync_state()?;
         let remote = self.transport.list_objects().await?;
+        integrity::refuse(integrity::listing_violations(&state, &remote.objects))?;
         let mut on_platform = std::collections::BTreeSet::new();
         for object in remote.objects {
             Self::validate_object_id_for_sync(&object.object_id)?;
@@ -266,6 +312,13 @@ impl VaultSyncClient {
     /// it to upload the tombstones it wrote at once, without uploading
     /// anything else (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § How a login reaches the
     /// proxy host).
+    ///
+    /// No listing is read here, so the relay's integrity
+    /// ([`crate::integrity`]) is checked on what each put meets: a relay that
+    /// stores an unchanged object over a base below its acknowledged version
+    /// had lost it, and a conflict whose remote copy is below that version or
+    /// gone is a rollback or a deletion. Each is refused with
+    /// [`SyncError::RelayIntegrity`].
     pub async fn push_objects(
         &self,
         vault: &mut Vault,
@@ -289,6 +342,7 @@ impl VaultSyncClient {
             // local_version with base local_version-1.
             let target_version = local_version.max(1) as i64;
             let base = (target_version - 1).max(0);
+            let floor = integrity::floor_of(&vault.read_sync_state()?, &id);
             match self
                 .transport
                 .put_object(&id, ciphertext.clone(), target_version, Some(base))
@@ -296,8 +350,17 @@ impl VaultSyncClient {
             {
                 PutOutcome::Stored(resp) => {
                     Self::ensure_stored_response_matches("put response", &id, &resp.object_id)?;
-                    vault.set_object_version(&id, resp.version as u64)?;
+                    Self::stamp_stored(vault, &id, resp.version)?;
                     report.pushed.push(id.clone());
+                    // An unchanged object is put over a base below the version
+                    // the relay acknowledged, which a relay still holding that
+                    // version refuses (409). Stored, it shows the relay had
+                    // dropped or rolled the object back: the put restored this
+                    // copy, and the loss is still refused as an alert (control
+                    // 8), never passed over in silence.
+                    integrity::refuse(
+                        integrity::stored_over_violation(&id, floor, base).into_iter().collect(),
+                    )?;
                 }
                 PutOutcome::Conflict(_) => {
                     self.resolve_conflict(vault, &id, wire, report).await?;
@@ -324,19 +387,28 @@ impl VaultSyncClient {
         report.conflicts.push(id.to_string());
 
         let Some(remote) = self.transport.get_object(id).await? else {
-            // The conflict vanished (object deleted server-side); re-push fresh.
+            // The object vanished from the relay. Nothing in the protocol
+            // removes an object the relay acknowledged (a deletion is a sealed
+            // tombstone at the next version), so for such an object this is a
+            // relay deletion: refused, never papered over by an upload at
+            // version 1 that would also lower its floor (control 8). Only an
+            // object the relay never acknowledged is re-pushed fresh.
+            Self::check_presented(vault, id, None)?;
             let ciphertext = objectkind::encode(&local_object)?;
             if let PutOutcome::Stored(resp) =
                 self.transport.put_object(id, ciphertext, 1, Some(0)).await?
             {
                 Self::ensure_stored_response_matches("put response", id, &resp.object_id)?;
-                vault.set_object_version(id, resp.version as u64)?;
+                Self::stamp_stored(vault, id, resp.version)?;
                 report.pushed.push(id.to_string());
             }
             return Ok(());
         };
 
         Self::ensure_stored_response_matches("get response", id, &remote.object_id)?;
+        // A remote copy below the acknowledged version is a rollback: it must
+        // neither win the conflict nor set the version of the next push.
+        Self::check_presented(vault, id, Some(remote.version))?;
         let remote_object = objectkind::decode(&remote.ciphertext)?;
         Self::ensure_wire_object_matches("remote object body", id, &remote_object)?;
 
@@ -356,7 +428,7 @@ impl VaultSyncClient {
                     self.transport.put_object(id, ciphertext, next, Some(remote.version)).await?
                 {
                     Self::ensure_stored_response_matches("put response", id, &resp.object_id)?;
-                    vault.set_object_version(id, resp.version as u64)?;
+                    Self::stamp_stored(vault, id, resp.version)?;
                     report.pushed.push(id.to_string());
                 }
                 return Ok(());
@@ -369,7 +441,7 @@ impl VaultSyncClient {
         // push nothing. Re-pushing it at the next version would only make
         // every other host pull it and bump it again.
         if local_plain == remote_plain {
-            Self::install(vault, &remote_object, remote.version as u64)?;
+            Self::install(vault, &remote_object, remote.version)?;
             if !report.unchanged.iter().any(|known| known == id) {
                 report.unchanged.push(id.to_string());
             }
@@ -380,7 +452,7 @@ impl VaultSyncClient {
             match merger.on_conflict(id, &local_plain, &remote_plain) {
                 ConflictDecision::Default => {}
                 ConflictDecision::TakeRemote => {
-                    Self::install(vault, &remote_object, remote.version as u64)?;
+                    Self::install(vault, &remote_object, remote.version)?;
                     report.pulled.push(id.to_string());
                     return Ok(());
                 }
@@ -404,7 +476,7 @@ impl VaultSyncClient {
                                 id,
                                 &resp.object_id,
                             )?;
-                            vault.set_object_version(id, resp.version as u64)?;
+                            Self::stamp_stored(vault, id, resp.version)?;
                             report.pushed.push(id.to_string());
                             report.merged.push(id.to_string());
                         }
@@ -432,7 +504,7 @@ impl VaultSyncClient {
                 match self.transport.put_object(id, ciphertext, next, Some(remote.version)).await? {
                     PutOutcome::Stored(resp) => {
                         Self::ensure_stored_response_matches("put response", id, &resp.object_id)?;
-                        vault.set_object_version(id, resp.version as u64)?;
+                        Self::stamp_stored(vault, id, resp.version)?;
                         report.pushed.push(id.to_string());
                     }
                     PutOutcome::Conflict(detail) => {
@@ -447,7 +519,7 @@ impl VaultSyncClient {
             }
             Winner::Remote => {
                 // Remote is fresher: install it locally at the remote version.
-                Self::install(vault, &remote_object, remote.version as u64)?;
+                Self::install(vault, &remote_object, remote.version)?;
                 report.pulled.push(id.to_string());
             }
         }
@@ -460,8 +532,19 @@ impl VaultSyncClient {
     /// M7 authorized-refresher provenance gate before being accepted — a
     /// tampered/unauthorized shared version is rejected and not installed.
     /// Objects already at-or-behind the local version are skipped.
+    ///
+    /// The relay's answers are checked against the versions it acknowledged
+    /// ([`crate::integrity`], control 8) before they are applied: a listing
+    /// that puts an acknowledged object below its version or leaves it out is
+    /// refused before anything is installed, and so is a fetch that serves
+    /// such an object below its version or no longer finds it. The refusal is
+    /// [`SyncError::RelayIntegrity`]; the local copy stays as it is.
     pub async fn pull(&self, vault: &mut Vault, report: &mut SyncReport) -> Result<()> {
         let list = self.transport.list_objects().await?;
+        integrity::refuse(integrity::listing_violations(
+            &vault.read_sync_state()?,
+            &list.objects,
+        ))?;
         for summary in list.objects {
             let id = summary.object_id;
             Self::validate_object_id_for_sync(&id)?;
@@ -473,9 +556,15 @@ impl VaultSyncClient {
                 continue;
             }
             let Some(remote) = self.transport.get_object(&id).await? else {
+                // Listed, then not found: a relay deletion when the relay
+                // acknowledged the object; otherwise nothing to install.
+                Self::check_presented(vault, &id, None)?;
                 continue;
             };
             Self::ensure_stored_response_matches("get response", &id, &remote.object_id)?;
+            // The served copy, not only the listed version, must be at or above
+            // the floor: a relay can list one version and serve an older one.
+            Self::check_presented(vault, &id, Some(remote.version))?;
             let object = objectkind::decode(&remote.ciphertext)?;
             Self::ensure_wire_object_matches("remote object body", &id, &object)?;
 
@@ -509,7 +598,7 @@ impl VaultSyncClient {
                 }
                 continue;
             }
-            Self::install(vault, &object, remote.version as u64)?;
+            Self::install(vault, &object, remote.version)?;
             if let PullDecision::InstallThenSeal(merged) = decision {
                 vault.seal_personal_with_id(&id, &merged)?;
                 if !report.merged.contains(&id) {
@@ -547,8 +636,11 @@ impl VaultSyncClient {
 
     /// Install a wire object locally at the server-acknowledged version,
     /// dispatching on kind so the right on-disk encoding + ledger epoch are used.
-    fn install(vault: &mut Vault, object: &WireObject, version: u64) -> Result<()> {
+    /// The version is checked against the object's floor first
+    /// ([`Self::acknowledged_version`]): nothing below it is ever installed.
+    fn install(vault: &mut Vault, object: &WireObject, version: i64) -> Result<()> {
         Self::validate_object_id_for_sync(object.id())?;
+        let version = Self::acknowledged_version(vault, object.id(), version)?;
         match object {
             WireObject::Personal(o) => vault.write_sealed_object(o, version)?,
             WireObject::Shared(o) => vault.write_shared_object_with_version(o, version)?,

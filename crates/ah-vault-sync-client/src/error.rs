@@ -64,4 +64,24 @@ pub enum SyncError {
     /// The SSE invalidation stream failed.
     #[error("vault-sync sse error: {0}")]
     Sse(String),
+
+    /// **Relay integrity alert** (`specs/Credential-Threat-Model.md` control
+    /// 8, threat T6): the relay contradicted a version it acknowledged
+    /// earlier. It presented an object below that version (a rollback) or no
+    /// longer holds it (a deletion). The answer was refused before anything
+    /// from it was written: the local copies and their ledger entries are as
+    /// they were. A legitimate deletion never looks like this (it is a sealed
+    /// tombstone at a higher version); a relay that really lost data is
+    /// accepted only by explicit user action
+    /// ([`accept_relay_loss`](crate::integrity::accept_relay_loss)).
+    #[error(
+        "vault-sync relay integrity alert: {}; refused, the local copies were kept \
+         (a legitimate relay reset must be accepted explicitly)",
+        crate::integrity::describe(.violations)
+    )]
+    RelayIntegrity {
+        /// Every contradiction found in the refused answer, ordered by object
+        /// id.
+        violations: Vec<crate::integrity::RelayIntegrityViolation>,
+    },
 }
