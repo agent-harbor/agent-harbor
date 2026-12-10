@@ -1796,6 +1796,7 @@ pub fn spawn_reconciler(
     budget: Option<Arc<ah_local_db::ConnectionBudget>>,
     sandbox_jobs: ah_rest_server::state::SandboxJobsSlot,
     max_session_lifetime: Duration,
+    gate: crate::daemon::replica::SingletonGate,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Arc<ReconcileMetrics>> + Send + 'static>> {
     Box::pin(async move {
         let reattach_window = presence.cfg().reattach_window;
@@ -1871,7 +1872,13 @@ pub fn spawn_reconciler(
         let metrics = reconciler.metrics();
 
         // --- Startup pass: runs BEFORE the daemon admits new launches. ---
-        let _ = reconciler.run_startup_pass().await;
+        // FHA-M8 (G5): with peers on the database only the replica holding
+        // the reconciler's singleton lease reconciles; a replica that does
+        // not hold it at start leaves the pass to the holder, and runs the
+        // periodic pass if it takes the lease over later.
+        if gate.held().is_some() {
+            let _ = reconciler.run_startup_pass().await;
+        }
 
         // --- Periodic pass. ---
         let periodic = reconciler.clone();
@@ -1882,6 +1889,9 @@ pub fn spawn_reconciler(
             ticker.tick().await;
             loop {
                 ticker.tick().await;
+                if gate.held().is_none() {
+                    continue;
+                }
                 // M8 (§4): the reconciler is a CONTROL/SAFETY workload — it holds a
                 // permit from its OWN reserved `Reconciler` share, which is
                 // independent of the request path and the queue workers, so
