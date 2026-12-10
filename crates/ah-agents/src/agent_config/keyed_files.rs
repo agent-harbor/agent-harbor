@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
-use super::delivery::DeliveryError;
+use super::delivery::{DeliveryError, Edit, PlantedLinks, confined};
 
 /// The marker argument that hands a launcher the session's values for the
 /// settings file it rewrites. Launchers remove it (and its value) from the
@@ -364,31 +364,50 @@ impl KeyedRestore {
     /// it), drop the tables only the session created once they are empty,
     /// and keep every other key. A file delivery created and nothing else
     /// has written to is removed.
+    ///
+    /// The file is reached from the home without following a symbolic link
+    /// and replaced atomically, by a new file renamed over its name
+    /// (`delivery::confined::update`): a link on its path, put there before
+    /// teardown or while it runs, is refused (an error), never written
+    /// through.
     pub fn restore(&self) -> Result<(), DeliveryError> {
-        refuse_unsafe(&self.home, &self.path)?;
-        let Some(mut document) = read(&self.path, self.format)? else {
-            return Ok(());
-        };
-        for (path, original) in &self.originals {
-            match original {
-                Some(value) => set(&mut document, path, value.clone()),
-                None => remove(&mut document, path),
+        let mut links = PlantedLinks::default();
+        let restored = self.restore_reporting(&mut links);
+        links.report();
+        restored
+    }
+
+    /// [`Self::restore`], with each link met going into `links`, which
+    /// teardown reports together with the others it met.
+    pub(crate) fn restore_reporting(&self, links: &mut PlantedLinks) -> Result<(), DeliveryError> {
+        let invalid =
+            |problem: String| std::io::Error::new(std::io::ErrorKind::InvalidData, problem);
+        confined::update(&self.home, &self.path, links, |bytes| {
+            let text = std::str::from_utf8(bytes).map_err(|error| invalid(error.to_string()))?;
+            let mut document = parse(text, self.format).map_err(invalid)?;
+            for (path, original) in &self.originals {
+                match original {
+                    Some(value) => set(&mut document, path, value.clone()),
+                    None => remove(&mut document, path),
+                }
             }
-        }
-        for parent in self.created_parents.iter().rev() {
-            if get(&document, parent)
-                .is_some_and(|value| value.as_object().is_some_and(Map::is_empty))
-            {
-                remove(&mut document, parent);
+            for parent in self.created_parents.iter().rev() {
+                if get(&document, parent)
+                    .is_some_and(|value| value.as_object().is_some_and(Map::is_empty))
+                {
+                    remove(&mut document, parent);
+                }
             }
-        }
-        if self.created_file && document.as_object().is_some_and(Map::is_empty) {
-            return std::fs::remove_file(&self.path).map_err(|source| DeliveryError::Io {
-                path: self.path.clone(),
-                source,
-            });
-        }
-        write(&self.path, &document, self.format)
+            if self.created_file && document.as_object().is_some_and(Map::is_empty) {
+                return Ok(Edit::Remove);
+            }
+            let text = render(&document, self.format).map_err(invalid)?;
+            Ok(Edit::Replace(text.into_bytes()))
+        })
+        .map_err(|source| DeliveryError::Io {
+            path: self.path.clone(),
+            source,
+        })
     }
 
     /// The file.

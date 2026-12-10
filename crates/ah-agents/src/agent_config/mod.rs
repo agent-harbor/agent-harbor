@@ -64,6 +64,9 @@ pub mod tools;
 pub mod tools_and_shell;
 pub mod ui_promoted;
 
+#[cfg(test)]
+mod teardown_race_tests;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
