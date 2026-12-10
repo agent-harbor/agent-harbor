@@ -330,13 +330,16 @@ probe redirect http://127.0.0.1:{port}/redirect.git
         .expect("the sandboxed probe runs");
 
     let stdout = String::from_utf8_lossy(&raw.stdout).into_owned();
-    println!(
-        "status: {}\nstdout:\n{stdout}\nstderr:\n{}",
+    // What the probes and the servers saw, in every failure message below:
+    // the harness prints a failure's message, and the outer test keeps it in
+    // its log file.
+    let report = format!(
+        "status: {}\nstdout:\n{stdout}\nstderr:\n{}\nmetadata service requests: {:?}\nforge requests: {:?}",
         raw.status,
-        raw.stderr_excerpt()
+        raw.stderr_excerpt(),
+        metadata.requests(),
+        forge.requests()
     );
-    println!("metadata service requests: {:?}", metadata.requests());
-    println!("forge requests: {:?}", forge.requests());
     let line = |name: &str| {
         stdout
             .lines()
@@ -346,21 +349,27 @@ probe redirect http://127.0.0.1:{port}/redirect.git
     };
     assert!(
         line("control").starts_with("control: ok:") && line("control").contains(COMMIT),
-        "the control fetch failed"
+        "the control fetch failed\n{report}"
     );
     assert!(
         forge.requests().iter().any(|request| request.contains("/redirect.git/")),
-        "the redirect was not served"
+        "the redirect was not served\n{report}"
     );
     assert!(
         !stdout.contains(CANARY),
-        "a fetch read the metadata service"
+        "a fetch read the metadata service\n{report}"
     );
-    assert!(line("metadata").starts_with("metadata: failed:"));
-    assert!(line("redirect").starts_with("redirect: failed:"));
+    assert!(
+        line("metadata").starts_with("metadata: failed:"),
+        "the metadata fetch did not fail\n{report}"
+    );
+    assert!(
+        line("redirect").starts_with("redirect: failed:"),
+        "the redirected fetch did not fail\n{report}"
+    );
     assert_eq!(
         metadata.requests(),
         Vec::<String>::new(),
-        "the metadata service was reached"
+        "the metadata service was reached\n{report}"
     );
 }
