@@ -286,11 +286,16 @@ pub struct AntiHaltingConfig {
     #[serde(with = "humantime_serde")]
     pub stall_timeout: Duration,
 
-    /// Maximum timeout extensions allowed.
+    /// Timeout extensions granted on the first sign of progress.
     ///
-    /// When progress-aware timeout extension is enabled, this limits
-    /// how many times the timeout can be extended. After this many
-    /// extensions, the process will be terminated regardless of progress.
+    /// When progress-aware timeout extension is enabled, a diagnosis that
+    /// sees the command progressing stops there and extends the deadline,
+    /// this many times. After that each deadline runs the full diagnostic
+    /// ladder: a command it still finds progressing is extended again (a
+    /// working command is never concluded stalled,
+    /// `specs/Agent-Anti-Halting.md` `AAH-AREQ3`), and one found stalled is
+    /// concluded with the number of extensions it was granted in its
+    /// evidence.
     ///
     /// Default: 10
     pub max_timeout_extensions: u32,

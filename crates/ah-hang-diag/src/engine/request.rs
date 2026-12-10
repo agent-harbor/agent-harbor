@@ -28,11 +28,23 @@ pub struct DiagnosisRequest {
     /// A live counter of the bytes the command has printed, maintained by
     /// the caller; read (never written) by the engine as a progress signal.
     pub output_bytes: Option<Arc<AtomicU64>>,
-    /// Whether forward progress ends the diagnosis with
-    /// [`Verdict::Progressing`] instead of a classification. A caller that
-    /// has exhausted its deadline extensions sets it to `false` to get the
-    /// full ladder regardless.
+    /// Whether forward progress makes the verdict [`Verdict::Progressing`]
+    /// instead of [`Verdict::Stalled`]. With it `false` the engine judges
+    /// only what the command waits in, and never answers progressing (a
+    /// reminder about a stall already concluded asks this way).
     pub progress_aware: bool,
+    /// Whether a progress-aware diagnosis runs the ladder to the end instead
+    /// of stopping at the first level that sees progress. The verdict is
+    /// still [`Verdict::Progressing`] when any level saw the tree progress
+    /// or its focus active; only the bundle is the full ladder's.
+    ///
+    /// A caller that has used up its deadline extensions sets it: it wants
+    /// the full classification for the bundle, yet a command that is
+    /// working must still never be concluded stalled
+    /// (`specs/Agent-Anti-Halting.md` `AAH-AREQ3` and § "The conclusion,
+    /// and what reaches the agent's queue"). Ignored when
+    /// [`Self::progress_aware`] is `false`.
+    pub full_ladder: bool,
 }
 
 impl DiagnosisRequest {
@@ -45,6 +57,7 @@ impl DiagnosisRequest {
             recent_output: None,
             output_bytes: None,
             progress_aware: true,
+            full_ladder: false,
         }
     }
 
@@ -81,6 +94,19 @@ impl DiagnosisRequest {
     pub fn with_progress_aware(mut self, progress_aware: bool) -> Self {
         self.progress_aware = progress_aware;
         self
+    }
+
+    /// Set whether a progress-aware diagnosis runs the full ladder instead
+    /// of stopping at the first sign of progress ([`Self::full_ladder`]).
+    #[must_use]
+    pub fn with_full_ladder(mut self, full_ladder: bool) -> Self {
+        self.full_ladder = full_ladder;
+        self
+    }
+
+    /// Whether progress, once seen, ends the ladder at that level.
+    pub(crate) fn stops_on_progress(&self) -> bool {
+        self.progress_aware && !self.full_ladder
     }
 }
 
@@ -141,7 +167,8 @@ pub enum Verdict {
     /// The command is stalled; the bundle says on what.
     Stalled,
     /// The command is making forward progress and should be given more time
-    /// (only when the request was progress-aware).
+    /// (only when the request was progress-aware; with
+    /// [`DiagnosisRequest::full_ladder`], after the whole ladder ran).
     Progressing {
         /// What progress was seen.
         reason: String,

@@ -351,7 +351,9 @@ impl MonitoredProcess {
 
     fn extend_deadline(&mut self, duration: Duration) {
         self.deadline = Instant::now() + duration;
-        self.extension_count += 1;
+        // Unbounded since AAH-AREQ3 (a working command is extended at every
+        // deadline), so saturate rather than overflow.
+        self.extension_count = self.extension_count.saturating_add(1);
     }
 }
 
@@ -791,15 +793,20 @@ impl AntiHaltingMonitor {
     /// on its verdict:
     ///
     /// - **progressing** — the command is doing useful work: the deadline is
-    ///   extended ([`HangAction::ExtendDeadline`]) while extensions remain;
+    ///   extended ([`HangAction::ExtendDeadline`]), however many extensions
+    ///   it has had;
     /// - **stalled** — the evidence bundle goes through
     ///   [`Self::conclude_stall`] (redacted, persisted, one
     ///   [`AntiHaltingEvent::StallConcluded`]) and the check returns the
     ///   conclusion with [`HangAction::Kill`].
     ///
-    /// Once the configured extensions are exhausted the engine is asked for a
-    /// full classification regardless of progress, so a command that keeps
-    /// "progressing" forever is still concluded. A command whose process is
+    /// Once the configured extensions are used up, each later deadline asks
+    /// the engine for the full ladder ([`DiagnosisRequest::full_ladder`])
+    /// instead of stopping at the first sign of progress, and a command the
+    /// ladder finds progressing is extended again: a working command is never
+    /// concluded stalled (`specs/Agent-Anti-Halting.md` `AAH-AREQ3`). A
+    /// stalled one is concluded, and its bundle says how many extensions it
+    /// was granted. A command whose process is
     /// gone is not concluded (there is no stall, its end will arrive); a
     /// process the engine cannot inspect at all is concluded with a degraded
     /// bundle that says so (`specs/Agent-Anti-Halting.md` § "Safety
@@ -885,11 +892,14 @@ impl AntiHaltingMonitor {
         }
 
         // Past the deadline: diagnose. While extensions remain, progress ends
-        // the diagnosis early with an extension; after that, the full ladder
-        // runs and its classification is the conclusion.
-        let progress_aware = self.config.progress_aware
-            && process.extension_count < self.config.max_timeout_extensions;
-        let request = Self::diagnosis_request(process, progress_aware);
+        // the diagnosis early with an extension. Once they are used up, the
+        // full ladder runs, for the classification a conclusion would carry,
+        // but progress it sees still extends the deadline (AAH-AREQ3): only
+        // a command the ladder finds stalled is concluded.
+        let progress_aware = self.config.progress_aware;
+        let full_ladder = process.extension_count >= self.config.max_timeout_extensions;
+        let request =
+            Self::diagnosis_request(process, progress_aware).with_full_ladder(full_ladder);
         let pid = process.pid;
         let command = process.command.clone();
         let started = Self::spawn_diagnosis(
@@ -905,6 +915,8 @@ impl AntiHaltingMonitor {
                     operation = "anti_halting_diagnose",
                     pid,
                     progress_aware,
+                    full_ladder,
+                    extension_count = process.extension_count,
                     "command passed its deadline; diagnosing"
                 );
                 process.diagnosis = Some(diagnosis);
@@ -1046,10 +1058,7 @@ impl AntiHaltingMonitor {
             }
             Ok(outcome) => {
                 let mut bundle = outcome.bundle;
-                if !progress_aware
-                    && process.extension_count >= max_extensions
-                    && max_extensions > 0
-                {
+                if process.extension_count >= max_extensions && max_extensions > 0 {
                     bundle.classification.evidence.push(format!(
                         "deadline extended {} time(s), the configured maximum, without the command \
                          completing",

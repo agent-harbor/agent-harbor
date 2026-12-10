@@ -31,7 +31,10 @@
 //! when the request is progress-aware and the scorer (or L2's varying stacks)
 //! says the command is progressing, the diagnosis ends with
 //! [`Verdict::Progressing`] and the caller extends the deadline instead of
-//! concluding.
+//! concluding. A request for the full ladder
+//! ([`DiagnosisRequest::full_ladder`]) does not end there: the ladder runs
+//! on for the full classification, and the verdict is still
+//! [`Verdict::Progressing`] when any level saw progress.
 //!
 //! # Never on the control path
 //!
@@ -606,6 +609,10 @@ impl HangDiagnosticEngine {
         notify_done(level, &report.classification);
 
         let mut verdict = Verdict::Stalled;
+        // What progress a level saw, when the request does not stop on it
+        // (`DiagnosisRequest::full_ladder`): it decides the verdict once the
+        // ladder has run. The latest level's reason is kept.
+        let mut progress_seen: Option<String> = None;
         let mut stopped_by: Option<String> = self.should_stop_on(
             &report,
             level,
@@ -655,23 +662,24 @@ impl HangDiagnosticEngine {
             );
             notify_done(level, &report.classification);
             if request.progress_aware && (progress.is_progressing() || active) {
-                verdict = Verdict::Progressing {
-                    reason: if active {
-                        "the process is executing with system calls (L1)".to_string()
-                    } else {
-                        progress.describe()
-                    },
+                let reason = if active {
+                    "the process is executing with system calls (L1)".to_string()
+                } else {
+                    progress.describe()
                 };
-                stopped_by = Some("the command is making progress".to_string());
-            } else if focus_exited {
-                stopped_by = Some(format!("pid {focus} exited"));
-            } else {
-                // A window cut short has not asked the progress question
-                // properly, any more than L0 has: however sure L1 is of what
-                // the command waits in, the ladder goes on to L2, whose
-                // sample is taken over a longer span, rather than conclude a
-                // stall on a sliver.
-                stopped_by = self.should_stop_on(&report, level, &total, cancel, !window_cut_short);
+                stopped_by = Self::on_progress(request, reason, &mut verdict, &mut progress_seen);
+            }
+            if stopped_by.is_none() {
+                stopped_by = if focus_exited {
+                    Some(format!("pid {focus} exited"))
+                } else {
+                    // A window cut short has not asked the progress question
+                    // properly, any more than L0 has: however sure L1 is of
+                    // what the command waits in, the ladder goes on to L2,
+                    // whose sample is taken over a longer span, rather than
+                    // conclude a stall on a sliver.
+                    self.should_stop_on(&report, level, &total, cancel, !window_cut_short)
+                };
             }
         }
         self.record_skip(&mut report, level, &stopped_by);
@@ -715,18 +723,19 @@ impl HangDiagnosticEngine {
             );
             notify_done(level, &report.classification);
             if request.progress_aware && (active || progress.is_progressing()) {
-                verdict = Verdict::Progressing {
-                    reason: if active {
-                        "the process is executing varying code (L2 stacks)".to_string()
-                    } else {
-                        progress.describe()
-                    },
+                let reason = if active {
+                    "the process is executing varying code (L2 stacks)".to_string()
+                } else {
+                    progress.describe()
                 };
-                stopped_by = Some("the command is making progress".to_string());
-            } else if focus_exited {
-                stopped_by = Some(format!("pid {focus} exited"));
-            } else {
-                stopped_by = self.should_stop(&report, level, &total, cancel);
+                stopped_by = Self::on_progress(request, reason, &mut verdict, &mut progress_seen);
+            }
+            if stopped_by.is_none() {
+                stopped_by = if focus_exited {
+                    Some(format!("pid {focus} exited"))
+                } else {
+                    self.should_stop(&report, level, &total, cancel)
+                };
             }
         }
         self.record_skip(&mut report, level, &stopped_by);
@@ -769,6 +778,13 @@ impl HangDiagnosticEngine {
         }
         self.record_skip(&mut report, level, &stopped_by);
 
+        // A full ladder that saw the command progress anywhere on it is not
+        // a stall (`AAH-AREQ3`): the classification is the bundle's, the
+        // verdict is progress's.
+        if let Some(reason) = progress_seen {
+            verdict = Verdict::Progressing { reason };
+        }
+
         if total.is_expired()
             && report.level_reached.as_u8() < self.config.max_level.as_u8()
             && verdict == Verdict::Stalled
@@ -787,6 +803,26 @@ impl HangDiagnosticEngine {
             bundle,
             elapsed: started.elapsed(),
         })
+    }
+
+    /// Act on progress a level saw, for `reason`: a request that stops on
+    /// progress gets [`Verdict::Progressing`] now and the reason the ladder
+    /// stops (returned); a full-ladder request
+    /// ([`DiagnosisRequest::full_ladder`]) has it noted in `progress_seen`,
+    /// for the verdict once the ladder has run, and the ladder goes on.
+    fn on_progress(
+        request: &DiagnosisRequest,
+        reason: String,
+        verdict: &mut Verdict,
+        progress_seen: &mut Option<String>,
+    ) -> Option<String> {
+        if request.stops_on_progress() {
+            *verdict = Verdict::Progressing { reason };
+            Some("the command is making progress".to_string())
+        } else {
+            *progress_seen = Some(reason);
+            None
+        }
     }
 
     /// Wait until `config.progress_window` has passed since the first

@@ -515,6 +515,131 @@ fn test_engine_reports_progressing_instead_of_concluding() {
     assert_eq!(backend.calls().len(), 4, "{log}");
 }
 
+/// A tree doing file I/O and system calls at a steady rate.
+fn growing_sampler() -> MockSampler {
+    MockSampler::cycling(
+        (1..=8)
+            .map(|step| {
+                ProgressSample::builder()
+                    .io_bytes(step * 400_000)
+                    .syscall_count(Some(step * 1_000))
+                    .build()
+            })
+            .collect(),
+    )
+}
+
+/// A full-ladder request (`DiagnosisRequest::full_ladder`, what the monitor
+/// asks once a command's deadline extensions are used up) does not stop at
+/// the first level that sees progress: the ladder runs to its end for the
+/// bundle's classification, and the verdict is still `Progressing`, because
+/// a working command is never concluded stalled (`AAH-AREQ3`). A quiet
+/// command under the same request is `Stalled` after the same levels.
+#[test]
+fn test_a_full_ladder_runs_every_level_and_still_reports_progress() {
+    let mut log = TestLog::new("test_a_full_ladder_runs_every_level_and_still_reports_progress");
+    let every_level = vec![
+        (ROOT, DiagnosticLevel::L0),
+        (ROOT, DiagnosticLevel::L1),
+        (ROOT, DiagnosticLevel::L2),
+        (ROOT, DiagnosticLevel::L3),
+    ];
+
+    let (engine, backend) = build_engine(
+        MockBackend::new()
+            .with_process(ROOT, 1, "cc")
+            .with_progress_sampler(growing_sampler()),
+        EngineConfig::default(),
+    );
+    let (outcome, events) = run(&engine, &DiagnosisRequest::new(ROOT).with_full_ladder(true));
+    let outcome = outcome.expect("diagnosis");
+    log.line(format!(
+        "working: {:?}\n{:#?}\n{events:#?}",
+        outcome.verdict, outcome.bundle
+    ));
+    assert!(
+        matches!(outcome.verdict, Verdict::Progressing { .. }),
+        "a working command is progressing after the full ladder too: {log}"
+    );
+    assert_eq!(
+        backend.calls(),
+        every_level,
+        "progress did not stop the ladder: {log}"
+    );
+    assert!(
+        outcome
+            .bundle
+            .levels
+            .iter()
+            .any(|level| level.level == DiagnosticLevel::L3 && level.outcome == "completed"),
+        "the bundle is the full ladder's: {log}"
+    );
+    let progress = outcome.bundle.progress.clone().expect("progress evidence");
+    assert!(progress.io_bytes > 0, "{log}");
+
+    let quiet = MockSampler::constant(ProgressSample::builder().io_bytes(7).build());
+    let (engine, backend) = build_engine(
+        MockBackend::new().with_process(ROOT, 1, "cc").with_progress_sampler(quiet),
+        EngineConfig::default(),
+    );
+    let (outcome, _) = run(&engine, &DiagnosisRequest::new(ROOT).with_full_ladder(true));
+    let outcome = outcome.expect("diagnosis");
+    log.line(format!("quiet: {:?}", outcome.verdict));
+    assert!(outcome.is_stalled(), "{log}");
+    assert_eq!(backend.calls(), every_level, "{log}");
+}
+
+/// A full-ladder request is progress-aware at L0 as a stopping one is: a
+/// confident wait reading there does not end the ladder before L1 has taken
+/// the second progress sample, so a working command reading as waiting at
+/// one instant is not concluded on it. Without progress awareness the
+/// request asks for no progress verdict at all, and `full_ladder` changes
+/// nothing.
+#[test]
+fn test_a_full_ladder_asks_the_progress_question_before_stopping() {
+    let mut log = TestLog::new("test_a_full_ladder_asks_the_progress_question_before_stopping");
+    let confident_wait = || {
+        MockBackend::new()
+            .with_process(ROOT, 1, "make")
+            .with_progress_sampler(growing_sampler())
+            .with_level(
+                ROOT,
+                DiagnosticLevel::L0,
+                finding(BlockedCategory::WaitingForEvent, 0.95),
+                Duration::ZERO,
+            )
+    };
+
+    let (engine, backend) = build_engine(confident_wait(), EngineConfig::default());
+    let (outcome, _) = run(&engine, &DiagnosisRequest::new(ROOT).with_full_ladder(true));
+    let outcome = outcome.expect("diagnosis");
+    log.line(format!(
+        "full ladder: {:?} {:?}",
+        outcome.verdict,
+        backend.calls()
+    ));
+    assert!(
+        matches!(outcome.verdict, Verdict::Progressing { .. }),
+        "{log}"
+    );
+    assert!(
+        backend.calls().contains(&(ROOT, DiagnosticLevel::L1)),
+        "L0's confident wait did not end the ladder before the progress sample: {log}"
+    );
+
+    let (engine, backend) = build_engine(confident_wait(), EngineConfig::default());
+    let request = DiagnosisRequest::new(ROOT).with_progress_aware(false).with_full_ladder(true);
+    let (outcome, _) = run(&engine, &request);
+    let outcome = outcome.expect("diagnosis");
+    log.line(format!(
+        "not progress-aware: {:?} {:?}",
+        outcome.verdict,
+        backend.calls()
+    ));
+    assert!(outcome.is_stalled(), "{log}");
+    assert_eq!(backend.calls(), vec![(ROOT, DiagnosticLevel::L0)], "{log}");
+}
+
 /// A command that writes one 4 KiB chunk every 50 ms and does nothing in
 /// between, read off the wall clock: what `progress_download` does, and what
 /// any command whose work comes in bursts looks like to a sampler.
