@@ -3,9 +3,17 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The arena page's ViewModel (WTA-AREQ3): the battle's settings, the prompt
- * and the battle's phase (idle → streaming → voting → revealed). Starting a
- * battle asks the services for both answers; voting asks them for the reveal;
- * a new battle clears the prompt and returns to idle.
+ * and the battle's phase (idle → streaming → voting → revealed, or
+ * streaming → ended). Starting a battle asks the services for both answers;
+ * voting asks them for the reveal; a new battle clears the prompt and returns
+ * to idle.
+ *
+ * Each side ends completed, failed or timed out, and the user may cancel a
+ * battle while it streams (specs/ArenaMode.md § When an answer does not
+ * complete). Only a battle whose sides both completed reaches the vote; any
+ * other ends, with each side's end recorded, no vote and nothing revealed,
+ * and offers New battle and, unless cancelled, Retry: the same prompt as a
+ * new battle (arena-leaderboard.md ARENA-7).
  */
 
 import type {
@@ -14,10 +22,15 @@ import type {
   ArenaMode,
   ThinkingLevel,
 } from '@agent-harbor/rest-client';
-import { createSignal } from 'solid-js';
+import { createSignal, getOwner, onCleanup } from 'solid-js';
 
-import type { ArenaPageViewProps, BattleState } from './ArenaPageView';
-import type { ArenaServices } from './services';
+import {
+  battleOffersRetry,
+  type ArenaPageViewProps,
+  type BattleSideEnd,
+  type BattleState,
+} from './ArenaPageView';
+import type { ArenaBattleAnswers, ArenaServices, ArenaSideEnd } from './services';
 
 export interface ArenaPageOptions {
   category?: ArenaCategory;
@@ -26,11 +39,50 @@ export interface ArenaPageOptions {
   prompt?: string;
   /** The battle to open on (a story's state); absent: idle. */
   battle?: BattleState;
+  /**
+   * How long the page waits for both answers before it ends the battle as
+   * timed out and aborts the start. Absent: the page sets no bound of its
+   * own, and a time-out is the services' to report.
+   */
+  timeoutMs?: number;
 }
 
-export type ArenaPageVM = ArenaPageViewProps;
+/** The View's props and the battle's cancel action. */
+export type ArenaPageVM = ArenaPageViewProps & {
+  /** Ends a streaming battle as cancelled: no vote, no Retry. */
+  onCancel: () => void;
+};
 
 const IDLE: BattleState = { phase: 'idle', prompt: '', responseA: '', responseB: '' };
+const COMPLETED: ArenaSideEnd = { kind: 'completed' };
+const CANCELLED: BattleSideEnd = { kind: 'cancelled' };
+
+/** Why a start failed, in words for the side's pane. */
+function failureReason(error: unknown): string {
+  if (error instanceof Error && error.message.trim().length > 0) return error.message;
+  if (typeof error === 'string' && error.trim().length > 0) return error;
+  return 'The battle could not be started.';
+}
+
+/**
+ * The end of both sides of a start that rejected: a `TimeoutError`
+ * (https://webidl.spec.whatwg.org/#timeouterror) is a time-out, anything else
+ * a failure.
+ */
+function endOfRejectedStart(error: unknown): ArenaSideEnd {
+  if (error instanceof DOMException && error.name === 'TimeoutError') {
+    return error.message.trim().length > 0
+      ? { kind: 'timed-out', reason: error.message }
+      : { kind: 'timed-out' };
+  }
+  return { kind: 'failed', reason: failureReason(error) };
+}
+
+/** The battle in flight: what aborts it and what bounds it. */
+interface Attempt {
+  controller: AbortController;
+  timer: ReturnType<typeof setTimeout> | undefined;
+}
 
 export function createArenaPageVM(
   services: ArenaServices,
@@ -44,33 +96,111 @@ export function createArenaPageVM(
   const [prompt, setPrompt] = createSignal(options.prompt ?? options.battle?.prompt ?? '');
   const [battle, setBattle] = createSignal<BattleState>(options.battle ?? IDLE);
 
+  // Only the current attempt's answer may change the battle: an abandoned,
+  // cancelled or retried attempt's late answer (same prompt or not) is dropped.
+  let current: Attempt | undefined;
+
+  /** Forgets the current attempt; aborts it with `reason` when given. */
+  const release = (reason?: unknown) => {
+    const attempt = current;
+    current = undefined;
+    if (!attempt) return;
+    clearTimeout(attempt.timer);
+    if (reason !== undefined) attempt.controller.abort(reason);
+  };
+
+  const finish = (
+    attempt: Attempt,
+    endA: BattleSideEnd,
+    endB: BattleSideEnd,
+    answers?: ArenaBattleAnswers,
+  ) => {
+    if (current !== attempt) return;
+    release();
+    const responses = answers ? { responseA: answers.responseA, responseB: answers.responseB } : {};
+    const bothCompleted = endA.kind === 'completed' && endB.kind === 'completed';
+    setBattle(prev => ({
+      ...prev,
+      ...responses,
+      phase: bothCompleted ? 'voting' : 'ended',
+      endA,
+      endB,
+    }));
+  };
+
+  const start = (text: string) => {
+    release(new DOMException('A new battle replaced this one.', 'AbortError'));
+    const attempt: Attempt = { controller: new AbortController(), timer: undefined };
+    current = attempt;
+    setBattle({ phase: 'streaming', prompt: text, responseA: '', responseB: '' });
+
+    const { signal } = attempt.controller;
+    if (options.timeoutMs !== undefined) {
+      const seconds = Math.round(options.timeoutMs / 1000);
+      attempt.timer = setTimeout(
+        () =>
+          attempt.controller.abort(
+            new DOMException(`No answer within ${seconds} s.`, 'TimeoutError'),
+          ),
+        options.timeoutMs,
+      );
+    }
+    // An abort ends the wait even when the services ignore the signal.
+    const aborted = new Promise<never>((_, reject) =>
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true }),
+    );
+    let answers: Promise<ArenaBattleAnswers>;
+    try {
+      answers = services.startBattle(
+        { prompt: text, category: category(), mode: mode(), thinkingLevel: thinkingLevel() },
+        signal,
+      );
+    } catch (error) {
+      answers = Promise.reject(error);
+    }
+    void Promise.race([answers, aborted]).then(
+      result => finish(attempt, result.endA ?? COMPLETED, result.endB ?? COMPLETED, result),
+      (error: unknown) => {
+        const end = endOfRejectedStart(error);
+        finish(attempt, end, end);
+      },
+    );
+  };
+
   const onBattle = () => {
     const text = prompt();
     if (text.trim().length === 0 || battle().phase !== 'idle') return;
-    setBattle({ phase: 'streaming', prompt: text, responseA: '', responseB: '' });
-    void services
-      .startBattle({
-        prompt: text,
-        category: category(),
-        mode: mode(),
-        thinkingLevel: thinkingLevel(),
-      })
-      .then(answers => {
-        // A new battle started meanwhile: the answers are for the old one.
-        if (battle().phase !== 'streaming' || battle().prompt !== text) return;
-        setBattle(prev => ({ ...prev, phase: 'voting', ...answers }));
-      });
+    start(text);
+  };
+
+  const onCancel = () => {
+    if (battle().phase !== 'streaming') return;
+    release(new DOMException('The battle was cancelled.', 'AbortError'));
+    setBattle(prev => ({ ...prev, phase: 'ended', endA: CANCELLED, endB: CANCELLED }));
+  };
+
+  const onRetry = () => {
+    const ended = battle();
+    if (!battleOffersRetry(ended)) return;
+    setPrompt(ended.prompt);
+    start(ended.prompt);
   };
 
   const onVote = (result: ArenaBattleResult) => {
+    // The vote needs both sides completed: only a battle in voting has it.
+    if (battle().phase !== 'voting') return;
     setBattle(prev => ({ ...prev, phase: 'revealed', result }));
     void services.vote(result).then(reveal => setBattle(prev => ({ ...prev, ...reveal })));
   };
 
   const onNewBattle = () => {
+    release(new DOMException('The battle was abandoned.', 'AbortError'));
     setPrompt('');
     setBattle(IDLE);
   };
+
+  // A page that goes away stops its battle and its bound.
+  if (getOwner()) onCleanup(() => release(new DOMException('The page closed.', 'AbortError')));
 
   // The View's props, as getters so the View follows the state.
   return {
@@ -96,5 +226,7 @@ export function createArenaPageVM(
     onBattle,
     onVote,
     onNewBattle,
+    onRetry,
+    onCancel,
   };
 }

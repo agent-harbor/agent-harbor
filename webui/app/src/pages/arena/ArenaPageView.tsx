@@ -6,6 +6,11 @@
  * compare their answers side by side, vote, then see the models revealed with
  * their ELO change. A pure View: the route owns the state; the story renders
  * this same View (ARENA §8: no story-only copy of the page).
+ *
+ * A battle in which a side does not complete ends without a vote
+ * (specs/ArenaMode.md § When an answer does not complete, ARENA-7): that
+ * side's pane says why in place of its answer, and the row under the panes
+ * offers New battle and, unless the battle was cancelled, Retry.
  */
 
 import { For, Show, type JSX } from 'solid-js';
@@ -25,13 +30,23 @@ import {
   getThinkingLevelLabel,
 } from '@agent-harbor/webui-shared/viewmodel/arena-vm';
 
-export type BattlePhase = 'idle' | 'streaming' | 'voting' | 'revealed';
+import type { ArenaSideEnd } from './services';
+
+/** `ended`: a side did not complete, or the battle was cancelled; no vote. */
+export type BattlePhase = 'idle' | 'streaming' | 'voting' | 'revealed' | 'ended';
+
+/** How one side of a battle ended: the services' report, or the user's cancel. */
+export type BattleSideEnd = ArenaSideEnd | { kind: 'cancelled' };
 
 export interface BattleState {
   phase: BattlePhase;
   prompt: string;
   responseA: string;
   responseB: string;
+  /** Side A's end; absent while it streams. */
+  endA?: BattleSideEnd;
+  /** Side B's end; absent while it streams. */
+  endB?: BattleSideEnd;
   result?: ArenaBattleResult;
   revealedModelA?: string;
   revealedModelB?: string;
@@ -52,6 +67,40 @@ export interface ArenaPageViewProps {
   onBattle: () => void;
   onVote: (result: ArenaBattleResult) => void;
   onNewBattle: () => void;
+  /** Starts the ended battle's prompt again as a new battle. */
+  onRetry: () => void;
+}
+
+/**
+ * Whether an ended battle offers Retry: a side failed or timed out, and the
+ * user did not cancel it (ArenaMode.md § When an answer does not complete).
+ */
+export function battleOffersRetry(battle: BattleState): boolean {
+  if (battle.phase !== 'ended') return false;
+  const ends = [battle.endA, battle.endB];
+  return (
+    !ends.some(end => end?.kind === 'cancelled') &&
+    ends.some(end => end?.kind === 'failed' || end?.kind === 'timed-out')
+  );
+}
+
+/** What a side's pane says in place of an answer it did not complete. */
+function sideEndText(end: Exclude<BattleSideEnd, { kind: 'completed' }>): string {
+  switch (end.kind) {
+    case 'failed':
+      return `Failed: ${end.reason}`;
+    case 'timed-out':
+      return end.reason ? `Timed out: ${end.reason}` : 'Timed out before answering.';
+    case 'cancelled':
+      return 'Cancelled before answering.';
+  }
+}
+
+/** A side's end when it did not complete; undefined while it streams or once it completed. */
+function incompleteEnd(
+  end: BattleSideEnd | undefined,
+): Exclude<BattleSideEnd, { kind: 'completed' }> | undefined {
+  return end && end.kind !== 'completed' ? end : undefined;
 }
 
 export const ARENA_CATEGORIES: ArenaCategory[] = ['chat', 'research', 'deep-thinking'];
@@ -90,7 +139,9 @@ function AnswerPane(props: {
   eloChange?: number | undefined;
   revealed: boolean;
   winner: boolean;
+  end?: BattleSideEnd | undefined;
 }): JSX.Element {
+  const didNotComplete = () => incompleteEnd(props.end);
   return (
     <section
       class={`rounded-lg border p-4 ${
@@ -108,23 +159,32 @@ function AnswerPane(props: {
             <EloDelta value={props.eloChange ?? 0} />
           </Show>
         </Show>
-        <Show when={!props.response}>
+        <Show when={!props.response && !props.end}>
           <span class="ml-auto text-xs text-secondary" role="status">
             Writing…
           </span>
         </Show>
       </div>
       <Show
-        when={props.response}
+        when={!didNotComplete()}
         fallback={
-          <div class="space-y-2" aria-hidden="true">
-            <div class="h-4 w-3/4 animate-pulse rounded bg-surface-skeleton" />
-            <div class="h-4 w-full animate-pulse rounded bg-surface-skeleton" />
-            <div class="h-4 w-2/3 animate-pulse rounded bg-surface-skeleton" />
-          </div>
+          <p class="text-sm text-status-error-text" data-side-end={didNotComplete()?.kind}>
+            {sideEndText(didNotComplete()!)}
+          </p>
         }
       >
-        <Markdown source={props.response} class="text-sm leading-relaxed text-primary" />
+        <Show
+          when={props.response}
+          fallback={
+            <div class="space-y-2" aria-hidden="true">
+              <div class="h-4 w-3/4 animate-pulse rounded bg-surface-skeleton" />
+              <div class="h-4 w-full animate-pulse rounded bg-surface-skeleton" />
+              <div class="h-4 w-2/3 animate-pulse rounded bg-surface-skeleton" />
+            </div>
+          }
+        >
+          <Markdown source={props.response} class="text-sm leading-relaxed text-primary" />
+        </Show>
       </Show>
     </section>
   );
@@ -133,6 +193,7 @@ function AnswerPane(props: {
 export function ArenaPageView(props: ArenaPageViewProps): JSX.Element {
   const canSubmit = () => props.prompt.trim().length > 0 && props.battle.phase === 'idle';
   const revealed = () => props.battle.phase === 'revealed';
+  const ended = () => props.battle.phase === 'ended';
   return (
     <div class="flex h-full min-h-0 flex-col bg-surface-page">
       {/* Header with category tabs */}
@@ -213,7 +274,7 @@ export function ArenaPageView(props: ArenaPageViewProps): JSX.Element {
               title={
                 props.battle.phase === 'idle'
                   ? undefined
-                  : revealed()
+                  : revealed() || ended()
                     ? 'Start a new battle below'
                     : 'Vote on this battle first'
               }
@@ -240,6 +301,7 @@ export function ArenaPageView(props: ArenaPageViewProps): JSX.Element {
                 eloChange={props.battle.eloChangeA}
                 revealed={revealed()}
                 winner={revealed() && props.battle.result === 'model_a'}
+                end={props.battle.endA}
               />
               <AnswerPane
                 label="Model B"
@@ -248,6 +310,7 @@ export function ArenaPageView(props: ArenaPageViewProps): JSX.Element {
                 eloChange={props.battle.eloChangeB}
                 revealed={revealed()}
                 winner={revealed() && props.battle.result === 'model_b'}
+                end={props.battle.endB}
               />
             </div>
 
@@ -264,6 +327,24 @@ export function ArenaPageView(props: ArenaPageViewProps): JSX.Element {
                     </button>
                   )}
                 </For>
+              </div>
+            </Show>
+
+            {/* In place of the vote row: a side did not complete, so no vote
+                and nothing revealed; Retry asks the same prompt again. */}
+            <Show when={ended()}>
+              <div class="mt-4 flex items-center justify-center gap-3" data-battle-ended>
+                <Show when={battleOffersRetry(props.battle)}>
+                  <button onClick={() => props.onRetry()} class="btn btn-primary px-4">
+                    Retry
+                  </button>
+                </Show>
+                <button
+                  onClick={() => props.onNewBattle()}
+                  class={`btn px-4 ${battleOffersRetry(props.battle) ? 'btn-secondary' : 'btn-primary'}`}
+                >
+                  New battle
+                </button>
               </div>
             </Show>
 
