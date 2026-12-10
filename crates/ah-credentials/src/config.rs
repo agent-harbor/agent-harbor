@@ -53,7 +53,8 @@ fn real_credential_store_test_override_active_with(env: impl Fn(&str) -> Option<
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct CredentialsConfig {
-    /// Custom storage path for credentials directory
+    /// Custom storage path for credentials directory. A relative path is
+    /// relative to [`Self::base_config_dir`], not to the working directory.
     /// If not set, uses the standard config directory
     pub storage_path: Option<PathBuf>,
 
@@ -521,9 +522,15 @@ impl CredentialsConfig {
     /// narrow escape hatch and [`ah_domain_types::test_harness`] for the
     /// detection this reuses rather than re-deriving.
     pub fn storage_dir(&self) -> Result<PathBuf, crate::Error> {
-        // First priority: explicit storage path from config
+        // First priority: explicit storage path from config. A relative one
+        // names a directory relative to the configuration directory
+        // (`specs/Credentials-Management.md` § Credential Storage Settings),
+        // never to the process's working directory: two `ah` commands started
+        // from different directories must open the same registry, and one
+        // started inside a repository must not read or write credential files
+        // in its working tree.
         if let Some(custom_path) = &self.storage_path {
-            return Ok(custom_path.clone());
+            return Ok(self.resolve_storage_path(custom_path));
         }
 
         // Second priority: AH_HOME environment variable (or test override)
@@ -566,6 +573,20 @@ impl CredentialsConfig {
             crate::Error::Config("Could not determine config directory".to_string())
         })?;
         Ok(base_dir.join("agent-harbor").join("credentials"))
+    }
+
+    /// `storage-path` as [`Self::storage_dir`] uses it: an absolute path as
+    /// written, a relative one joined to [`Self::base_config_dir`].
+    ///
+    /// Without a configuration directory (a `CredentialsConfig` built by hand
+    /// rather than by [`Self::from_resolved_config`] or
+    /// [`Self::with_base_config_dir`]) there is nothing to resolve a relative
+    /// path against, and it is returned as written, as before.
+    fn resolve_storage_path(&self, storage_path: &std::path::Path) -> PathBuf {
+        match &self.base_config_dir {
+            Some(base_dir) if storage_path.is_relative() => base_dir.join(storage_path),
+            _ => storage_path.to_path_buf(),
+        }
     }
 
     /// Get the accounts.toml file path
@@ -1770,6 +1791,134 @@ interval-seconds = 900
         assert_eq!(
             rotation_file,
             std::path::PathBuf::from("/custom/path/rotation-state.toml")
+        );
+    }
+
+    /// Set by [`relative_storage_path_resolves_against_the_config_dir_from_any_cwd`]
+    /// on the child it re-executes; holds the configuration directory the
+    /// child resolves against. Its presence is what puts the test in child mode.
+    const RELATIVE_STORAGE_CHILD_BASE_ENV: &str = "_AH_TEST_RELATIVE_STORAGE_PATH_CHILD_BASE";
+
+    /// The prefix the child prints its resolved storage directory after, so
+    /// the parent can find it among libtest's own output.
+    const RELATIVE_STORAGE_CHILD_MARKER: &str = "resolved-storage-dir=";
+
+    /// `specs/Credentials-Management.md` § Credential Storage Settings: a
+    /// relative `storage-path` (the spec's own example is `"credentials"`)
+    /// names a directory "relative to the configuration directory", the one
+    /// config-core resolved and [`CredentialsConfig::from_resolved_config`]
+    /// receives as `base_config_dir`. It must not depend on where the `ah`
+    /// process was started.
+    ///
+    /// The working directory is process-global and a plain `cargo test` runs
+    /// tests on parallel threads, so this test never changes its own: it
+    /// re-executes this test binary, filtered to this one test, from two
+    /// different working directories, and compares what each child resolved.
+    #[test]
+    fn relative_storage_path_resolves_against_the_config_dir_from_any_cwd() {
+        if let Some(base) = std::env::var_os(RELATIVE_STORAGE_CHILD_BASE_ENV) {
+            // Child mode: resolve the spec's example through the same path
+            // every `ah` command takes, and report the result.
+            let resolved = serde_json::json!({ "credentials": { "storage-path": "credentials" } });
+            let config = CredentialsConfig::from_resolved_config(
+                &resolved,
+                &config_core::provenance::Provenance::default(),
+                PathBuf::from(base),
+            )
+            .expect("the configuration resolves");
+            let storage_dir = config.storage_dir().expect("the storage directory resolves");
+            println!("{RELATIVE_STORAGE_CHILD_MARKER}{}", storage_dir.display());
+            return;
+        }
+
+        let scratch = tempfile::TempDir::new().expect("create a scratch directory");
+        let config_dir = scratch.path().join("config").join("agent-harbor");
+        let cwd_a = scratch.path().join("cwd-a");
+        let cwd_b = scratch.path().join("cwd-b").join("nested");
+        for dir in [&config_dir, &cwd_a, &cwd_b] {
+            std::fs::create_dir_all(dir).expect("create a test directory");
+        }
+        let log_path = scratch.path().join("relative-storage-path.log");
+        let mut log = String::new();
+
+        let exe = std::env::current_exe().expect("locate this test binary");
+        let resolve_from = |cwd: &std::path::Path, log: &mut String| -> PathBuf {
+            let output = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "config::tests::relative_storage_path_resolves_against_the_config_dir_from_any_cwd",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .current_dir(cwd)
+                .env(RELATIVE_STORAGE_CHILD_BASE_ENV, &config_dir)
+                .output()
+                .expect("re-execute this test binary");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            log.push_str(&format!(
+                "cwd: {}\nstatus: {}\nstdout:\n{stdout}\nstderr:\n{stderr}\n",
+                cwd.display(),
+                output.status
+            ));
+            std::fs::write(&log_path, log.as_bytes()).expect("write the test log");
+            assert!(
+                output.status.success(),
+                "the child run from {} failed; log: {}",
+                cwd.display(),
+                log_path.display()
+            );
+            let line = stdout
+                .lines()
+                // libtest prints `test <name> ... ` before the child's own
+                // output on the same line, so the marker is not at its start.
+                .find_map(|line| line.split_once(RELATIVE_STORAGE_CHILD_MARKER).map(|(_, dir)| dir))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "the child printed no storage directory; log: {}",
+                        log_path.display()
+                    )
+                });
+            PathBuf::from(line)
+        };
+
+        let from_a = resolve_from(&cwd_a, &mut log);
+        let from_b = resolve_from(&cwd_b, &mut log);
+        let expected = config_dir.join("credentials");
+        assert_eq!(
+            from_a,
+            expected,
+            "from {}: a relative storage-path must be joined to the configuration directory; \
+             log: {}",
+            cwd_a.display(),
+            log_path.display()
+        );
+        assert_eq!(
+            from_b,
+            expected,
+            "from {}: the working directory must not change the registry; log: {}",
+            cwd_b.display(),
+            log_path.display()
+        );
+
+        // An absolute storage-path is still used as written.
+        let absolute = scratch.path().join("elsewhere");
+        let config = CredentialsConfig {
+            storage_path: Some(absolute.clone()),
+            base_config_dir: Some(config_dir.clone()),
+            ..Default::default()
+        };
+        assert_eq!(config.storage_dir().expect("resolves"), absolute);
+
+        // A hand-built configuration with no configuration directory has
+        // nothing to join a relative path to: it is used as written.
+        let unrooted = CredentialsConfig {
+            storage_path: Some(PathBuf::from("credentials")),
+            ..Default::default()
+        };
+        assert_eq!(
+            unrooted.storage_dir().expect("resolves"),
+            PathBuf::from("credentials")
         );
     }
 

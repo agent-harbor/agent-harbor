@@ -3514,9 +3514,7 @@ on-demand-accounts = []          # accounts this device's daemon may mint in una
   platform configuration directory's `agent-harbor/credentials`. A relative path
   is relative to the configuration directory
   ([Credentials-Management.md](Credentials-Management.md) § Credential Storage
-  Settings); the reader does not resolve it that way yet, so write an absolute
-  path until it does
-  (`issues/2026-10-27-a-relative-credentials-storage-path-resolves-against-the-working-directory.org`).
+  Settings), so it names the same registry from any working directory.
   `llm-api-proxy serve-remote --credentials-config FILE` reads
   `storage-path` and `default-accounts` from FILE
   ([LLM-Request-Capture.md](LLM-Request-Capture.md)).

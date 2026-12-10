@@ -7796,11 +7796,10 @@ accept either key yet, so a file that sets one fails to load. Until they are
 implemented, whether an account is encrypted is only its `encrypted` field, set
 by `ah credentials encrypt` / `decrypt`.
 
-**A relative `storage-path` is not yet resolved against the configuration
-directory.** `ah_credentials::config::CredentialsConfig::storage_dir` uses the
-value as given, so a relative path resolves against the process's working
-directory. Write an absolute path until the reader conforms
-(`issues/2026-10-27-a-relative-credentials-storage-path-resolves-against-the-working-directory.org`).
+**A relative `storage-path` is joined to the configuration directory** that
+configuration resolution found (the directory holding the user's
+`config.toml`), so `storage-path = "credentials"` names the same registry
+whichever directory `ah` is started from. An absolute path is used as written.
 
 ### TUI Settings
 
