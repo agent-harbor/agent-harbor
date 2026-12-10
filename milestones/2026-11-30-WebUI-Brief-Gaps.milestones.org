@@ -188,26 +188,26 @@
     - spec: specs/Design-System/WebUI/auth.md
       sections: § 9 Review groups and captures, =states-auth= (the capture table and the story-defect list)
       summary: The table names the invite stories the page now has (details-loading, refused-acceptance, revoked-invitation, already-accepted, another-account) with the AUTH requirement each shows; expired-invitation needs no play; the defect "details are never fetched" is removed.
-      commits: afcf2d2fa
+      commits: 448027025
       approval: cloud-mgr, 2026-12-10 ("update it on this branch … No separate approval is needed")
 
 *** Verification
     - test_name: an_invitation_for_another_email_offers_to_switch_account
       file: webui/app/src/pages/auth/__tests__/invite-accept-page.test.tsx
       description: Invitation details for alice@example.com while signed in as bob@example.com; the VM exposes the mismatch with both emails and a switch action whose target keeps the token. Control: signed in as alice@example.com, Accept invitation is the primary action.
-      status: passing 2026-12-10 on 3cbd78e63 and 685cd79c4 (=yarn workspace ah-webui-ssr-sidecar run test:run src/pages/auth/__tests__/=); failing on agents 0bd84ae1f before the change (=vm.load is not a function=: no account-mismatch state)
+      status: passing 2026-12-10 on da457ded0 and d0fa4d47d (=yarn workspace ah-webui-ssr-sidecar run test:run src/pages/auth/__tests__/=); failing on agents 0bd84ae1f before the change (=vm.load is not a function=: no account-mismatch state)
     - test_name: an_invitation_names_its_organization_inviter_and_role
       file: webui/app/src/pages/auth/__tests__/invite-accept-page.test.tsx
       description: Invitation details for Acme Corp, role Member, inviter Jane Smith, email alice@example.com; the card shows all four before the accept action. Control: an expired invitation shows the expired state, a 404 the invalid-link state and an accepted invitation the already-accepted state, none with an accept action.
-      status: passing 2026-12-10 on 3cbd78e63 and 685cd79c4 for the open repository's page (=InviteAcceptView=); failing on agents 0bd84ae1f before the change (heading "Join an organization", no details). The platform's =InviteAcceptPage.tsx= is not covered (left open below)
+      status: passing 2026-12-10 on da457ded0 and d0fa4d47d for the open repository's page (=InviteAcceptView=); failing on agents 0bd84ae1f before the change (heading "Join an organization", no details). The platform's =InviteAcceptPage.tsx= is not covered (left open below)
     - test_name: a_refused_acceptance_under_another_account_shows_the_switch_state
       file: webui/app/src/pages/auth/__tests__/invite-accept-page.test.tsx
       description: The account is unknown at load; the server refuses Accept and the account is then bob@example.com: the VM shows the mismatch state with the switch action. Control: a refusal while signed in as alice@example.com stays the server's error.
-      status: passing 2026-12-10 on 3cbd78e63 and 685cd79c4; failing on agents 0bd84ae1f before the change
+      status: passing 2026-12-10 on da457ded0 and d0fa4d47d; failing on agents 0bd84ae1f before the change
     - test_name: an_invitation_whose_lookup_rejects_still_offers_accept
       file: webui/app/src/pages/auth/__tests__/invite-accept-page.test.tsx
       description: Services whose invitation lookup rejects; the VM leaves =loading= and offers Accept without details.
-      status: passing 2026-12-10 on 685cd79c4; failing on 3cbd78e63 (the rejection escaped =load=)
+      status: passing 2026-12-10 on d0fa4d47d; failing on da457ded0 (the rejection escaped =load=)
 
 *** Implementation Details
     - The VM (=createInviteAcceptPageVM=) gains =load=, called by =InviteAcceptPageView= on mount: it reads the invitation (=services.invitationDetails=, =GET /api/v1/auth/invite/:token=) and the signed-in address (=services.signedInEmail=, =GET /api/v1/user/me=) together. Its states are =loading= (details skeleton, AUTH-41), =idle= / =submitting= (AUTH-40 card and Accept), =other-account= / =switching= (AUTH-46), =invalid= (no token or 404, AUTH-43), =expired= (AUTH-44), =accepted= (AUTH-47), =error=, =success=. =primaryAction= is =accept=, =switch-account= or none.
