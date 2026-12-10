@@ -1513,7 +1513,7 @@ Manager decisions (fsa-mgr; reversible by the operator):
 - [ ] Text of binary attachments (PDF, office documents).
 - [ ] Serve the live channel buffer (=channel_messages=) to a session granted =messages=, through the governed path.
 - [ ] Background scheduling of the syncs (SDS11).
-- [ ] The SDS9 review's open defects: an e-mail's =self= role trusts its =From= header (issues/2026-10-26-an-e-mail-whose-from-header-names-the-user-is-marked-as-the-user-s-own.org); a message deleted on its platform stays (issues/2026-10-26-a-message-deleted-on-its-platform-stays-in-the-history-for-good.org); an export is parsed whole on a runtime worker with no per-export bound (issues/2026-10-26-an-export-sync-parses-the-whole-export-on-a-daemon-runtime-worker.org); IMAP buffers a message before its size check (issues/2026-10-26-the-imap-adapter-reads-a-message-whole-before-it-checks-its-size.org).
+- [ ] The SDS9 review's open defects: an e-mail's =self= role trusts its =From= header (issues/2026-10-26-an-e-mail-whose-from-header-names-the-user-is-marked-as-the-user-s-own.org); a message deleted on its platform stays (issues/2026-10-26-a-message-deleted-on-its-platform-stays-in-the-history-for-good.org); an export is parsed whole on a runtime worker with no per-export bound (issues/2026-10-26-an-export-sync-parses-the-whole-export-on-a-daemon-runtime-worker.org). (IMAP's size check before the fetch is fixed.)
 
 ** SDS10: Authenticated endpoints
 :PROPERTIES:

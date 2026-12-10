@@ -574,8 +574,11 @@ async fn the_real_imap_client_never_fetches_a_message_above_the_bound_whole() {
     assert!(page.complete);
 
     let log = log.lock().expect("log");
-    let fetches: Vec<&String> =
-        log.commands.iter().filter(|c| c.to_ascii_uppercase().starts_with("UID FETCH")).collect();
+    let fetches: Vec<&String> = log
+        .commands
+        .iter()
+        .filter(|c| c.to_ascii_uppercase().starts_with("UID FETCH"))
+        .collect();
     for fetch in fetches.iter().filter(|c| c.contains("BODY")) {
         let set = fetch.split_whitespace().nth(2).unwrap_or("");
         assert!(
@@ -586,9 +589,9 @@ async fn the_real_imap_client_never_fetches_a_message_above_the_bound_whole() {
     let position = |needle: &str| fetches.iter().position(|c| c.contains(needle));
     let sized = position("RFC822.SIZE").expect("RFC822.SIZE fetched");
     let whole = |uid: u32| {
-        fetches.iter().position(|c| {
-            c.starts_with(&format!("UID FETCH {uid} ")) && c.contains("BODY.PEEK[])")
-        })
+        fetches
+            .iter()
+            .position(|c| c.starts_with(&format!("UID FETCH {uid} ")) && c.contains("BODY.PEEK[])"))
     };
     let partial = |uid: u32| {
         fetches.iter().position(|c| {

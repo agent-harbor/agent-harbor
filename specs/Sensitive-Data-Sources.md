@@ -2407,9 +2407,9 @@ directory source a session is not granted, whatever the session is granted.
   ([issue](../issues/2026-10-26-an-e-mail-whose-from-header-names-the-user-is-marked-as-the-user-s-own.org)).
 - **An export is parsed whole on a daemon runtime worker**, with a bound per
   file but none per export
-  ([issue](../issues/2026-10-26-an-export-sync-parses-the-whole-export-on-a-daemon-runtime-worker.org)),
-  and **IMAP buffers a message whole** before its size is checked
-  ([issue](../issues/2026-10-26-the-imap-adapter-reads-a-message-whole-before-it-checks-its-size.org)).
+  ([issue](../issues/2026-10-26-an-export-sync-parses-the-whole-export-on-a-daemon-runtime-worker.org)).
+  (IMAP asks for a message's `RFC822.SIZE` before its bytes and fetches one
+  above `MAX_MESSAGE_BYTES` only up to that bound, one message per command.)
 - **Platform terms**: the Slack user-token and Gmail/Graph reads use the
   platforms' documented APIs under the user's own credential; Discord is
   read only from the data package because its terms forbid automating a user
