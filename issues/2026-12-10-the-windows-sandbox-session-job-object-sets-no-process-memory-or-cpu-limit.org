@@ -1,0 +1,57 @@
+#+TITLE: The Windows sandbox's session Job Object sets no process, memory or CPU limit
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: =crates/ah-sandbox-windows/src/lib.rs= (:645 and :1155, the session Job Object), =crates/ah-sandbox-windows/src/job_object.rs= (=JobObjectConfig=, =configure_limits=), =crates/ah-cli/src/sandbox.rs= (:8606, the interpose daemon's Job Object), =specs/Sandboxing/Local-Sandboxing-on-Windows.md= (Implementation Status, "Job Object Resource Governance")
+  :severity: medium (the spec marked the resource governance implemented; a runaway workload is not bounded on Windows)
+  :END:
+
+* Observed
+
+  - Both places that create the session's Job Object build it from
+    =job_object::JobObjectConfig::default()=
+    (=crates/ah-sandbox-windows/src/lib.rs:645= and =:1155=). The interpose
+    daemon's Job Object is created the same way
+    (=crates/ah-cli/src/sandbox.rs:8606=).
+  - =JobObjectConfig= derives =Default=
+    (=crates/ah-sandbox-windows/src/job_object.rs:110-131=): an
+    =active_process_limit= and a =process_memory_limit= of 0 (unlimited), no
+    =cpu_rate=. =configure_limits= then sets only
+    =JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE= (=job_object.rs:172=), and nothing
+    in =ah-cli= fills the other fields from the resolved spec's =limits=.
+  - The spec's limits reach only the Linux cgroup configuration
+    (=cgroup_config_for_limits=, =crates/ah-cli/src/sandbox.rs:1226-1251=,
+    =#[cfg(target_os = "linux")]=).
+  - The Implementation Status of =Local-Sandboxing-on-Windows.md= listed
+    "Job Object Resource Governance" as =✓= and linked
+    =crates/ah-sandbox-windows/src/job.rs=, a file that does not exist.
+
+* Expected
+
+  The session Job Object carries the spec's process limit, per-process or
+  job memory limit and CPU rate, so a =limits= table or =--memory-max=,
+  =--pids-max= or =--cpu-max= bounds a Windows session as the cgroup does on
+  Linux. Until then the spec marks the item =🚧= and the public docs say the
+  Job Object sets no limit.
+
+* Evidence
+
+  Found by reading the code at =agents= @ 3f2dea326c during the landing
+  review of M2+M3 of the public-content overhaul. No Windows launch was run.
+
+* Suggested direction
+
+  Map =limits.pids-max= to =active_process_limit=, =limits.memory-max= to a
+  job memory limit (=JOB_OBJECT_LIMIT_JOB_MEMORY=) and =limits.cpu-max= to
+  =cpu_rate=, in the one place that builds the session's =JobObjectConfig=;
+  test it on Windows with a workload that exceeds each limit.
+
+* Related
+
+  - =issues/2026-12-10-macos-and-windows-sandboxes-silently-drop-the-memory-process-and-cpu-limits.org=:
+    the admission accepts the limits on Windows and macOS without refusing them.
+  - The Implementation Status of =specs/Sandboxing/Local-Sandboxing-on-Windows.md=,
+    which now marks the item =🚧= and links this issue.

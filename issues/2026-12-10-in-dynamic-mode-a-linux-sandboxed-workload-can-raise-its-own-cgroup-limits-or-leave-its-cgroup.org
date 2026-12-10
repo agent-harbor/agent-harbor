@@ -1,0 +1,66 @@
+#+TITLE: In dynamic mode a Linux sandboxed workload can raise its own cgroup limits or leave its cgroup
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: =crates/sandbox-fs/src/policy.rs= (the dynamic-mode =WritePlan=), =crates/sandbox-core/src/process/mod.rs= (namespace flags), =crates/sandbox-cgroups/src/lib.rs= (the =sbx-*= cgroup)
+  :severity: medium (the memory, process and CPU limits are a guard against runaway builds only, not against a workload that sets out to escape them; dynamic mode is the default of the =local= profile)
+  :END:
+
+* Observed
+
+  - The sandbox's limits live in a cgroup the launcher creates as a direct
+    child of the caller's delegated cgroup
+    (=crates/sandbox-cgroups/src/lib.rs:221-228=, =fs::create_dir=) and
+    attaches the workload to through its =cgroup.procs=
+    (=crates/sandbox-cgroups/src/lib.rs:315=). A directory made with
+    =mkdir= in cgroupfs belongs to its creator, so =memory.max=,
+    =pids.max=, =cpu.max= and =cgroup.procs= of that cgroup are writable by
+    the caller's uid.
+  - The workload runs with the caller's uid (the user namespace maps it to
+    itself), and it gets a cgroup namespace only when nesting is allowed
+    (=crates/sandbox-core/src/process/mod.rs:2614-2620=: the cgroup
+    namespace flag is set only under =nested_cgroup=).
+  - Static mode seals the root read-only and deliberately leaves
+    =/sys/fs/cgroup= out of the writable set, with the reason in a comment:
+    "a writable cgroupfs would let the workload lift its limits or migrate
+    out of its cgroup" (=crates/sandbox-fs/src/policy.rs:360-370=).
+  - Dynamic mode returns its =WritePlan= before that point with no seal
+    (=crates/sandbox-fs/src/policy.rs:326-335=), so =/sys/fs/cgroup= keeps
+    the host's mount and the caller's file permissions.
+  - So in dynamic mode a process in the sandbox can write a larger
+    =memory.max= or =pids.max= to its own cgroup, or write its PID to the
+    =cgroup.procs= of another cgroup in the caller's delegated subtree.
+
+* Expected
+
+  The limits hold in every mode: the workload cannot write the interface
+  files of its own cgroup or move out of it. For example dynamic mode could
+  mount =/sys/fs/cgroup= read-only (or give the sandbox a cgroup namespace
+  rooted below its limited cgroup, as nested mode does), as static mode
+  already arranges.
+
+* Evidence
+
+  Found by reading the code at =agents= @ 3f2dea326c during the landing
+  review of M2+M3 of the public-content overhaul; the conclusion rests on
+  cgroup v2's ownership rules (a cgroup directory and its files belong to
+  the uid that created it; =Documentation/admin-guide/cgroup-v2.rst=,
+  "Delegation Containment"). It was not run: this container has no user
+  systemd manager and no cgroup v2 delegation. A test that demonstrates it
+  would stay a patch in this issue, not a committed test.
+
+* Suggested direction
+
+  Make =/sys/fs/cgroup= read-only in the dynamic-mode plan, and add a
+  sandbox-core test that tries to raise =pids.max= from inside a dynamic
+  sandbox and must fail.
+
+* Related
+
+  - The public docs (=apps/docs.agent-harbor.com/app/features/sandboxing/=)
+    now say that in dynamic mode a workload can raise its own limits, and
+    recommend static mode for untrusted work.
+  - =issues/2026-12-09-containers-false-does-not-deny-user-namespace-creation-in-a-linux-local-sandbox.org=

@@ -1,0 +1,60 @@
+#+TITLE: The Windows sandbox's AppContainer mode cannot be selected because --sandbox-mode is an alias of --mode
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: =crates/ah-cli/src/sandbox_selection.rs= (=SandboxOverrideArgs::mode=), =crates/ah-cli/src/sandbox.rs= (=SandboxModeArg=), =crates/ah-sandbox-windows/src/appcontainer.rs=, =crates/ah-sandbox-windows/src/wfp.rs=, =crates/ah-cli/src/sandbox_jobs.rs= (advertised backends), =specs/Sandboxing/Local-Sandboxing-on-Windows.md= (Implementation Status, § 1.1, § "Dual-mode architecture")
+  :severity: medium (the spec's hardened Windows mode is unreachable while its status said implemented; the Windows sandbox is user-mode hooks only)
+  :END:
+
+* Observed
+
+  - =Local-Sandboxing-on-Windows.md= § 1.1 and § "Mode selection" select the
+    isolation mode with =--sandbox-mode interpose | appcontainer=.
+  - In the CLI =--sandbox-mode= is an alias of the filesystem =--mode= flag:
+    =#[arg(long = "mode", value_enum, alias = "sandbox-mode")]=
+    (=crates/ah-cli/src/sandbox_selection.rs:157=). Its value enum
+    =SandboxModeArg= has only =Dynamic= and =Static=
+    (=crates/ah-cli/src/sandbox.rs:1445-1450=), so =--sandbox-mode appcontainer=
+    is a parse error.
+  - No crate outside =ah-sandbox-windows= calls its =appcontainer= module;
+    every Windows launch (=ah sandbox= and agent launches) runs the workload
+    with the Detours interpose shim and a session Job Object only.
+  - The kernel network rules AppContainer mode relies on are not there:
+    =WfpRuleSet::install= always returns =WfpError::NotImplemented=
+    (=crates/ah-sandbox-windows/src/wfp.rs:109-112=).
+  - The daemon's sandbox-job capability list still advertises
+    ="appcontainer"= on Windows (=crates/ah-cli/src/sandbox_jobs.rs:53=).
+  - The Implementation Status listed "Dual-mode architecture (interpose
+    Detours hooks & AppContainer)" as =✓=.
+
+* Expected
+
+  A user can select the hardened mode (a flag or profile key distinct from
+  the filesystem mode), which then runs the workload in a per-session
+  AppContainer with its WFP rules; until it can, the spec marks the item
+  =🚧=, the capability list does not advertise ="appcontainer"=, and the
+  public docs describe the Windows sandbox as hooks plus a Job Object, a
+  guard against mistakes rather than a boundary against hostile code.
+
+* Evidence
+
+  Found by reading the code at =agents= @ 3f2dea326c during the landing
+  review of M2+M3 of the public-content overhaul. No Windows launch was run.
+
+* Suggested direction
+
+  Give the isolation mode its own flag and profile key (the spec's
+  =--sandbox-mode=, which then stops being an alias of =--mode=), wire it to
+  the =appcontainer= launcher, and implement =WfpRuleSet::install= in the
+  privileged service the spec names. Drop ="appcontainer"= from the
+  advertised capabilities until then.
+
+* Related
+
+  - =issues/2026-11-30-a-windows-sandboxed-process-can-clear-the-blacklist-or-widen-the-carve-outs-of-its-children-through-its-environment.org=:
+    a consequence of the hooks being the only boundary.
+  - =specs/Sandbox-Profiles.md= § Sandbox kinds, which now names
+    AppContainer as the hardened mode, not yet selectable.
