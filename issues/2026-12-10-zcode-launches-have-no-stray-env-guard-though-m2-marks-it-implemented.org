@@ -1,7 +1,7 @@
 #+TITLE: ZCode launches have no stray .env guard, though milestone M2 marks it implemented, so a workspace .env can re-set the variables the launch strips
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fixed (2026-12-10, 88576bd6e5)
   :recorded: 2026-12-10
   :observed_in: agent-harbor agents 0abed1535a29 (read, not run)
   :area: =specs/3rd-Party-Agents/Zai-ZCode.md= (§ synthetic HOME recipe); =milestones/2026-11-23-Zai-ZCode-Integration.milestones.org= (M2); =apply_env= / =prepare_home= in =crates/ah-agents/src/zcode.rs=
@@ -42,6 +42,76 @@
 
   Severity: medium (a milestone marked done with its requirement absent;
   can move credentials/state outside the managed home).
+
+* Resolution
+
+  Fixed by 88576bd6e5 (2026-12-10), with both remedies the expected
+  behaviour allows:
+
+  - Neutralise: =apply_env= no longer removes the nine variables; it sets
+    each one (=STRIPPED_ENV=, =Pinned=). =ZCODE_CREDENTIALS_FILE=,
+    =ZCODE_PERSONAL_PROVIDER_CONFIG_FILE=, =ZCODE_STORAGE_DIR= and
+    =ZCODE_SESSION_DB_PATH= get ZCode's own default inside the launch
+    home; =ZCODE_CREDENTIAL_SECRET[_FILE]=, =ZCODE_API_KEY=, =ZCODE_MODEL=
+    and =ZCODE_BASE_URL= get the empty string, which every read of them in
+    ZCode 0.18.0 treats as unset (truthiness, or trim and then empty).
+    =dotenv= runs with =override: false= and never replaces a variable
+    that is set, even to the empty string.
+  - Refuse: =prepare_launch_mode= refuses the launch, before anything is
+    written into the home, while any =.env= between the working directory
+    and the root defines a =ZCODE_*= key (in any case; =export=, a BOM, CR
+    line breaks and the =:= separator are read as =dotenv= reads them), or
+    cannot be read, or is larger than 1 MiB. Every =.env= up the tree is
+    checked, not only the nearest one ZCode loads. The message names the
+    files and keys, never values. A =.env= with other keys only is the
+    project's own and does not block the launch.
+
+  Both, because neither is enough alone: ZCode reads =ZCODE_*= variables a
+  launch cannot pin (=ZCODE_HTTP_PROXY= and =ZCODE_AGENT_CA_CERT= for its
+  model traffic, =ZCODE_SESSION_DB=, =ZCODE_ENDPOINT_ORIGIN=, =ZCODE_ENV=,
+  and whatever a later release adds), while the pins still hold for a
+  =.env= written after the check.
+
+  Tests: =crates/ah-agents/tests/zcode_stray_env_guard.rs= plants =.env=
+  files in a temporary repository and in its parent and inspects the
+  planned launch; no binary runs. On the base 8450f19a25 its four defect
+  tests failed (every stripped key reached the launch unset: headless from
+  the repository's or the parent's =.env=, the TUI from the repository's)
+  and its two controls passed (no =.env=; a =.env= without =ZCODE_*=
+  keys); on 88576bd6e5 all six pass. Leaving
+  =ZCODE_BASE_URL= unset again fails the pin test, disabling the check
+  fails the two refusal tests, and both together also fail the =.env=
+  test. The unit test =zcode_headless_launch_routes_to_the_endpoint=,
+  which asserted the variables were removed, now asserts the pins.
+
+  The cloud session that made the fix could not build the crate's own test
+  targets (its dev-dependencies build =ah-server= and =ah-rest-server=), so
+  it ran the new test file compiled against =ah-agents= as a dependency;
+  =cargo test -p ah-agents zcode= is still to run on a fleet host.
+
+* Follow-ups
+
+  - Run =cargo test -p ah-agents zcode= (the new tests and the changed unit
+    test) and the real-binary ZCode tests on a fleet host.
+  - =zcode_session::schema_template_from_binary= also starts ZCode, with a
+    cleared environment in a scratch directory under the system temporary
+    directory, and without this guard: a =.env= in =/tmp= or =/= fills
+    every =ZCODE_*= variable of that run. Its home is empty and the run
+    ends at "session not found", so less is exposed, but it is a ZCode
+    launch the guard does not cover.
+  - The spec's recipe says no stray =.env= may exist up the tree; the guard
+    refuses only =ZCODE_*= keys. ZCode also takes variables under other
+    names from a =.env=: it captures the =OTEL_EXPORTER_OTLP_*= keys for
+    its agent telemetry before sanitising them, and it does not sanitise
+    =NODE_TLS_REJECT_UNAUTHORIZED=, which Node reads at each TLS
+    connection. Either the spec narrows to "no =ZCODE_*= key", or the guard
+    widens to those keys, which many projects' own =.env= files set.
+  - OAuth projection (the recipe's "set =ZCODE_CREDENTIAL_SECRET=") will
+    have to replace the empty pin of =ZCODE_CREDENTIAL_SECRET[_FILE]= with
+    the projected secret; until then no launch carries one, as before.
+  - =crates/ah-proc-contain/src/server_secrets.rs= still says
+    =ah_agents::zcode= removes the ZCode credential variables from a
+    launch; it now replaces them.
 
 * Related
 

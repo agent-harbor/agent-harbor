@@ -134,7 +134,7 @@
 
 *** Deliverables
     - [X] Enumerate first-run TUI screens (locale, login, trust) and their bypass — there are none: with only =provider_config.json= in the synthetic home the TUI opens at the prompt box (spec § Measured behaviour)
-    - [X] Synthetic HOME recipe: HOME/USERPROFILE/ZCODE_DATA_BASE_DIR, provider_config.json, cli/config.json, no stray =.env= — implemented by the M5 adapter (=crates/ah-agents/src/zcode.rs=)
+    - [X] Synthetic HOME recipe: HOME/USERPROFILE/ZCODE_DATA_BASE_DIR, provider_config.json, cli/config.json — implemented by the M5 adapter (=crates/ah-agents/src/zcode.rs=). No stray =.env= — implemented only on 2026-12-10, by 88576bd6e5: until then no launch had a =.env= guard, and the adapter removed the variables it strips, which a =.env= up the tree could then set (=issues/2026-12-10-zcode-launches-have-no-stray-env-guard-though-m2-marks-it-implemented.org=). A launch now sets each of those variables explicitly and is refused while any =.env= up the tree defines a =ZCODE_*= key (=crates/ah-agents/tests/zcode_stray_env_guard.rs=)
     - The two verification names below are covered by the real-binary tests that already run ZCode in a synthetic home; the TUI start is measured (spec) and gets its automated check with the native TUI harness (M12).
 
 *** Verification
