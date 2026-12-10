@@ -365,12 +365,13 @@
       with its directory was removed.
   - Windows. The held walk and the Windows arm were copied verbatim into a
     scratch crate, with stubs for the rest of =delivery.rs=. At 0ec55d8fdb,
-    for =x86_64-pc-windows-msvc= against =windows= 0.52.0, both
-    =cargo check= and =cargo clippy -- -D warnings= exit 0. =cargo check -p ah-agents
-    --target x86_64-pc-windows-msvc= was not run: the crate's Windows
-    dependencies build C code (=ring=, =zstd-sys=, bundled SQLite, OpenSSL),
-    which needs the MSVC toolchain and the Windows SDK. Nothing ran on
-    Windows.
+    for =x86_64-pc-windows-msvc= against =windows= 0.52.0, both =cargo check=
+    and =cargo clippy -- -D warnings= exit 0. =cargo check -p ah-agents --lib
+    --target x86_64-pc-windows-msvc= cannot pass in this container. Run once
+    at a72ba91ad8, it exited 101 after 39 s, because =ring='s build script
+    found no =lib.exe= (cc-rs). The crate's Windows dependencies build C code
+    (=ring=, =zstd-sys=, bundled SQLite, OpenSSL), which needs the MSVC
+    toolchain and the Windows SDK. Nothing ran on Windows.
 
   These runs used the same local tree as the runs above: the =llm-api-proxy=
   dev-dependency of =ah-agents= was dropped, because it pulls in =ah-server=
