@@ -3589,6 +3589,13 @@ test-zfs-privilege-fallback:
 test-root-daemon-path:
     scripts/tests/test-root-daemon-path.sh
 
+# Verify that start-ah-fs-snapshots-daemon.sh sets an earlier run's leftovers
+# at the FUSE mount point aside without following symlinks planted under the
+# set-aside names or at the mount point, and, run as root, as the developer
+# (scripts/lib/stale-mount-point.sh; Linux only, in a temporary directory).
+test-stale-mount-point:
+    scripts/tests/test-stale-mount-point.sh
+
 # Verify that the test-suite wrapper hands Windows tests a PATH cmd.exe can
 # still search: duplicates and missing entries dropped, order and lookups
 # kept (scripts/lib/windows-search-path.sh). The identity elsewhere.
