@@ -289,6 +289,11 @@ export interface FeedOptions {
    * before they write in it (FST-1).
    */
   owner?: string;
+  /**
+   * The viewer is not the session's owner (a shared link's guest): the owner,
+   * known by id or not, is another human participant (FST-1).
+   */
+  guest?: boolean;
   /** Strip this prefix from paths; detected from the events when absent. */
   workspaceRoot?: string;
   /** Present a finished session (no running rows). Default false (as the stories' sessions are). */
@@ -993,8 +998,10 @@ interface Context {
   events: AnyEvent[];
   root: string;
   self: { id?: string; name?: string };
-  /** The session's human participants by account id: its owner and its user inputs' authors (FST-1). */
-  participants: ReadonlySet<string>;
+  /** The session's human participants (FST-1), by account id or roster id. */
+  participants: Participants;
+  /** The viewer is a guest: the owner is another human (FeedOptions.guest). */
+  guest: boolean;
   /** Session model at each event, sub-agent events left out. */
   models: string[];
   /** Operator identity → colour index (FST-4), filled in transcript order. */
@@ -1035,19 +1042,58 @@ function subagentModels(events: readonly AnyEvent[]): Map<string, string> {
   return out;
 }
 
-/** The session's human participants (FST-1): the owner and every user input's account id. */
-function humanParticipants(events: readonly AnyEvent[], owner: string | undefined): Set<string> {
-  const out = new Set<string>();
-  if (owner?.trim()) out.add(owner.trim());
-  for (const event of events) {
-    const id = str(event['user_id']).trim();
-    if (str(event['type']) === 'user_input' && id) out.add(id);
-  }
-  return out;
+/** The session's human participants (FST-1): its owner(s) apart, since the viewer may be one. */
+interface Participants {
+  owners: ReadonlySet<string>;
+  others: ReadonlySet<string>;
 }
 
-/** The colour key of the unnamed, unattributed author ("Unknown", FST-1): one colour for all. */
-const UNKNOWN_ID = 'unknown';
+/** The roster kinds that are people (the contract's `ParticipantKind::deliverer` → Human). */
+const HUMAN_KINDS = new Set(['owner', 'collaborator', 'channel_participant']);
+
+/**
+ * The session's human participants (FST-1): the owner (`FeedOptions.owner`),
+ * every user input's account id, and every human roster entry the stream
+ * records (`participant` events, Multi-Participant-Sessions.md), by its AH
+ * account id or else its roster id.
+ */
+function humanParticipants(events: readonly AnyEvent[], owner: string | undefined): Participants {
+  const owners = new Set<string>();
+  const others = new Set<string>();
+  if (owner?.trim()) owners.add(owner.trim());
+  for (const event of events) {
+    const type = str(event['type']);
+    const userId = str(event['user_id']).trim();
+    if (type === 'user_input' && userId) others.add(userId);
+    const kind = str(event['kind']);
+    if (type !== 'participant' || !HUMAN_KINDS.has(kind)) continue;
+    const id = str(event['ah_user_id']).trim() || str(event['participant_id']).trim();
+    if (id) (kind === 'owner' ? owners : others).add(id);
+  }
+  // An owner who also wrote with their account id is still the owner.
+  for (const id of owners) others.delete(id);
+  return { owners, others };
+}
+
+/**
+ * Whether a human other than the viewer is known (FST-1). An owner counts
+ * when the viewer is a guest, or when the viewer's account id is known and is
+ * not theirs; with the viewer unknown the owner may be the viewer, so the
+ * owner alone does not make the session shared.
+ */
+function otherHumanJoined(ctx: Context): boolean {
+  const viewer = ctx.self.id;
+  if ([...ctx.participants.others].some(id => id !== viewer)) return true;
+  if (ctx.guest) return true;
+  return viewer !== undefined && [...ctx.participants.owners].some(id => id !== viewer);
+}
+
+/**
+ * The colour, run and lane key of the unnamed, unattributed author
+ * ("Unknown", FST-1): one for all of them, and outside the id and name space
+ * (an account id or a user name is never empty).
+ */
+const UNKNOWN_ID = '';
 
 /**
  * A user input's author (activity-feed-gui.md FST-1). An account id decides:
@@ -1066,8 +1112,7 @@ function humanAuthor(event: AnyEvent, ctx: Context): FeedAuthor {
   };
   if (userId)
     return userId === ctx.self.id ? self : operatorAuthor(userId, userName || userId, ctx);
-  const othersJoined = [...ctx.participants].some(id => id !== ctx.self.id);
-  if (!othersJoined) return self;
+  if (!otherHumanJoined(ctx)) return self;
   if (userName) return operatorAuthor(userName, userName, ctx);
   return { ...operatorAuthor(UNKNOWN_ID, 'Unknown', ctx), initials: '?' };
 }
@@ -1206,9 +1251,10 @@ function authorOf(row: ActivityRow, ctx: Context, children: FeedItem[]): FeedAut
     return AGENT;
   }
   const event = ctx.events[row.primary]!;
-  if (row.category === 'user') return humanAuthor(event, ctx);
-  if (row.category === 'subagent') return subagentAuthorOf(callIdOf(event), ctx);
   const call = subagentCallOf(event);
+  // A sub-agent's members are the sub-agent's, its prompt included (FST-1).
+  if (row.category === 'user') return call ? subagentAuthorOf(call, ctx) : humanAuthor(event, ctx);
+  if (row.category === 'subagent') return subagentAuthorOf(callIdOf(event), ctx);
   if (call) return subagentAuthorOf(call, ctx);
   if (row.category === 'other' && SYSTEM_TYPES.has(str(event['type']))) return SYSTEM;
   return AGENT;
@@ -1413,6 +1459,7 @@ export function toFeedItems(
     root: opts.workspaceRoot ?? detectWorkspaceRoot(list),
     self: opts.self ?? {},
     participants: humanParticipants(list, opts.owner),
+    guest: opts.guest ?? false,
     models: sessionModels(list),
     operatorIndex: new Map(),
     subagentModels: subagentModels(list),

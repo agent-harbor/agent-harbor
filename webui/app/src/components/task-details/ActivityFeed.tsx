@@ -169,6 +169,8 @@ export interface ActivityFeedProps {
   self?: { id?: string; name?: string };
   /** The session owner's account id, one of its human participants (FST-1). */
   owner?: string;
+  /** The viewer is not the session's owner (a shared link's guest, FST-1). */
+  guest?: boolean;
   /**
    * The events are a conversation's turns (`lib/conversation-events.ts`): the
    * last reply is not a completion summary (FEED-34).
@@ -625,6 +627,7 @@ export function ActivityFeed(props: ActivityFeedProps) {
       live: live(),
       ...(props.self ? { self: props.self } : {}),
       ...(props.owner ? { owner: props.owner } : {}),
+      ...(props.guest ? { guest: true } : {}),
       ...(props.conversation ? { completion: false } : {}),
     }),
   );

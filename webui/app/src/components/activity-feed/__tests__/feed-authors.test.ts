@@ -36,9 +36,13 @@ function userInput(seconds: number, content: string, who: Record<string, unknown
 }
 
 /** The human rows of the feed, in order. */
-function humanRows(events: unknown[], owner?: string): FeedItem[] {
+function humanRows(
+  events: unknown[],
+  owner?: string,
+  viewer: { self?: typeof SELF; guest?: boolean } = { self: SELF },
+): FeedItem[] {
   const rows: FeedItem[] = [];
-  const opts = { self: SELF, ...(owner ? { owner } : {}) };
+  const opts = { ...viewer, ...(owner ? { owner } : {}) };
   walkItems(toFeedItems(events, DEFAULT_VERBOSITY, opts), item => {
     if (item.author.role === 'self' || item.author.role === 'operator') rows.push(item);
   });
@@ -60,6 +64,49 @@ describe('the author of an unattributed message (FST-1)', () => {
     expect(rows.map(row => row.author.role)).toEqual(['self', 'operator', 'operator']);
     expect(rows[2]!.author.name).toBe('Unknown');
     expect(rows[2]!.author.initials).toBe('?');
+    // Control: the same unattributed input in a session with no other participant.
+    const alone = humanRows([
+      userInput(0, 'Run the tests', { user_id: SELF.id, user_name: SELF.name }),
+      userInput(10, 'Skip the slow suite'),
+    ]);
+    expect(alone.map(row => row.author.role)).toEqual(['self', 'self']);
+  });
+
+  it('is not the viewer once a collaborator joins the roster, before they write', () => {
+    const joined = {
+      type: 'participant',
+      participant_id: 'p-alice',
+      kind: 'collaborator',
+      display_name: ALICE.user_name,
+      ah_user_id: ALICE.user_id,
+      trust: 'trusted',
+      timestamp: T0,
+    };
+    const rows = humanRows([joined, userInput(5, 'Skip the slow suite')]);
+    expect(rows.map(row => row.author.role)).toEqual(['operator']);
+    // A roster entry that is not a person (a peer agent) adds no human.
+    const peer = { ...joined, kind: 'peer_agent', ah_user_id: undefined };
+    expect(humanRows([peer, userInput(5, 'Skip')])[0]!.author.role).toBe('self');
+  });
+
+  it('is the owner, not the viewer, on a shared link', () => {
+    const owner = { type: 'participant', participant_id: 'p-owner', kind: 'owner', timestamp: T0 };
+    const typed = userInput(5, 'Run the tests', { user_name: 'user' });
+    // The viewer unknown: the owner may be the viewer.
+    expect(humanRows([owner, typed], undefined, {})[0]!.author.role).toBe('self');
+    // A guest: the owner is another human, named by the input.
+    const rows = humanRows([owner, typed], undefined, { guest: true });
+    expect(rows.map(row => [row.author.role, row.author.name])).toEqual([['operator', 'user']]);
+  });
+
+  it('keeps Unknown apart from a person named unknown', () => {
+    const rows = humanRows([
+      userInput(0, 'Use the staging database', ALICE),
+      userInput(5, 'Unattributed'),
+      userInput(10, 'Named', { user_name: 'unknown' }),
+    ]);
+    expect(rows.map(row => row.author.name)).toEqual([ALICE.user_name, 'Unknown', 'unknown']);
+    expect(rows[1]!.author.id).not.toBe(rows[2]!.author.id);
   });
 
   it('is not the viewer in a session another account owns', () => {

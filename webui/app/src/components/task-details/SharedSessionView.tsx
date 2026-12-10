@@ -230,6 +230,9 @@ export function SharedSessionView(props: SharedSessionViewProps) {
             sessionId={props.sessionId}
             initialEventsOwnerSessionId={props.sessionId}
             readOnly
+            // The viewer opened the owner's shared link: the owner's rows are
+            // not "You" (FST-1).
+            guest
             class="min-h-0 flex-1"
             {...(props.initialEvents !== undefined ? { initialEvents: props.initialEvents } : {})}
             {...(props.subscribeToSessionEvents !== undefined
