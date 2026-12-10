@@ -1,0 +1,293 @@
+From 394d006d63bac58eec5da2e266d6c74c7b0898f2 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 10 Dec 2026 15:11:21 +0000
+Subject: [PATCH] fix(ah-rest-server): refuse a hosted boot whose
+ prewarm_claims posture drifted
+
+ah-migrate converges prewarm_claims as a class U relation
+(UNSERVED_TENANT_TABLES): the forced tenant floor on org_id, no serving
+authority, and maintenance's gated SELECT. The real-hosted boot check
+did not name it, so a hosted server whose prewarm_claims posture drifted
+(the request login's DML back, row-level security unforced, the tenant
+policy gone) still started.
+
+- REAL_HOSTED_UNSERVED_TENANT_TABLES names prewarm_claims, so
+  validate_real_hosted_signed_request_tenant_relation checks it at boot.
+- New test hosted_prewarm_claims_is_unserved, modelled on
+  hosted_github_channel_tables_are_unserved. The test re-grants the
+  platform's schema-wide DML and migrates again. After that, the real
+  request login, signed for an organization or not, is refused every
+  SELECT, INSERT, UPDATE and DELETE. The converged posture boots. A
+  request grant, unforced row-level security and a dropped tenant policy
+  each refuse the boot, naming the relation. The reverted catalog boots
+  again.
+- specs/Hosted-Tenant-Isolation.md and the ah-migrate docs drop the
+  prewarm_claims boot-check exception and its Enforcement gap.
+
+Security: prewarm_claims tenant isolation
+---
+ crates/ah-migrate/src/lib.rs                  |   4 +-
+ crates/ah-rest-server/src/dependencies.rs     |   8 +-
+ .../ah-rest-server/tests/hosted_rls_boot.rs   | 165 ++++++++++++++++++
+ specs/Hosted-Tenant-Isolation.md              |  15 +-
+ 4 files changed, 177 insertions(+), 15 deletions(-)
+
+diff --git a/crates/ah-migrate/src/lib.rs b/crates/ah-migrate/src/lib.rs
+index e2ae8d62f0..20040509fb 100644
+--- a/crates/ah-migrate/src/lib.rs
++++ b/crates/ah-migrate/src/lib.rs
+@@ -1016,9 +1016,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
+ /// [`WORKSPACE_FEED_SWEEP_PRIVILEGES`]).
+ ///
+ /// The real-hosted boot posture check in
+-/// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture,
+-/// except for `prewarm_claims`, which its list does not name yet: that change
+-/// is in `ah-rest-server` and is recorded in the issue above.
++/// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
+ const UNSERVED_TENANT_TABLES: [&str; 59] = [
+     "agents",
+     "runtimes",
+diff --git a/crates/ah-rest-server/src/dependencies.rs b/crates/ah-rest-server/src/dependencies.rs
+index 934ce15d34..3f4753a94c 100644
+--- a/crates/ah-rest-server/src/dependencies.rs
++++ b/crates/ah-rest-server/src/dependencies.rs
+@@ -254,11 +254,14 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
+ /// (`20261127000200_vcs_activity_forge_import`), which only a single-tenant daemon
+ /// or server keeps (a multi-tenant server refuses to run the consumer), and
+ /// the inbox cursors (`20261202000200_inbox_cursors`), whose routes answer 404
+-/// on a multi-tenant server. The feed log itself has hosted
++/// on a multi-tenant server. So are the hub pre-warmer's warm-key claims
++/// (`prewarm_claims`, `20261210100200_singleton_and_inventory_leases`,
++/// FHA-M8), which only the predictive pre-warmer of a single-owner hub keeps:
++/// no hosted path pre-warms. The feed log itself has hosted
+ /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
+ /// commit sweep's repository baselines and branch tips are the background
+ /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
+-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 58] = [
++const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 59] = [
+     "agents",
+     "runtimes",
+     "operations",
+@@ -317,6 +320,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 58] = [
+     "extension_owner_grants",
+     "inbox_cursors",
+     "chat_project_bindings",
++    "prewarm_claims",
+ ];
+ 
+ /// Product relations with no tenant column that no hosted serving path reads
+diff --git a/crates/ah-rest-server/tests/hosted_rls_boot.rs b/crates/ah-rest-server/tests/hosted_rls_boot.rs
+index 4551b8ebf8..4173de8895 100644
+--- a/crates/ah-rest-server/tests/hosted_rls_boot.rs
++++ b/crates/ah-rest-server/tests/hosted_rls_boot.rs
+@@ -6874,3 +6874,168 @@ async fn hosted_github_channel_tables_are_unserved() {
+     }
+     assert_eq!(restored_error, None, "the reverted catalog must boot");
+ }
++
++/// The hub pre-warmer's warm-key claims (FHA-M8, migration
++/// `20261210100200_singleton_and_inventory_leases`) are served by no hosted
++/// path: only the predictive pre-warmer of a single-owner hub reads and
++/// writes `prewarm_claims`, on the hub's own database. ah-migrate converges it
++/// to the forced tenant floor on `org_id` with no serving authority
++/// (`UNSERVED_TENANT_TABLES`), and the real-hosted boot checks that posture
++/// (`REAL_HOSTED_UNSERVED_TENANT_TABLES`).
++///
++/// Proved here:
++///
++/// * the request login, signed for an organization or not, is refused a
++///   SELECT, INSERT, UPDATE and DELETE on it ("permission denied"), even
++///   after it held DML on it: production keeps the product and platform
++///   catalogs in one schema, where the platform migration grants the request
++///   role DML on every table, while this fixture keeps them apart. So the
++///   test grants that DML itself and migrates again, and the convergence pass
++///   must take it back;
++/// * the real hosted boot accepts the converged posture, and refuses, naming
++///   the relation, a request grant, unforced row-level security and a dropped
++///   tenant policy; the reverted catalog boots again.
++#[tokio::test]
++async fn hosted_prewarm_claims_is_unserved() {
++    let mut log = FailureLog::new("prewarm-claims-unserved");
++    let admin_url = admin_postgres_url().expect(
++        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
++         test-hosted-serving-split-pg`; refusing a vacuous pass",
++    );
++    let dbname = format!("rlsboot_prewarm_claims_{}", uniq());
++    let db_url = create_test_database(&admin_url, &dbname).await;
++    let names = PgNames::with_suffix(&uniq());
++    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
++    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
++
++    // What the platform migration's schema-wide grant does in production,
++    // where product and platform share one schema; the next migration's
++    // convergence must revoke it.
++    let admin = admin_pool(&db_url).await;
++    sqlx::raw_sql(&format!(
++        "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.prewarm_claims TO {request}",
++        request = names.request
++    ))
++    .execute(&admin)
++    .await
++    .expect("grant the request role DML, as the shared-schema platform pass does");
++    admin.close().await;
++    run_migration(MigrationConfig {
++        migration_database_url: db_url.clone(),
++        org_context_key: test_support::org_context_key_for_tests(),
++        hosted_migrator: test_support::hosted_migrator_for_tests(),
++        phase: MigrationPhase::FullCurrent,
++        platform_names: Some(names.clone()),
++    })
++    .await
++    .expect("migrate again: convergence takes the grant back");
++
++    let org = uuid::Uuid::new_v4().to_string();
++    // The statements the request login must be refused.
++    let statements = [
++        "SELECT count(*) FROM public.prewarm_claims".to_string(),
++        format!(
++            "INSERT INTO public.prewarm_claims (warm_key, org_id, claimed_at) \
++             VALUES ('forged', '{org}', '0')"
++        ),
++        "UPDATE public.prewarm_claims SET claimed_at = 'renewed'".to_string(),
++        "DELETE FROM public.prewarm_claims".to_string(),
++    ];
++    let signer = test_support::org_context_signer_for_names(&names);
++    ensure_drivers();
++    let request = AnyPoolOptions::new()
++        .max_connections(1)
++        .connect(&serving_url)
++        .await
++        .expect("request login");
++    let mut reached = Vec::new();
++    for statement in &statements {
++        for signed in [true, false] {
++            let mut transaction = request.begin().await.expect("begin request probe");
++            if signed {
++                ah_platform_api::security::set_org_context(&mut transaction, &signer, &org)
++                    .await
++                    .expect("sign the request transaction");
++            }
++            let outcome = sqlx::query(statement).execute(&mut *transaction).await;
++            transaction.rollback().await.expect("rollback");
++            let verdict = match &outcome {
++                Err(error) if error.to_string().contains("permission denied") => None,
++                Err(error) => Some(format!("error: {error}")),
++                Ok(done) => Some(format!("ok: {} rows", done.rows_affected())),
++            };
++            log.record(format!(
++                "prewarm_claims signed={signed} `{statement}` -> {verdict:?}"
++            ));
++            if let Some(verdict) = verdict {
++                reached.push(format!("(signed={signed}) `{statement}`: {verdict}"));
++            }
++        }
++    }
++    request.close().await;
++
++    let config = || hosted_config(&serving_url, &worker_url, &maintenance_url, &names);
++    let clean = Server::new(config()).await;
++    let clean_error = clean.as_ref().err().map(ToString::to_string);
++    drop(clean);
++    log.record(format!("clean_boot_result={clean_error:?}"));
++
++    // (drift, exact revert); each refusal must name the relation.
++    let request_role = &names.request;
++    let tenant_predicate = format!("org_id::text = {}.current_org_id()", names.sec_schema);
++    let drifts = [
++        (
++            format!("GRANT SELECT ON TABLE public.prewarm_claims TO {request_role}"),
++            format!("REVOKE SELECT ON TABLE public.prewarm_claims FROM {request_role}"),
++        ),
++        (
++            "ALTER TABLE public.prewarm_claims NO FORCE ROW LEVEL SECURITY".to_string(),
++            "ALTER TABLE public.prewarm_claims FORCE ROW LEVEL SECURITY".to_string(),
++        ),
++        (
++            "DROP POLICY ah_tenant_isolation ON public.prewarm_claims".to_string(),
++            format!(
++                "CREATE POLICY ah_tenant_isolation ON public.prewarm_claims \
++                 USING ({tenant_predicate}) WITH CHECK ({tenant_predicate})"
++            ),
++        ),
++    ];
++    let named = "no-request-access tenant relation `prewarm_claims`";
++    let mut refusals = Vec::new();
++    for (drift, revert) in &drifts {
++        let admin = admin_pool(&db_url).await;
++        sqlx::raw_sql(drift)
++            .execute(&admin)
++            .await
++            .unwrap_or_else(|error| panic!("seed drift `{drift}`: {error}"));
++        let result = Server::new(config()).await;
++        let error = result.as_ref().err().map(ToString::to_string);
++        drop(result);
++        log.record(format!("drift={drift} boot_result={error:?}"));
++        sqlx::raw_sql(revert)
++            .execute(&admin)
++            .await
++            .unwrap_or_else(|error| panic!("revert drift `{drift}`: {error}"));
++        admin.close().await;
++        refusals.push((drift.clone(), error));
++    }
++    let restored = Server::new(config()).await;
++    let restored_error = restored.as_ref().err().map(ToString::to_string);
++    drop(restored);
++    log.record(format!("restored_boot_result={restored_error:?}"));
++    fixture.release().await;
++
++    assert!(
++        reached.is_empty(),
++        "the request login reached prewarm_claims: {reached:#?}"
++    );
++    assert_eq!(clean_error, None, "the converged posture must boot");
++    for (drift, error) in refusals {
++        let error = error.unwrap_or_else(|| panic!("drift `{drift}` must refuse hosted startup"));
++        assert!(
++            error.contains(named) && error.contains("refusing production startup"),
++            "the refusal for `{drift}` must name `{named}`: {error}"
++        );
++    }
++    assert_eq!(restored_error, None, "the reverted catalog must boot");
++}
+diff --git a/specs/Hosted-Tenant-Isolation.md b/specs/Hosted-Tenant-Isolation.md
+index 32f46533d5..df5f25611c 100644
+--- a/specs/Hosted-Tenant-Isolation.md
++++ b/specs/Hosted-Tenant-Isolation.md
+@@ -661,10 +661,9 @@ Four mechanisms keep the catalog at the posture above.
+      exactly the sweep's (or the fetcher's) statements for the delivery worker
+      through its constant-`true` `ah_session_delivery_worker` policy;
+    - `validate_real_hosted_signed_request_tenant_relation` on every class U
+-     relation except `prewarm_claims` (checked by none; see
+-     [Enforcement gaps](#enforcement-gaps)) and every class R relation except
+-     `task_wait_events` and `workflow_node_instances` (checked by their own
+-     validators above) and `approval_front_ends` (checked by none; see
++     relation and every class R relation except `task_wait_events` and
++     `workflow_node_instances` (checked by their own validators above) and
++     `approval_front_ends` (checked by none; see
+      [Enforcement gaps](#enforcement-gaps)) (`REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES`,
+      `REAL_HOSTED_UNSERVED_TENANT_TABLES`, `share_grants`, `resource_intents`,
+      `resource_branches`, `workspaces`), including the owned sequences, the
+@@ -764,16 +763,12 @@ These are known and scheduled
+   `REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES` does not name it, so a hosted
+   server whose posture for it drifted still starts
+   (`issues/2026-12-10-a-hosted-server-boots-with-a-drifted-approval-front-ends-posture-because-no-boot-check-lists-it.org`).
+-- No boot check lists `prewarm_claims`: `ah-migrate` converges it as a class U
+-  relation (`UNSERVED_TENANT_TABLES`), but `REAL_HOSTED_UNSERVED_TENANT_TABLES`
+-  does not name it, so a hosted server whose posture for it drifted still
+-  starts
+-  (`issues/2026-12-10-the-hosted-request-login-reads-and-writes-every-organizations-prewarm-claims.org`).
+ - The platform's class U convergence test
+   (`migrator_forces_tenant_isolation_on_unserved_tenant_tables`) does not list
+   `prewarm_claims`. Until it does, `ah-migrate`'s
+   `request_login_cannot_reach_another_orgs_prewarm_claims` covers that
+-  relation's convergence, with the platform's half emulated (same issue).
++  relation's convergence, with the platform's half emulated
++  (`issues/2026-12-10-the-hosted-request-login-reads-and-writes-every-organizations-prewarm-claims.org`).
+ - `auth_sessions.acting_org_id` is unclassified. The proposal is that the
+   relation is user-scoped, because the acting org is a session selection that
+   every request revalidates against live membership. It should be declared
+
+base-commit: 072fa4f4395436d3246f9591fb5ec0e6595bd928
+-- 
+2.43.0
+

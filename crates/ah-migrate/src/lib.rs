@@ -303,6 +303,55 @@ pub async fn run_migration(config: MigrationConfig) -> Result<(), MigrationError
 const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 5] =
     ah_local_db::HOSTED_SESSION_SUPERVISION_LEDGER_TABLES;
 
+/// Request-role privileges on every [`SESSION_SUPERVISION_LEDGER_TABLES`]
+/// relation: request traffic creates (INSERT), reads (SELECT) and advances
+/// (UPDATE) ledger rows, and never deletes supervision evidence. The grant is
+/// list-wide, so the append-only `session_recovery_evidence` holds UPDATE as
+/// well; only its store keeps it append-only
+/// (issues/2026-12-07-the-hosted-request-role-can-update-the-append-only-recovery-evidence-ledger.org).
+const SESSION_SUPERVISION_LEDGER_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE";
+
+/// Request-role privileges on `session_delivery_operations`, the
+/// durable-delivery journal: request traffic creates operations and reads and
+/// advances them in the owning org's signed tenant transaction, and has no
+/// runtime reason to delete journal evidence.
+const SESSION_DELIVERY_OPERATIONS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE";
+
+/// Privileges of the product background login (`ah_session_delivery_worker`)
+/// on `session_delivery_operations`, through its constant-`true`
+/// `ah_worker_cross_org` policy: it claims and advances existing operations
+/// across organizations, and must not be able to invent or delete one.
+const SESSION_DELIVERY_OPERATIONS_DELIVERY_PRIVILEGES: &str = "SELECT, UPDATE";
+
+/// The durable-delivery journal's two source relations. Product convergence
+/// owns their complete forced-RLS posture: request traffic stays
+/// tenant-scoped ([`SESSION_DELIVERY_SOURCE_REQUEST_PRIVILEGES`]), maintenance
+/// stays read-only and gated, and the background login receives only the
+/// post-acknowledgement finalization it needs
+/// ([`SESSION_DELIVERY_SOURCE_DELIVERY_PRIVILEGES`]).
+const SESSION_DELIVERY_SOURCE_TABLES: [&str; 2] = ["session_suggestions", "feedback_requests"];
+
+/// Request-role privileges on each [`SESSION_DELIVERY_SOURCE_TABLES`] relation.
+const SESSION_DELIVERY_SOURCE_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE, DELETE";
+
+/// Background-login privileges on each [`SESSION_DELIVERY_SOURCE_TABLES`]
+/// relation, through its constant-`true` `ah_session_delivery_worker` policy:
+/// a crash after acknowledgement may leave source completion to the periodic
+/// worker, which reads and completes the source row.
+const SESSION_DELIVERY_SOURCE_DELIVERY_PRIVILEGES: &str = "SELECT, UPDATE";
+
+/// Request-role privileges on `audit_events`. It predates the platform's
+/// optional-table registry, so product convergence owns its complete
+/// forced-RLS posture: signed tenant requests read and write it, and the
+/// request role keeps USAGE and SELECT on its id sequence.
+const AUDIT_EVENTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE, DELETE";
+
+/// Background-login privileges on `audit_events`: the suggestion approval
+/// audit is part of an acknowledged operation's atomic finalization, so the
+/// login may only append, through its one INSERT-only
+/// `ah_session_delivery_worker` policy, with USAGE on the id sequence.
+const AUDIT_EVENTS_DELIVERY_PRIVILEGES: &str = "INSERT";
+
 /// Product genesis tenant relations absent from the pinned platform registry
 /// whose every hosted accessor already runs in the signed tenant transaction,
 /// with the exact request-role privileges each one needs.
@@ -638,6 +687,12 @@ const TASK_OPERATIONS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE";
 /// asserts the same posture.
 const WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT";
 
+/// Background-login privileges on `workspace_feed_events`, through its
+/// constant-`true` `ah_session_delivery_worker` policy: the session producer
+/// and the commit sweep append across organizations, so SELECT and INSERT,
+/// as for the request login (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]).
+const WORKSPACE_FEED_EVENTS_DELIVERY_PRIVILEGES: &str = "SELECT, INSERT";
+
 /// `task_wait_events`: the events delivered to a task for its `wait`
 /// operations (Graph-Workflows.md, "Shared operation API").
 /// `TaskWaitEventStore` (the REST wait-event and operation handlers, and the
@@ -942,14 +997,29 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// * `chat_project_bindings`: each forge project's binding to an
 ///   organization's workspace.
 ///
+/// The hub pre-warmer's warm-key claims (Durable-Execution-State-and-HA.md
+/// § 10, FHA-AREQ8; migration `20261210100200_singleton_and_inventory_leases`,
+/// FHA-M8), which only the predictive pre-warmer of a single-owner hub reads
+/// and writes, on the hub's own database (`ah_local_db::PrewarmClaimStore`).
+/// No hosted path pre-warms, so none reads or writes them. Until they were
+/// listed here, nothing revoked the platform's schema-wide request grant on
+/// them or forced their floor, so any request transaction read and rewrote
+/// every organization's claims
+/// (issues/2026-12-10-the-hosted-request-login-reads-and-writes-every-organizations-prewarm-claims.org):
+///
+/// * `prewarm_claims`: one row per warm key (a scheduled task's fire) with
+///   the organization of that task. Its text key has no sequence.
+///
 /// The feed log itself, `workspace_feed_events`, has hosted writers and is
 /// converged separately (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]),
 /// as are the commit sweep's own tables (see
 /// [`WORKSPACE_FEED_SWEEP_PRIVILEGES`]).
 ///
 /// The real-hosted boot posture check in
-/// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 58] = [
+/// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture,
+/// except for `prewarm_claims`, which its list does not name yet: that change
+/// is in `ah-rest-server` and is recorded in the issue above.
+const UNSERVED_TENANT_TABLES: [&str; 59] = [
     "agents",
     "runtimes",
     "operations",
@@ -1008,6 +1078,7 @@ const UNSERVED_TENANT_TABLES: [&str; 58] = [
     "extension_owner_grants",
     "inbox_cursors",
     "chat_project_bindings",
+    "prewarm_claims",
 ];
 
 /// Product relations with no tenant column that no hosted serving path reads
@@ -1228,6 +1299,12 @@ const WORKSPACES_REQUEST_COLUMN_PRIVILEGES: &str = "UPDATE (team_id, enrollment_
      source_kind, source_repository, source_path, source_revision, source_materializer, \
      enrolled_by, enrolled_at, unenrolled_by, unenrolled_at)";
 
+/// Background-login privileges on `workspaces`: the workspace feed's commit
+/// sweep reads the enrolled workspaces that accepted a revision, and nothing
+/// else, through the one SELECT-only policy
+/// [`ah_local_db::HOSTED_WORKSPACE_FEED_SWEEP_POLICY`].
+const WORKSPACES_DELIVERY_PRIVILEGES: &str = "SELECT";
+
 /// Request-role privileges on `executor_features`, the executor capability
 /// inventory (Executor-Enrollment.md §6.8 "Feature-set storage"). Every row is
 /// stamped with the organization its executor's issued SVID authorizes, and
@@ -1295,6 +1372,11 @@ const ISSUED_SVIDS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT";
 /// revokes every table and column grant first, so this grant is issued after
 /// it on every run and the converged column ACL is exactly this one entry.
 const ISSUED_SVIDS_REQUEST_COLUMN_PRIVILEGES: &str = "UPDATE (revoked_at)";
+
+/// Privileges of the executor-gateway login on `issued_svids`: it looks up the
+/// SVID a connection presents, through its one SELECT-only
+/// [`ah_local_db::HOSTED_ISSUED_SVIDS_GATEWAY_POLICY`], and writes nothing.
+const ISSUED_SVIDS_GATEWAY_PRIVILEGES: &str = "SELECT";
 
 /// Table-level privileges of the executor-gateway login on `commands`, the
 /// durable command queue the platform registers (`rls.sql`
@@ -2417,7 +2499,7 @@ async fn converge_executor_gateway_control_plane(
          GRANT {ISSUED_SVIDS_REQUEST_PRIVILEGES} ON TABLE {issued_svids} TO {request}; \
          GRANT {ISSUED_SVIDS_REQUEST_COLUMN_PRIVILEGES} ON TABLE {issued_svids} TO {request}; \
          GRANT SELECT ON TABLE {issued_svids} TO {maintenance}; \
-         GRANT SELECT ON TABLE {issued_svids} TO {gateway}; \
+         GRANT {ISSUED_SVIDS_GATEWAY_PRIVILEGES} ON TABLE {issued_svids} TO {gateway}; \
          GRANT SELECT ON TABLE {issued_svids} TO {owner}"
     ))
     .execute(&mut *connection)
@@ -2764,8 +2846,10 @@ async fn converge_session_delivery_policy(
                 .execute(transaction.as_mut())
                 .await?;
                 sqlx::raw_sql(&format!(
-                    "GRANT SELECT, INSERT, UPDATE ON TABLE {table} TO {request}; \
-                     GRANT SELECT, UPDATE ON TABLE {table} TO {delivery_worker}"
+                    "GRANT {SESSION_DELIVERY_OPERATIONS_REQUEST_PRIVILEGES} ON TABLE {table} \
+                       TO {request}; \
+                     GRANT {SESSION_DELIVERY_OPERATIONS_DELIVERY_PRIVILEGES} ON TABLE {table} \
+                       TO {delivery_worker}"
                 ))
                 .execute(transaction.as_mut())
                 .await?;
@@ -2779,7 +2863,7 @@ async fn converge_session_delivery_policy(
                 // request traffic stays tenant-scoped, maintenance stays
                 // read-only and gated, and the delivery worker receives only
                 // the SELECT+UPDATE needed for post-ack finalization.
-                for source_table in ["session_suggestions", "feedback_requests"] {
+                for source_table in SESSION_DELIVERY_SOURCE_TABLES {
                     let source_table = format!("{schema}.\"{source_table}\"");
                     converge_forced_tenant_isolation(
                         transaction.as_mut(),
@@ -2796,8 +2880,10 @@ async fn converge_session_delivery_policy(
                     .execute(transaction.as_mut())
                     .await?;
                     sqlx::raw_sql(&format!(
-                        "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE {source_table} TO {request}; \
-                         GRANT SELECT, UPDATE ON TABLE {source_table} TO {delivery_worker}; \
+                        "GRANT {SESSION_DELIVERY_SOURCE_REQUEST_PRIVILEGES} \
+                           ON TABLE {source_table} TO {request}; \
+                         GRANT {SESSION_DELIVERY_SOURCE_DELIVERY_PRIVILEGES} \
+                           ON TABLE {source_table} TO {delivery_worker}; \
                          GRANT SELECT ON TABLE {source_table} TO {maintenance}"
                     ))
                     .execute(transaction.as_mut())
@@ -2928,7 +3014,8 @@ async fn converge_session_delivery_policy(
                        TO {delivery_worker} USING (true) WITH CHECK (true); \
                      GRANT {WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES} ON TABLE {feed_events} \
                        TO {request}; \
-                     GRANT SELECT, INSERT ON TABLE {feed_events} TO {delivery_worker}; \
+                     GRANT {WORKSPACE_FEED_EVENTS_DELIVERY_PRIVILEGES} ON TABLE {feed_events} \
+                       TO {delivery_worker}; \
                      GRANT SELECT ON TABLE {feed_events} TO {maintenance}"
                 ))
                 .execute(transaction.as_mut())
@@ -2939,9 +3026,8 @@ async fn converge_session_delivery_policy(
                 // constant-`true` policy each. See
                 // `WORKSPACE_FEED_SWEEP_PRIVILEGES` and
                 // `REPOSITORY_FETCHER_PRIVILEGES`.
-                for (sweep_table, sweep_privileges) in WORKSPACE_FEED_SWEEP_PRIVILEGES
-                    .into_iter()
-                    .chain(REPOSITORY_FETCHER_PRIVILEGES)
+                for (sweep_table, sweep_privileges) in
+                    WORKSPACE_FEED_SWEEP_PRIVILEGES.into_iter().chain(REPOSITORY_FETCHER_PRIVILEGES)
                 {
                     let sweep_table = format!("{schema}.\"{sweep_table}\"");
                     converge_forced_tenant_isolation(
@@ -2980,9 +3066,10 @@ async fn converge_session_delivery_policy(
                 sqlx::raw_sql(&format!(
                     "CREATE POLICY ah_session_delivery_worker ON {audit_table} \
                        FOR INSERT TO {delivery_worker} WITH CHECK (true); \
-                     GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE {audit_table} TO {request}; \
+                     GRANT {AUDIT_EVENTS_REQUEST_PRIVILEGES} ON TABLE {audit_table} TO {request}; \
                      GRANT SELECT ON TABLE {audit_table} TO {maintenance}; \
-                     GRANT INSERT ON TABLE {audit_table} TO {delivery_worker}; \
+                     GRANT {AUDIT_EVENTS_DELIVERY_PRIVILEGES} ON TABLE {audit_table} \
+                       TO {delivery_worker}; \
                      DO $ah_delivery_audit_sequence$ \
                      DECLARE sequence_name text; \
                              grantee_role name; \
@@ -3030,7 +3117,8 @@ async fn converge_session_delivery_policy(
                     )
                     .await?;
                     sqlx::raw_sql(&format!(
-                        "GRANT SELECT, INSERT, UPDATE ON TABLE {ledger_table} TO {request}; \
+                        "GRANT {SESSION_SUPERVISION_LEDGER_REQUEST_PRIVILEGES} \
+                           ON TABLE {ledger_table} TO {request}; \
                          GRANT SELECT ON TABLE {ledger_table} TO {maintenance}"
                     ))
                     .execute(transaction.as_mut())
@@ -3232,7 +3320,8 @@ async fn converge_session_delivery_policy(
                      GRANT SELECT ON TABLE {workspaces_table} TO {maintenance}; \
                      CREATE POLICY {sweep_policy} ON {workspaces_table} \
                        FOR SELECT TO {delivery_worker} USING ({sweep_using}); \
-                     GRANT SELECT ON TABLE {workspaces_table} TO {delivery_worker}",
+                     GRANT {WORKSPACES_DELIVERY_PRIVILEGES} ON TABLE {workspaces_table} \
+                       TO {delivery_worker}",
                     sweep_policy = ah_local_db::HOSTED_WORKSPACE_FEED_SWEEP_POLICY,
                     sweep_using = ah_local_db::HOSTED_WORKSPACE_FEED_SWEEP_POLICY_USING,
                 ))
@@ -3244,7 +3333,7 @@ async fn converge_session_delivery_policy(
                     "id",
                     Some(("USAGE", request.as_str())),
                 )
-                    .await?;
+                .await?;
 
                 // The vault-sync relations, split by owner kind: the personal
                 // relations under the forced user floor, the organization
@@ -3839,6 +3928,14 @@ mod tests {
     use super::*;
     use std::fs::{File, OpenOptions};
     use std::io::Write as _;
+
+    /// The tenant isolation registry of specs/Hosted-Tenant-Isolation.md
+    /// checked against the grants this crate converges.
+    mod tenant_isolation_registry;
+
+    /// `prewarm_claims` under the hosted request login, through
+    /// [`run_migration`] with the platform's half emulated.
+    mod prewarm_claims_tenant_isolation;
 
     const TEST_ORG_CONTEXT_KEY_HEX: &str =
         "abababababababababababababababababababababababababababababababab";
