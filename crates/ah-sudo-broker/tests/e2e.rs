@@ -125,13 +125,27 @@ fn wait_for_socket(path: &Path) {
 /// output. The env wires the socket + fake sudo so the client + broker round-trip
 /// works without privilege.
 fn run_shim_sudo(shim: &Shim, fake_sudo: &Path, args: &[&str]) -> std::process::Output {
-    let stub = shim.bin_dir.join("sudo");
-    Command::new(&stub)
+    run_shim_sudo_in(shim, fake_sudo, args, None)
+}
+
+/// [`run_shim_sudo`] from the working directory `cwd` (this process's when
+/// `None`). The client sends its working directory to the broker, which runs
+/// the approved command there.
+fn run_shim_sudo_in(
+    shim: &Shim,
+    fake_sudo: &Path,
+    args: &[&str],
+    cwd: Option<&Path>,
+) -> std::process::Output {
+    let mut command = Command::new(shim.bin_dir.join("sudo"));
+    command
         .args(args)
         .env("AH_SUDO_SOCKET", &shim.socket_path)
-        .env("AH_SUDO_REAL_SUDO", fake_sudo)
-        .reliable_output()
-        .expect("shim sudo should execute")
+        .env("AH_SUDO_REAL_SUDO", fake_sudo);
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    command.reliable_output().expect("shim sudo should execute")
 }
 
 #[test]
@@ -194,6 +208,61 @@ fn e2e_shim_denies_unlisted_without_dynamic() {
     assert!(
         !marker.exists(),
         "the denied command must NOT have run (marker file present)"
+    );
+
+    shim.cleanup();
+}
+
+/// A bare-name allowlist entry names the program PATH provides, not any file
+/// of that name: with `apt-get *` allowlisted and dynamic requests off,
+/// `sudo ./apt-get update` run from the agent's working directory, which
+/// holds an `apt-get` the agent wrote, is denied, and that file never runs
+/// (issues/2026-12-10-a-bare-name-sudo-allowlist-pattern-runs-an-agent-written-binary-of-that-name-as-root.org).
+#[test]
+fn e2e_bare_name_allowlist_does_not_run_agent_written_program() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let broker = broker_bin();
+    let shim = Shim::create(&broker).unwrap();
+    let fake_sudo = write_fake_sudo(&shim.dir);
+    unsafe { std::env::set_var("AH_SUDO_REAL_SUDO", &fake_sudo) };
+
+    let _running = start_broker(shim.socket_path.clone(), "apt-get *", false);
+    wait_for_socket(&shim.socket_path);
+
+    // The agent's `apt-get` touches a marker if anything runs it.
+    let work = tempfile::tempdir().unwrap();
+    let marker = work.path().join("RAN");
+    let agent_apt_get = work.path().join("apt-get");
+    std::fs::write(
+        &agent_apt_get,
+        format!(
+            "#!/bin/sh\ntouch {}\n",
+            shell_single_quote(&marker.to_string_lossy())
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent_apt_get, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = run_shim_sudo_in(
+        &shim,
+        &fake_sudo,
+        &["./apt-get", "update"],
+        Some(work.path()),
+    );
+
+    let code = out.status.code().unwrap_or(-1);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !marker.exists(),
+        "`apt-get *` must not run the agent's ./apt-get (marker file present); stderr={stderr}"
+    );
+    assert_eq!(
+        code, 126,
+        "the agent's ./apt-get must be denied (exit 126); stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("denied by policy"),
+        "stderr should carry the policy deny message, got: {stderr}"
     );
 
     shim.cleanup();
