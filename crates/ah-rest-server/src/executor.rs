@@ -1180,6 +1180,8 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::LlmUsageTiming(_) => "llm_usage_timing",
         SessionEvent::PreventedHalts(_) => "prevented_halts",
         SessionEvent::RunnerReport(_) => "runner_report",
+        SessionEvent::ProxyOverloadHold(_) => "proxy_overload_hold",
+        SessionEvent::OverloadResume(_) => "overload_resume",
         SessionEvent::SessionAccountHandoff(_) => "session_account_handoff",
         SessionEvent::CommandHandedToPerson(_) => "command_handed_to_person",
         SessionEvent::CommandReturned(_) => "command_returned",
@@ -10963,6 +10965,10 @@ impl TaskExecutor {
                             | Ok(ExpectedEventRequest::TrafficSourceRecords(_))
                             | Ok(ExpectedEventRequest::LlmUsageTiming(_))
                             | Ok(ExpectedEventRequest::SpendSignal(_))
+                            | Ok(ExpectedEventRequest::OverloadHold(_))
+                            // Never returned: `recv_request` hands a probe's
+                            // answer to the probe that asked.
+                            | Ok(ExpectedEventRequest::OverloadProbeResult(_))
                             // Folded into the episode it precedes by the
                             // client; never returned (Session-Analytics M7 D2).
                             | Ok(ExpectedEventRequest::RateLimitAbsorbedReason(_))

@@ -1,0 +1,47 @@
+#+TITLE: An overload-resume episode can close as abandoned just before it would be exhausted
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =0216d38c0946= (Halt-Discovery H7 D6b, review)
+  :area: =crates/ah-recorder/src/overload_resume.rs= (the schedule span), =crates/ah-tui/src/record/overload_resume_driver.rs= (the abandon timer), =crates/ah-tui/src/record.rs= (the passthrough recorder's 100 ms check)
+  :END:
+
+* Observed
+
+  - An open overload-resume episode closes as =abandoned= once it has been
+    open longer than its schedule's span, timed from the episode's opening
+    ([[file:../specs/Halt-Discovery.md][Halt-Discovery.md]] § "Stop", "An
+    episode nothing will close is =abandoned=").
+  - The span counts the waits before =max_attempts= wakes, each wake's probe
+    timeout and =max_hold=, and one =max_interval= of margin. It leaves out
+    the agent's own re-sends after the cap fires and the submit delay; only
+    the per-wake probe slack and the margin absorb them.
+  - So a long run of wakes whose probes find the provider answering, each
+    followed by a resumed turn that is overloaded again, can use up the span
+    while the episode is still progressing. The episode then closes as
+    =abandoned= just before it would have closed as =attempts_exhausted=, and
+    the Class 1 =overload.resume.exhausted= line is never published.
+  - At the defaults the span is about 53 days, so this is unlikely; the D6b
+    review found it by reading the code, and no run has shown it.
+
+* Expected
+
+  Halt-Discovery.md § "Stop": an exhausted episode is published as exactly one
+  Class 1 line, and =abandoned= is for an episode stuck where nothing moves
+  it. The manager's decision (anti-halting-mgr, 2026-12-10): the span counts
+  from the episode's last progress (its last wake, probe result, typed prompt
+  or hand-off), not from its opening, so an episode that is still progressing
+  can never be abandoned ahead of exhaustion.
+
+* Notes
+
+  - Change the span's start in the pure rule in =ah-recorder= and in both
+    callers (the driver's timer and the passthrough recorder's check); the
+    adoption case (a recorder taking a live session over) is unaffected.
+  - Amend the Stop bullet in Halt-Discovery.md to say "since its last
+    progress" together with the code.
+  - Test-first: a schedule whose wakes keep progressing past the opening-based
+    span closes as =attempts_exhausted= and publishes the line; a mutation that
+    times the span from the opening again must turn it red.
