@@ -52,22 +52,32 @@ export class PortalApiError extends Error {
 }
 
 /**
- * A request that got no answer from the server.
+ * A request whose answer from the server never arrived.
  *
- * `fetch` rejects only when no response arrived: the connection failed or
- * was lost (a `TypeError`), or the request was aborted or timed out (an
- * `AbortError` or `TimeoutError` `DOMException`); see
- * https://fetch.spec.whatwg.org/#fetch-method. Such a request may still have
- * reached the server and taken effect, so a caller must not treat it as
- * refused: a create whose answer was lost may have created its key
- * (specs/Design-System/WebUI/portal-and-admin.md PORT-14).
+ * Such a request may still have reached the server and taken effect, so a
+ * caller must not treat it as refused: a create whose answer was lost may
+ * have created its key (specs/Design-System/WebUI/portal-and-admin.md
+ * PORT-14). The client throws it when:
+ *
+ * - `fetch` rejects: the connection failed or was lost (a `TypeError`), or
+ *   the request was aborted or timed out (an `AbortError` or `TimeoutError`
+ *   `DOMException`); see https://fetch.spec.whatwg.org/#fetch-method;
+ * - a proxy answers 504 Gateway Timeout: the server did not answer it in
+ *   time (https://www.rfc-editor.org/rfc/rfc9110#name-504-gateway-timeout);
+ * - the server answered with a success status and its body was lost on the
+ *   way or cannot be read.
  */
 export class PortalNoAnswerError extends Error {
-  constructor(cause: unknown) {
-    super(cause instanceof Error ? cause.message : 'The server did not answer.', { cause });
+  constructor(cause: unknown, message?: string) {
+    super(message ?? (cause instanceof Error ? cause.message : 'The server did not answer.'), {
+      cause,
+    });
     this.name = 'PortalNoAnswerError';
   }
 }
+
+/** A proxy's answer that the server did not answer in time (RFC 9110 § 15.6.5). */
+const GATEWAY_TIMEOUT = 504;
 
 /**
  * Portal API client configuration.
@@ -155,7 +165,22 @@ export function createPortalApiClient(config: PortalApiClientConfig = {}) {
       return undefined as T;
     }
 
-    const data = await response.json();
+    if (response.status === GATEWAY_TIMEOUT) {
+      throw new PortalNoAnswerError(
+        new Error(`HTTP ${response.status}`),
+        'The server did not answer in time.',
+      );
+    }
+
+    let data: unknown;
+    try {
+      data = await response.json();
+    } catch (err) {
+      // The server took the request (a success status) but its answer was
+      // cut off or is unreadable: the request may have taken effect.
+      if (response.ok) throw new PortalNoAnswerError(err);
+      throw err;
+    }
 
     if (!response.ok) {
       throw new PortalApiError(response.status, data as PortalErrorResponse);

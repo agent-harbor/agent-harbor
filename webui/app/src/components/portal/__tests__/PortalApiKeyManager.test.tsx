@@ -53,24 +53,38 @@ beforeEach(context => {
   context.onTestFailed(() => {
     failed = true;
   });
+  // The component reports failures on the console; keep them in the log.
+  vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+    log(`console.error ${args.map(String).join(' ')}`);
+  });
 });
 
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   if (failed) console.error(`test log: ${logPath} (${statSync(logPath).size} bytes)`);
 });
 
 // ---- a portal server stub behind `fetch` --------------------------------------
 
-/** How the stub answers `POST /portal/api-keys` once it has stored the key. */
-type CreateOutcome = 'answers' | 'no-answer' | 'refused';
+/**
+ * How the stub answers `POST /portal/api-keys` once it has stored the key:
+ * `no-answer` drops the connection before any response; `cut-off` sends the
+ * 201 head and loses the body; `gateway-timeout` is a proxy's HTML 504.
+ */
+type CreateOutcome = 'answers' | 'no-answer' | 'cut-off' | 'gateway-timeout' | 'refused';
+
+/** How list reads after a create answer: as usual, failing, or held until released. */
+type ListAfterCreate = 'answers' | 'fails' | 'held';
 
 interface PortalServerStub {
   /** Every request the client made, as `METHOD /path`. */
   readonly requests: string[];
   /** How many times the key list was read. */
   listReads(): number;
+  /** Answer the list reads held by `held`. */
+  release(): void;
 }
 
 function json(status: number, body: unknown): Response {
@@ -86,9 +100,18 @@ function json(status: number, body: unknown): Response {
  * `outcome`: `no-answer` rejects the way `fetch` does when the connection is
  * lost (a `TypeError`), so no response ever reaches the client.
  */
-function stubPortalServer(initial: PortalApiKey[], outcome: CreateOutcome): PortalServerStub {
+function stubPortalServer(
+  initial: PortalApiKey[],
+  outcome: CreateOutcome,
+  listAfterCreate: ListAfterCreate = 'answers',
+): PortalServerStub {
   let keys = structuredClone(initial);
+  let created = false;
   const requests: string[] = [];
+  let release = () => {};
+  const held = new Promise<void>(resolve => {
+    release = resolve;
+  });
   vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(typeof input === 'string' ? input : input.toString());
     const method = init?.method ?? 'GET';
@@ -97,6 +120,11 @@ function stubPortalServer(initial: PortalApiKey[], outcome: CreateOutcome): Port
     log(`request ${line}${init?.body ? ` ${String(init.body)}` : ''}`);
 
     if (method === 'GET' && url.pathname === '/portal/api-keys') {
+      if (created && listAfterCreate === 'fails') {
+        log('dropping the list read');
+        throw new TypeError('Failed to fetch');
+      }
+      if (created && listAfterCreate === 'held') await held;
       return json(200, { keys, total: keys.length });
     }
     if (method === 'POST' && url.pathname === '/portal/api-keys') {
@@ -105,23 +133,43 @@ function stubPortalServer(initial: PortalApiKey[], outcome: CreateOutcome): Port
       }
       const body = JSON.parse(String(init?.body ?? '{}')) as { description?: string };
       const id = `key-${keys.length + 1}`;
-      const created: PortalApiKey = {
+      const stored: PortalApiKey = {
         id,
         key_prefix: 'ah_lost_',
         is_active: true,
         created_at: '2026-12-01T10:00:00Z',
         ...(body.description ? { description: body.description } : {}),
       };
-      keys = [...keys, created];
+      keys = [...keys, stored];
+      created = true;
       log(`stored ${id}`);
       if (outcome === 'no-answer') {
         log('dropping the connection before the answer');
         throw new TypeError('Failed to fetch');
       }
+      if (outcome === 'cut-off') {
+        log('sending the 201 head, then losing the body');
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.error(new TypeError('terminated'));
+          },
+        });
+        return new Response(body, {
+          status: 201,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (outcome === 'gateway-timeout') {
+        log('answering as a proxy whose upstream timed out');
+        return new Response('<html><body>504 Gateway Time-out</body></html>', {
+          status: 504,
+          headers: { 'Content-Type': 'text/html' },
+        });
+      }
       return json(201, {
         id,
         key: 'ah_lost_the_full_secret',
-        created_at: created.created_at,
+        created_at: stored.created_at,
         ...(body.description ? { description: body.description } : {}),
       });
     }
@@ -130,6 +178,7 @@ function stubPortalServer(initial: PortalApiKey[], outcome: CreateOutcome): Port
   return {
     requests,
     listReads: () => requests.filter(r => r === 'GET /portal/api-keys').length,
+    release: () => release(),
   };
 }
 
@@ -193,6 +242,66 @@ describe('PortalApiKeyManager create (PORT-14)', () => {
     expect(document.getElementById('create-api-key-form')).toBeNull();
     expect(screen.queryByText('API Key Created')).toBeNull();
     log(`requests: ${server.requests.join(', ')}`);
+  });
+
+  // The answer is lost after the server took the request: the key may exist.
+  for (const outcome of ['cut-off', 'gateway-timeout'] as const) {
+    it(`a_create_whose_answer_is_lost_${outcome.replace('-', '_')}_reloads_the_list_and_warns`, async () => {
+      const server = stubPortalServer([EXISTING_KEY], outcome);
+      mountManager();
+      await screen.findByText('ah_prod_');
+
+      await createKey('Lost answer');
+
+      await waitFor(() => expect(server.listReads()).toBe(2));
+      await screen.findByText('Lost answer');
+      const banner = screen.getByRole('alert');
+      log(`banner: ${banner.textContent ?? ''}`);
+      expect(banner.textContent).toContain(MAY_HAVE_BEEN_CREATED);
+      expect(document.getElementById('create-api-key-form')).toBeNull();
+      expect(screen.queryByText('API Key Created')).toBeNull();
+    });
+  }
+
+  it('a_create_with_no_answer_whose_reload_fails_still_warns', async () => {
+    const server = stubPortalServer([EXISTING_KEY], 'no-answer', 'fails');
+    mountManager();
+    await screen.findByText('ah_prod_');
+
+    await createKey('Lost answer');
+
+    await waitFor(() => expect(server.listReads()).toBe(2));
+    const banner = await screen.findByRole('alert');
+    log(`banner: ${banner.textContent ?? ''}`);
+    expect(banner.textContent).toContain(MAY_HAVE_BEEN_CREATED);
+    // The list could not be checked, and the banner says so.
+    expect(banner.textContent).toContain('The key list did not reload');
+    expect(document.getElementById('create-api-key-form')).toBeNull();
+  });
+
+  it('a_create_with_no_answer_frees_the_create_button_during_the_reload', async () => {
+    const server = stubPortalServer([EXISTING_KEY], 'no-answer', 'held');
+    mountManager();
+    await screen.findByText('ah_prod_');
+
+    await createKey('Lost answer');
+    await waitFor(() => expect(server.listReads()).toBe(2));
+    expect(document.getElementById('create-api-key-form')).toBeNull();
+
+    // While the reload is outstanding, a new create can start.
+    fireEvent.click(screen.getByRole('button', { name: /create key/i }));
+    await waitFor(() => expect(document.getElementById('create-api-key-form')).not.toBeNull());
+    const submit = document.querySelector<HTMLButtonElement>(
+      'button[type="submit"][form="create-api-key-form"]',
+    );
+    log(
+      `submit while reloading: "${submit?.textContent ?? ''}" disabled=${String(submit?.disabled)}`,
+    );
+    expect(submit?.disabled).toBe(false);
+    expect(submit?.textContent).toContain('Create Key');
+
+    server.release();
+    await screen.findByText('Lost answer');
   });
 
   it('a_create_that_answers_shows_the_key_created_modal', async () => {

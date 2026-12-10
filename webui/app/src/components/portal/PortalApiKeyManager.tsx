@@ -120,12 +120,16 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
         // modal, reload the table so such a key shows, and warn (PORT-14).
         console.error('Create API key got no answer:', err);
         closeCreateForm();
+        // The create is over; a new one may start while the list reloads.
+        setCreating(false);
         await fetchKeys();
         // Set after the reload, which clears the banner; a reload that
-        // failed keeps its own message after the warning.
+        // failed is named, since the list cannot be checked then.
         const loadError = error();
         setError(
-          loadError ? `${KEY_MAY_HAVE_BEEN_CREATED} ${loadError}` : KEY_MAY_HAVE_BEEN_CREATED,
+          loadError
+            ? `${KEY_MAY_HAVE_BEEN_CREATED} The key list did not reload: ${loadError}`
+            : KEY_MAY_HAVE_BEEN_CREATED,
         );
         return;
       }
