@@ -4,10 +4,10 @@
 
 """The security amendments of 2026-12-10 keep their wording.
 
-Three design-level security findings of 2026-12-10 amended planned specs. Each
-amendment is Proposed and waits for the owner's approval; this check holds the
-wording each one put in place, so that a later edit cannot quietly restore the
-defect the finding named.
+Three design-level security findings of 2026-12-10 amended the specs they
+concern. Each amendment is Proposed and waits for the owner's approval; this
+check holds the wording each one put in place, so that a later edit cannot
+quietly restore the defect the finding named.
 
 (a) Hub trust: ``specs/Hub-Trust.md`` endorsed "the executor's enrollment
     public key", which the untrusted hub generates at enrollment, and nothing
@@ -30,6 +30,19 @@ defect the finding named.
     policy that gives ``DeveloperToolsAvailability`` any value but the integer
     2, or fills ``DeveloperToolsAvailabilityAllowlist``, fails here the day it
     is written.
+
+(c) Elevation: BP-6 of ``specs/Privileged-Session-Prerequisites.md`` forbids
+    the filesystem snapshot daemon to expose ``RunElevated`` or
+    ``RegisterDecisionToken``, while ``specs/Sandboxing/Sudo-Broker.md`` built
+    its preferred backend on exactly those requests, and the daemon serves
+    them, the per-worktree test daemon (root, built from the worktree) too.
+    The reconciliation ("Reconciliation with the privileged-session
+    prerequisites" in the sudo-broker spec) states what the code does, three
+    options, and recommends Option A: BP-6 holds on every daemon build, and
+    the broker elevates only through ``sudo -n``. Its privilege-separation
+    table, threat rows and acceptance criteria are held here, with the notes
+    in BP-6, acceptance invariant 11 and
+    ``specs/Sandboxing/Privileged-Daemon.md`` that point at it.
 
 No mocks: the checks read the real tree. ``case_checks_catch_the_old_wording``
 runs the same checkers on the wording each amendment replaced, to show that each
@@ -62,6 +75,9 @@ COMPUTE_REMEDIES = "specs/Fleet-Balance/Compute-Remedies.md"
 EXECUTOR_ENROLLMENT = "specs/Executor-Enrollment.md"
 RESTRICTED_SESSIONS = "specs/Restricted-Sessions-and-Credential-Isolation.md"
 RESTRICTED_MILESTONES = "milestones/Restricted-Sessions-and-Credential-Isolation.milestones.org"
+PRIVILEGED_PREREQUISITES = "specs/Privileged-Session-Prerequisites.md"
+SUDO_BROKER = "specs/Sandboxing/Sudo-Broker.md"
+PRIVILEGED_DAEMON = "specs/Sandboxing/Privileged-Daemon.md"
 THIS_FILE = "tests/security_spec_amendments_test.py"
 
 
@@ -88,6 +104,15 @@ def section(text: str, heading: str) -> str:
     rest = text[match.end():]
     end = re.search(rf"^#{{1,{level}}} ", rest, re.MULTILINE)
     return rest[: end.start()] if end else rest
+
+
+def flat_section(found: list[str], rel: str, text: str, heading: str) -> str:
+    """``flat(section(text, heading))``, or "" with a violation recorded in
+    ``found`` when the heading is gone, so the other checks still run."""
+    if not re.search(rf"^#+ {re.escape(heading)}\s*$", text, re.MULTILINE):
+        found.append(f"{rel}: no heading {heading!r}")
+        return ""
+    return flat(section(text, heading))
 
 
 # -- (a) the endorsed key is bound to the attested boot -----------------------
@@ -278,6 +303,112 @@ def case_no_file_gives_devtools_another_value(root: Path) -> None:
     assert not found, "\n  " + "\n  ".join(found)
 
 
+# -- (c) elevation stays off the snapshot daemon -------------------------------
+
+RECONCILIATION = "Reconciliation with the privileged-session prerequisites"
+RECONCILIATION_LINK = "Sudo-Broker.md#reconciliation-with-the-privileged-session-prerequisites"
+ELEVATION_RECORD = ("issues/2026-12-10-privileged-session-prerequisites-forbids-runelevated-"
+                    "on-the-snapshot-daemon-while-the-sudo-broker-is-built-on-it.org")
+
+
+def missing_phrases(rel: str, where: str, text: str, required: dict[str, str]) -> list[str]:
+    """One violation per phrase of ``required`` (what -> exact phrase) that the
+    flattened ``text`` lacks."""
+    return [f"{rel} {where}: missing: {what}" for what, phrase in required.items() if phrase not in text]
+
+
+def elevation_violations(prerequisites: str, sudo_broker: str, daemon: str) -> list[str]:
+    """What the reconciliation requires of the three specs it touches."""
+    found = []
+    bp6 = flat_section(found, PRIVILEGED_PREREQUISITES, prerequisites,
+                       "BP-6: Bootstrap privileged, then drop immediately")
+    if ("MUST NOT expose `RunElevated`, `RegisterDecisionToken`, or another generic "
+            "command-execution request") not in bp6:
+        found.append(f"{PRIVILEGED_PREREQUISITES}: BP-6 no longer forbids RunElevated on the snapshot daemon")
+    found += missing_phrases(PRIVILEGED_PREREQUISITES, "BP-6", bp6, {
+        "the note names the record": ELEVATION_RECORD,
+        "the note links the reconciliation": f"(Sandboxing/{RECONCILIATION_LINK})",
+        "the recommendation keeps the prohibition":
+            "recommends keeping this prohibition and withdrawing that backend",
+        "every build, the per-worktree test daemon included":
+            "The prohibition covers every build of the daemon, the per-worktree test daemon below included",
+        "no mode or flag re-enables the requests":
+            "No mode, socket or test flag re-enables the requests on any build.",
+    })
+    invariants = flat_section(found, PRIVILEGED_PREREQUISITES, prerequisites, "8. Acceptance invariants")
+    found += missing_phrases(PRIVILEGED_PREREQUISITES, "acceptance invariants", invariants, {
+        "invariant 11": "11. No build of `ah-fs-snapshots-daemon`, the per-worktree test daemon included, "
+                        "serves `RunElevated`, `RegisterDecisionToken` or another generic command-execution "
+                        "request, and an agent's approved elevation never reaches the snapshot daemon",
+    })
+
+    reconciliation = flat_section(found, SUDO_BROKER, sudo_broker, RECONCILIATION)
+    found += missing_phrases(SUDO_BROKER, "Reconciliation", reconciliation, {
+        "Proposed, awaiting the owner": "☐ Proposed, 2026-12-10, awaiting the owner's approval",
+        "the record": ELEVATION_RECORD,
+        "the test-daemon gating record": "the record on gating the per-worktree test daemon",
+        "the conflict links BP-6":
+            "(../Privileged-Session-Prerequisites.md#bp-6-bootstrap-privileged-then-drop-immediately)",
+        "fact: backend 1 cannot reach root": "**Backend 1 cannot reach root.**",
+        "fact: a command outside the peer's sandbox":
+            "**Any peer of the socket can run a command outside its sandbox.**",
+        "fact: the daemon's supplementary groups": "never resets its supplementary groups",
+        "fact: a token works for whoever presents it": "**A token works for whoever presents it.**",
+        "fact: an unresolved user becomes uid 0": "**A run-as user that does not resolve becomes uid 0.**",
+        "fact: the test daemon serves both requests":
+            "**The per-worktree test daemon serves both requests.**",
+        "Option A": "**Option A (recommended): keep BP-6 and withdraw backend 1.**",
+        "Option A: every build refuses before anything happens":
+            "every build, the per-worktree test daemon included, answers them with an `Error` before it "
+            "stores a token or spawns anything. No mode, socket or test flag changes that.",
+        "Option A: the broker elevates through sudo -n only": "The broker elevates only through backend 2",
+        "Option B": "**Option B: a dedicated elevation executor.** A separate root component, not the snapshot daemon",
+        "Option B: tokens bind the environment and the peer":
+            "tokens that bind argv, environment, working directory, target identity and the registering "
+            "peer, that only that peer redeems, and that expire",
+        "Option C": "**Option C (not recommended): amend BP-6 and keep both requests on the snapshot daemon.**",
+        "the recommendation": "**Recommendation: Option A.**",
+        "privilege separation: the snapshot daemon on every build":
+            "| Filesystem snapshot daemon, every build (the per-worktree test daemon included) | root |",
+        "privilege separation: the daemon refuses both requests": "it refuses both requests |",
+        "privilege separation: the broker uses sudo -n":
+            "| Sudo broker | the session's user, inside `ah agent start` |",
+    })
+    for threat in range(1, 7):
+        if f"| ELEV-T{threat} " not in sudo_broker:
+            found.append(f"{SUDO_BROKER}: threat row ELEV-T{threat} is missing")
+    for criterion in range(1, 5):
+        if f"**ELEV-AC{criterion}.**" not in sudo_broker:
+            found.append(f"{SUDO_BROKER}: acceptance criterion ELEV-AC{criterion} is missing")
+    status = flat_section(found, SUDO_BROKER, sudo_broker, "Implementation Status")
+    found += missing_phrases(SUDO_BROKER, "Implementation Status", status, {
+        "the status line": "Reconciliation with the privileged-session prerequisites: `☐ Proposed, 2026-12-10`",
+    })
+    posix = flat_section(found, SUDO_BROKER, sudo_broker, "POSIX (Linux / macOS)")
+    found += missing_phrases(SUDO_BROKER, "POSIX backends", posix, {
+        "the backend-1 note": "recommends withdrawing backend 1, which leaves backend 2 as the only POSIX backend",
+    })
+    execution = flat_section(found, SUDO_BROKER, sudo_broker, "Privileged execution & the terminal illusion")
+    found += missing_phrases(SUDO_BROKER, "Privileged execution", execution, {
+        "the withdrawal note": "withdraws `RunElevated` and `RegisterDecisionToken` from the snapshot daemon",
+    })
+
+    identities = flat_section(found, PRIVILEGED_DAEMON, daemon, "Requested identities are authorised against the peer")
+    found += missing_phrases(PRIVILEGED_DAEMON, "Requested identities", identities, {
+        "BP-6 covers every build": "forbids this daemon to serve `RunElevated` and `RegisterDecisionToken`, "
+                                   "on every build, the per-worktree test daemon included",
+        "the note links the reconciliation": f"({RECONCILIATION_LINK})",
+    })
+    return found
+
+
+def case_elevation_stays_off_the_snapshot_daemon(root: Path) -> None:
+    found = elevation_violations(
+        read(root, PRIVILEGED_PREREQUISITES), read(root, SUDO_BROKER), read(root, PRIVILEGED_DAEMON)
+    )
+    assert not found, "\n  " + "\n  ".join(found)
+
+
 # -- guards -------------------------------------------------------------------
 
 
@@ -291,6 +422,11 @@ def case_controls_find_their_anchors(root: Path) -> None:
         EXECUTOR_ENROLLMENT: ("3. **K3**: the executor generates its key and sends a CSR, so the server",),
         RESTRICTED_SESSIONS: ('### Restricted ("kiosk") session', "## Open questions"),
         RESTRICTED_MILESTONES: ("** M2: Kiosk lockdown of the restricted browser",),
+        PRIVILEGED_PREREQUISITES: ("### BP-6: Bootstrap privileged, then drop immediately",
+                                   "## 8. Acceptance invariants"),
+        SUDO_BROKER: ("### POSIX (Linux / macOS)", "## Privileged execution & the terminal illusion",
+                      "## Security considerations"),
+        PRIVILEGED_DAEMON: ("### Requested identities are authorised against the peer",),
     }
     missing = [f"{rel}: {anchor!r}" for rel, wanted in anchors.items()
                for anchor in wanted if anchor not in read(root, rel)]
@@ -357,6 +493,59 @@ OLD_RESTRICTED_MILESTONES = """\
 ** M3: Egress broker + origin allowlist
 """
 
+OLD_PRIVILEGED_PREREQUISITES = """\
+### BP-6: Bootstrap privileged, then drop immediately
+
+The privileged-prerequisite executor is a separate component whose explicit
+duty is replaying approved prerequisite operations. It is not
+`ah-fs-snapshots-daemon`. The filesystem daemon's public protocol remains
+limited to filesystem and sandbox duties and MUST NOT expose `RunElevated`,
+`RegisterDecisionToken`, or another generic command-execution request.
+
+For Agent Harbor's own checkouts the filesystem snapshot daemon is a
+**per-worktree** prerequisite, not a per-host one.
+
+## 8. Acceptance invariants
+
+10. Advertised unattended reboot recovery has a real integration proof for its
+    privileged and unprivileged preparation paths.
+
+## References
+"""
+
+OLD_SUDO_BROKER = """\
+## Implementation Status
+
+- Status: Implemented (`✓`)
+- Privileged execution integration: `✓` ([`crates/ah-fs-snapshots-daemon`](../../crates/ah-fs-snapshots-daemon))
+
+### POSIX (Linux / macOS)
+
+1. **Privileged daemon available** (preferred): the approved command is sent to
+   [`ah-fs-snapshots-daemon`](Privileged-Daemon.md) — which already runs as
+   `root` — via a new `RunElevated` request (see below).
+
+## Privileged execution & the terminal illusion
+
+When no privileged daemon is present, the per-session broker runs the command
+itself under `sudo -n`.
+
+## Security considerations
+
+- **Fail-closed**: any broker/daemon/transport error denies the invocation.
+
+## Platform matrix
+"""
+
+OLD_PRIVILEGED_DAEMON = """\
+### Requested identities are authorised against the peer
+
+`RunElevated` also carries `run_as_uid`/`run_as_gid`. It is authorised by its
+single-use decision token, which must bind exactly that identity.
+
+## Wire protocol
+"""
+
 # Policy files as M2 might generate them, each with one defect the tree scan
 # must find, and the correct one it must pass.
 GENERATED_POLICIES = {
@@ -421,6 +610,34 @@ def case_checks_catch_the_old_wording(root: Path) -> None:
         assert kiosk_violations(spec.replace(good, bad, 1), read(ROOT, RESTRICTED_MILESTONES)), \
             f"mutation {bad!r} was not caught"
 
+    old = elevation_violations(OLD_PRIVILEGED_PREREQUISITES, OLD_SUDO_BROKER, OLD_PRIVILEGED_DAEMON)
+    assert any(f"no heading {RECONCILIATION!r}" in v for v in old), old
+    assert any("invariant 11" in v for v in old), old
+    assert any("BP-6: missing: the note links the reconciliation" in v for v in old), old
+    assert any(PRIVILEGED_DAEMON in v for v in old), old
+    assert not any("BP-6 no longer forbids" in v for v in old), "the old BP-6 prohibition was refused"
+    texts = {
+        PRIVILEGED_PREREQUISITES: read(ROOT, PRIVILEGED_PREREQUISITES),
+        SUDO_BROKER: read(ROOT, SUDO_BROKER),
+        PRIVILEGED_DAEMON: read(ROOT, PRIVILEGED_DAEMON),
+    }
+    mutations = {
+        "BP-6 relaxed": (PRIVILEGED_PREREQUISITES, "MUST NOT expose `RunElevated`,", "MAY expose `RunElevated`,"),
+        "the test daemon dropped from the prohibition": (
+            PRIVILEGED_PREREQUISITES, "test daemon below included", "test daemon below excluded"),
+        "the recommendation turned to Option C": (
+            SUDO_BROKER, "**Recommendation: Option A.**", "**Recommendation: Option C.**"),
+        "the test daemon gated by dev mode instead": (
+            SUDO_BROKER, "answers them with an `Error` before it", "answers them with an `Error` unless dev mode is on, before it"),
+        "a threat row dropped": (SUDO_BROKER, "| ELEV-T3 ", "| ELEV-T9 "),
+    }
+    for what, (rel, good, bad) in mutations.items():
+        assert texts[rel].count(good) == 1, f"mutation {what!r}: {good!r} is not once in {rel}"
+        mutated = dict(texts, **{rel: texts[rel].replace(good, bad, 1)})
+        assert elevation_violations(
+            mutated[PRIVILEGED_PREREQUISITES], mutated[SUDO_BROKER], mutated[PRIVILEGED_DAEMON]
+        ), f"mutation {what!r} was not caught"
+
 
 def case_ci_runs_this_check(root: Path) -> None:
     justfile = read(root, "Justfile")
@@ -439,6 +656,7 @@ CASES = (
     case_hub_trust_binds_the_endorsed_key_to_the_attested_boot,
     case_kiosk_lock_disallows_devtools,
     case_no_file_gives_devtools_another_value,
+    case_elevation_stays_off_the_snapshot_daemon,
     case_ci_runs_this_check,
 )
 

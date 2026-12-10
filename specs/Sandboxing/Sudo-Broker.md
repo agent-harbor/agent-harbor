@@ -4,6 +4,8 @@ status: draft
 last_updated: 2026-06-26
 ---
 
+<!-- cspell:words initgroups runelevated -->
+
 # Configurable Sudo Broker
 
 ## Implementation Status
@@ -11,6 +13,10 @@ last_updated: 2026-06-26
 - Status: Implemented (`✓`)
 - Core Sudo Broker engine: `✓` ([`crates/ah-sudo-broker`](../../crates/ah-sudo-broker))
 - Privileged execution integration: `✓` ([`crates/ah-fs-snapshots-daemon`](../../crates/ah-fs-snapshots-daemon))
+- Reconciliation with the privileged-session prerequisites: `☐ Proposed, 2026-12-10`,
+  awaiting the owner's approval
+  ([Reconciliation](#reconciliation-with-the-privileged-session-prerequisites)).
+  The recommended option withdraws the snapshot-daemon backend.
 
 ---
 
@@ -307,6 +313,14 @@ Two execution backends, chosen at runtime:
    approvals reuse the timestamp (one click). Each approved command runs via
    `sudo -n <argv>`. On disarm / session end the broker runs `sudo -k`.
 
+> ☐ Proposed, 2026-12-10: backend 1 sends `RunElevated` to a daemon that
+> [Privileged-Session-Prerequisites.md](../Privileged-Session-Prerequisites.md#bp-6-bootstrap-privileged-then-drop-immediately)
+> forbids to serve it, and as built it cannot reach root: the broker runs as the
+> session's user, and the daemon lets a non-root peer name only its own uid. The
+> [reconciliation](#reconciliation-with-the-privileged-session-prerequisites)
+> recommends withdrawing backend 1, which leaves backend 2 as the only POSIX
+> backend.
+
 The timestamp is scoped to the broker process (the prototype relies on sudoers
 `timestamp_type=ppid`); the broker is the stable parent so all approved
 commands share one credential cache without widening it to the agent.
@@ -409,6 +423,11 @@ When no privileged daemon is present, the per-session broker runs the command
 itself under `sudo -n`, reusing the identical PTY/FD/signal forwarding code path
 (factored into a shared `ah-pty-exec` helper) so the terminal illusion is
 identical in both backends.
+
+> ☐ Proposed, 2026-12-10: the recommended
+> [reconciliation](#reconciliation-with-the-privileged-session-prerequisites)
+> withdraws `RunElevated` and `RegisterDecisionToken` from the snapshot daemon.
+> The PTY, FD and signal forwarding stays, and serves the `sudo -n` backend.
 
 ## Agent-facing interface
 
@@ -708,6 +727,168 @@ These are added to `configuration-keys-inventory.md` and the config JSON schema.
   verified requester identity; silent privilege use is not possible.
 - **Fail-closed**: any broker/daemon/transport error denies the invocation.
 
+> ☐ Proposed, 2026-12-10: the peer-verification, credential-handling and
+> least-privilege items above describe backend 1 as designed, not as built
+> ([What the code does today](#what-the-code-does-today)). Under the
+> recommended [reconciliation](#reconciliation-with-the-privileged-session-prerequisites)
+> they reduce to this: the broker verifies the peer of its shim socket, holds
+> only the OS sudo timestamp the user armed, and sends nothing to the
+> filesystem snapshot daemon.
+
+## Reconciliation with the privileged-session prerequisites
+
+> ☐ Proposed, 2026-12-10, awaiting the owner's approval. Security finding
+> `issues/2026-12-10-privileged-session-prerequisites-forbids-runelevated-on-the-snapshot-daemon-while-the-sudo-broker-is-built-on-it.org`,
+> together with the record on gating the per-worktree test daemon. Nothing in
+> this section is implemented yet; the sections above still describe the code
+> as built.
+
+### The conflict
+
+[Privileged-Session-Prerequisites.md → BP-6](../Privileged-Session-Prerequisites.md#bp-6-bootstrap-privileged-then-drop-immediately)
+says the filesystem snapshot daemon MUST NOT expose `RunElevated`,
+`RegisterDecisionToken` or another generic command-execution request. This
+spec's preferred POSIX backend ([backend 1](#posix-linux--macos)) is built on
+exactly those two requests
+([Privileged execution](#privileged-execution--the-terminal-illusion)), and the
+daemon serves them today. The two specs cannot both hold, so one side changes.
+
+### What the code does today
+
+1. **Backend 1 cannot reach root.** `ah agent start` runs the broker in its own
+   process, as the session's user. The daemon lets a non-root peer register a
+   token only for its own uid and a gid it holds
+   (`authorize_requested_identity`,
+   `crates/ah-fs-snapshots-daemon/src/server.rs`), so the registration for
+   uid 0 is refused. The broker picks the daemon whenever its socket exists
+   (`Backend::select`, `crates/ah-sudo-broker/src/pty_exec.rs`) and does not
+   fall back to `sudo -n`, so an approved root command fails on every host
+   where the daemon runs. `--no-sudo-daemon` does not reach this broker:
+   `ah agent start` builds the broker's configuration without it
+   (`crates/ah-cli/src/agent/sudo.rs`).
+2. **Any peer of the socket can run a command outside its sandbox.** A peer
+   registers a token for its own uid, and the root daemon spawns the argv it
+   names, with an environment and a working directory it chooses, in the
+   daemon's namespaces and cgroup instead of the peer's sandbox. The child
+   switches gid and uid but never resets its supplementary groups, so it keeps
+   the daemon's groups (root's, for a daemon started through `sudo`).
+3. **A token works for whoever presents it.** `RunElevated` checks the token's
+   command and identity, and whether the daemon can take that identity, but
+   not which peer registered the token, and the token binds neither the
+   environment nor the working directory. The daemon logs every request in its
+   `Debug` form at `info`, token and environment included. Tokens never expire,
+   and an unconsumed token keeps the daemon from exiting when idle.
+4. **A run-as user that does not resolve becomes uid 0.** For `sudo -u <user>`
+   the broker asks for uid and gid 0 when the user is not in the password
+   database (`target_identity`, `crates/ah-sudo-broker/src/pty_exec.rs`).
+   Point 1 refuses that registration today; a change that let the broker
+   register uid 0 would run the command as root.
+5. **The per-worktree test daemon serves both requests.** It runs as root from
+   the worktree's own build (`scripts/start-ah-fs-snapshots-daemon.sh`), every
+   process of the developer's uid can reach its socket, and dev mode gates
+   neither request.
+
+### Options
+
+**Option A (recommended): keep BP-6 and withdraw backend 1.**
+
+- No build of `ah-fs-snapshots-daemon` serves `RegisterDecisionToken` or
+  `RunElevated`. Their wire selectors stay reserved, and every build, the
+  per-worktree test daemon included, answers them with an `Error` before it
+  stores a token or spawns anything. No mode, socket or test flag changes
+  that.
+- The broker elevates only through backend 2: the user arms the session once
+  with their password, and each approved command runs through `sudo -n` under
+  that session's timestamp. The OS sudo policy decides which identities the
+  user may take, so the broker grants no more than the user's own `sudo`.
+- The terminal illusion is unchanged: backend 2 already uses the shared PTY,
+  FD and signal forwarding.
+- `--no-sudo-daemon` and `sudo.use-daemon` are retired: accepted, with a
+  warning, and without effect.
+- Cost: no password-less elevation. Nothing that works today is lost, because
+  backend 1 cannot reach root (point 1). A user without `sudo` rights gets no
+  elevation, which is the intended answer.
+
+**Option B: a dedicated elevation executor.** A separate root component, not
+the snapshot daemon, enrolled by the administrator like the
+privileged-prerequisite executor, serves password-less elevation. It is worth
+its cost only if password-less elevation is a requirement. It needs at least:
+
+- registration only from the broker, which then runs under an identity of its
+  own instead of the session's user, so that the agent's processes cannot
+  register;
+- tokens that bind argv, environment, working directory, target identity and
+  the registering peer, that only that peer redeems, and that expire;
+- the target user's own groups (`initgroups`), never the executor's;
+- an enrollment that names the identities it may take, refusing the rest;
+- no developer-writable build running as host root: its tests use an
+  unprivileged instance or a disposable guest
+  ([Privileged-Session-Prerequisites.md → 7.1](../Privileged-Session-Prerequisites.md#71-layered-boot-and-privilege-evidence));
+- no token or environment in its logs.
+
+**Option C (not recommended): amend BP-6 and keep both requests on the
+snapshot daemon.** BP-6 would change, and so would the rule that the host
+test-substrate broker MUST NOT recreate `RunElevated`. The daemon that every
+session reaches, and that each Agent Harbor worktree rebuilds and runs as root,
+would hold generic root command execution. It would also need every Option B
+requirement, a broker identity it trusts to name uid 0, and a refusal on every
+dev-mode and per-worktree build: most of Option B, inside a component whose
+duty is snapshots.
+
+**Recommendation: Option A.** It keeps privilege separation where BP-6 draws
+it, removes a code path that does not work today, and leaves Option B open as a
+later, separately approved component if password-less elevation is wanted.
+
+### Privilege separation
+
+Under Option A each component keeps one duty, and only the two whose duty is
+running approved commands run any, each under an authority granted for that
+duty alone:
+
+| Component                                                                       | Runs as                                     | Reached by                                                                          | Commands it runs                                                                                                                                                                               |
+| ------------------------------------------------------------------------------- | ------------------------------------------- | ----------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Filesystem snapshot daemon, every build (the per-worktree test daemon included) | root                                        | the `agent-harbor` group (system socket); the developer's uid (per-worktree socket) | No generic command: its only launch is the macOS sandbox launch, as the peer's own identity ([Privileged-Daemon.md](Privileged-Daemon.md#sandbox-launch-flow-macos)); it refuses both requests |
+| Sudo broker                                                                     | the session's user, inside `ah agent start` | the agent's processes, through the shim socket                                      | An approved command only, through `sudo -n` under the timestamp the user armed                                                                                                                 |
+| Privileged-prerequisite executor                                                | its enrolled bootstrap authority            | the session supervisor                                                              | Only the sealed entry an approval record names; no replacement argv, environment, working directory or identity                                                                                |
+| Host test-substrate broker                                                      | its enrolled authority                      | the test harness                                                                    | None: operation-specific schemas only                                                                                                                                                          |
+
+### Threats
+
+| ID      | Threat                                                                                                                                               | Today                                                                                                                                                 | Under Option A                                              | Acceptance                   |
+| ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- | ---------------------------- |
+| ELEV-T1 | A process that reaches the daemon socket has the root daemon run its argv outside its sandbox, keeping the daemon's supplementary groups             | Possible: registration needs only the peer's own uid                                                                                                  | Refused: no build serves either request                     | ELEV-AC1                     |
+| ELEV-T2 | A reader of the daemon's log redeems a logged token with its own environment and working directory                                                   | Possible for a peer that also reaches the socket: tokens and environments are logged, and redemption does not check the registering peer              | No token exists                                             | ELEV-AC1                     |
+| ELEV-T3 | A process of the developer's uid drives the per-worktree test daemon, root and built from a writable worktree, to run a command                      | Possible                                                                                                                                              | Refused on every build; no mode or flag re-enables it       | ELEV-AC1                     |
+| ELEV-T4 | An approved root command fails on a host where the daemon runs                                                                                       | Fails: the broker picks the daemon whenever its socket exists, the uid 0 registration is refused, nothing falls back, `--no-sudo-daemon` is not wired | The broker never selects the daemon                         | ELEV-AC2                     |
+| ELEV-T5 | `sudo -u <user>` with a user that does not resolve runs as root                                                                                      | Masked: the broker asks for uid 0, and the registration refuses it                                                                                    | The broker refuses the unresolved user before anything runs | ELEV-AC3                     |
+| ELEV-T6 | A later change brings a generic command-execution request back to the snapshot daemon, or backend 1 back to the broker, without the owner's decision | Nothing checks it                                                                                                                                     | The tests of ELEV-AC1 and ELEV-AC2 and the docs check fail  | ELEV-AC1, ELEV-AC2, ELEV-AC4 |
+
+### Acceptance criteria
+
+Each criterion names its test and a mutation that the test must catch.
+
+- **ELEV-AC1.** Every build of `ah-fs-snapshots-daemon`, the per-worktree test
+  daemon included, answers `RegisterDecisionToken` and `RunElevated` with an
+  `Error`, stores no token and spawns nothing, whatever the peer, the mode or
+  the socket. Test: a daemon in dev mode, and a peer of its own uid that sends
+  both requests for an argv that would create a marker file; both are refused,
+  and the marker file does not exist. Mutation: restore the `RunElevated`
+  dispatch arm; the test fails.
+- **ELEV-AC2.** The broker never sends an approved command to the snapshot
+  daemon. Test: with a daemon socket present and `AH_SUDO_REAL_SUDO` naming a
+  recording fake `sudo`, an approved command runs through the fake `sudo -n`,
+  and the socket receives no connection. Mutation: make `Backend::select`
+  return the daemon backend when the socket exists; the test fails.
+- **ELEV-AC3.** An approved `sudo -u <user>` whose user does not resolve is
+  refused before anything runs, on every backend, and never runs as uid 0.
+  Test: `sudo -u ah-no-such-user true` through the broker exits non-zero, and
+  the fake `sudo` records no run. Mutation: map an unresolved user to uid and
+  gid 0 again; the test fails.
+- **ELEV-AC4.** The specs keep this decision. Test:
+  `tests/security_spec_amendments_test.py` checks the BP-6 prohibition, this
+  section and the notes that link to it. Mutation: restore the wording these
+  amendments replaced; the check fails.
+
 ## Platform matrix
 
 | Concern                | Linux                             | macOS                                   | Windows                                                |
@@ -739,6 +920,11 @@ These are added to `configuration-keys-inventory.md` and the config JSON schema.
    may only run as its own euid). The HMAC-with-shared-key alternative was
    rejected: the capability table needs no key distribution and makes
    single-use/binding enforcement a local, auditable property of the daemon.
+   ☐ Proposed, 2026-12-10: the recommended
+   [reconciliation](#reconciliation-with-the-privileged-session-prerequisites)
+   withdraws this table with backend 1. Option B would replace it with tokens
+   that also bind the environment, the working directory and the registering
+   peer, and that expire.
 3. **Windows `runas` semantics** — `runas /user:` switches identity (not just
    elevates). Do we treat non-Administrator `runas` targets as in-scope for the
    broker, or only elevation? (Leaning: in-scope; `run_as` already models it.)
