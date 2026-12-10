@@ -1,0 +1,65 @@
+#+TITLE: The plugin protocol compatibility checker does not compare numeric, string and object bounds, or dropped methods
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 1f3f273cf
+  :area: =crates/ah-plugin-protocol/src/conformance.rs= (=check_compatibility=, =Walk=)
+  :kind: gap
+  :END:
+
+* Observed
+
+  Since =1f3f273cf= (fix(plugin-protocol): walk each method's params in the
+  compatibility checker), the structural walk compares =type=, =required=,
+  =properties= (removed, retyped, or constrained under a free-form object),
+  =items=, =enum= and =const=. It does not compare any other keyword, so a
+  candidate that narrows one of them is still =Compatible= unless a baseline
+  golden packet happens to break:
+
+  - A new =additionalProperties: false=, or an =additionalProperties= schema
+    where there was none, on an object that admitted unknown fields. That
+    rejects the newer-minor fields the guarantee says are preserved.
+    =additionalProperties= appears 57 times in the current schema.
+  - Raised =minimum= / =exclusiveMinimum=, lowered =maximum= /
+    =exclusiveMaximum=, a new =multipleOf= (=minimum= appears 17 times).
+  - Raised =minLength=, lowered =maxLength=, a new =pattern= or =format=
+    (=maxLength= 9 times, =minLength= twice).
+  - Raised =minItems=, lowered =maxItems=, a new =uniqueItems=, =contains=
+    or =prefixItems= (=maxItems= once).
+  - =patternProperties=, =propertyNames=, =minProperties= /
+    =maxProperties=, =dependentRequired= / =dependentSchemas=.
+  - Combinators inside a definition: =allOf=, =anyOf=, =oneOf=, =not=,
+    =if= / =then= / =else=. The walk reads the root =allOf= only to find
+    each method's =params=.
+  - A boolean =false= schema in the candidate (admits nothing), and
+    keywords beside a =$ref= (the walk replaces the node by its target).
+    The current schema has neither.
+  - A *dropped method*: a method whose =if= / =then= branch the candidate
+    removes. Its packets still validate (the root =params= is
+    ={ "type": "object" }=), so neither the walk nor the golden
+    re-validation sees that the method left the contract, though a
+    consumer that handled it loses it. A method whose branch remains is
+    compared as before.
+
+* Expected
+
+  =specs/Plugin-Framework.md= § V1 Contract Freeze: a candidate that
+  rejects a packet the baseline accepted, or removes something a consumer
+  relied on, is breaking, and the checker should say so.
+
+* Suggested direction
+
+  Extend =Walk::compare_nodes= with one comparison per bound (a bound that
+  is new or tighter than the baseline's is a narrowing), treat a new
+  =additionalProperties= other than =true= on an object that admitted
+  unknown fields as a narrowing, and report a method in the baseline's
+  root =allOf= that the candidate no longer has. Add a test per kind in
+  =crates/ah-plugin-protocol/tests/compatibility_walk.rs=, and check that
+  the recorded minors stay additive over one another (=tests/x6_stabilization.rs=).
+
+* Related
+
+  =issues/2026-12-10-protocol-1-1-typed-the-slot-entries-1-0-left-free-form-so-it-is-not-additive-over-1-0.org=;
+  =specs/Plugin-Framework.md= § V1 Contract Freeze.
