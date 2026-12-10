@@ -52,6 +52,7 @@
 
 pub mod authentication;
 pub mod bounce;
+pub mod bound_sender;
 pub mod client;
 pub mod commands;
 pub mod dkim;
@@ -71,6 +72,9 @@ pub use authentication::{
     MailAuthError, MailAuthVerdict, MailAuthentication, UnauthenticatedReason,
 };
 pub use bounce::{BounceInfo, BounceKind, parse_bounce, parse_dsn_text};
+pub use bound_sender::{
+    BoundSenderDkimDecision, BoundSenderDkimPolicy, DKIM_UNSIGNED_OPT_OUT_KEY, DkimOptOutError,
+};
 pub use client::{
     DkimResult, EMAIL_CHANNEL_TYPE, EmailApiClient, EmailError, EmailInboxStream,
     InboundMessageUid, MailpitHttpEmailApiClient, OutboundEmail, RawEmail, RealEmailApiClient,
@@ -86,7 +90,8 @@ pub use dmarc::{
 pub use events::{ParsedEmailEvent, parse_email_event};
 pub use mime::ParsedEmail;
 pub use relay::{
-    MailgunVerifier, PostmarkAuth, RelayParseError, RelayProvider, SendgridVerifier,
+    MailgunReplayCache, MailgunVerifier, PostmarkAuth, PostmarkCredentials, RelayConfigError,
+    RelayCredentials, RelayParseError, RelayProvider, RelaySigningSecret, SendgridVerifier,
     parse_mailgun_form, parse_postmark_json, parse_sendgrid_form, parsed_into_raw_email,
 };
 pub use spf::{SpfRecord, SpfResult};

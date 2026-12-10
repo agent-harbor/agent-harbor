@@ -25,6 +25,7 @@ use std::sync::Arc;
 use cfdkim::DkimPrivateKey;
 use rsa::pkcs8::DecodePrivateKey;
 
+use super::bound_sender::{BoundSenderDkimDecision, BoundSenderDkimPolicy};
 use super::client::DkimResult;
 use super::dkim::{StaticDkimResolver, verify_dkim_with_resolver};
 use super::mime::ParsedEmail;
@@ -202,4 +203,107 @@ fn email_mime_parse_extracts_threading_headers() {
     assert!(parsed.addresses_recipient("bot@acme.com"));
     assert!(parsed.addresses_recipient("observer@acme.com"));
     assert!(!parsed.addresses_recipient("someone-else@acme.com"));
+}
+
+/// The bound address the DKIM-gate tests send from (the fixture's `From:`).
+const BOUND_SENDER: &str = "alice@example.com";
+
+/// A message from the bound address with no `DKIM-Signature` at all: what
+/// anyone can send with a forged `From:`.
+fn build_unsigned_email() -> Vec<u8> {
+    format!(
+        "From: Alice <alice@{TEST_DOMAIN}>\r\n\
+         To: Bot <bot@acme.com>\r\n\
+         Subject: Test\r\n\
+         Message-ID: <unsigned-1@{TEST_DOMAIN}>\r\n\
+         Date: Fri, 11 Jul 2003 21:00:37 -0700\r\n\
+         \r\n\
+         please push to main\r\n"
+    )
+    .into_bytes()
+}
+
+#[tokio::test]
+async fn email_bound_sender_unsigned_mail_is_refused() {
+    let raw = build_unsigned_email();
+    let dkim = verify_dkim_with_resolver(&raw, TEST_DOMAIN, fixture_resolver()).await;
+    assert_eq!(dkim, DkimResult::None, "the message carries no signature");
+    let policy = BoundSenderDkimPolicy::require_pass();
+    assert_eq!(
+        policy.decide(BOUND_SENDER, dkim),
+        BoundSenderDkimDecision::Refuse,
+        "unsigned mail from a bound address is refused"
+    );
+    for verdict in [DkimResult::None, DkimResult::Neutral, DkimResult::Fail] {
+        let decision = policy.decide(BOUND_SENDER, verdict);
+        assert_eq!(decision, BoundSenderDkimDecision::Refuse, "{verdict:?}");
+        assert!(!decision.is_accepted(), "{verdict:?}");
+    }
+}
+
+#[tokio::test]
+async fn email_bound_sender_dkim_pass_is_accepted() {
+    let raw = build_signed_email("hello, world");
+    let dkim = verify_dkim_with_resolver(&raw, TEST_DOMAIN, fixture_resolver()).await;
+    assert_eq!(dkim, DkimResult::Pass);
+    let decision = BoundSenderDkimPolicy::require_pass().decide(BOUND_SENDER, dkim);
+    assert_eq!(decision, BoundSenderDkimDecision::Accept);
+    assert!(decision.is_accepted());
+}
+
+#[test]
+fn email_bound_sender_opt_out_admits_unsigned_mail_from_that_address_only() {
+    let metadata = serde_json::json!({ "dkim_unsigned_opt_out": [" Alice@Example.COM "] });
+    let policy = BoundSenderDkimPolicy::from_install_metadata(&metadata).expect("valid opt-out");
+    for verdict in [DkimResult::None, DkimResult::Neutral] {
+        let decision = policy.decide("ALICE@example.com", verdict);
+        assert_eq!(
+            decision,
+            BoundSenderDkimDecision::AcceptUnsignedByOptOut,
+            "{verdict:?}"
+        );
+        assert!(decision.is_accepted());
+    }
+    assert_eq!(
+        policy.decide(BOUND_SENDER, DkimResult::Pass),
+        BoundSenderDkimDecision::Accept
+    );
+    assert_eq!(
+        policy.decide(BOUND_SENDER, DkimResult::Fail),
+        BoundSenderDkimDecision::Refuse,
+        "an opt-out covers unsigned mail, never a failing signature"
+    );
+    assert_eq!(
+        policy.decide("bob@example.com", DkimResult::None),
+        BoundSenderDkimDecision::Refuse,
+        "the opt-out names one binding, not the install"
+    );
+    let absent = BoundSenderDkimPolicy::from_install_metadata(&serde_json::json!({}))
+        .expect("no opt-out configured");
+    assert_eq!(absent, BoundSenderDkimPolicy::require_pass());
+    assert_eq!(
+        absent.decide(BOUND_SENDER, DkimResult::None),
+        BoundSenderDkimDecision::Refuse
+    );
+}
+
+#[test]
+fn email_bound_sender_opt_out_must_list_explicit_addresses() {
+    for value in [
+        serde_json::json!("alice@example.com"),
+        serde_json::json!(["*"]),
+        serde_json::json!(["*@example.com"]),
+        serde_json::json!(["example.com"]),
+        serde_json::json!(["@example.com"]),
+        serde_json::json!(["alice@"]),
+        serde_json::json!(["alice @example.com"]),
+        serde_json::json!(["alice@example.com\r\nbob@example.com"]),
+        serde_json::json!([42]),
+    ] {
+        let metadata = serde_json::json!({ "dkim_unsigned_opt_out": value.clone() });
+        assert!(
+            BoundSenderDkimPolicy::from_install_metadata(&metadata).is_err(),
+            "{value} is not a list of explicit addresses"
+        );
+    }
 }
