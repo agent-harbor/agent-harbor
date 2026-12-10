@@ -417,6 +417,9 @@ impl From<RouterError> for HandlerError {
             RouterError::PersonAnswerUnavailable(msg) => {
                 HandlerError::BadRequest(format!("cannot record the person's answer: {msg}"))
             }
+            error @ RouterError::NotLevelTriggered(_) => {
+                HandlerError::BadRequest(error.to_string())
+            }
         }
     }
 }

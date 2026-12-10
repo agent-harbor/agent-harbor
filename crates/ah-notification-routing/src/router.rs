@@ -88,6 +88,14 @@ pub enum RouterError {
     /// not person-answered, or carries no handoff secret any more).
     #[error("cannot record the person's answer: {0}")]
     PersonAnswerUnavailable(String),
+    /// [`BasicNotificationRouter::publish_level_triggered`] was given a
+    /// kind that is not level-triggered
+    /// ([`crate::model::NotificationKind::is_level_triggered`]). Whether a
+    /// notification mirrors a condition is read from its kind everywhere
+    /// else (a plain publish, a reassign, a response), so a condition of
+    /// another kind could not stay one live item. Carries the kind's name.
+    #[error("{0} is not level-triggered: publish a condition under a level-triggered kind")]
+    NotLevelTriggered(String),
 }
 
 impl From<ResolverError> for RouterError {
@@ -858,8 +866,12 @@ impl BasicNotificationRouter {
     /// invisible to the next pass's lookup, which would publish and alert
     /// again on every pass, and to `retract_by_correlation`.
     ///
-    /// A publish without a `correlation_id` has nothing to be found by and
-    /// is published as an ordinary notification.
+    /// The kind must be level-triggered
+    /// ([`crate::model::NotificationKind::is_level_triggered`]), the rule
+    /// every other path reads from the stored row; any other kind is refused
+    /// with [`RouterError::NotLevelTriggered`] and nothing is stored.  A
+    /// publish without a `correlation_id` has nothing to be found by and is
+    /// published as an ordinary notification.
     ///
     /// Returns the resulting [`Notification`] plus whether it was newly
     /// created (`true`) or updated in place (`false`).  A pass on which every
@@ -869,6 +881,9 @@ impl BasicNotificationRouter {
         &self,
         body: NewNotification,
     ) -> Result<LevelTriggeredOutcome, RouterError> {
+        if !body.kind.is_level_triggered() {
+            return Err(RouterError::NotLevelTriggered(format!("{:?}", body.kind)));
+        }
         let Some(correlation_id) = body.correlation_id.clone() else {
             let notif = self.publish_inner(body, false).await?;
             return Ok(LevelTriggeredOutcome {
@@ -892,7 +907,7 @@ impl BasicNotificationRouter {
             // No sink has taken the item yet: deliver it now, to the sinks
             // this pass selects (a route may have been added since).
             if !self.was_delivered(&refreshed).await? {
-                self.redeliver(&refreshed, true).await?;
+                self.redeliver(&refreshed, mirrors_condition_row(&refreshed)).await?;
             }
             let refreshed = self
                 .store
@@ -904,7 +919,8 @@ impl BasicNotificationRouter {
                 created: false,
             });
         }
-        let notif = self.publish_inner(body, true).await?;
+        let mirrors_condition = mirrors_condition(&body);
+        let notif = self.publish_inner(body, mirrors_condition).await?;
         Ok(LevelTriggeredOutcome {
             notification: notif,
             created: true,
@@ -1036,9 +1052,12 @@ fn settled_state(
 /// enum, the REST contract and the inbox label that record names).
 pub const LIVE_CONDITION_STATE: NotificationState = NotificationState::Delivering;
 
-/// Whether a plain publish of `body` mirrors a standing condition: a
+/// Whether a publish of `body` mirrors a standing condition: a
 /// level-triggered kind ([`crate::model::NotificationKind::is_level_triggered`])
 /// published under a `correlation_id` its source can find and retract it by.
+/// The one rule every path reads ([`mirrors_condition_row`] for a stored
+/// row); [`BasicNotificationRouter::publish_level_triggered`] refuses a kind
+/// it would not hold for.
 fn mirrors_condition(body: &NewNotification) -> bool {
     body.kind.is_level_triggered() && body.correlation_id.is_some()
 }
@@ -1920,5 +1939,30 @@ mod tests {
         let b = router.publish(ordinary).await.expect("b");
         assert_ne!(a.id, b.id);
         assert_eq!(a.state, NotificationState::Completed);
+    }
+
+    /// Whether a notification mirrors a condition is a property of its kind
+    /// (`NotificationKind::is_level_triggered`), the one rule `publish`,
+    /// `reassign_deliveries` and the response handler read. A level-triggered
+    /// publish of any other kind would stay live at first and then be
+    /// completed by a reassign, recreated and re-alerted on the next pass,
+    /// so it is refused and stores nothing.
+    #[tokio::test]
+    async fn router_level_triggered_publish_refuses_a_kind_that_is_not_level_triggered() {
+        let (router, store, _tmp) = fresh_router().await;
+        let mut body = condition_body("deficit");
+        body.kind = NotificationKind::TaskCompletion;
+        assert!(!body.kind.is_level_triggered());
+
+        let out = router.publish_level_triggered(body).await;
+        let err = out.expect_err("an ordinary kind is not a condition mirror");
+        assert!(
+            err.to_string().contains("not level-triggered"),
+            "the error names the rule: {err}"
+        );
+        assert!(
+            all_for_recipient(&store).await.is_empty(),
+            "nothing is stored"
+        );
     }
 }
