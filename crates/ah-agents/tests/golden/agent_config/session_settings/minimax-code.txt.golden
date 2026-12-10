@@ -1,12 +1,12 @@
 launch arguments:
 environment:
-  SAC_M7_PROBE=on
+  RUST_LOG=info
 default model: (none)
 files:
 managed-home settings merged key by key:
 report:
   effort | unsupported | unverified: `defaultModelThinking.effort` is checked only after login
-  env.SAC_M7_PROBE | delivered | SAC_M7_PROBE set in the agent's environment
+  env.RUST_LOG | delivered | RUST_LOG set in the agent's environment
   context.ignore /secrets/ | unsupported | MiniMax Code has no ignore file and no path-scoped deny rule
   context.ignore *.pem | unsupported | MiniMax Code has no ignore file and no path-scoped deny rule
   context.respect-gitignore | unsupported | unverified: Session-Settings.md records no native form of respect-gitignore for this agent

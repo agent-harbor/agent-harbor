@@ -4,14 +4,14 @@ launch arguments:
   --effort
   high
 environment:
-  SAC_M7_PROBE=on
+  RUST_LOG=info
   DISABLE_TELEMETRY=1
 default model: (none)
 files:
 managed-home settings merged key by key:
 report:
   effort | delivered | `--effort high`
-  env.SAC_M7_PROBE | delivered | SAC_M7_PROBE set in the agent's environment
+  env.RUST_LOG | delivered | RUST_LOG set in the agent's environment
   context.ignore /secrets/ | delivered | deny rule `Read(./secrets/**)` in `permissions.deny` of the session's Claude Code settings (`--settings`)
   context.ignore *.pem | delivered | deny rule `Read(*.pem)` in `permissions.deny` of the session's Claude Code settings (`--settings`)
   context.respect-gitignore | partial | `respectGitignore` affects only Claude Code's file picker; `respectGitignore` = false in the session's Claude Code settings (`--settings`)

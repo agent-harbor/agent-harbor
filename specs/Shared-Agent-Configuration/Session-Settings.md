@@ -189,6 +189,83 @@ dropped and the launch report names the variable and the launcher. The
 session-settings emitter refuses such a name again (`unsupported`, naming the
 launcher), so a resolution that did not pass validation still cannot set it.
 
+### Launch-environment allowlist
+
+Beyond the launcher-owned names, a configured variable reaches a launched
+agent only when the **launch-environment allowlist** lists it:
+`ah_agents::launch_env::LAUNCH_ENV_ALLOWLIST`, compared exactly. The
+launcher-owned list is a denylist, and it missed variables that run code in the
+agent or in every program it starts (`LD_PRELOAD`, `LD_LIBRARY_PATH`,
+`DYLD_*`, `NODE_OPTIONS`, `BASH_ENV`), redirect git's commands and
+configuration (`GIT_SSH_COMMAND`, `GIT_CONFIG_*`), replace TLS trust
+(`SSL_CERT_FILE`), or switch the agent's provider and endpoint
+(`CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`,
+`ANTHROPIC_BEDROCK_BASE_URL`, `ANTHROPIC_VERTEX_BASE_URL`). An allowlist fails
+closed.
+
+The allowlist holds only names whose value is formatting, locale or a limit:
+none loads code or names a program, file, directory, endpoint, credential or
+provider, and none changes shell or sandbox behaviour.
+
+| Group                        | Names                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Diagnostics and output       | `RUST_LOG`, `RUST_BACKTRACE`, `RUST_LIB_BACKTRACE`, `NO_COLOR`, `FORCE_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE`, `CARGO_TERM_COLOR`, `PYTHONUNBUFFERED`, `PYTHONDONTWRITEBYTECODE`, `CI`                                                                                                                                                                                                                                                                                                                               |
+| Locale and time zone         | `LANG`, `LANGUAGE`, `LC_ALL`, `LC_COLLATE`, `LC_CTYPE`, `LC_MESSAGES`, `LC_MONETARY`, `LC_NUMERIC`, `LC_TIME`, `TZ`                                                                                                                                                                                                                                                                                                                                                                                                |
+| The agents' limits, opt-outs | `MAX_THINKING_TOKENS`, `CLAUDE_CODE_MAX_OUTPUT_TOKENS`, `BASH_DEFAULT_TIMEOUT_MS`, `BASH_MAX_TIMEOUT_MS`, `BASH_MAX_OUTPUT_LENGTH`, `MCP_TIMEOUT`, `MCP_TOOL_TIMEOUT`, `MAX_MCP_OUTPUT_TOKENS`, `DISABLE_TELEMETRY`, `DISABLE_ERROR_REPORTING`, `DISABLE_AUTOUPDATER`, `DISABLE_BUG_COMMAND`, `DISABLE_COST_WARNINGS`, `DISABLE_NON_ESSENTIAL_MODEL_CALLS`, `DISABLE_PROMPT_CACHING`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, `CLAUDE_CODE_DISABLE_TERMINAL_TITLE`, `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR` |
+
+Adding a name is a security decision: the constant records, beside the name,
+why its value can do none of the above.
+
+One check, `ah_agents::launch_env::launch_env_refusal`, decides every name: a
+malformed name is refused in validation's words, a launcher-owned name naming
+its launcher, and any other name the allowlist does not list as not on the
+allowlist. It applies to every path that carries a configured variable into an
+agent's environment or into a process the agent starts:
+
+- **`agent-config.env`.** The session-settings emitter refuses the value
+  (`unsupported`, naming the allowlist). Validation still refuses only
+  malformed and launcher-owned names, so the layer's other values apply.
+- **The native pass-through**
+  ([Agent-Specific § The native pass-through](Agent-Specific.md#the-native-pass-through)).
+  A leaf in an environment table of the agent's settings is refused with the
+  line `agent-config.env` gets for the name: Claude Code's `env`, Codex's
+  `shell_environment_policy.set`, an MCP server's `env` (`environment` in
+  OpenCode, `envs` in Goose), at any depth, and an environment table inside a
+  leaf's value. The layer's other leaves apply.
+- **The launchers.** The Claude Code launcher drops such a variable from a
+  settings document, and the Codex launcher drops such a `-c` override, that
+  reaches them other than through the planner.
+- **A repository's own Claude Code settings.** Claude Code loads
+  `.claude/settings.json` and `.claude/settings.local.json` of the working
+  directory and its git root by itself, applies their `env` over the process
+  environment, and adds their array entries to the launch's (`--settings`
+  overrides a scalar, never removes an array entry). The launch is refused,
+  naming each file and key, when such a file sets a variable the allowlist
+  refuses or, in a launch that delivers Claude Code's sandbox, would widen its
+  network: a `sandbox` key other than `network.deniedDomains`,
+  `filesystem.denyRead` and `filesystem.denyWrite` with an entry or a value
+  the launch does not deliver, or a `WebFetch` or `WebSearch` allow rule the
+  launch does not deliver. A launch with a tool allow-list loads no settings
+  file (`--setting-sources ""`) and needs no check. The files of the launch
+  home's `.claude` directory and the user's own (`$HOME/.claude`, which
+  Claude Code also reads as project settings when the working directory is
+  the home) are the user's settings, not a repository's, and are not checked.
+- **An MCP server's `env`** from an Extension's `[[mcp_servers]]`, or from an
+  operator's `--mcp-config` file read with
+  `ah_agents::mcp_config::load_operator_mcp_config_file`. The translation or
+  the load is refused, naming the server and the variable: Codex puts an MCP
+  server's `env` on its own process to forward it, so such a variable would
+  reach the agent too. A secret an MCP server needs is an Extension
+  `[[credentials]]` entry (`inject_as = { env = … }`), which the launch
+  injects itself. Configuration-declared MCP servers
+  (`agent-config.mcp-servers`) are not delivered yet; their `env` takes the
+  same check when they are.
+
+The variables Agent Harbor's launchers set themselves (the LLM proxy route and
+credentials, the agent's home, the network proxy and CA bundles of a connector
+server, the `AH_` launch state) are the launch, not configuration, and are not
+checked.
+
 ## Context exclusion
 
 | Key                                      | Type                               | Meaning                                                    |

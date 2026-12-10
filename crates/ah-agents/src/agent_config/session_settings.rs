@@ -1415,13 +1415,16 @@ fn plan_env(resolution: &AgentConfigResolution, facets: &Facets<'_>, out: &mut O
     for (name, value) in &resolution.env {
         let key = format!("agent-config.env.{name}");
         let item = format!("env.{name}");
-        // Validation drops a layer that sets a launcher-owned name; refuse it
-        // here too, so a resolution built any other way still cannot take the
-        // agent off the launcher's proxy or credential route.
-        if let Err(problem) =
-            ah_config_types::agent_config::launcher_env::validate_not_launcher_owned(name)
-        {
-            out.refuse(key, item, &value.layer, ReportResult::Unsupported, problem);
+        // Only a name on the launch-environment allowlist reaches the agent
+        // (`crate::launch_env`, Session-Settings.md § Launch-environment
+        // allowlist). Validation drops a layer that sets a malformed or
+        // launcher-owned name, and those keep their words here, so a
+        // resolution built any other way still cannot take the agent off the
+        // launcher's proxy or credential route; any other name outside the
+        // allowlist (a loader, an interpreter option, git's command, TLS trust,
+        // a provider switch) is refused here, value by value.
+        if let Some((result, problem)) = env_name_refusal(name) {
+            out.refuse(key, item, &value.layer, result, problem);
             continue;
         }
         match session_form(&facet) {
@@ -1444,6 +1447,14 @@ fn plan_env(resolution: &AgentConfigResolution, facets: &Facets<'_>, out: &mut O
             Err((result, reason)) => out.refuse(key, item, &value.layer, result, reason),
         }
     }
+}
+
+/// The report result and detail of a variable `name` configuration may not
+/// set in the agent's environment, or `None` when it may: the one refusal
+/// `agent-config.env` and the native pass-through's environment tables
+/// report, so the same name gets the same line on either route.
+pub(super) fn env_name_refusal(name: &str) -> Option<(ReportResult, String)> {
+    crate::launch_env::launch_env_refusal(name).map(|problem| (ReportResult::Unsupported, problem))
 }
 
 // ---------------------------------------------------------------------------

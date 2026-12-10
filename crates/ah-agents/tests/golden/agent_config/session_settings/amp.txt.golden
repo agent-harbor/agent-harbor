@@ -5,7 +5,7 @@ launch arguments:
   high
   --no-notifications
 environment:
-  SAC_M7_PROBE=on
+  RUST_LOG=info
   AMP_DISABLE_AMP_COAUTHOR_TRAILER=1
   AMP_DISABLE_AMP_THREAD_TRAILER=1
 default model: (none)
@@ -32,7 +32,7 @@ files:
 managed-home settings merged key by key:
 report:
   effort | partial | an Amp mode also chooses the model, the system prompt and the tools; `--mode high`
-  env.SAC_M7_PROBE | delivered | SAC_M7_PROBE set in the agent's environment
+  env.RUST_LOG | delivered | RUST_LOG set in the agent's environment
   context.ignore /secrets/ | delivered | a `reject` rule for `<root>/workspace/secrets/**` in `amp.permissions` of the session's Amp settings (`--settings-file`, over the user's own)
   context.ignore *.pem | delivered | a `reject` rule for `**/*.pem` in `amp.permissions` of the session's Amp settings (`--settings-file`, over the user's own)
   context.respect-gitignore | unsupported | unverified: Session-Settings.md records no native form of respect-gitignore for this agent

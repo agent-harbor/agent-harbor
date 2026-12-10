@@ -615,7 +615,7 @@ model = "opus"
 effort = "low"
 
 [agent-config.env]
-SAC_M10 = "1"
+NO_COLOR = "1"
 
 [agent-config.context]
 ignore = ["secrets/**"]

@@ -314,7 +314,7 @@ auto-memory = false
 commit-attribution = "none"
 
 [agent-config.env]
-SAC_M7_PROBE = "on"
+RUST_LOG = "info"
 
 [agent-config.context]
 ignore = ["/secrets/", "*.pem"]
@@ -592,7 +592,8 @@ fn sac_m7_effort_mapping_per_agent() {
 
 /// Setting a proxy or credential variable a launcher owns fails validation
 /// with an error naming the launcher; the layer's section is then dropped and
-/// the launch report says why, while an ordinary variable is delivered.
+/// the launch report says why, while an allowlisted variable is delivered
+/// (`ah_agents::launch_env::LAUNCH_ENV_ALLOWLIST`).
 #[test]
 fn sac_m7_env_refuses_launcher_owned_names() {
     let mut log = TestLog::new("sac_m7_env_refuses_launcher_owned_names");
@@ -601,7 +602,7 @@ fn sac_m7_env_refuses_launcher_owned_names() {
 ANTHROPIC_BASE_URL = "http://127.0.0.1:9/elsewhere"
 HTTPS_PROXY = "http://127.0.0.1:9"
 GEMINI_API_KEY = "not-a-real-key"
-SAC_M7_PROBE = "on"
+RUST_LOG = "info"
 "#;
     let document = layer("user", owned).document;
     let faults = layer_faults(&document);
@@ -617,8 +618,8 @@ SAC_M7_PROBE = "on"
     assert!(fault("HTTPS_PROXY").contains("network proxy"));
     assert!(fault("GEMINI_API_KEY").contains("Gemini CLI launcher"));
     assert!(
-        !faults.iter().any(|(key, _)| key.ends_with("SAC_M7_PROBE")),
-        "an ordinary name is not refused: {faults:?}"
+        !faults.iter().any(|(key, _)| key.ends_with("RUST_LOG")),
+        "an allowlisted name is not refused: {faults:?}"
     );
 
     // The resolver drops the layer's section, and the launch report names the
@@ -648,8 +649,8 @@ SAC_M7_PROBE = "on"
         plan.report.lines
     );
 
-    // The ordinary variable alone is delivered.
-    let resolution = resolve_user("[agent-config.env]\nSAC_M7_PROBE = \"on\"\n");
+    // The allowlisted variable alone is delivered.
+    let resolution = resolve_user("[agent-config.env]\nRUST_LOG = \"info\"\n");
     let plan = launch.plan(
         &resolution,
         AgentSoftware::Claude,
@@ -658,26 +659,23 @@ SAC_M7_PROBE = "on"
     );
     assert_eq!(
         plan.delivery.env,
-        vec![("SAC_M7_PROBE".to_string(), "on".to_string())]
+        vec![("RUST_LOG".to_string(), "info".to_string())]
     );
-    assert_eq!(
-        line(&plan, "env.SAC_M7_PROBE").result,
-        ReportResult::Delivered
-    );
+    assert_eq!(line(&plan, "env.RUST_LOG").result, ReportResult::Delivered);
 }
 
 /// Defence in depth behind validation: a resolution that carries a
 /// launcher-owned name anyway (built without the validating resolver, or with
 /// a differently cased spelling) still delivers nothing for it; the emitter
-/// refuses it naming the launcher, and the ordinary name beside it is
+/// refuses it naming the launcher, and the allowlisted name beside it is
 /// delivered.
 #[test]
 fn sac_m7_emitter_refuses_launcher_owned_names_validation_missed() {
     let mut resolution = resolve_user(
         "[agent-config.env]
-SAC_M7_PROBE = \"on\"\n",
+RUST_LOG = \"info\"\n",
     );
-    let probe = resolution.env.get("SAC_M7_PROBE").expect("resolved").clone();
+    let probe = resolution.env.get("RUST_LOG").expect("resolved").clone();
     for name in ["ANTHROPIC_BASE_URL", "anthropic_base_url", "AH_SESSION_ID"] {
         let mut value = probe.clone();
         value.value = "http://127.0.0.1:9/elsewhere".to_string();
@@ -692,7 +690,7 @@ SAC_M7_PROBE = \"on\"\n",
     );
     assert_eq!(
         plan.delivery.env,
-        vec![("SAC_M7_PROBE".to_string(), "on".to_string())]
+        vec![("RUST_LOG".to_string(), "info".to_string())]
     );
     for name in ["ANTHROPIC_BASE_URL", "anthropic_base_url"] {
         let refused = line(&plan, &format!("env.{name}"));

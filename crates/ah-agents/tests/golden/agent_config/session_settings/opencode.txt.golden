@@ -2,7 +2,7 @@ launch arguments:
 environment:
   OPENCODE_CONFIG=<root>/session/session-settings/opencode-config.json
   OPENCODE_TUI_CONFIG=<root>/session/session-settings/opencode-tui.json
-  SAC_M7_PROBE=on
+  RUST_LOG=info
 default model: (none)
 files:
   -- <root>/session/session-settings/opencode-config.json (LaunchArgument)
@@ -28,7 +28,7 @@ files:
 managed-home settings merged key by key:
 report:
   effort | delivered | `agent.build.variant` = "high" in the session's OpenCode configuration (OPENCODE_CONFIG); the model's levels are not recorded, so the level is passed as asked and the agent decides
-  env.SAC_M7_PROBE | delivered | SAC_M7_PROBE set in the agent's environment
+  env.RUST_LOG | delivered | RUST_LOG set in the agent's environment
   context.ignore /secrets/ | delivered | `permission.read` {"secrets/**": "deny"} in the session's OpenCode configuration (OPENCODE_CONFIG)
   context.ignore *.pem | delivered | `permission.read` {"**/*.pem": "deny"} in the session's OpenCode configuration (OPENCODE_CONFIG)
   context.respect-gitignore | unsupported | unverified: Session-Settings.md records no native form of respect-gitignore for this agent

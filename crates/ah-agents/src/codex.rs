@@ -2355,11 +2355,25 @@ impl AgentExecutor for CodexAgent {
         // session settings such as the reasoning effort), before the operator's own.
         // A `-c` at a launcher-owned path (`agent_config::native`) would
         // replace the launcher's own override; the resolver never delivers
-        // one, and the launcher drops any that reaches it.
-        cmd.args(crate::agent_config::native::strip_launcher_owned_overrides(
-            "codex",
-            &config.agent_config_args,
-        ));
+        // one, and the launcher drops any that reaches it. A `-c` that sets a
+        // variable the launch-environment allowlist refuses
+        // (`crate::launch_env`) is dropped the same way: one in
+        // `shell_environment_policy.set` reaches every command Codex runs
+        // (`shell_environment_policy.inherit=all`, above), and one in an MCP
+        // server's `env` reaches that server; the planner never delivers one.
+        let (agent_config_args, refused) = crate::launch_env::strip_refused_overrides(
+            &crate::agent_config::native::strip_launcher_owned_overrides(
+                "codex",
+                &config.agent_config_args,
+            ),
+        );
+        if !refused.is_empty() {
+            warn!(
+                ?refused,
+                "dropped agent-config overrides outside the launch-environment allowlist"
+            );
+        }
+        cmd.args(agent_config_args);
         crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
 
         let mut prompt_file = None;
@@ -4230,6 +4244,69 @@ mod tests {
             assert!(
                 !args.iter().any(|arg| arg == "--dangerously-bypass-approvals-and-sandbox"),
                 "{args:?}"
+            );
+        }
+    }
+
+    /// fleet-review-1 item 3: `shell_environment_policy.set` is the
+    /// environment of every command Codex runs (the launcher also passes
+    /// `shell_environment_policy.inherit=all`), and an MCP server's `env` is
+    /// the server's. A `-c` override that reaches the launcher with a
+    /// variable outside the launch-environment allowlist in either table, as
+    /// a dotted path or inside an inline table, is not passed to Codex; an
+    /// allowlisted variable and every other override are.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_prepare_launch_drops_env_overrides_outside_the_allowlist() {
+        use tempfile::TempDir;
+
+        let agent = CodexAgent {
+            binary_path: "true".to_string(),
+        };
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+        let mut config = AgentLaunchConfig::new(temp_home.path())
+            .working_dir(temp_work.path())
+            .api_server("http://127.0.0.1:52795/v1")
+            .api_key("test-key")
+            .copy_credentials(false)
+            .interactive(true);
+        let refused = [
+            "shell_environment_policy.set.LD_PRELOAD=\"/tmp/ah-launch-env-probe.so\"",
+            "shell_environment_policy.set.BASH_ENV=\"/tmp/ah-launch-env-probe.sh\"",
+            "shell_environment_policy.set.GIT_SSH_COMMAND=\"/tmp/ah-launch-env-probe\"",
+            "shell_environment_policy.set={NODE_OPTIONS=\"--require /tmp/ah-launch-env-probe.js\"}",
+            "shell_environment_policy={set={SSL_CERT_FILE=\"/tmp/ah-launch-env-probe.pem\"}}",
+            "mcp_servers.probe.env.DYLD_INSERT_LIBRARIES=\"/tmp/ah-launch-env-probe.dylib\"",
+            "mcp_servers.probe.env={CLAUDE_CODE_USE_BEDROCK=\"1\"}",
+        ];
+        let kept = [
+            "shell_environment_policy.set.RUST_LOG=\"debug\"",
+            "mcp_servers.probe.env.NO_COLOR=\"1\"",
+            "mcp_servers.probe.command=\"probe-server\"",
+            "model_verbosity=\"high\"",
+        ];
+        config.agent_config_args = refused
+            .iter()
+            .chain(&kept)
+            .flat_map(|text| ["-c".to_string(), (*text).to_string()])
+            .collect();
+        let cmd = agent.prepare_launch(config).await.expect("prepare the launch");
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
+        let passed: Vec<&str> = refused
+            .iter()
+            .copied()
+            .filter(|text| args.iter().any(|arg| arg == text))
+            .collect();
+        assert!(
+            passed.is_empty(),
+            "overrides setting variables outside the allowlist reach Codex: {passed:#?}\n{args:?}"
+        );
+        for text in kept {
+            assert!(
+                args.windows(2).any(|pair| pair[0] == "-c" && pair[1] == text),
+                "{text} is passed: {args:?}"
             );
         }
     }
