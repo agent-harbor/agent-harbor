@@ -26,6 +26,7 @@
 
 use crate::Result;
 use crate::error::Error;
+use crate::filter::{FsSyscallKind, notified_syscall_kind};
 use crate::path_resolver::PathResolver;
 use async_trait::async_trait;
 use libseccomp_sys::*;
@@ -278,6 +279,17 @@ impl SupervisorClient for LegacyChannelSupervisorClient {
     }
 }
 
+/// Index in `seccomp_data.args` of the pathname a stat- or access-family
+/// syscall names: the `*at` forms (`newfstatat`, `statx`, `faccessat`,
+/// `faccessat2`) take a directory descriptor first, `stat`, `lstat` and
+/// `access` take the pathname first.
+fn stat_or_access_pathname_arg(syscall: i32) -> usize {
+    match libc::c_long::from(syscall) {
+        libc::SYS_newfstatat | libc::SYS_statx | libc::SYS_faccessat | libc::SYS_faccessat2 => 1,
+        _ => 0,
+    }
+}
+
 /// Seccomp notification handler
 pub struct NotificationHandler {
     supervisor: Box<dyn SupervisorClient>,
@@ -447,72 +459,37 @@ impl NotificationHandler {
             req.data.nr, req.pid
         );
 
-        // Process the notification based on syscall type.
+        // Process the notification based on syscall type. The filter's own
+        // table (`crate::filter`) names the handler of every syscall it sends
+        // here, so the two cannot disagree.
         // `handle_open_request` returns `Option<seccomp_notif_resp>`:
         //   - `Some(resp)`: We need to send the response
         //   - `None`: Response was already sent via ADDFD with FLAG_SEND
         //
         // Other handlers always return `Some(resp)` wrapped in `Ok(Some(...))`.
-        // Check for open-related syscalls.
-        // Note: SYS_open only exists on x86_64; aarch64 only has SYS_openat.
-        let is_open_syscall = req.data.nr == libc::SYS_openat as i32 || {
-            #[cfg(target_arch = "x86_64")]
-            {
-                req.data.nr == libc::SYS_open as i32
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            {
-                false
-            }
-        };
-
-        // Check for stat-related syscalls.
-        // Note: SYS_stat and SYS_lstat only exist on x86_64; aarch64 only has SYS_newfstatat.
-        let is_stat_syscall = req.data.nr == libc::SYS_fstat as i32
-            || req.data.nr == libc::SYS_newfstatat as i32
-            || {
-                #[cfg(target_arch = "x86_64")]
-                {
-                    req.data.nr == libc::SYS_stat as i32 || req.data.nr == libc::SYS_lstat as i32
+        let maybe_response: Option<seccomp_notif_resp> =
+            match notified_syscall_kind(libc::c_long::from(req.data.nr)) {
+                Some(FsSyscallKind::Open) => self.handle_open_request(&req, path_resolver).await?,
+                Some(FsSyscallKind::Stat) => {
+                    Some(self.handle_stat_request(&req, path_resolver).await?)
                 }
-                #[cfg(not(target_arch = "x86_64"))]
-                {
-                    false
+                Some(FsSyscallKind::Access) => {
+                    Some(self.handle_access_request(&req, path_resolver).await?)
+                }
+                Some(FsSyscallKind::Exec) => {
+                    Some(self.handle_exec_request(&req, path_resolver).await?)
+                }
+                None => {
+                    // Unknown syscall - deny
+                    warn!("Unknown syscall in notification: {}", req.data.nr);
+                    Some(seccomp_notif_resp {
+                        id: req.id,
+                        val: -libc::EACCES as i64,
+                        error: -libc::EACCES,
+                        flags: 0,
+                    })
                 }
             };
-
-        // Check for access-related syscalls.
-        // Note: SYS_access only exists on x86_64; aarch64 only has SYS_faccessat.
-        let is_access_syscall = req.data.nr == libc::SYS_faccessat as i32 || {
-            #[cfg(target_arch = "x86_64")]
-            {
-                req.data.nr == libc::SYS_access as i32
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            {
-                false
-            }
-        };
-
-        let maybe_response: Option<seccomp_notif_resp> = if is_open_syscall {
-            self.handle_open_request(&req, path_resolver).await?
-        } else if is_stat_syscall {
-            Some(self.handle_stat_request(&req, path_resolver).await?)
-        } else if is_access_syscall {
-            Some(self.handle_access_request(&req, path_resolver).await?)
-        } else if req.data.nr == libc::SYS_execve as i32 || req.data.nr == libc::SYS_execveat as i32
-        {
-            Some(self.handle_exec_request(&req, path_resolver).await?)
-        } else {
-            // Unknown syscall - deny
-            warn!("Unknown syscall in notification: {}", req.data.nr);
-            Some(seccomp_notif_resp {
-                id: req.id,
-                val: -libc::EACCES as i64,
-                error: -libc::EACCES,
-                flags: 0,
-            })
-        };
 
         // Send the response if we have one.
         // If `maybe_response` is `None`, the notification was already completed
@@ -689,17 +666,10 @@ impl NotificationHandler {
         path_resolver: &PathResolver,
     ) -> Result<seccomp_notif_resp> {
         // For stat operations, we allow them to proceed but log them
-        let pathname = if req.data.nr == libc::SYS_newfstatat as i32 {
-            let ptr = req.data.args[1] as *const libc::c_char;
-            unsafe { std::ffi::CStr::from_ptr(ptr) }
-                .to_str()
-                .map_err(|_| Error::Notification("Invalid pathname in stat syscall".into()))?
-        } else {
-            let ptr = req.data.args[0] as *const libc::c_char;
-            unsafe { std::ffi::CStr::from_ptr(ptr) }
-                .to_str()
-                .map_err(|_| Error::Notification("Invalid pathname in stat syscall".into()))?
-        };
+        let ptr = req.data.args[stat_or_access_pathname_arg(req.data.nr)] as *const libc::c_char;
+        let pathname = unsafe { std::ffi::CStr::from_ptr(ptr) }
+            .to_str()
+            .map_err(|_| Error::Notification("Invalid pathname in stat syscall".into()))?;
 
         let _resolved_path = path_resolver.resolve_path(std::path::Path::new(pathname))?;
 
@@ -734,17 +704,10 @@ impl NotificationHandler {
         path_resolver: &PathResolver,
     ) -> Result<seccomp_notif_resp> {
         // Similar to stat, allow access operations but audit them
-        let pathname = if req.data.nr == libc::SYS_faccessat as i32 {
-            let ptr = req.data.args[1] as *const libc::c_char;
-            unsafe { std::ffi::CStr::from_ptr(ptr) }
-                .to_str()
-                .map_err(|_| Error::Notification("Invalid pathname in access syscall".into()))?
-        } else {
-            let ptr = req.data.args[0] as *const libc::c_char;
-            unsafe { std::ffi::CStr::from_ptr(ptr) }
-                .to_str()
-                .map_err(|_| Error::Notification("Invalid pathname in access syscall".into()))?
-        };
+        let ptr = req.data.args[stat_or_access_pathname_arg(req.data.nr)] as *const libc::c_char;
+        let pathname = unsafe { std::ffi::CStr::from_ptr(ptr) }
+            .to_str()
+            .map_err(|_| Error::Notification("Invalid pathname in access syscall".into()))?;
 
         let _resolved_path = path_resolver.resolve_path(std::path::Path::new(pathname))?;
 
@@ -1753,6 +1716,66 @@ mod tests {
             std::mem::size_of_val(&resp),
             24,
             "seccomp_notif_resp should be 24 bytes"
+        );
+    }
+
+    /// A syscall number as `seccomp_data.nr` carries it.
+    fn notified_nr(syscall: libc::c_long) -> i32 {
+        i32::try_from(syscall).expect("syscall numbers fit an int")
+    }
+
+    /// `statx` and `faccessat2` go to the handlers of their older forms,
+    /// `newfstatat` and `faccessat`. `openat2` never reaches the supervisor
+    /// (the filter fails it with `ENOSYS`); one that arrived anyway would be
+    /// denied as unknown.
+    #[test]
+    fn dynamic_filter_dispatches_statx_and_faccessat2_like_their_older_forms() {
+        for (newer, older) in [
+            (libc::SYS_statx, libc::SYS_newfstatat),
+            (libc::SYS_faccessat2, libc::SYS_faccessat),
+        ] {
+            assert!(
+                notified_syscall_kind(older).is_some(),
+                "control: syscall {older} has a handler"
+            );
+            assert_eq!(
+                notified_syscall_kind(newer),
+                notified_syscall_kind(older),
+                "syscall {newer} must go to the handler of syscall {older}"
+            );
+        }
+        assert_eq!(
+            notified_syscall_kind(libc::SYS_openat2),
+            None,
+            "openat2 is answered by the filter, never by a handler"
+        );
+    }
+
+    /// The stat and access handlers read the pathname of `statx` and
+    /// `faccessat2` after the directory descriptor, as they do for
+    /// `newfstatat` and `faccessat`.
+    #[test]
+    fn dynamic_filter_reads_statx_and_faccessat2_pathnames_after_the_dirfd() {
+        for (newer, older) in [
+            (libc::SYS_statx, libc::SYS_newfstatat),
+            (libc::SYS_faccessat2, libc::SYS_faccessat),
+        ] {
+            assert_eq!(
+                stat_or_access_pathname_arg(notified_nr(older)),
+                1,
+                "control: syscall {older} names its path in args[1]"
+            );
+            assert_eq!(
+                stat_or_access_pathname_arg(notified_nr(newer)),
+                1,
+                "syscall {newer} names its path in args[1], after the dirfd"
+            );
+        }
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(
+            stat_or_access_pathname_arg(notified_nr(libc::SYS_stat)),
+            0,
+            "control: stat names its path in args[0]"
         );
     }
 }

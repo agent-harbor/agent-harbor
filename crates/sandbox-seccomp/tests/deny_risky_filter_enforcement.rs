@@ -41,47 +41,14 @@
 
 #![cfg(target_os = "linux")]
 
+mod support;
+
 use ah_process_output::ReliableOutput;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-/// A per-test log file. Assertion failures name it instead of dumping output.
-struct TestLog {
-    file: File,
-    path: PathBuf,
-}
-
-impl TestLog {
-    fn new(test_name: &str) -> Self {
-        let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/test-logs/sandbox-seccomp");
-        std::fs::create_dir_all(&directory).expect("create test log directory");
-        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let path = directory.join(format!(
-            "{test_name}-{}-{timestamp}.log",
-            std::process::id()
-        ));
-        let file = File::options()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .expect("create unique test log");
-        Self { file, path }
-    }
-
-    fn note(&mut self, text: impl AsRef<str>) {
-        writeln!(self.file, "{}", text.as_ref()).expect("write test log");
-        self.file.flush().expect("flush test log");
-    }
-
-    fn hint(&self) -> String {
-        let size = std::fs::metadata(&self.path).map_or(0, |m| m.len());
-        format!("full output in {} ({size} bytes)", self.path.display())
-    }
-}
+use support::TestLog;
 
 /// One call made in the probe child.
 #[derive(Clone, Copy, Debug)]

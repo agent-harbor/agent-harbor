@@ -4,7 +4,8 @@
 //! Seccomp filter builder and management.
 //!
 //! This module provides seccomp filter construction for sandboxing, including:
-//! - Filesystem syscall interception (via SCMP_ACT_NOTIFY)
+//! - Filesystem syscall interception (via SCMP_ACT_NOTIFY), with `openat2`
+//!   failed with `ENOSYS` so that its callers fall back to the gated `openat`
 //! - Debug mode toggles for ptrace operations
 //! - Filter introspection for testing (via PFC export)
 //!
@@ -162,6 +163,90 @@ impl Drop for SeccompFilter {
     }
 }
 
+/// The supervisor handler that answers a filesystem syscall the dynamic
+/// filter sends to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FsSyscallKind {
+    /// Opens a path; the supervisor opens it itself and injects the
+    /// descriptor.
+    Open,
+    /// Reads a path's metadata.
+    Stat,
+    /// Probes whether a path is accessible.
+    Access,
+    /// Executes a path.
+    Exec,
+}
+
+/// A filesystem syscall the dynamic filter sends to the supervisor
+/// (`SCMP_ACT_NOTIFY`): its number, its name and the handler that answers it.
+type NotifiedSyscall = (libc::c_long, &'static str, FsSyscallKind);
+
+/// The filesystem syscalls the dynamic read allow-list sends to the
+/// supervisor on every architecture
+/// (specs/Sandboxing/Local-Sandboxing-on-Linux.md § 18).
+///
+/// The filter's default action allows every syscall it does not name, so the
+/// gate holds only while this table names every syscall that can open, stat,
+/// probe or execute a path. `statx` and `faccessat2` are the newer forms of
+/// `newfstatat` and `faccessat` (Rust's standard library and coreutils'
+/// `stat(1)` call `statx`, and glibc 2.33 and later implement `faccessat(3)`
+/// with `faccessat2`), so they go to the same handlers.
+const NOTIFIED_SYSCALLS: &[NotifiedSyscall] = &[
+    (libc::SYS_openat, "openat", FsSyscallKind::Open),
+    (libc::SYS_fstat, "fstat", FsSyscallKind::Stat),
+    (libc::SYS_newfstatat, "newfstatat", FsSyscallKind::Stat),
+    (libc::SYS_statx, "statx", FsSyscallKind::Stat),
+    (libc::SYS_faccessat, "faccessat", FsSyscallKind::Access),
+    (libc::SYS_faccessat2, "faccessat2", FsSyscallKind::Access),
+    (libc::SYS_execve, "execve", FsSyscallKind::Exec),
+    (libc::SYS_execveat, "execveat", FsSyscallKind::Exec),
+];
+
+/// The legacy path syscalls only x86_64 has; aarch64 has only the `*at`
+/// forms above.
+#[cfg(target_arch = "x86_64")]
+const NOTIFIED_LEGACY_SYSCALLS: &[NotifiedSyscall] = &[
+    (libc::SYS_open, "open", FsSyscallKind::Open),
+    (libc::SYS_stat, "stat", FsSyscallKind::Stat),
+    (libc::SYS_lstat, "lstat", FsSyscallKind::Stat),
+    (libc::SYS_access, "access", FsSyscallKind::Access),
+];
+
+/// The legacy path syscalls only x86_64 has; aarch64 has only the `*at`
+/// forms above.
+#[cfg(not(target_arch = "x86_64"))]
+const NOTIFIED_LEGACY_SYSCALLS: &[NotifiedSyscall] = &[];
+
+/// The filesystem syscalls the dynamic filter fails with `ENOSYS` itself,
+/// without asking the supervisor.
+///
+/// `openat2(2)` opens a path like `openat`, but takes its flags, mode and
+/// `RESOLVE_*` restrictions in a `struct open_how` in the caller's memory.
+/// The supervisor would have to read and validate that structure, and repeat
+/// the restrictions relative to the caller's directory descriptor in its
+/// proxy open; a proxy open that dropped them would open more than the caller
+/// asked for. `ENOSYS` is what every kernel before 5.6 answers, so callers of
+/// `openat2` fall back to `openat`, which the supervisor gates. The deny-risky
+/// filter answers `clone3` the same way, for the same reason
+/// ([`crate::deny_risky_filter`]).
+const ENOSYS_SYSCALLS: &[(libc::c_long, &str)] = &[(libc::SYS_openat2, "openat2")];
+
+/// The syscalls the dynamic filter sends to the supervisor on this
+/// architecture.
+fn notified_syscalls() -> impl Iterator<Item = &'static NotifiedSyscall> {
+    NOTIFIED_SYSCALLS.iter().chain(NOTIFIED_LEGACY_SYSCALLS)
+}
+
+/// The handler for a syscall the dynamic filter sends to the supervisor, or
+/// `None` for one it does not send there (the supervisor denies such a
+/// syscall if it arrives anyway).
+pub(crate) fn notified_syscall_kind(syscall: libc::c_long) -> Option<FsSyscallKind> {
+    notified_syscalls()
+        .find(|(number, _, _)| *number == syscall)
+        .map(|(_, _, kind)| *kind)
+}
+
 /// Builder for seccomp filters with filesystem blocking
 pub struct FilterBuilder {
     filter: SeccompFilter,
@@ -181,36 +266,20 @@ impl FilterBuilder {
         }
     }
 
-    /// Block filesystem-related syscalls and set them to notify
+    /// Sends the filesystem syscalls of the dynamic read allow-list to the
+    /// supervisor (`SCMP_ACT_NOTIFY`), and fails `openat2` with `ENOSYS` so
+    /// that its callers fall back to the gated `openat` (see the
+    /// `NOTIFIED_SYSCALLS` and `ENOSYS_SYSCALLS` tables).
     pub fn block_filesystem_operations(&mut self) -> Result<&mut Self> {
-        // Filesystem operations to intercept (common to all architectures)
-        let filesystem_syscalls: &[(libc::c_long, &str)] = &[
-            (libc::SYS_openat, "openat"),
-            (libc::SYS_fstat, "fstat"),
-            (libc::SYS_newfstatat, "newfstatat"),
-            (libc::SYS_faccessat, "faccessat"),
-            (libc::SYS_execve, "execve"),
-            (libc::SYS_execveat, "execveat"),
-        ];
-
-        for (syscall, name) in filesystem_syscalls.iter() {
-            debug!("Blocking syscall {} ({})", syscall, name);
+        for (syscall, name, _) in notified_syscalls() {
+            debug!("Sending syscall {} ({}) to the supervisor", syscall, name);
             self.filter.add_rule(*syscall as i32, SCMP_ACT_NOTIFY, &[])?;
         }
 
-        // x86_64-specific filesystem syscalls (don't exist on aarch64)
-        #[cfg(target_arch = "x86_64")]
-        {
-            let x86_64_filesystem_syscalls: &[(libc::c_long, &str)] = &[
-                (libc::SYS_open, "open"),
-                (libc::SYS_stat, "stat"),
-                (libc::SYS_lstat, "lstat"),
-                (libc::SYS_access, "access"),
-            ];
-            for (syscall, name) in x86_64_filesystem_syscalls.iter() {
-                debug!("Blocking syscall {} ({})", syscall, name);
-                self.filter.add_rule(*syscall as i32, SCMP_ACT_NOTIFY, &[])?;
-            }
+        for (syscall, name) in ENOSYS_SYSCALLS {
+            debug!("Failing syscall {} ({}) with ENOSYS", syscall, name);
+            self.filter
+                .add_rule(*syscall as i32, SCMP_ACT_ERRNO(libc::ENOSYS as u16), &[])?;
         }
 
         Ok(self)
@@ -337,6 +406,7 @@ impl FilterBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     /// Helper to check if an error indicates the environment doesn't permit seccomp rule addition.
     /// Returns true if the test should be skipped (operation failed due to EACCES/-13).
@@ -761,6 +831,176 @@ mod tests {
         assert!(
             SeccompFilter::syscall_name(vm_writev_num as i32).is_some(),
             "process_vm_writev syscall should have a name"
+        );
+    }
+
+    /// What a filter does with one syscall, as its PFC export prints it.
+    #[derive(Debug, PartialEq, Eq)]
+    enum PfcAction {
+        /// `SCMP_ACT_NOTIFY`: the call waits for the supervisor's answer.
+        /// libseccomp has no name for it in PFC and prints it by value
+        /// (`action 0x7fc00000;`), as `_pfc_action` does for any action it
+        /// does not name (2.5.5, 2.6.0 and main as of 2026-11:
+        /// <https://github.com/seccomp/libseccomp/blob/main/src/gen_pfc.c>).
+        Notify,
+        /// `SCMP_ACT_ERRNO(n)`: the kernel fails the call with errno `n`.
+        Errno(i32),
+        /// Any other action, as printed.
+        Other(String),
+    }
+
+    impl PfcAction {
+        fn parse(text: &str) -> Self {
+            if text == format!("{SCMP_ACT_NOTIFY:#x}") {
+                return Self::Notify;
+            }
+            text.strip_prefix("ERRNO(")
+                .and_then(|rest| rest.strip_suffix(')'))
+                .and_then(|errno| errno.parse().ok())
+                .map_or_else(|| Self::Other(text.to_owned()), Self::Errno)
+        }
+    }
+
+    /// Decodes a PFC export into the action of each syscall it names.
+    ///
+    /// Each rule of the dynamic filter matches the syscall number alone,
+    /// which PFC prints as `if ($syscall == N)` followed by `action ...;`
+    /// (comment lines aside). A rule that compared arguments would nest more
+    /// `if` lines there; the decoder refuses it rather than guess.
+    fn pfc_syscall_actions(pfc: &str) -> BTreeMap<libc::c_long, PfcAction> {
+        let mut actions = BTreeMap::new();
+        let mut lines = pfc.lines().map(str::trim).filter(|line| !line.starts_with('#'));
+        while let Some(line) = lines.next() {
+            let Some(number) =
+                line.strip_prefix("if ($syscall == ").and_then(|rest| rest.strip_suffix(')'))
+            else {
+                continue;
+            };
+            let number = number
+                .parse()
+                .unwrap_or_else(|_| panic!("a syscall number in {line:?}; PFC:\n{pfc}"));
+            let action = lines
+                .next()
+                .and_then(|next| next.strip_prefix("action "))
+                .and_then(|next| next.strip_suffix(';'))
+                .unwrap_or_else(|| panic!("an argument-free rule after {line:?}; PFC:\n{pfc}"));
+            actions.insert(number, PfcAction::parse(action));
+        }
+        actions
+    }
+
+    /// The syscalls the dynamic filter sent to the supervisor before
+    /// `openat2`, `statx` and `faccessat2` were covered.
+    fn previously_notified() -> Vec<(libc::c_long, &'static str)> {
+        let common = [
+            (libc::SYS_openat, "openat"),
+            (libc::SYS_fstat, "fstat"),
+            (libc::SYS_newfstatat, "newfstatat"),
+            (libc::SYS_faccessat, "faccessat"),
+            (libc::SYS_execve, "execve"),
+            (libc::SYS_execveat, "execveat"),
+        ];
+        #[cfg(target_arch = "x86_64")]
+        let legacy = [
+            (libc::SYS_open, "open"),
+            (libc::SYS_stat, "stat"),
+            (libc::SYS_lstat, "lstat"),
+            (libc::SYS_access, "access"),
+        ];
+        #[cfg(not(target_arch = "x86_64"))]
+        let legacy: [(libc::c_long, &'static str); 0] = [];
+        common.into_iter().chain(legacy).collect()
+    }
+
+    /// Builds the dynamic read allow-list rules (`block_filesystem_operations`
+    /// alone, the rules under test) and decodes the filter's PFC export.
+    ///
+    /// The control comes first: `openat`, the call every C library makes for
+    /// `open(3)`, and the other syscalls the filter already notified must
+    /// still go to the supervisor. That also shows the decoder reads this
+    /// libseccomp's PFC.
+    fn dynamic_filter_actions() -> (BTreeMap<libc::c_long, PfcAction>, String) {
+        let mut builder = FilterBuilder::new();
+        builder
+            .block_filesystem_operations()
+            .expect("the dynamic filter's rules must build: none repeats the default action");
+        let filter = builder.build().expect("build the dynamic filter");
+        let pfc = filter.export_pfc().expect("export the dynamic filter as PFC");
+        assert_eq!(
+            pfc.matches("if ($arch == ").count(),
+            1,
+            "the decoder reads one architecture's rules; PFC:\n{pfc}"
+        );
+        let actions = pfc_syscall_actions(&pfc);
+        for (number, name) in previously_notified() {
+            assert_eq!(
+                actions.get(&number),
+                Some(&PfcAction::Notify),
+                "control: {name} ({number}) must still go to the supervisor; PFC:\n{pfc}"
+            );
+        }
+        (actions, pfc)
+    }
+
+    /// `statx(2)` reads the metadata of any path, as `newfstatat` does, and
+    /// Rust's standard library and coreutils' `stat(1)` use it. The filter
+    /// must send it to the supervisor too: its default action allows every
+    /// syscall it does not name (specs/Sandboxing/Local-Sandboxing-on-Linux.md
+    /// § 18).
+    #[test]
+    fn dynamic_filter_sends_statx_to_the_supervisor() {
+        let (actions, pfc) = dynamic_filter_actions();
+        assert_eq!(
+            actions.get(&libc::SYS_statx),
+            Some(&PfcAction::Notify),
+            "statx ({}) must go to the supervisor like newfstatat; PFC:\n{pfc}",
+            libc::SYS_statx
+        );
+    }
+
+    /// `faccessat2(2)` probes any path, as `faccessat` does, and glibc 2.33
+    /// and later implement `faccessat(3)` with it. The filter must send it to
+    /// the supervisor too.
+    #[test]
+    fn dynamic_filter_sends_faccessat2_to_the_supervisor() {
+        let (actions, pfc) = dynamic_filter_actions();
+        assert_eq!(
+            actions.get(&libc::SYS_faccessat2),
+            Some(&PfcAction::Notify),
+            "faccessat2 ({}) must go to the supervisor like faccessat; PFC:\n{pfc}",
+            libc::SYS_faccessat2
+        );
+    }
+
+    /// Every syscall the dynamic filter sends to the supervisor has a handler
+    /// there, so none is answered as an unknown syscall.
+    #[test]
+    fn dynamic_filter_notifies_only_syscalls_the_supervisor_handles() {
+        let (actions, pfc) = dynamic_filter_actions();
+        let unhandled: Vec<libc::c_long> = actions
+            .iter()
+            .filter(|(_, action)| **action == PfcAction::Notify)
+            .map(|(number, _)| *number)
+            .filter(|number| notified_syscall_kind(*number).is_none())
+            .collect();
+        assert!(
+            unhandled.is_empty(),
+            "notified without a supervisor handler: {unhandled:?}; PFC:\n{pfc}"
+        );
+    }
+
+    /// `openat2(2)` opens any path, as `openat` does, but takes its flags in a
+    /// `struct open_how` in the caller's memory. The filter fails it with
+    /// `ENOSYS` instead of notifying it, so callers fall back to the `openat`
+    /// the supervisor gates.
+    #[test]
+    fn dynamic_filter_answers_openat2_with_enosys() {
+        let (actions, pfc) = dynamic_filter_actions();
+        assert_eq!(
+            actions.get(&libc::SYS_openat2),
+            Some(&PfcAction::Errno(libc::ENOSYS)),
+            "openat2 ({}) must fail with ENOSYS in the filter; PFC:\n{pfc}",
+            libc::SYS_openat2
         );
     }
 }

@@ -695,7 +695,9 @@ fails with `EROFS`, and passes after.
 
 ## 18) Dynamic read allow‑list — implementation
 
-**Intercepted syscalls (notify)**: `open, openat, openat2, stat, statx, fstatat, access, faccessat2, execve, execveat` (plus optional `linkat/renameat` when reads imply metadata traversals).
+**Intercepted syscalls (notify)**: `open, openat, stat, lstat, statx, fstatat, access, faccessat, faccessat2, execve, execveat` (plus optional `linkat/renameat` when reads imply metadata traversals). The filter's default action allows every syscall it does not name, so the list must name every syscall that can open or probe a path.
+
+**`openat2` fails with `ENOSYS`** in the filter itself and never reaches the helper. Its flags, mode and `RESOLVE_*` restrictions sit in a `struct open_how` in the workload's memory, and a proxy open that dropped the restrictions would open more than the caller asked for. Every kernel before 5.6 answers `ENOSYS`, so callers of `openat2` fall back to `openat`, which is gated; the deny‑risky filter answers `clone3` the same way (§10). The table is in [`crates/sandbox-seccomp/src/filter.rs`](../../crates/sandbox-seccomp/src/filter.rs) and drives the helper's dispatch too; test: [`crates/sandbox-seccomp/tests/dynamic_filter_enforcement.rs`](../../crates/sandbox-seccomp/tests/dynamic_filter_enforcement.rs).
 
 **Event handling**
 
