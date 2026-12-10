@@ -217,7 +217,7 @@ or in a shared `view/presentation/` directory:
 ```typescript
 // view/presentation/save-status-display.ts
 import type { SaveStatusType } from '~/viewmodel/types';
-import { t } from '~/i18n'; // hypothetical i18n function
+import { t } from '@agent-harbor/webui-shared/l10n'; // Localization.md § WebUI
 
 export interface SaveStatusDisplay {
   text: string; // Localized text
@@ -230,21 +230,21 @@ export const getSaveStatusDisplay = (status: SaveStatusType): SaveStatusDisplay 
   switch (status) {
     case 'saved':
       return {
-        text: t('status.saved'),
+        text: t('task-details-save-status-saved'),
         icon: '✓',
         colorClass: 'text-green-600',
         bgClass: 'bg-green-50',
       };
     case 'saving':
       return {
-        text: t('status.saving'),
+        text: t('task-details-save-status-saving'),
         icon: '⟳',
         colorClass: 'text-orange-600',
         bgClass: 'bg-orange-50',
       };
     case 'unsaved':
       return {
-        text: t('status.unsaved'),
+        text: t('task-details-save-status-unsaved'),
         icon: '○',
         colorClass: 'text-gray-500',
         bgClass: 'bg-gray-50',

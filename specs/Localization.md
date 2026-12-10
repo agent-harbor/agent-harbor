@@ -1,0 +1,598 @@
+# Localization
+
+<!-- cspell:words L10N AREQ Hans langneg langid Nextra xcstrings ftl placeables placeable Weblate Crowdin unprefixed alsa subtags CLDR -->
+
+**Status:** ☐ Planned. Nothing in this spec is implemented. The plan is
+[Localization milestones](../milestones/2026-12-10-Localization.milestones.org)
+(namespace `L10N`).
+
+## Overview
+
+Agent Harbor's user interface is English only today. There is no localization runtime,
+no message catalog and no locale setting. Several specs state intentions in passing (the
+WebUI PRD, the WebUI testing architecture, the docs-site status file, the VS Code
+extension PRD, the TUI colour theme) and the TUI has an unused `KeyboardLocalization`
+stub. This spec replaces those intentions with one design. Each of them now agrees with
+this spec or links to it ([Related documents](#related-documents)).
+
+The operator chose the target languages on 2026-12-10 (D-L10N-1, option A). That choice
+is the one authoritative requirement here. Five more decisions are open: scope, quality
+bar, message format, where the shared rules live, and translation management. Each is
+recorded below as a proposal for the operator to approve. The design is written on the
+proposed options, and every design element that depends on one says so (`Assumes:
+D-L10N-4 A`). When the operator answers, only the elements that name that decision change.
+
+The decision IDs `D-L10N-2` to `D-L10N-6` are shared with the localization specs of
+the other products written from the same decision record, so one answer from the
+operator settles all of them.
+
+## Authoritative Requirements
+
+### L10N-AREQ1: English plus seven first-wave languages, right-to-left-ready layouts `[status:approved]`
+
+_Source: operator, 2026-12-10, D-L10N-1 A._ ☐ Not implemented.
+
+Agent Harbor's user interface is available in English and in the seven first-wave
+languages: Simplified Chinese (`zh-Hans`), Japanese (`ja`), German (`de`), Spanish
+(`es`), French (`fr`), Brazilian Portuguese (`pt-BR`) and Bulgarian (`bg`). Its layouts
+work right to left, so Arabic can follow later without layout work.
+
+The operator's words: "A first wave of zh-Hans, ja, de, es, fr and pt-BR, plus bg
+(in-house review exists); layouts made RTL-ready while strings are extracted, with
+Arabic later."
+
+_Why:_ the operator's chosen first wave; Bulgarian because in-house review exists;
+layouts are made right-to-left-ready in the pass that extracts strings, which touches
+the same files, so Arabic later needs no second pass over them.
+
+_Observed by:_ for each surface in scope ([D-L10N-2](#d-l10n-2-scope)) and each
+first-wave locale, the [catalog checker](#catalog-checker) passes and choosing the
+locale renders the surface in that language; under the right-to-left pseudo-locale
+`ar-XB` the surface renders mirrored, without clipped or overlapping text, in the
+screenshot run of L10N.T29; no file that uses the localization runtime keeps a
+physical-direction layout utility ([Source-code checks](#source-code-checks)).
+
+Which surfaces count as "the user interface" in this wave is
+[D-L10N-2](#d-l10n-2-scope), not this requirement.
+
+## Decisions Needed
+
+The five blocks below are open. Each names its proposal, marked **Proposed**. Nothing
+in this section is a requirement until the operator decides it; the decided option then
+becomes an areq of this spec, and the block records the answer and its date.
+
+### D-L10N-2: Scope
+
+> **Decision Needed:** D-L10N-2. What gets translated now?
+>
+> - **A (Proposed):** the UI chrome now; docs and marketing copy later; the CLIs,
+>   `--json` output, logs and `repro` stay English.
+> - **B:** A, and the docs now.
+> - **C:** B, and the CLIs.
+>
+> _Reason for A:_ localizing machine-readable output breaks scripts and agents; agents
+> also read the CLIs' human-readable output.
+>
+> _Assumed by:_ [Surfaces in this wave](#surfaces-in-this-wave),
+> [Never-localized outputs](#never-localized-outputs),
+> [ah-l10n](#ah-l10n-rust) (the CLI is not a consumer),
+> [Docs site and agent-harbor.com](#docs-site-and-agent-harborcom), and milestones
+> L10N.T8, L10N.T9 and L10N.F5, which are `blocked` until this is answered.
+>
+> The options are read as cumulative (C includes B). None of them names
+> agent-harbor.com's marketing copy explicitly; B is read here as the docs site only.
+
+### D-L10N-3: Quality bar
+
+> **Decision Needed:** D-L10N-3. Do AI translations ship as they are, marked "beta", or
+> after native review?
+>
+> - **A (Proposed):** ship marked "beta" with a feedback link; native review for `bg`
+>   now and for the others as reviewers appear; never machine-translate legal or
+>   privacy pages.
+> - **B:** ship as they are.
+> - **C:** wait for native review.
+>
+> _Reason for A:_ it ships value now without presenting unreviewed text as final.
+>
+> _Assumed by:_ [Translation status and review](#translation-status-and-review),
+> [Catalog checker](#catalog-checker) (the completeness rule),
+> [WebUI](#webui) (the language picker's "beta" label), and the L10N.T25 milestones.
+
+### D-L10N-4: Message format
+
+> **Decision Needed:** D-L10N-4. Which message format does code we own use?
+>
+> - **A (Proposed):** Fluent; platform formats where a platform mandates them (Qt `.ts`,
+>   VS Code NLS, Chrome `_locales`, Slint `.po`, Apple `.xcstrings`, Android
+>   `strings.xml`).
+> - **B:** ICU MessageFormat.
+>
+> _Reason for A:_ Rust already locks Fluent through `age` (`Cargo.lock` at `9f250772a`:
+> `age` 0.11.5 → `i18n-embed` 0.15.4 → `fluent` 0.16.1, and `fluent` 0.17.0 for a test
+> tool), Agent Harbor's TUI stub names it (`crates/ah-tui/src/settings.rs`,
+> `KeyboardLocalization::new`), `@fluent/bundle` covers TypeScript, and ICU
+> MessageFormat has no Nim implementation either. Of the platform formats, Agent
+> Harbor uses VS Code NLS, Slint `.po`, Apple `.xcstrings` and Android `strings.xml`;
+> it has no Qt or Chrome-extension surface.
+>
+> _Assumed by:_ [Message format and message IDs](#message-format-and-message-ids),
+> [Catalog layout](#catalog-layout), [Pseudo-locales](#pseudo-locales),
+> every [runtime](#runtimes-by-surface) except VS Code's, the macOS app's and the
+> Android app's, and [Catalog checker](#catalog-checker).
+
+### D-L10N-5: Where the shared rules live
+
+> **Decision Needed:** D-L10N-5. Where do the rules shared by the products live?
+>
+> - **A (Proposed):** a metacraft-dev-guidelines policy (locale list, glossary,
+>   never-localized outputs) that each product spec links.
+> - **B:** each product spec alone.
+>
+> _Reason for A:_ one locale list and one glossary across five products.
+>
+> _Assumed by:_ [Locales](#locales), [Glossary and term base](#glossary-and-term-base)
+> and [Never-localized outputs](#never-localized-outputs). Until the policy exists, those
+> sections hold Agent Harbor's copy; under A they shrink to the Agent Harbor specifics and
+> link the policy. Writing the policy is not part of this spec's plan.
+
+### D-L10N-6: Translation management
+
+> **Decision Needed:** D-L10N-6. How are translations managed?
+>
+> - **A (Proposed):** catalogs in the repositories only for now, in a layout a
+>   translation management system (Weblate, Crowdin) can read later.
+> - **B:** Weblate now.
+> - **C:** Crowdin now.
+>
+> _Reason for A:_ there are no reviewers yet (beyond `bg`'s in-house reviewer), and the
+> layout stays compatible with either system.
+>
+> _Assumed by:_ [Catalog layout](#catalog-layout) (one file per locale and namespace,
+> in a path pattern a system's file mask can read) and
+> [Translation status and review](#translation-status-and-review) (review happens in
+> pull requests).
+
+## Design
+
+### Surfaces in this wave
+
+Serves: L10N-AREQ1. Assumes: D-L10N-2 A.
+
+| Surface                   | Source                                     | This wave                                 | Executor            |
+| ------------------------- | ------------------------------------------ | ----------------------------------------- | ------------------- |
+| WebUI                     | `webui/app`, `webui/shared`, `webui/admin` | localized                                 | cloud               |
+| Electron shell            | `electron-app`                             | localized                                 | cloud               |
+| VS Code extension         | `ide-plugins/vscode`                       | localized                                 | cloud               |
+| TUI                       | `crates/ah-tui`                            | localized                                 | fleet               |
+| Slint launcher and tray   | `crates/ah-background` (`ui/*.slint`)      | localized                                 | fleet               |
+| macOS app                 | `apps/macos/AgentHarbor`                   | localized                                 | fleet (macOS)       |
+| Android terminal          | `apps/android-terminal`                    | localized                                 | fleet (Android SDK) |
+| Docs site                 | `apps/docs.agent-harbor.com`               | later (B or C: now)                       | cloud, then fleet   |
+| agent-harbor.com          | `apps/agent-harbor.com`                    | later                                     | cloud               |
+| CLI human-readable output | `crates/ah-cli` and the other binaries     | English (C: localized)                    | —                   |
+| Machine-readable output   | everywhere                                 | never ([below](#never-localized-outputs)) | —                   |
+
+"Fleet" marks work whose build needs more than a cloud container: the TUI and the Slint
+launcher crates pull the gtk, alsa, onnx, whisper and tss `-sys` crates, the macOS app
+needs Xcode and the Android terminal the Android SDK.
+
+### Locales
+
+Serves: L10N-AREQ1. Assumes: D-L10N-5 A for where the list is kept.
+
+Locales are BCP 47 language tags ([RFC 5646](https://www.rfc-editor.org/rfc/rfc5646)).
+The source locale is `en`. The first wave is `zh-Hans`, `ja`, `de`, `es`, `fr`, `pt-BR`
+and `bg`. The pseudo-locales are `en-XA` and `ar-XB` ([Pseudo-locales](#pseudo-locales)).
+
+The list is declared once in the repository, in `l10n/locales.toml`, from L10N-AREQ1:
+the source locale, the first-wave locales, the pseudo-locales, the right-to-left
+languages (`ar`, `fa`, `he`, `ur`, so Arabic needs no edit there) and each platform's
+spelling of each tag. Nothing else lists locales. Each runtime discovers the locales it
+can offer from the catalog files present ([Catalog layout](#catalog-layout)), so adding
+a locale means adding its catalog files and editing nothing shared, and the seven
+per-language catalog tasks never touch the same file.
+
+Platforms that mandate a format also mandate how a locale is spelled:
+
+| Locale    | Fluent trees, Slint, Apple | VS Code | Android resource qualifier |
+| --------- | -------------------------- | ------- | -------------------------- |
+| `zh-Hans` | `zh-Hans`                  | `zh-cn` | `b+zh+Hans`                |
+| `ja`      | `ja`                       | `ja`    | `ja`                       |
+| `de`      | `de`                       | `de`    | `de`                       |
+| `es`      | `es`                       | `es`    | `es`                       |
+| `fr`      | `fr`                       | `fr`    | `fr`                       |
+| `pt-BR`   | `pt-BR`                    | `pt-br` | `b+pt+BR`                  |
+| `bg`      | `bg`                       | `bg`    | `bg`                       |
+
+VS Code ships no Bulgarian display language of its own; the extension's `bg` files take
+effect when a language pack sets VS Code's display language to `bg`.
+
+### Locale negotiation and fallback
+
+Serves: L10N-AREQ1.
+
+Each surface resolves one locale at start, and again when the user changes it:
+
+1. **Configuration first.** The user's explicit choice: the `locale` configuration key
+   (a BCP 47 tag, or `auto`, the default; environment `AH_LOCALE`) for the TUI, the
+   Slint launcher and the Electron shell; the account preference for the WebUI (synced
+   like the theme preference, `webui/app/src/lib/theme-account-sync.ts`), which a
+   locale cookie carries to server-side rendering. The key's scope declaration
+   ([Configuration.md § Key scopes](Configuration.md#key-scopes-daemon-wide-and-task-scoped-keys))
+   is part of L10N.T5. It is the language of Agent Harbor's own interface, not the
+   language agents answer in (`agent-config.agents.<agent>.language`).
+2. **Then the OS locale.** On Linux and other POSIX systems `LC_ALL`, then
+   `LC_MESSAGES`, then `LANG`; on macOS and Windows the system's preferred languages
+   (the `sys-locale` crate, already locked through Slint); in the browser
+   `navigator.languages`; in Electron `app.getPreferredSystemLanguages()`; in VS Code
+   the display language (VS Code negotiates; the extension does not). `C`, `POSIX` and
+   their encoding variants (`C.UTF-8`) mean English. The encoding and modifier parts of
+   a POSIX value (`de_DE.UTF-8@euro`) are dropped and `_` becomes `-` before matching.
+3. **Matching.** The requested list is matched against the locales present with the
+   filtering strategy of `fluent-langneg` (Rust) and `@fluent/langneg` (TypeScript),
+   which apply likely subtags: `zh`, `zh-CN` and `zh-SG` resolve to `zh-Hans`; `zh-TW`
+   and `zh-HK` (Traditional) match nothing; `pt` and `pt-PT` resolve to `pt-BR`; `de-AT`
+   resolves to `de`. No match means `en`.
+
+A message missing in the resolved locale falls back to its `en` text, never to its ID.
+Numbers, dates, relative times and lists are formatted for the resolved locale (Fluent's
+`NUMBER` and `DATETIME`, `Intl.*` in TypeScript), never for an ambient default the user
+did not choose.
+
+### Pseudo-locales
+
+Serves: L10N-AREQ1. Assumes: D-L10N-4 A (Fluent's text transform).
+
+Two pseudo-locales, named after Android's, find layout faults before any translation
+exists:
+
+- `en-XA` (expansion): every letter becomes an accented look-alike, and each text grows
+  by about 40% (more for short texts), wrapped in `[` and `]`, so truncation, clipping
+  and concatenated strings show.
+- `ar-XB` (right to left): the locale's direction is right to left, and each text is
+  wrapped in U+202E RIGHT-TO-LEFT OVERRIDE and U+202C POP DIRECTIONAL FORMATTING, so
+  English reads mirrored and any physical-direction layout shows.
+
+Neither has catalog files. Each is the `en` catalog with a text transform applied by the
+runtime (`FluentBundle`'s `transform` option in `@fluent/bundle`, `set_transform` in
+`fluent-bundle`), which leaves placeables untouched. The two implementations agree
+through shared test vectors in `l10n/pseudo-vectors.toml`. Pseudo-locales are offered
+only in development builds and tests, never in a release's language picker.
+
+### Message format and message IDs
+
+Serves: L10N-AREQ1. Assumes: D-L10N-4 A.
+
+Code Agent Harbor owns uses [Fluent](https://projectfluent.org/fluent/guide/) (`.ftl`).
+Platform formats are used where the platform mandates one: VS Code NLS for the
+extension, `.po` for Slint's `@tr()`, `.xcstrings` for the macOS app, `strings.xml` for
+Android.
+
+- **IDs** are kebab-case and begin with their namespace (`task-details-save-status-saved`
+  in namespace `task-details`), so parallel extraction tasks cannot collide. An ID never
+  changes meaning: changing what an English message says, beyond fixing its wording,
+  gives it a new ID, so stale translations are not shown for it.
+- **Placeables** are named variables (`{ $count }`), never positional. Plurals and
+  grammatical variants use Fluent selectors over CLDR plural categories. Sentences are
+  never concatenated from fragments.
+- **Attributes** carry accessible names and tooltips of the same element
+  (`.aria-label`, `.title`, `.placeholder`).
+- **Comments** for translators precede every message that has a placeable, a selector or
+  a word with more than one reading.
+- **Bidi isolation** (`useIsolating`) is on for right-to-left locales only, so English
+  output stays byte-identical to today's and existing golden tests hold.
+
+### Catalog layout
+
+Serves: L10N-AREQ1. Assumes: D-L10N-4 A, D-L10N-6 A.
+
+One file per locale and namespace, under a tree per build, in the path pattern
+`<tree>/<locale>/<namespace>.ftl`. A translation management system reads it with one
+file mask per namespace (`webui/l10n/*/task-details.ftl`) whenever one is adopted.
+
+| Tree or files                                                              | Format            | Owner surface                                    |
+| -------------------------------------------------------------------------- | ----------------- | ------------------------------------------------ |
+| `webui/l10n/<locale>/<namespace>.ftl`                                      | Fluent            | WebUI (all three workspaces)                     |
+| `electron-app/l10n/<locale>/electron.ftl`                                  | Fluent            | Electron shell                                   |
+| `crates/ah-tui/l10n/<locale>/tui.ftl`                                      | Fluent            | TUI                                              |
+| `crates/ah-background/l10n/<locale>/launcher.ftl`                          | Fluent            | Slint launcher's Rust side (tray, notifications) |
+| `crates/ah-background/ui/translations/<locale>/LC_MESSAGES/ah-launcher.po` | gettext `.po`     | Slint launcher's `.slint` files                  |
+| `ide-plugins/vscode/package.nls.<vscode-locale>.json`                      | VS Code NLS       | extension manifest contributions                 |
+| `ide-plugins/vscode/l10n/bundle.l10n.<vscode-locale>.json`                 | VS Code `l10n`    | extension code and webviews                      |
+| `apps/macos/AgentHarbor/.../Localizable.xcstrings`                         | String Catalog    | macOS app                                        |
+| `apps/android-terminal/app/src/main/res/values-<qualifier>/strings.xml`    | Android resources | Android terminal                                 |
+
+Each Fluent tree also holds `<tree>/<locale>/_locale.toml`, the locale's
+[review status](#translation-status-and-review). The `en` files are the source and are
+written by the extraction tasks; every other locale's files are written by that
+locale's catalog task. Repository-wide data lives in `l10n/`: `locales.toml`,
+`glossary.toml`, `terms/<locale>.toml` and `pseudo-vectors.toml`.
+
+### Namespaces
+
+Serves: L10N-AREQ1.
+
+Each WebUI source directory belongs to exactly one namespace, and code may use only the
+messages of its own namespace. Duplicated short texts ("Cancel") across namespaces are
+accepted: translation memory absorbs them, and no namespace depends on another's
+catalog. The machine-readable map is `webui/l10n/namespaces.json`, written whole by
+L10N.T6 before any extraction starts, so no extraction task edits it. The literal-string
+lint rule and the catalog checker read it.
+
+Paths are relative to `webui/app/src` unless they start with `webui/`; each was checked
+to exist at `9f250772a`.
+
+| Namespace      | Area | Directories                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| -------------- | ---- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `task-details` | a    | `components/task-details`, `pages/task-details`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `task-feed`    | b    | `components/task-feed`, `components/changes-sidebar`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `app-shell`    | c    | `components/layout`, `components/common`, `pages/home`, `routes/(app)`, `routes/(app).tsx`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `portal`       | d    | `components/portal`, `pages/portal`, `routes/portal`, `routes/portal.tsx`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `admin`        | e    | `components/admin`, `pages/admin`, `routes/admin`, `routes/admin.tsx`, `pages/auth`, `routes/auth`, `pages/sign-in`, `pages/sign-out`, `webui/admin/src`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `calls`        | f    | `components/calls`, `components/call`, `pages/call-demo`, `components/llm-traffic`, `pages/llm-traffic`, `components/platform`, `lib/voice`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `shared`       | g    | `webui/shared/src`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `app`          | h    | everything else under `webui/app/src` that holds UI text: `components/` activity-feed, browse-page, dashboard, data-access, fleet-pulse, inbox, markdown, marketplace, onboarding, org-chart, plugins, settings, sidebar, telemetry, ui; `pages/` account-limits, analytics, arena, changes, credentials, dashboard, data-source-audit, inbox, leaderboard, marketplace, notes, onboarding, org-chart, plan, scheduled-tasks, session-analytics, settings, shared-session, welcome, workspace-index; `routes/labs`, `routes/settings`, `routes/welcome.tsx`, `routes/onboarding.tsx`, `routes/[...404].tsx`; `contexts/`, `services/`, `stand-ins/`, `hooks/`, `state/`, `lib/` other than `lib/voice`, and the root `.tsx` files |
+
+Not in any namespace, because they hold no product text: `__tests__/`, `test/`,
+`stories/`, `architecture/`, `assets/`, `styles/`. `viewmodel/` holds state, not text
+([WebUI-Testing-Architecture.md](WebUI-Testing-Architecture.md)), and is in no
+namespace either. Story files render messages from the namespace of the component they
+show.
+
+### Runtimes by surface
+
+#### WebUI
+
+Serves: L10N-AREQ1. Assumes: D-L10N-4 A; D-L10N-3 A for the picker's label.
+
+- **Module.** `webui/shared/src/l10n/`, exported as `@agent-harbor/webui-shared/l10n`, so
+  `webui/app`, `webui/admin` and the Electron renderer share one runtime. It wraps
+  `@fluent/bundle` and `@fluent/langneg`. A reactive locale signal drives `t(id, args)`
+  and `tAttr(id, attr, args)`; changing the locale re-renders without a reload.
+- **Loading.** English catalogs are bundled. Other locales are loaded per namespace on
+  demand, discovered at build time from `webui/l10n/*/*.ftl` with Vite's
+  `import.meta.glob`, so a new locale directory needs no code change.
+- **Server rendering.** SolidStart renders with the locale from the locale cookie, else
+  from `Accept-Language`, sets `<html lang dir>`, and passes the locale to the client so
+  hydration matches.
+- **Language picker.** In the settings page: the discovered locales, each named in its
+  own language (`Intl.DisplayNames`), a locale under machine review labelled "beta" with
+  a link to the product's feedback entry point.
+- **Server text.** The WebUI does not translate text the server or an agent produced.
+  For REST errors it renders its own message for the error code and keeps the server's
+  English `detail` as secondary text.
+
+#### Electron shell
+
+Serves: L10N-AREQ1. Assumes: D-L10N-4 A.
+
+The main process (menus, tray, dialogs, notifications, the loading page) and the
+renderer's onboarding wizard and health page use the WebUI module above with
+`electron-app/l10n/` (namespace `electron`). The shell resolves the locale from the
+`locale` key, then `app.getPreferredSystemLanguages()`, rebuilds its menus when it
+changes, and starts Chromium with `--lang=<locale>` so the WebUI windows it hosts see the
+same first preference.
+
+#### VS Code extension
+
+Serves: L10N-AREQ1.
+
+VS Code mandates the format, so D-L10N-4 does not apply. Manifest contributions
+(commands, views, settings descriptions) use `%key%` placeholders in `package.json`
+with `package.nls.json` and `package.nls.<vscode-locale>.json`. Code uses
+`vscode.l10n.t()`, with `bundle.l10n.json` generated by `@vscode/l10n-dev` and the
+translations in `l10n/bundle.l10n.<vscode-locale>.json`; the manifest's `l10n` field
+points at `./l10n`. Webviews receive the bundle from the extension host and use
+`@vscode/l10n`. `vscode.l10n` has existed since VS Code 1.73, so localization sets no
+higher engine floor than the extension already declares.
+
+#### ah-l10n (Rust)
+
+Serves: L10N-AREQ1. Assumes: D-L10N-4 A; D-L10N-2 A for its consumers.
+
+`crates/ah-l10n` is a leaf crate: it depends on no other workspace crate, and only on
+`fluent-bundle`, `fluent-langneg`, `unic-langid` and `sys-locale`, at versions
+`Cargo.lock` already holds, so it builds in a cloud container. It provides:
+
+- negotiation as in [Locale negotiation and fallback](#locale-negotiation-and-fallback),
+  from an explicit value and an injected view of the environment, so tests never read
+  the host's locale;
+- a localizer holding the resolved locale's bundle per namespace with `en` fallback,
+  over catalogs a consumer embeds at compile time from its own `l10n/` tree;
+- the pseudo-locale transforms and the locale's direction (`unic-langid`'s character
+  direction).
+
+Consumers: the TUI and the Slint launcher. The CLI is not one under D-L10N-2 A.
+
+#### TUI
+
+Serves: L10N-AREQ1. Assumes: D-L10N-4 A.
+
+The TUI's text moves to `crates/ah-tui/l10n/<locale>/tui.ftl` (namespace `tui`) through
+`ah-l10n`. The unused stub `KeyboardLocalization` in `crates/ah-tui/src/settings.rs`
+(a `unic_langid::LanguageIdentifier` holder whose methods return English and whose
+comments name Fluent) is replaced by it, and keyboard-operation descriptions become
+`tui` messages. The spinner's `Alt` text ([TUI-Color-Theme.md](TUI-Color-Theme.md)) is a
+`tui` message. Widths are measured in terminal cells, so double-width CJK text lays out
+correctly. Under a right-to-left locale the TUI mirrors its panel order and alignment;
+shaping text inside a cell is left to the terminal.
+
+#### Slint launcher
+
+Serves: L10N-AREQ1. Assumes: D-L10N-4 A (Slint `.po`).
+
+Strings in `crates/ah-background/ui/*.slint` use `@tr()`, with gettext catalogs bundled
+at build time; the launcher selects the bundled translation for the locale `ah-l10n`
+resolved. Text the launcher's Rust side produces (tray menu, notifications) uses
+`crates/ah-background/l10n/` (namespace `launcher`). Where a Slint layout does not
+mirror by itself, the `.slint` files read a direction property the Rust side sets.
+
+#### macOS app and Android terminal
+
+Serves: L10N-AREQ1.
+
+Platform formats, platform negotiation. The macOS app (`apps/macos/AgentHarbor`) uses a
+String Catalog (`Localizable.xcstrings`) and SwiftUI's leading and trailing edges. The
+Android terminal (`apps/android-terminal`) uses `res/values-<qualifier>/strings.xml`,
+`android:supportsRtl="true"`, start and end attributes, and Android's own `en-XA` and
+`ar-XB` pseudo-locales in debug builds. The terminal's emulated screen content is never
+translated or mirrored.
+
+#### Docs site and agent-harbor.com
+
+Serves: L10N-AREQ1. Assumes: D-L10N-2 B or C for the docs site; later otherwise.
+
+Both sites are static exports (`output: 'export'`), which rules out the request-time
+middleware Next's and Nextra 4's locale routing rely on. Locales are therefore path
+segments generated at build time: English keeps today's unprefixed URLs, so no existing
+link breaks, and each other locale is served under `/<locale>/`, with its pages built
+from per-locale content and the static parameters of each locale. Navigation, search and
+version links stay within the locale; Pagefind builds one index per page language from
+`<html lang>`. A page not yet translated links to its English original instead of
+falling back silently. Legal and privacy pages are never machine-translated (D-L10N-3
+A). agent-harbor.com follows the same scheme when its copy is in scope.
+
+### Right-to-left layouts
+
+Serves: L10N-AREQ1.
+
+- **Direction from the locale.** `<html dir>` (and the equivalent in each runtime)
+  follows the resolved locale's direction.
+- **Logical utilities.** Layout uses Tailwind 4's logical utilities: `ms-`/`me-` for
+  `ml-`/`mr-`, `ps-`/`pe-` for `pl-`/`pr-`, `start-`/`end-` for `left-`/`right-`,
+  `text-start`/`text-end` for `text-left`/`text-right`, `border-s`/`border-e`,
+  `rounded-s`/`rounded-e`, `float-start`/`float-end`. At `9f250772a` the production
+  sources of `webui/app/src` and `webui/shared/src` (tests and stories excluded) hold
+  591 of the physical utilities `ml-*`, `mr-*`, `pl-*`, `pr-*`, `left-*`, `right-*`,
+  `text-left` and `text-right`, in 136 files, and none of their logical counterparts.
+  Each extraction task replaces them in the files it touches.
+- **Directional icons** (arrows, chevrons, "back", progress) mirror with `rtl:` variants;
+  icons that are not directional (logos, play, clocks, check marks) do not.
+- **Always left to right:** code, terminal panes, diffs, file paths, commands, logs,
+  identifiers and URLs, each wrapped in an element with `dir="ltr"`. User and agent text
+  (task titles, messages) uses `dir="auto"`, so its own script decides.
+
+### Glossary and term base
+
+Serves: L10N-AREQ1. Assumes: D-L10N-5 A (the list moves to the policy).
+
+`l10n/glossary.toml` lists what is never translated. The catalog checker verifies that a
+glossary term in an `en` message appears unchanged in every translation:
+
+- product and component names: Agent Harbor, AgentHarborFS, `ah`;
+- other products and tools: Claude Code, Codex, Goose, Grok, MiniMax Code, Muse,
+  OpenCode, ZCode, VS Code, Electron, Git, GitHub, Nix, Reprobuild, `repro`, tmux;
+- protocol names: MCP, ACP;
+- everything written in code font: commands, flags, configuration keys, environment
+  variables, file paths, error codes.
+
+`l10n/terms/<locale>.toml` is each locale's term base: how Agent Harbor's own terms
+(task, session, workspace, branch, snapshot, fleet, hub, inbox) are translated, written
+by that locale's catalog task and kept consistent by its reviewer.
+
+### Never-localized outputs
+
+Serves: L10N-AREQ1. Assumes: D-L10N-2 A (CLI output); D-L10N-5 A (the list moves to the
+policy).
+
+These stay English and byte-identical whatever the locale:
+
+- `--json` and every other machine-readable output: REST bodies and OpenAPI, SSE and
+  NDJSON streams, exit codes, error codes and problem types;
+- logs, traces, session recordings and telemetry;
+- configuration keys and values, environment variables, command and flag names;
+- text Agent Harbor sends to agents (prompts, injected blocks, harness messages);
+- `repro` output;
+- the CLIs' human-readable output and `--help` (until D-L10N-2 C).
+
+### Translation status and review
+
+Serves: L10N-AREQ1. Assumes: D-L10N-3 A, D-L10N-6 A.
+
+Each locale's `_locale.toml` records `review = "machine"` or `review = "native"`, and its
+reviewers. Catalogs are written by AI translation, ship with `review = "machine"`, and
+the WebUI and Electron pickers label such a locale "beta". A native reviewer reviews a
+locale in a pull request against its catalog files and term base, then sets
+`review = "native"`; `bg` has a reviewer now. A change that adds or changes an `en`
+message adds its translation to every locale file of that namespace in the same change.
+Legal and privacy texts are never machine-translated: they stay English until a human
+translation exists.
+
+### Catalog checker
+
+Serves: L10N-AREQ1. Assumes: D-L10N-4 A; D-L10N-3 A for rule 3.
+
+One checker (`just l10n-check`, also a pre-commit hook on catalog files) reads every
+Fluent tree, the VS Code NLS and `l10n` files, and `l10n/locales.toml`. The fleet
+milestones extend it to `.po`, `.xcstrings` and `strings.xml`. It fails when:
+
+1. a file does not parse, or a message ID does not start with its namespace;
+2. a locale has a message, attribute or variant key that `en` does not, or a message's
+   placeables differ from `en`'s;
+3. a locale's file lacks a message `en` has, or a message's text equals `en`'s although
+   it is not made only of glossary terms and placeables (a message marked
+   `# l10n: same-as-source` is exempt);
+4. a first-wave locale whose directory exists lacks a namespace file `en` has;
+5. a glossary term of an `en` message is missing from its translation.
+
+### Source-code checks
+
+Serves: L10N-AREQ1.
+
+- **Literal strings.** An ESLint rule reports text in JSX and string literals in
+  user-facing attributes (`title`, `aria-label`, `placeholder`, `alt`, `label`) of
+  WebUI and Electron source, and a `t()` call naming an ID outside the file's namespace.
+- **Physical direction.** An architecture test beside
+  `webui/app/src/architecture/tailwind-colour-classes.test.ts` reports physical-direction
+  utilities.
+- **Rollout without a shared allowlist.** Both checks apply to every file that imports
+  the localization module, so each extraction task turns them on for its own files by
+  extracting them, and no task edits a shared list. L10N.T29 extends both to every file
+  in the namespace map once all areas are extracted.
+
+### Tests
+
+Serves: L10N-AREQ1.
+
+- **English stays the default.** With no `locale` set and `LANG=C`, `POSIX` or unset,
+  every surface resolves `en`, and output is byte-identical to today's, so existing
+  golden output holds.
+- **Pinned test locales.** Test entry points pin the locale (`AH_LOCALE=en` in the Rust
+  and shell entry points, `locale: 'en-US'` in Playwright configurations), so a
+  developer's own locale never changes a test's result.
+- **Negotiation table.** A table test per runtime: `zh-TW` → `en`, `zh-CN` → `zh-Hans`,
+  `pt-PT` → `pt-BR`, `de_AT.UTF-8` → `de`, `C.UTF-8` → `en`, an unknown tag → `en`.
+- **Pseudo-locale runs.** L10N.T29 renders the WebUI's pages and stories and the
+  Electron shell's windows under `en-XA` and `ar-XB` and fails on clipped or
+  overlapping text and on elements that do not mirror; the fleet milestones do the
+  same for their surfaces.
+- **Per-locale smoke.** One page per surface rendered in `de` (long words), `ja`
+  (double-width, no spaces) and `bg` (Cyrillic).
+
+## Related documents
+
+Each earlier statement about localization now agrees with this spec or links to it:
+
+- [WebUI-PRD.md § Accessibility and i18n](WebUI-PRD.md#accessibility-and-i18n): its
+  localization line links here.
+- [WebUI-Testing-Architecture.md](WebUI-Testing-Architecture.md): the presentation
+  helper example imports this spec's WebUI module instead of a hypothetical one.
+- [Docs-Site.status.md](../milestones/Docs-Site.status.md): the open i18n item points
+  to [Docs site and agent-harbor.com](#docs-site-and-agent-harborcom) and L10N.T8.
+- [VS-Code-Extension-PRD.md § Compatibility](Editor-Support/VS-Code-Extension-PRD.md#compatibility):
+  the engine floor no longer cites `vscode.l10n`, which VS Code 1.73 already has.
+- [TUI-Color-Theme.md](TUI-Color-Theme.md): the spinner's `Alt` text is a `tui`
+  message.
+- `crates/ah-tui/src/settings.rs`, `KeyboardLocalization`: cited in [TUI](#tui);
+  replaced in L10N.F1.
+
+The WebUI MVVM rule that ViewModels hold states, not display text
+([WebUI-Testing-Architecture.md](WebUI-Testing-Architecture.md)), already agrees with
+this spec.
+
+## Implementation
+
+☐ Nothing is implemented. The entry points will be `crates/ah-l10n`,
+`webui/shared/src/l10n/`, `l10n/` and the catalog trees listed in
+[Catalog layout](#catalog-layout).

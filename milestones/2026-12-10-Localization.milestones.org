@@ -1,0 +1,600 @@
+#+TITLE: Localization Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Queue the cloud tasks l10n-T6, l10n-T5 and l10n-T7 (they can start now); the operator answers D-L10N-2 to D-L10N-6 in specs/Localization.md; L10N.T8, L10N.T9 and L10N.F5 stay blocked until D-L10N-2 is answered.
+  :last_updated: 2026-12-10
+  :current_milestone: L10N.T6
+  :executive_summary: Plan for L10N-AREQ1 (English plus zh-Hans, ja, de, es, fr, pt-BR and bg; RTL-ready layouts). Nothing built yet; five decisions open, design written on their proposals.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make Agent Harbor's user interface available in English and the seven first-wave languages, with layouts that work right to left, as specs/Localization.md designs it: runtimes per surface, per-namespace catalogs, a catalog checker, source-code checks, string extraction by WebUI area, one catalog task per language, and pseudo-locale screenshot runs.
+  :related_specs: [[file:../specs/Localization.md][Localization]] (L10N-AREQ1; D-L10N-2 to D-L10N-6), [[file:../specs/WebUI-PRD.md][WebUI PRD § Accessibility and i18n]], [[file:../specs/WebUI-Testing-Architecture.md][WebUI Testing Architecture]], [[file:../specs/Editor-Support/VS-Code-Extension-PRD.md][VS Code Extension PRD]], [[file:../specs/TUI-Color-Theme.md][TUI Color Theme]], [[file:../specs/Slint-Tier1-Launcher-PRD.md][Slint Tier 1 Launcher PRD]], [[file:../specs/Agent-Harbor-Electron.md][Agent Harbor Electron]], [[file:../specs/Configuration.md][Configuration]], [[file:Docs-Site.status.md][Docs Site status]]
+  :END:
+
+  The product is defined in [[file:../specs/Localization.md][Localization.md]]; each
+  milestone names its work and how it is verified, and links there for the behaviour.
+
+  *Open decisions.* D-L10N-2 to D-L10N-6 are proposals the operator has not answered.
+  Deliverables that depend on one say so (=assumes D-L10N-4 A=). Before starting a
+  milestone, its executor reads the decision blocks in the spec: if the operator chose
+  another option and the spec has not been updated for it, the executor stops and
+  reports instead of building on the proposal. L10N.T8, L10N.T9 and L10N.F5 are
+  =blocked= because they exist only if D-L10N-2 puts them in scope now.
+
+  *Milestone IDs.* The IDs are =L10N.<task>=, matching the cloud task names
+  (=l10n-T5= is =L10N.T5=). =L10N-T5= is not used because Agent Harbor's two
+  milestone parsers accept only an all-alphabetic prefix before a =-=
+  (=crates/ah-cli/src/milestone.rs=, =is_milestone_id=;
+  =js-libs/milestones-file/src/parser.ts=, =MILESTONE_HEADLINE_RE=), and would skip
+  such a heading.
+
+  *No conflicts between parallel tasks.* L10N.T6 writes the namespace map, the locale
+  list and the glossary whole, before any extraction starts. Each extraction task writes
+  only its area's sources and its namespace's =en= catalog. Each catalog task writes only
+  its locale's files. The source-code checks turn on per file as a file is extracted, so
+  no task edits a shared allowlist (spec § Source-code checks).
+
+* Campaign Executor Table
+
+| Milestone        | Executor             | Kind  | Builds where                    | Depends on                         | Status  |
+|------------------+----------------------+-------+---------------------------------+------------------------------------+---------|
+| L10N.T6          | =l10n-T6=            | cloud | cloud container (Node)          | —                                  | planned |
+| L10N.T5          | =l10n-T5=            | cloud | cloud container (Rust, leaf crate) | L10N.T6                         | planned |
+| L10N.T7          | =l10n-T7=            | cloud | cloud container (Node)          | —                                  | planned |
+| L10N.T8          | =l10n-T8=            | cloud | cloud container (Node)          | D-L10N-2 B or C                    | blocked |
+| L10N.T9          | =l10n-T9=            | cloud | cloud container (Node)          | D-L10N-2 putting the site in scope | blocked |
+| L10N.T15a        | =l10n-T15a=          | cloud | cloud container (Node)          | L10N.T6                            | planned |
+| L10N.T15b        | =l10n-T15b=          | cloud | cloud container (Node)          | L10N.T6                            | planned |
+| L10N.T15c        | =l10n-T15c=          | cloud | cloud container (Node)          | L10N.T6                            | planned |
+| L10N.T15d        | =l10n-T15d=          | cloud | cloud container (Node)          | L10N.T6                            | planned |
+| L10N.T15e        | =l10n-T15e=          | cloud | cloud container (Node)          | L10N.T6                            | planned |
+| L10N.T15f        | =l10n-T15f=          | cloud | cloud container (Node)          | L10N.T6                            | planned |
+| L10N.T15g        | =l10n-T15g=          | cloud | cloud container (Node)          | L10N.T6                            | planned |
+| L10N.T15h        | =l10n-T15h=          | cloud | cloud container (Node)          | L10N.T6                            | planned |
+| L10N.T22         | =l10n-T22=           | cloud | cloud container (Node)          | L10N.T6                            | planned |
+| L10N.T25.zh_Hans | =l10n-T25-zh-Hans=   | cloud | cloud container (Node)          | L10N.T7, L10N.T15a–h, L10N.T22     | planned |
+| L10N.T25.ja      | =l10n-T25-ja=        | cloud | cloud container (Node)          | L10N.T7, L10N.T15a–h, L10N.T22     | planned |
+| L10N.T25.de      | =l10n-T25-de=        | cloud | cloud container (Node)          | L10N.T7, L10N.T15a–h, L10N.T22     | planned |
+| L10N.T25.es      | =l10n-T25-es=        | cloud | cloud container (Node)          | L10N.T7, L10N.T15a–h, L10N.T22     | planned |
+| L10N.T25.fr      | =l10n-T25-fr=        | cloud | cloud container (Node)          | L10N.T7, L10N.T15a–h, L10N.T22     | planned |
+| L10N.T25.pt_BR   | =l10n-T25-pt-BR=     | cloud | cloud container (Node)          | L10N.T7, L10N.T15a–h, L10N.T22     | planned |
+| L10N.T25.bg      | =l10n-T25-bg=        | cloud | cloud container (Node)          | L10N.T7, L10N.T15a–h, L10N.T22     | planned |
+| L10N.T29         | =l10n-T29=           | cloud | cloud container (Node, Chromium) | L10N.T15a–h, L10N.T22             | planned |
+| L10N.F1          | fleet (to assign)    | fleet | Linux host with the TUI's system libraries | L10N.T5                 | planned |
+| L10N.F2          | fleet (to assign)    | fleet | Linux host with the launcher's system libraries | L10N.T5            | planned |
+| L10N.F3          | fleet (to assign)    | fleet | macOS host with Xcode           | L10N.T6                            | planned |
+| L10N.F4          | fleet (to assign)    | fleet | host with the Android SDK       | L10N.T6                            | planned |
+| L10N.F5          | fleet (to assign)    | fleet | any (volume of content)         | L10N.T8; D-L10N-2 B or C           | blocked |
+
+  The cloud tasks L10N.T15a to L10N.T15h and L10N.T22 run in parallel; so do the seven
+  L10N.T25 tasks. The TUI and the Slint launcher are fleet work because their crates
+  pull the gtk, alsa, onnx, whisper and tss =-sys= crates, which a cloud container
+  cannot build.
+
+* Milestones
+
+** L10N.T6: WebUI runtime, catalog checker, literal-string rule and namespace map
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] =l10n/locales.toml= declaring =en=, the seven first-wave locales of L10N-AREQ1, =en-XA=, =ar-XB=, the right-to-left languages and the platform spellings (spec § Locales); =l10n/glossary.toml= (§ Glossary and term base, assumes D-L10N-5 A); =l10n/pseudo-vectors.toml= (§ Pseudo-locales).
+    - [ ] =webui/l10n/namespaces.json=, the whole namespace map of spec § Namespaces, and =webui/l10n/en/= with an empty catalog per namespace.
+    - [ ] The runtime =webui/shared/src/l10n/= exported as =@agent-harbor/webui-shared/l10n=: negotiation, per-namespace lazy loading from =webui/l10n/*/*.ftl=, =en= fallback, pseudo-locale transforms, =<html lang dir>=, server rendering from the locale cookie or =Accept-Language= (spec § WebUI; assumes D-L10N-4 A).
+    - [ ] The locale as an account preference, synced like the theme, and the language picker in the settings page with the "beta" label and the feedback link (assumes D-L10N-3 A).
+    - [ ] The catalog checker, =just l10n-check= and its pre-commit hook on catalog files, with rules 1 to 5 of spec § Catalog checker over Fluent trees and VS Code NLS and =l10n= files (rule 3 assumes D-L10N-3 A).
+    - [ ] The ESLint literal-string rule and the physical-direction architecture test of spec § Source-code checks, applied to files that import the runtime.
+    - [ ] The Playwright configurations pin =locale: 'en-US'= (spec § Tests).
+
+*** Verification
+    - test_name: l10n_negotiation_table_webui
+      description: The table of spec § Tests (zh-TW → en, zh-CN → zh-Hans, pt-PT → pt-BR, de-AT → de, an unknown tag → en), and the account preference winning over navigator.languages.
+      negative_control: With no preference and navigator.languages ['en-US'], the result is en.
+      status: pending
+    - test_name: l10n_english_output_unchanged
+      description: A page rendered with no locale configured produces the same text as before the runtime (no bidi isolation marks in en).
+      status: pending
+    - test_name: l10n_pseudo_vectors_webui
+      description: The TypeScript transforms reproduce every vector of l10n/pseudo-vectors.toml, placeables untouched.
+      status: pending
+    - test_name: l10n_checker_rules
+      description: One failing fixture per checker rule (syntax, ID prefix, extra or missing message, placeable mismatch, untranslated text, missing namespace file, dropped glossary term) and one passing fixture; same-as-source marker honoured.
+      falsifying_mutation: Disabling any one rule turns its fixture green.
+      status: pending
+    - test_name: l10n_lint_literal_strings
+      description: The rule reports JSX text and a literal aria-label in a file that imports the runtime, a t() call outside the file's namespace, and nothing in a file that does not import it.
+      status: pending
+    - test_name: l10n_direction_classes
+      description: The architecture test reports ml-2 and text-left in a file that imports the runtime and accepts ms-2 and text-start.
+      status: pending
+
+** L10N.T5: The ah-l10n crate
+   :PROPERTIES:
+   :status: planned
+   :depends_on: L10N.T6
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] =crates/ah-l10n=, a leaf crate on =fluent-bundle=, =fluent-langneg=, =unic-langid= and =sys-locale= at versions =Cargo.lock= already holds (spec § ah-l10n; assumes D-L10N-4 A).
+    - [ ] Negotiation from an explicit value and an injected environment (=LC_ALL=, =LC_MESSAGES=, =LANG=, the system's preferred languages); =C= and =POSIX= mean English (spec § Locale negotiation and fallback).
+    - [ ] A localizer over compile-time-embedded catalogs per namespace with =en= fallback; bidi isolation only for right-to-left locales; the pseudo-locale transforms; the locale's direction.
+    - [ ] The =locale= configuration key and =AH_LOCALE=, with the scope declaration Configuration.md § Key scopes requires, recorded in Configuration.md.
+    - [ ] The Rust and shell test entry points pin =AH_LOCALE=en= (spec § Tests).
+
+*** Verification
+    - test_name: ah_l10n_negotiation_table
+      description: The negotiation table of spec § Tests, plus POSIX values (de_AT.UTF-8 → de, C.UTF-8 → en, C → en, POSIX → en) and the configured value winning over the environment.
+      status: pending
+    - test_name: ah_l10n_fallback_to_english
+      description: A message missing in de renders its en text, never its ID.
+      status: pending
+    - test_name: ah_l10n_pseudo_vectors
+      description: The Rust transforms reproduce every vector of l10n/pseudo-vectors.toml.
+      status: pending
+    - test_name: ah_l10n_no_isolation_marks_in_english
+      description: Formatting an en message with a placeable yields no U+2068/U+2069; ar-XB does.
+      status: pending
+
+** L10N.T7: VS Code extension
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Manifest contributions through =%key%= and =package.nls.json=; code through =vscode.l10n.t()= with =bundle.l10n.json= generated by =@vscode/l10n-dev=; the =l10n= field; webviews through =@vscode/l10n= (spec § VS Code extension).
+    - [ ] No literal user-facing strings left in =ide-plugins/vscode/src=.
+
+*** Verification
+    - test_name: vscode_l10n_bundle_complete
+      description: Every vscode.l10n.t() call in the source has its key in the generated bundle.l10n.json, and every %key% in package.json has an entry in package.nls.json.
+      status: pending
+    - test_name: vscode_l10n_pseudo_locale
+      description: Run in the extension test host with a pseudo bundle for the display language, a command title and a webview label show the pseudo text.
+      status: pending
+
+** L10N.T8: Docs-site locale routing
+   :PROPERTIES:
+   :status: blocked
+   :depends_on:
+   :END:
+
+   Blocked on D-L10N-2: runs under option B or C; under the proposal (A) the docs are
+   translated later.
+
+*** Deliverables
+    - [ ] Locale path segments in the static export, English URLs unchanged, per-locale content, navigation, search and version links within the locale, one Pagefind index per language (spec § Docs site and agent-harbor.com; assumes D-L10N-2 B or C).
+    - [ ] Docs-Site.status.md's i18n item closed against this milestone.
+
+*** Verification
+    - test_name: docs_site_locale_routes
+      description: The static export holds /de/ pages for the translated pages, every existing English URL still resolves, and a search from a /de/ page returns only de results.
+      status: pending
+
+** L10N.T9: agent-harbor.com
+   :PROPERTIES:
+   :status: blocked
+   :depends_on:
+   :END:
+
+   Blocked on D-L10N-2: runs when the answer puts agent-harbor.com's copy in scope now.
+
+*** Deliverables
+    - [ ] The scheme of L10N.T8 applied to =apps/agent-harbor.com=, legal and privacy pages excluded from machine translation (assumes D-L10N-3 A).
+
+*** Verification
+    - test_name: marketing_site_locale_routes
+      description: The static export holds the localized pages, every existing English URL resolves, and legal and privacy pages exist only in English.
+      status: pending
+
+** L10N.T15a: Extract area (a), task details
+   :PROPERTIES:
+   :status: planned
+   :depends_on: L10N.T6
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Every user-facing string of =webui/app/src/components/task-details= and =pages/task-details= moved to =webui/l10n/en/task-details.ftl= (spec § Namespaces, § Message format and message IDs).
+    - [ ] Physical-direction utilities replaced by logical ones in each file touched; code, terminal panes, diffs and paths wrapped =dir="ltr"=, user and agent text =dir="auto"= (spec § Right-to-left layouts).
+
+*** Verification
+    - test_name: l10n_area_a_lint_clean
+      description: The literal-string rule and the direction check pass on every file of the area, and every file of the area that renders text imports the runtime.
+      status: pending
+    - test_name: just l10n-check
+      description: just l10n-check passes with the area's en catalog.
+      status: pending
+    - test_name: l10n_area_a_existing_tests_unchanged
+      description: The area's existing unit and Playwright tests pass unchanged in en.
+      status: pending
+
+** L10N.T15b: Extract area (b), task feed and changes sidebar
+   :PROPERTIES:
+   :status: planned
+   :depends_on: L10N.T6
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Area (b) of spec § Namespaces (=components/task-feed=, =components/changes-sidebar=) extracted to =webui/l10n/en/task-feed.ftl=, with the right-to-left work of L10N.T15a.
+
+*** Verification
+    - test_name: l10n_area_b_lint_clean
+      description: The literal-string rule and the direction check pass on every file of the area.
+      status: pending
+    - test_name: l10n_area_b_existing_tests_unchanged
+      description: The area's existing tests pass unchanged in en.
+      status: pending
+
+** L10N.T15c: Extract area (c), app shell and home
+   :PROPERTIES:
+   :status: planned
+   :depends_on: L10N.T6
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Area (c) of spec § Namespaces (=components/layout=, =components/common=, =pages/home=, =routes/(app)=, =routes/(app).tsx=) extracted to =webui/l10n/en/app-shell.ftl=, with the right-to-left work of L10N.T15a.
+
+*** Verification
+    - test_name: l10n_area_c_lint_clean
+      description: The literal-string rule and the direction check pass on every file of the area.
+      status: pending
+    - test_name: l10n_area_c_existing_tests_unchanged
+      description: The area's existing tests pass unchanged in en.
+      status: pending
+
+** L10N.T15d: Extract area (d), portal
+   :PROPERTIES:
+   :status: planned
+   :depends_on: L10N.T6
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Area (d) of spec § Namespaces (=components/portal=, =pages/portal=, =routes/portal=, =routes/portal.tsx=) extracted to =webui/l10n/en/portal.ftl=, with the right-to-left work of L10N.T15a. Legal and privacy texts are marked for no machine translation (assumes D-L10N-3 A).
+
+*** Verification
+    - test_name: l10n_area_d_lint_clean
+      description: The literal-string rule and the direction check pass on every file of the area.
+      status: pending
+    - test_name: l10n_area_d_existing_tests_unchanged
+      description: The area's existing tests pass unchanged in en.
+      status: pending
+
+** L10N.T15e: Extract area (e), admin and sign-in
+   :PROPERTIES:
+   :status: planned
+   :depends_on: L10N.T6
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Area (e) of spec § Namespaces (=components/admin=, =pages/admin=, =routes/admin=, =routes/admin.tsx=, =pages/auth=, =routes/auth=, =pages/sign-in=, =pages/sign-out= and the =webui/admin= workspace) extracted to =webui/l10n/en/admin.ftl=, with the right-to-left work of L10N.T15a.
+
+*** Verification
+    - test_name: l10n_area_e_lint_clean
+      description: The literal-string rule and the direction check pass on every file of the area, webui/admin included.
+      status: pending
+    - test_name: l10n_area_e_existing_tests_unchanged
+      description: The area's existing tests pass unchanged in en.
+      status: pending
+
+** L10N.T15f: Extract area (f), calls, voice and LLM traffic
+   :PROPERTIES:
+   :status: planned
+   :depends_on: L10N.T6
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Area (f) of spec § Namespaces (=components/calls=, =components/call=, =pages/call-demo=, =components/llm-traffic=, =pages/llm-traffic=, =components/platform=, =lib/voice=) extracted to =webui/l10n/en/calls.ftl=, with the right-to-left work of L10N.T15a. Traffic payloads and transcripts stay untranslated (spec § Never-localized outputs).
+
+*** Verification
+    - test_name: l10n_area_f_lint_clean
+      description: The literal-string rule and the direction check pass on every file of the area.
+      status: pending
+    - test_name: l10n_area_f_existing_tests_unchanged
+      description: The area's existing tests pass unchanged in en.
+      status: pending
+
+** L10N.T15g: Extract area (g), webui/shared
+   :PROPERTIES:
+   :status: planned
+   :depends_on: L10N.T6
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Area (g) of spec § Namespaces (=webui/shared/src=, the runtime itself excepted) extracted to =webui/l10n/en/shared.ftl=, with the right-to-left work of L10N.T15a.
+
+*** Verification
+    - test_name: l10n_area_g_lint_clean
+      description: The literal-string rule and the direction check pass on every file of the area.
+      status: pending
+    - test_name: l10n_area_g_existing_tests_unchanged
+      description: webui/shared's existing tests pass unchanged in en.
+      status: pending
+
+** L10N.T15h: Extract area (h), the rest of webui/app
+   :PROPERTIES:
+   :status: planned
+   :depends_on: L10N.T6
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Area (h) of spec § Namespaces extracted to =webui/l10n/en/app.ftl=, with the right-to-left work of L10N.T15a. The list in the spec was checked against the tree at =9f250772a=; it adds =components/markdown=, =hooks/=, =state/= and =lib/= other than =lib/voice=, which the task's first list left out.
+
+*** Verification
+    - test_name: l10n_area_h_lint_clean
+      description: The literal-string rule and the direction check pass on every file of the area.
+      status: pending
+    - test_name: l10n_area_h_existing_tests_unchanged
+      description: The area's existing tests pass unchanged in en.
+      status: pending
+
+** L10N.T22: Electron shell
+   :PROPERTIES:
+   :status: planned
+   :depends_on: L10N.T6
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Main-process menus, tray, dialogs, notifications and the loading page, and the renderer's onboarding wizard and health page, through the WebUI runtime with =electron-app/l10n/= (namespace =electron=), with the right-to-left work of L10N.T15a (spec § Electron shell; assumes D-L10N-4 A).
+    - [ ] Locale from the =locale= key, then =app.getPreferredSystemLanguages()=; menus rebuilt on change; Chromium started with =--lang=.
+
+*** Verification
+    - test_name: electron_l10n_locale_resolution
+      description: With locale unset and a de system preference the menus are German; with locale = "en" they are English; the hosted WebUI window sees de first in navigator.languages.
+      status: pending
+    - test_name: electron_l10n_lint_clean
+      description: The literal-string rule and the direction check pass on electron-app/src.
+      status: pending
+
+** L10N.T25.zh_Hans: Simplified Chinese catalogs
+   :PROPERTIES:
+   :status: planned
+   :depends_on: L10N.T7 L10N.T15a L10N.T15b L10N.T15c L10N.T15d L10N.T15e L10N.T15f L10N.T15g L10N.T15h L10N.T22
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] =webui/l10n/zh-Hans/= and =electron-app/l10n/zh-Hans/= for every =en= namespace, =ide-plugins/vscode/package.nls.zh-cn.json= and =l10n/bundle.l10n.zh-cn.json=, each tree's =_locale.toml= with =review = "machine"= (spec § Translation status and review; assumes D-L10N-3 A), and =l10n/terms/zh-Hans.toml=.
+    - [ ] No file outside this locale's own is changed.
+
+*** Verification
+    - test_name: just l10n-check
+      description: just l10n-check passes with zh-Hans present, so every en message and placeable is there and nothing is left untranslated except glossary terms.
+      status: pending
+    - test_name: l10n_locale_smoke_zh_Hans
+      description: One page per surface rendered in zh-Hans shows no en text outside glossary terms and no clipping.
+      status: pending
+
+** L10N.T25.ja: Japanese catalogs
+   :PROPERTIES:
+   :status: planned
+   :depends_on: L10N.T7 L10N.T15a L10N.T15b L10N.T15c L10N.T15d L10N.T15e L10N.T15f L10N.T15g L10N.T15h L10N.T22
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] The catalogs of L10N.T25.zh_Hans for =ja= (VS Code spelling =ja=), =review = "machine"= (assumes D-L10N-3 A), and =l10n/terms/ja.toml=; no file outside this locale's own changed.
+
+*** Verification
+    - test_name: just l10n-check
+      description: just l10n-check passes with ja present.
+      status: pending
+    - test_name: l10n_locale_smoke_ja
+      description: One page per surface rendered in ja shows no en text outside glossary terms and no clipping of double-width text.
+      status: pending
+
+** L10N.T25.de: German catalogs
+   :PROPERTIES:
+   :status: planned
+   :depends_on: L10N.T7 L10N.T15a L10N.T15b L10N.T15c L10N.T15d L10N.T15e L10N.T15f L10N.T15g L10N.T15h L10N.T22
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] The catalogs of L10N.T25.zh_Hans for =de=, =review = "machine"= (assumes D-L10N-3 A), and =l10n/terms/de.toml=; no file outside this locale's own changed.
+
+*** Verification
+    - test_name: just l10n-check
+      description: just l10n-check passes with de present.
+      status: pending
+    - test_name: l10n_locale_smoke_de
+      description: One page per surface rendered in de shows no en text outside glossary terms and no clipping of long words.
+      status: pending
+
+** L10N.T25.es: Spanish catalogs
+   :PROPERTIES:
+   :status: planned
+   :depends_on: L10N.T7 L10N.T15a L10N.T15b L10N.T15c L10N.T15d L10N.T15e L10N.T15f L10N.T15g L10N.T15h L10N.T22
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] The catalogs of L10N.T25.zh_Hans for =es=, =review = "machine"= (assumes D-L10N-3 A), and =l10n/terms/es.toml=; no file outside this locale's own changed.
+
+*** Verification
+    - test_name: just l10n-check
+      description: just l10n-check passes with es present.
+      status: pending
+    - test_name: l10n_locale_smoke_es
+      description: One page per surface rendered in es shows no en text outside glossary terms.
+      status: pending
+
+** L10N.T25.fr: French catalogs
+   :PROPERTIES:
+   :status: planned
+   :depends_on: L10N.T7 L10N.T15a L10N.T15b L10N.T15c L10N.T15d L10N.T15e L10N.T15f L10N.T15g L10N.T15h L10N.T22
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] The catalogs of L10N.T25.zh_Hans for =fr=, =review = "machine"= (assumes D-L10N-3 A), and =l10n/terms/fr.toml=; no file outside this locale's own changed.
+
+*** Verification
+    - test_name: just l10n-check
+      description: just l10n-check passes with fr present.
+      status: pending
+    - test_name: l10n_locale_smoke_fr
+      description: One page per surface rendered in fr shows no en text outside glossary terms.
+      status: pending
+
+** L10N.T25.pt_BR: Brazilian Portuguese catalogs
+   :PROPERTIES:
+   :status: planned
+   :depends_on: L10N.T7 L10N.T15a L10N.T15b L10N.T15c L10N.T15d L10N.T15e L10N.T15f L10N.T15g L10N.T15h L10N.T22
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] The catalogs of L10N.T25.zh_Hans for =pt-BR= (VS Code spelling =pt-br=), =review = "machine"= (assumes D-L10N-3 A), and =l10n/terms/pt-BR.toml=; no file outside this locale's own changed.
+
+*** Verification
+    - test_name: just l10n-check
+      description: just l10n-check passes with pt-BR present.
+      status: pending
+    - test_name: l10n_locale_smoke_pt_BR
+      description: One page per surface rendered in pt-BR shows no en text outside glossary terms.
+      status: pending
+
+** L10N.T25.bg: Bulgarian catalogs
+   :PROPERTIES:
+   :status: planned
+   :depends_on: L10N.T7 L10N.T15a L10N.T15b L10N.T15c L10N.T15d L10N.T15e L10N.T15f L10N.T15g L10N.T15h L10N.T22
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] The catalogs of L10N.T25.zh_Hans for =bg=, and =l10n/terms/bg.toml=; no file outside this locale's own changed.
+    - [ ] Native review by the in-house reviewer, recorded as =review = "native"= with the reviewer in each tree's =_locale.toml= (assumes D-L10N-3 A).
+
+*** Verification
+    - test_name: just l10n-check
+      description: just l10n-check passes with bg present.
+      status: pending
+    - test_name: l10n_locale_smoke_bg
+      description: One page per surface rendered in bg shows no en text outside glossary terms and no clipping; the picker shows Български without the beta label once review is native.
+      status: pending
+
+** L10N.T29: Pseudo-locale overflow and right-to-left screenshots
+   :PROPERTIES:
+   :status: planned
+   :depends_on: L10N.T15a L10N.T15b L10N.T15c L10N.T15d L10N.T15e L10N.T15f L10N.T15g L10N.T15h L10N.T22
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] A Playwright run rendering every WebUI page and story and the Electron shell's windows under =en-XA= and =ar-XB=, saving screenshots, and failing on clipped or overlapping text and on elements that do not mirror (spec § Tests).
+    - [ ] The literal-string rule and the direction check extended to every file in the namespace map and =electron-app/src= (spec § Source-code checks).
+    - [ ] Defects the run finds fixed, or recorded as findings with the operator's decision.
+
+*** Verification
+    - test_name: l10n_pseudo_locale_screenshots
+      description: The run passes under en-XA and ar-XB for every page and story.
+      negative_control: A fixture story with a fixed-width button and ml-4 fails under en-XA and ar-XB respectively.
+      status: pending
+    - test_name: l10n_direction_classes_everywhere
+      description: The direction check passes over every file of the namespace map.
+      status: pending
+
+** L10N.F1: TUI
+   :PROPERTIES:
+   :status: planned
+   :depends_on: L10N.T5
+   :requires: os.linux
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] The TUI's text in =crates/ah-tui/l10n/en/tui.ftl= through =ah-l10n=; the =KeyboardLocalization= stub in =crates/ah-tui/src/settings.rs= replaced; the spinner's =Alt= text a =tui= message (spec § TUI; assumes D-L10N-4 A).
+    - [ ] Cell-width layout for double-width text; mirrored panel order and alignment under a right-to-left locale.
+    - [ ] The =tui= namespace in the seven first-wave locales (assumes D-L10N-3 A).
+
+*** Verification
+    - test_name: tui_l10n_english_goldens_unchanged
+      description: The TUI's existing golden snapshots pass unchanged with AH_LOCALE=en.
+      status: pending
+    - test_name: tui_l10n_pseudo_snapshots
+      description: TestBackend snapshots under en-XA and ar-XB show no truncated labels and a mirrored layout; one under ja shows aligned double-width text.
+      status: pending
+
+** L10N.F2: Slint launcher and tray
+   :PROPERTIES:
+   :status: planned
+   :depends_on: L10N.T5
+   :requires: os.linux
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] =@tr()= in =crates/ah-background/ui/*.slint= with bundled =.po= catalogs; the Rust side's text in =crates/ah-background/l10n/= (namespace =launcher=); translation selected from =ah-l10n='s locale; a direction property where Slint does not mirror (spec § Slint launcher; assumes D-L10N-4 A).
+    - [ ] The checker extended to =.po= files; the seven first-wave locales (assumes D-L10N-3 A).
+
+*** Verification
+    - test_name: launcher_l10n_locale_selection
+      description: With AH_LOCALE=de the launcher renders German labels; with AH_LOCALE=en, English; screenshots under en-XA and ar-XB show no clipping and a mirrored layout.
+      status: pending
+
+** L10N.F3: macOS app
+   :PROPERTIES:
+   :status: planned
+   :depends_on: L10N.T6
+   :requires: os.macos
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] =Localizable.xcstrings= for =apps/macos/AgentHarbor= with the seven first-wave locales; leading and trailing edges throughout (spec § macOS app and Android terminal).
+    - [ ] The checker extended to =.xcstrings= (glossary and placeable rules).
+
+*** Verification
+    - test_name: macos_l10n_ui_tests
+      description: UI tests in en, de and with the right-to-left pseudo-language show the expected strings and a mirrored layout.
+      status: pending
+
+** L10N.F4: Android terminal
+   :PROPERTIES:
+   :status: planned
+   :depends_on: L10N.T6
+   :requires: os.linux android.sdk
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] =strings.xml= in =values-<qualifier>= for the seven first-wave locales; =android:supportsRtl= and start and end attributes; pseudo-locales on in debug builds; terminal content never translated or mirrored (spec § macOS app and Android terminal).
+    - [ ] The checker extended to =strings.xml=.
+
+*** Verification
+    - test_name: android_l10n_pseudo_locales
+      description: Instrumented screenshots under en-XA and ar-XB show no clipping and a mirrored chrome, with the terminal screen left to right.
+      status: pending
+
+** L10N.F5: Content translation
+   :PROPERTIES:
+   :status: blocked
+   :depends_on: L10N.T8
+   :END:
+
+   Blocked on D-L10N-2: runs under option B or C.
+
+*** Deliverables
+    - [ ] The docs site's pages in the seven first-wave locales, each page marked as machine-translated with a link to its English original, legal and privacy pages excluded (assumes D-L10N-3 A).
+
+*** Verification
+    - test_name: docs_site_translated_pages
+      description: Every translated page builds, links to its English original, and keeps code blocks, commands and glossary terms unchanged.
+      status: pending
