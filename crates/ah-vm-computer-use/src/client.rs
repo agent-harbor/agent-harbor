@@ -100,10 +100,14 @@ impl<S: Read + Write> VncClient<S> {
     /// Sends a non-incremental `FramebufferUpdateRequest` covering the whole
     /// desktop and decodes the resulting `FramebufferUpdate` (Raw or ZRLE).
     ///
-    /// If a capture fails while reading or decoding the update, the
-    /// connection cannot be resynchronized: that capture returns the error,
-    /// and every later one returns [`RfbError::ConnectionBroken`] without
-    /// touching the stream. Reconnect to capture again.
+    /// Server messages other than `FramebufferUpdate` that RFC 6143 allows at
+    /// any time (Bell, ServerCutText, SetColourMapEntries) are skipped.
+    ///
+    /// If a capture fails while writing its request or reading and decoding
+    /// the update, the connection cannot be resynchronized: that capture
+    /// returns the error, and every later one returns
+    /// [`RfbError::ConnectionBroken`] without touching the stream. Reconnect to
+    /// capture again.
     pub fn capture_framebuffer(&mut self) -> Result<Framebuffer> {
         if let Some(reason) = &self.broken {
             return Err(RfbError::ConnectionBroken(reason.clone()));
@@ -115,17 +119,21 @@ impl<S: Read + Write> VncClient<S> {
             (si.width, si.height)
         };
 
+        let result = self.request_and_decode(width, height);
+        if let Err(e) = &result {
+            self.broken = Some(e.to_string());
+        }
+        result
+    }
+
+    /// Write a full-screen `FramebufferUpdateRequest` and decode the update
+    /// that answers it. Any error leaves the stream at an unknown point.
+    fn request_and_decode(&mut self, width: u16, height: u16) -> Result<Framebuffer> {
         rfb::write_framebuffer_update_request(&mut self.stream, false, 0, 0, width, height)?;
         self.stream.flush()?;
-
         let mut fb = Framebuffer::new(width, height);
-        if let Err(e) =
-            self.decoder
-                .read_framebuffer_update(&mut self.stream, &self.pixel_format, &mut fb)
-        {
-            self.broken = Some(e.to_string());
-            return Err(e);
-        }
+        self.decoder
+            .read_framebuffer_update(&mut self.stream, &self.pixel_format, &mut fb)?;
         Ok(fb)
     }
 
@@ -386,8 +394,9 @@ mod tests {
         script.truncate(n - 4);
         script.extend_from_slice(&4u32.to_be_bytes()); // zlib length
         script.extend_from_slice(&[0x78, 0x02, 0, 0]); // fails FCHECK
-        // A well-formed Raw update follows; a client that ignored the error
-        // would now read from the middle of the stream.
+        // A well-formed Raw update follows. A client that ignored the error
+        // would decode it and return an image of a later update than the one
+        // its request asked for; in general it would read mid-rectangle.
         script.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0]);
         script.extend_from_slice(&[0, 255, 0, 0]);
         let mut client = VncClient::new(DuplexMock {
@@ -404,6 +413,56 @@ mod tests {
         let out = client.into_inner().client_to_server;
         let requests = out.windows(2).filter(|w| *w == [3, 0]).count();
         assert_eq!(requests, 1, "only the first capture reached the server");
+    }
+
+    /// A stream whose reads come from a script and whose writes fail once
+    /// `fail_writes` is set, as a broken socket's do.
+    struct FailingWrites {
+        inner: DuplexMock,
+        fail_writes: bool,
+    }
+
+    impl Read for FailingWrites {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.inner.read(buf)
+        }
+    }
+    impl Write for FailingWrites {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.fail_writes {
+                return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "gone"));
+            }
+            self.inner.write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A request that could not be written (in part or at all) leaves the
+    /// server's input at an unknown point too: later captures must not send
+    /// a second request behind it.
+    #[test]
+    fn capture_after_a_failed_request_write_keeps_failing() {
+        let mut client = VncClient::new(FailingWrites {
+            inner: DuplexMock {
+                server_to_client: Cursor::new(server_script_none_auth()),
+                client_to_server: Vec::new(),
+            },
+            fail_writes: false,
+        });
+        client.handshake(None).unwrap();
+        client.stream.fail_writes = true;
+        match client.capture_framebuffer() {
+            Err(RfbError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe),
+            other => panic!("expected the write error, got {other:?}"),
+        }
+        // Even once writes work again, the connection stays refused.
+        client.stream.fail_writes = false;
+        match client.capture_framebuffer() {
+            Err(RfbError::ConnectionBroken(_)) => {}
+            other => panic!("expected ConnectionBroken, got {other:?}"),
+        }
     }
 
     #[test]

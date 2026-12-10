@@ -361,6 +361,9 @@ const MSG_KEY_EVENT: u8 = 4;
 const MSG_POINTER_EVENT: u8 = 5;
 
 const SMSG_FRAMEBUFFER_UPDATE: u8 = 0;
+const SMSG_SET_COLOUR_MAP_ENTRIES: u8 = 1;
+const SMSG_BELL: u8 = 2;
+const SMSG_SERVER_CUT_TEXT: u8 = 3;
 
 /// `PointerEvent` button-mask bit for the left mouse button (RFC 6143 §7.5.5).
 pub const BUTTON_LEFT: u8 = 1 << 0;
@@ -542,12 +545,7 @@ impl FramebufferDecoder {
         pf: &PixelFormat,
         fb: &mut Framebuffer,
     ) -> Result<u16> {
-        let msg_type = read_u8(r)?;
-        if msg_type != SMSG_FRAMEBUFFER_UPDATE {
-            return Err(RfbError::Malformed(format!(
-                "expected FramebufferUpdate (0), got server message type {msg_type}"
-            )));
-        }
+        skip_to_framebuffer_update(r)?;
         let _padding = read_u8(r)?;
         let num_rects = read_u16(r)?;
         let area_limit = MAX_UPDATE_AREA_FACTOR * u64::from(fb.width) * u64::from(fb.height);
@@ -584,6 +582,49 @@ impl FramebufferDecoder {
 /// full-frame rectangle costs a server a few dozen bytes on the wire and the
 /// client a full frame of decoding, and an update may hold 65535 of them.
 pub const MAX_UPDATE_AREA_FACTOR: u64 = 4;
+
+/// Read server messages up to and including the next `FramebufferUpdate`'s
+/// type byte.
+///
+/// RFC 6143 §7.6 lets a server send SetColourMapEntries, Bell and
+/// ServerCutText at any time (TigerVNC sends ServerCutText when the guest's
+/// clipboard changes); none of them concerns the framebuffer, so they are
+/// read and discarded without buffering their contents. Any other type is an
+/// error.
+fn skip_to_framebuffer_update<R: Read>(r: &mut R) -> Result<()> {
+    loop {
+        match read_u8(r)? {
+            SMSG_FRAMEBUFFER_UPDATE => return Ok(()),
+            SMSG_SET_COLOUR_MAP_ENTRIES => {
+                let _padding = read_u8(r)?;
+                let _first_colour = read_u16(r)?;
+                let colours = read_u16(r)?;
+                skip_bytes(r, u64::from(colours) * 6)?; // u16 red, green, blue
+            }
+            SMSG_BELL => {}
+            SMSG_SERVER_CUT_TEXT => {
+                let mut _padding = [0u8; 3];
+                r.read_exact(&mut _padding)?;
+                let len = read_u32(r)?;
+                skip_bytes(r, u64::from(len))?;
+            }
+            other => {
+                return Err(RfbError::Malformed(format!(
+                    "expected FramebufferUpdate (0), got server message type {other}"
+                )));
+            }
+        }
+    }
+}
+
+/// Read and discard exactly `n` bytes.
+fn skip_bytes<R: Read>(r: &mut R, n: u64) -> Result<()> {
+    let skipped = std::io::copy(&mut r.take(n), &mut std::io::sink())?;
+    if skipped != n {
+        return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+    }
+    Ok(())
+}
 
 /// Reject a rectangle that does not lie inside the framebuffer.
 ///
@@ -925,6 +966,45 @@ mod tests {
             wire.extend_from_slice(&v.to_be_bytes());
         }
         wire.extend_from_slice(&encoding.to_be_bytes());
+    }
+
+    /// RFC 6143 §7.6 lets a server send SetColourMapEntries (1), Bell (2) and
+    /// ServerCutText (3, e.g. after a guest clipboard change) at any time; the
+    /// update that follows them is still decoded.
+    #[test]
+    fn server_messages_before_the_update_are_skipped() {
+        let mut wire = vec![2u8]; // Bell
+        wire.extend_from_slice(&[3, 0, 0, 0]); // ServerCutText, 3 padding bytes
+        wire.extend_from_slice(&5u32.to_be_bytes());
+        wire.extend_from_slice(b"hello");
+        wire.extend_from_slice(&[1, 0]); // SetColourMapEntries, padding
+        wire.extend_from_slice(&0u16.to_be_bytes()); // first colour
+        wire.extend_from_slice(&2u16.to_be_bytes()); // two colours, 6 bytes each
+        wire.extend_from_slice(&[0xaa; 12]);
+        wire.extend_from_slice(&[2u8]); // another Bell
+        wire.extend_from_slice(&[0, 0, 0, 1]); // FramebufferUpdate, 1 rect
+        rect_header(&mut wire, 0, 0, 1, 1, 0);
+        wire.extend_from_slice(&[0x00, 0xff, 0x00, 0x00]); // green (B,G,R,X)
+        let mut fb = Framebuffer::new(1, 1);
+        let n = FramebufferDecoder::new()
+            .read_framebuffer_update(&mut Cursor::new(wire), &PixelFormat::rgba_32(), &mut fb)
+            .unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(fb.rgba, vec![0, 255, 0, 255]);
+    }
+
+    /// A server message type the protocol does not define is an error.
+    #[test]
+    fn unknown_server_message_type_is_rejected() {
+        let mut fb = Framebuffer::new(1, 1);
+        match FramebufferDecoder::new().read_framebuffer_update(
+            &mut Cursor::new(vec![9u8, 0, 0, 0]),
+            &PixelFormat::rgba_32(),
+            &mut fb,
+        ) {
+            Err(RfbError::Malformed(m)) => assert!(m.contains("message type 9"), "{m}"),
+            other => panic!("expected Malformed, got {other:?}"),
+        }
     }
 
     /// One row past the bottom edge is rejected, as one column past the right
