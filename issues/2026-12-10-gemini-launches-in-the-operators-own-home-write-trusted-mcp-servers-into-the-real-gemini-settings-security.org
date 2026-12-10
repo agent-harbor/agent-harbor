@@ -1,0 +1,109 @@
+#+TITLE: Gemini launches in the operator's own home write trusted MCP servers into the real =~/.gemini/settings.json= (security)
+
+* Issue
+  :PROPERTIES:
+  :status: fixed on this branch; landing held for the operator (security)
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 644311274 (=agents=, code read); present since 1c874aca3a (2025-12-11, "feat(ah-agents): Implement MCP translation for Gemini adapter")
+  :found_by: audit audit-ah-3p-b (its branch =audit/ah-3p-b-1210= was not on origin when this record was written; this record stands in for it)
+  :area: =crates/ah-agents/src/gemini.rs= (=GeminiAgent::prepare_launch=, =GeminiAgent::configure_mcp_servers=)
+  :kind: security
+  :related: [[file:../specs/Shared-Agent-Configuration/README.md][Shared-Agent-Configuration/README.md]] § "Delivery: where translated artifacts go", [[file:../specs/3rd-Party-Agents/Gemini-CLI.md][Gemini-CLI.md]] § MCP "Configuration File Integration", [[file:2026-12-04-headless-gemini-launches-trust-the-whole-workspace-so-the-repositorys-gemini-hooks-and-mcp-servers-run-without-consent-security.org][2026-12-04 headless Gemini launches trust the workspace]]
+  :END:
+
+* Observed
+
+  =GeminiAgent::prepare_launch= called =configure_mcp_servers= whenever
+  =config.mcp_servers= was non-empty, with no check of which home the launch
+  runs in. =configure_mcp_servers= read =<home_dir>/.gemini/settings.json=,
+  merged the servers into =mcpServers= with
+  ="trust": !config.interactive= (=true= for every non-interactive launch,
+  which makes Gemini CLI run each of the server's tools without
+  confirmation), and wrote the file back.
+
+  For a launch whose =home_dir= is the operator's own home
+  (=AgentLaunchConfig::uses_isolated_home()= false: =ah agent start= /
+  =ah task= with Gemini without an isolated home, and MCP servers from
+  =--mcp-config= or a convenience flag), that file is the operator's real
+  =~/.gemini/settings.json=. Nothing removes the servers afterwards, so they
+  stay, trusted, in every later Gemini CLI session on the host, including the
+  ones Agent Harbor did not launch. The write also rewrote the whole file
+  (re-serialised, formatting lost), and a settings file that failed to parse
+  was replaced by ={}= plus the servers, dropping the operator's settings.
+
+  The skills, compaction-hook and notification-hook paths of the same launch
+  already checked =using_custom_home= and wrote nothing into the real home;
+  the MCP path did not. The MiniMax Code and ZCode launchers refuse MCP
+  servers on such a launch.
+
+* Expected
+
+  Shared-Agent-Configuration README § Delivery: "When the only native
+  location is the user's own home on a host where the session shares that
+  home (an unsandboxed local launch), Agent Harbor does *not* write there"
+  (=no-session-private-location=). MCP servers, and their trust flag, go only
+  into a session-private Gemini home.
+
+* Fix (this branch)
+
+  - =prepare_launch= refuses a launch that asks for MCP servers while running
+    in the caller's own home, before anything is written, with a
+    =ConfigurationError= that names the servers and asks for an isolated
+    home (the wording MiniMax Code and ZCode use for the same request).
+  - =configure_mcp_servers= itself refuses such a home as well (defence in
+    depth), so a future call site cannot bring the write back.
+  - A launch with a session-private home is unchanged: its servers go into
+    that home's =settings.json=, trusted for a non-interactive launch, and
+    are activated with =--allowed-mcp-server-names=.
+  - =specs/3rd-Party-Agents/Gemini-CLI.md= now says the servers go into the
+    session home's settings and that a real-home launch with servers is
+    refused.
+
+  Refusal, not a silent omission (the skills path's behaviour), because the
+  servers are always asked for explicitly (=--mcp-config=, convenience
+  flags), and a session started without tools it was told it has fails in a
+  way the operator cannot see. This is an owner decision; see below.
+
+* Tests (=crates/ah-agents/src/gemini.rs=, module =tests=)
+
+  Each uses a temporary directory as =HOME= / =_AH_TEST_HOME=
+  (=test_support::EnvVarGuard::set_home=); the machine's own home is never
+  read or written.
+
+  - =test_host_home_launch_does_not_write_mcp_servers_into_real_settings=:
+    a real-home launch with a stdio and an HTTP server, interactive and not,
+    with no settings file and with an operator's own one. The launch is
+    refused; an absent =settings.json= (and =~/.gemini=) stays absent; an
+    existing one stays byte-identical; no file under the home mentions
+    ="trust"=.
+  - =test_configure_mcp_servers_refuses_the_real_home=: the writer refuses
+    the caller's own home and creates nothing there.
+  - =test_session_home_launch_writes_mcp_servers_into_session_settings=: a
+    session home still gets both servers with ="trust": true= and the
+    =--allowed-mcp-server-names= activation; the (temporary) real home gets
+    nothing.
+
+  Red at 644311274 (the tests on the unfixed code), green with the fix; the
+  mutation that removes the guards turns them red again. The runs, with
+  their commits, are in the commit message of the fix.
+
+* For the operator: hosts where earlier launches already wrote servers
+
+  Out of scope for this change (nothing here edits a real home). On any host
+  where Gemini was launched by Agent Harbor in the operator's own home with
+  MCP servers (since 1c874aca3a), check =~/.gemini/settings.json= under
+  =mcpServers= for entries Agent Harbor added: they carry a ="cwd"= (stdio)
+  set to a past task's working directory, a ="timeout"= (600000 when none was
+  given) and a ="trust"= flag. Remove the ones you did not add yourself, or
+  at least set their ="trust"= to =false=. Also compare the file with any
+  backup: a settings file that did not parse at the time was replaced.
+
+* Decisions left open
+
+  - Refuse (this fix) or start the launch without its MCP servers and report
+    them =unsupported= (=no-session-private-location=), as Gemini skills are
+    handled?
+  - Should Gemini MCP servers on a real-home launch be delivered through a
+    session-owned file the launch names (rule 1 of § Delivery), for example
+    Gemini CLI's system-settings override (=GEMINI_CLI_SYSTEM_SETTINGS_PATH=),
+    instead of being refused? Not measured here.

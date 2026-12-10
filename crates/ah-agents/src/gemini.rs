@@ -223,7 +223,19 @@ impl GeminiAgent {
     /// - SSE servers use `url` field
     /// - Stdio servers use `command`, `args`, and `cwd` fields
     /// - Returns list of newly added/updated server names
+    ///
+    /// Only a session-private Gemini home is ever written. A non-interactive
+    /// launch marks each server `"trust": true` (every tool call runs without
+    /// confirmation), and Gemini CLI reads user-level MCP servers only from
+    /// `~/.gemini/settings.json`, so a write into the caller's own home would
+    /// leave trusted servers in every later Gemini session Agent Harbor did
+    /// not launch, and nothing removes them. Such a home is refused here
+    /// (Shared-Agent-Configuration README, "Delivery": no
+    /// session-private location), whatever the caller checked before.
     async fn configure_mcp_servers(&self, config: &AgentLaunchConfig) -> AgentResult<Vec<String>> {
+        if !config.uses_isolated_home() {
+            return Err(Self::mcp_servers_need_isolated_home(config));
+        }
         let gemini_config_dir = self.config_dir(&config.home_dir);
         tokio::fs::create_dir_all(&gemini_config_dir).await.map_err(|e| {
             AgentError::ConfigCreationFailed(format!("Failed to create .gemini dir: {}", e))
@@ -342,6 +354,19 @@ impl GeminiAgent {
         );
 
         Ok(new_server_names)
+    }
+
+    /// The refusal of MCP servers on a launch that uses the caller's own home
+    /// (see [`Self::configure_mcp_servers`]), naming the servers and the way
+    /// out, in the words MiniMax Code and ZCode use for the same request.
+    fn mcp_servers_need_isolated_home(config: &AgentLaunchConfig) -> AgentError {
+        let names: Vec<&str> = config.mcp_servers.iter().map(|s| s.name.as_str()).collect();
+        AgentError::ConfigurationError(format!(
+            "Gemini CLI reads MCP servers only from ~/.gemini/settings.json, so a launch that \
+             uses your own home cannot add MCP servers ({}): Agent Harbor does not write them \
+             (or their trust flag) into your own Gemini settings; launch it with an isolated home",
+            names.join(", ")
+        ))
     }
 
     /// Get structured Gemini CLI status information
@@ -1143,7 +1168,18 @@ impl AgentExecutor for GeminiAgent {
             }
         }
 
-        // Configure MCP servers if specified
+        // Configure MCP servers if specified. They go only into a session
+        // home's settings.json: a launch in the operator's own home has no
+        // session-private location for them (the same condition the skills,
+        // compaction and notification paths above and below check), and the
+        // only place Gemini CLI would read them from is the operator's real
+        // `~/.gemini/settings.json`, where they (trusted, for a
+        // non-interactive launch) would outlive the session. The servers were
+        // asked for explicitly, so the launch is refused rather than started
+        // without them, as MiniMax Code and ZCode refuse the same request.
+        if !config.mcp_servers.is_empty() && !using_custom_home {
+            return Err(Self::mcp_servers_need_isolated_home(&config));
+        }
         let new_server_names = if !config.mcp_servers.is_empty() {
             info!(
                 "Configuring {} MCP servers for Gemini CLI",
@@ -1796,6 +1832,248 @@ mod tests {
         let error = agent.prepare_launch(config).await.unwrap_err();
         assert!(error.to_string().contains("session HOME"), "{error}");
         assert!(!real_home.path().join(".gemini").join("settings.json").exists());
+    }
+
+    /// One server of each transport the launcher translates: the stdio form
+    /// carries `cwd`, the HTTP one Gemini's own `httpUrl`.
+    fn mcp_servers_of_every_transport() -> Vec<crate::mcp_config::McpServerConfig> {
+        vec![
+            crate::mcp_config::McpServerConfig {
+                name: "ah-stdio".to_string(),
+                transport_type: crate::mcp_config::McpTransportType::Stdio,
+                command: Some("ah-mcp".to_string()),
+                args: Some(vec!["serve".to_string()]),
+                url: None,
+                env: None,
+                headers: None,
+                timeout: None,
+                tools: None,
+            },
+            crate::mcp_config::McpServerConfig {
+                name: "ah-http".to_string(),
+                transport_type: crate::mcp_config::McpTransportType::Http,
+                command: None,
+                args: None,
+                url: Some("http://127.0.0.1:9".to_string()),
+                env: None,
+                headers: None,
+                timeout: Some(1000),
+                tools: None,
+            },
+        ]
+    }
+
+    /// The program and arguments `prepare_launch` produced, as strings.
+    fn launch_args(cmd: &tokio::process::Command) -> Vec<String> {
+        std::iter::once(cmd.as_std().get_program())
+            .chain(cmd.as_std().get_args())
+            .map(|s| s.to_string_lossy().to_string())
+            .collect()
+    }
+
+    /// Every file under `root` whose contents mention a `"trust"` key, as
+    /// paths relative to `root`. Used to prove that no trusted MCP server
+    /// definition landed anywhere in a home the session does not own.
+    fn files_mentioning_trust(root: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                if kind.is_dir() {
+                    pending.push(path);
+                } else if kind.is_file()
+                    && std::fs::read_to_string(&path).is_ok_and(|text| text.contains("\"trust\""))
+                {
+                    found.push(path.strip_prefix(root).unwrap_or(&path).to_path_buf());
+                }
+            }
+        }
+        found
+    }
+
+    /// Security (Gemini MCP real home): a launch that runs in the operator's
+    /// own HOME has no session-private Gemini settings file, so its MCP
+    /// servers cannot be delivered (Shared-Agent-Configuration README,
+    /// "Delivery", reason `no-session-private-location`). The servers were
+    /// asked for explicitly, so the launch is refused rather than started
+    /// without them, as MiniMax Code and ZCode refuse the same request and
+    /// as this launcher refuses the compaction hook. The real
+    /// `~/.gemini/settings.json` stays byte-identical whether or not it
+    /// existed, and no `"trust": true` server is persisted in it.
+    ///
+    /// The "real" home is a temporary directory the test points `HOME` (and
+    /// `_AH_TEST_HOME`) at; the machine's own home is never read or written.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_host_home_launch_does_not_write_mcp_servers_into_real_settings() {
+        use crate::test_support::EnvVarGuard;
+        // An operator's own settings: their auth choice, a server of their
+        // own, and formatting no serializer would reproduce byte for byte.
+        let existing = "{ \"security\": {\"auth\": {\"selectedType\": \"oauth-personal\"}},\n\
+                        \t\"mcpServers\": {\"mine\": {\"command\": \"my-server\"}} }\n";
+        for (preexisting, interactive) in [
+            (None, false),
+            (None, true),
+            (Some(existing), false),
+            (Some(existing), true),
+        ] {
+            let real_home = tempfile::tempdir().unwrap();
+            let work = tempfile::tempdir().unwrap();
+            let gemini_dir = real_home.path().join(".gemini");
+            let settings_path = gemini_dir.join("settings.json");
+            if let Some(contents) = preexisting {
+                std::fs::create_dir_all(&gemini_dir).unwrap();
+                std::fs::write(&settings_path, contents).unwrap();
+            }
+            let _home_guard = EnvVarGuard::set_home(real_home.path());
+            let agent = GeminiAgent {
+                binary_path: "true".to_string(),
+            };
+            let config = AgentLaunchConfig::new(real_home.path())
+                .working_dir(work.path())
+                .copy_credentials(false)
+                .interactive(interactive)
+                .prompt("test prompt")
+                .mcp_servers(mcp_servers_of_every_transport());
+            assert!(
+                !config.uses_isolated_home(),
+                "the test home must read as the real one"
+            );
+
+            let outcome = agent.prepare_launch(config).await;
+
+            // The real home first: that is the security property.
+            match preexisting {
+                Some(contents) => assert_eq!(
+                    std::fs::read(&settings_path).unwrap(),
+                    contents.as_bytes(),
+                    "the real settings.json changed (interactive={interactive})"
+                ),
+                None => {
+                    assert!(
+                        !settings_path.exists(),
+                        "a real settings.json was created (interactive={interactive}): {}",
+                        std::fs::read_to_string(&settings_path).unwrap_or_default()
+                    );
+                    assert!(
+                        !gemini_dir.exists(),
+                        "a real ~/.gemini was created (interactive={interactive})"
+                    );
+                }
+            }
+            // The operator's own settings above carry no trust flag, so any
+            // file mentioning one was written by this launch.
+            assert_eq!(
+                files_mentioning_trust(real_home.path()),
+                Vec::<PathBuf>::new(),
+                "a trust flag was written into the real home (interactive={interactive})"
+            );
+            // Then the outcome: refused, with a message that says why.
+            match &outcome {
+                Err(AgentError::ConfigurationError(message)) => assert!(
+                    message.contains("MCP") && message.contains("isolated home"),
+                    "the refusal names what was refused and the way out: {message}"
+                ),
+                other => panic!(
+                    "a real-home launch with MCP servers is refused \
+                     (preexisting={}, interactive={interactive}): {:?}",
+                    preexisting.is_some(),
+                    other.as_ref().map(launch_args)
+                ),
+            }
+        }
+    }
+
+    /// Defence in depth for the launch guard above: the writer itself refuses
+    /// a home that is the caller's own, so no future call site can bring the
+    /// real-home write back, and leaves that home untouched.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_configure_mcp_servers_refuses_the_real_home() {
+        use crate::test_support::EnvVarGuard;
+        let real_home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let _home_guard = EnvVarGuard::set_home(real_home.path());
+        let agent = GeminiAgent {
+            binary_path: "true".to_string(),
+        };
+        let config = AgentLaunchConfig::new(real_home.path())
+            .working_dir(work.path())
+            .interactive(false)
+            .mcp_servers(mcp_servers_of_every_transport());
+
+        let outcome = agent.configure_mcp_servers(&config).await;
+
+        assert!(
+            matches!(outcome, Err(AgentError::ConfigurationError(_))),
+            "configure_mcp_servers wrote into the real home: {outcome:?}"
+        );
+        assert!(
+            !real_home.path().join(".gemini").exists(),
+            "{:?}",
+            files_mentioning_trust(real_home.path())
+        );
+    }
+
+    /// The other half of the guard: a launch with a session-private Gemini
+    /// home still gets its MCP servers, trusted for a non-interactive launch,
+    /// in that home's settings, and activated by name. The operator's real
+    /// home (a temporary `HOME` here) gets nothing.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_session_home_launch_writes_mcp_servers_into_session_settings() {
+        use crate::test_support::EnvVarGuard;
+        let real_home = tempfile::tempdir().unwrap();
+        let session_home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let _home_guard = EnvVarGuard::set_home(real_home.path());
+        let agent = GeminiAgent {
+            binary_path: "true".to_string(),
+        };
+        let config = AgentLaunchConfig::new(session_home.path())
+            .working_dir(work.path())
+            .copy_credentials(false)
+            .interactive(false)
+            .prompt("test prompt")
+            .mcp_servers(mcp_servers_of_every_transport());
+        assert!(config.uses_isolated_home());
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+
+        let settings: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(session_home.path().join(".gemini").join("settings.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(settings["mcpServers"]["ah-stdio"]["command"], "ah-mcp");
+        assert_eq!(settings["mcpServers"]["ah-stdio"]["trust"], true);
+        assert_eq!(
+            settings["mcpServers"]["ah-http"]["httpUrl"],
+            "http://127.0.0.1:9"
+        );
+        assert_eq!(settings["mcpServers"]["ah-http"]["trust"], true);
+
+        let args = launch_args(&cmd);
+        let flag = args
+            .iter()
+            .position(|arg| arg == "--allowed-mcp-server-names")
+            .unwrap_or_else(|| panic!("servers not activated: {args:?}"));
+        let mut names: Vec<&str> = args[flag + 1].split(',').collect();
+        names.sort_unstable();
+        assert_eq!(names, ["ah-http", "ah-stdio"]);
+
+        assert!(
+            !real_home.path().join(".gemini").exists(),
+            "the session launch wrote into the real home: {:?}",
+            files_mentioning_trust(real_home.path())
+        );
     }
 
     /// Verifies agent name returns "gemini".

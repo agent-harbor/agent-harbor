@@ -110,10 +110,18 @@ Agent Harbor configures MCP servers programmatically through the `AgentLaunchCon
    - `timeout`: Request timeout in milliseconds (default: 600,000ms = 10 minutes)
 
 2. **Configuration File Integration**: When MCP servers are configured:
-   - Server definitions are appended to `~/.gemini/settings.json` under the `mcpServers` key
+   - Server definitions are appended to the **session home's** `~/.gemini/settings.json` under the `mcpServers` key
    - Existing MCP servers in settings.json are preserved
    - New servers are added or update existing servers with the same name
    - A `trust` field is automatically set: `true` for non-interactive mode (bypasses tool confirmations), `false` for interactive mode
+   - A launch that runs in the operator's own home has no session-private
+     settings file (Shared-Agent-Configuration README § Delivery,
+     `no-session-private-location`): Agent Harbor never writes MCP servers,
+     or their `trust` flag, into the operator's real `~/.gemini/settings.json`,
+     where they would outlive the session and run trusted in Gemini sessions
+     it did not launch. Such a launch with MCP servers is refused with a
+     message that names them and asks for an isolated home, as the MiniMax
+     Code and ZCode launchers refuse the same request
 
 3. **Gemini-Specific Field Mappings**:
    - **HTTP servers**: Use `httpUrl` field (Gemini-specific, not standard `url`)
