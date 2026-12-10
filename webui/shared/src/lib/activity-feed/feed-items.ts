@@ -69,9 +69,10 @@ export interface FeedAuthor {
   /** The shown identity: a human's account id, a sub-agent's spawn call. */
   id?: string;
   /**
-   * The identity rows group and colour by, when it is not `id`: a human with
-   * no account id by their name, the Unknown author by a key no name takes.
-   * Never shown; read it through `authorIdentity`.
+   * The identity rows group and colour by, when it is not `id`: an
+   * operator's account id (`id:…`) or, with none, their name (`name:…`), so
+   * a name never takes another person's identity; the Unknown author's key
+   * is one neither prefix makes. Never shown; read it through `authorIdentity`.
    */
   key?: string;
   /** `operator` only: 0..7, the `--author-operator-N` token (FST-4). */
@@ -874,10 +875,13 @@ function factsOf(item: FeedItem, raw: AnyEvent[], own: AnyEvent[]): FeedFact[] {
   add('Row id', item.id, true);
   add('Status', item.failed ? `${item.state} · ${plural(item.failed, 'failed call')}` : item.state);
   if (author.role === 'subagent') {
-    add('Sub-agent', `${author.name}${author.id ? ` · ${author.id}` : ''}`);
+    add('Sub-agent', `${author.name}${shownAuthorId(author) ? ` · ${author.id}` : ''}`);
     if (item.subagentName && item.subagentName !== author.name) add('Task', item.subagentName);
   } else {
-    add('Author', `${author.name}${author.id ? ` · ${author.id}` : ''} (${author.role})`);
+    add(
+      'Author',
+      `${author.name}${shownAuthorId(author) ? ` · ${author.id}` : ''} (${author.role})`,
+    );
   }
   if (item.model) {
     add(
@@ -1070,11 +1074,28 @@ function hasOtherHuman(
 }
 
 /**
+ * An operator's key: an account id and a name live apart (`id:`, `name:`), so
+ * a name that equals another operator's account id is another person.
+ */
+const accountKey = (id: string) => `id:${id}`;
+const nameKey = (name: string) => `name:${name}`;
+
+/**
  * The colour key of the operator rows whose author is unknown: one colour
- * for all of them, under a key no account id takes. It is never the
+ * for all of them, under a key neither prefix above makes. It is never the
  * author's `id`: an Unknown author has none to show.
  */
 const UNKNOWN_OPERATOR_KEY = ':unknown';
+
+/** Who an author is for grouping, lanes and colour: its key, else its id, else its name. */
+export function authorIdentity(author: FeedAuthor): string {
+  return author.key ?? author.id ?? author.name;
+}
+
+/** The id to show beside an author's name: none when it is the name itself. */
+export function shownAuthorId(author: FeedAuthor): string | undefined {
+  return author.id && author.id !== author.name ? author.id : undefined;
+}
 
 /**
  * A user input's author (FST-1). The viewer's account id makes it `self`;
@@ -1083,11 +1104,6 @@ const UNKNOWN_OPERATOR_KEY = ':unknown';
  * it is an `operator` named by its user name, or "Unknown" (initials `?`)
  * when it carries none. A display name never makes a row `self`.
  */
-/** Who an author is for grouping, lanes and colour: its key, else its id, else its name. */
-export function authorIdentity(author: FeedAuthor): string {
-  return author.key ?? author.id ?? author.name;
-}
-
 function humanAuthor(event: AnyEvent, ctx: Context): FeedAuthor {
   const userId = str(event['user_id']).trim();
   const userName = str(event['user_name']).trim();
@@ -1101,7 +1117,7 @@ function humanAuthor(event: AnyEvent, ctx: Context): FeedAuthor {
       role: 'operator',
       name: 'Unknown',
       key: UNKNOWN_OPERATOR_KEY,
-      operatorIndex: operatorIndexOf(UNKNOWN_OPERATOR_KEY, ctx),
+      operatorIndex: operatorIndexOf(UNKNOWN_OPERATOR_KEY, UNKNOWN_OPERATOR_KEY, ctx),
       initials: '?',
     };
   }
@@ -1110,8 +1126,8 @@ function humanAuthor(event: AnyEvent, ctx: Context): FeedAuthor {
     return {
       role: 'operator',
       name,
-      key: name,
-      operatorIndex: operatorIndexOf(name, ctx),
+      key: nameKey(name),
+      operatorIndex: operatorIndexOf(nameKey(name), name, ctx),
       initials: initialsOf(name),
     };
   }
@@ -1123,22 +1139,27 @@ function operatorAuthor(id: string, name: string, ctx: Context): FeedAuthor {
     role: 'operator',
     name,
     id,
-    operatorIndex: operatorIndexOf(id, ctx),
+    key: accountKey(id),
+    operatorIndex: operatorIndexOf(accountKey(id), id, ctx),
     initials: initialsOf(name),
   };
 }
 
-/** An operator's colour index (FST-4), by its identity, filled in transcript order. */
-function operatorIndexOf(id: string, ctx: Context): number {
-  let index = ctx.operatorIndex.get(id);
+/**
+ * An operator's colour index (FST-4): one per key, filled in transcript
+ * order; the first pick hashes the bare identity (`hashed`), so the prefixes
+ * of the keys change no colour.
+ */
+function operatorIndexOf(key: string, hashed: string, ctx: Context): number {
+  let index = ctx.operatorIndex.get(key);
   if (index === undefined) {
     const taken = new Set(ctx.operatorIndex.values());
     // The first tier (0..3, tokens.css) by hash; a second operator on a taken
     // index takes the next free one (FEED-4), and only a fifth operator and up
     // reaches the second tier (4..7).
-    index = fnv1a(id) % 4;
+    index = fnv1a(hashed) % 4;
     for (let step = 0; step < 8 && taken.has(index); step++) index = (index + 1) % 8;
-    ctx.operatorIndex.set(id, index);
+    ctx.operatorIndex.set(key, index);
   }
   return index;
 }

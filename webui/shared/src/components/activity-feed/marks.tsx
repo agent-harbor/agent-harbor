@@ -13,6 +13,7 @@ import { Match, Show, Switch, createContext, useContext, type JSX } from 'solid-
 
 import {
   modelTooltip,
+  shownAuthorId,
   type FeedAuthor,
   type FeedModel,
 } from '../../lib/activity-feed/feed-items.js';
@@ -233,7 +234,9 @@ export function PersonMark(props: PersonMarkProps) {
     <span
       role="img"
       aria-label={props.author.name}
-      title={props.author.id ? `${props.author.name}\n${props.author.id}` : props.author.name}
+      title={
+        shownAuthorId(props.author) ? `${props.author.name}\n${props.author.id}` : props.author.name
+      }
       data-testid="activity-person-mark"
       data-author={props.author.role}
       class={props.label ? undefined : props.class}

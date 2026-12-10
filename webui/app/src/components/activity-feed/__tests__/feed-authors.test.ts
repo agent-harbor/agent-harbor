@@ -15,6 +15,7 @@ import { describe, expect, it } from 'vitest';
 import { DEFAULT_VERBOSITY } from '@agent-harbor/webui-shared/lib/activity-presentation';
 import {
   authorIdentity,
+  shownAuthorId,
   toFeedItems,
   walkItems,
   type FeedItem,
@@ -174,6 +175,26 @@ describe('the edges of authorship (FST-1)', () => {
     expect(rows[0]!.facts.find(fact => fact.label === 'Author')?.value).toBe('Unknown (operator)');
   });
 
+  it("keeps a name apart from the Unknown key and from another operator's account id", () => {
+    const rows = humanRows([
+      userInput(0, 'Use the staging database', ALICE),
+      userInput(5, 'Skip the slow suite'),
+      userInput(10, 'And the lint', { user_name: ':unknown' }),
+      userInput(15, 'And the docs', { user_name: ALICE.user_id }),
+    ]);
+    const [alice, unknown, colon, aliasOfAlice] = rows.map(row => row.author);
+    const identities = [alice!, unknown!, colon!, aliasOfAlice!].map(authorIdentity);
+    expect(new Set(identities).size).toBe(4);
+    expect(new Set([alice, unknown, colon, aliasOfAlice].map(a => a!.operatorIndex)).size).toBe(4);
+  });
+
+  it('shows an operator known only by account id by that id once', () => {
+    const [bob] = humanRows([userInput(0, 'Ship it', { user_id: 'acct-bob-42' })]);
+    expect(bob!.author).toMatchObject({ role: 'operator', name: 'acct-bob-42', id: 'acct-bob-42' });
+    expect(shownAuthorId(bob!.author)).toBeUndefined();
+    expect(bob!.facts.find(fact => fact.label === 'Author')?.value).toBe('acct-bob-42 (operator)');
+  });
+
   it('keeps the Unknown author apart from an operator named "Unknown"', () => {
     const rows = humanRows([
       userInput(0, 'Use the staging database', ALICE),
@@ -194,7 +215,7 @@ describe('the edges of authorship (FST-1)', () => {
     ]);
     expect(jordan!.author).toMatchObject({ role: 'operator', name: 'Jordan Lee', initials: 'JL' });
     expect(jordan!.author.id).toBeUndefined();
-    expect(authorIdentity(jordan!.author)).toBe('Jordan Lee');
+    expect(shownAuthorId(jordan!.author)).toBeUndefined();
     expect(jordan!.facts.find(fact => fact.label === 'Author')?.value).toBe(
       'Jordan Lee (operator)',
     );
