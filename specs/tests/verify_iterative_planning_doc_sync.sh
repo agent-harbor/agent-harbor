@@ -17,6 +17,17 @@
 #   - ah-lib/workflows/milestone-plan-review.md carries the parallel
 #     single-pass review banner with links to the sub-agent templates.
 #
+# And, for IP-M15 (verify_outer_agent_prompt_covers_sub_agent_failure):
+#   - ah-lib/workflows/iterative-planning/outer-agent.md tells the agent
+#     how to handle a failed sub-agent (specs/Iterative-Planning-Risks.md
+#     R5): retry the dispatch or continue with the surviving reviewer,
+#     record the failure in the iteration log, never count a round with a
+#     failed reviewer as clean, and report a session whose discovery or
+#     draft did not complete as incomplete in Phase F. Two controls run
+#     the same check on altered copies of the prompt and require it to
+#     fail: one without the failed-sub-agent principle, one without the
+#     sentence that a round with a failed reviewer is not clean.
+#
 # Idempotent: run as many times as you like, never mutates anything.
 # Exits 0 on success, 1 on the first failed assertion.
 
@@ -146,6 +157,89 @@ for t in outer-agent.md discovery.md structural-review.md technical-review.md; d
     fail "linked iterative-planning template missing: ${ITER_DIR}/${t}"
 done
 pass "all linked iterative-planning templates exist on disk"
+
+# ---- verify_outer_agent_prompt_covers_sub_agent_failure (IP-M15) ----
+#
+# specs/Iterative-Planning-Risks.md R5 puts sub-agent failure inside a
+# planning session on the outer agent. The prompt carries that as an
+# operating principle headed "A failed sub-agent ...", and Phase F carries
+# the incomplete-session report. Markdown wraps sentences across lines, so
+# each section is flattened to one lower-case line with single spaces
+# before its phrases are matched.
+
+OUTER_AGENT="${ITER_DIR}/outer-agent.md"
+
+# Print the lines of the section of markdown file $1 whose heading line
+# matches the extended regex $2, up to (not including) the next heading.
+md_section() {
+  awk -v pat="$2" '
+    /^#+ / && on { exit }
+    $0 ~ pat { on = 1 }
+    on { print }
+  ' "$1"
+}
+
+# Flatten stdin to one lower-case line with single spaces.
+flatten() {
+  tr '\n' ' ' | tr -s '[:space:]' ' ' | tr '[:upper:]' '[:lower:]'
+}
+
+# Print one line per R5 requirement that outer-agent prompt file $1 does
+# not state; print nothing when it states them all.
+sub_agent_failure_gaps() {
+  local principle phase_f phrase
+  principle="$(md_section "$1" '^### [0-9]+[.] A failed sub-agent' | flatten)"
+  phase_f="$(md_section "$1" '^### Phase F' | flatten)"
+  if [[ -z "${principle}" ]]; then
+    echo "no operating principle headed 'A failed sub-agent'"
+    return 0
+  fi
+  for phrase in \
+    'retry the failed dispatch' \
+    "continue with the surviving reviewer's report" \
+    'record the failure in the iteration log' \
+    'never count a review round with a failed reviewer as a clean round' \
+    "phase a's discovery or phase b's draft does not complete" \
+    'report the session as incomplete in phase f'; do
+    [[ "${principle}" == *"${phrase}"* ]] ||
+      echo "failed-sub-agent principle does not say: ${phrase}"
+  done
+  [[ "${phase_f}" == *'incomplete'* ]] ||
+    echo "Phase F does not report an incomplete session"
+  [[ "${phase_f}" == *'failed reviewer'* ]] ||
+    echo "Phase F does not name rounds that were not clean because a reviewer failed"
+}
+
+[[ -f "${OUTER_AGENT}" ]] || fail "missing file: ${OUTER_AGENT}"
+gaps="$(sub_agent_failure_gaps "${OUTER_AGENT}")"
+[[ -z "${gaps}" ]] ||
+  fail "outer-agent.md does not cover a failed sub-agent (R5):
+${gaps}"
+pass "outer-agent.md tells the agent how to handle a failed sub-agent (R5)"
+
+# Controls: the check must fail on the prompt without the principle, and
+# on the prompt without the sentence that a round with a failed reviewer
+# is not clean. A check that passes on either copy proves nothing.
+control_dir="$(mktemp -d)"
+trap 'rm -rf "${control_dir}"' EXIT
+
+awk '
+  /^#+ / { skip = ($0 ~ /^### [0-9]+\. A failed sub-agent/) }
+  !skip { print }
+' "${OUTER_AGENT}" >"${control_dir}/without-principle.md"
+gaps="$(sub_agent_failure_gaps "${control_dir}/without-principle.md")"
+[[ -n "${gaps}" ]] ||
+  fail "control: the R5 check passes on outer-agent.md without its failed-sub-agent principle"
+pass "control: the R5 check fails on outer-agent.md without its failed-sub-agent principle"
+
+perl -0pe 's/never\s+count\s+a\s+review\s+round\s+with\s+a\s+failed\s+reviewer\s+as\s+a\s+clean\s+round//gi' \
+  "${OUTER_AGENT}" >"${control_dir}/without-not-clean.md"
+cmp -s "${OUTER_AGENT}" "${control_dir}/without-not-clean.md" &&
+  fail "control: outer-agent.md has no not-clean sentence to remove"
+gaps="$(sub_agent_failure_gaps "${control_dir}/without-not-clean.md")"
+[[ "${gaps}" == *'failed reviewer as a clean round'* ]] ||
+  fail "control: the R5 check passes on outer-agent.md without its not-clean sentence"
+pass "control: the R5 check fails on outer-agent.md without its not-clean sentence"
 
 printf '\nAll assertions passed.\n'
 exit 0

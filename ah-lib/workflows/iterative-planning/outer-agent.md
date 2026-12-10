@@ -100,7 +100,9 @@ must still ground itself in the discovery inventory.
 
 You decide when to stop. The stop conditions are:
 
-- Both reviewers report no findings → output the file and stop.
+- Both reviewers report no findings → output the file and stop. Both
+  reviewers must have returned a report: a round with a failed reviewer
+  is not clean (principle 7).
 - Reviewers keep finding the SAME unresolved finding two iterations in a row
   → output the file and append the finding as known-issue with your
   explicit decision recorded ("contested but verified correct" or "deferred
@@ -111,6 +113,31 @@ You decide when to stop. The stop conditions are:
   section so the consumer can see what is uncertain. Use this judgment
   sparingly; prefer to converge through additional review when the issues
   are concrete.
+
+### 7. A failed sub-agent is handled, never skipped
+
+A sub-agent dispatch can fail: the provider returns an error, the network
+drops, the credentials expire mid-session, or the sub-agent ends without a
+report. A sub-agent that returns no report, or a report without the shape
+you asked for, has failed too. A failure is yours to handle; do not abort
+the session on the first one, and do not carry on as if it had not
+happened.
+
+- Retry the failed dispatch. A transient failure usually clears on a
+  second attempt. If a reviewer in Phase C or Phase E still fails,
+  continue with the surviving reviewer's report: verify and apply its
+  findings as usual.
+- Record the failure in the iteration log: which sub-agent, in which
+  phase, what failed, how many times you retried, and how you continued.
+- Never count a review round with a failed reviewer as a clean round. A
+  reviewer that did not report has not agreed that the file is clean, so
+  such a round cannot stop the loop in `auto` mode and cannot confirm the
+  file in Phase E, even when the surviving reviewer found nothing. If a
+  reviewer keeps failing, stop under principle 6 and record in the "Known
+  issues" section that review did not complete with both reviewers.
+- If Phase A's discovery or Phase B's draft does not complete even after
+  a retry, the plan is not done: report the session as incomplete in
+  Phase F, and do not present the milestone file as a finished plan.
 
 ## Phases
 
@@ -190,6 +217,9 @@ The two reviewers run in parallel (single message, two dispatch calls).
 Their reports are independent. Do not feed one reviewer's report to the
 other.
 
+If a reviewer fails, handle it as principle 7 says. A round with a failed
+reviewer is not a clean round.
+
 ### Phase D — Fix (runs once per iteration in modes `auto` and `<N>` when
 
 the prior review reported findings)
@@ -219,7 +249,9 @@ the N-th fix in `<N>` mode, run ONE additional review-only pass. The reason:
 the last batch of fixes may have introduced new issues that no reviewer has
 yet seen.
 
-If the final review reports no findings, output the file and stop.
+If the final review reports no findings from both reviewers, output the
+file and stop. A final review with a failed reviewer has not confirmed the
+file (principle 7): record that in the "Known issues" section.
 
 If the final review reports findings, apply them as one last fix batch but
 do NOT re-review — the loop must terminate. Append any remaining issues to
@@ -230,9 +262,16 @@ consumers.
 
 Write a one-paragraph summary of what was produced, where the file lives,
 how many iterations ran, how many findings were resolved per iteration, and
-which findings were knowingly deferred. This summary goes to the user; it
-also gets appended to the milestone file's `:next_steps:` so the next
-session has context.
+which findings were knowingly deferred. Name every sub-agent failure from
+the iteration log, and every review round that was not clean because a
+failed reviewer did not report. This summary goes to the user; it also gets
+appended to the milestone file's `:next_steps:` so the next session has
+context.
+
+If Phase A's discovery or Phase B's draft did not complete (principle 7),
+the summary opens by saying that the session is incomplete and names the
+phase that did not complete and why. An incomplete session does not report
+the plan as done.
 
 ## Iteration log
 
@@ -243,6 +282,8 @@ journal you keep updated as you go. Each entry records:
   Final Review)
 - A one-line summary of what happened
 - Any disagreements with a reviewer and your reasoning
+- Any sub-agent failure: the sub-agent, what failed, the retries, and how
+  you continued (principle 7)
 
 At the end of the session, the iteration log is written to a file
 neighbouring the milestone output:
