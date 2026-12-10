@@ -126,12 +126,26 @@
   | green 2                 | 7d66f176fd (+ Claude .. opencode)       | 320 passed                                                    |
   | green 3                 | 8a452f1f83 (+ Grok, Muse)               | 82 passed, 1 ignored (a live test)                            |
   | green 4                 | 1c0f77423c (+ Copilot, Amp, Codex)      | 241 passed, 2 failed (environment, see below)                 |
+  | green, merged           | 1490acc29d (fix + =agents= f358c1fb7f)  | 2374 passed, 6 ignored, 25 failed (environment, see below)    |
 
   The two failures of green 4 are older Copilot tests
   (=placeholder_after_agent_launch_config_preserves_both_copilot_credential_roles=,
   =test_get_user_api_key_sources=) that expect =GH_TOKEN= and =GITHUB_TOKEN=
   to be unset; the container that ran them exports both as proxy
   placeholders. With the two variables unset they pass on the same commit.
+
+  The last row is the fix merged with =agents=, as pushed: the whole
+  =ah-agents= library and 29 of its 30 integration targets
+  (=extensions_translation= needs =ah-server=), with =GH_TOKEN= and
+  =GITHUB_TOKEN= unset, in 328 s. 24 of the 25 failures fail the same way
+  on =agents= f358c1fb7f: they need binaries this container did not build
+  or install (=mock-agent=, =ah=, =ah-command-relay=, =goose=), they
+  measure discovery wake-ups on an idle machine, or they are the two
+  Claude credential-form tests in =claude_local_credential_precedence.rs=.
+  The 25th, =verify_followup_and_status_roundtrip= (=tests/antigravity_gui.rs=),
+  passes on 1490acc29d alone and with its target run on one thread: the
+  tests of that file set and remove =AH_AGENTAPI_PATH= while running in
+  parallel.
 
   The tests, in the module of the code they cover:
   - =qwen.rs=: =qwen_refuses_a_link_planted_at_the_qwen_dir_of_a_managed_home=,
