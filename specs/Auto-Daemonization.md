@@ -1204,17 +1204,20 @@ window when the last of them ends:
   needs this hold of its own.
 - An active fleet enrollment (above).
 
-**Tray traffic (mechanism, 2026-11-19).** The Background Process marks its two
+**Tray traffic (mechanism, 2026-11-19).** The Background Process marks its
 requests with the header `X-AH-Client: tray`: the activity stream
-`GET /api/v1/metrics/tokens` and the feedback poll
-`GET /api/v1/feedback-deliveries?channel=tray`. The REST middleware that counts
-requests honours the tag only when **all** of these hold: the method is `GET`,
-the path is exactly one of those two (the poll only with `channel=tray`), the
-request is not a WebSocket upgrade, and the value is exactly `tray`. Anything
+`GET /api/v1/metrics/tokens`, the feedback poll
+`GET /api/v1/feedback-deliveries?channel=tray`, and the fleet popup's reads,
+`GET /api/v1/fleet/balance` and its stream `GET /api/v1/fleet/events`
+(_amended 2026-12-07 by agent-upgrades for FBAL-M3; the operator may
+overrule_). The REST middleware that counts requests honours the tag only when
+**all** of these hold: the method is `GET`, the path is exactly one of those
+four (the poll only with `channel=tray`), the request is not a WebSocket
+upgrade, and the value is exactly `tray`. Anything
 else carrying the header, a task creation, any other read, a `POST` to a feed
 path, a WebSocket, counts as an ordinary request. A header is a plain claim any
 local process can make, and the design accepts that: a process that spoofs it
-gets only the freedom to hold one of two read-only feeds open without keeping
+gets only the freedom to hold one of these read-only feeds open without keeping
 the daemon awake, which is the very privilege the tray has. It cannot hide a
 mutation, a session read, a launch, or a socket from the idle timer, so it
 cannot make the daemon exit under work. The tag is not authentication and
@@ -2201,7 +2204,7 @@ To eliminate ambiguity across commands and daemon behavior, the system discrimin
 
 When the user has one or more remote servers configured under `[servers]`:
 
-1. **Single Persistent Upstream Connection Per Server**: The daemon constructs and manages exactly **one persistent authenticated connection** for each enabled server (using `RestClient::from_url`, persistent SSE, or QUIC). Implemented by Federated-Remote-Daemon M1 as the daemon's upstream connection pool (`ah_server::server_pool`): one HTTP/2 connection per server carrying its requests and one long-lived event stream (the tray feed), health probes, jittered exponential-backoff reconnects, presence notifications, and a `GetServerConnections` control-socket RPC (`ah servers status`); see [`Remote-Mode.md`](Remote-Mode.md) §3.1. The connection is not required to be live: everything the daemon owes a server while it is down (session registrations, buffered events) is delivered when it comes back, and nothing local waits for it (AD-AREQ2 to AD-AREQ5).
+1. **Single Persistent Upstream Connection Per Server**: The daemon constructs and manages exactly **one persistent authenticated connection** for each enabled server (using `RestClient::from_url`, persistent SSE, or QUIC). Implemented by Federated-Remote-Daemon M1 as the daemon's upstream connection pool (`ah_server::server_pool`): one HTTP/2 connection per server carrying its requests and one long-lived event stream (the tray feed), health probes, jittered exponential-backoff reconnects, presence notifications, and a `GetServerConnections` control-socket RPC (`ah servers status`); see [`Remote-Mode.md`](Remote-Mode.md) §3.1. The connection is not required to be live: everything the daemon owes a server while it is down (session registrations, buffered events) is delivered when it comes back, and nothing local waits for it (AD-AREQ2 to AD-AREQ5). A connection can stay alive and answer nothing (its HTTP/2 PINGs are answered, so no keep-alive closes it, while every request multiplexed on it waits): a health probe that times out, or a request that cannot reach the server, makes the next attempt dial a fresh connection instead of reusing that one, keeping the credential and its renewal, so such a connection costs one probe timeout and a reconnect, not the outage until the server closes it (issue `2026-12-09-the-pool-keeps-reusing-a-connection-that-answers-nothing-so-the-server-stays-offline`).
 2. **Adaptive Traffic Throttling (Smart Subscriptions)**:
    - **Coarse baseline**: In the ambient state, the daemon subscribes only to high-level lifecycle events (`SessionCreated`, `SessionStatusChanged`, `SessionCompleted`, token rates).
    - **Dynamic elevation**: When a local UI surface (TUI dashboard, WebUI tab, or `ah session attach` CLI process) focuses or inspects a remote session, the daemon dynamically elevates the subscription for that session to receive fine-grained PTY frames and telemetry.
@@ -2288,6 +2291,18 @@ AD-AREQ5):
    to that session's transcript: [AHR-Event-Fusion.md](AHR-Event-Fusion.md)
    § "Native Session Ownership Invariant"); a sub-agent's model and Claude
    Code's `<synthetic>` stand-in are never reported.
+   The registration is built without reading the session's history: from
+   the session's stored row, reconciled with its recording's folded summary
+   ([Session-Activity-States.md](Session-Activity-States.md) § "Recording
+   summaries are kept as recordings are written") by the rule the session
+   list applies, so it shows what the list shows. A session whose recording
+   has no summary yet is registered as stored, and again once the summary
+   changes what it shows. The daemon builds registrations on every upload
+   pass and after every reconnect, and a recording can be gigabytes:
+   decoding the whole history there grew daemons by gigabytes on each
+   reconnect, until the memory guard stopped them (gpu-server-002 and arch,
+   2026-12-09). A history read that its reader stops awaiting (a step's
+   timeout, an aborted task) also stops decoding, at its next block.
 1. As `TaskManagerMessage::SessionEvent` / `PtyData` / `PtyResize`
    records arrive on `task_manager_sock`, the daemon writes them
    locally (to its own `recordings_dir/{session_id}/events.ahr`)

@@ -2353,7 +2353,13 @@ impl AgentExecutor for CodexAgent {
         // prompt (or the `-` that reads it from stdin) and its optional `--`.
         // Shared Agent Configuration's launch arguments (`crate::agent_config`:
         // session settings such as the reasoning effort), before the operator's own.
-        cmd.args(&config.agent_config_args);
+        // A `-c` at a launcher-owned path (`agent_config::native`) would
+        // replace the launcher's own override; the resolver never delivers
+        // one, and the launcher drops any that reaches it.
+        cmd.args(crate::agent_config::native::strip_launcher_owned_overrides(
+            "codex",
+            &config.agent_config_args,
+        ));
         crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
 
         let mut prompt_file = None;

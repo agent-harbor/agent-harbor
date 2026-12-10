@@ -628,6 +628,12 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
             tool_execution_id: None,
             ts: datetime_ts,
         },
+        ah_rest_api_contract::SessionEvent::BudgetConstraintExpired(event) => SessionEvent::Log {
+            level: LogLevel::Info,
+            message: crate::local_task_manager::budget_constraint_expired_message(&event),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
         ah_rest_api_contract::SessionEvent::DispatcherRestarted(event) => SessionEvent::Log {
             level: LogLevel::Info,
             message: format!(
@@ -954,6 +960,27 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
         ah_rest_api_contract::SessionEvent::RunnerReport(_) => SessionEvent::Log {
             level: LogLevel::Debug,
             message: "a runner report".to_string(),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
+        ah_rest_api_contract::SessionEvent::ProxyOverloadHold(event) => SessionEvent::Log {
+            level: LogLevel::Warn,
+            message: format!(
+                "provider-overload({} {} hand-offs, held {} ms)",
+                String::from_utf8_lossy(&event.phase),
+                event.handoffs,
+                event.held_ms
+            ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
+        ah_rest_api_contract::SessionEvent::OverloadResume(event) => SessionEvent::Log {
+            level: LogLevel::Warn,
+            message: format!(
+                "overload-resume({} {})",
+                String::from_utf8_lossy(&event.state),
+                String::from_utf8_lossy(&event.reason)
+            ),
             tool_execution_id: None,
             ts: datetime_ts,
         },

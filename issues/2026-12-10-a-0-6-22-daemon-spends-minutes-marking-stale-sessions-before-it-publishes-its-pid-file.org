@@ -1,0 +1,57 @@
+#+TITLE: A 0.6.22 daemon spends minutes marking stale persisted sessions before it publishes its PID file
+
+* Issue
+  :PROPERTIES:
+  :status: open -- low priority: not seen on 0.6.26, which replaces 0.6.22 on the fleet
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor-cli 0.6.22 (pin/0.6.22 ee80ab75f9) on arch and high-mem-server, 2026-12-10; daemon.log and agent-harbor.log of each host
+  :area: =crates/ah-cli/src/daemon/runtime.rs= (=reconcile_persisted_sessions_at_startup=, startup step "marking stale persisted sessions interrupted")
+  :spec: =specs/Daemon-Hot-Upgrades.md= (a successor serves once it publishes its PID file), =specs/Auto-Daemonization.md= (a daemon a client starts serves it)
+  :END:
+
+* Observed
+
+  Every start of a 0.6.22 daemon on these hosts spent minutes in one
+  start-up step before publishing its PID file (=daemon startup step was
+  slow; it delays the PID file=):
+
+  | host     | time (UTC)  | "marking stale persisted sessions interrupted" | whole start |
+  |----------+-------------+------------------------------------------------+-------------|
+  | arch     | 05:54:54    | 277,516 ms                                     |             |
+  | arch     | 06:32:46    | 451,053 ms                                     |             |
+  | arch     | 07:16:00    | 253,256 ms                                     |             |
+  | arch     | 07:36:27    | 268,587 ms                                     |             |
+  | arch     | 07:57:52    | 232,321 ms                                     |             |
+  | high-mem | 07:19:12    | 150,045 ms                                     | 153,772 ms  |
+  | high-mem | 07:25:19    | 205,614 ms                                     | 215,943 ms  |
+  | high-mem | 07:42:36    | 773,004 ms                                     | 838,885 ms  |
+  | high-mem | 08:01:18    | 661,933 ms                                     | 709,975 ms  |
+
+  Until the PID file is published the daemon holds the instance lock, so no
+  other daemon starts and recorders are refused ("a daemon holds
+  .../server.pid.instance-lock but publishes no PID file; refusing to start
+  a second daemon beside it"): the host's sessions have no daemon for those
+  minutes. Both hosts keep many sessions and large recordings (arch 6.58 GB
+  and 2.0 GB). The 0.6.22 starts after 07:40 were infra's activation
+  reverting the hosts from 0.6.26 to 0.6.22, so each revert cost a host
+  4 to 14 minutes without a daemon.
+
+  A 0.6.26 start on high-mem (07:25:31) published its PID file after
+  52.5 s with no slow report for this step, and 0.6.26 starts on
+  gpu-server-002 and nixos-ci-bare-003 took 1.7 to 3 s.
+
+* Expected
+
+  A daemon publishes its PID file within seconds: the start-up
+  reconciliation of the sessions a previous daemon left does not read
+  their whole histories, and its cost does not grow with them.
+
+* Notes
+
+  Not investigated further, since 0.6.26 replaces 0.6.22 once infra's pin
+  moves. The step settles =running= rows against their event logs
+  (=settle_running_sessions_whose_events_ended=), marks the others
+  interrupted unless their recording awaits its recorder
+  (=mark_stale_persisted_running_sessions_interrupted=), and reopens or
+  revives earlier markings; which of them takes the minutes on 0.6.22 was
+  not measured. If it recurs on 0.6.26, time each of them.

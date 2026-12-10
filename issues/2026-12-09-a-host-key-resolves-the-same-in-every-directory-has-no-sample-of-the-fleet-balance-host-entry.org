@@ -1,0 +1,46 @@
+#+TITLE: =a_host_key_resolves_the_same_in_every_directory= has no sample of the =fleet-balance= host entry, so it fails
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-09
+  :observed_in: agent-harbor @ e51759d9ca9 (origin/agents)
+  :area: crates/ah-cli/src/config_commands.rs (key_scope_tests), crates/ah-config-types/src/key_scopes.rs
+  :found_by: SAC-M14 review round (Shared Agent Configuration), nixos-ci-bare-001
+  :END:
+
+* Observed
+
+  =config_commands::key_scope_tests::a_host_key_resolves_the_same_in_every_directory=
+  fails on a clean worktree detached at =origin/agents= =e51759d9ca9=
+  (nixos-ci-bare-001, 2026-12-09, =just test-rust-package-focused ah-cli -E
+  '... (binary_id(=ah-cli) & test(/a_host_key_resolves_the_same_in_every_directory$/))'=):
+
+  #+begin_example
+  panicked at crates/ah-cli/src/config_commands.rs:3404:13:
+  no sample of the host entry fleet-balance
+  #+end_example
+
+  =6f927bccd63= (=fix(config): declare [fleet-balance]'s key scope after
+  merging agents=) added =KeyScopeEntry::host("fleet-balance")= to
+  =ah_config_types::key_scopes::KEY_SCOPES=. The test walks every daemon-wide
+  entry and requires a row in its =SAMPLES= table, or the prefix in
+  =UNSAMPLED=; =fleet-balance= is in neither.
+
+  The open issue
+  =2026-11-27-the-fleet-balance-and-fleet-capacity-config-keys-cannot-be-written-under-the-fleet-array.org=
+  is about the keys' place in the schema, not this test.
+
+* Expected
+
+  The test's own rule (its comment: "Every daemon-wide declaration has a
+  sample (or is listed as one no file can carry), so a new host key is
+  exercised here too"): the change that declares a host key adds a sample of
+  one of its keys (for example =fleet-balance.burn-prior.five-hour=, per
+  =specs/Fleet-Balance/Balance-Model.md=), or lists it in =UNSAMPLED= with the
+  reason no file can carry it.
+
+* Not fixed here
+
+  The SAC-M14 round does not touch the key scopes or =[fleet-balance]=; its
+  owner adds the sample.

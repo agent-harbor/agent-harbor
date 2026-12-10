@@ -17,10 +17,23 @@
 //!   authorize endpoint must (client id, `response_type=code`, a loopback
 //!   `http://localhost:<port>/callback` redirect, an `S256` challenge, a
 //!   `state`). Signed in ([`ClaudeOauthScript::signed_in`]) it renders the
-//!   consent page the driver's provisional locators read: a heading
-//!   containing "would like to connect" and one button named "Authorize"
-//!   inside a real `<form method=post>`. Signed out it renders a claude.ai-like
+//!   consent page as seen live on 2026-12-10: the text "Claude Code would
+//!   like to connect to your Claude chat account" in a paragraph (not a
+//!   heading), one button named "Authorize" inside a real `<form
+//!   method=post>`, a "Decline" button and "Logged in as <email>". Signed out it renders a claude.ai-like
 //!   sign-in page (an "Email" field and a "Continue with email" button).
+//! * With [`ClaudeOauthScript::redirect_to_origin`] set, `GET
+//!   {PREFIX}/cai/oauth/authorize` answers `307` to
+//!   `<origin>{PREFIX}/oauth/authorize?<the same query>`, as
+//!   `claude.com/cai/oauth/authorize` answers `307` to
+//!   `claude.ai/oauth/authorize` (measured 2026-12-10). `{PREFIX}/oauth/authorize`
+//!   serves the same page and approval; a test names the second origin as
+//!   another spelling of the loopback host (`http://localhost:<port>`), so
+//!   the browser sees a real cross-origin hop.
+//! * With [`ClaudeOauthScript::reauth`] set, the authorize page answers `307`
+//!   to `{PREFIX}/login?reauth=1&from=logout&returnTo=…`, claude.ai's
+//!   "Log in — Continue with your Claude.ai account to authenticate
+//!   connections" page, rendered with the buttons seen live on 2026-12-10.
 //! * `POST {PREFIX}/cai/oauth/authorize`: the approval. Issues a single-use
 //!   authorization code bound to the request and answers `303` to
 //!   `redirect_uri?code=…&state=…`; [`ClaudeOauthScript::refuse`] renders an
@@ -106,6 +119,14 @@ pub struct ClaudeOauthScript {
     /// The approval is refused ("Authorization failed").
     #[serde(default)]
     pub refuse: bool,
+    /// The origin (`http://localhost:<port>`) the claude.com authorize path
+    /// redirects to (module docs); `None` serves the page directly.
+    #[serde(default)]
+    pub redirect_to_origin: Option<String>,
+    /// The authorize page sends the browser to claude.ai's reauth login page
+    /// whether or not it is signed in (module docs).
+    #[serde(default)]
+    pub reauth: bool,
 }
 
 fn default_access_ttl() -> u64 {
@@ -120,6 +141,8 @@ impl Default for ClaudeOauthScript {
             access_ttl_secs: default_access_ttl(),
             refresh_ttl_secs: None,
             refuse: false,
+            redirect_to_origin: None,
+            reauth: false,
         }
     }
 }
@@ -131,6 +154,10 @@ pub struct ClaudeOauthReport {
     pub consent_pages: u64,
     /// Sign-in pages rendered (signed out).
     pub sign_in_pages: u64,
+    /// `307` answers of the claude.com authorize path to the second origin.
+    pub origin_redirects: u64,
+    /// claude.ai reauth login pages rendered.
+    pub reauth_pages: u64,
     /// Authorize requests refused as invalid.
     pub invalid_authorize_requests: u64,
     /// Approvals that issued a code.
@@ -208,9 +235,58 @@ pub(crate) struct ClaudeOauthState {
     access: BTreeMap<String, AccessGrant>,
     next_family: u64,
     report: ClaudeOauthReport,
+    /// The request of the last consent page rendered, which
+    /// [`ClaudeOauthState::approve_shown_consent`] approves as a person's
+    /// click would.
+    shown_consent: Option<AuthorizeParams>,
 }
 
 impl ClaudeOauthState {
+    /// Issue a code for `params` as the approval does: `None` when the
+    /// browser is signed out, `Some(None)` when the script refuses.
+    fn issue_code(&mut self, params: &AuthorizeParams) -> Option<Option<String>> {
+        let account = self.signed_in()?;
+        if self.script.refuse {
+            return Some(None);
+        }
+        let code = random_token("mock-code-");
+        let scopes = self
+            .script
+            .granted_scopes
+            .clone()
+            .unwrap_or_else(|| DEFAULT_GRANTED_SCOPES.to_string());
+        self.codes.insert(
+            code.clone(),
+            PendingCode {
+                redirect_uri: params.redirect_uri.clone(),
+                challenge: params.code_challenge.clone(),
+                state: params.state.clone(),
+                scopes,
+                account,
+                expires_at: Utc::now() + Duration::minutes(10),
+            },
+        );
+        self.report.codes_issued += 1;
+        Some(Some(code))
+    }
+
+    /// Approve the last consent page rendered, as a person clicking
+    /// Authorize in that window would, and answer the callback URL the
+    /// browser would be redirected to (`None` when no consent page was shown
+    /// or the approval issues no code). A test that hands the consent page
+    /// to a person plays that person with it: the real page's Authorize
+    /// needs an hCaptcha attestation automation does not get.
+    pub(crate) fn approve_shown_consent(&mut self) -> Option<String> {
+        let params = self.shown_consent.take()?;
+        let code = self.issue_code(&params)??;
+        let mut target = url::Url::parse(&params.redirect_uri).ok()?;
+        target
+            .query_pairs_mut()
+            .append_pair("code", &code)
+            .append_pair("state", &params.state);
+        Some(target.to_string())
+    }
+
     pub(crate) fn set_script(&mut self, script: ClaudeOauthScript) {
         self.script = script;
     }
@@ -332,8 +408,14 @@ pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route(
             &format!("{PREFIX}/cai/oauth/authorize"),
+            get(claude_com_authorize_get).post(authorize_post),
+        )
+        .route(
+            &format!("{PREFIX}/oauth/authorize"),
             get(authorize_get).post(authorize_post),
         )
+        .route(&format!("{PREFIX}/login"), get(login_page))
+        .route(&format!("{PREFIX}/login-state"), get(login_state))
         .route(
             &format!("{PREFIX}/v1/oauth/token"),
             axum::routing::post(token),
@@ -447,18 +529,101 @@ fn sign_in_page() -> Response {
     )
 }
 
-/// `GET {PREFIX}/cai/oauth/authorize`.
+/// claude.ai's login page after a logged-out authorize request (seen live on
+/// 2026-12-10): offers every sign-in route and the remembered accounts, and
+/// no consent.
+fn reauth_login_page() -> Response {
+    page(
+        "Log in - Claude",
+        &"<h1>Log in</h1>\
+         <p>Continue with your Claude.ai account to authenticate connections</p>\
+         <button type=\"button\">Continue with Google</button>\
+         <button type=\"button\">Continue with Apple</button>\
+         <form><label for=\"email\">Email</label>\
+         <input id=\"email\" name=\"email\" type=\"email\">\
+         <button type=\"button\">Continue with email</button></form>\
+         <button type=\"button\">Continue with SSO</button>\
+         <button type=\"button\">Use another account</button>\
+         <button type=\"button\">All accounts</button>\
+         <script>\
+         const back = new URLSearchParams(location.search).get('returnTo');\
+         setInterval(async () => {\
+           const r = await fetch('LOGIN_STATE');\
+           if ((await r.text()) === 'signed-in' && back) { location.href = back; }\
+         }, 500);\
+         </script>"
+            .replace("LOGIN_STATE", &format!("{PREFIX}/login-state")),
+    )
+}
+
+/// `GET {PREFIX}/login-state`: `signed-in` once the script no longer asks
+/// for a reauth (a test's person stand-in has signed in), else `pending`.
+/// The reauth page polls it and then returns to its `returnTo`, as claude.ai
+/// does after a sign-in.
+async fn login_state(State(state): State<AppState>) -> Response {
+    let reauth = state.with_claude_oauth(|oauth| oauth.script.reauth);
+    (if reauth { "pending" } else { "signed-in" }).into_response()
+}
+
+/// `GET {PREFIX}/login`.
+async fn login_page(State(state): State<AppState>) -> Response {
+    state.with_claude_oauth(|oauth| oauth.report.reauth_pages += 1);
+    reauth_login_page()
+}
+
+/// `GET {PREFIX}/cai/oauth/authorize`: the claude.com path, which hops to
+/// the second origin when the script names one.
+async fn claude_com_authorize_get(
+    State(state): State<AppState>,
+    uri: axum::http::Uri,
+    params: Query<AuthorizeParams>,
+) -> Response {
+    let target = state.with_claude_oauth(|oauth| {
+        let origin = oauth.script.redirect_to_origin.clone()?;
+        oauth.report.origin_redirects += 1;
+        Some(origin)
+    });
+    match target {
+        Some(origin) => {
+            let query = uri.query().map(|q| format!("?{q}")).unwrap_or_default();
+            Redirect::temporary(&format!(
+                "{}{PREFIX}/oauth/authorize{query}",
+                origin.trim_end_matches('/')
+            ))
+            .into_response()
+        }
+        None => authorize_get(State(state), uri, params).await,
+    }
+}
+
+/// `GET {PREFIX}/oauth/authorize` (and the claude.com path without a hop).
 async fn authorize_get(
     State(state): State<AppState>,
+    uri: axum::http::Uri,
     Query(params): Query<AuthorizeParams>,
 ) -> Response {
     if let Err(why) = validate(&params) {
         return invalid_request(&state, why);
     }
+    if state.with_claude_oauth(|oauth| oauth.script.reauth) {
+        let return_to = format!("{}?{}", uri.path(), uri.query().unwrap_or_default());
+        let mut target = url::Url::parse("http://placeholder.invalid/").expect("static URL");
+        target
+            .query_pairs_mut()
+            .append_pair("reauth", "1")
+            .append_pair("from", "logout")
+            .append_pair("returnTo", &return_to);
+        return Redirect::temporary(&format!(
+            "{PREFIX}/login?{}",
+            target.query().unwrap_or_default()
+        ))
+        .into_response();
+    }
     let signed_in = state.with_claude_oauth(|oauth| {
         let account = oauth.signed_in();
         if account.is_some() {
             oauth.report.consent_pages += 1;
+            oauth.shown_consent = Some(params.clone());
         } else {
             oauth.report.sign_in_pages += 1;
         }
@@ -491,11 +656,14 @@ async fn authorize_get(
     page(
         "Authorize - Claude",
         &format!(
-            "<h1>Claude Code would like to connect to your Claude chat account</h1>\
-             <p>Signed in as {}</p>\
-             <form method=\"post\" action=\"{PREFIX}/cai/oauth/authorize\">{hidden}\
-             <button type=\"submit\">Authorize</button></form>",
-            escape(&account.email)
+            "<p>Claude Code would like to connect to your Claude chat account.</p>\
+             <p>Your account will be used to: Access your Anthropic profile information</p>\
+             <form method=\"post\" action=\"{action}\">{hidden}\
+             <button type=\"submit\">Authorize</button></form>\
+             <button type=\"button\">Decline</button>\
+             <p>Logged in as {}</p>",
+            escape(&account.email),
+            action = escape(uri.path()),
         ),
     )
 }
@@ -509,29 +677,8 @@ async fn authorize_post(
         return invalid_request(&state, why);
     }
     let outcome = state.with_claude_oauth(|oauth| {
-        let account = oauth.signed_in()?;
-        if oauth.script.refuse {
-            return Some(None);
-        }
-        let code = random_token("mock-code-");
-        let scopes = oauth
-            .script
-            .granted_scopes
-            .clone()
-            .unwrap_or_else(|| DEFAULT_GRANTED_SCOPES.to_string());
-        oauth.codes.insert(
-            code.clone(),
-            PendingCode {
-                redirect_uri: params.redirect_uri.clone(),
-                challenge: params.code_challenge.clone(),
-                state: params.state.clone(),
-                scopes,
-                account,
-                expires_at: Utc::now() + Duration::minutes(10),
-            },
-        );
-        oauth.report.codes_issued += 1;
-        Some(Some(code))
+        oauth.shown_consent = None;
+        oauth.issue_code(&params)
     });
     match outcome {
         None => sign_in_page(),

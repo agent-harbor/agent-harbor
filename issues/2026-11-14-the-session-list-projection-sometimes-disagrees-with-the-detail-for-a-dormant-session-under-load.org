@@ -42,3 +42,18 @@ same lag.
   detail status=\"interrupted\" ...; left: None, right: Some(\"interrupted\")": the list
   projection lacks the status the detail has, this issue's symptom. Run alone at
   =bb7cbe3a2c= it passes (1 of 1).
+
+* Additional evidence, 2026-12-09 (=agents= at =dd4bdf3a3be0=, Linux, nixos-ci-bare-002)
+
+  =handlers::sessions::tests::test_ni_m3_a_session_stopped_on_a_question_waits_in_every_channel=
+  fails run alone too, not only in a full run under load. An A/B of the test alone
+  (=--exact=, one thread, through =scripts/run-test-suite.sh= and the ephemeral Postgres
+  wrapper), ten runs on each side alternating, from fixed binaries: 3 of 10 failed on
+  =dd4bdf3a3be0= and 2 of 10 with the cache-warmth streamed hydration (HF-warmth-stream)
+  applied over it, which changes none of the wait-state code. Every failure is a stopped or
+  interrupted case whose list row says not waiting, for example "asked-then-interrupted:
+  list awaiting=false state=Some(\"interrupted\"); detail status=\"interrupted\"
+  awaiting=true". In one failing full run (=ah-rest-server --lib= filtered to
+  =handlers::sessions= and the cache-warmth and inbox tests, 255 tests) the
+  =asked-then-stopped= case read not waiting in the list, the detail and the inbox alike,
+  where the test expects a wait.

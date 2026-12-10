@@ -46,6 +46,13 @@ pub struct HubMetrics {
     pub db_pool_max_connections: Family<Gauge>,
     pub db_pool_acquire_duration_seconds: Family<Histogram>,
     pub db_pool_acquire_timeouts_total: Family<Counter>,
+    // Each SQLite pool's page cache, summed over its connections
+    // (`ah_local_db::db_status`; State-Persistence.md § Concurrency and Locking).
+    pub db_page_cache_hits_total: Family<Counter>,
+    pub db_page_cache_misses_total: Family<Counter>,
+    pub db_page_cache_used_bytes: Family<Gauge>,
+    pub db_connections_closed_total: Family<Counter>,
+    pub db_status_errors_total: Family<Counter>,
     pub db_budget_in_flight: Family<Gauge>,
     pub db_budget_limit: Family<Gauge>,
     pub db_admission_shed_total: Family<Counter>,
@@ -77,8 +84,14 @@ pub struct HubMetrics {
     /// Prompts relayed to a direct session's origin, by how the origin
     /// answered (G1 f4): `answered` (accepted), `queued` (its answer budget
     /// ran out while it still delivers), `refused` (not accepted), `busy`
-    /// (its cap on in-flight relayed prompts), `error` (no answer).
+    /// (its cap on in-flight relayed prompts), `error` (no answer),
+    /// `relayed` (answered `202 relayed` after the short wait; the origin's
+    /// answer is published when it comes).
     pub direct_prompt_relays_total: Family<Counter>,
+    /// Daemon-channel answers that came after this server stopped waiting
+    /// for them, by request kind (`prompt`, `files`, `logs`, …): an origin
+    /// that answers, only too slowly (hub-perf-ingest, 2026-12-08).
+    pub daemon_channel_late_replies_total: Family<Counter>,
     pub history_load_events_total: Family<Counter>,
     /// Bounded reads of a session's history gap, and the events they read
     /// (HHP-M6: a topic's catch-up from a cursor).
@@ -111,6 +124,10 @@ pub struct HubMetrics {
     pub ended_cards_dropped_total: Family<Counter>,
     pub ended_cards_unchanged_writes_total: Family<Counter>,
     pub ended_cards_entries: Family<Gauge>,
+    // The account limits' in-memory view (R4; 0.6.18 HF-al-view).
+    pub account_limits_view_rebuilds_total: Family<Counter>,
+    pub account_limits_view_wait_seconds: Family<Histogram>,
+    pub account_limits_view_probes_total: Family<Counter>,
     // The cache-warmth tracker's size (0.6.18 HF-warmth2).
     pub cache_warmth_tracked_sessions: Family<Gauge>,
     pub cache_warmth_tracked_requests: Family<Gauge>,
@@ -169,6 +186,36 @@ impl HubMetrics {
                 "ah_hub_db_pool_acquire_timeouts_total",
                 "Connection acquisitions that hit the pool's acquire timeout.",
                 &["pool", "workload"],
+                Counter::default,
+            ),
+            db_page_cache_hits_total: Family::new(
+                "ah_hub_db_page_cache_hits_total",
+                "Page-cache hits of each SQLite pool's connections (SQLITE_DBSTATUS_CACHE_HIT).",
+                &["pool"],
+                Counter::default,
+            ),
+            db_page_cache_misses_total: Family::new(
+                "ah_hub_db_page_cache_misses_total",
+                "Page-cache misses of each SQLite pool's connections (SQLITE_DBSTATUS_CACHE_MISS); on SQLCipher each decrypts a page.",
+                &["pool"],
+                Counter::default,
+            ),
+            db_page_cache_used_bytes: Family::new(
+                "ah_hub_db_page_cache_used_bytes",
+                "Bytes the page caches of each SQLite pool's open connections use (SQLITE_DBSTATUS_CACHE_USED).",
+                &["pool"],
+                Gauge::default,
+            ),
+            db_connections_closed_total: Family::new(
+                "ah_hub_db_connections_closed_total",
+                "SQLite connections each pool closed, by reason (idle, lifetime, error); each close loses its page cache.",
+                &["pool", "reason"],
+                Counter::default,
+            ),
+            db_status_errors_total: Family::new(
+                "ah_hub_db_status_errors_total",
+                "Page-cache status reads of each SQLite pool that failed.",
+                &["pool"],
                 Counter::default,
             ),
             db_budget_in_flight: Family::new(
@@ -290,8 +337,14 @@ impl HubMetrics {
             ),
             direct_prompt_relays_total: Family::new(
                 "ah_hub_direct_prompt_relays_total",
-                "Prompts relayed to a direct session's origin, by its answer (answered, queued, refused, busy, error).",
+                "Prompts relayed to a direct session's origin, by its answer (answered, queued, refused, busy, error, relayed).",
                 &["outcome"],
+                Counter::default,
+            ),
+            daemon_channel_late_replies_total: Family::new(
+                "ah_hub_daemon_channel_late_replies_total",
+                "Daemon-channel answers that arrived after this server stopped waiting, by request kind.",
+                &["kind"],
                 Counter::default,
             ),
             history_loads_total: Family::new(
@@ -424,6 +477,28 @@ impl HubMetrics {
                 &[],
                 Gauge::default,
             ),
+            account_limits_view_rebuilds_total: Family::new(
+                "ah_hub_account_limits_view_rebuilds_total",
+                "Rebuilds of the account limits' in-memory view, by kind (full: every \
+                 account's history read; targeted: the written accounts' only; discarded: a \
+                 background rebuild a newer one overtook).",
+                &["kind"],
+                Counter::default,
+            ),
+            account_limits_view_wait_seconds: Family::new(
+                "ah_hub_account_limits_view_wait_seconds",
+                "Time a read of the account limits waited for their in-memory view.",
+                &[],
+                || Histogram::new(ACQUIRE_BOUNDS),
+            ),
+            account_limits_view_probes_total: Family::new(
+                "ah_hub_account_limits_view_probes_total",
+                "SQLite freshness probes of the account-limit tables' fingerprint, by result \
+                 (unchanged; explained: moved by this process's announced writes; external: \
+                 moved by another connection, a background rebuild follows; failed).",
+                &["result"],
+                Counter::default,
+            ),
             session_event_cache_sessions: Family::new(
                 "ah_hub_session_event_cache_sessions",
                 "Sessions whose event history the session store keeps in memory.",
@@ -503,6 +578,11 @@ impl HubMetrics {
             &self.db_pool_max_connections,
             &self.db_pool_acquire_duration_seconds,
             &self.db_pool_acquire_timeouts_total,
+            &self.db_page_cache_hits_total,
+            &self.db_page_cache_misses_total,
+            &self.db_page_cache_used_bytes,
+            &self.db_connections_closed_total,
+            &self.db_status_errors_total,
             &self.db_budget_in_flight,
             &self.db_budget_limit,
             &self.db_admission_shed_total,
@@ -523,6 +603,7 @@ impl HubMetrics {
             &self.runtime_worker_busy_seconds_total,
             &self.job_duration_seconds,
             &self.direct_prompt_relays_total,
+            &self.daemon_channel_late_replies_total,
             &self.history_loads_total,
             &self.history_load_events_total,
             &self.history_gap_reads_total,
@@ -536,6 +617,9 @@ impl HubMetrics {
             &self.topic_history_only_total,
             &self.topic_renumbers_total,
             &self.topic_lagged_subscriptions_total,
+            &self.account_limits_view_rebuilds_total,
+            &self.account_limits_view_wait_seconds,
+            &self.account_limits_view_probes_total,
             &self.roster_seed_fallbacks_total,
             &self.wait_facts_dropped_total,
             &self.wait_facts_watched,
@@ -625,9 +709,11 @@ impl HubMetrics {
         }
         self.wait_facts_watched.with(&[]);
         // G1 f4: every relay outcome, from 0.
-        for outcome in ["answered", "queued", "refused", "busy", "error"] {
+        for outcome in ["answered", "queued", "refused", "busy", "error", "relayed"] {
             self.direct_prompt_relays_total.with(&[outcome]);
         }
+        // A late reply of a prompt, the case the series was added for, from 0.
+        self.daemon_channel_late_replies_total.with(&["prompt"]);
         // HHP-M3: the ended-card cache.
         for result in ["hit", "miss"] {
             self.ended_cards_lookups_total.with(&[result]);
@@ -675,6 +761,19 @@ pub enum Job {
     Reconciler,
     /// The sweep of ended active-session topics (HHP-M4 F5).
     TopicEviction,
+    /// The recording-summary maintainer's background usage (and warmth)
+    /// fills from a recording's start (HHP-M6). A context only
+    /// ([`crate::context::in_background`]): its acquires are attributed to
+    /// it, it records no job duration.
+    UsageFill,
+    /// The backfills that compare the recordings with their index rows and
+    /// summaries, at start and on each rescan (HHP-M5 X1). A context only,
+    /// as [`Self::UsageFill`]; the summary pass keeps its `summary_fold`
+    /// job duration.
+    StartupBackfill,
+    /// The account limits view's background rebuild (HF-holders). A context
+    /// only, as [`Self::UsageFill`]: its acquires are attributed to it.
+    AccountLimitsView,
 }
 
 impl Job {
@@ -690,6 +789,9 @@ impl Job {
             Job::ScheduledTasks => "scheduled_tasks",
             Job::Reconciler => "reconciler",
             Job::TopicEviction => "topic_eviction",
+            Job::UsageFill => "usage_fill",
+            Job::StartupBackfill => "startup_backfill",
+            Job::AccountLimitsView => "account_limits_view",
         }
     }
 }
@@ -796,6 +898,10 @@ mod tests {
             Job::Checkpoint,
             Job::ScheduledTasks,
             Job::Reconciler,
+            Job::TopicEviction,
+            Job::UsageFill,
+            Job::StartupBackfill,
+            Job::AccountLimitsView,
         ];
         let labels: Vec<&str> = all.iter().map(|job| job.as_str()).collect();
         assert_eq!(
@@ -810,6 +916,10 @@ mod tests {
                 "checkpoint",
                 "scheduled_tasks",
                 "reconciler",
+                "topic_eviction",
+                "usage_fill",
+                "startup_backfill",
+                "account_limits_view",
             ]
         );
     }

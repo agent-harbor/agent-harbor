@@ -91,3 +91,32 @@
   as far as =AgentExecutor::sandbox_config_to_cli_args= forwards them; the REST
   server resolving a spec of its own is not part of SBP-M3 (its projection is
   SBP-M8).
+
+* =tmpfs-size= still does not reach an =ah agent start= sandbox (measured 2026-12-08)
+
+  The "Partly fixed" note above says the Linux local sandbox takes its =/tmp=
+  size from the lowered settings. It does not. =create_sandbox_from_args_with_cgroup_root=
+  resolves the size and passes it to =create_sandbox= as
+  =SandboxArgs::tmpfs_size=, which =create_sandbox= never reads
+  (=crates/ah-cli/src/sandbox.rs=). The =/tmp= mount reads
+  =ProcessConfig::tmpfs_size= instead (sandbox-core =mount_isolated_tmp=,
+  =unwrap_or("256m")=). =ah agent start= installs its own =ProcessConfig=
+  with =tmpfs_size: None, // Use default tmpfs size for /tmp isolation=
+  (=crates/ah-cli/src/agent/start.rs=, line 12767 at agents 23337bfa5e).
+  =ah sandbox= sets it from the resolved value (=sandbox.rs= line 2490).
+  The cgroup limits are not affected: they travel in =CgroupConfig=.
+
+  Measured with the real =ah= binary (=CARGO_BIN_EXE_ah=, built by the test
+  harness from the agent-harbor =sbp= branch, working tree on d24a162d0a,
+  Linux, 2026-12-08). A stand-in =claude= started by
+  =ah agent start --sandbox --tmpfs-size 8M …= ran =df -Pk /tmp= and a 16 MiB
+  =dd= into =/tmp= inside the sandbox:
+
+  #+begin_example
+  ah sandbox --tmpfs-size 8M:           tmp_df=tmpfs  8192    0  8192    0% /tmp   fill=failed
+  ah agent start --tmpfs-size 8M:       tmp_df=tmpfs  262144  8  262136  1% /tmp   fill=ok
+  ah agent start (no --tmpfs-size):     tmp_df=tmpfs  262144  8  262136  1% /tmp   fill=ok
+  #+end_example
+
+  The probe and its other findings are in
+  [[file:2026-12-09-no-linux-local-launcher-reads-vms-mmap-exec-or-escape.org]].

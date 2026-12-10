@@ -593,6 +593,11 @@ impl AgentExecutor for GooseAgent {
             cmd.arg("session");
         }
 
+        // Shared Agent Configuration's launch arguments
+        // (`crate::agent_config`: `agents.goose.builtin-extensions` is one
+        // `--with-builtin <name>` each), options of either subcommand, before
+        // the operator's own.
+        cmd.args(&config.agent_config_args);
         // The operator's arguments after `--`, verbatim, as options of the
         // `run` / `session` subcommand chosen above.
         crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
@@ -885,6 +890,31 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    /// Agent-config launch arguments reach `goose run` (regression: the
+    /// launcher dropped them, so `agents.goose.builtin-extensions` was
+    /// reported delivered and never passed).
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_goose_prepare_launch_passes_agent_config_args() {
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let agent = GooseAgent::new();
+        let mut config = test_config(home.path(), work.path());
+        config.agent_config_args = vec!["--with-builtin".to_string(), "memory".to_string()];
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args = command_args(&cmd);
+
+        assert!(
+            args.windows(2).any(|w| w == ["--with-builtin", "memory"]),
+            "{args:?}"
+        );
+        assert!(
+            args.windows(2).any(|w| w == ["--with-builtin", "developer"]),
+            "{args:?}"
+        );
     }
 
     #[tokio::test]

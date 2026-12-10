@@ -1,0 +1,68 @@
+#+TITLE: Accepting an invitation reads no session, so anyone holding the link enrolls the invited account
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: platform 863cec96bb (2026-12-07), =crates/ah-platform-api/src/invitation_handlers.rs=, =accept_invitation=; read while driving WBG-M8 on agent-harbor (WBG-M8 as landed, d0fa4d47d6)
+  :area: =platform/crates/ah-platform-api/src/invitation_handlers.rs= (=accept_invitation=), =platform/crates/ah-platform-api/src/lib.rs= (=auth_router=)
+  :severity: high (security: an organization membership is granted without the invited account's session, so the invited person never has to act for it)
+  :END:
+
+* Observed
+
+  =POST /api/v1/auth/invite/:token/accept= is mounted on the public
+  =auth_router= and its handler takes only the state and the token path
+  (=accept_invitation(State(state), Path(token))=). It reads no session
+  cookie, bearer token or CSRF header. It hashes the token, finds the
+  invitation, looks the invited address up in =users=
+  (=SELECT id FROM users WHERE email = $1=) and inserts that user into
+  =org_members= with the invitation's role.
+
+  So whoever holds the link, signed out or signed in as any other account,
+  can press Accept and make the invited account a member of the
+  organization, without the invited person signing in or agreeing. The
+  link travels by email and can be forwarded, logged by a mail scanner or
+  pasted into a ticket; holding it is all that is needed. The invitation is
+  then consumed (=accepted_at= is set), so the invited person later finds
+  it "already accepted". The response (=OrgInfoResponse=) also tells the
+  caller the organization's id, name and slug and the role granted.
+
+  The server therefore never refuses an acceptance "because of the
+  account": the WebUI invite page (auth.md AUTH-46) guards the case on its
+  side only. It hides Accept when the signed-in address is known to differ
+  and, after any refusal, re-reads the account and shows "Sign in as
+  <invited email>". A direct POST bypasses that.
+
+* Expected
+
+  =accept_invitation= requires the caller's authenticated session (the
+  browser cookie session with its CSRF header, or a bearer token), and
+  compares the session account's verified email with the invitation's
+  (case-insensitively, after trimming):
+
+  - no session: 401 with a typed error code (for example
+    =sign_in_required=), so the page offers sign-in and keeps the token;
+  - a session for another address: 403 with a typed error code (for
+    example =invitation_account_mismatch=) naming no other account, and
+    the invitation stays unconsumed; the page shows its AUTH-46 state for
+    it;
+  - an unverified email on the matching account: refused with its own
+    code, and the invitation stays unconsumed;
+  - the matching, verified account: the membership is created for the
+    session's user id (not looked up by email), as today, under the seat
+    lock.
+
+  The "Please create an account first" branch stays for a session-less
+  caller only if sign-up keeps the token (=/auth/signup?invite=<token>=).
+
+* Notes
+
+  Platform work, outside WBG-M8 (the milestone's platform half). Regression
+  tests belong in =ah-platform-api= next to the seat-limit acceptance tests:
+  an acceptance without a session, and one under another verified address,
+  each refused with its code and leaving =accepted_at= NULL and
+  =org_members= unchanged; control: the invited account's session joins.
+  The open WebUI already handles a refusal: =createInviteAcceptPageVM.accept=
+  re-reads the signed-in address on any refusal and shows the switch state
+  when it differs. A typed code would let it show that state without the
+  extra read.
