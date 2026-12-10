@@ -66,13 +66,24 @@ export interface TaskDetailsShellProps {
    * Hides a sidebar, when the resizable shell closes one itself
    * (shell-layout.ts, WUI-SH-12): narrower than both sidebars and the centre
    * need, opening one sidebar hides the other; an overlay's close button or
-   * Escape hides it; and the window narrowing into the overlay width hides
-   * the sidebars that were beside the centre. Each is `'layout'`: the width,
+   * Escape hides it; the window narrowing into the overlay width hides
+   * the sidebars that were beside the centre; and a page opening where the
+   * even split would leave the centre under its minimum hides the right
+   * sidebar (`rightOpensCollapsed`). Each is `'layout'`: the width,
    * not the user, closed it, so the page hides it without changing the
    * user's saved choice (`createShownSidebars`), which comes back with
    * `onSidebarsFit`.
    */
   onSidebarHide?: (side: 'left' | 'right', cause: 'layout') => void;
+  /**
+   * The task page's opening rule (task-details.md § 3.1, the 900 row; TDP-18):
+   * where the even split of the centre and the right sidebar would leave the
+   * centre under its 360 px minimum, the page opens with the right sidebar
+   * collapsed to its toggle (`onSidebarHide('right', 'layout')`). Other pages
+   * on this shell keep both sidebars beside the centre (workspace-index.md
+   * WSI-56).
+   */
+  rightOpensCollapsed?: boolean;
   /**
    * The window widened back to where both sidebars fit beside the centre:
    * the sidebars the width hid show again as the user left them.
@@ -488,11 +499,25 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
     (props.layout.isTaskListVisible ? left() + HANDLE_PX : 0) -
     (props.layout.isFilesVisible ? HANDLE_PX : 0);
   const right = () => rightDragged() ?? Math.max(MIN_SIDEBAR, Math.floor(shared() / 2));
+  // The task page's opening rule (`rightOpensCollapsed`; task-details.md § 3.1,
+  // TDP-18): where the even split would leave the centre under its minimum
+  // beside the right sidebar, the page opens with the right sidebar collapsed
+  // to its toggle. A layout hide: the user's
+  // choice stays, and the toggle opens it at what the centre leaves above its
+  // minimum (`fitSidebarWidths`). Only beside the centre: narrower shells show
+  // the sidebars one at a time or as an overlay (shell-layout.ts).
+  const rightOpensCollapsed = () =>
+    !!props.rightOpensCollapsed &&
+    props.layout.isFilesVisible &&
+    rightDragged() === null &&
+    sidebarPresentation(width()) === 'side-by-side' &&
+    Math.floor(shared() / 2) < MIN_CENTER;
   onMount(() => {
     if (!root) return;
     // A dragged quiet scrollbar stays shown when the pointer leaves its area.
     onCleanup(trackScrollbarActivity(root));
     setRootWidth(root.clientWidth || 1440);
+    if (rightOpensCollapsed()) props.onSidebarHide?.('right', 'layout');
     if (typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(() => setRootWidth(root?.clientWidth || 1440));
     observer.observe(root);

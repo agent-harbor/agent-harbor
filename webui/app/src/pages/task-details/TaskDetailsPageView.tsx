@@ -1448,6 +1448,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           onExpandedChange={setExpandedSidebar}
           onSidebarHide={hideSidebar}
           onSidebarsFit={sidebarsFit}
+          rightOpensCollapsed
           sidebarLabels={{ right: 'Changes' }}
           taskList={<WorkspaceSidebar vm={sidebar} />}
           center={

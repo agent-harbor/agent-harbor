@@ -387,7 +387,11 @@ describe('TaskDetailsShell', () => {
         document.documentElement.style.overflow = '';
       });
 
-      function renderNarrow(px: number, initial: { left: boolean; right: boolean }) {
+      function renderNarrow(
+        px: number,
+        initial: { left: boolean; right: boolean },
+        rightOpensCollapsed = false,
+      ) {
         shellWidth(px);
         const [left, setLeft] = createSignal(initial.left);
         const [right, setRight] = createSignal(initial.right);
@@ -410,6 +414,7 @@ describe('TaskDetailsShell', () => {
                 })
               }
               onSidebarHide={onSidebarHide}
+              rightOpensCollapsed={rightOpensCollapsed}
               sidebarLabels={{ right: 'Changes' }}
               taskList={<input data-testid="tree-search" />}
               center={<button type="button">Centre action</button>}
@@ -428,6 +433,53 @@ describe('TaskDetailsShell', () => {
         ));
         return { left, right, setLeft, setRight, onSidebarHide };
       }
+
+      /** A side panel's width as the shell draws it (its inline `width`), 0 when absent. */
+      const panelWidth = (testId: string) => {
+        const panel = screen.queryByTestId(testId);
+        return panel ? Number.parseFloat(panel.style.width) : 0;
+      };
+      /** The centre's width: the shell less the side panels and their 4 px handles. */
+      const centreWidth = (px: number) => {
+        const left = panelWidth('task-details-task-list-panel');
+        const right = panelWidth('task-details-files-panel');
+        return px - left - right - 4 * (Number(left > 0) + Number(right > 0));
+      };
+
+      // task-details.md § 3.1 and TDP-18: where the even split would leave the
+      // centre under 360 px beside the right sidebar, the page opens with the
+      // right sidebar collapsed; opened, it takes what the centre leaves.
+      it('the_task_page_opens_with_the_right_sidebar_collapsed_at_900', () => {
+        const { right, onSidebarHide } = renderNarrow(900, { left: true, right: true }, true);
+        expect(onSidebarHide).toHaveBeenCalledWith('right', 'layout');
+        expect(right()).toBe(false);
+        expect(screen.queryByTestId('task-details-files-panel')).toBeNull();
+        expect(screen.getByTestId('task-details-right-sidebar-toggle')).toBeTruthy();
+        expect(panelWidth('task-details-task-list-panel')).toBe(288);
+        expect(centreWidth(900)).toBeGreaterThanOrEqual(360);
+
+        fireEvent.click(screen.getByTestId('task-details-right-sidebar-toggle'));
+        expect(screen.getByTestId('task-details-files-panel')).toBeTruthy();
+        expect(panelWidth('task-details-files-panel')).toBeGreaterThanOrEqual(220);
+        expect(centreWidth(900)).toBeGreaterThanOrEqual(360);
+        // Opened by the toggle, it stays open: the rule is the page's opening state.
+        expect(onSidebarHide).toHaveBeenCalledTimes(1);
+      });
+
+      it('without the task page rule, 900 opens both sidebars beside the centre (WSI-56)', () => {
+        const { onSidebarHide } = renderNarrow(900, { left: true, right: true });
+        expect(onSidebarHide).not.toHaveBeenCalled();
+        expect(panelWidth('task-details-files-panel')).toBeGreaterThanOrEqual(220);
+        expect(centreWidth(900)).toBeGreaterThanOrEqual(360);
+      });
+
+      it('at 1280 the page opens with both sidebars and the centre and right sidebar even', () => {
+        const { onSidebarHide } = renderNarrow(1280, { left: true, right: true }, true);
+        expect(onSidebarHide).not.toHaveBeenCalled();
+        const right = panelWidth('task-details-files-panel');
+        expect(right).toBeGreaterThanOrEqual(220);
+        expect(Math.abs(centreWidth(1280) - right)).toBeLessThanOrEqual(1);
+      });
 
       it('below 808 px shows one sidebar at a time: opening one hides the other', () => {
         const { left, right, setLeft, onSidebarHide } = renderNarrow(700, {
