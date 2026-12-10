@@ -18,7 +18,10 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, cleanup, fireEvent } from '@solidjs/testing-library';
 import { createSignal } from 'solid-js';
 
-import { InstructionsCard } from '@agent-harbor/webui-shared/components/task-details/InstructionsCard';
+import {
+  InstructionsCard,
+  type SubmissionState,
+} from '@agent-harbor/webui-shared/components/task-details/InstructionsCard';
 
 describe('M0.6: InstructionsCard Component Tests', () => {
   afterEach(() => {
@@ -206,6 +209,25 @@ describe('M0.6: InstructionsCard Component Tests', () => {
       expect(submitButton.classList.contains('btn-danger')).toBe(true);
     });
 
+    it('the Stop beside Go stops the agent and sends nothing', async () => {
+      const onSubmit = vi.fn();
+      const onStop = vi.fn();
+      render(() => <InstructionsCard onSubmit={onSubmit} onStop={onStop} isProcessing={true} />);
+
+      await fireEvent.input(screen.getByTestId('instructions-input'), {
+        target: { value: 'Not yet' },
+      });
+      await fireEvent.click(screen.getByTestId('stop-button'));
+
+      expect(onStop).toHaveBeenCalledTimes(1);
+      expect(onSubmit).not.toHaveBeenCalled();
+      // The typed instruction stays, with Go and Stop beside it.
+      expect((screen.getByTestId('instructions-input') as HTMLTextAreaElement).value).toBe(
+        'Not yet',
+      );
+      expect(screen.getByTestId('submit-button').textContent).toContain('Go');
+    });
+
     it('Enter while processing sends the typed instruction (queued), not Stop', async () => {
       const onSubmit = vi.fn();
       const onStop = vi.fn();
@@ -301,6 +323,33 @@ describe('M0.6: InstructionsCard Component Tests', () => {
       await fireEvent.click(submitButton);
 
       expect(onSubmit).toHaveBeenCalledWith('My instructions');
+    });
+
+    // CARD-32: the text clears only when the server accepts it. A page that
+    // marks the send as submitting from its onSubmit (the task page) gets the
+    // text cleared on confirmed, and kept when the send ends without it.
+    it('clears the text when the send the page marked as submitting is confirmed', async () => {
+      const [state, setState] = createSignal<SubmissionState>('idle');
+      render(() => (
+        <InstructionsCard onSubmit={() => setState('submitting')} submissionState={state()} />
+      ));
+      const input = screen.getByTestId('instructions-input') as HTMLTextAreaElement;
+
+      await fireEvent.input(input, { target: { value: 'Also update the changelog' } });
+      await fireEvent.click(screen.getByTestId('submit-button'));
+      expect(input.value).toBe('Also update the changelog');
+      setState('confirmed');
+      expect(input.value).toBe('');
+      setState('idle');
+
+      // Refused (the page returns to idle without confirming): the text stays.
+      await fireEvent.input(input, { target: { value: 'Refused one' } });
+      await fireEvent.click(screen.getByTestId('submit-button'));
+      setState('idle');
+      expect(input.value).toBe('Refused one');
+      // A later confirmed state of someone else's send does not clear it.
+      setState('confirmed');
+      expect(input.value).toBe('Refused one');
     });
 
     it('calls onStop when Stop is clicked during processing', async () => {

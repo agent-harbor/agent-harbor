@@ -22,7 +22,16 @@
  * - Remove button (for draft cards)
  */
 
-import { children, createSignal, createUniqueId, Show, For, type JSX } from 'solid-js';
+import {
+  children,
+  createEffect,
+  createSignal,
+  createUniqueId,
+  on,
+  Show,
+  For,
+  type JSX,
+} from 'solid-js';
 
 import type { AutocompleteVM } from '../../viewmodel/autocomplete-vm.js';
 import { COMPOSER_PROSE, ComposerField } from './ComposerField.js';
@@ -264,7 +273,33 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
     else props.onSubmit(value);
     // Sending and staying clears at once, for the next one (WHOME-AREQ10).
     if (props.submissionState !== 'submitting' || stay) setText('');
+    // The page marked the send as submitting (from its onSubmit): the text
+    // clears only once the server accepts it (CARD-32).
+    else awaitingConfirmation = true;
   };
+
+  /**
+   * A send the page holds as submitting keeps its text until `confirmed`
+   * clears it; a send that ends otherwise (back to idle: refused or failed)
+   * keeps it for another try. So a second Enter never sends (or queues,
+   * CARD-33) an accepted instruction again.
+   */
+  let awaitingConfirmation = false;
+  createEffect(
+    on(
+      () => props.submissionState,
+      state => {
+        if (!awaitingConfirmation) return;
+        if (state === 'confirmed') {
+          awaitingConfirmation = false;
+          setText('');
+        } else if (state !== 'submitting' && state !== 'unconfirmed') {
+          awaitingConfirmation = false;
+        }
+      },
+      { defer: true },
+    ),
+  );
 
   const isSending = () =>
     props.submissionState === 'submitting' || props.submissionState === 'unconfirmed';
