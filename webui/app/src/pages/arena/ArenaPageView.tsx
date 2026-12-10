@@ -88,7 +88,7 @@ export function battleOffersRetry(battle: BattleState): boolean {
 function sideEndText(end: Exclude<BattleSideEnd, { kind: 'completed' }>): string {
   switch (end.kind) {
     case 'failed':
-      return `Failed: ${end.reason}`;
+      return end.reason.trim().length > 0 ? `Failed: ${end.reason}` : 'Failed before answering.';
     case 'timed-out':
       return end.reason ? `Timed out: ${end.reason}` : 'Timed out before answering.';
     case 'cancelled':
@@ -168,9 +168,13 @@ function AnswerPane(props: {
       <Show
         when={!didNotComplete()}
         fallback={
-          <p class="text-sm text-status-error-text" data-side-end={didNotComplete()?.kind}>
-            {sideEndText(didNotComplete()!)}
-          </p>
+          <Show when={didNotComplete()}>
+            {end => (
+              <p class="text-sm text-status-error-text" data-side-end={end().kind}>
+                {sideEndText(end())}
+              </p>
+            )}
+          </Show>
         }
       >
         <Show

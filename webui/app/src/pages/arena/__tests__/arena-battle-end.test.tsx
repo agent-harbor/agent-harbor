@@ -227,7 +227,31 @@ describe('a battle side that does not complete', () => {
     });
   });
 
-  it('a_retried_battle_ignores_the_answers_of_the_attempt_it_replaced', async () => {
+  it('a_retried_battle_ignores_the_answer_of_the_attempt_the_page_timed_out', async () => {
+    vi.useFakeTimers();
+    const pending: ((a: ArenaBattleAnswers) => void)[] = [];
+    const { services } = recordingServices(
+      () => new Promise(resolve => pending.push(resolve)), // ignores the signal
+    );
+    await withVM(services, { prompt: PROMPT, timeoutMs: 1_000 }, async vm => {
+      vm.onBattle();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(vm.battle.endA?.kind).toBe('timed-out');
+      vm.onRetry();
+      expect(vm.battle.phase).toBe('streaming');
+      // The timed-out attempt's late answer (the same prompt) is not the retry's.
+      pending[0]!({ responseA: 'stale', responseB: 'stale' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vm.battle.phase).toBe('streaming');
+      expect(vm.battle.responseA).toBe('');
+      pending[1]!(BOTH_ANSWERS);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vm.battle.phase).toBe('voting');
+      expect(vm.battle.responseA).toBe(BOTH_ANSWERS.responseA);
+    });
+  });
+
+  it('an_answer_that_lands_in_the_tick_of_a_cancel_or_a_new_battle_is_dropped', async () => {
     const pending: ((a: ArenaBattleAnswers) => void)[] = [];
     const rejects: ((e: unknown) => void)[] = [];
     const { services } = recordingServices(
@@ -238,19 +262,31 @@ describe('a battle side that does not complete', () => {
         }),
     );
     await withVM(services, { prompt: PROMPT }, async vm => {
+      // The answer settles, then the user cancels before it is handled.
       vm.onBattle();
-      rejects[0]!(new Error('first attempt broke'));
+      pending[0]!(BOTH_ANSWERS);
+      vm.onCancel();
       await settle();
-      vm.onRetry();
-      expect(vm.battle.phase).toBe('streaming');
-      // The first attempt's late answer (same prompt) is not the retry's.
-      pending[0]!({ responseA: 'stale', responseB: 'stale' });
+      expect(vm.battle.phase).toBe('ended');
+      expect(vm.battle.endA).toEqual({ kind: 'cancelled' });
+      expect(vm.battle.responseA).toBe('');
+
+      // An answer settles, then the user starts a new battle with the same
+      // prompt before it is handled: it is not the new battle's answer.
+      vm.onNewBattle();
+      vm.onPromptInput(PROMPT);
+      vm.onBattle();
+      pending[1]!({ responseA: 'stale', responseB: 'stale' });
+      vm.onNewBattle();
+      vm.onPromptInput(PROMPT);
+      vm.onBattle();
       await settle();
       expect(vm.battle.phase).toBe('streaming');
-      pending[1]!(BOTH_ANSWERS);
+      expect(vm.battle.responseA).toBe('');
+      rejects[1]!(new Error('too late'));
+      pending[2]!(BOTH_ANSWERS);
       await settle();
       expect(vm.battle.phase).toBe('voting');
-      expect(vm.battle.responseA).toBe(BOTH_ANSWERS.responseA);
     });
   });
 });
