@@ -299,6 +299,13 @@ function Contents(props: { vm: WorkspaceIndexPageVM }): JSX.Element {
 // The page
 // -----------------------------------------------------------------------------
 
+/**
+ * How many files of each kind the workspace index holds
+ * ([Agentic-Issue-Tracking.md → The Daemon's In-Memory Index](../../../../../specs/Agentic-Issue-Tracking.md)):
+ * a list answer marked `truncated` stopped there (workspace-index.md WSI-13).
+ */
+const INDEXED_FILES_LIMIT_TEXT = (5000).toLocaleString('en-US');
+
 export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX.Element {
   const vm = props.vm;
   let filterInput: HTMLInputElement | undefined;
@@ -311,6 +318,11 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
       ? (vm.issueList()?.items.length ?? 0)
       : (vm.areqList()?.items.length ?? 0);
   const noun = () => (vm.tab() === 'issues' ? 'issue' : 'AREQ');
+  // The list answer stopped at the index's limit (WSI-13): the count and a
+  // notice under the toolbar say so, since no filter can find the rest.
+  const truncated = () =>
+    !vm.error() &&
+    (vm.tab() === 'issues' ? vm.issueList()?.truncated : vm.areqList()?.truncated) === true;
 
   const listing = (
     <section
@@ -353,8 +365,17 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
             data-testid="workspace-index-count"
           >
             <Show when={!vm.loading() && !vm.error()}>
-              {shown()} of {total()}
-              <span class="max-lg:sr-only"> {total() === 1 ? noun() : `${noun()}s`}</span>
+              <Show
+                when={truncated()}
+                fallback={
+                  <>
+                    {shown()} of {total()}
+                    <span class="max-lg:sr-only"> {total() === 1 ? noun() : `${noun()}s`}</span>
+                  </>
+                }
+              >
+                {shown()} of the first {INDEXED_FILES_LIMIT_TEXT} indexed
+              </Show>
             </Show>
           </span>
           <label class="flex flex-none items-center gap-1.5 text-xs text-secondary">
@@ -401,6 +422,17 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
           />
         </fieldset>
       </div>
+
+      <Show when={truncated()}>
+        <p
+          class="border-b border-bdr-subtle px-inset-panel py-1.5 text-xs text-secondary"
+          role="note"
+          data-testid="workspace-index-truncated"
+        >
+          The index holds the first {INDEXED_FILES_LIMIT_TEXT} files of each kind: the workspace's
+          other files are not indexed, so no filter can find them.
+        </p>
+      </Show>
 
       {/* The toolbar's inset; the scroll padding keeps it on a card brought into view. */}
       <div class="min-h-0 flex-1 scroll-py-inset-panel overflow-y-auto p-inset-panel">

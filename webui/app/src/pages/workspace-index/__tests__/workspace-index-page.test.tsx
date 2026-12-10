@@ -247,7 +247,7 @@ describe('workspace index page', () => {
     expect(screen.getByTestId('workspace-index-count').textContent).toMatch(/^\d+ of \d+ issues$/);
   });
 
-  it.fails('a_truncated_issue_list_shows_the_index_limit', async () => {
+  it('a_truncated_issue_list_shows_the_index_limit', async () => {
     const api = standInWorkspaceIndexApi();
     renderPageWith({
       ...api,
