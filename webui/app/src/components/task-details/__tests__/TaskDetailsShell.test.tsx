@@ -412,7 +412,11 @@ describe('TaskDetailsShell', () => {
         document.documentElement.style.overflow = '';
       });
 
-      function renderNarrow(px: number, initial: { left: boolean; right: boolean }) {
+      function renderNarrow(
+        px: number,
+        initial: { left: boolean; right: boolean },
+        expanded: 'left' | 'right' | null = null,
+      ) {
         shellWidth(px);
         const [left, setLeft] = createSignal(initial.left);
         const [right, setRight] = createSignal(initial.right);
@@ -435,6 +439,7 @@ describe('TaskDetailsShell', () => {
                 })
               }
               onSidebarHide={onSidebarHide}
+              expanded={expanded}
               sidebarLabels={{ right: 'Changes' }}
               taskList={<input data-testid="tree-search" />}
               center={<button type="button">Centre action</button>}
@@ -509,6 +514,39 @@ describe('TaskDetailsShell', () => {
           expect(opened.centre).toBeGreaterThanOrEqual(360);
           expect(screen.queryByTestId('task-details-right-resize-handle')).toBeNull();
         });
+
+        it.fails(
+          'while the right sidebar is over the centre, the left handle widens the left one',
+          () => {
+            renderNarrow(850, { left: true, right: true });
+            fireEvent.click(screen.getByTestId('task-details-right-sidebar-toggle'));
+            expect(drawnWidths(850).over).toBe(true);
+            const handle = screen.getByTestId('task-details-left-resize-handle');
+            const now = Number(handle.getAttribute('aria-valuenow'));
+            const max = Number(handle.getAttribute('aria-valuemax'));
+            appendFileSync(shellLogPath(), `left handle: now=${now} max=${max}\n`);
+            // The sidebar over the centre takes none of the row: the left one
+            // may grow to what the centre's minimum leaves.
+            expect(now).toBe(288);
+            expect(max).toBeGreaterThan(now);
+            fireEvent.keyDown(handle, { key: 'ArrowRight' });
+            expect(drawnWidths(850).left).toBe(312);
+          },
+        );
+
+        it.fails(
+          'opened with the right sidebar maximized at 900, the width does not close it',
+          () => {
+            const { right, onSidebarHide } = renderNarrow(
+              900,
+              { left: true, right: true },
+              'right',
+            );
+            expect(onSidebarHide).not.toHaveBeenCalled();
+            expect(right()).toBe(true);
+            expect(screen.getByTestId('task-details-files-panel')).toBeTruthy();
+          },
+        );
       });
 
       it('below 808 px shows one sidebar at a time: opening one hides the other', () => {
@@ -690,6 +728,41 @@ describe('TaskDetailsShell', () => {
           resize(1600);
           expect(sidebars.left.shown()).toBe(false);
         });
+
+        it.fails(
+          'widened once from 900 to 1100, the right sidebar the width collapsed shows again',
+          () => {
+            const { resize, sidebars, saved, rightWant } = renderChosen(900, {
+              left: true,
+              right: true,
+            });
+            expect(sidebars.right.shown()).toBe(false);
+            expect(rightWant()).toBe(true);
+            // One resize: a maximize or a window snap.
+            resize(1100);
+            appendFileSync(shellLogPath(), `900>1100 right=${sidebars.right.shown()}\n`);
+            expect(sidebars.right.shown()).toBe(true);
+            expect(saved).toEqual([]);
+          },
+        );
+
+        it.fails(
+          'narrowing or hiding the left sidebar does not show the right one the width collapsed',
+          () => {
+            const { resize, sidebars } = renderChosen(960, { left: true, right: true });
+            expect(sidebars.right.shown()).toBe(false);
+            const handle = screen.getByTestId('task-details-left-resize-handle');
+            for (let i = 0; i < 3; i++) fireEvent.keyDown(handle, { key: 'ArrowLeft' });
+            expect(screen.getByTestId('task-details-task-list-panel').style.width).toBe('220px');
+            appendFileSync(shellLogPath(), `960 after drag right=${sidebars.right.shown()}\n`);
+            expect(sidebars.right.shown()).toBe(false);
+            sidebars.left.set(false);
+            expect(sidebars.right.shown()).toBe(false);
+            // The window widening shows it.
+            resize(1200);
+            expect(sidebars.right.shown()).toBe(true);
+          },
+        );
       });
 
       it('keeps the focus inside the overlay (Tab and Shift+Tab wrap)', () => {
