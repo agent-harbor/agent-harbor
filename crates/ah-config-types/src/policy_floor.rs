@@ -2141,10 +2141,10 @@ security_critical_keys! {
     /// precedence) choosing it would choose what runs on the host whenever the
     /// user's own command does: `command-execution-shell = ["./tools/pwn.sh",
     /// "-c"]` runs a file the repository ships. There is no order over
-    /// programs to clamp to, so an untrusted layer's value is ignored and
-    /// reported, whatever it is ([`Monotonicity::TrustedScopesOnly`]), and the
-    /// highest-precedence trusted value stands, else the platform default
-    /// (`sh -c` / `%ComSpec% /C`).
+    /// programs to clamp to, so an untrusted layer's value is ignored, whatever
+    /// it is, and reported when it would have won
+    /// ([`Monotonicity::TrustedScopesOnly`]); the highest-precedence trusted
+    /// value stands, else the platform default (`sh -c` / `%ComSpec% /C`).
     ///
     /// Each `command-execution-shell-<os>` spelling below is a key of its own,
     /// one per [`crate::command_execution::KNOWN_OS_SUFFIXES`] entry: the
@@ -2157,89 +2157,127 @@ security_critical_keys! {
         // absent floor: an untrusted value is ignored whether or not a trusted
         // scope named one; the platform default then applies.
         AbsentFloor::LowerScopeStands,
-        // A third-party grant adds nothing the lattice does not already say:
-        // no untrusted scope can name the interpreter either way.
-        GrantFloor::LatticeOnly;
+        // Under a third-party grant only a configured scope may name the
+        // interpreter, as only a configured scope may name the `[branch]`
+        // hooks it runs (and `agent-config.shell`, the agent's own shell):
+        // the grant session's environment, `--config` and flags are the
+        // invoking party's, so an interpreter from them, or a repository's,
+        // refuses the launch rather than choosing what runs an admin's hook.
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden,
+        };
     /// `command-execution-shell-android`; see [`Self::CommandExecutionShell`].
     CommandExecutionShellAndroid => "command-execution-shell-android",
         Monotonicity::TrustedScopesOnly,
         AbsentFloor::LowerScopeStands,
-        GrantFloor::LatticeOnly;
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden,
+        };
     /// `command-execution-shell-dragonfly`; see [`Self::CommandExecutionShell`].
     CommandExecutionShellDragonfly => "command-execution-shell-dragonfly",
         Monotonicity::TrustedScopesOnly,
         AbsentFloor::LowerScopeStands,
-        GrantFloor::LatticeOnly;
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden,
+        };
     /// `command-execution-shell-freebsd`; see [`Self::CommandExecutionShell`].
     CommandExecutionShellFreebsd => "command-execution-shell-freebsd",
         Monotonicity::TrustedScopesOnly,
         AbsentFloor::LowerScopeStands,
-        GrantFloor::LatticeOnly;
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden,
+        };
     /// `command-execution-shell-haiku`; see [`Self::CommandExecutionShell`].
     CommandExecutionShellHaiku => "command-execution-shell-haiku",
         Monotonicity::TrustedScopesOnly,
         AbsentFloor::LowerScopeStands,
-        GrantFloor::LatticeOnly;
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden,
+        };
     /// `command-execution-shell-illumos`; see [`Self::CommandExecutionShell`].
     CommandExecutionShellIllumos => "command-execution-shell-illumos",
         Monotonicity::TrustedScopesOnly,
         AbsentFloor::LowerScopeStands,
-        GrantFloor::LatticeOnly;
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden,
+        };
     /// `command-execution-shell-ios`; see [`Self::CommandExecutionShell`].
     CommandExecutionShellIos => "command-execution-shell-ios",
         Monotonicity::TrustedScopesOnly,
         AbsentFloor::LowerScopeStands,
-        GrantFloor::LatticeOnly;
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden,
+        };
     /// `command-execution-shell-linux`; see [`Self::CommandExecutionShell`].
     CommandExecutionShellLinux => "command-execution-shell-linux",
         Monotonicity::TrustedScopesOnly,
         AbsentFloor::LowerScopeStands,
-        GrantFloor::LatticeOnly;
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden,
+        };
     /// `command-execution-shell-macos`; see [`Self::CommandExecutionShell`].
     CommandExecutionShellMacos => "command-execution-shell-macos",
         Monotonicity::TrustedScopesOnly,
         AbsentFloor::LowerScopeStands,
-        GrantFloor::LatticeOnly;
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden,
+        };
     /// `command-execution-shell-netbsd`; see [`Self::CommandExecutionShell`].
     CommandExecutionShellNetbsd => "command-execution-shell-netbsd",
         Monotonicity::TrustedScopesOnly,
         AbsentFloor::LowerScopeStands,
-        GrantFloor::LatticeOnly;
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden,
+        };
     /// `command-execution-shell-openbsd`; see [`Self::CommandExecutionShell`].
     CommandExecutionShellOpenbsd => "command-execution-shell-openbsd",
         Monotonicity::TrustedScopesOnly,
         AbsentFloor::LowerScopeStands,
-        GrantFloor::LatticeOnly;
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden,
+        };
     /// `command-execution-shell-redox`; see [`Self::CommandExecutionShell`].
     CommandExecutionShellRedox => "command-execution-shell-redox",
         Monotonicity::TrustedScopesOnly,
         AbsentFloor::LowerScopeStands,
-        GrantFloor::LatticeOnly;
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden,
+        };
     /// `command-execution-shell-solaris`; see [`Self::CommandExecutionShell`].
     CommandExecutionShellSolaris => "command-execution-shell-solaris",
         Monotonicity::TrustedScopesOnly,
         AbsentFloor::LowerScopeStands,
-        GrantFloor::LatticeOnly;
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden,
+        };
     /// `command-execution-shell-tvos`; see [`Self::CommandExecutionShell`].
     CommandExecutionShellTvos => "command-execution-shell-tvos",
         Monotonicity::TrustedScopesOnly,
         AbsentFloor::LowerScopeStands,
-        GrantFloor::LatticeOnly;
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden,
+        };
     /// `command-execution-shell-visionos`; see [`Self::CommandExecutionShell`].
     CommandExecutionShellVisionos => "command-execution-shell-visionos",
         Monotonicity::TrustedScopesOnly,
         AbsentFloor::LowerScopeStands,
-        GrantFloor::LatticeOnly;
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden,
+        };
     /// `command-execution-shell-watchos`; see [`Self::CommandExecutionShell`].
     CommandExecutionShellWatchos => "command-execution-shell-watchos",
         Monotonicity::TrustedScopesOnly,
         AbsentFloor::LowerScopeStands,
-        GrantFloor::LatticeOnly;
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden,
+        };
     /// `command-execution-shell-windows`; see [`Self::CommandExecutionShell`].
     CommandExecutionShellWindows => "command-execution-shell-windows",
         Monotonicity::TrustedScopesOnly,
         AbsentFloor::LowerScopeStands,
-        GrantFloor::LatticeOnly;
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden,
+        };
 }
 
 /// The silence detector's settings and the two spellings of their table live
@@ -4994,7 +5032,10 @@ mod tests {
     /// family accepts are trusted-scopes-only keys: the interpreter is a
     /// program the host spawns for a configured command string, so a
     /// repository's value is ignored over the user's, and alone, whatever it
-    /// is, and the invoking user's own input still decides. Every spelling is
+    /// is, and the invoking user's own input still decides. Under a
+    /// third-party grant only a configured scope may name it, as only a
+    /// configured scope may name the `[branch]` hooks it runs: a repository's
+    /// value, or the invoking party's, refuses the launch. Every spelling is
     /// a key of its own, because the OS-specific key beats the bare one on its
     /// operating system and a floor on the bare key alone would leave a way
     /// around it; and the closed set declares no spelling the family does not
@@ -5025,7 +5066,13 @@ mod tests {
                 AbsentFloor::LowerScopeStands,
                 "{dotted}"
             );
-            assert_eq!(key.grant_floor(), GrantFloor::LatticeOnly, "{dotted}");
+            assert_eq!(
+                key.grant_floor(),
+                GrantFloor::ConfiguredScopesOnly {
+                    refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden,
+                },
+                "{dotted}"
+            );
             // A repository's interpreter is ignored over the user's...
             let (value, constraint) = apply_scope_floor(&KeyRequest {
                 key,
@@ -5066,6 +5113,50 @@ mod tests {
             });
             assert_eq!(value, Some(SecurityValue::text("zsh -c")), "{dotted}");
             assert_eq!(constraint, Constraint::Honoured, "{dotted}");
+            // Under a third-party grant the user's own file still names it...
+            let granted = |history: Vec<(ScopeRef, SecurityValue)>| {
+                let report =
+                    apply_policy_floor(&[KeyRequest { key, history }], SessionPolicy::THIRD_PARTY);
+                let row = report.row(key).expect("a row per request").clone();
+                (row.effective, row.constraint)
+            };
+            assert_eq!(
+                granted(vec![(configured("user"), user.clone())]),
+                (Some(user.clone()), Constraint::Honoured),
+                "{dotted}"
+            );
+            // ... but a repository's value, or the invoking party's
+            // environment, refuses the launch instead of being dropped.
+            for (scope, history) in [
+                (
+                    "repo",
+                    vec![
+                        (configured("user"), user.clone()),
+                        (untrusted("repo"), hostile.clone()),
+                    ],
+                ),
+                (
+                    "env",
+                    vec![
+                        (configured("user"), user.clone()),
+                        (user_input("env"), SecurityValue::text("/tmp/x -c")),
+                    ],
+                ),
+            ] {
+                let (effective, constraint) = granted(history);
+                assert_eq!(effective, None, "{dotted} from {scope}");
+                assert!(
+                    matches!(
+                        &constraint,
+                        Constraint::Refused(FloorRefusal {
+                            kind: FloorRefusalKind::ThirdPartyRepoHookForbidden,
+                            scope: Some(by),
+                            ..
+                        }) if by == scope
+                    ),
+                    "{dotted} from {scope}: {constraint:?}"
+                );
+            }
             keys.insert(key);
         }
         assert_eq!(keys.len(), spellings.len(), "one key per spelling");

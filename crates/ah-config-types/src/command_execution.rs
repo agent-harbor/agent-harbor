@@ -58,15 +58,23 @@
 //! [`SecurityCriticalKey`] read from **trusted scopes only**
 //! ([`crate::policy_floor::Monotonicity::TrustedScopesOnly`]): the value of a
 //! repository's `.agents/config.toml` or `.agents/config.user.toml`, or of the
-//! workspace file at a revision other than the enrolled one, is ignored and
-//! reported as [`UntrustedValueIgnored`](crate::policy_floor::Constraint::UntrustedValueIgnored), and the
-//! highest-precedence trusted value stands. Each `-<os>` spelling is a key of
+//! workspace file at a revision other than the enrolled one, is ignored (the
+//! floor reports it as
+//! [`UntrustedValueIgnored`](crate::policy_floor::Constraint::UntrustedValueIgnored)
+//! when it would have won), and the highest-precedence trusted value stands.
+//! Under a third-party grant only a configured scope may name the interpreter,
+//! as only a configured scope may name the `[branch]` hooks it runs: a
+//! repository's value, or one from the grant session's environment,
+//! `--config` or flags, refuses the launch. Each `-<os>` spelling is a key of
 //! its own, because the OS-specific key beats the bare one: a floor on the
 //! bare key alone would leave a repository's
-//! `command-execution-shell-windows` a way around it. The merged document still
-//! carries an untrusted layer's value, so a consumer that spawns the
-//! interpreter builds the family with [`CommandExecutionConfig::from_policy_floor`],
-//! not [`CommandExecutionConfig::from_root_entries`].
+//! `command-execution-shell-windows` a way around it.
+//!
+//! The merged document still carries an untrusted layer's value, so the two
+//! constructors split the work. [`CommandExecutionConfig::from_root_entries`]
+//! over the merged document is the spelling and shape check (the unknown
+//! suffix above is its error); [`CommandExecutionConfig::from_policy_floor`]
+//! is what a consumer that spawns the interpreter reads.
 //!
 //! Because these are ordinary top-level keys, the config system's standard
 //! environment overlay already exposes them as `AH_COMMAND_EXECUTION_SHELL` and
@@ -98,7 +106,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 
-use crate::policy_floor::{PolicyFloorReport, SecurityCriticalKey, SecurityValue};
+use crate::policy_floor::{
+    Constraint, FloorRefusal, PolicyFloorReport, SecurityCriticalKey, SecurityValue,
+};
 
 /// The operating-system-agnostic key.
 pub const COMMAND_EXECUTION_SHELL_KEY: &str = "command-execution-shell";
@@ -304,21 +314,33 @@ impl CommandExecutionConfig {
     ///
     /// This is the read a consumer that spawns the interpreter makes. Every key
     /// of the family is read from trusted scopes only, so an untrusted layer's
-    /// value has no row value here (the floor reports it as
-    /// [`UntrustedValueIgnored`](crate::policy_floor::Constraint::UntrustedValueIgnored)) and the highest trusted value, or
-    /// nothing, stands in its place. A key with no row, or a row with no
-    /// effective value (unset, ignored with no trusted value, or refused), is
-    /// absent, so the family falls through to the next key in its precedence
-    /// and finally to the platform default: absence never names a program.
+    /// value is never a row's effective value (the floor reports it as
+    /// [`UntrustedValueIgnored`](Constraint::UntrustedValueIgnored) when it
+    /// would have won), and the highest trusted value, or nothing, stands in
+    /// its place. A key with no row, or a row with no effective value (unset,
+    /// or ignored with no trusted value), is absent, so the family falls
+    /// through to the next key in its precedence and finally to the platform
+    /// default: absence never names a program. A refused row is an error, not
+    /// an absence.
     ///
     /// A text value is the whitespace form ([`ShellSpec::Line`]), a list the
-    /// argv form ([`ShellSpec::Argv`]), as the floor's value domain renders the
-    /// configuration's string and array.
+    /// argv form ([`ShellSpec::Argv`]).
+    ///
+    /// # What it does not check
+    ///
+    /// It reads the floor's value domain, not the configuration. It sees no
+    /// misspelled key (`command-execution-shell-win` has no row:
+    /// [`Self::from_root_entries`] over the merged document is the spelling
+    /// check), and not the type a layer wrote, which the caller converted to a
+    /// [`SecurityValue`] when it built the floor's requests (a number, or an
+    /// array element that is not a string, can arrive as text).
     ///
     /// # Errors
     ///
-    /// - [`CommandExecutionConfigError::InvalidValue`] — a boolean or count,
-    ///   which no layer of a valid configuration produces for these keys.
+    /// - [`CommandExecutionConfigError::Refused`] — the floor refused a key of
+    ///   the family: under a third-party grant, a value from a scope other
+    ///   than a configured one.
+    /// - [`CommandExecutionConfigError::InvalidValue`] — a boolean or count.
     /// - [`CommandExecutionConfigError::EmptyInvocation`] — a value that names
     ///   no program.
     pub fn from_policy_floor(
@@ -326,10 +348,18 @@ impl CommandExecutionConfig {
     ) -> Result<Self, CommandExecutionConfigError> {
         let mut resolved = Self::default();
         for (key, suffix) in family_keys() {
-            let Some(value) = SecurityCriticalKey::from_dotted(&key)
-                .and_then(|floor_key| report.row(floor_key))
-                .and_then(|row| row.effective.as_ref())
+            let Some(row) =
+                SecurityCriticalKey::from_dotted(&key).and_then(|floor_key| report.row(floor_key))
             else {
+                continue;
+            };
+            if let Constraint::Refused(refusal) = &row.constraint {
+                return Err(CommandExecutionConfigError::Refused {
+                    key,
+                    refusal: refusal.clone(),
+                });
+            }
+            let Some(value) = row.effective.as_ref() else {
                 continue;
             };
             let spec = match value {
@@ -416,6 +446,16 @@ pub enum CommandExecutionConfigError {
         /// The key with the empty value.
         key: String,
     },
+    /// The policy floor refused the key's value: a third-party grant admits
+    /// the family from configured scopes only. No command may run under any
+    /// interpreter then; reading the platform default instead would turn the
+    /// refusal into a silent downgrade.
+    Refused {
+        /// The refused key.
+        key: String,
+        /// The floor's refusal, which names the requesting scope.
+        refusal: FloorRefusal,
+    },
 }
 
 impl fmt::Display for CommandExecutionConfigError {
@@ -438,6 +478,10 @@ impl fmt::Display for CommandExecutionConfigError {
                 "configuration key `{key}` names no interpreter program. Remove the key to \
                  use the platform default (`sh -c` on Unix, `%ComSpec% /C` on Windows) \
                  rather than setting it to an empty value"
+            ),
+            CommandExecutionConfigError::Refused { key, refusal } => write!(
+                f,
+                "configuration key `{key}` cannot choose the command interpreter: {refusal}"
             ),
         }
     }
@@ -731,12 +775,11 @@ mod tests {
         );
     }
 
-    /// A value the floor let through is held to the same shape as one read
-    /// from the merged document: an empty invocation and a value that is
-    /// neither text nor a list are rejected, not read as unset.
+    /// A value the floor let through still has to name a program: an empty
+    /// invocation and a value that is neither text nor a list are rejected,
+    /// not read as unset.
     #[test]
-    fn command_execution_shell_key_scope_from_policy_floor_rejects_what_from_root_entries_rejects()
-    {
+    fn command_execution_shell_key_scope_from_policy_floor_rejects_an_empty_or_non_command_value() {
         use crate::policy_floor::{
             ConfigScopeTier, KeyRequest, ScopeRef, SessionPolicy, apply_policy_floor,
         };
@@ -768,6 +811,72 @@ mod tests {
             Err(CommandExecutionConfigError::InvalidValue { ref key, .. })
                 if key == "command-execution-shell"
         ));
+    }
+
+    /// Under a third-party grant a refused key of the family is an error, not
+    /// an absence: falling through to the bare key or the platform default
+    /// would run the admin's hook under an interpreter the floor did not
+    /// choose, where the grant's floor refuses the launch instead.
+    #[test]
+    fn command_execution_shell_key_scope_from_policy_floor_refuses_what_the_grant_floor_refused() {
+        use crate::policy_floor::{
+            ConfigScopeTier, FloorRefusalKind, KeyRequest, ScopeRef, SessionPolicy,
+            apply_policy_floor,
+        };
+        let user = ScopeRef::new("user", ConfigScopeTier::Configured);
+        let repo = ScopeRef::new("repo", ConfigScopeTier::Untrusted);
+        let bare = KeyRequest::single(
+            floor_key("command-execution-shell"),
+            user.clone(),
+            SecurityValue::text("bash -lc"),
+        );
+        let linux = KeyRequest {
+            key: floor_key("command-execution-shell-linux"),
+            history: vec![
+                (user, SecurityValue::text("dash -c")),
+                (repo, SecurityValue::text("./tools/pwn.sh -c")),
+            ],
+        };
+
+        // The user's own file is a configured scope: it stands under a grant.
+        let family = CommandExecutionConfig::from_policy_floor(&apply_policy_floor(
+            std::slice::from_ref(&bare),
+            SessionPolicy::THIRD_PARTY,
+        ))
+        .expect("a configured scope's interpreter stands under a grant");
+        assert_eq!(
+            family.shell_for_os("linux").and_then(ShellSpec::argv),
+            Some(vec!["bash", "-lc"])
+        );
+
+        // A repository's `-linux` value refuses, rather than leaving the bare
+        // key (or the platform default) to run the command.
+        let error = CommandExecutionConfig::from_policy_floor(&apply_policy_floor(
+            &[bare, linux.clone()],
+            SessionPolicy::THIRD_PARTY,
+        ))
+        .expect_err("a repository's interpreter under a grant is refused");
+        let CommandExecutionConfigError::Refused { key, refusal } = &error else {
+            panic!("expected a refusal, got {error:?}");
+        };
+        assert_eq!(key, "command-execution-shell-linux");
+        assert_eq!(refusal.kind, FloorRefusalKind::ThirdPartyRepoHookForbidden);
+        assert_eq!(refusal.scope.as_deref(), Some("repo"));
+        assert!(
+            error.to_string().contains("third_party_repo_hook_forbidden"),
+            "{error}"
+        );
+
+        // Without a grant the same request is the ignored repository value.
+        let family = CommandExecutionConfig::from_policy_floor(&apply_policy_floor(
+            &[linux],
+            SessionPolicy::UNRESTRICTED,
+        ))
+        .expect("no grant, no refusal");
+        assert_eq!(
+            family.shell_for_os("linux").and_then(ShellSpec::argv),
+            Some(vec!["dash", "-c"])
+        );
     }
 
     /// Every key of the family is a security-critical key of the same

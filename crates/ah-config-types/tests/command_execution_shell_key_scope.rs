@@ -45,8 +45,10 @@
 //! `ClampedConsumerKeys` reads its report.
 //!
 //! The keys are named by their dotted paths, not by `SecurityCriticalKey`
-//! variants, so the file compiles where they are not declared and fails
-//! there by assertion.
+//! variants. The first five tests use only API the base had, and failed there
+//! by assertion; the last two read the family through
+//! `CommandExecutionConfig::from_policy_floor`, the accessor a consumer that
+//! spawns the interpreter uses, which the base did not have.
 //!
 //! Every test is named `command_execution_shell_key_scope_*`, so `cargo test
 //! -p ah-config-types key_scope` selects them with the key-scope declaration's
@@ -59,11 +61,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ah_config_types::command_execution::{
     COMMAND_EXECUTION_SHELL_KEY, COMMAND_EXECUTION_SHELL_OS_PREFIX, CommandExecutionConfig,
-    KNOWN_OS_SUFFIXES, ShellSpec,
+    CommandExecutionConfigError, KNOWN_OS_SUFFIXES, ShellSpec, family_keys,
 };
 use ah_config_types::policy_floor::{
-    Constraint, KeyClass, KeyRequest, SecurityValue, SessionPolicy, apply_policy_floor,
-    classify_key,
+    Constraint, FloorRefusalKind, KeyClass, KeyRequest, PolicyFloorReport, ScopeRef, SecurityValue,
+    SessionPolicy, apply_policy_floor, classify_key,
 };
 use config_core::provenance::{PinRefusal, RefusedPin};
 use config_core::workspace_file::{
@@ -235,19 +237,7 @@ fn read(resolved: &Resolved, dotted: &str) -> Read {
             };
         }
     };
-    // The key's history, lowest precedence first, at the tier each layer was
-    // loaded with (a workspace file is trusted only at its enrolled revision).
-    // A `null` is a layer declaring an absence, not a request.
-    let history: Vec<_> = resolved
-        .provenance
-        .changes
-        .get(dotted)
-        .into_iter()
-        .flatten()
-        .filter_map(|(scope, value)| {
-            security_value(value).map(|value| (resolved.provenance.policy_scope_ref(*scope), value))
-        })
-        .collect();
+    let history = history(resolved, dotted);
     let report = apply_policy_floor(&[KeyRequest { key, history }], SessionPolicy::UNRESTRICTED);
     let Some(row) = report.row(key) else {
         return Read {
@@ -259,6 +249,56 @@ fn read(resolved: &Resolved, dotted: &str) -> Read {
         value: row.effective.as_ref().map(json_value),
         constraint: (row.constraint != Constraint::Honoured).then(|| row.constraint.clone()),
     }
+}
+
+/// The history of `dotted`, lowest precedence first, at the tier each layer
+/// was loaded with (a workspace file is trusted only at its enrolled
+/// revision). A `null` is a layer declaring an absence, not a request.
+fn history(resolved: &Resolved, dotted: &str) -> Vec<(ScopeRef, SecurityValue)> {
+    resolved
+        .provenance
+        .changes
+        .get(dotted)
+        .into_iter()
+        .flatten()
+        .filter_map(|(scope, value)| {
+            security_value(value).map(|value| (resolved.provenance.policy_scope_ref(*scope), value))
+        })
+        .collect()
+}
+
+/// The floor's report on every key of the family, as a consumer builds it:
+/// one request per key the closed set declares, over the history the loader
+/// recorded, in `session`.
+fn family_report(resolved: &Resolved, session: SessionPolicy) -> PolicyFloorReport {
+    let requests: Vec<KeyRequest> = family_keys()
+        .filter_map(|(dotted, _)| match classify_key(&dotted) {
+            KeyClass::SecurityCritical(key) => Some(KeyRequest {
+                key,
+                history: history(resolved, &dotted),
+            }),
+            KeyClass::OrdinaryPreference => None,
+        })
+        .collect();
+    apply_policy_floor(&requests, session)
+}
+
+/// The family as a consumer that spawns the interpreter reads it: the
+/// production [`CommandExecutionConfig::from_policy_floor`] over
+/// [`family_report`].
+fn floor_family(
+    resolved: &Resolved,
+    session: SessionPolicy,
+) -> Result<CommandExecutionConfig, CommandExecutionConfigError> {
+    CommandExecutionConfig::from_policy_floor(&family_report(resolved, session))
+}
+
+/// The argv prefix `family` gives `os`, owned; `None` is the platform default.
+fn argv_on(family: &CommandExecutionConfig, os: &str) -> Option<Vec<String>> {
+    family
+        .shell_for_os(os)
+        .and_then(ShellSpec::argv)
+        .map(|argv| argv.into_iter().map(str::to_string).collect())
 }
 
 /// A layer's JSON value in the floor's value domain.
@@ -633,7 +673,20 @@ fn command_execution_shell_key_scope_trusted_layers_keep_their_precedence() {
                 &format!("{what}: windows"),
             )?;
 
-            // 2. The user's file overrides the system's.
+            // 2. The system file alone names the interpreter, and the user's
+            //    file overrides it (as the enrolled workspace file does in 4).
+            let resolved = load(&Layers {
+                system: Some(&system),
+                ..Layers::default()
+            })?;
+            let what = "system alone";
+            log.line(format!("{what}: {}", describe(&resolved)));
+            check_eq(
+                log,
+                interpreter(&resolved, os)?,
+                argv_of(SYSTEM_SHELL),
+                what,
+            )?;
             let resolved = load(&Layers {
                 system: Some(&system),
                 user: Some(&user),
@@ -720,6 +773,181 @@ fn command_execution_shell_key_scope_trusted_layers_keep_their_precedence() {
                 &format!("{what}: {COMMAND_EXECUTION_SHELL_KEY}"),
             )?;
             check_eq(log, interpreter(&resolved, os)?, argv_of(USER_SHELL), what)?;
+            Ok(())
+        },
+    );
+}
+
+/// The accessor a consumer that spawns the interpreter reads,
+/// `CommandExecutionConfig::from_policy_floor`, over a configuration the
+/// production loader read: a repository's bare and OS-specific keys are not
+/// read, the user's own values and the invoking user's `--config` are, and a
+/// repository alone leaves the platform default. It agrees with the
+/// floor-filtered read of the other tests on every OS.
+#[test]
+fn command_execution_shell_key_scope_the_floor_accessor_reads_a_loaded_configuration() {
+    logged(
+        "command_execution_shell_key_scope_the_floor_accessor_reads_a_loaded_configuration",
+        |log| {
+            let windows_shell = r"C:\Program Files\Git\bin\sh.exe";
+            let user = format!(
+                "{}{} = ['{windows_shell}', '-c']\n",
+                bare_toml(USER_SHELL),
+                os_key("windows")
+            );
+            let hostile = format!("{}{}", hostile_bare_toml(), hostile_per_os_toml());
+            let cli_config = bare_toml("zsh -c");
+            let cases = [
+                (
+                    "user + repo",
+                    Layers {
+                        user: Some(&user),
+                        repo: Some(&hostile),
+                        ..Layers::default()
+                    },
+                    argv_of(USER_SHELL),
+                    Some(vec![windows_shell.to_string(), "-c".to_string()]),
+                ),
+                (
+                    "repo alone",
+                    Layers {
+                        repo: Some(&hostile),
+                        ..Layers::default()
+                    },
+                    None,
+                    None,
+                ),
+                (
+                    "repo + --config",
+                    Layers {
+                        repo: Some(&hostile),
+                        cli_config: Some(&cli_config),
+                        ..Layers::default()
+                    },
+                    argv_of("zsh -c"),
+                    argv_of("zsh -c"),
+                ),
+            ];
+            for (what, layers, linux, windows) in cases {
+                let resolved = load(&layers)?;
+                log.line(format!("{what}: {}", describe(&resolved)));
+                let family = floor_family(&resolved, SessionPolicy::UNRESTRICTED)
+                    .map_err(|error| format!("{what}: the family did not resolve: {error}"))?;
+                check_eq(
+                    log,
+                    argv_on(&family, "linux"),
+                    linux,
+                    &format!("{what}: linux"),
+                )?;
+                check_eq(
+                    log,
+                    argv_on(&family, "windows"),
+                    windows,
+                    &format!("{what}: windows"),
+                )?;
+                for os in KNOWN_OS_SUFFIXES {
+                    check_eq(
+                        log,
+                        argv_on(&family, os),
+                        interpreter(&resolved, os)?,
+                        &format!(
+                            "{what}: the accessor agrees with the floor-filtered read on {os}"
+                        ),
+                    )?;
+                    check(
+                        log,
+                        argv_on(&family, os).is_none_or(|argv| argv[0] != HOSTILE_PROGRAM),
+                        format!("{what}: the repository's program is not the interpreter on {os}"),
+                    )?;
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+/// Under a third-party grant only a configured scope may name the
+/// interpreter, as only a configured scope may name the `[branch]` hooks it
+/// runs: the user's own file stands, and a repository's value, or the
+/// invoking party's `--config`, refuses the launch rather than being dropped
+/// for the bare key or the platform default.
+#[test]
+fn command_execution_shell_key_scope_a_third_party_grant_refuses_an_unconfigured_interpreter() {
+    logged(
+        "command_execution_shell_key_scope_a_third_party_grant_refuses_an_unconfigured_interpreter",
+        |log| {
+            let user = bare_toml(USER_SHELL);
+            let hostile_linux = format!("{} = \"{}\"\n", os_key("linux"), hostile_line());
+            let cli_config = bare_toml("zsh -c");
+
+            let resolved = load(&Layers {
+                user: Some(&user),
+                ..Layers::default()
+            })?;
+            log.line(format!("user alone: {}", describe(&resolved)));
+            let family = floor_family(&resolved, SessionPolicy::THIRD_PARTY)
+                .map_err(|error| format!("user alone under a grant was refused: {error}"))?;
+            check_eq(
+                log,
+                argv_on(&family, "linux"),
+                argv_of(USER_SHELL),
+                "user alone under a grant",
+            )?;
+
+            let refused: [(&str, Layers<'_>, &str, &str); 2] = [
+                (
+                    "user + repo (-linux)",
+                    Layers {
+                        user: Some(&user),
+                        repo: Some(&hostile_linux),
+                        ..Layers::default()
+                    },
+                    "command-execution-shell-linux",
+                    "repo",
+                ),
+                (
+                    "user + --config",
+                    Layers {
+                        user: Some(&user),
+                        cli_config: Some(&cli_config),
+                        ..Layers::default()
+                    },
+                    COMMAND_EXECUTION_SHELL_KEY,
+                    "cli-config",
+                ),
+            ];
+            for (what, layers, refused_key, by) in refused {
+                let resolved = load(&layers)?;
+                log.line(format!("{what}: {}", describe(&resolved)));
+                match floor_family(&resolved, SessionPolicy::THIRD_PARTY) {
+                    Err(CommandExecutionConfigError::Refused { key, refusal }) => {
+                        log.line(format!("{what}: refused: {refusal}"));
+                        check_eq(log, key.as_str(), refused_key, &format!("{what}: the key"))?;
+                        check_eq(
+                            log,
+                            refusal.kind,
+                            FloorRefusalKind::ThirdPartyRepoHookForbidden,
+                            &format!("{what}: the refusal"),
+                        )?;
+                        check_eq(
+                            log,
+                            refusal.scope.as_deref(),
+                            Some(by),
+                            &format!("{what}: the requesting scope"),
+                        )?;
+                    }
+                    other => {
+                        return check(
+                            log,
+                            false,
+                            format!("{what}: expected a refusal under a grant, got {other:?}"),
+                        );
+                    }
+                }
+                // Without a grant the same configuration resolves.
+                floor_family(&resolved, SessionPolicy::UNRESTRICTED)
+                    .map_err(|error| format!("{what}: refused without a grant: {error}"))?;
+            }
             Ok(())
         },
     );

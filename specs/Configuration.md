@@ -775,8 +775,10 @@ on-demand-accounts` — honoured only from trusted scopes. A repository
     and for `starting-point.build-command`, so the value names the program
     the machine runs. Honoured only from trusted scopes
     (`TrustedScopesOnly`): a repo, repo-user or un-enrolled workspace-file
-    value is ignored and reported, and each `-<os>` spelling is a key of the
-    floor in its own right, because it beats the bare key (see
+    value is ignored. Under a third-party grant only a configured scope may
+    set it, and a value from any other scope refuses the launch, as a
+    `[branch]` hook's does. Each `-<os>` spelling is a key of the floor in its
+    own right, because it beats the bare key (see
     [Command execution shell](#command-execution-shell); approval: pending).
 
 **Monotonic evaluation.** For a security-critical key, the effective value is the
@@ -5348,7 +5350,7 @@ Within one merged document, highest to lowest:
 2. `command-execution-shell`
 3. the built-in platform default
 
-This composes with — it does not replace — the ordinary scope chain in [Configuration Layers and Precedence](#configuration-layers-and-precedence), over the **trusted scopes only** (see **Security** below). Every trusted layer is merged **per key** first (CLI > `--config` > ENV > user > system, with the managed file and the database layers in their usual places), and the OS-specific-beats-generic rule is then applied to the result. So a user-scope `command-execution-shell-windows` wins on Windows over a system-scope `command-execution-shell`, exactly as an explicit key beats a fallback key, while the system-scope value still applies on Linux. A repo or repo-user value of any key in the family takes no part: it is ignored, so it neither wins on its own operating system nor hides a trusted bare key.
+This composes with — it does not replace — the ordinary scope chain in [Configuration Layers and Precedence](#configuration-layers-and-precedence), over the **trusted scopes only** (see **Security** below). Every trusted layer is merged **per key** first (CLI > `--config` > ENV > user > system, with the managed file, the database layers and the workspace file at its enrolled revision in their usual places), and the OS-specific-beats-generic rule is then applied to the result. So a user-scope `command-execution-shell-windows` wins on Windows over a system-scope `command-execution-shell`, exactly as an explicit key beats a fallback key, while the system-scope value still applies on Linux. A repo, repo-user or un-enrolled workspace-file value of any key in the family takes no part: it is ignored, so it neither wins on its own operating system nor hides a trusted bare key.
 
 #### Value forms
 
@@ -5388,10 +5390,11 @@ The interpreter names a program the machine will spawn, so it is resolved by the
 
 For the same reason every key of the family is a [security-critical key](#security-critical-keys-and-the-monotonic-policy-floor), honoured only from trusted scopes (`TrustedScopesOnly`; approval: pending). A repository is untrusted input, and the interpreter is what the host runs for the user's **own** shell-form `[branch]` hooks and for the starting-point build: a cloned repository's `.agents/config.toml` holding `command-execution-shell = ["./tools/pwn.sh", "-c"]` would otherwise run a program the repository ships every time one of those commands runs. So:
 
-- A value from the repo, repo-user or un-enrolled workspace-file scope is **ignored**, and `ah config --explain-security` reports it (`UntrustedValueIgnored`, naming the scope). The highest trusted value stands; with none, the [built-in default](#default) applies.
+- A value from the repo, repo-user or un-enrolled workspace-file scope is **ignored**: it is never the interpreter. When it would have won the ordinary merge, `ah config --explain-security` reports it (`UntrustedValueIgnored`, naming the scope). The highest trusted value stands; with none, the [built-in default](#default) applies.
+- Under a third-party grant only a **configured** scope (the system and user files, the database layers, and the workspace file at its enrolled revision) may name the interpreter, as only a configured scope may name the `[branch]` hooks it runs. A value from a repository, or from the grant session's environment, `--config`, managed file or flags, **refuses the launch** (`third_party_repo_hook_forbidden`) rather than being dropped for a lower key or the platform default.
 - Each `command-execution-shell-<os>` is a key of the floor in its own right. An OS-specific key beats the bare key, so a floor on the bare key alone would be bypassed by `command-execution-shell-linux` (see [Behavior](#behavior)).
 - A repository's pin of any of these keys (`enforced = [...]`) is refused at load, like its pin of any other security-critical key, so it cannot stop the invoking user's environment or `--config` value from applying.
-- A consumer that spawns the interpreter reads the family through the floor (`CommandExecutionConfig::from_policy_floor` over the floor's report), not from the merged document, which still carries the ignored value.
+- A consumer that spawns the interpreter reads the family through the floor (`CommandExecutionConfig::from_policy_floor` over the floor's report), not from the merged document, which still carries the ignored value; the merged document's check still rejects a misspelled suffix. (☐ `ah-cli` still builds the interpreter from the merged document, in `config_result_from_resolved`.)
 
 A project that needs a particular interpreter on some platform documents it; the user (`ah config set --scope user`) or an administrator sets it.
 

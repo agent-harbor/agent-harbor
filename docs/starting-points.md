@@ -289,7 +289,7 @@ command-execution-shell-windows = ["C:\\Program Files\\Git\\bin\\sh.exe", "-c"]
 These keys choose the program the machine runs, so they are security-critical
 and read only from trusted scopes: a repository's `.agents/config.toml` (or
 `.agents/config.user.toml`) cannot set them, and `ah config --explain-security`
-reports a value it tries to set as ignored. They are top-level keys, so the
+shows a repository value that would otherwise apply as ignored. They are top-level keys, so the
 invoking user can also set them as `AH_COMMAND_EXECUTION_SHELL` /
 `AH_COMMAND_EXECUTION_SHELL_WINDOWS` through the standard environment layer.
 
