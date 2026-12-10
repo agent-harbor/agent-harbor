@@ -78,6 +78,15 @@ export interface TaskDetailsShellProps {
    * the sidebars the width hid show again as the user left them.
    */
   onSidebarsFit?: () => void;
+  /**
+   * The task page's rule for its right sidebar (TDP-18 and the 900 px row of
+   * task-details.md § 3.1; `resizable` only): where an even split would leave
+   * the centre under its minimum, the page opens with the right sidebar
+   * hidden for the width, and opened, it takes what the centre leaves above
+   * its minimum, overlaying the centre where that is under the sidebar's own
+   * minimum. Without it the shell narrows the sidebars to fit (WUI-SH-12).
+   */
+  rightYieldsToCentre?: boolean;
   /** Each sidebar's name as a full-screen overlay (its dialog's name and title). */
   sidebarLabels?: { left?: string; right?: string };
 }
@@ -513,6 +522,7 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
    * sidebar or the centre.
    */
   const rightOverlaysCentre = () =>
+    props.rightYieldsToCentre === true &&
     props.layout.isFilesVisible &&
     !props.expanded &&
     presentation() === 'side-by-side' &&
@@ -604,6 +614,7 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
   // opening: a sidebar the user then opens stays open.
   let rightCollapsedForRoom = false;
   function collapseRightIfCramped() {
+    if (!props.rightYieldsToCentre) return;
     if (rightDragged() !== null || props.expanded) return;
     if (presentation() !== 'side-by-side') return;
     if (!props.layout.isFilesVisible || evenSplitFits()) return;

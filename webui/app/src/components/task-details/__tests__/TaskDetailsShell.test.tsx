@@ -510,7 +510,11 @@ describe('TaskDetailsShell', () => {
         }
         afterEach(() => vi.unstubAllGlobals());
 
-        function renderChosen(px: number, chosen: { left: boolean; right: boolean }) {
+        function renderChosen(
+          px: number,
+          chosen: { left: boolean; right: boolean },
+          taskPage = false,
+        ) {
           const resize = drivenWidth(px);
           const [leftWant, setLeftWant] = createSignal(chosen.left);
           const [rightWant, setRightWant] = createSignal(chosen.right);
@@ -548,6 +552,7 @@ describe('TaskDetailsShell', () => {
                 }
                 onSidebarHide={sidebars.onSidebarHide}
                 onSidebarsFit={sidebars.onSidebarsFit}
+                rightYieldsToCentre={taskPage}
                 taskList={<div />}
                 center={<div />}
                 files={<div />}
@@ -628,7 +633,11 @@ describe('TaskDetailsShell', () => {
         // split would leave the centre under 360 px, the page opens with the
         // right sidebar collapsed; opened, it takes what the centre leaves.
         it('the_task_page_opens_with_the_right_sidebar_collapsed_at_900', () => {
-          const { sidebars, saved, rightWant } = renderChosen(900, { left: true, right: true });
+          const { sidebars, saved, rightWant } = renderChosen(
+            900,
+            { left: true, right: true },
+            true,
+          );
           expect(screen.getByTestId('task-details-shell').dataset['sidebars']).toBe('side-by-side');
           expect(sidebars.left.shown()).toBe(true);
           expect(sidebars.right.shown()).toBe(false);
@@ -648,7 +657,7 @@ describe('TaskDetailsShell', () => {
         });
 
         it('at 1280 the task page opens with both sidebars, the centre and the right equal', () => {
-          const { sidebars } = renderChosen(1280, { left: true, right: true });
+          const { sidebars } = renderChosen(1280, { left: true, right: true }, true);
           expect(sidebars.right.shown()).toBe(true);
           const open = drawn(1280);
           expect(Math.abs(open.centre - open.right)).toBeLessThanOrEqual(1);
@@ -656,7 +665,7 @@ describe('TaskDetailsShell', () => {
 
         it('opened where the centre would leave it under 220 px, the right sidebar overlays the centre', () => {
           // 288 + 4 + 360 + 4 + 220 = 876: at 860 the right sidebar does not fit beside the centre.
-          const { sidebars } = renderChosen(860, { left: true, right: true });
+          const { sidebars } = renderChosen(860, { left: true, right: true }, true);
           expect(sidebars.right.shown()).toBe(false);
           sidebars.right.set(v => !v);
           const files = screen.getByTestId('task-details-files-panel');
@@ -666,6 +675,14 @@ describe('TaskDetailsShell', () => {
           // The left sidebar and the centre keep their widths under it.
           expect(drawn(860).left).toBe(288);
           expect(screen.queryByTestId('task-details-right-resize-handle')).toBeNull();
+        });
+
+        it('a shell without the task page rule opens both sidebars at 900, narrowed to fit', () => {
+          const { sidebars } = renderChosen(900, { left: true, right: true });
+          expect(sidebars.right.shown()).toBe(true);
+          const open = drawn(900);
+          expect(open.right).toBeGreaterThanOrEqual(220);
+          expect(open.centre).toBeGreaterThanOrEqual(360);
         });
       });
 
