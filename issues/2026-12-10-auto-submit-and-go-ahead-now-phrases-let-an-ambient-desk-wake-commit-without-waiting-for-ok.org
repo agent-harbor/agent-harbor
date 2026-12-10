@@ -1,0 +1,79 @@
+#+TITLE: auto_submit and go-ahead-now phrases let an ambient desk wake commit without waiting for OK, which the desk's presence allowance relies on
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 85225edc199b (spec deep review, read, not run; cited files unchanged at e7c67102079b)
+  :area: always-on desktop wake → read-back (not yet implemented as specified)
+  :spec: specs/Voice-Read-Back.md § Goals, § Closing phrases, § Configuration; specs/Voice-Activation.md § Always-On Listening; specs/Voice-Apps.md § The desktop's always-on Manager wake
+  :kind: contradiction
+  :severity: medium
+  :source: review-review-ah-p2, spec deep review of Voice-Read-Back, Voice-Activation and Voice-Apps, 2026-12-10
+  :END:
+
+* Observed
+
+  Found by reading specs; nothing was run.
+
+  - specs/Voice-Apps.md (340-346): the desktop always-on listener "is an ambient
+    source like any endpoint, with one allowance": when the operator is present,
+    "the request goes ahead after the read-back". Line 353: "A presence signal
+    never identifies who is speaking: it allows only the desk's own read-back
+    path." specs/Voice-Activation.md:94: "Either way it is read back before it is
+    sent". Voice-Activation.md:539-540: "Without it [enrollment], always-on mode
+    acts on any voice that says the name."
+  - specs/Voice-Read-Back.md § Goals (25-27): nothing is committed without OK
+    "unless =auto_submit= is set for that surface, or the user closed the
+    dictation with a go-ahead-now phrase". § Closing phrases (94): "go ahead right
+    away" … "the dictation ends and goes ahead without waiting for OK, whatever
+    =auto_submit= says". § Configuration (157-161): =auto_submit= "is set
+    globally and may be set per surface", and =override_phrases= defaults to
+    =true= (289).
+  - A wake on a focused waiting session is =feedback= (Voice-Dictation-Intents.md:41),
+    which counts as a dictation (Voice-Read-Back.md:81).
+
+  No text excludes ambient input (always-on or endpoint) from =auto_submit= or
+  the go-ahead-now phrases. So a voice the user didn't speak (a TV, a video
+  call on the speakers, a bystander) saying "<name>, <feedback>, go ahead right
+  away" while the user is "present" commits input to the waiting agent session
+  with no OK. With global =auto_submit = true= this needs no special phrase.
+
+* Expected
+
+  An operator decision; an agent proposes only. Proposed: ambient input
+  (always-on and endpoints) ignores =auto_submit= and the go-ahead-now phrases,
+  and always waits for OK (user present) or a tap (user absent).
+  Voice-Read-Back's Goals and § Closing phrases say so.
+
+* Evidence
+
+  Inferred from reading at agents 85225edc199b; nothing was run.
+  - specs/Voice-Read-Back.md:25-27, 81, 94, 150-161, 286-289;
+    specs/Voice-Activation.md:76-98, 539-540; specs/Voice-Apps.md:316-318, 340-356;
+    specs/Voice-Dictation-Intents.md:41.
+  - An independent checker (a separate sub-agent) re-read every quote at the
+    tip and upheld the finding, narrowed to the desk presence allowance; that
+    narrowing is applied here. Endpoint input stays bounded by V0/V1 and the tap
+    (Voice-Apps.md:322-334). VA-I2's planned "Ambient input never yields
+    task.create or task.steer" (milestones/2026-11-27-Voice-Apps.milestones.org:351-352)
+    would forbid the desk allowance itself, so it reconciles nothing. It also
+    waits on the unapproved VA-S4.
+  - Reported to audit-mgr as a security-relevant finding (unauthenticated voice
+    can commit input to an agent session).
+
+* Related
+
+  - issues/2026-11-27-the-always-on-keyword-spotter-is-specified-without-a-language-so-non-english-names-are-unmeasured.org
+    (a different always-on defect).
+
+* Confirmation
+
+  Not yet confirmed. Owning repository: agent-harbor. Once the always-on path
+  reaches the read-back: with =auto_submit = true= (and, separately, with the
+  default =false= and a fixture WAV ending in "go ahead right away"), the user
+  present per the tracker fixture and a session waiting for input focused, feed a
+  wake WAV. Assertions: nothing is queued to the session before an OK; the
+  read-back waits. Negative control: the same WAV through hold-to-talk with
+  =auto_submit = true= goes ahead, as specified. Exact check on the session's
+  input queue.
