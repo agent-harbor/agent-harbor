@@ -1,0 +1,69 @@
+#+TITLE: A prompt to a fleet session through the daemon does not relay the server's status and body
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, code reading; not run)
+  :area: crates/ah-rest-server/src/handlers/sessions.rs (=prompt_session=, the fleet branch), crates/ah-rest-server/src/fleet_upstream.rs (=FleetUpstream::prompt_session=, the =Refused= mapping)
+  :spec: specs/REST-Service/API.md § Send Prompt to Existing Session (a fleet session on a daemon)
+  :kind: differs
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p4
+  :END:
+
+* Expected
+
+  =specs/REST-Service/API.md:4413-4419@e6e2e741a2=, § Send Prompt to Existing Session (approved
+  2026-12-06):
+
+  #+begin_quote
+  *A fleet session on a daemon* ... is delivered by that server. The daemon sends the request to
+  the server's own =POST /api/v1/sessions/{id}/prompt= with the catalog entry's credential and
+  relays the server's status and body.
+  #+end_quote
+
+* Observed
+
+  - The fleet branch of =prompt_session=
+    (=crates/ah-rest-server/src/handlers/sessions.rs:12121-12132@e6e2e741a2=) is:
+    #+begin_src rust
+    let answer =
+        upstream.prompt_session(&entry.server, &entry.session_id, &payload).await?;
+    return Ok(Json(answer).into_response());
+    #+end_src
+  - =FleetUpstream::prompt_session= (=crates/ah-rest-server/src/fleet_upstream.rs:374=) returns a
+    typed =SessionPromptResponse=. The consequences on success:
+    - every success becomes =200=, including the server's =202= for a relayed direct session;
+    - fields the type does not know are dropped.
+  - A refusal comes back as =FleetUpstreamError::Refused= and is mapped to
+    =ServerError::UpstreamRefused= (=fleet_upstream.rs:81=). That renders a problem document
+    whose =detail= is =format!("{server}: {}", problem.detail)=
+    (=crates/ah-rest-server/src/error.rs:948=). A non-problem body, such as
+    ={"code":"origin_busy","retryAfterSeconds":5}= or the =session_message_bound= 429, is
+    therefore reshaped into a string, and the =Retry-After= header is lost.
+  - Downstream, the CLI's =origin_busy_retry_after=
+    (=crates/ah-cli/src/session_cmd.rs:6284=) parses =details.detail= as JSON. That fails on the
+    =<server>: = prefix, so =ah session prompt= to a fleet session never reports the busy
+    origin's retry time.
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor. Test home: =crates/ah-rest-server/tests/fleet_manager_substrate_rest.rs=,
+    beside =a_prompt_to_a_fleet_session_reaches_its_server=. Linux.
+  - Provocation: have the stub fleet server answer the prompt with:
+    - (a) =202 {"relayed":true,"operationId":"op","extra":1}=;
+    - (b) =429 {"code":"origin_busy","retryAfterSeconds":5}= with =Retry-After: 5=.
+  - Expected by the spec: the daemon answers with the same status, body and header.
+  - Expected today:
+    - (a) =200= without =extra=;
+    - (b) a problem document whose =detail= starts with ="<server>: "=, and no =Retry-After=.
+
+* Notes
+
+  - De-dup: searched =issues/= (=origin/agents= and the =origin/audit/*= branches) for
+    =prompt_session=, =UpstreamRefused= and "fleet session". The only hit is
+    =issues/2026-11-02-ah-session-prompt-cannot-reach-a-placed-session-that-attach-reaches.org=,
+    which is unrelated: it concerns placement, not relaying the answer.
+  - The direct-session path relays the origin's answer unchanged (=sessions.rs:12440-12466=), as
+    =API.md:4363= says. The fleet path is the odd one out.

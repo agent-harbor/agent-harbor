@@ -1,0 +1,73 @@
+#+TITLE: The session event examples in API.md do not match the served wire (ts, workspace fields, token usage, null and omitted fields)
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, code reading; not run)
+  :area: crates/ah-rest-api-contract/src/types.rs (=SessionWorkspaceEvent=, =SessionLlmRequestEvent=, =SessionLlmUsageEvent=, =TokenUsage=, =SessionLogEvent=, =SessionDiffEvent=), crates/ah-rest-server/src/handlers/sessions.rs (=public_session_event_json=)
+  :spec: specs/REST-Service/API.md § Logs and Events
+  :kind: differs (needs an owner decision: fix the examples or rename the wire)
+  :severity: low
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p4
+  :END:
+
+* Expected
+
+  =specs/REST-Service/API.md@e6e2e741a2=, § Logs and Events. The JSON examples and the sentences
+  beside them document these shapes:
+
+  - (a) a ="ts": "<ISO 8601>"= time field on =thought=, =tool_use=, =tool_result=, =file_edit=,
+    =diff= and =workspace= events (=:4626=, =4637=, =4648=, =4658=, =4693=, =4704=, =4721=,
+    =4731=, =4743=, =4788=);
+  - (b) =workspace= events with =mountPath= and =workingCopyMode= (=:4717-4769=);
+  - (c) =llm_request= with top-level ="inputTokens"= and ="outputTokens"= (=:4808-4809=);
+  - (d) =llm_usage.usage= with snake_case keys:
+    ="usage": { "input_tokens": 3, "cache_read_input_tokens": 21054, "output_tokens": 287 }=
+    (=:4827=);
+  - (e) "This field is optional for =log= events (set to =null= when the log is not associated
+    with a specific tool execution)." (=:4797=);
+  - (f) "When the diff fits under the thresholds, the traditional =oldText= / =newText= fields
+    are used and =truncated= is omitted." (=:4795=).
+
+* Observed
+
+  All at =@e6e2e741a2=:
+
+  - (a) =public_session_event_json= (=crates/ah-rest-server/src/handlers/sessions.rs:17606-17614=)
+    serves =timestamp= in Unix milliseconds. There is no =ts=. The same section's =llm_request=
+    and =sub_agent= examples already use =timestamp=.
+  - (b) =SessionWorkspaceEvent= (=crates/ah-rest-api-contract/src/types.rs:5196-5216=) has no
+    rename. The REST wire carries =mount_path= and =working_copy_mode=. Only the ACP bridge emits
+    the camelCase names (=crates/ah-acp-bridge/src/lib.rs:1342-1350=).
+  - (c) =SessionLlmRequestEvent= carries the token counts inside =usage= (=types.rs:5748=,
+    =Option<Arc<TokenUsage>>=), not at the top level.
+  - (d) =SessionLlmUsageEvent.usage= is a =TokenUsage= (=types.rs:5942=). It serialises camelCase
+    (=#[serde(rename = "inputTokens")]= and so on, =types.rs:5464-5470=) and adds =source=. The
+    WebUI reads =usage.inputTokens=.
+  - (e) =SessionLogEvent.tool_execution_id= has =skip_serializing_if = "Option::is_none"=
+    (=types.rs:4843-4849=). It is omitted, not =null=.
+  - (f) =SessionDiffEvent.truncated= is =#[serde(default)] pub truncated: bool= with no skip
+    (=types.rs:5312-5313=). It is always sent, ="truncated": false= when the diff fits.
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor. Test home: a golden test in =crates/ah-rest-api-contract/tests/=, or
+    beside =public_session_event_json=. Any platform.
+  - Provocation: serialise one event of each variant above through =public_session_event_json=
+    and compare its keys with the spec's examples.
+  - Expected by the spec: the keys as documented in (a)-(f).
+  - Expected today: =timestamp= (ms), =mount_path=/=working_copy_mode=, =usage.inputTokens=, no
+    =tool_execution_id=, and ="truncated": false=.
+
+* Owner decision
+
+  The wire is what every in-tree reader uses, so renaming it breaks them. The likely fix is the
+  spec's examples. The same drift appears outside this audit's range, in the SSE taxonomy near
+  =API.md:11999=.
+
+* Notes
+
+  De-dup: searched =issues/= (=origin/agents= and the =origin/audit/*= branches) for =mountPath=,
+  =workingCopyMode=, ="ts"= versus =timestamp=, =input_tokens= and =truncated=. The hits are
+  unrelated (working-copy defaults, dormant resume).

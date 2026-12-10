@@ -1,0 +1,54 @@
+#+TITLE: Every non-shell tool_result event carries exit_code 4294967295
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, code reading; not run)
+  :area: crates/ah-rest-api-contract/src/types.rs (=SessionToolResultEvent::exit_code=, the =u32::MAX= sentinel), crates/ah-rest-server/src/handlers/sessions.rs (=public_session_event_json=)
+  :spec: specs/REST-Service/API.md § Logs and Events (tool_result)
+  :kind: differs
+  :severity: low
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p4
+  :END:
+
+* Expected
+
+  =specs/REST-Service/API.md:4663@e6e2e741a2=, § Logs and Events:
+
+  #+begin_quote
+  A shell tool call's =tool_result= may also carry =exit_code=, =output_metrics= and
+  =pipeline_stages=.
+  #+end_quote
+
+  Only a shell call carries an exit code. A =tool_result= with no exit code carries no
+  =exit_code=.
+
+* Observed
+
+  - The contract field is =pub exit_code: u32= (=crates/ah-rest-api-contract/src/types.rs:4950-4952@e6e2e741a2=).
+    Its comment reads "for shell commands, u32::MAX means not set", and it has no
+    =skip_serializing_if=.
+  - The constructors set the sentinel when there is no exit code (=types.rs:9907=,
+    =exit_code: u32::MAX, // Sentinel value meaning "not set"=).
+  - =public_session_event_json= (=crates/ah-rest-server/src/handlers/sessions.rs:17606=)
+    serialises the event and rewrites the timestamp and the byte fields. It leaves =exit_code=
+    alone.
+  - So every =Read=, =Grep=, =Edit= and other non-shell =tool_result= on the SSE stream, in
+    =/events/history= and in exports carries ="exit_code": 4294967295=. A client following the
+    spec takes that as a real exit code.
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor. Test home: a unit test beside =public_session_event_json= in
+    =crates/ah-rest-server/src/handlers/sessions.rs=, or in =crates/ah-rest-api-contract/tests/=.
+    Any platform.
+  - Provocation: build a =tool_result= with no exit code (the =u32::MAX= constructor) and pass it
+    through =public_session_event_json=.
+  - Expected by the spec: no =exit_code= key.
+  - Expected today: ="exit_code": 4294967295=.
+
+* Notes
+
+  De-dup: searched =issues/= (=origin/agents= and the =origin/audit/*= branches) for =4294967295=,
+  =u32::MAX= and =exit_code= on =tool_result=. The hits are unrelated.

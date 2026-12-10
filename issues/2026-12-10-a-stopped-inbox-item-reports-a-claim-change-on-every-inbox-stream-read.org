@@ -1,0 +1,64 @@
+#+TITLE: A stopped inbox item reports a claim change on every inbox-stream read
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, code reading; not run)
+  :area: crates/ah-rest-server/src/inbox_claims.rs (=operator_hold=, =stop_manager=), crates/ah-rest-server/src/handlers/inbox_events.rs (=diff=, the claims map)
+  :spec: specs/REST-Service/API.md § The inbox stream; § Stop the Manager's activity on an item
+  :kind: differs
+  :severity: low
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p4
+  :END:
+
+* Expected
+
+  =specs/REST-Service/API.md:3811-3812@e6e2e741a2=, § The inbox stream:
+
+  #+begin_quote
+  A frame is sent only when something changed.
+  #+end_quote
+
+  =:3610-3617@e6e2e741a2=, § Stop the Manager's activity on an item: after a stop, the item
+  stays with the operator until its wait ends, unchanged.
+
+* Observed
+
+  - =stop_manager= (=crates/ah-rest-server/src/inbox_claims.rs:277@e6e2e741a2=) stores an
+    operator hold with =until_ms: None=.
+  - =operator_hold= (=inbox_claims.rs:224-238=) reports such a hold's expiry as "now plus one
+    lifetime":
+    #+begin_src rust
+    expires_at_ms: hold
+        .until_ms
+        .unwrap_or_else(|| now_ms.saturating_add(self.lifetime_ms())),
+    #+end_src
+  - On each read, the inbox stream records every item's claim as
+    =(claimant, expires_at_ms)= from =holder(&item.id, now_ms)=
+    (=crates/ah-rest-server/src/handlers/inbox_events.rs:314-326=). It reports a claim change
+    whenever that pair differs from the previous read (=inbox_events.rs:173=,
+    =before.claims.get(*id).is_some_and(|before| before != *claim)=).
+  - So while an item stays stopped, every read sends =event: changed= with
+    =claims: [<item>]= and =reasons: ["claim"]=. A read happens at least every 30 s and on every
+    unrelated signal. Every reader then re-reads =GET /api/v1/inbox= although nothing changed.
+  - A hold taken for the user's own send has a fixed =until_ms= and is not affected.
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor. Linux.
+  - Unit test, in =crates/ah-rest-server/src/inbox_claims_tests.rs=:
+    1. =stop_manager("s@1", 0)=;
+    2. assert =holder("s@1", 1_000) == holder("s@1", 2_000)=.
+    It fails today: the two =expires_at_ms= differ.
+  - Integration test, in =crates/ah-rest-server/tests/inbox_events_stream.rs=:
+    1. stop an item;
+    2. trigger two unrelated change signals at least 1 s apart.
+    Expected by the spec: no =changed= frame. Expected today: a =claims= change each time.
+
+* Notes
+
+  De-dup: searched =issues/= (=origin/agents= and the =origin/audit/*= branches) for
+  =stop_manager=, =inbox_events= and "inbox stream". The only related hit is
+  =issues/2026-11-28-the-inbox-views-show-no-manager-composing-badge-and-no-stop-button.org=
+  (the UI half of stop), which is a different defect.

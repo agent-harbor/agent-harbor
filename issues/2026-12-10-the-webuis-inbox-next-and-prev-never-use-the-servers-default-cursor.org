@@ -1,0 +1,74 @@
+#+TITLE: The WebUI's inbox Next and Prev never use the server's default cursor, so its walk is not shared with other front-ends
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, code reading; not run)
+  :area: webui/app/src/contexts/InboxContext.tsx (=InboxNavigator=, =savePlace=/=takePlace=), js-libs/rest-client (no inbox-cursor call)
+  :spec: specs/REST-Service/API.md § Inbox cursors (FES-AREQ11); specs/Inbox-Prioritization.md § CLI and Streaming
+  :kind: missing
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p4
+  :END:
+
+* Expected
+
+  =specs/REST-Service/API.md:3846-3852@e6e2e741a2=, § Inbox cursors (FES-M0 for FES-M13); the
+  requirement is approved:
+
+  #+begin_quote
+  *✓ FES-AREQ11: Any front-end continues the operator's walk through the inbox where another
+  left off* (approved, operator, 2026-11-26; confirmed as written, operator, 2026-11-30). Why:
+  the operator moves between the WebUI, the TUI, a terminal and CodeTracer and expects Next and
+  Prev to mean the same thing in each. Observed: pressing Next in the WebUI and then Next in
+  CodeTracer opens the second item in the inbox's order, not the first again; Prev in
+  CodeTracer then returns to the first.
+  #+end_quote
+
+  =API.md:3830= gives the purpose: "so that every front-end walks the inbox with one cursor".
+  =specs/Inbox-Prioritization.md:964-968= adds that Next beside the WebUI bell uses the user's
+  =default= cursor.
+
+* Observed
+
+  - The server half is built:
+    - =POST /api/v1/inbox/cursors/{name}/next|prev= (=crates/ah-rest-server/src/server.rs:2535-2541@e6e2e741a2=);
+    - =crates/ah-rest-server/src/inbox_cursors.rs=;
+    - the =cursors= frames on =/inbox/events=.
+  - The WebUI walks the inbox with a client-side navigator:
+    - =new InboxNavigator(readNow)= (=webui/app/src/contexts/InboxContext.tsx:215@e6e2e741a2=);
+    - its place is kept per browser tab in =window.sessionStorage= (=savePlace=/=takePlace=,
+      =InboxContext.tsx:164-180=);
+    - Alt+] and Alt+[ call =navigator.next()= / =navigator.prev()= (=InboxContext.tsx:370=).
+  - No WebUI or REST-client code calls =/inbox/cursors= or =GET /inbox?cursor==: a search of
+    =webui/app/src= and =js-libs/= finds no caller.
+  - So pressing Next in the WebUI moves no server cursor. A Next anywhere else starts from the
+    top, or from wherever the server cursor last was.
+  - The CLI (=ah inbox next|prev=) and the TUI status line are planned and not done, in
+    =milestones/2026-10-14-Inbox-Prioritization.milestones.org:1706-1718= (M17). They are not part
+    of this issue. No milestone plans moving the WebUI's walk onto the server cursor. FES-M13
+    (=milestones/2026-11-03-Front-End-Surfaces.milestones.org:442-505=) built only the server.
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor. Test home: a Playwright e2e under =webui/e2e-tests/= against the
+    real =ah-rest-server=. Linux.
+  - Steps:
+    1. Seed three waiting sessions.
+    2. In the WebUI press Alt+] and note the item opened.
+    3. Read =GET /api/v1/inbox?cursor=default=, or call
+       =POST /api/v1/inbox/cursors/default/next=.
+  - Expected by the spec: the cursor sits on the item the WebUI opened, and the =next= call
+    lands on the second item.
+  - Expected today: the cursor's =itemId= is null (or unrelated), and the =next= call lands on
+    the first item.
+
+* Notes
+
+  - De-dup: searched =issues/= (=origin/agents= and the =origin/audit/*= branches),
+    =git log -S'default cursor' -- issues/=, =milestones/= and the Spec-Review-Campaign ledgers
+    for =FES-AREQ11=, =InboxNavigator=, "default cursor" and "shared cursor". The only hits are
+    unrelated (terminal cursors).
+  - Which plan owns the WebUI client half (Inbox-Prioritization M17, FES or a WebUI milestone) is
+    a planning question. It is listed in the audit ledger's questions for the owner.

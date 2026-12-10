@@ -1,0 +1,65 @@
+#+TITLE: The LLM-traffic stream keeps sending after its end event, can send end twice, and never closes
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, code reading; not run)
+  :area: crates/ah-rest-server/src/handlers/session_llm_traffic.rs (=stream_llm_traffic=, =recording_tail=)
+  :spec: specs/REST-Service/API.md § LLM Traffic
+  :kind: differs
+  :severity: low
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p4
+  :END:
+
+* Expected
+
+  =specs/REST-Service/API.md:5581-5587@e6e2e741a2=, § LLM Traffic:
+
+  #+begin_quote
+  =GET /api/v1/sessions/{id}/llm-traffic/stream=: SSE. It opens with one =snapshot= event: the
+  list with no filter. After that it sends: ... =end=, once the session has ended. Nothing
+  follows it.
+  #+end_quote
+
+* Observed
+
+  =stream_llm_traffic= (=crates/ah-rest-server/src/handlers/session_llm_traffic.rs:388-412@e6e2e741a2=)
+  handles a session that is running when the stream opens by merging two live sources with
+  =stream::select_all=: the store's broadcaster and =recording_tail=. For each event it does this:
+
+  #+begin_src rust
+  if let Some(hash) = traffic_event_hash(&event) {
+      if seen.insert(hash) { ... frames.extend(view.push(cursor, &event)...) }
+  }
+  if session_event_is_terminal(&event) {
+      frames.push(Ok(end_event()));
+  }
+  #+end_src
+
+  - Nothing ends the stream after =end=. =recording_tail= (=:290-320=) loops on
+    =tokio::time::sleep(poll)= for ever. The SSE response stays open with keep-alives, and any
+    traffic event that either source yields later is sent after =end=.
+  - The de-duplication by hash covers only traffic events. A terminal status read from both
+    the broadcaster and the recording therefore yields two =end= frames.
+  - A session that is running, but has neither a broadcaster nor a recording path, gets =end=
+    straight after the snapshot (=:405-408=). It gets this although it has not ended.
+  - Tests cover a session already ended at open, and that a running stream does not end
+    (=crates/ah-rest-server/tests/session_llm_traffic_rest.rs:566-614=). No test covers a session
+    that ends while the stream is open.
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor. Test home: =crates/ah-rest-server/tests/session_llm_traffic_rest.rs=.
+    Linux.
+  - Provocation: subscribe to a running session that has an AHR recording and a broadcaster.
+    Write a terminal status to the store and to the recording, then one more =LlmTraffic=
+    exchange.
+  - Expected by the spec: exactly one =end=, nothing after it, and the stream closes.
+  - Expected today: a second =end= or an =exchange= frame after the first =end=, and the stream
+    stays open.
+
+* Notes
+
+  De-dup: searched =issues/= (=origin/agents= and the =origin/audit/*= branches) for
+  =llm-traffic/stream= and =stream_llm_traffic=; none found.

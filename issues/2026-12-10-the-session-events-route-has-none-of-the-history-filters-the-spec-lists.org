@@ -1,0 +1,65 @@
+#+TITLE: The session events route has none of the history filters the spec lists (type, level, since, until, page, perPage, sort)
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, code reading; not run)
+  :area: crates/ah-rest-server/src/handlers/sessions.rs (=stream_session_events=, =EventHistoryQuery=, =get_session_events_history=)
+  :spec: specs/REST-Service/API.md § Logs and Events
+  :kind: missing (needs an owner decision: build the filters or drop the text)
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p4
+  :END:
+
+* Expected
+
+  =specs/REST-Service/API.md@e6e2e741a2=, § Logs and Events:
+
+  - =:4615=: "=GET /api/v1/sessions/{id}/events?type=thought,file_edit&page=1&perPage=50= →
+    paginated historical events with filtering."
+  - =:4616=: "=GET /api/v1/sessions/{id}/events?since=2025-01-01T12:00:00Z&until=2025-01-01T13:00:00Z=
+    → events within time range."
+  - =:4964-4971=, "Query parameters for events endpoint":
+    - =type=: filter by event types (comma-separated);
+    - =level=: filter by log level;
+    - =since=, =until=: time-range filtering (ISO 8601 timestamps);
+    - =page=, =perPage=: pagination (default 50, max 200);
+    - =sort=: sort order, =asc= or =desc= (default =desc=).
+
+* Observed
+
+  - =/sessions/:id/events= (=crates/ah-rest-server/src/server.rs:2806@e6e2e741a2=) is served by
+    =stream_session_events= (=crates/ah-rest-server/src/handlers/sessions.rs:15104=).
+    - It always answers SSE.
+    - It reads only =from=, =after=, =kinds=, =view= and =Last-Event-ID=. =type=, =level=,
+      =since=, =until=, =page=, =perPage= and =sort= are silently ignored.
+    - A client that asks for a filtered JSON page gets an unfiltered event stream instead.
+  - The only paged history is =/events/history?limit=&before= (=EventHistoryQuery=,
+    =sessions.rs:17675-17701=). It has no type, level, time-range or sort filter and is always
+    newest first.
+  - =specs/Command-Execution-Tracing.md:219= relies on =…/events?type=tool_result=.
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor. Test home: =crates/ah-rest-server/tests/=, a REST harness test.
+    Linux.
+  - Provocation: a session with =thought=, =tool_use= and =log= events.
+    =GET /api/v1/sessions/{id}/events?type=thought&page=1&perPage=1= with
+    =Accept: application/json=.
+  - Expected by the spec: a JSON page holding one =thought= event.
+  - Expected today: =text/event-stream= carrying every event type.
+
+* Owner decision
+
+  Either build the filters (on =/events= or on =/events/history=), or drop =API.md:4615-4616=
+  and =:4964-4971= in favour of the interfaces that exist:
+  - § Paginated Event History (=API.md:5488ff=), =/events/history?limit=&before=;
+  - the stream's =?kinds== filter (=API.md:4605=).
+  =Command-Execution-Tracing.md:219= would then follow.
+
+* Notes
+
+  De-dup: searched =issues/= (=origin/agents= and the =origin/audit/*= branches),
+  =git log -S'type=thought' -- issues/=, =milestones/= and =docs/= for =events?type=, =perPage=
+  and =type=thought=. The =perPage= hits are about the session list, not events.

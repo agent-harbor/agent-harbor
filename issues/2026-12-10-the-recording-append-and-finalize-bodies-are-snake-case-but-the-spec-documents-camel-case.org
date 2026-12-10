@@ -1,0 +1,65 @@
+#+TITLE: The recording append and finalize bodies are snake_case on the wire, but the spec documents camelCase, so a client built from the spec cannot finalize
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, code reading; not run)
+  :area: crates/ah-rest-api-contract/src/recording.rs (=RecordingAppendResponse=, =RecordingFinalizeRequest=, =RecordingFinalizeResponse=), crates/ah-rest-server/src/handlers/recording.rs (=finalize_recording=)
+  :spec: specs/REST-Service/API.md § Session Recording Upstream (M10)
+  :kind: differs (needs an owner decision: change the spec or the wire)
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p4
+  :END:
+
+* Expected
+
+  =specs/REST-Service/API.md@e6e2e741a2=, § Session Recording Upstream (M10):
+
+  - =:5079-5082=, append: "Response =200 OK=: ={ "acknowledgedSeq": 4287 }="
+  - =:5092-5096=, finalize: "Request: ={ "finalEventSeq": 4287 }="
+  - =:5098-5102=, finalize: "Response =200 OK=: ={ "finalizedAt": "2026-04-25T12:30:00Z" }="
+
+* Observed
+
+  - The contract types in =crates/ah-rest-api-contract/src/recording.rs:25-44@e6e2e741a2= have no
+    =rename_all=:
+    - =RecordingAppendResponse { pub acknowledged_seq: u64 }=;
+    - =RecordingFinalizeRequest { pub final_event_seq: u64 }=, with no camelCase =alias=;
+    - =RecordingFinalizeResponse { pub finalized_at: String }=.
+    Only the legacy append body accepts =lastEventSeq= (=#[serde(alias = "lastEventSeq")]=).
+  - =finalize_recording= (=crates/ah-rest-server/src/handlers/recording.rs:1218=) extracts
+    =Json<RecordingFinalizeRequest>=. A spec-shaped ={"finalEventSeq": N}= is therefore refused
+    by the extractor (=422=, missing field =final_event_seq=), and the recording is never
+    finalized.
+  - The in-tree clients follow the wire, not the spec:
+    - =js-libs/rest-client/src/client.ts:1827-1831= sends =final_event_seq: data.finalEventSeq=;
+    - =public-repo/api/openapi.json= documents =final_event_seq=.
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor. Test home: =crates/ah-rest-server/tests/recording_append_m4.rs=.
+    Linux.
+  - Provocation: append one frame, then
+    =POST /api/v1/sessions/{id}/recording/finalize= with ={"finalEventSeq":1}=.
+  - Expected by the spec: =200 {"finalizedAt": ...}=, and the append answer's key is
+    =acknowledgedSeq=.
+  - Expected today: =422= for the finalize, and =acknowledged_seq= in the append answer.
+
+* Owner decision
+
+  The fix goes one of two ways:
+  - make the spec say snake_case: every in-tree client and the OpenAPI document already use it;
+  - make the contract camelCase, with snake_case aliases for existing uploaders.
+
+* Notes
+
+  - De-dup: searched =issues/= (=origin/agents= and the =origin/audit/*= branches),
+    =git log -S'finalEventSeq' -- issues/=, the Spec-Review-Campaign data and =docs/audits/= for
+    =finalEventSeq=, =acknowledgedSeq= and =final_event_seq=. The one hit,
+    =issues/2026-12-01-an-imported-session-that-grew-after-finalize-is-refused-its-second-finalize.org=,
+    is about the finalize's sequence check, not the casing.
+  - The same section's finalize sentence ("writes an =events.finalized= sidecar", =API.md:5090=)
+    is stale as well. The code marks a =recordings_index= row and writes no sidecar
+    (=recording.rs:1208-1213=, =1396=). That correction is in the audit ledger, not filed
+    separately.

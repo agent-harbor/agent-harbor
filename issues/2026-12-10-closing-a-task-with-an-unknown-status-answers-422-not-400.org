@@ -1,0 +1,53 @@
+#+TITLE: Closing a task with an unknown or missing status answers 422, not the 400 the spec names
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, code reading; not run)
+  :area: crates/ah-rest-server/src/handlers/tasks.rs (=close_task=, =CloseTaskRequest=)
+  :spec: specs/REST-Service/API.md § Close a Task
+  :kind: differs
+  :severity: low
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p4
+  :END:
+
+* Expected
+
+  =specs/REST-Service/API.md:3061@e6e2e741a2=, § Close a Task:
+
+  #+begin_quote
+  =status= must be =completed=, =failed= or =cancelled=; any other value is =400 Bad Request=
+  rather than a silent no-op, because the caller's whole purpose is to end the task.
+  #+end_quote
+
+* Observed
+
+  - =CloseTaskRequest= (=crates/ah-rest-server/src/handlers/tasks.rs:4911-4919@e6e2e741a2=) types
+    =status= as the closed enum =ah_rest_api_contract::TaskStatus=.
+  - =close_task= (=tasks.rs:4962-4978=) takes =Json(request): Json<CloseTaskRequest>=.
+  - Only a non-terminal variant of the enum reaches the handler's
+    =other => return Err(ServerError::BadRequest(...))=, for example ="running"=.
+  - Other bodies fail in axum's =Json= extractor first (=axum 0.7=,
+    =crates/ah-rest-server/Cargo.toml:266=):
+    - a value outside the enum (="bogus"=, ="done"=, ="succeeded"=);
+    - a missing =status=;
+    - a non-string =status=.
+    The extractor answers =422 Unprocessable Entity= with a plain-text body. Nothing in
+    =crates/ah-rest-server/src= maps =JsonRejection= for this route; three other handlers do it
+    themselves (=manager_decision.rs:66,146=, =sessions.rs:11379=).
+  - Tests check only ="running"= → =400= (=crates/ah-rest-server/tests/sdk_ask_endpoint.rs:517-535=).
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor. Test home: =crates/ah-rest-server/tests/sdk_ask_endpoint.rs=,
+    beside the non-terminal close case. Linux.
+  - Provocation: =POST /api/v1/tasks/{id}/close= with ={"status":"bogus"}=, and again with ={}=.
+  - Expected by the spec: =400=, as a problem document.
+  - Expected today: =422=, =text/plain=.
+
+* Notes
+
+  De-dup: searched =issues/=, =git log -S'close_task' -- issues/=, =milestones/= and the
+  =origin/audit/*= branches for =close_task=, =CloseTaskRequest=, =tasks/{id}/close= and
+  =JsonRejection=; none found.

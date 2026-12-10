@@ -1,0 +1,65 @@
+#+TITLE: A truncated diff event's head and tail are cut by line count only, not clamped to 64 KiB
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, code reading; not run)
+  :area: crates/ah-rest-server/src/auto_snapshot.rs (=compute_diff_blocks=, =slice_head=, =slice_tail=)
+  :spec: specs/REST-Service/API.md § Logs and Events, "Large diff truncation rules"
+  :kind: differs
+  :severity: medium
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p4
+  :END:
+
+* Expected
+
+  =specs/REST-Service/API.md:4773@e6e2e741a2= and =:4791@e6e2e741a2=, § Logs and Events,
+  "Large diff truncation rules":
+
+  #+begin_quote
+  A diff is considered “large” when either payload exceeds *64 KiB* or contains more than
+  *2,000 lines*. This keeps SSE payloads efficient while still surfacing actionable information.
+  ...
+  =oldTextHead= / =newTextHead= contain the first 200 lines (clamped to the 64 KiB limit).
+  #+end_quote
+
+* Observed
+
+  =compute_diff_blocks= (=crates/ah-rest-server/src/auto_snapshot.rs:490-524@e6e2e741a2=)
+  marks a payload large by bytes or by lines (=MAX_DIFF_BYTES = 64 * 1024=,
+  =MAX_DIFF_LINES = 2_000=, =:26-27=). It then cuts the payload by lines alone:
+
+  #+begin_src rust
+  let old_head = slice_head(&old_lines, DIFF_HEAD_LINES);
+  let old_tail = slice_tail(&old_lines, DIFF_TAIL_LINES);
+  #+end_src
+
+  =slice_head= (=:527-529=) is =lines.iter().take(max)...join("\n")=. =slice_tail= (=:531-537=)
+  returns the whole text when it has 50 lines or fewer. Neither applies a byte bound.
+
+  A file that is large by bytes but has few lines therefore lands in the event in full, and
+  usually twice: as head and as tail, in both the old and the new text. Examples are a
+  minified bundle, a lock file on one line, or a generated JSON blob. A single-line 5 MB file
+  yields a =diff= event of about 20 MB, flagged =truncated: true=, on every session event stream
+  and in the recording.
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor. Test home: a =#[cfg(test)]= unit test in
+    =crates/ah-rest-server/src/auto_snapshot.rs=. Pure function, any platform.
+  - Provocation:
+    =compute_diff_blocks(Some("x".repeat(200_000)), Some("y".repeat(200_000)))=.
+  - Expected by the spec: each of =old_head=, =old_tail=, =new_head= and =new_tail= is at most
+    64 KiB.
+  - Expected today: each is 200,000 bytes.
+
+* Notes
+
+  - De-dup: searched =issues/= on =origin/agents= and the =origin/audit/*= branches,
+    =milestones/= and =docs/audits/= for =compute_diff_blocks=, =oldTextHead=, =old_text_head=
+    and =fullDiffUrl=. The hits are =docs/audits/Activity-View-Fidelity-Audit-2026-11-05.md:344=
+    (the WebUI drops diff events; unrelated) and =milestones/ACP.server.status.md= (which claims
+    the feature implemented).
+  - Related, a separate defect:
+    =issues/2026-12-10-a-diff-events-full-diff-url-names-the-absolute-workspace-path-and-answers-404.org=.
