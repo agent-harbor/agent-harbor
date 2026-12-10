@@ -210,36 +210,43 @@ sub_agent_failure_gaps() {
     echo "Phase F does not name rounds that were not clean because a reviewer failed"
 }
 
-[[ -f "${OUTER_AGENT}" ]] || fail "missing file: ${OUTER_AGENT}"
-gaps="$(sub_agent_failure_gaps "${OUTER_AGENT}")"
-[[ -z "${gaps}" ]] ||
-  fail "outer-agent.md does not cover a failed sub-agent (R5):
+# The IP-M15 Verification entry names this function (a shell pointer,
+# ah-lib/specs/Milestones-Files.md § Verification Pointer Forms).
+verify_outer_agent_prompt_covers_sub_agent_failure() {
+  local gaps
+  [[ -f "${OUTER_AGENT}" ]] || fail "missing file: ${OUTER_AGENT}"
+  gaps="$(sub_agent_failure_gaps "${OUTER_AGENT}")"
+  [[ -z "${gaps}" ]] ||
+    fail "outer-agent.md does not cover a failed sub-agent (R5):
 ${gaps}"
-pass "outer-agent.md tells the agent how to handle a failed sub-agent (R5)"
+  pass "outer-agent.md tells the agent how to handle a failed sub-agent (R5)"
 
-# Controls: the check must fail on the prompt without the principle, and
-# on the prompt without the sentence that a round with a failed reviewer
-# is not clean. A check that passes on either copy proves nothing.
-control_dir="$(mktemp -d)"
-trap 'rm -rf "${control_dir}"' EXIT
+  # Controls: the check must fail on the prompt without the principle, and
+  # on the prompt without the sentence that a round with a failed reviewer
+  # is not clean. A check that passes on either copy proves nothing.
+  CONTROL_DIR="$(mktemp -d)"
+  trap 'rm -rf "${CONTROL_DIR}"' EXIT
 
-awk '
-  /^#+ / { skip = ($0 ~ /^### [0-9]+\. A failed sub-agent/) }
-  !skip { print }
-' "${OUTER_AGENT}" >"${control_dir}/without-principle.md"
-gaps="$(sub_agent_failure_gaps "${control_dir}/without-principle.md")"
-[[ -n "${gaps}" ]] ||
-  fail "control: the R5 check passes on outer-agent.md without its failed-sub-agent principle"
-pass "control: the R5 check fails on outer-agent.md without its failed-sub-agent principle"
+  awk '
+    /^#+ / { skip = ($0 ~ /^### [0-9]+\. A failed sub-agent/) }
+    !skip { print }
+  ' "${OUTER_AGENT}" >"${CONTROL_DIR}/without-principle.md"
+  gaps="$(sub_agent_failure_gaps "${CONTROL_DIR}/without-principle.md")"
+  [[ -n "${gaps}" ]] ||
+    fail "control: the R5 check passes on outer-agent.md without its failed-sub-agent principle"
+  pass "control: the R5 check fails on outer-agent.md without its failed-sub-agent principle"
 
-perl -0pe 's/never\s+count\s+a\s+review\s+round\s+with\s+a\s+failed\s+reviewer\s+as\s+a\s+clean\s+round//gi' \
-  "${OUTER_AGENT}" >"${control_dir}/without-not-clean.md"
-cmp -s "${OUTER_AGENT}" "${control_dir}/without-not-clean.md" &&
-  fail "control: outer-agent.md has no not-clean sentence to remove"
-gaps="$(sub_agent_failure_gaps "${control_dir}/without-not-clean.md")"
-[[ "${gaps}" == *'failed reviewer as a clean round'* ]] ||
-  fail "control: the R5 check passes on outer-agent.md without its not-clean sentence"
-pass "control: the R5 check fails on outer-agent.md without its not-clean sentence"
+  perl -0pe 's/never\s+count\s+a\s+review\s+round\s+with\s+a\s+failed\s+reviewer\s+as\s+a\s+clean\s+round//gi' \
+    "${OUTER_AGENT}" >"${CONTROL_DIR}/without-not-clean.md"
+  cmp -s "${OUTER_AGENT}" "${CONTROL_DIR}/without-not-clean.md" &&
+    fail "control: outer-agent.md has no not-clean sentence to remove"
+  gaps="$(sub_agent_failure_gaps "${CONTROL_DIR}/without-not-clean.md")"
+  [[ "${gaps}" == *'failed reviewer as a clean round'* ]] ||
+    fail "control: the R5 check passes on outer-agent.md without its not-clean sentence"
+  pass "control: the R5 check fails on outer-agent.md without its not-clean sentence"
+}
+
+verify_outer_agent_prompt_covers_sub_agent_failure
 
 printf '\nAll assertions passed.\n'
 exit 0
