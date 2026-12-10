@@ -125,8 +125,21 @@ fn run_via_daemon(
 
     let client = DaemonClient::with_socket_path(socket_path);
 
-    // The environment (with the `argv[0]` the child sees) and the working
-    // directory the child is started with.
+    // Register the capability BEFORE running, binding the token to this exact
+    // command + identity. The daemon validates+consumes it on the RunElevated.
+    client
+        .register_decision_token(DecisionTokenRegistration {
+            decision_token: token.clone(),
+            canonical_command: canonical.clone(),
+            run_as_uid: uid,
+            run_as_gid: gid,
+        })
+        .map_err(|e| std::io::Error::other(format!("daemon token registration failed: {e}")))?;
+
+    // A broker-owned session socket the daemon connects back to for the exit
+    // status relay. Created in a fresh temp path; removed on drop.
+    let exit_listener = ExitStatusListener::bind()?;
+
     let mut request_env: Vec<(Vec<u8>, Vec<u8>)> = env
         .iter()
         .map(|(k, v)| (k.clone().into_bytes(), v.clone().into_bytes()))
@@ -137,31 +150,11 @@ fn run_via_daemon(
             arg0.clone().into_bytes(),
         ));
     }
-    let workdir = cwd.as_bytes().to_vec();
-
-    // Register the capability BEFORE running, binding the token to this exact
-    // command, identity, environment and working directory. The daemon
-    // validates+consumes it on the RunElevated and refuses a request whose
-    // environment or working directory differs from the registered ones.
-    client
-        .register_decision_token(DecisionTokenRegistration {
-            decision_token: token.clone(),
-            canonical_command: canonical.clone(),
-            run_as_uid: uid,
-            run_as_gid: gid,
-            env: request_env.clone(),
-            workdir: workdir.clone(),
-        })
-        .map_err(|e| std::io::Error::other(format!("daemon token registration failed: {e}")))?;
-
-    // A broker-owned session socket the daemon connects back to for the exit
-    // status relay. Created in a fresh temp path; removed on drop.
-    let exit_listener = ExitStatusListener::bind()?;
 
     let request = RunElevatedRequest {
         argv: daemon_argv(inv),
         env: request_env,
-        workdir,
+        workdir: cwd.as_bytes().to_vec(),
         run_as_uid: uid,
         run_as_gid: gid,
         decision_token: token,

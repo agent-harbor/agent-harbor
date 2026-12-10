@@ -393,13 +393,8 @@ Request::RegisterDecisionToken(DecisionTokenRegistration)  // mint/bind (broker 
 ```
 
 The broker mints a random `decision_token`, `RegisterDecisionToken`s it (binding
-it to the canonical command, identity, environment and working directory), and
-only then sends `RunElevated`. The daemon validates **and consumes** the token
-(single-use; see Open Question 2) and refuses a `RunElevated` whose environment
-or working directory differs from the registered ones: the child gets exactly
-that environment, including `AH_RUN_ELEVATED_ARG0` (the `argv[0]` it sees), so
-a variable such as `LD_PRELOAD` or `PATH` decides what the approved command
-runs, and a bearer of a token must not choose it.
+it to the canonical command + identity), and only then sends `RunElevated`. The
+daemon validates **and consumes** the token (single-use; see Open Question 2).
 
 Behavior mirrors `LaunchAgentHarborFsSandbox` **without the privilege-drop step**:
 the daemon does _not_ `setuid` away from root when the target identity is root;
@@ -734,12 +729,11 @@ These are added to `configuration-keys-inventory.md` and the config JSON schema.
 2. **`decision_token` format** — RESOLVED (M7): an **in-daemon capability
    table** keyed by token, with no shared secret. After policy + approval the
    broker mints a 32-byte random token and sends a `RegisterDecisionToken`
-   request that binds the token to the canonical command, the requested
-   identity, the environment and the working directory; the daemon stores it
-   in `DecisionTokenTable` and, on the matching `RunElevated`,
-   `validate_and_consume`s it — removing the entry on any lookup so it is
-   strictly single-use and replay-proof, and refusing a command, identity,
-   environment or working directory that does not match the binding. Registration is itself authorized
+   request that binds the token to the canonical command and the requested
+   identity; the daemon stores it in `DecisionTokenTable` and, on the matching
+   `RunElevated`, `validate_and_consume`s it — removing the entry on any lookup
+   so it is strictly single-use and replay-proof, and refusing a command or
+   identity that does not match the binding. Registration is itself authorized
    (root or own-uid only, mirroring `authorize_sandbox_launch`), and the daemon
    additionally refuses to assume an identity it cannot reach (a non-root daemon
    may only run as its own euid). The HMAC-with-shared-key alternative was

@@ -287,10 +287,8 @@ pub enum Response {
 
 /// Registration of a single-use `decision_token` for a later `RunElevated`
 /// (Sudo-Broker M7). The broker mints the token after policy + approval and
-/// binds it to everything the elevated child is started with: the canonical
-/// command, the requested identity, the environment and the working
-/// directory. The daemon stores it and validates+consumes it when the
-/// matching `RunElevated` arrives, refusing one that differs in any of them.
+/// binds it to the canonical command and requested identity; the daemon stores
+/// it and validates+consumes it when the matching `RunElevated` arrives.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 pub struct DecisionTokenRegistration {
     /// Opaque single-use token bytes (broker-generated random nonce).
@@ -302,17 +300,6 @@ pub struct DecisionTokenRegistration {
     /// Target identity the token authorizes.
     pub run_as_uid: u32,
     pub run_as_gid: u32,
-    /// The environment the token authorizes, exactly as the `RunElevated`
-    /// request will carry it: the same pairs in the same order, including
-    /// `AH_RUN_ELEVATED_ARG0` (the `argv[0]` the child sees) when it is sent.
-    /// The child gets this environment and nothing else, so a variable such
-    /// as `LD_PRELOAD`, `PATH` or `BASH_ENV` decides what the approved
-    /// command runs and must be part of what was approved.
-    pub env: Vec<(Vec<u8>, Vec<u8>)>,
-    /// The working directory the token authorizes, exactly as the
-    /// `RunElevated` request will carry it (relative arguments of the
-    /// approved command resolve against it).
-    pub workdir: Vec<u8>,
 }
 
 /// Request to run an approved privileged command (Sudo-Broker M7). Mirrors
@@ -1054,8 +1041,6 @@ mod tests {
                     canonical_command: vec![],
                     run_as_uid: 0,
                     run_as_gid: 0,
-                    env: vec![],
-                    workdir: vec![],
                 }),
             ),
             (21, Request::RunElevated(elevated)),
