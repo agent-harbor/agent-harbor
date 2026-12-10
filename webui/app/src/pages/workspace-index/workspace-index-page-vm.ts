@@ -14,6 +14,7 @@
 
 import { createMemo, createResource, createSignal, type Accessor } from 'solid-js';
 import type {
+  Workspace,
   WorkspaceAreq,
   WorkspaceAreqDetail,
   WorkspaceAreqList,
@@ -76,6 +77,20 @@ export function createWorkspaceIndexPageVM(
   const areqsLoaded = (): WorkspaceAreqList | undefined =>
     areqList.error ? undefined : areqList();
   const list = () => (opts.tab() === 'issues' ? issueList : areqList);
+
+  const pageWorkspace = createMemo((): Workspace => {
+    const id = opts.workspaceId();
+    return (
+      services.workspaceSwitcher?.workspaces?.().find(w => w.id === id) ?? {
+        id,
+        name: id,
+        slug: id,
+        repoCount: 0,
+        createdAt: '',
+        isDefault: false,
+      }
+    );
+  });
 
   // The task page's layout: the left sidebar is its task list, the right one
   // its files column, here the selected item's contents (browse-shell-vm.ts).
@@ -190,9 +205,13 @@ export function createWorkspaceIndexPageVM(
     /** Asks for the current tab's listing again (after a failed request). */
     retry: () => void (opts.tab() === 'issues' ? refetchIssues() : refetchAreqs()),
     /** The workspace's name, as the switcher knows it (the page's id otherwise). */
-    workspaceName: () =>
-      services.workspaceSwitcher?.workspaces?.().find(w => w.id === opts.workspaceId())?.name ??
-      opts.workspaceId(),
+    workspaceName: () => pageWorkspace().name,
+    /**
+     * The page's own workspace, which the crumb names with its counters
+     * (WSIX-AREQ8): the switcher's entry for it, or one named by its id when
+     * the switcher does not list it. Showing it never selects it.
+     */
+    pageWorkspace,
 
     filter,
     setFilter,

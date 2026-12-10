@@ -12,6 +12,7 @@
  * (TOP-60).
  */
 
+import type { Workspace } from '@agent-harbor/rest-client';
 import { Show, type JSX } from 'solid-js';
 
 import { WorkspaceSwitcher } from './WorkspaceSwitcher';
@@ -24,6 +25,11 @@ export interface PageWorkspaceSwitcherProps {
   services?: WorkspaceSwitcherServices | undefined;
   /** The workspace's name as the page knows it (the task's workspace). */
   fallbackName?: string | undefined;
+  /**
+   * The page's own workspace, which the crumb names with its counters while
+   * the selected workspace stays as it was (WSIX-AREQ8); absent: the selected one.
+   */
+  workspace?: Workspace | undefined;
   /** Draws the chevron that leads to the next crumb. */
   separator?: boolean;
 }
@@ -36,6 +42,7 @@ export function PageWorkspaceSwitcher(props: PageWorkspaceSwitcherProps): JSX.El
         compact
         workspaces={resolved().workspaces}
         currentWorkspace={resolved().current}
+        {...(props.workspace ? { shownWorkspace: props.workspace } : {})}
         {...(props.services?.onSwitch ? { onSwitch: props.services.onSwitch } : {})}
         {...(props.services?.templatePicker
           ? { templatePicker: props.services.templatePicker }
@@ -62,6 +69,8 @@ export function PageWorkspaceSwitcher(props: PageWorkspaceSwitcherProps): JSX.El
 
 export interface PageTitleCrumbsProps {
   services?: WorkspaceSwitcherServices | undefined;
+  /** The page's own workspace, when the page belongs to one (the workspace index). */
+  workspace?: Workspace | undefined;
   /** The page's title, the crumb after the workspace (`h1`). */
   title: JSX.Element;
   /** What follows the title (metadata, a link), truncated with it. */
@@ -77,7 +86,7 @@ export function PageTitleCrumbs(props: PageTitleCrumbsProps): JSX.Element {
   return (
     <div class="flex min-w-0 items-center gap-2">
       <div class="flex flex-none items-center gap-1">
-        <PageWorkspaceSwitcher services={props.services} separator />
+        <PageWorkspaceSwitcher services={props.services} workspace={props.workspace} separator />
       </div>
       <h1 class="min-w-0 truncate text-sm font-semibold text-heading">{props.title}</h1>
       {props.children}
