@@ -1028,7 +1028,7 @@ mod tests {
             format!(r#"{{"v":1,"session":"{SESSION}","vars":[],"vars":[["A","1"]]}}"#),
             format!(r#"{{"v":1,"session":"x","session":"{SESSION}","vars":[["A","1"]]}}"#),
             // A member missing.
-            format!(r#"{{"v":1,"vars":[["A","1"]]}}"#),
+            r#"{"v":1,"vars":[["A","1"]]}"#.to_string(),
             format!(r#"{{"v":1,"session":"{SESSION}"}}"#),
             r#"{"session":"s","vars":[["A","1"]]}"#.to_string(),
             // Text after the object.
