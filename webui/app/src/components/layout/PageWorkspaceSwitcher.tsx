@@ -15,10 +15,9 @@
  */
 
 import { Show, type JSX } from 'solid-js';
-
-import { WorkspaceSwitcher } from './WorkspaceSwitcher';
 import type { Workspace } from '@agent-harbor/rest-client';
 
+import { WorkspaceSwitcher } from './WorkspaceSwitcher';
 import {
   resolveWorkspaces,
   type WorkspaceSwitcherServices,
