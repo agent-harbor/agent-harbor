@@ -1,0 +1,56 @@
+#+TITLE: A session import that fails mid-extraction leaves a partly written agent directory
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor branch claude/session-archive-credential-exclusion (=import_directory= after the credential-exclusion fix), read, nothing run
+  :area: crates/ah-agents/src/session.rs (=import_directory=)
+  :kind: robustness
+  :severity: low
+  :END:
+
+* Observed
+
+  =import_directory= extracts a session archive straight into the agent's
+  directory (=set_overwrite(true)=), one entry at a time. It checks every
+  entry name before extracting any: an archive with a link, device or FIFO
+  entry, an absolute or =..= path, or an entry at a path the adapter's
+  =credential_paths()= names, is refused and writes nothing.
+
+  An I/O failure during the extraction pass is not covered. A full disk, a
+  destination path that cannot be written (a read-only file or directory, a
+  directory where the archive has a file), or an archive file replaced
+  between the two passes ends the import with an error after some entries
+  were already written. (A truncated or corrupt stream already fails the
+  first pass, which reads the whole archive.) Files it overwrote are lost,
+  and the directory holds a mix of the session's old state and the
+  archive's.
+
+* Expected
+
+  A failed import leaves the destination as it was: the archive is extracted
+  into a staging directory beside the destination, and the staged tree
+  replaces the destination only once every entry is written.
+
+* Suggested direction
+
+  Extract into a fresh directory next to =dest_dir= (same filesystem, so the
+  replacement can be a rename), then swap it in, keeping the destination's
+  credential files, which an archive never carries
+  (=docs/contributors/how-to-add-support-for-new-agents.md= § 5.2). Decide
+  how files in the destination that the archive does not hold are treated:
+  today they survive an import.
+
+* Related
+
+  - The fix that made the name checks all-or-nothing:
+    =issues/2026-12-06-agent-session-archives-carry-and-accept-the-credential-files-the-adapter-contract-keeps-out.org=
+    (deleted with that fix), whose "Related" section left this open.
+  - Also left open there: size and entry-count limits on an import.
+
+* Confirmation
+
+  A test that imports an archive of two files, =a= then =b=, into a
+  destination holding =a= with different content and a directory at =b=
+  (so writing =b= fails), and asserts the import fails and =a= is unchanged.
