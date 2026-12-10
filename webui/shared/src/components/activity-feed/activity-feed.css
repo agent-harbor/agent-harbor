@@ -1523,8 +1523,9 @@ button.af-divider-label:hover {
  * faded as a whole: an `opacity` on it would take its text under 3:1. All of
  * its text is drawn in --text-muted, at least 4.5:1 on the page in every
  * theme (THM-6), whatever colours it otherwise (a feed token, a Tailwind
- * class, a syntax or status colour); only its marks, avatars and status dots,
- * its rails (the guides) and its card fills fade to 45 %.
+ * class, a syntax or status colour, a pseudo-element's glyph); only its
+ * marks, avatars, status dots and question badge, its rails (the guides) and
+ * its fills and edges fade to 45 %.
  */
 .af[data-dimmed] {
   color: var(--text-muted);
@@ -1532,62 +1533,153 @@ button.af-divider-label:hover {
 
 /*
  * `!important`: the dimmed state overrides every colour rule inside the row,
- * Tailwind's utilities and inline styles included. Marks and avatars keep
- * their own colours and fade instead.
+ * Tailwind's utilities and inline styles included. Marks, avatars and the
+ * question badge keep their own colours and fade instead.
  */
 .af[data-dimmed] :not(.af-mark, .af-mark *, [data-avatar], [data-avatar] *),
+.af[data-dimmed] :not(.af-mark, .af-mark *, [data-avatar], [data-avatar] *)::after,
+.af[data-dimmed]
+  :not(.af-mark, .af-mark *, [data-avatar], [data-avatar] *, .af-question-label)::before,
 [data-card-type][data-dimmed],
-[data-card-type][data-dimmed] :not([data-avatar], [data-avatar] *) {
+[data-card-type][data-dimmed] :not([data-avatar], [data-avatar] *),
+[data-card-type][data-dimmed] :not([data-avatar], [data-avatar] *)::before,
+[data-card-type][data-dimmed] :not([data-avatar], [data-avatar] *)::after {
   color: var(--text-muted) !important;
 }
 
 .af[data-dimmed] :is(.af-mark, [data-avatar], .af-dot),
+.af[data-dimmed] .af-question-label::before,
 [data-card-type][data-dimmed] [data-avatar] {
   opacity: 0.45;
 }
 
 /*
  * The fills, edges and guides fade to 45 % of their strength. The mixes are
- * made on the outermost dimmed row, from the feed's tokens as the row
- * inherits them (a custom property cannot read its own inherited value), and
- * the row's children take them under the feed's names. A dimmed row nested in
- * another inherits the outer row's mixes, so nothing fades twice.
+ * made once, on the outermost dimmed row or card, from the tokens it inherits
+ * (a custom property cannot read its own inherited value): the feed's own,
+ * the question's, and the Tailwind colour aliases the cards fill and edge
+ * with (`bg-*`, `border-*`; `@theme` resolves them at the root; the opaque
+ * surfaces, `surface-page`, `-inset`, `-overlay`, stay opaque). The
+ * children of every dimmed row or card take them under the original names,
+ * so a dimmed row or card nested in another fades nothing twice.
  */
-.af[data-dimmed]:not(.af[data-dimmed] .af) {
+:is(.af[data-dimmed], [data-card-type][data-dimmed]):not(
+  :is(.af[data-dimmed], [data-card-type][data-dimmed]) *
+) {
   --af-dim-surface: color-mix(in oklch, var(--af-surface) 45%, transparent);
   --af-dim-surface-2: color-mix(in oklch, var(--af-surface-2) 45%, transparent);
   --af-dim-edge: color-mix(in oklch, var(--af-edge) 45%, transparent);
   --af-dim-hover: color-mix(in oklch, var(--af-hover) 45%, transparent);
   --af-dim-guide: color-mix(in oklch, var(--af-guide) 45%, transparent);
+  --af-dim-d-surface: color-mix(in oklch, var(--af-d-surface) 45%, transparent);
+  --af-dim-d-surface-raised: color-mix(in oklch, var(--af-d-surface-raised) 45%, transparent);
+  --af-dim-d-border: color-mix(in oklch, var(--af-d-border) 45%, transparent);
+  --af-dim-d-rule: color-mix(in oklch, var(--af-d-rule) 45%, transparent);
   --af-dim-pipe-panel-bg: color-mix(in oklch, var(--af-pipe-panel-bg) 45%, transparent);
   --af-dim-pipe-panel-edge: color-mix(in oklch, var(--af-pipe-panel-edge) 45%, transparent);
   --af-dim-pipe-hover: color-mix(in oklch, var(--af-pipe-hover) 45%, transparent);
   --af-dim-question-bg: color-mix(in oklch, var(--question-bg) 45%, transparent);
   --af-dim-question-edge: color-mix(in oklch, var(--question-edge) 45%, transparent);
   --af-dim-question-border: color-mix(in oklch, var(--question-border) 45%, transparent);
+  --af-dim-color-surface-hover: color-mix(in oklch, var(--color-surface-hover) 45%, transparent);
+  --af-dim-color-bdr: color-mix(in oklch, var(--color-bdr) 45%, transparent);
+  --af-dim-color-bdr-interactive: color-mix(
+    in oklch,
+    var(--color-bdr-interactive) 45%,
+    transparent
+  );
+  --af-dim-color-brand-primary: color-mix(in oklch, var(--color-brand-primary) 45%, transparent);
+  --af-dim-color-status-success: color-mix(in oklch, var(--color-status-success) 45%, transparent);
+  --af-dim-color-status-error: color-mix(in oklch, var(--color-status-error) 45%, transparent);
+  --af-dim-color-status-waiting: color-mix(in oklch, var(--color-status-waiting) 45%, transparent);
+  --af-dim-color-status-error-bg: color-mix(
+    in oklch,
+    var(--color-status-error-bg) 45%,
+    transparent
+  );
+  --af-dim-color-status-success-bg: color-mix(
+    in oklch,
+    var(--color-status-success-bg) 45%,
+    transparent
+  );
+  --af-dim-color-cmd-inlay-bg: color-mix(in oklch, var(--color-cmd-inlay-bg) 45%, transparent);
+  --af-dim-color-cmd-running: color-mix(in oklch, var(--color-cmd-running) 45%, transparent);
+  --af-dim-color-cmd-stop-bg: color-mix(in oklch, var(--color-cmd-stop-bg) 45%, transparent);
+  --af-dim-color-cmd-stop-border: color-mix(
+    in oklch,
+    var(--color-cmd-stop-border) 45%,
+    transparent
+  );
+  --af-dim-color-question-bg: color-mix(in oklch, var(--color-question-bg) 45%, transparent);
+  --af-dim-color-question-bg-open: color-mix(
+    in oklch,
+    var(--color-question-bg-open) 45%,
+    transparent
+  );
+  --af-dim-color-question-chip-bg: color-mix(
+    in oklch,
+    var(--color-question-chip-bg) 45%,
+    transparent
+  );
+  --af-dim-color-question-border: color-mix(
+    in oklch,
+    var(--color-question-border) 45%,
+    transparent
+  );
+  --af-dim-color-question-edge: color-mix(in oklch, var(--color-question-edge) 45%, transparent);
 }
 
-.af[data-dimmed] > * {
+:is(.af[data-dimmed], [data-card-type][data-dimmed]) > * {
   --af-surface: var(--af-dim-surface);
   --af-surface-2: var(--af-dim-surface-2);
   --af-edge: var(--af-dim-edge);
   --af-hover: var(--af-dim-hover);
   --af-guide: var(--af-dim-guide);
-  --af-d-surface: var(--af-dim-surface);
-  --af-d-surface-raised: var(--af-dim-surface-2);
-  --af-d-border: var(--af-dim-edge);
-  --af-d-rule: var(--af-dim-edge);
+  --af-d-surface: var(--af-dim-d-surface);
+  --af-d-surface-raised: var(--af-dim-d-surface-raised);
+  --af-d-border: var(--af-dim-d-border);
+  --af-d-rule: var(--af-dim-d-rule);
   --af-pipe-panel-bg: var(--af-dim-pipe-panel-bg);
   --af-pipe-panel-edge: var(--af-dim-pipe-panel-edge);
   --af-pipe-hover: var(--af-dim-pipe-hover);
   --question-bg: var(--af-dim-question-bg);
   --question-edge: var(--af-dim-question-edge);
   --question-border: var(--af-dim-question-border);
+  --color-surface-hover: var(--af-dim-color-surface-hover);
+  --color-bdr: var(--af-dim-color-bdr);
+  --color-bdr-interactive: var(--af-dim-color-bdr-interactive);
+  --color-brand-primary: var(--af-dim-color-brand-primary);
+  --color-status-success: var(--af-dim-color-status-success);
+  --color-status-error: var(--af-dim-color-status-error);
+  --color-status-waiting: var(--af-dim-color-status-waiting);
+  --color-status-error-bg: var(--af-dim-color-status-error-bg);
+  --color-status-success-bg: var(--af-dim-color-status-success-bg);
+  --color-cmd-inlay-bg: var(--af-dim-color-cmd-inlay-bg);
+  --color-cmd-running: var(--af-dim-color-cmd-running);
+  --color-cmd-stop-bg: var(--af-dim-color-cmd-stop-bg);
+  --color-cmd-stop-border: var(--af-dim-color-cmd-stop-border);
+  --color-question-bg: var(--af-dim-color-question-bg);
+  --color-question-bg-open: var(--af-dim-color-question-bg-open);
+  --color-question-chip-bg: var(--af-dim-color-question-chip-bg);
+  --color-question-border: var(--af-dim-color-question-border);
+  --color-question-edge: var(--af-dim-color-question-edge);
 }
 
-/* The completion's hairline is drawn on the row itself. */
+/* The fills drawn on a dimmed row or card itself: its hover, the completion's hairline, the card's frame. */
+.af[data-dimmed]:hover:not(:has(.af:hover)) {
+  background: var(--af-dim-hover);
+}
+
 .af[data-dimmed][data-row-kind='completed'] {
   background-image: linear-gradient(var(--af-dim-edge), var(--af-dim-edge));
+}
+
+[data-card-type][data-dimmed]:not(.af[data-dimmed] *) {
+  border-color: var(--af-dim-color-bdr-interactive);
+}
+
+[data-card-type][data-dimmed]:not(.af[data-dimmed] *)[class~='bg-surface-hover/20'] {
+  background-color: color-mix(in oklch, var(--af-dim-color-surface-hover) 20%, transparent);
 }
 
 /*

@@ -233,22 +233,18 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
   const accentColor = () => getCardAccentColor(props.type);
   // A kind card (no sender) is one framed box, its edge >= 3:1 (WUI-HF-5);
   // a speaker's row (a turn, Harbor's note) is a feed row: no frame, the
-  // alternating tint for rhythm. Dimmed (after a pending fork point, FEED-40)
-  // the tint and the edge are at 45 % of their strength; the card's text is
-  // drawn in --text-muted by `[data-card-type][data-dimmed]`
-  // (activity-feed.css), never faded with the card.
+  // alternating tint for rhythm. Dimmed (after a pending fork point,
+  // FEED-40, `data-dimmed`), activity-feed.css draws its text in --text-muted
+  // and fades its tint, edge and inner fills to 45 %; the card itself is
+  // never faded.
   const frameClass = () =>
     props.senderName
       ? (props.index ?? 0) % 2 === 0
-        ? props.isDimmed
-          ? 'bg-surface-hover/9'
-          : 'bg-surface-hover/20'
+        ? 'bg-surface-hover/20'
         : ''
       : props.frameless
         ? ''
-        : props.isDimmed
-          ? 'rounded-lg border border-bdr-interactive/45'
-          : 'rounded-lg border border-bdr-interactive';
+        : 'rounded-lg border border-bdr-interactive';
 
   return (
     <article

@@ -640,11 +640,12 @@ describe('dimmed fork rows (FEED-40)', () => {
     expect(failures).toEqual([]);
   });
 
-  /** The feed's style sheets (each imported by app.css), comments stripped. */
+  /** The feed's style sheets, in the order app.css imports them (the cascade's), comments stripped. */
   const FEED_DIR = resolve(__dirname, '../../../shared/src/components/activity-feed');
-  const ALL_FEED_CSS = readdirSync(FEED_DIR)
-    .filter(name => name.endsWith('.css'))
-    .map(name => readFileSync(resolve(FEED_DIR, name), 'utf8'))
+  const FEED_SHEETS = [
+    ...CSS.matchAll(/@import\s+'[^']*\/components\/activity-feed\/([\w-]+\.css)'/g),
+  ].map(m => m[1]!);
+  const ALL_FEED_CSS = FEED_SHEETS.map(name => readFileSync(resolve(FEED_DIR, name), 'utf8'))
     .join('\n')
     .replace(/\/\*[\s\S]*?\*\//g, '');
 
@@ -662,81 +663,142 @@ describe('dimmed fork rows (FEED-40)', () => {
       }
     }
     out.push(list.slice(start).trim());
-    return out.map(selector => selector.replace(/\s+/g, ' '));
+    return out.map(selector =>
+      selector.replace(/\s+/g, ' ').replace(/\( /g, '(').replace(/ \)/g, ')'),
+    );
   };
 
-  /** Every innermost rule of the feed's sheets, as [selectors, body]. */
+  /** Every innermost rule of the feed's sheets, as [selectors, body], in cascade order. */
   const feedRules = [...ALL_FEED_CSS.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map(
     m => [selectorsOf(m[1]!), m[2]!] as const,
   );
+  /** A declaration's value, its whitespace collapsed (a mix wrapped over lines reads as one). */
   const valueOf = (body: string, property: string) =>
-    new RegExp(`(?:^|;)\\s*${property}\\s*:\\s*([^;]+)`).exec(body)?.[1]?.trim();
+    new RegExp(`(?:^|;)\\s*${property}\\s*:\\s*([^;]+)`)
+      .exec(body)?.[1]
+      ?.replace(/\s+/g, ' ')
+      .replace(/\( /g, '(')
+      .replace(/ \)/g, ')')
+      .trim();
+  const DIMMED = /\[data-dimmed\]/;
+  const rulesFor = (selector: string) =>
+    feedRules.filter(([selectors]) => selectors.includes(selector)).map(([, body]) => body);
 
   it("draws all of a dimmed row's text in --text-muted, over every other colour rule", () => {
     const muted = feedRules
       .filter(([, body]) => valueOf(body, 'color') === 'var(--text-muted) !important')
       .flatMap(([selectors]) => selectors);
-    // Everything in the row but its marks and avatars, which fade instead; a
-    // production card drawn as a row, and everything in it but its avatar.
+    // Everything in the row but its marks and avatars, which fade instead, and
+    // its pseudo-elements' glyphs but the question badge's; a production card
+    // drawn as a row, and everything in it but its avatar, pseudo-elements too.
+    const row = '.af[data-dimmed] :not(.af-mark, .af-mark *, [data-avatar], [data-avatar] *)';
+    const card = '[data-card-type][data-dimmed] :not([data-avatar], [data-avatar] *)';
     expect(muted).toEqual(
       expect.arrayContaining([
-        '.af[data-dimmed] :not(.af-mark, .af-mark *, [data-avatar], [data-avatar] *)',
+        row,
+        `${row}::after`,
+        '.af[data-dimmed] :not(.af-mark, .af-mark *, [data-avatar], [data-avatar] *, .af-question-label)::before',
         '[data-card-type][data-dimmed]',
-        '[data-card-type][data-dimmed] :not([data-avatar], [data-avatar] *)',
+        card,
+        `${card}::before`,
+        `${card}::after`,
       ]),
     );
+    // Every pseudo-element that draws a glyph (`content` with text) under a
+    // dimmed row draws it in a colour the muted rule overrides, or is the badge that fades.
+    const glyphs = feedRules
+      .filter(([, body]) => /(?:^|;)\s*content\s*:\s*'[^']+'/.test(body))
+      .flatMap(([selectors]) => selectors)
+      .filter(selector => /::?(before|after)$/.test(selector));
+    expect(glyphs.length).toBeGreaterThan(0);
+    for (const glyph of glyphs) {
+      const faded = rulesFor(`.af[data-dimmed] ${glyph}`).some(
+        body => valueOf(body, 'opacity') === '0.45',
+      );
+      expect(faded || !glyph.startsWith('.af-question-label'), glyph).toBe(true);
+    }
   });
 
-  it('fades only the graphics of a dimmed row, and its fills and guides to 45 %', () => {
-    // Every `opacity` under a dimmed row lands on a mark, an avatar or a dot.
+  it('fades only the graphics of a dimmed row or card, and its fills, edges and guides to 45 %', () => {
+    // Every `opacity` under a dimmed selector lands on a mark, an avatar, a dot or the question badge.
     const faded = feedRules.filter(
       ([selectors, body]) =>
-        selectors.some(selector => selector.includes('[data-dimmed]')) &&
-        valueOf(body, 'opacity') !== undefined,
+        selectors.some(selector => DIMMED.test(selector)) && valueOf(body, 'opacity') !== undefined,
     );
     expect(faded.length).toBeGreaterThan(0);
     for (const [selectors, body] of faded) {
       expect(valueOf(body, 'opacity')).toBe('0.45');
       for (const selector of selectors) {
         expect(selector).toMatch(
-          /(?::is\(\.af-mark, \[data-avatar\], \.af-dot\)|\[data-avatar\])$/,
+          /(?::is\(\.af-mark, \[data-avatar\], \.af-dot\)|\[data-avatar\]|\.af-question-label::before)$/,
         );
       }
     }
 
-    // The fills, edges and guides the feed mixes from a text token (and the
-    // tokens that alias them) are redeclared in the row at 45 % of their strength.
+    // The feed's tokens, the last declaration winning as in the cascade.
     const feedTokens = new Map<string, string>();
     for (const [selectors, body] of feedRules) {
       if (!selectors.some(selector => /^(\[data-activity-feed\]|\.af-feed)$/.test(selector))) {
         continue;
       }
-      for (const m of body.matchAll(/(--[\w-]+)\s*:\s*([^;]+)/g))
-        feedTokens.set(m[1]!, m[2]!.trim());
+      for (const m of body.matchAll(/(--[\w-]+)\s*:\s*([^;]+)/g)) {
+        feedTokens.set(m[1]!, m[2]!.replace(/\s+/g, ' ').trim());
+      }
     }
-    const mixedFromText = [...feedTokens]
-      .filter(([, value]) => /^color-mix\(.*var\(--text-[\w-]+\).*transparent\)$/.test(value))
-      .map(([name]) => name);
-    const aliases = [...feedTokens]
-      .filter(([, value]) => mixedFromText.some(name => value === `var(${name})`))
-      .map(([name, value]) => [name, value.slice(4, -1)] as const);
-    expect(mixedFromText.length).toBeGreaterThan(0);
-
-    const children = feedRules.find(([selectors]) => selectors.includes('.af[data-dimmed] > *'));
-    const outermost = feedRules.find(([selectors]) =>
-      selectors.includes('.af[data-dimmed]:not(.af[data-dimmed] .af)'),
+    /** A token's value through its chain of plain aliases (`var(--x)`). */
+    const resolved = (name: string): string => {
+      let value = feedTokens.get(name) ?? '';
+      for (let hops = 0; hops < 8; hops++) {
+        const next = /^var\((--[\w-]+)\)$/.exec(value)?.[1];
+        if (!next || !feedTokens.has(next)) break;
+        value = feedTokens.get(next)!;
+      }
+      return value;
+    };
+    const mixedFromText = [...feedTokens.keys()].filter(name =>
+      /^color-mix\(.*var\(--text-[\w-]+\).*transparent\)$/.test(resolved(name)),
     );
-    expect(children, "a rule for the row's children").toBeDefined();
-    expect(outermost, 'a rule for the outermost dimmed row').toBeDefined();
-    for (const [name, mixed] of [
-      ...mixedFromText.map(token => [token, token] as const),
-      ...aliases,
-    ]) {
-      const dim = /^var\((--af-dim-[\w-]+)\)$/.exec(valueOf(children![1], name) ?? '')?.[1];
-      expect(dim, `${name} in the row`).toBeDefined();
-      // Any colour space: 45 % of the token, mixed with transparent.
-      expect(valueOf(outermost![1], dim!), `${dim}`).toMatch(
-        new RegExp(`^color-mix\\(in [a-z]+, var\\(${mixed}\\) 45%, transparent\\)$`),
+    // The Tailwind colour aliases the cards and the feed's components fill or
+    // edge with (`bg-*`, `border-*`), but the opaque surfaces.
+    const THEME = /@theme \{([\s\S]*?)\n\}/.exec(CSS)![1]!;
+    const themeAliases = new Map(
+      [...THEME.matchAll(/--color-([\w-]+):\s*([^;]+);/g)].map(m => [m[1]!, m[2]!.trim()]),
+    );
+    const SHARED = resolve(__dirname, '../../../shared/src/components');
+    const sources = [
+      'task-details/ActivityCard.tsx',
+      'task-details/HarnessActivityCards.tsx',
+      ...readdirSync(resolve(SHARED, 'task-details/cards'))
+        .filter(name => name.endsWith('.tsx'))
+        .map(name => `task-details/cards/${name}`),
+      ...readdirSync(resolve(SHARED, 'activity-feed'))
+        .filter(name => name.endsWith('.tsx'))
+        .map(name => `activity-feed/${name}`),
+    ].map(path => readFileSync(resolve(SHARED, path), 'utf8'));
+    const fillAliases = new Set<string>();
+    for (const source of sources) {
+      for (const m of source.matchAll(/(?<![\w-])(?:bg|border)-([a-z][a-z0-9-]*)/g)) {
+        const value = themeAliases.get(m[1]!);
+        if (value && !/^var\(--surface-(page|inset|overlay|active|section)\)$/.test(value)) {
+          fillAliases.add(`--color-${m[1]!}`);
+        }
+      }
+    }
+    expect(mixedFromText.length).toBeGreaterThan(0);
+    expect(fillAliases.size).toBeGreaterThan(0);
+
+    const children = rulesFor(':is(.af[data-dimmed], [data-card-type][data-dimmed]) > *')[0];
+    const outermost = rulesFor(
+      ':is(.af[data-dimmed], [data-card-type][data-dimmed]):not(:is(.af[data-dimmed], [data-card-type][data-dimmed]) *)',
+    )[0];
+    expect(children, "a rule for a dimmed row's or card's children").toBeDefined();
+    expect(outermost, 'a rule for the outermost dimmed row or card').toBeDefined();
+    for (const name of [...mixedFromText, ...fillAliases]) {
+      const dim = /^var\((--af-dim-[\w-]+)\)$/.exec(valueOf(children!, name) ?? '')?.[1];
+      expect(dim, `${name} in a dimmed row's children`).toBeDefined();
+      // Any colour space: 45 % of the token as the row inherits it, mixed with transparent.
+      expect(valueOf(outermost!, dim!), `${dim}`).toMatch(
+        new RegExp(`^color-mix\\(in [a-z]+, var\\(${name}\\) 45%, transparent\\)$`),
       );
     }
   });
