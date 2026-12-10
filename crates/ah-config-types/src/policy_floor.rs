@@ -294,9 +294,11 @@ pub enum FloorRefusalKind {
     /// Network egress is brokered-only under a grant.
     ThirdPartyNetworkBrokeredOnly,
     /// The compound R3 invariant:
-    /// `monitoring_profile == "third_party_no_store" && secret_shielding != "off"`.
-    /// Both conjuncts report this one id, because it is one invariant — and it is
-    /// the id `--no-monitoring` under a grant must produce.
+    /// `monitoring_profile == "third_party_no_store" && secret_shielding == "strict"`
+    /// (AHR-Event-Fusion.md R3: *"`secret_shielding == "full"` # strict /
+    /// fail-closed; NOT "degraded", NOT "off"`*). Both conjuncts report this one
+    /// id, because it is one invariant — and it is the id `--no-monitoring` under
+    /// a grant must produce.
     ThirdPartyMonitoringRequired,
     /// The plaintext request/response writer is unreachable under a grant.
     ThirdPartyPlaintextArtifactsForbidden,
@@ -422,8 +424,13 @@ pub enum GrantFloor {
         refusal: FloorRefusalKind,
     },
     /// `forbidden` is refused; an absent request takes `floor`; any other value
-    /// stands. This is the shape of `secret_shielding != "off"`, where both `on`
-    /// and `strict` satisfy the invariant so a single pin would be wrong.
+    /// stands. This is the shape of `credentials.storage != "plaintext"`, where
+    /// several rungs satisfy the invariant so a single pin would be wrong.
+    ///
+    /// It is **not** the shape of `secret-shielding.mode`: that key once used
+    /// `Forbid { forbidden: "off", floor: "on" }`, which let a grant run
+    /// best-effort `on` — the mode that forwards a body it cannot scan. The specs
+    /// require `strict` (fail-closed), the top rung, so that key is a [`Self::Pin`].
     Forbid {
         /// The spelling that violates the invariant.
         forbidden: &'static str,
@@ -656,8 +663,21 @@ pub fn third_party_confinement_profile_floor(
 /// The one accepted monitoring profile for a third-party grant.
 pub const THIRD_PARTY_MONITORING_PROFILE: &str = "third_party_no_store";
 
-/// The `secret-shielding.mode` spelling the third-party floor forbids.
+/// The `secret-shielding.mode` spelling with shielding disabled.
 pub const SHIELDING_OFF: &str = "off";
+
+/// The one `secret-shielding.mode` a third-party grant accepts: `strict`, the
+/// fail-closed rung.
+///
+/// `Outbound-Secret-Shielding.md` § Capability model: *"For a
+/// `third_party_no_store` session the effective posture MUST be `full` (with
+/// `strict` fail-closed scanning): `degraded` and `off` are rejected before
+/// launch as part of the non-overridable third-party policy floor"*;
+/// `LLM-Request-Capture.md`: *"Effective shielding for such a grant MUST be
+/// `full` (`strict`, fail-closed)"*. Best-effort `on` forwards a body it cannot
+/// scan and records a degraded event, which is exactly the `degraded` posture the
+/// grant forbids.
+pub const THIRD_PARTY_SHIELDING_MODE: &str = "strict";
 
 /// The default Argon2id memory cost (KiB) of an encrypted credential key:
 /// the floor of [`SecurityCriticalKey::CredentialsCryptoMemoryKib`], and the
@@ -759,11 +779,17 @@ security_critical_keys! {
         AbsentFloor::LowerScopeStands,
         GrantFloor::LatticeOnly;
     /// `[secret-shielding] mode` — half of the R3 compound invariant.
+    ///
+    /// Pinned to [`THIRD_PARTY_SHIELDING_MODE`] (`strict`) under a grant: an unset
+    /// mode takes `strict`, and `off` **or** `on` from any scope is refused with
+    /// `third_party_monitoring_required` rather than silently upgraded. `on` is
+    /// best-effort and forwards an unscannable body, which the specs forbid for a
+    /// third-party session.
     SecretShieldingMode => "secret-shielding.mode",
         Monotonicity::Ladder(&["off", "on", "strict"]),
         // absent floor: defaults to `off` -- shielding is opt-in.
         AbsentFloor::LowerScopeStands,
-        GrantFloor::Forbid { forbidden: SHIELDING_OFF, floor: "on", refusal: FloorRefusalKind::ThirdPartyMonitoringRequired };
+        GrantFloor::Pin { required: THIRD_PARTY_SHIELDING_MODE, refusal: FloorRefusalKind::ThirdPartyMonitoringRequired };
     /// `[secret-shielding] patterns` — the undeclared-secret backstop; `true` is
     /// the safe value, so this is the one boolean whose safe spelling is not `false`.
     SecretShieldingPatterns => "secret-shielding.patterns",
@@ -3767,34 +3793,35 @@ mod tests {
         );
         assert_eq!(ok.constraint, Constraint::Honoured);
 
-        // Conjunct 2: shielding mode. `off` refuses; BOTH non-off spellings are
-        // accepted, which is why this is a `Forbid` rather than a `Pin` — a pin
-        // would have made `strict` a violation.
-        let off = evaluate_key(
-            &KeyRequest::single(
-                SecurityCriticalKey::SecretShieldingMode,
-                configured("user"),
-                SecurityValue::text("off"),
-            ),
-            SessionPolicy::THIRD_PARTY,
-        );
-        assert_eq!(
-            off.refusal().expect("off must be refused").kind,
-            FloorRefusalKind::ThirdPartyMonitoringRequired
-        );
-        assert_eq!(off.effective, None);
-        for fine in ["on", "strict"] {
+        // Conjunct 2: shielding mode. The specs require `full` (`strict`,
+        // fail-closed), so `off` AND best-effort `on` refuse and only `strict` is
+        // accepted — a `Pin`, not a `Forbid` of `off` alone. The full sweep over
+        // every scope tier is `t_third_party_grant_floors_secret_shielding_at_strict`.
+        for weak in ["off", "on"] {
             let outcome = evaluate_key(
                 &KeyRequest::single(
                     SecurityCriticalKey::SecretShieldingMode,
                     configured("user"),
-                    SecurityValue::text(fine),
+                    SecurityValue::text(weak),
                 ),
                 SessionPolicy::THIRD_PARTY,
             );
-            assert_eq!(outcome.constraint, Constraint::Honoured, "{fine}");
-            assert_eq!(outcome.effective, Some(SecurityValue::text(fine)));
+            assert_eq!(
+                outcome.refusal().unwrap_or_else(|| panic!("{weak} must be refused")).kind,
+                FloorRefusalKind::ThirdPartyMonitoringRequired
+            );
+            assert_eq!(outcome.effective, None, "{weak}");
         }
+        let strict = evaluate_key(
+            &KeyRequest::single(
+                SecurityCriticalKey::SecretShieldingMode,
+                configured("user"),
+                SecurityValue::text("strict"),
+            ),
+            SessionPolicy::THIRD_PARTY,
+        );
+        assert_eq!(strict.constraint, Constraint::Honoured);
+        assert_eq!(strict.effective, Some(SecurityValue::text("strict")));
         // An unset shielding mode is pinned to the floor rather than refused: the
         // floor supplies a value where nothing was requested, and refuses only a
         // request that violates it.
@@ -3803,7 +3830,115 @@ mod tests {
             SessionPolicy::THIRD_PARTY,
         );
         assert_eq!(unset.constraint, Constraint::PinnedByGrantFloor);
-        assert_eq!(unset.effective, Some(SecurityValue::text("on")));
+        assert_eq!(unset.effective, Some(SecurityValue::text("strict")));
+    }
+
+    /// A third-party grant floors `secret-shielding.mode` at **`strict`**, the
+    /// fail-closed rung, not at best-effort `on`.
+    ///
+    /// The three specs say it in the same words:
+    ///
+    /// - `Outbound-Secret-Shielding.md` § Capability model: *"For a
+    ///   `third_party_no_store` session the effective posture MUST be `full`
+    ///   (with `strict` fail-closed scanning): `degraded` and `off` are rejected
+    ///   before launch as part of the non-overridable third-party policy floor"*;
+    ///   and § Modes defines `on` as the mode that *forwards* a body it cannot
+    ///   scan and records a degraded event.
+    /// - `LLM-Request-Capture.md`: *"Effective shielding for such a grant MUST be
+    ///   `full` (`strict`, fail-closed)."*
+    /// - `AHR-Event-Fusion.md` R3: *"`secret_shielding == "full"` # strict /
+    ///   fail-closed; NOT "degraded", NOT "off"`* — and a grant with
+    ///   `secret_shielding` *"at anything other than `full` (from any scope) MUST
+    ///   fail launch with a typed `third_party_monitoring_required` error"*.
+    ///
+    /// So under a grant: `off` **and** `on` are refused with the R3 id, whatever
+    /// scope asked (the floor refuses rather than silently upgrading a request);
+    /// `strict` is honoured; an unset mode is pinned to `strict`. A grant over a
+    /// trusted `strict` with a lower scope asking `on` is refused too, because the
+    /// floor judges the request as well as the lattice's output.
+    ///
+    /// Falsifier: put the floor back to `"on"` and the `on` rows are honoured,
+    /// and the unset row pins `on`.
+    #[test]
+    fn t_third_party_grant_floors_secret_shielding_at_strict() {
+        let mode = SecurityCriticalKey::SecretShieldingMode;
+        // Every tier a request can come from: the floor outranks all three.
+        for scope in [
+            untrusted("repo"),
+            user_input("command-line"),
+            configured("user"),
+        ] {
+            for weak in ["off", "on"] {
+                let outcome = evaluate_key(
+                    &KeyRequest::single(mode, scope.clone(), SecurityValue::text(weak)),
+                    SessionPolicy::THIRD_PARTY,
+                );
+                let refusal = outcome.refusal().unwrap_or_else(|| {
+                    panic!("{weak:?} from {} must be refused under a grant", scope.tag)
+                });
+                assert_eq!(
+                    refusal.kind,
+                    FloorRefusalKind::ThirdPartyMonitoringRequired,
+                    "{weak:?} from {}",
+                    scope.tag
+                );
+                assert_eq!(refusal.kind.id(), "third_party_monitoring_required");
+                assert_eq!(refusal.key, mode);
+                // The refusal names what the floor requires, so the operator
+                // sees `strict`, not merely "anything but off".
+                assert!(
+                    refusal.required.as_deref().is_some_and(|r| r.contains("strict")),
+                    "{weak:?} from {}: required = {:?}",
+                    scope.tag,
+                    refusal.required
+                );
+                // A refusal never carries the weak value forward.
+                assert_eq!(outcome.effective, None, "{weak:?} from {}", scope.tag);
+            }
+            // The floor's own rung, from the same scope: honoured as asked.
+            let strict = evaluate_key(
+                &KeyRequest::single(mode, scope.clone(), SecurityValue::text("strict")),
+                SessionPolicy::THIRD_PARTY,
+            );
+            assert_eq!(strict.constraint, Constraint::Honoured, "{}", scope.tag);
+            assert_eq!(strict.effective, Some(SecurityValue::text("strict")));
+        }
+
+        // A grant over a trusted `strict` with a lower scope asking for less:
+        // the lattice alone would clamp `on`/`off` back to `strict`, but the
+        // floor refuses the request rather than downgrade it silently.
+        for weak in ["off", "on"] {
+            let outcome = evaluate_key(
+                &KeyRequest {
+                    key: mode,
+                    history: vec![
+                        (configured("user"), SecurityValue::text("strict")),
+                        (untrusted("repo"), SecurityValue::text(weak)),
+                    ],
+                },
+                SessionPolicy::THIRD_PARTY,
+            );
+            let refusal = outcome
+                .refusal()
+                .unwrap_or_else(|| panic!("repo {weak:?} over user strict must be refused"));
+            assert_eq!(refusal.kind, FloorRefusalKind::ThirdPartyMonitoringRequired);
+            assert_eq!(refusal.scope.as_deref(), Some("repo"));
+            assert_eq!(outcome.effective, None);
+        }
+
+        // Nothing requested: the floor supplies `strict`, not `on`.
+        let unset = evaluate_key(&KeyRequest::unset(mode), SessionPolicy::THIRD_PARTY);
+        assert_eq!(unset.constraint, Constraint::PinnedByGrantFloor);
+        assert_eq!(unset.effective, Some(SecurityValue::text("strict")));
+
+        // Positive control, one variable changed (no grant): a lone `on` stands,
+        // so the refusals above come from the grant floor and not the lattice.
+        let no_grant = evaluate_key(
+            &KeyRequest::single(mode, untrusted("repo"), SecurityValue::text("on")),
+            SessionPolicy::UNRESTRICTED,
+        );
+        assert_eq!(no_grant.refusal(), None);
+        assert_eq!(no_grant.effective, Some(SecurityValue::text("on")));
     }
 
     /// The grant floor is applied **last**, and no scope tier can move it —

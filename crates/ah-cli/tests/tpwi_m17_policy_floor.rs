@@ -868,7 +868,7 @@ fn parse_sections(report: &str) -> Vec<(String, String)> {
 /// error; a non-third-party session is unaffected.
 ///
 /// Three inputs, because the R3 invariant is a **conjunction**
-/// (`monitoring_profile == "third_party_no_store" && secret_shielding != "off"`)
+/// (`monitoring_profile == "third_party_no_store" && secret_shielding == "strict"`)
 /// and a test that exercised only one conjunct would leave the other vacuous.
 ///
 /// The positive control under the grant proves the floor was passed by the next
