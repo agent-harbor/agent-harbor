@@ -8,7 +8,8 @@
 # values without granting `sudo tee` or `sudo sh -c` broadly.  All
 # writes target `/sys/kernel/tracing/{kprobe_events,events/kprobes/*}`,
 # and arguments are validated against an allowlist so the helper
-# can't be repurposed for arbitrary privileged writes.
+# can't be repurposed for arbitrary privileged writes or for probes that
+# read kernel or user memory (validate_definition).
 #
 # Usage:
 #   ah-tracefs-kprobe.sh install NAME DEFINITION
@@ -34,27 +35,72 @@ validate_name() {
   fi
 }
 
-# Validate a kprobe DEFINITION (the line written to kprobe_events).
-# We only allow definitions targeting known FUSE-related symbols, so
-# the helper can't be used to install probes on unrelated kernel
-# functions (e.g. credential code).
+# Kernel functions a probe may target. Extend conservatively if you need to
+# probe additional functions for a specific investigation: the helper runs as
+# root without a password (scripts/manage-bpf-debug-sudoers.sh).
+ALLOWED_SYMBOLS=(
+  fuse_passthrough_read_iter fuse_passthrough_write_iter fuse_passthrough_open
+  fuse_backing_open fuse_backing_close fuse_backing_get fuse_backing_put
+  fuse_backing_free fuse_finish_open fuse_open_common fuse_do_open fuse_open
+  fuse_file_io_open fuse_file_io_release fuse_file_cached_io_open
+  fuse_inode_uncached_io_start fuse_inode_uncached_io_end make_bad_inode
+)
+
+# Validate a kprobe DEFINITION (the line written to kprobe_events) for the
+# probe NAME. The whole line must have the form
+#
+#   r:NAME SYMBOL [FETCHARG ...]   or   p:NAME SYMBOL [FETCHARG ...]
+#
+# with SYMBOL exactly one of ALLOWED_SYMBOLS (no offset, module or address)
+# and each FETCHARG one of $retval (return probes only), $arg1..$arg9 or
+# $comm, optionally named (`ret=$retval`) and typed with an integer type
+# (`:u32`, `:s64`, `:x16`, ...). Memory dereferences (`+0(%di)`), symbols
+# (`@sym`), registers and string types are refused: they would let the probe
+# read any kernel or user memory as root. Syntax:
+# https://docs.kernel.org/trace/kprobetrace.html
 validate_definition() {
-  local def="$1"
-  # Must start with `r:NAME` or `p:NAME` (return or entry probe).
-  if [[ ! "$def" =~ ^[rp]:[a-zA-Z0-9_]+\  ]]; then
-    echo "ERROR: definition must start with 'r:NAME ' or 'p:NAME ': $def" >&2
+  local name="$1" def="$2"
+  local -a words
+  local word symbol ok fetch count=0
+  if [[ ! "$def" =~ ^[A-Za-z0-9_:=\$\ ]+$ ]]; then
+    echo "ERROR: definition may contain only letters, digits and _ : = \$ and spaces: $def" >&2
     exit 64
   fi
-  # Must reference a symbol from the allowlist.  Extend conservatively
-  # if you need to probe additional functions for a specific
-  # investigation.
-  local allowed_re='fuse_passthrough_(read|write)_iter|fuse_passthrough_open|fuse_backing_(open|close|get|put|free)|fuse_finish_open|fuse_open_common|fuse_do_open|fuse_file_(io_open|io_release|cached_io_open)|fuse_inode_uncached_io_(start|end)|fuse_open$|make_bad_inode'
-  if ! echo "$def" | grep -qE "$allowed_re"; then
-    echo "ERROR: definition does not reference an allowed symbol." >&2
-    echo "       Allowed (regex): $allowed_re" >&2
-    echo "       Got: $def" >&2
+  read -r -a words <<<"$def"
+  if [[ ${#words[@]} -lt 2 || "${words[0]}" != "r:$name" && "${words[0]}" != "p:$name" ]]; then
+    echo "ERROR: definition must start with 'r:$name ' or 'p:$name ': $def" >&2
     exit 64
   fi
+  symbol="${words[1]}"
+  ok=0
+  for word in "${ALLOWED_SYMBOLS[@]}"; do
+    [[ "$symbol" == "$word" ]] && ok=1
+  done
+  if [[ $ok -ne 1 ]]; then
+    echo "ERROR: definition does not probe an allowed symbol." >&2
+    echo "       Allowed: ${ALLOWED_SYMBOLS[*]}" >&2
+    echo "       Got: $symbol" >&2
+    exit 64
+  fi
+  for fetch in "${words[@]:2}"; do
+    count=$((count + 1))
+    if [[ $count -gt 8 ]]; then
+      echo "ERROR: at most 8 fetch arguments are allowed: $def" >&2
+      exit 64
+    fi
+    if [[ ! "$fetch" =~ ^([A-Za-z_][A-Za-z0-9_]{0,31}=)?(\$retval|\$arg[1-9]|\$comm)(:(u|s|x)(8|16|32|64))?$ ]]; then
+      echo "ERROR: fetch argument '$fetch' is not one of \$retval, \$arg1..\$arg9 or \$comm (optionally NAME= and an integer :type)." >&2
+      exit 64
+    fi
+    if [[ "$fetch" == *'$comm:'* ]]; then
+      echo "ERROR: \$comm takes no type: $fetch" >&2
+      exit 64
+    fi
+    if [[ "$fetch" == *'$retval'* && "${words[0]}" != r:* ]]; then
+      echo "ERROR: \$retval is available to return probes (r:) only: $fetch" >&2
+      exit 64
+    fi
+  done
 }
 
 case "$ACTION" in
@@ -66,7 +112,7 @@ install)
     exit 64
   fi
   validate_name "$NAME"
-  validate_definition "$DEF"
+  validate_definition "$NAME" "$DEF"
   # Append; don't truncate the events file.
   printf '%s\n' "$DEF" >>/sys/kernel/tracing/kprobe_events
   echo "Installed kprobe: $DEF"
