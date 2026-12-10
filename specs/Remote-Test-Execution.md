@@ -51,6 +51,9 @@ architecture, other required features), including several at once, independently
 of the executor where the agent wrote the code. Why: tests may exist for several
 operating systems. Observed: a test of a branch developed on a Linux executor is
 run on macOS and Windows from one request, and the results show per platform.
+Since 2026-12-10 (☐ Proposed) a platform is offered only where a backend's
+[profile](#backend-profile) there isolates, so this is observed on macOS and
+Windows only once one does (decision D8).
 
 ### RTX-AREQ3: Execution backends are pluggable
 
@@ -60,7 +63,9 @@ changing any front-end. Reprobuild and Agent Harbor's executors are the first
 two. Why: the operator wants several implementations behind the same UI,
 Reprobuild being the more efficient one. Observed: the same request from the same
 front-end is served by either backend, selected by configuration, with the same
-results shown.
+results shown. Since 2026-12-10 (☐ Proposed) that holds on a platform both
+backends serve with an isolating [profile](#backend-profile); Reprobuild has
+none yet ([Lease profile](#lease-profile), decision D8).
 
 ### RTX-AREQ4: Every test in a change can be run and traced from the change view
 
@@ -90,7 +95,7 @@ Serves: RTX-AREQ1, RTX-AREQ2, RTX-AREQ4.
 
 | Method and path                                | Purpose                                                                                                               |
 | ---------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `GET /api/v1/test-platforms`                   | Platforms currently offered, each with the backends and runners that can serve it and whether they can record.        |
+| `GET /api/v1/test-platforms`                   | Platforms currently offered, each with the backends that serve it: their profile, runners, recording and reuse.       |
 | `GET /api/v1/test-catalog?source=…&platform=…` | The test catalog of a source, discovered on an executor ([Catalog](#catalog)). Cached per `{repo, commit, platform}`. |
 | `POST /api/v1/test-runs`                       | Create a test run (body below). Returns the run with its platform runs and their backend assignments.                 |
 | `GET /api/v1/test-runs/{id}`                   | The run's state, per platform run, with per-test results so far.                                                      |
@@ -137,7 +142,7 @@ consume only it.
 | `trace-started` | test id, recorder                                                              |
 | `trace-created` | test id, trace reference                                                       |
 | `run-finished`  | totals, or the cancellation                                                    |
-| `diagnostic`    | a runner or backend message not tied to one test                               |
+| `diagnostic`    | a runner, backend or Agent Harbor message not tied to one test                 |
 
 Every event carries an `id` that increases within its test run. The server
 stores a run's events with the run, before it relays them, and keeps them as
@@ -184,7 +189,10 @@ trait TestExecutionBackend {
     /// Platforms this backend can serve now, with per-platform abilities.
     async fn capabilities(&self) -> Vec<PlatformCapability>; // features, profile, runners, can_record, recorders, can_reuse, max_parallel
     async fn discover(&self, src: &ResolvedSource, platform: &Platform) -> Result<TestCatalog>;
+    /// Certificates this backend holds for these tests at this source; Agent Harbor verifies them (Reuse).
+    async fn certificates(&self, src: &ResolvedSource, platform: &Platform, tests: &[TestId]) -> Result<Vec<TestCertificate>>;
     /// Start one platform run; events flow until `run-finished` or cancellation.
+    /// It runs every test it is given: a backend never reuses by itself (Reuse).
     async fn run(&self, req: PlatformRunRequest) -> Result<EventStream<TestRunEvent>>;
     /// Reattach to a platform run this backend started: its events after `after`.
     async fn resume(&self, platform_run: PlatformRunId, after: Option<EventId>) -> Result<EventStream<TestRunEvent>>;
@@ -237,7 +245,10 @@ its runs get there: the Agent Harbor sandbox profile of the executor's job
 Reprobuild lease that runs the test ([Lease profile](#lease-profile)). A profile
 **isolates** when the code under test, which an agent wrote, reaches no
 credential of the user or the session and no key or credential of the worker,
-including the key that signs what the worker reports (obligation 1).
+including the key that signs what the worker reports (obligation 1). That is
+shown, not assumed: a probe run under the profile on that platform tries to
+reach each of them, and reaches none. A profile with no passing probe on a
+platform does not isolate there.
 
 - A backend's capabilities include a platform only where its profile there
   isolates, and name that profile; `GET /api/v1/test-platforms` shows it per
@@ -247,9 +258,11 @@ including the key that signs what the worker reports (obligation 1).
   configured backend serves with an isolating profile is refused with `409`,
   naming the platform and the missing isolating profile.
 - Until Reprobuild offers an isolating lease on macOS and Windows, test runs on
-  those platforms come only from a backend whose own profile there isolates
-  (the Agent Harbor executors backend, where its sandbox there isolates), or
-  are refused.
+  those platforms come only from a backend whose own profile there passes the
+  probe, or are refused. Agent Harbor's sandboxes there have not been measured
+  either ([Sandbox-Profiles.md](Sandbox-Profiles.md) records no measured
+  Seatbelt profile or VM container), so those runs are refused until one
+  passes (decision D8).
 
 ### Backend: Agent Harbor executors
 
@@ -273,27 +286,32 @@ already passed on a platform without running it, once the certificate verifies
 against the [verification store](#verification-store) ([Reuse](#reuse)). Needed
 beyond today in Reprobuild: the remote goal driver (`repro test --on`), test
 selection by id, per-test events, recording, and a goal that requires an
-isolating lease profile and reports the profile of the worker that ran it.
+isolating lease profile and reports the profile of the worker that ran it, in
+its events and in its certificates.
 
 #### Lease profile
 
-☐ Proposed 2026-12-10. Reprobuild enrolls each worker under a trust profile. Its
-default, the trusted-fleet profile, confines an action for correctness, not
-against the code the action runs: its macOS and Windows leases do not isolate
-that code, and on Windows that code can read the worker's host key
+☐ Proposed 2026-12-10. Reprobuild enrolls each worker under a trust profile
 (`reprobuild-pm` repository, `spec/Distributed-Execution-Threat-Model.md`, at
-`56b9e70e`). The code under test here was written by an agent, so the Reprobuild
-backend:
+`56b9e70e`). Its default, `trusted`, is for a fleet whose single owner writes
+all the software built on it: it confines an action for correctness, and it
+documents hostile code as a limit. Its macOS and Windows leases do not isolate
+the code they run, and on Windows that code can read the worker's host key.
+The opt-in `hardened` profile is to isolate that code, with a signer separate
+from the lease and VM isolation on macOS and Windows, where its leases are
+refused until a VM-grade boundary exists; its controls against hostile code, and
+the probes that would show them, are Reprobuild's Distributed-Execution M8 work.
+The code under test here was written by an agent, so the Reprobuild backend:
 
-- submits only goals that require an isolating lease profile, Reprobuild's
-  `hardened` profile today, and uses no worker enrolled under the trusted-fleet
-  profile, whatever Reprobuild's default is;
-- includes a platform in its capabilities only while a worker enrolled under an
-  isolating profile serves it;
+- submits only goals that require a lease profile that isolates on the
+  platform ([Backend profile](#backend-profile)), and uses no worker enrolled
+  under the `trusted` profile, whatever Reprobuild's default is;
+- includes a platform in its capabilities only while a worker enrolled under
+  such a profile serves it, so it offers no platform yet: `hardened` has passed
+  the probe on none;
 - offers no macOS or Windows platform until Reprobuild provides an isolating
-  lease there. The `hardened` profile refuses macOS and Windows leases until a
-  VM-grade boundary exists, so a macOS or Windows platform run goes to another
-  backend that serves it with an isolating profile, or is refused with `409`.
+  lease there, so a macOS or Windows platform run goes to another backend that
+  serves it with an isolating profile, or is refused with `409`.
 
 ## Source
 
@@ -345,28 +363,38 @@ reused. A recorded request never reuses: a certificate has no trace.
 
 ☐ Proposed 2026-12-10. A certificate proves a pass only against keys that no
 agent session can add to or use. Reprobuild verifies a certificate against a
-registered-keys store (allowed signers, with rotation and revocation), and
-`repro certify --verify` reads the workspace's own store by default. An agent
-session can write its workspace, so it can register a key of its own there, sign
-a certificate with it and manufacture "passed, reused". Therefore:
+registered-keys store (allowed signers, with rotation and revocation), and its
+verifiers, `repro certify --verify` among them, read the tested workspace's own
+store by default (`.repro/workspace/certificates/registered-keys.toml`). An
+agent session can write its workspace, so it can register a key of its own
+there, sign a certificate with it and manufacture "passed, reused". Therefore:
 
 - **Named and pinned.** Agent Harbor verifies certificates against one store
   only: the file named by `[test-execution] certificate-store` in the server's
   configuration, whose contents must match the SHA-256 pinned beside it
   (`certificate-store-sha256`). It never discovers a store, never uses
-  `repro certify --verify`'s default, and never reads a store from the tested
-  tree, a session's workspace or home, or an executor.
+  Reprobuild's default store, and never reads a store from the tested tree, a
+  session's workspace or home, or an executor.
 - **Outside the agent's write reach.** No sandbox profile grants a session write
   access to the store ([Sandbox-Profiles.md](Sandbox-Profiles.md)), and only the
   operator changes it; a key rotation or revocation changes the pin with it.
-- **Keys no session can use.** The store registers only signing keys that no
-  agent session can reach. A key held in a session's workspace, sandbox, home or
-  executor, or on a worker whose lease does not isolate
-  ([Lease profile](#lease-profile)), is never registered.
-- **Verified by Agent Harbor.** The server verifies each certificate against the
-  store before `test-finished` reports `reused: true`. It takes no `reused`
-  answer from a submitter, a worker, or a `repro` that ran in a session's
-  workspace or on its executor.
+- **Signers no session can reach.** The store registers only the keys of
+  signers that no agent session and no code under test can reach: a signer
+  separate from the lease that ran the test, as Reprobuild's `hardened` profile
+  is to have. A requester's key, a key held in a session's workspace, sandbox,
+  home or executor, and the key of a worker whose lease does not isolate
+  ([Lease profile](#lease-profile)) are never registered. A certificate is
+  reused only when it states that its test ran under a profile that isolates
+  on its platform ([Backend profile](#backend-profile)).
+- **Verified by Agent Harbor, before dispatch.** Agent Harbor decides reuse
+  before it starts a platform run. It asks the backend for the certificates of
+  the selected tests (`certificates`, [Backend Contract](#backend-contract)),
+  and reuses a test only when its certificate verifies against the store and
+  binds that test, that platform and the tree of the resolved source, as
+  `reprobuild-specs/Test-Certificates.md` defines the binding. Every other
+  test goes to `run`, which runs every test it is given and reuses nothing by
+  itself. Agent Harbor takes no `reused` answer from a submitter, a worker, or
+  a `repro` that ran in a session's workspace or on its executor.
 - **No store, no reuse.** When no store is configured, the file is missing or
   unreadable, or its digest does not match the pin, `reuse: "certified"` reuses
   nothing: every selected test runs and reports `reused: false`, the run carries
@@ -385,15 +413,18 @@ a certificate with it and manufacture "passed, reused". Therefore:
 
 ☐ Proposed 2026-12-10. An agent wrote the code under test, and its session can
 write its own workspace. Each row names what that code or its session could do,
-the requirement that stops it, and what is observed when the requirement holds:
-the acceptance criterion of that requirement.
+the requirement that stops it (or the open decision that will), and what is
+observed when the requirement holds: the acceptance criterion of that
+requirement.
 
-| #      | Threat                                                                                                                                                             | Requirement                                                                                            | Observed when it holds                                                                                                                                                                                                                                                                   |
-| ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| RTX-T1 | Test code reads a credential of the user, the session or the worker, such as a Windows worker's host key under Reprobuild's trusted-fleet profile                  | Obligation 1, [Backend profile](#backend-profile), [Lease profile](#lease-profile)                     | With Reprobuild workers enrolled only under the trusted-fleet profile, `GET /api/v1/test-platforms` lists the Reprobuild backend for none of their platforms, and a run for `os.windows` that names `"backend": "reprobuild"` is refused with `409` naming the missing isolating profile |
-| RTX-T2 | A session manufactures "passed, reused": it registers a key of its own in the store a verifier reads (the workspace's, by default) and signs a certificate with it | [Verification store](#verification-store): one named, pinned store outside every session's write reach | A certificate signed by a key registered only in the session's workspace store is not reused: the test runs and reports `reused: false`                                                                                                                                                  |
-| RTX-T3 | Reuse goes ahead with no store, a missing store, or a store changed after it was pinned                                                                            | No store, no reuse ([Verification store](#verification-store))                                         | With no `certificate-store` configured, or a store whose digest does not match the pin, a `reuse: "certified"` run executes every test, reports `reused: false` and carries a `diagnostic` naming the cause                                                                              |
-| RTX-T4 | A certificate is signed with a key the test code could read (RTX-T1), so it proves nothing                                                                         | Keys no session can use ([Verification store](#verification-store))                                    | A certificate signed by the key of a worker enrolled under the trusted-fleet profile is not reused                                                                                                                                                                                       |
+| #      | Threat                                                                                                                                                             | Requirement                                                                                            | Observed when it holds                                                                                                                                                                                                                                                                                                                                                                                         |
+| ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| RTX-T1 | Test code reads a credential of the user, the session or the worker, such as a Windows worker's host key under Reprobuild's `trusted` profile                      | Obligation 1, [Backend profile](#backend-profile), [Lease profile](#lease-profile)                     | The probe of a profile reaches no key or credential, and a platform whose probe fails is not offered. With Reprobuild workers enrolled only under the `trusted` profile, `GET /api/v1/test-platforms` lists the Reprobuild backend for none of their platforms, and a run on one of them, `os.linux` included, that names `"backend": "reprobuild"` is refused with `409` naming the missing isolating profile |
+| RTX-T2 | A session manufactures "passed, reused": it registers a key of its own in the store a verifier reads (the workspace's, by default) and signs a certificate with it | [Verification store](#verification-store): one named, pinned store outside every session's write reach | With a valid pinned store, a certificate signed by a key registered only in the session's workspace store is not reused: the test runs and reports `reused: false`                                                                                                                                                                                                                                             |
+| RTX-T3 | Reuse goes ahead with no store, a missing store, or a store changed after it was pinned                                                                            | No store, no reuse ([Verification store](#verification-store))                                         | With no `certificate-store` configured, or a store whose digest does not match the pin, a `reuse: "certified"` run executes every test, reports `reused: false` and carries a `diagnostic` naming the cause                                                                                                                                                                                                    |
+| RTX-T4 | A certificate is signed with a key the test code could read (RTX-T1), or vouches for a run that did not isolate, so it proves nothing                              | Signers no session can reach ([Verification store](#verification-store))                               | A certificate signed by the key of a worker enrolled under the `trusted` profile or by a requester's key, or one that states no isolating profile, is not reused                                                                                                                                                                                                                                               |
+| RTX-T5 | A valid certificate of another test, platform or tree is offered for this one                                                                                      | Verified by Agent Harbor, before dispatch ([Verification store](#verification-store))                  | A certificate of the same test at another tree, or on another platform, is not reused: the test runs                                                                                                                                                                                                                                                                                                           |
+| RTX-T6 | A submitter running in the session's sandbox rewrites the events it relays, so a test that failed on the worker is reported `passed`, with no trace in the tree    | Open: [decision D9](#open-decisions)                                                                   | Set when D9 is decided                                                                                                                                                                                                                                                                                                                                                                                         |
 
 ## Current State
 
@@ -406,7 +437,8 @@ the acceptance criterion of that requirement.
 | Reprobuild remote test (`repro test --on`)                 | Worker side implemented; the remote goal driver is pending                                  |
 | Recording tests on an executor                             | Not found in either backend                                                                 |
 | Remote replay of published traces                          | Not found                                                                                   |
-| Isolating Reprobuild lease on macOS and Windows            | None: the `hardened` profile refuses those leases until a VM-grade boundary exists          |
+| Isolating Reprobuild lease profile                         | None: `hardened` is to provide it (Distributed-Execution M8); macOS and Windows need a VM   |
+| Probe that shows a backend profile isolates                | Not found                                                                                   |
 | Pinned verification store (`certificate-store`)            | Not found                                                                                   |
 
 ## Open Decisions
@@ -420,6 +452,8 @@ the acceptance criterion of that requirement.
 | D5  | Where are traces published?                              | Open: an Agent Harbor trace store, or a store the runner's extension names |
 | D6  | May an operator allow a platform a non-isolating lease?  | No: the platform is refused until its backend profile isolates             |
 | D7  | Who owns the verification store and its pin?             | The operator, on the server's host; a key change updates the pin           |
+| D8  | Do macOS and Windows runs wait for an isolating profile? | Yes: refused until a profile there passes the probe (RTX-AREQ2, AREQ3)     |
+| D9  | Where does the Reprobuild submitter run?                 | Outside every session's sandbox, fetching the commit as in D2 (RTX-T6)     |
 
 ## Related Specifications
 

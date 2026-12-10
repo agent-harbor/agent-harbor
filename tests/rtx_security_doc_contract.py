@@ -9,22 +9,24 @@ hold for agent-written code. The numbers are those of the 2026-12-10 security
 review that raised them; each message this check prints carries its number.
 
 * **#132.** Remote tests went to the Reprobuild backend first, in whatever
-  lease Reprobuild gives by default. Reprobuild's trusted-fleet profile does not
-  isolate the code an action runs on macOS and Windows, and on Windows that code
-  can read the worker's host key. Yet RTX promises a credential-free sandbox.
-  The amendment requires an isolating backend profile per platform, never uses
-  the trusted-fleet profile, and refuses macOS and Windows on Reprobuild until it
-  has an isolating lease there.
+  lease Reprobuild gives by default. Reprobuild's default ``trusted`` profile
+  does not isolate the code an action runs on macOS and Windows, and on Windows
+  that code can read the worker's host key. Yet RTX promises a credential-free
+  sandbox. The amendment requires a backend profile per platform that a probe
+  shows to isolate, never uses the ``trusted`` profile, and refuses macOS and
+  Windows until a profile there passes the probe.
 * **#133.** ``reuse: "certified"`` was the default with nothing said about the
   key store a certificate is verified against. ``repro certify --verify`` reads
   the workspace's own store by default, which the agent's session can write, so
-  a session could manufacture "passed, reused". The amendment verifies only
-  against one named, pinned store outside every session's write reach, and with
-  no such store nothing is reused.
+  a session could manufacture "passed, reused". The amendment has Agent Harbor
+  decide reuse before dispatch, against one named, pinned store outside every
+  session's write reach, on certificates that bind the test, the platform and
+  the tree and state an isolating profile; with no such store nothing is reused.
 
-The FES-M10 milestone (``milestones/2026-11-03-Front-End-Surfaces.milestones.org``)
-carried the same defaults as acceptance criteria, so it is checked too, within
-its own extent.
+The FES-M7 to FES-M10 milestones
+(``milestones/2026-11-03-Front-End-Surfaces.milestones.org``) hold the
+acceptance criteria that depend on the amendment, so they are checked too, each
+within its own extent.
 
 How the check avoids a false green
 ----------------------------------
@@ -63,6 +65,10 @@ DEFAULT_ROOT = Path(__file__).resolve().parents[1]
 SPEC = "specs/Remote-Test-Execution.md"
 MILESTONES = "milestones/2026-11-03-Front-End-Surfaces.milestones.org"
 MILESTONE_HEADING = "** FES-M10:"
+FES_M7 = "** FES-M7:"
+FES_M8 = "** FES-M8:"
+FES_M9 = "** FES-M9:"
+PROBE_TEST = "test_test_run_job_reaches_no_key_or_credential"
 
 
 class ContractError(RuntimeError):
@@ -175,10 +181,25 @@ SPEC_REQUIRED: tuple[Required, ...] = (
     ),
     Required(
         "#132",
+        "a request's `backend` is refused where its profile does not isolate",
+        SELECTION,
+        "a request whose `backend` cannot serve a platform with an isolating profile "
+        "is refused for that platform with `409`",
+    ),
+    Required(
+        "#132",
         "obligation 1 covers the worker's keys and credentials",
         "## Backend Contract",
         "from which the code under test reaches no key or credential of the worker "
         "that runs it",
+    ),
+    Required(
+        "#132",
+        "isolation is shown by a probe, not assumed",
+        "### Backend profile",
+        "That is shown, not assumed: a probe run under the profile on that platform "
+        "tries to reach each of them, and reaches none. A profile with no passing "
+        "probe on a platform does not isolate there.",
     ),
     Required(
         "#132",
@@ -189,9 +210,10 @@ SPEC_REQUIRED: tuple[Required, ...] = (
     ),
     Required(
         "#132",
-        "no fallback to a profile that does not isolate",
+        "no fallback to a profile that does not isolate, by order or by request",
         "### Backend profile",
-        "Agent Harbor never falls back to a profile that does not isolate",
+        "Agent Harbor never falls back to a profile that does not isolate, neither by "
+        "the configured order nor at a request's `backend`.",
     ),
     Required(
         "#132",
@@ -201,9 +223,24 @@ SPEC_REQUIRED: tuple[Required, ...] = (
     ),
     Required(
         "#132",
-        "the Reprobuild backend never uses the trusted-fleet profile",
+        "macOS and Windows runs wait for a profile that passes the probe there",
+        "### Backend profile",
+        "so those runs are refused until one passes",
+    ),
+    Required(
+        "#132",
+        "the Reprobuild backend never uses the `trusted` profile",
         "#### Lease profile",
-        "uses no worker enrolled under the trusted-fleet profile",
+        "uses no worker enrolled under the `trusted` profile, whatever Reprobuild's "
+        "default is",
+    ),
+    Required(
+        "#132",
+        "the Reprobuild backend offers a platform only where an isolating worker "
+        "serves it",
+        "#### Lease profile",
+        "includes a platform in its capabilities only while a worker enrolled under "
+        "such a profile serves it",
     ),
     Required(
         "#132",
@@ -227,6 +264,19 @@ SPEC_REQUIRED: tuple[Required, ...] = (
     ),
     Required(
         "#133",
+        "Agent Harbor looks the certificates up itself",
+        "## Backend Contract",
+        "async fn certificates(&self, src: &ResolvedSource, platform: &Platform, "
+        "tests: &[TestId])",
+    ),
+    Required(
+        "#133",
+        "a backend's `run` never reuses by itself",
+        "## Backend Contract",
+        "It runs every test it is given: a backend never reuses by itself",
+    ),
+    Required(
+        "#133",
         "the store is named in the server's configuration",
         "### Verification store",
         "`[test-execution] certificate-store`",
@@ -239,9 +289,11 @@ SPEC_REQUIRED: tuple[Required, ...] = (
     ),
     Required(
         "#133",
-        "Reprobuild's workspace default is never used",
+        "no store is discovered, defaulted to, or read from the agent's reach",
         "### Verification store",
-        "never uses `repro certify --verify`'s default",
+        "It never discovers a store, never uses Reprobuild's default store, and never "
+        "reads a store from the tested tree, a session's workspace or home, or an "
+        "executor.",
     ),
     Required(
         "#133",
@@ -251,15 +303,84 @@ SPEC_REQUIRED: tuple[Required, ...] = (
     ),
     Required(
         "#133",
+        "only signers that no session and no test code can reach are registered",
+        "### Verification store",
+        "The store registers only the keys of signers that no agent session and no "
+        "code under test can reach",
+    ),
+    Required(
+        "#133",
+        "requester, session and non-isolating worker keys are never registered",
+        "### Verification store",
+        "A requester's key, a key held in a session's workspace, sandbox, home or "
+        "executor, and the key of a worker whose lease does not isolate "
+        "([Lease profile](#lease-profile)) are never registered.",
+    ),
+    Required(
+        "#133",
+        "a reused certificate states an isolating profile",
+        "### Verification store",
+        "A certificate is reused only when it states that its test ran under a profile "
+        "that isolates on its platform",
+    ),
+    Required(
+        "#133",
+        "Agent Harbor decides reuse before dispatch",
+        "### Verification store",
+        "Agent Harbor decides reuse before it starts a platform run.",
+    ),
+    Required(
+        "#133",
+        "a reused certificate binds the test, the platform and the tree",
+        "### Verification store",
+        "reuses a test only when its certificate verifies against the store and binds "
+        "that test, that platform and the tree of the resolved source",
+    ),
+    Required(
+        "#133",
+        "no `reused` answer is taken from within the session's reach",
+        "### Verification store",
+        "Agent Harbor takes no `reused` answer from a submitter, a worker, or a "
+        "`repro` that ran in a session's workspace or on its executor.",
+    ),
+    Required(
+        "#133",
         "no store, no reuse",
         "### Verification store",
         '**No store, no reuse.** When no store is configured, the file is missing or '
         'unreadable, or its digest does not match the pin, `reuse: "certified"` '
         "reuses nothing",
     ),
+    Required(
+        "#132",
+        "RTX-T1 observes a run that names a non-isolating backend refused",
+        "## Threats",
+        'that names `"backend": "reprobuild"` is refused with `409` naming the '
+        "missing isolating profile",
+    ),
 )
 
 MILESTONE_REQUIRED: tuple[Required, ...] = (
+    Required(
+        "#132",
+        "FES-M7 verifies the profile probe on Linux",
+        FES_M7,
+        f"test_name: {PROBE_TEST}",
+    ),
+    Required(
+        "#132",
+        "FES-M8 offers macOS only once the probe passes there",
+        FES_M8,
+        f"=os.macos= is offered only once the profile probe of ={PROBE_TEST}= passes "
+        "there",
+    ),
+    Required(
+        "#132",
+        "FES-M9 offers Windows only once the probe passes there",
+        FES_M9,
+        f"=os.windows= is offered only once the profile probe of ={PROBE_TEST}= passes "
+        "there",
+    ),
     Required(
         "#132",
         "FES-M10 leases of an isolating profile only",
@@ -267,10 +388,30 @@ MILESTONE_REQUIRED: tuple[Required, ...] = (
         "RTX § Lease profile",
     ),
     Required(
+        "#132",
+        "FES-M10 uses no worker of the `trusted` profile",
+        MILESTONE_HEADING,
+        "no worker enrolled under the =trusted= profile is used",
+    ),
+    Required(
+        "#132",
+        "FES-M10 offers no platform that no isolating worker serves",
+        MILESTONE_HEADING,
+        "the backend's capabilities omit every platform no isolating worker serves",
+    ),
+    Required(
         "#133",
         "FES-M10 reuse only through the pinned verification store",
         MILESTONE_HEADING,
         "RTX § Verification store",
+    ),
+    Required(
+        "#133",
+        "FES-M10 decides reuse before dispatch, on the binding and the profile",
+        MILESTONE_HEADING,
+        "before dispatch, has verified it against the pinned verification store and "
+        "checked that it binds the test, the platform and the tree and states an "
+        "isolating profile",
     ),
     Required(
         "#133",
@@ -292,6 +433,9 @@ THREAT_ROWS: dict[str, str] = {
     "RTX-T2": "#verification-store",
     "RTX-T3": "#verification-store",
     "RTX-T4": "#verification-store",
+    "RTX-T5": "#verification-store",
+    # Still open: the row cites the decision that will settle it.
+    "RTX-T6": "#open-decisions",
 }
 
 
@@ -499,7 +643,14 @@ def check_threat_rows(spec: str) -> None:
 def check_anchors(spec: str) -> None:
     """Every in-document link the amendment relies on resolves to a heading."""
     anchors = anchors_of(spec)
-    for anchor in ("#backend-profile", "#lease-profile", "#verification-store", "#threats"):
+    for anchor in (
+        "#backend-profile",
+        "#lease-profile",
+        "#verification-store",
+        "#threats",
+        "#backend-contract",
+        "#open-decisions",
+    ):
         require(
             anchor in anchors,
             f"{SPEC} links to `{anchor}`, which names no heading",
