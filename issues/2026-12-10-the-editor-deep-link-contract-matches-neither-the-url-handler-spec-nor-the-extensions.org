@@ -1,0 +1,142 @@
+#+TITLE: The editor PRDs route OS deep links into VS Code, Neovim and Emacs through paths the URL-handler spec does not have, with an extension id, query form and =ah://= scheme that nothing accepts
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 85225edc199b (spec deep review, read, not run)
+  :area: =specs/Editor-Support/VS-Code-Extension-PRD.md= (§ "URI Handler", use case 7); =specs/Editor-Support/Vim-Extension-PRD.md= and =specs/Editor-Support/Emacs-Extension-PRD.md= (deep-link sections); =specs/Editor-Support/Editor-Support.md= (§ "Shared architecture", "Cross-machine URLs"; § "Related documents"); =specs/Handling-AH-URL-Scheme.md=; =ide-plugins/vscode/src/uri-handler.ts=; =crates/ah-cli/src/open.rs=
+  :kind: contradiction
+  :severity: medium
+  :source: review-ah-p1, spec deep review of specs/Editor-Support/, 2026-12-10
+  :END:
+
+* Observed
+
+  The editor documents:
+
+  - =VS-Code-Extension-PRD.md= line 526: "The extension registers a
+    =vscode://= URI handler for the path =agent-harbor.agent-harbor/open=.
+    The =agent-harbor://= OS-level handler ([[Handling-AH-URL-Scheme.md]])
+    translates =agent-harbor://task/<id>= and =agent-harbor://fs/branch/<bid>=
+    URLs to =vscode://agent-harbor.agent-harbor/open?...=", with query
+    parameters =?task==, =?branch=<bid>[&host=][&token=]=, =?snapshot== and
+    =?path== (lines 528-531). Line 56 (use case 7): "A teammate shares an
+    =ah://task/<id>= URL → the OS routes it through the extension's
+    =vscode://= URI handler".
+  - =Editor-Support.md= line 56: "Each editor extension registers
+    =agent-harbor://fs/...= as a handler."
+  - =Vim-Extension-PRD.md= line 431: the OS-level =agent-harbor://= handler
+    "invokes a small =ah open vim <url>= helper that calls
+    =nvim --remote-expr= ... on a running Neovim, or
+    =nvim --listen $XDG_RUNTIME_DIR/nvim.sock= to attach"; line 433: the
+    helper handles =?host== and =?token==.
+  - =Emacs-Extension-PRD.md= line 416: "=emacsclient= handler registration
+    (=agent-harbor://...= from the OS) is documented in
+    Handling-AH-URL-Scheme.md and routes through =emacsclient -e ...=".
+  - =ah://= is used as a link scheme in VS Code PRD lines 39, 56, 175, 795;
+    Vim PRD lines 484, 769; Emacs PRD line 717; and =Editor-Support.md= line
+    266 ("=ah://= deep-links the extensions register as handlers").
+
+  The URL-handler spec routes links elsewhere and never mentions editors:
+
+  - =Handling-AH-URL-Scheme.md= line 167: =agent-harbor://task/<id>= opens
+    the task result page. Lines 264-270: =ah-url-handler= runs
+    =ah open <url>= through the one resolver (=ah-intents=); AUL-AREQ4 (lines
+    276-296) routes to the app, else the browser WebUI, else a
+    notification. Its proposed =ide== parameter (around line 736) lists
+    =vscode|cursor|windsurf|ask= and opens the editor's own =vscode://file...=
+    URL, not the extension. The file does not mention Neovim, Emacs,
+    =ah open vim= or an =ah://= scheme.
+  - =specs/AgentHarborFS/Cross-Machine-Branch-Sharing.md= line 172: an
+    =fs/= link mounts the branch and opens the WebUI or a "Browse Branch"
+    view.
+
+  The code agrees with neither the PRDs nor each other:
+
+  - The extension id is =agent-harbor.agent-harbor-vscode-extension=
+    (=ide-plugins/vscode/package.json= lines 2, 6), not
+    =agent-harbor.agent-harbor=. Its handler accepts only
+    =?url=agent-harbor://...= (or that URL as the path) and otherwise throws
+    "VS Code Agent Harbor URI must include ?url=agent-harbor://..."
+    (=uri-handler.ts= lines 156-167); its parser rejects every scheme but
+    =agent-harbor:= (lines 64-66). The user docs use the =?url== form
+    (=apps/docs.agent-harbor.com/app/editor-support/sharing/page.mdx= line
+    41).
+  - =ah open= sends =agent-harbor://fs/branch/...= to =unknown-command=
+    (=crates/ah-intents/tests/decision_table.rs= line 221); nothing emits a
+    =vscode://= extension link.
+  - =ah open vim= refuses host/token URLs (=open.rs= lines 340-346, "not
+    supported locally") and needs =--server= or =$NVIM_LISTEN_ADDRESS=
+    (lines 348-352), which current Neovim unsets at startup; =--listen=
+    starts a server and cannot attach to one.
+  - The Neovim and Emacs URI parsers reject =ah://=
+    (=ide-plugins/nvim/lua/agent-harbor/uri.lua= lines 50-54;
+    =ide-plugins/emacs/agent-harbor-uri.el= lines 76-77).
+
+  Trigger: a teammate's =agent-harbor://task/123= opens the WebUI, never an
+  editor; a link built from the VS Code PRD (=vscode://agent-harbor.agent-harbor/open?task=123=)
+  reaches no installed extension; =:AgentHarborGoto ah://task/123= fails
+  with "unsupported URI scheme". Registering =ah open vim= or =emacsclient=
+  as the OS handler, as the Vim and Emacs PRDs describe, would take over
+  every =agent-harbor://= link from =ah-url-handler= and bypass the single
+  resolver that =Handling-AH-URL-Scheme.md= requires for links from the OS.
+
+* Expected
+
+  =Handling-AH-URL-Scheme.md= decides how OS links are routed (its
+  2026-12-04 operator decisions). Proposed: the editor PRDs describe the
+  in-editor link forms that exist (VS Code
+  =${vscode.env.uriScheme}://agent-harbor.agent-harbor-vscode-extension/open?url=<encoded agent-harbor:// URL>=;
+  the Neovim and Emacs =:AgentHarborGoto= / =agent-harbor-uri-open= commands)
+  and say which component emits them; drop the claims that the OS handler
+  translates links into editors or that extensions register
+  =agent-harbor://=, unless an editor route is added to
+  =Handling-AH-URL-Scheme.md= as a =Proposed= amendment for a named
+  approver; replace =ah://= with =agent-harbor://= throughout.
+
+* Evidence
+
+  Inferred from reading at 85225edc199b; nothing was run.
+
+  - =git grep -n 'agent-harbor\.agent-harbor/' 85225edc199b= (only the PRD)
+  - =grep -n 'ah://' specs/Editor-Support/*.md=
+  - =grep -n -i 'emacs\|neovim\|nvim' specs/Handling-AH-URL-Scheme.md= (no match)
+  - =grep -n -A12 'function routeFromExtensionUri' ide-plugins/vscode/src/uri-handler.ts=
+
+  Two independent readers (fresh sub-agents given the claims and
+  citations, not the reasoning) re-read every citation at 85225edc199b and
+  upheld the finding. Correction applied: the =ide== list sits in a
+  =[status:proposed]= section dated 2026-11-06, not in the 2026-12-04
+  decisions; the exclusion of editor routes rests on lines 264-296. The
+  readers added that the plan goal "any URL handler ... default editor"
+  (=milestones/Editor-Support/Editor-Support.milestones.org= around lines
+  1217-1226) is marked completed but was verified only through in-editor
+  commands, and that the VS Code =registerUriHandler= contract requires the
+  scheme to be =vscode.env.uriScheme=, so Cursor and Windsurf need their
+  own scheme. The Emacs Org-link example =[[agent-harbor:task/<id>]]=
+  (line 416) does not match the registered =ah= link type (lines 50,
+  410-411).
+
+* Related
+
+  - =issues/2026-12-10-the-editor-specs-promise-editing-of-imported-remote-branches-but-every-import-is-read-only.org=
+  - =issues/2026-11-26-twelve-spec-links-into-credentials-management-and-the-editor-prds-use-heading-anchors-github-does-not-generate.org=
+
+* Confirmation
+
+  Not yet confirmed. Repository: agent-harbor. Three assertions, one per
+  claim that a program can check:
+
+  1. =ide-plugins/vscode= Vitest: =routeFromExtensionUri= on
+     =vscode://agent-harbor.agent-harbor/open?task=123= (the PRD's form)
+     returns a task route; today it throws "must include ?url=...". Control:
+     the =?url=agent-harbor://task/123= form returns the route.
+  2. =crates/ah-intents/tests/decision_table.rs=: =ah open= on
+     =agent-harbor://task/123= with an editor extension installed resolves
+     to an editor action, as the PRDs describe; today it resolves to the
+     app/WebUI (a spec-conformance test, exact comparison).
+  3. =ide-plugins/nvim/tests/=: =:AgentHarborGoto ah://task/123= opens the
+     task; today it errors with "unsupported URI scheme". Control: the
+     =agent-harbor://task/123= form.
+  Linux and macOS.

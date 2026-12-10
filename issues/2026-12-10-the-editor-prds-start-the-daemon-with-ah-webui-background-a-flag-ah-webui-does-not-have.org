@@ -1,0 +1,111 @@
+#+TITLE: The editor PRDs start the daemon with =ah webui --background=, a flag =ah webui= does not have, and the VS Code extension ships that call with its tests hiding the failure
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 85225edc199b (spec deep review, read, not run)
+  :area: =specs/Editor-Support/VS-Code-Extension-PRD.md=, =specs/Editor-Support/Vim-Extension-PRD.md=, =specs/Editor-Support/Emacs-Extension-PRD.md= (daemon discovery and auto-start, settings tables, Layer-3 testing); =specs/CLI/webui.md=; =autoStartDaemon= in =ide-plugins/vscode/src/daemon-discovery.ts=
+  :kind: mistake
+  :severity: medium
+  :source: review-ah-p1, spec deep review of specs/Editor-Support/, 2026-12-10
+  :END:
+
+* Observed
+
+  All three PRDs launch the daemon with a flag the CLI does not define:
+
+  - =VS-Code-Extension-PRD.md= line 261: "If the daemon is missing, runs
+    =ah webui --background= (the same path the Electron app uses), waits for
+    the PID file to appear". Line 495: =agentHarbor.autoStartDaemon=,
+    default =true=, "Launch =ah webui --background= if not running". Line
+    760 (Layer 3) runs "a real =ah webui --background= instance".
+  - =Vim-Extension-PRD.md= line 308: "Auto-launch via
+    =vim.system({ 'ah', 'webui', '--background' }, { detach = true })= if
+    =auto_start_daemon = true=" (the option is =auto_start= under =daemon=
+    at line 445). Lines 692-694, marked =[status:implemented]=: "A
+    disconnected daemon is a warning, not an error: the plugin starts it on
+    demand."
+  - =Emacs-Extension-PRD.md= line 298 and the settings table at line 427:
+    =agent-harbor-auto-start-daemon=, default =t=, "Launch
+    =ah webui --background= if not running".
+
+  =specs/CLI/webui.md= (lines 12-30) gives =ah webui= only =--host=,
+  =--port=, =--open= and =--login-url=, and says it "connects to the running
+  daemon (starting one when none runs ...) and prints the URL". =WebuiArgs=
+  in =crates/ah-cli/src/webui.rs= (lines 37-61) has no =background= field
+  and ah-cli has no global one, so clap rejects the flag. The Electron app
+  runs =ah webui --host 127.0.0.1= (=specs/Agent-Harbor-GUI.md= lines 84,
+  96), not =--background=.
+
+  The PRDs' crash policy also assumes a long-running child:
+  =VS-Code-Extension-PRD.md= line 543: "if =ah webui= exits unexpectedly,
+  the extension auto-restarts it once"; line 520 defines
+  =agentHarbor.daemon.restart= "Stop and re-launch the daemon". =ah webui=
+  returns once the resident daemon is up, and that daemon is shared with
+  the TUI, the WebUI and other editor windows.
+
+  The implementations went three ways:
+
+  - VS Code follows the PRD: =autoStartDaemon= spawns
+    =['webui', '--background']= (=daemon-discovery.ts= line 333) with
+    =stdio: 'ignore'= (line 354), auto-start on by default
+    (=package.json= lines 157-161). A unit test pins the flag
+    (=src/__tests__/daemon-discovery.test.ts= line 206). The POSIX WDIO
+    wrapper strips =--background= before calling the real =ah=
+    (=test/wdio/wdio.conf.ts= lines 502-505) and the smoke e2e asserts the
+    stripped argv =['webui']= (=test/wdio/specs/smoke/daemon-discovery.e2e.ts=
+    line 37), so no test sees the clap error.
+  - Neovim runs =ah daemon serve --daemon-child --no-acp --no-recording=
+    with =auto_start = false= (=ide-plugins/nvim/lua/agent-harbor/config.lua=
+    lines 12-14), and =:checkhealth= tells the user to start the daemon
+    (=health.lua= lines 164-172), contrary to the "implemented" line 692.
+  - Emacs uses =agent-harbor-daemon-auto-start= (not the PRD's name),
+    default =nil= (=agent-harbor-daemon.el= lines 47, 57-58).
+
+* Expected
+
+  =specs/CLI/webui.md= decides the command line. Proposed: the three PRDs
+  name one launch command that exists (=ah webui=, or a dedicated
+  daemon-ensure command), treat its exit status 0 as "daemon ensured", and
+  check health through the PID file and the daemon's health endpoint
+  rather than the child process; one option name and one default per
+  editor (the default is the owner's decision, as a =Proposed= amendment);
+  =daemon.restart= is removed or re-scoped so it cannot stop the shared
+  daemon; the Vim "implemented" sentence matches the code.
+
+* Evidence
+
+  Inferred from reading at 85225edc199b; nothing was run.
+
+  - =grep -n 'webui --background\|webui., .--background' specs/Editor-Support/*.md=
+  - =grep -n 'background' crates/ah-cli/src/webui.rs= (no match)
+  - =grep -n "'webui', '--background'" ide-plugins/vscode/src/daemon-discovery.ts=
+  - =grep -n -B2 -A3 'background' ide-plugins/vscode/test/wdio/wdio.conf.ts=
+
+  Two independent readers (fresh sub-agents given the claims and
+  citations, not the reasoning) re-read every citation at 85225edc199b and
+  upheld the finding, one for the VS Code PRD and one for the Vim and Emacs
+  PRDs. They added that the flag is also in =docs/Component-Architecture.md=
+  (line 477) and the editor quickstart pages, that the Windows WDIO =.cmd=
+  wrapper (=wdio.conf.ts= lines 489-493) passes the flag through, and that
+  =daemon.restart= is neither contributed nor registered. Severity medium:
+  the default auto-start of the VS Code extension fails whenever no daemon
+  runs, but nothing is lost.
+
+* Related
+
+  - =issues/2026-12-10-the-editor-deep-link-contract-matches-neither-the-url-handler-spec-nor-the-extensions.org=
+
+* Confirmation
+
+  Not yet confirmed. Repository: agent-harbor. Entry point:
+  =autoStartDaemon= in =ide-plugins/vscode/src/daemon-discovery.ts=,
+  driven against the real =ah= binary (not the WDIO wrapper) in a
+  temporary =XDG_DATA_HOME= with no daemon running. Assertions: the spawned
+  process exits 0 and the PID file appears; today =ah= exits with clap's
+  "unexpected argument '--background'" error and the call reports that the
+  PID file did not appear, which shows the stated reason. Control: the same
+  call with =args = ['webui']= succeeds. Belongs in the extension's
+  integration tests beside =daemon-discovery.e2e.ts=, with the wrapper's
+  argument stripping removed. Linux and macOS.

@@ -1,0 +1,95 @@
+#+TITLE: The editor specs couple every task to "its" AgentHarborFS branch, which nothing defines and which in-place tasks do not have
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 85225edc199b (spec deep review, read, not run)
+  :area: =specs/Editor-Support/Editor-Support.md= (§ intro, § "Shared architecture", § "Workspace coupling"); =specs/Editor-Support/VS-Code-Extension-PRD.md= (§ "New Task", § "Task-to-Workspace Coupling"); =ide-plugins/vscode/src/webview-host.ts=, =ide-plugins/vscode/src/workspace-folders.ts=
+  :kind: gap
+  :severity: medium
+  :source: review-ah-p1, spec deep review of specs/Editor-Support/, 2026-12-10
+  :END:
+
+* Observed
+
+  The editor documents assume a one-to-one task-to-branch mapping:
+
+  - =Editor-Support.md= line 9: agents run "each isolated in its own
+    AgentHarborFS branch".
+  - Line 52: "Each task's filesystem branch is exposed at a real path under
+    the AgentHarborFS mount (e.g. =/mnt/agentharborfs/branches/<branch-id>/=
+    ...)", and every coupling model (lines 193-199) opens or focuses "the
+    window rooted at that task's branch".
+  - =VS-Code-Extension-PRD.md= line 158: "after the daemon creates the
+    AgentHarborFS branch, open that branch in the current window".
+
+  No document defines which branch that is, or what a task without one
+  gets:
+
+  - =specs/REST-Service/API.md= line 1676: "=agentharborfsBranchId=:
+    optional AgentHarborFS branch backing this session's writable fork
+    workspace."
+  - =specs/CLI/README.md= lines 185-186 and 198-200: snapshot providers are
+    ZFS, Btrfs, AgentHarborFS or Git; =--working-copy in-place= runs on the
+    user's working copy; for a working copy bound over the source path the
+    =workspace_path= is the source path.
+  - =specs/AgentHarborFS/Branch-Directory-Architecture.md= lines 75-79: a
+    branch directory is "a complete overlaid filesystem view" of the host,
+    so the overview's example path is not a repository root.
+  - A task has several sessions (the overview's own resume rule, line 43),
+    each of which may have its own branch.
+
+  The VS Code extension fills the gap with a guess:
+
+  - Its new-task default is =agentHarbor.newTask.workingCopyMode=
+    ="in_place"= (=ide-plugins/vscode/package.json= lines 235-237), so a task
+    created from the sidebar normally has no branch of its own.
+  - When a session lists no branch, =webview-host.ts= (lines 457-471) takes
+    the newest branch recorded for the same =workspacePath=, which can be
+    another session's branch.
+  - Model B focus throws "Task AgentHarborFS branch id is not available"
+    when there is none (=workspace-folders.ts= lines 228-231).
+
+* Expected
+
+  Not specified. Proposed: the overview defines a task's focus target as
+  the newest live-or-resumable session's =workspace.mountPath= (its working
+  directory) and its BranchFS identity as that session's
+  =agentharborfsBranchId= when present; states what focusing a task with no
+  branch does (open its working directory as a real path, no BranchFS
+  view); and forbids resolving a branch by =workspacePath=. Each PRD's
+  "Task-to-Workspace Coupling" section links to that definition.
+
+* Evidence
+
+  Inferred from reading at 85225edc199b; nothing was run.
+
+  - =grep -n "its own AgentHarborFS branch\|Each task's filesystem branch" specs/Editor-Support/Editor-Support.md=
+  - =grep -n -A3 'workingCopyMode' ide-plugins/vscode/package.json=
+  - =grep -n -B3 -A12 'const sessionId = stringProperty(item' ide-plugins/vscode/src/webview-host.ts=
+
+  An independent reader (a fresh sub-agent given the claim and citations,
+  not the reasoning) re-read every citation at 85225edc199b and upheld the
+  finding: nothing reconciles it. =Composable-Branch-Agent-Workflow.md=
+  (lines 47-57), which the overview links for the task-to-branch mapping,
+  allows in-place and provider-less branches rather than one AgentHarborFS
+  branch per task. The reader noted that for a branchless task the
+  =workspacePath= fallback can attach another session's branch, so a
+  BranchFS write can land in the wrong branch.
+
+* Related
+
+  - =issues/2026-12-10-the-editor-specs-promise-editing-of-imported-remote-branches-but-every-import-is-read-only.org=
+
+* Confirmation
+
+  Not yet confirmed. Repository: agent-harbor, =ide-plugins/vscode=. Entry
+  point: the webview host's branch resolution for a focused task (the
+  function containing =listAgentHarborFsBranches({ workspacePath })= in
+  =webview-host.ts=), driven by a Vitest unit test with a stub REST client.
+  Input: two sessions of different tasks on the same =workspacePath=;
+  session S1 (older) has branch B1; session S2 (newer, created =in_place=)
+  lists no branch. Focus S2's task. Assertion: the resolved branch is not
+  B1 (today it is B1, which shows the stated reason). Control: a session
+  with its own branch resolves to that branch. Platform-independent.
