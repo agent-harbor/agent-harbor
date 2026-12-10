@@ -290,7 +290,7 @@ describe('workspace index page', () => {
     expect(screen.getByTestId('workspace-index-count').textContent).toMatch(/^\d+ of \d+ issues$/);
   });
 
-  it.fails('a_truncated_issue_list_shows_the_index_limit', async () => {
+  it('a_truncated_issue_list_shows_the_index_limit', async () => {
     renderPageWith(issueListAnswer(true));
     await waitFor(() => expect(rows().length).toBeGreaterThan(0));
     const live = AGENT_HARBOR_INDEX.issues.filter(i => i.status !== 'nonconforming').length;

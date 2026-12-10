@@ -311,6 +311,12 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
       ? (vm.issueList()?.items.length ?? 0)
       : (vm.areqList()?.items.length ?? 0);
   const noun = () => (vm.tab() === 'issues' ? 'issue' : 'AREQ');
+  // The index holds a bounded number of files of each kind; a list answer
+  // that hit the bound is `truncated`, and the page says so (WSI-13).
+  const truncated = () =>
+    !vm.error() &&
+    (vm.tab() === 'issues' ? vm.issueList()?.truncated : vm.areqList()?.truncated) === true;
+  const indexed = () => total().toLocaleString('en-US');
 
   const listing = (
     <section
@@ -353,7 +359,7 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
             data-testid="workspace-index-count"
           >
             <Show when={!vm.loading() && !vm.error()}>
-              {shown()} of {total()}
+              {shown()} of {truncated() ? `the first ${indexed()} indexed` : total()}
               <span class="max-lg:sr-only"> {total() === 1 ? noun() : `${noun()}s`}</span>
             </Show>
           </span>
@@ -401,6 +407,16 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
           />
         </fieldset>
       </div>
+      {/* Under the toolbar, one line: what the index does not hold no filter can find (WSI-13). */}
+      <Show when={truncated()}>
+        <p
+          class="border-b border-bdr-subtle px-inset-panel py-1.5 text-xs text-secondary"
+          data-testid="workspace-index-truncated"
+        >
+          The index holds only the first {indexed()} {noun()} files; the workspace's other files are
+          not indexed, so no filter can find them.
+        </p>
+      </Show>
 
       {/* The toolbar's inset; the scroll padding keeps it on a card brought into view. */}
       <div class="min-h-0 flex-1 scroll-py-inset-panel overflow-y-auto p-inset-panel">
