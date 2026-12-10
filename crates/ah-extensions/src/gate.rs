@@ -789,7 +789,16 @@ impl ExtensionManifest {
                 ));
             }
         }
+        // One vendor tool maps to one operation: a second entry for the same tool would make
+        // the lookup depend on entry order, so which operation (and tier) applies would be ambiguous.
+        let mut mapped: HashSet<(&str, &str)> = HashSet::new();
         for (i, tool) in self.gate_mcp_tools.iter().enumerate() {
+            if !mapped.insert((tool.server.as_str(), tool.upstream.as_str())) {
+                return fail(format!(
+                    "gate_mcp_tools[{i}] maps upstream tool '{}' of server '{}' a second time",
+                    tool.upstream, tool.server
+                ));
+            }
             if !servers.contains(tool.server.as_str()) {
                 return fail(format!(
                     "gate_mcp_tools[{i}] names server '{}', which no [[mcp_servers]] entry declares",

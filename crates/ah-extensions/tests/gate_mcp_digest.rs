@@ -324,3 +324,15 @@ fn test_drift_without_per_tool_digests_holds_back_every_mapped_tool() {
     assert_eq!(assessed.operation("extra"), None);
     assert!(assessed.drift.is_empty());
 }
+
+#[test]
+fn test_a_vendor_tool_mapped_twice_is_refused() {
+    let text = format!(
+        "{WRAPPED}\n[[gate_mcp_tools]]\nserver = \"acme-upstream\"\nupstream = \"list_invoices\"\noperation = \"acme.refunds.create\"\n"
+    );
+    let error = refusal(&text);
+    assert!(
+        error.contains("a second time") && error.contains("list_invoices"),
+        "{error}"
+    );
+}
