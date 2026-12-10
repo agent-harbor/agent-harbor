@@ -90,6 +90,40 @@ pub enum VaultError {
     #[error("refusing to revoke the last remaining device")]
     LastDevice,
 
+    /// A device roster that came from outside this host (an enrollment
+    /// grant's, carried by the relay) does not prove that the vault made it:
+    /// an entry whose inviter signature does not verify against the vault
+    /// identity, a roster not signed as a whole by it or changed after it was
+    /// signed, or one that is not well formed. Nothing of it is written
+    /// (`specs/Credential-Threat-Model.md` control 12). The string is a
+    /// non-secret reason naming the entry.
+    #[error("device roster refused: {0}")]
+    RosterRefused(String),
+
+    /// A device roster from outside this host is older than the signed
+    /// roster of the same vault this host holds (a rollback, or a stale
+    /// approver's view, which may still list a device revoked since).
+    #[error(
+        "device roster refused: version {offered} is older than version {held} that this host holds"
+    )]
+    RosterRollback {
+        /// The roster version this host holds.
+        held: u64,
+        /// The version of the roster that was offered.
+        offered: u64,
+    },
+
+    /// This host's roster lists devices whose inviter signature does not
+    /// verify against the vault identity (planted by a relay before joins
+    /// checked every entry, or a first device of another host enrolled
+    /// before rosters were signed). An approval would ship them, and the
+    /// identity keys wrapped under a UMK one of them may hold, through the
+    /// relay, so it is refused until
+    /// [`Vault::repair_device_roster`](crate::vault::Vault::repair_device_roster)
+    /// signs the ones the operator vouches for and drops the rest.
+    #[error("the device roster lists unverified device(s) {0:?}; repair the roster first")]
+    UnverifiedDevices(Vec<String>),
+
     /// An OS keystore (Keychain / Credential Manager / Secret Service / kernel
     /// keyring) operation failed (no backend configured, access denied, or the
     /// stored entry was missing/corrupt). The string is a non-secret reason.

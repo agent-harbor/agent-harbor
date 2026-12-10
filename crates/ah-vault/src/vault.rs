@@ -18,7 +18,8 @@
 use crate::device::{
     DeviceRecord, DeviceRoster, ENROLLMENT_GRANT_FORMAT, EnrollmentGrant, EnrollmentRequest,
     EnrollmentUpload, Fingerprint, GeneratedDevice, InvitedDeviceKeys, PassphraseBackend,
-    PendingDeviceEnrollment, ThisDevice, generate_device, sign_device_invite, verify_device_invite,
+    PendingDeviceEnrollment, Revocation, RosterAudit, RosterRepair, ThisDevice, generate_device,
+    sign_device_invite, verify_device_invite,
 };
 use crate::error::{Result, VaultError};
 use crate::object::{
@@ -40,6 +41,7 @@ use crate::unlock::{
 };
 use ah_vault_crypto::SymmetricKey;
 use ah_vault_crypto::envelope::{unwrap_dek, wrap_dek};
+use ah_vault_crypto::sign::ProvenanceSigner;
 use ah_vault_crypto::wrap::{RecipientPublicKey, wrap_to_recipient};
 use rand_core::{OsRng, RngCore};
 use std::fs;
@@ -537,12 +539,24 @@ impl Vault {
         // This host's device keypair, sealed at rest under the passphrase RUK.
         let ruk = PassphraseBackend::from_wrapped(&wrapped, passphrase).root_unlock_key()?;
         let gen = generate_device();
-        let device_record =
-            self.build_device_record(&gen, &unlocked.umk, device_name, Vec::new())?;
+        // The first device signs its own keys with the identity it just
+        // created, so that every roster entry, this one included, proves the
+        // vault vouched for it (a joining device refuses any entry that does
+        // not).
+        let signature = sign_device_invite(
+            &unlocked.ed25519,
+            &gen.x25519_public(),
+            &gen.ed25519_public(),
+        )
+        .to_vec();
+        let mut device_record =
+            self.build_device_record(&gen, &unlocked.umk, device_name, signature)?;
+        device_record.self_enrolled = true;
         let (this_device, _keypair) = gen.seal_at_rest(&ruk)?;
 
         let mut roster = DeviceRoster::default();
         roster.devices.push(device_record.clone());
+        roster.advance_and_sign(&unlocked.ed25519, &wrapped.x25519_public, &this_device.id)?;
 
         // Persist everything.
         self.ensure_vault_dir()?;
@@ -562,7 +576,18 @@ impl Vault {
     /// operator-confirmed fingerprint against the request's actual public keys
     /// (a mismatch [aborts](VaultError::FingerprintMismatch)), wrap the UMK to
     /// the new device's X25519 public key, sign the new device key with this
-    /// user's identity Ed25519 key, and add it to the roster.
+    /// user's identity Ed25519 key, add it to the roster, and sign the roster
+    /// as a whole at its next version.
+    ///
+    /// The roster this approval extends must verify first: this device's own
+    /// entry is signed if it is not yet (a first device enrolled before
+    /// rosters were signed), and any **other** entry whose inviter signature
+    /// does not verify fails the approval with
+    /// [`VaultError::UnverifiedDevices`] before anything is written. Such an
+    /// entry may be one a relay planted, which a revocation made before
+    /// revocations checked signatures has wrapped the UMK to; an approval
+    /// would then ship the identity keys, wrapped under that UMK, through the
+    /// same relay. [`Self::repair_device_roster`] clears it.
     ///
     /// Returns the [`EnrollmentUpload`] for the newly enrolled device.
     pub fn approve_enrollment(
@@ -582,19 +607,19 @@ impl Vault {
         }
 
         let mut roster = self.read_devices()?;
+        let wrapped = self.read_wrapped()?;
+        let own = self.own_device()?;
+        let (umk, identity) = self.session_keys()?;
+
+        roster.sign_own_entry(&identity, own.as_ref());
+        let unverified = roster.unverified_device_ids(&wrapped.ed25519_public);
+        if !unverified.is_empty() {
+            return Err(VaultError::UnverifiedDevices(unverified));
+        }
 
         // Wrap the live UMK to the new device + sign its key with our identity.
-        let (umk, signature) = {
-            let unlocked = self.unlocked()?;
-            let umk = unlocked.umk.clone();
-            let signature = sign_device_invite(
-                &unlocked.ed25519,
-                &request.x25519_public,
-                &request.ed25519_public,
-            )
-            .to_vec();
-            (umk, signature)
-        };
+        let signature =
+            sign_device_invite(&identity, &request.x25519_public, &request.ed25519_public).to_vec();
         let recipient = RecipientPublicKey::from_bytes(request.x25519_public);
         let wrapped_umk = wrap_to_recipient(&recipient, &umk)?;
 
@@ -605,13 +630,14 @@ impl Vault {
             ed25519_public: request.ed25519_public,
             wrapped_umk,
             inviter_signature: signature,
+            self_enrolled: false,
         };
         // Replace any prior entry with the same id (idempotent re-approval).
         roster.devices.retain(|d| d.id != record.id);
         roster.devices.push(record.clone());
+        roster.advance_and_sign(&identity, &wrapped.x25519_public, &signer_id(own.as_ref()))?;
         self.write_devices(&roster)?;
 
-        let wrapped = self.read_wrapped()?;
         Ok(EnrollmentUpload::from_record(&record, &wrapped))
     }
 
@@ -753,6 +779,35 @@ impl Vault {
                 ));
             }
         }
+        // The roster came through the relay too, and it is what a later
+        // revocation on this host wraps the new UMK to: every entry, not only
+        // this device's, must carry the vault identity's signature, and the
+        // roster as a whole must be as the approving device signed it
+        // (`specs/Credential-Threat-Model.md` control 12). Checked before any
+        // unwrapping, and before anything is written.
+        grant.roster.verify(
+            &upload.identity_x25519_public,
+            &upload.identity_ed25519_public,
+        )?;
+        let Some(own_entry) = grant.roster.get(&upload.device_id) else {
+            return Err(VaultError::Malformed(
+                "the enrollment grant's roster does not list this device",
+            ));
+        };
+        if own_entry.x25519_public != upload.x25519_public
+            || own_entry.ed25519_public != upload.ed25519_public
+            || own_entry.wrapped_umk != upload.wrapped_umk
+            || own_entry.inviter_signature != upload.inviter_signature
+        {
+            return Err(VaultError::RosterRefused(
+                "the roster's entry for this device is not the one the grant carries".to_string(),
+            ));
+        }
+        self.refuse_older_roster(
+            &grant.roster,
+            &upload.identity_x25519_public,
+            &upload.identity_ed25519_public,
+        )?;
         let umk = ah_vault_crypto::wrap::unwrap_with_recipient(
             &generated.keypair.x25519,
             &upload.wrapped_umk,
@@ -765,11 +820,6 @@ impl Vault {
             upload.identity_x25519_public,
             upload.identity_ed25519_public,
         )?;
-        if !grant.roster.contains(&upload.device_id) {
-            return Err(VaultError::Malformed(
-                "the enrollment grant's roster does not list this device",
-            ));
-        }
         let ruk = PassphraseBackend::from_wrapped(&wrapped, passphrase).root_unlock_key()?;
         let (this_device, _keypair) = generated.seal_at_rest(&ruk)?;
 
@@ -1131,12 +1181,35 @@ impl Vault {
 
     /// Revoke + rotate using an explicitly supplied passphrase (the headless /
     /// non-interactive path; the interactive [`revoke_device`](Self::revoke_device)
-    /// reuses the passphrase captured at unlock time).
+    /// reuses the passphrase captured at unlock time). See
+    /// [`revoke_device_reporting`](Self::revoke_device_reporting).
     pub fn revoke_device_with_passphrase(
         &mut self,
         device_id: &str,
         passphrase: &str,
     ) -> Result<()> {
+        self.revoke_device_reporting(device_id, passphrase).map(|_| ())
+    }
+
+    /// Revoke `device_id` and rotate the UMK, returning what was done.
+    ///
+    /// The new UMK is wrapped **only** to the remaining entries whose inviter
+    /// signature verifies against the vault identity. This device's own
+    /// entry is signed first when it is not (a first device enrolled before
+    /// rosters were signed); every other entry that does not verify is
+    /// dropped beside the revoked one and reported in
+    /// [`Revocation::dropped_unverified`]. Such an entry may be a key a relay
+    /// planted in the roster of an earlier grant: wrapping the new UMK to it
+    /// would hand the relay the vault.
+    ///
+    /// `passphrase` must open this vault's `umk.json` to the UMK of the
+    /// unlocked session (the new UMK is wrapped under it); anything else is
+    /// refused before anything is written.
+    pub fn revoke_device_reporting(
+        &mut self,
+        device_id: &str,
+        passphrase: &str,
+    ) -> Result<Revocation> {
         let mut roster = self.read_devices()?;
         if !roster.contains(device_id) {
             return Err(VaultError::DeviceNotFound(device_id.to_string()));
@@ -1144,46 +1217,270 @@ impl Vault {
         if roster.devices.len() <= 1 {
             return Err(VaultError::LastDevice);
         }
-
-        // Drop the revoked device.
-        roster.devices.retain(|d| d.id != device_id);
-
-        // Old UMK from the live session; RUK from the unchanged passphrase path.
-        let old_umk = {
-            let unlocked = self.unlocked()?;
-            unlocked.umk.clone()
-        };
         let wrapped = self.read_wrapped()?;
-        let ruk = PassphraseBackend::from_wrapped(&wrapped, passphrase).root_unlock_key()?;
+        let own = self.own_device()?;
+        // Old UMK and identity signer from the live session; RUK from the
+        // unchanged passphrase path.
+        let (old_umk, identity) = self.session_keys()?;
+        let ruk = verified_root_unlock_key(&wrapped, passphrase, &old_umk)?;
 
+        // Drop the revoked device, then everything the vault did not vouch for.
+        roster.devices.retain(|d| d.id != device_id);
+        roster.sign_own_entry(&identity, own.as_ref());
+        let dropped_unverified = roster.retain_verified(&wrapped.ed25519_public);
+
+        let roster = self.rotate_umk_for(
+            roster,
+            &wrapped,
+            &ruk,
+            &old_umk,
+            &identity,
+            &signer_id(own.as_ref()),
+        )?;
+        Ok(Revocation {
+            revoked: device_id.to_string(),
+            roster_version: roster.roster_version,
+            umk_epoch: roster.umk_epoch,
+            remaining: roster.devices.iter().map(|d| d.id.clone()).collect(),
+            dropped_unverified,
+        })
+    }
+
+    /// Rotate the UMK and hand the new one to `roster`, every entry of which
+    /// the caller has verified: a fresh UMK; every per-secret DEK, the
+    /// identity private keys and the passphrase path (`ruk`) re-wrapped under
+    /// it; the new UMK wrapped to each entry's X25519 key; the epoch and the
+    /// roster version advanced and the roster signed by `identity`. Persists
+    /// all of it and the rotated session, and returns the roster written.
+    fn rotate_umk_for(
+        &mut self,
+        mut roster: DeviceRoster,
+        wrapped: &WrappedVault,
+        ruk: &RootUnlockKey,
+        old_umk: &SymmetricKey,
+        identity: &ProvenanceSigner,
+        signed_by: &str,
+    ) -> Result<DeviceRoster> {
         // Rotate: fresh UMK, identity keys + passphrase path re-wrapped.
-        let (new_wrapped, new_unlocked, new_umk) = wrapped.rotate_umk(&ruk, &old_umk)?;
+        let (new_wrapped, new_unlocked, new_umk) = wrapped.rotate_umk(ruk, old_umk)?;
 
         // Re-wrap every per-secret DEK from the old UMK to the new UMK.
-        self.rewrap_all_objects(&old_umk, &new_umk)?;
+        self.rewrap_all_objects(old_umk, &new_umk)?;
 
-        // Re-wrap the new UMK to each REMAINING device's X25519 public key.
+        // Re-wrap the new UMK to each (verified) device's X25519 public key.
         for dev in roster.devices.iter_mut() {
             let recipient = RecipientPublicKey::from_bytes(dev.x25519_public);
             dev.wrapped_umk = wrap_to_recipient(&recipient, &new_umk)?;
         }
-        roster.umk_epoch += 1;
+        roster.umk_epoch = roster
+            .umk_epoch
+            .checked_add(1)
+            .ok_or(VaultError::Malformed("UMK epoch overflow"))?;
+        roster.advance_and_sign(identity, &wrapped.x25519_public, signed_by)?;
 
         // Persist the rotated material.
         self.write_wrapped(&new_wrapped)?;
         self.write_devices(&roster)?;
         self.store_unlocked(new_unlocked)?;
-        Ok(())
+        Ok(roster)
     }
 
     /// Rename an enrolled device (non-cryptographic metadata only).
+    ///
+    /// The name is covered by the roster signature, so a rename made while
+    /// the session is unlocked is signed like any change. One made while
+    /// locked (as `ah credentials device rename` does), or on a roster that
+    /// lists an entry the vault never signed (which the vault does not sign
+    /// over, [`Self::repair_device_roster`]), is written unsigned: the
+    /// whole-roster signature is stale until the next signed change, which
+    /// every path that sends the roster off this host makes first.
     pub fn rename_device(&mut self, device_id: &str, new_name: &str) -> Result<()> {
         let mut roster = self.read_devices()?;
         let dev = roster
             .get_mut(device_id)
             .ok_or_else(|| VaultError::DeviceNotFound(device_id.to_string()))?;
         dev.name = new_name.to_string();
+        match self.session_keys() {
+            Ok((_, identity)) => {
+                let wrapped = self.read_wrapped()?;
+                let own = self.own_device()?;
+                let mut signed = roster.clone();
+                signed.sign_own_entry(&identity, own.as_ref());
+                match signed.advance_and_sign(
+                    &identity,
+                    &wrapped.x25519_public,
+                    &signer_id(own.as_ref()),
+                ) {
+                    Ok(()) => roster = signed,
+                    Err(VaultError::UnverifiedDevices(_)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(VaultError::Locked) => {}
+            Err(error) => return Err(error),
+        }
         self.write_devices(&roster)
+    }
+
+    /// Check this host's roster against the vault identity, changing nothing
+    /// and unlocking nothing (only public keys are involved): each entry's
+    /// standing, and the whole-roster signature. An entry reported
+    /// [`Unverified`](crate::device::EntryStatus::Unverified) is one nothing
+    /// proves the vault invited: compare its fingerprint with the real
+    /// devices, and treat the UMK as compromised if it is a stranger's.
+    pub fn audit_device_roster(&self) -> Result<RosterAudit> {
+        let wrapped = self.read_wrapped()?;
+        let roster = self.read_devices()?;
+        let own = self.own_device()?;
+        Ok(roster.audit(
+            &wrapped.x25519_public,
+            &wrapped.ed25519_public,
+            own.as_ref(),
+        ))
+    }
+
+    /// Repair a roster that holds entries the vault identity never signed
+    /// (planted by a relay in a grant joined before joins checked every
+    /// entry, or a first device of another host enrolled before rosters were
+    /// signed), so that approvals work again and nothing unverified can ever
+    /// receive the UMK.
+    ///
+    /// - This device's own unsigned entry is signed with the identity.
+    /// - An unsigned entry whose fingerprint the operator compared with the
+    ///   real device and passes in `vouched` is signed with the identity and
+    ///   kept. Every vouched fingerprint must name an entry
+    ///   ([`VaultError::DeviceNotFound`] otherwise, before anything changes).
+    /// - Every other entry whose signature does not verify is **dropped**,
+    ///   and the UMK is then **rotated** (as by a revocation) and wrapped to
+    ///   the remaining entries only: a dropped entry may hold the current
+    ///   UMK, if a revocation made before revocations checked signatures
+    ///   wrapped it to its key. Rotation protects what is sealed afterwards
+    ///   only; what that key could open before is disclosed.
+    /// - With nothing dropped, the current UMK is wrapped afresh to every
+    ///   entry (undoing any blob a relay swapped) and nothing is rotated.
+    ///
+    /// The roster is then signed at its next version. Needs an unlocked
+    /// session and the passphrase that opens this vault's `umk.json` to the
+    /// session's UMK.
+    pub fn repair_device_roster(
+        &mut self,
+        passphrase: &str,
+        vouched: &[Fingerprint],
+    ) -> Result<RosterRepair> {
+        let mut roster = self.read_devices()?;
+        let wrapped = self.read_wrapped()?;
+        let own = self.own_device()?;
+        let (old_umk, identity) = self.session_keys()?;
+        let ruk = verified_root_unlock_key(&wrapped, passphrase, &old_umk)?;
+        if let Some(missing) = vouched.iter().find(|fingerprint| {
+            !roster.devices.iter().any(|d| d.fingerprint().matches(fingerprint))
+        }) {
+            return Err(VaultError::DeviceNotFound(missing.short.clone()));
+        }
+
+        let mut signed = Vec::new();
+        if roster.sign_own_entry(&identity, own.as_ref()) {
+            signed.extend(own.as_ref().map(|own| own.id.clone()));
+        }
+        for device in roster.devices.iter_mut() {
+            if device.verify_inviter(&wrapped.ed25519_public).is_err()
+                && vouched.iter().any(|fingerprint| device.fingerprint().matches(fingerprint))
+            {
+                // Before rosters were signed only the first device went
+                // unsigned; one the operator vouches for is that device.
+                if device.inviter_signature.is_empty() {
+                    device.self_enrolled = true;
+                }
+                device.inviter_signature =
+                    sign_device_invite(&identity, &device.x25519_public, &device.ed25519_public)
+                        .to_vec();
+                signed.push(device.id.clone());
+            }
+        }
+        let dropped = roster.retain_verified(&wrapped.ed25519_public);
+
+        let signed_by = signer_id(own.as_ref());
+        let (roster, rotated) = if dropped.is_empty() {
+            for device in roster.devices.iter_mut() {
+                let recipient = RecipientPublicKey::from_bytes(device.x25519_public);
+                device.wrapped_umk = wrap_to_recipient(&recipient, &old_umk)?;
+            }
+            roster.advance_and_sign(&identity, &wrapped.x25519_public, &signed_by)?;
+            self.write_devices(&roster)?;
+            (roster, false)
+        } else {
+            let roster =
+                self.rotate_umk_for(roster, &wrapped, &ruk, &old_umk, &identity, &signed_by)?;
+            (roster, true)
+        };
+        Ok(RosterRepair {
+            roster_version: roster.roster_version,
+            umk_epoch: roster.umk_epoch,
+            signed,
+            dropped,
+            rotated,
+        })
+    }
+
+    /// Refuse a roster from outside (`offered`, already verified for the
+    /// vault whose identity keys are given) that is older than the signed
+    /// roster of the same vault this host holds: a lower version is a
+    /// rollback ([`VaultError::RosterRollback`]), and the same version with
+    /// other contents is a change made from an older base by a device that
+    /// had not seen the one this host holds ([`VaultError::RosterRefused`]).
+    /// Either may list a device revoked since.
+    ///
+    /// The held roster counts only when it is this vault's (an entry of it
+    /// carries this identity's signature) and was signed (version above 0).
+    /// One that cannot be read or parsed is no evidence either way: the join
+    /// replaces or moves it aside as it did before rosters were versioned.
+    fn refuse_older_roster(
+        &self,
+        offered: &DeviceRoster,
+        identity_x25519_public: &[u8; 32],
+        identity_ed25519_public: &[u8; 32],
+    ) -> Result<()> {
+        let Ok(held) = self.read_devices() else {
+            return Ok(());
+        };
+        let of_this_vault = held
+            .devices
+            .iter()
+            .any(|device| device.verify_inviter(identity_ed25519_public).is_ok());
+        if !of_this_vault || held.roster_version == 0 {
+            return Ok(());
+        }
+        if offered.roster_version < held.roster_version {
+            return Err(VaultError::RosterRollback {
+                held: held.roster_version,
+                offered: offered.roster_version,
+            });
+        }
+        if offered.roster_version == held.roster_version
+            && !offered.same_contents(&held, identity_x25519_public, identity_ed25519_public)
+        {
+            return Err(VaultError::RosterRefused(format!(
+                "another roster at version {} than the one this host holds",
+                held.roster_version
+            )));
+        }
+        Ok(())
+    }
+
+    /// This host's own device record (`this-device.json`) when it is a
+    /// device of its vault, `None` when it is not.
+    fn own_device(&self) -> Result<Option<ThisDevice>> {
+        if !self.is_device() {
+            return Ok(None);
+        }
+        self.read_this_device().map(Some)
+    }
+
+    /// Copies of the unlocked session's UMK and identity signer (both
+    /// zeroized on drop), or [`VaultError::Locked`].
+    fn session_keys(&mut self) -> Result<(SymmetricKey, ProvenanceSigner)> {
+        let unlocked = self.unlocked()?;
+        Ok((unlocked.umk.clone(), unlocked.ed25519.clone_signer()))
     }
 
     /// Read the device roster, or a default empty roster if none exists.
@@ -1294,6 +1591,7 @@ impl Vault {
             ed25519_public: gen.ed25519_public(),
             wrapped_umk,
             inviter_signature,
+            self_enrolled: false,
         })
     }
 
@@ -2634,6 +2932,32 @@ impl Drop for Vault {
             p.zeroize();
         }
     }
+}
+
+/// The id a roster change is signed by ([`DeviceRoster::signed_by`]): this
+/// host's device id, or empty when it is not a device.
+fn signer_id(own: Option<&ThisDevice>) -> String {
+    own.map(|own| own.id.clone()).unwrap_or_default()
+}
+
+/// The Root Unlock Key of `passphrase` for `wrapped`, checked before a
+/// rotation wraps the new UMK under it: it must open this vault's wrapped
+/// UMK (a wrong passphrase fails with [`VaultError::Crypto`]), and that UMK
+/// must be the unlocked session's. Unchecked, a passphrase that is not this
+/// vault's would leave `umk.json` wrapped under a key no one can derive.
+fn verified_root_unlock_key(
+    wrapped: &WrappedVault,
+    passphrase: &str,
+    session_umk: &SymmetricKey,
+) -> Result<RootUnlockKey> {
+    let ruk = PassphraseBackend::from_wrapped(wrapped, passphrase).root_unlock_key()?;
+    let umk = unwrap_umk_with_ruk(&ruk, &wrapped.wrapped_umk)?;
+    if umk.as_bytes() != session_umk.as_bytes() {
+        return Err(VaultError::Malformed(
+            "the unlocked session holds another UMK than this vault's umk.json",
+        ));
+    }
+    Ok(ruk)
 }
 
 /// The current wall-clock time as Unix seconds (the timestamp signed into a

@@ -31,8 +31,21 @@
 //!   — a fresh UMK is generated, every per-secret DEK ([`crate::object`]) is
 //!   re-wrapped from the old UMK to the new one, the identity private keys are
 //!   re-wrapped under the new UMK, and the new UMK is re-wrapped to the
-//!   remaining devices (and the passphrase path) only. The revoked device's old
-//!   wrapped UMK no longer opens the rotated vault.
+//!   remaining devices whose inviter signature verifies (and the passphrase
+//!   path) only. The revoked device's old wrapped UMK no longer opens the
+//!   rotated vault.
+//!
+//! ## Roster trust
+//!
+//! The roster ([`DeviceRoster`]) reaches a joining device through a relay
+//! that holds no key, so it carries its own proof: every entry is signed by
+//! the vault identity (the first device signs its own at creation), the
+//! roster is signed as a whole by the device that changed it, and its
+//! version only grows. A joining device verifies all of it, not only its own
+//! entry ([`DeviceRoster::verify`]); revocation wraps the new UMK only to
+//! entries that verify; and
+//! [`Vault::repair_device_roster`](crate::vault::Vault::repair_device_roster)
+//! cleans a roster poisoned before these checks existed.
 //!
 //! ## Unlock-at-rest abstraction
 //!
@@ -243,11 +256,24 @@ pub struct DeviceRecord {
     /// Opaque ciphertext; only this device's private key can unwrap it.
     #[serde(with = "crate::hex::vec")]
     pub wrapped_umk: Vec<u8>,
-    /// The inviter's Ed25519 signature over this device's public keys, proving
-    /// a trusted device authorized the enrollment (provenance; design
-    /// §"Device Enrollment and Trust"). Empty for the self-enrolled first device.
+    /// The vault identity's Ed25519 signature over this device's public keys
+    /// ([`sign_device_invite`]), proving a holder of the identity key
+    /// authorized the device (provenance; design §"Device Enrollment and
+    /// Trust"). Every entry carries one: an approving device signs the keys
+    /// it approves, and the first device signs its own at vault creation
+    /// ([`Self::self_enrolled`]). A first device enrolled before rosters were
+    /// signed has none until
+    /// [`Vault::repair_device_roster`](crate::vault::Vault::repair_device_roster)
+    /// (or the next approval or revocation on that device) signs it; an entry
+    /// whose signature does not verify never receives the UMK.
     #[serde(with = "crate::hex::vec", default)]
     pub inviter_signature: Vec<u8>,
+    /// Whether this is the device that created the vault: the identity
+    /// signed its keys at creation rather than on an approval. Such an entry
+    /// is not an *invited* device ([`DeviceRoster::invited_device_keys`]).
+    /// Covered by the roster signature like every other field.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub self_enrolled: bool,
 }
 
 impl DeviceRecord {
@@ -255,11 +281,48 @@ impl DeviceRecord {
     pub fn fingerprint(&self) -> Fingerprint {
         Fingerprint::from_public_keys(&self.x25519_public, &self.ed25519_public)
     }
+
+    /// Verify this entry's inviter signature against the vault identity's
+    /// Ed25519 public key: whether a holder of the identity key vouched for
+    /// these device keys. An empty signature does not verify.
+    pub fn verify_inviter(&self, identity_ed25519_public: &[u8; 32]) -> Result<()> {
+        verify_device_invite(
+            identity_ed25519_public,
+            &self.x25519_public,
+            &self.ed25519_public,
+            &self.inviter_signature,
+        )
+    }
 }
+
+/// Label of the whole-roster signature
+/// ([`ProvenanceSigner::sign_context`]), which keeps it apart from every other
+/// signature the identity key makes.
+const ROSTER_SIGN_LABEL: &[u8] = b"AH/vault/device-roster/v1";
 
 /// The on-disk device roster (`vault/devices.json`): the full set of enrolled
 /// devices for this vault. Server-readable metadata + opaque wrapped-UMK
 /// ciphertext; never any plaintext key.
+///
+/// ## Signed and versioned
+///
+/// A roster leaves the host only in an [`EnrollmentGrant`], through a relay
+/// that holds no key, so it proves itself
+/// (`specs/Credential-Threat-Model.md` control 12):
+///
+/// - every entry carries the vault identity's signature over its keys
+///   ([`DeviceRecord::inviter_signature`]), so a relay cannot add a device;
+/// - the roster as a whole (every field of every entry, the epoch and the
+///   version) is signed by the device that made the change, with the vault
+///   identity key it holds ([`Self::signature`]), so a relay cannot drop,
+///   duplicate, rename or re-point an entry either;
+/// - [`Self::roster_version`] grows by one with every change, so a host that
+///   holds a signed roster refuses an older one ([`VaultError::RosterRollback`]).
+///
+/// A roster from outside is checked with [`Self::verify`] before anything of
+/// it is used. The host's own `devices.json` is trusted like the rest of the
+/// vault directory, but an entry of it whose signature does not verify (left
+/// by a join made before joins checked every entry) never receives a UMK.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeviceRoster {
     /// On-disk format version.
@@ -268,6 +331,29 @@ pub struct DeviceRoster {
     pub umk_epoch: u64,
     /// Enrolled devices, keyed by device id.
     pub devices: Vec<DeviceRecord>,
+    /// Monotonic version of this roster: every change a device of the vault
+    /// makes (creation, approval, revocation, repair, a rename made while
+    /// unlocked) increases it by one before the roster is signed. `0` for a
+    /// roster written before rosters were signed.
+    #[serde(default)]
+    pub roster_version: u64,
+    /// The id of the device that made and signed this version (empty when
+    /// the signing host is not a device of the vault). Covered by
+    /// [`Self::signature`]; it records who changed the roster, it does not
+    /// change what verifies it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub signed_by: String,
+    /// The vault identity's Ed25519 signature over the whole roster (see
+    /// [`Self::verify_signature`]). Empty for a roster written before rosters
+    /// were signed; stale after a rename made while the vault was locked,
+    /// until the next signed change (every path that sends a roster off the
+    /// host signs it first).
+    #[serde(
+        with = "crate::hex::vec",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub signature: Vec<u8>,
 }
 
 impl Default for DeviceRoster {
@@ -276,8 +362,18 @@ impl Default for DeviceRoster {
             version: DEVICE_FORMAT_VERSION,
             umk_epoch: 1,
             devices: Vec::new(),
+            roster_version: 0,
+            signed_by: String::new(),
+            signature: Vec::new(),
         }
     }
+}
+
+/// Append `bytes` with its length as a big-endian `u64` in front, so that no
+/// two different field sequences encode to the same bytes.
+fn push_field(message: &mut Vec<u8>, bytes: &[u8]) {
+    message.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+    message.extend_from_slice(bytes);
 }
 
 impl DeviceRoster {
@@ -298,12 +394,14 @@ impl DeviceRoster {
 
     /// The devices of this roster that the vault identity invited, with the
     /// identity's signature over their keys ([`DeviceRecord::inviter_signature`]):
-    /// every device but a self-enrolled first device. See
+    /// every device but a self-enrolled first device (which signs its own
+    /// keys at creation, [`DeviceRecord::self_enrolled`], or carries no
+    /// signature when it was enrolled before rosters were signed). See
     /// [`InvitedDeviceKeys`].
     pub fn invited_device_keys(&self) -> Vec<InvitedDeviceKeys> {
         self.devices
             .iter()
-            .filter(|device| !device.inviter_signature.is_empty())
+            .filter(|device| !device.self_enrolled && !device.inviter_signature.is_empty())
             .map(|device| InvitedDeviceKeys {
                 x25519_public: device.x25519_public,
                 ed25519_public: device.ed25519_public,
@@ -311,6 +409,393 @@ impl DeviceRoster {
             })
             .collect()
     }
+
+    /// The exact bytes [`Self::signature`] covers: a fixed layout of the
+    /// vault identity's public keys (so a roster cannot be moved to another
+    /// vault), the format version, [`Self::roster_version`],
+    /// [`Self::umk_epoch`], [`Self::signed_by`] and every field of every entry
+    /// in order, each variable-length field prefixed by its length. Not JSON:
+    /// the bytes must not depend on a serializer's choices.
+    fn signed_context(
+        &self,
+        identity_x25519_public: &[u8; 32],
+        identity_ed25519_public: &[u8; 32],
+    ) -> Vec<u8> {
+        let mut message = Vec::new();
+        message.extend_from_slice(identity_x25519_public);
+        message.extend_from_slice(identity_ed25519_public);
+        message.push(self.version);
+        message.extend_from_slice(&self.roster_version.to_be_bytes());
+        message.extend_from_slice(&self.umk_epoch.to_be_bytes());
+        push_field(&mut message, self.signed_by.as_bytes());
+        message.extend_from_slice(&(self.devices.len() as u64).to_be_bytes());
+        for device in &self.devices {
+            push_field(&mut message, device.id.as_bytes());
+            push_field(&mut message, device.name.as_bytes());
+            message.extend_from_slice(&device.x25519_public);
+            message.extend_from_slice(&device.ed25519_public);
+            push_field(&mut message, &device.wrapped_umk);
+            push_field(&mut message, &device.inviter_signature);
+            message.push(u8::from(device.self_enrolled));
+        }
+        message
+    }
+
+    /// Record a change: increase [`Self::roster_version`] by one, name
+    /// `signed_by` as the device that made it, and sign the whole roster with
+    /// the vault identity key `identity` (whose X25519 half is
+    /// `identity_x25519_public`). Every change a device makes goes through
+    /// here, which is what keeps the version monotonic.
+    ///
+    /// The vault never signs a roster an entry of which it did not sign: a
+    /// roster that lists one fails with [`VaultError::UnverifiedDevices`] and
+    /// is left as it was, so a whole-roster signature always vouches for
+    /// every entry under it.
+    pub(crate) fn advance_and_sign(
+        &mut self,
+        identity: &ProvenanceSigner,
+        identity_x25519_public: &[u8; 32],
+        signed_by: &str,
+    ) -> Result<()> {
+        let identity_ed25519_public = identity.verifying_key().to_bytes();
+        let unverified = self.unverified_device_ids(&identity_ed25519_public);
+        if !unverified.is_empty() {
+            return Err(VaultError::UnverifiedDevices(unverified));
+        }
+        self.roster_version = self
+            .roster_version
+            .checked_add(1)
+            .ok_or(VaultError::Malformed("device roster version overflow"))?;
+        self.signed_by = signed_by.to_string();
+        let context = self.signed_context(identity_x25519_public, &identity_ed25519_public);
+        self.signature = identity.sign_context(ROSTER_SIGN_LABEL, &context).to_vec();
+        Ok(())
+    }
+
+    /// Verify the whole-roster signature ([`Self::signature`]) against the
+    /// vault identity: the roster is exactly as a holder of the identity key
+    /// signed it. Says nothing about the entries' own signatures
+    /// ([`Self::verify`] checks both).
+    pub fn verify_signature(
+        &self,
+        identity_x25519_public: &[u8; 32],
+        identity_ed25519_public: &[u8; 32],
+    ) -> Result<()> {
+        if self.signature.is_empty() {
+            return Err(VaultError::RosterRefused(
+                "the roster is not signed by the vault".to_string(),
+            ));
+        }
+        let signature: [u8; 64] = self.signature.as_slice().try_into().map_err(|_| {
+            VaultError::RosterRefused("the roster signature has the wrong length".to_string())
+        })?;
+        let verifier = ProvenanceVerifier::from_bytes(*identity_ed25519_public)?;
+        verifier
+            .verify_context(
+                ROSTER_SIGN_LABEL,
+                &self.signed_context(identity_x25519_public, identity_ed25519_public),
+                &signature,
+            )
+            .map_err(|_| {
+                VaultError::RosterRefused(
+                    "the roster signature does not verify against the vault identity \
+                     (the roster was changed after it was signed, or another vault signed it)"
+                        .to_string(),
+                )
+            })
+    }
+
+    /// Everything a roster from outside this host must prove before any of
+    /// it is used ([`VaultError::RosterRefused`] otherwise): it is in this
+    /// format, no device id is listed twice, **every** entry's inviter
+    /// signature verifies against the vault identity, and the roster as a
+    /// whole carries a valid signature of that identity. Error texts name an
+    /// entry by its id (escaped, since a relay chose it) and the fingerprint
+    /// of its keys, never by its free-text name.
+    pub fn verify(
+        &self,
+        identity_x25519_public: &[u8; 32],
+        identity_ed25519_public: &[u8; 32],
+    ) -> Result<()> {
+        if self.version != DEVICE_FORMAT_VERSION {
+            return Err(VaultError::RosterRefused(format!(
+                "unsupported roster format version {}",
+                self.version
+            )));
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for device in &self.devices {
+            if !ids.insert(device.id.as_str()) {
+                return Err(VaultError::RosterRefused(format!(
+                    "device id {:?} is listed twice",
+                    device.id
+                )));
+            }
+        }
+        for device in &self.devices {
+            if device.verify_inviter(identity_ed25519_public).is_err() {
+                return Err(VaultError::RosterRefused(format!(
+                    "device {:?} (fingerprint {}) carries no inviter signature of the vault \
+                     identity that verifies",
+                    device.id,
+                    device.fingerprint().short
+                )));
+            }
+        }
+        self.verify_signature(identity_x25519_public, identity_ed25519_public)
+    }
+
+    /// Whether `other` lists exactly what this roster does (every field the
+    /// roster signature covers), for the vault with these identity keys.
+    pub(crate) fn same_contents(
+        &self,
+        other: &DeviceRoster,
+        identity_x25519_public: &[u8; 32],
+        identity_ed25519_public: &[u8; 32],
+    ) -> bool {
+        self.signed_context(identity_x25519_public, identity_ed25519_public)
+            == other.signed_context(identity_x25519_public, identity_ed25519_public)
+    }
+
+    /// The ids of the entries whose inviter signature does not verify
+    /// against the vault identity.
+    pub fn unverified_device_ids(&self, identity_ed25519_public: &[u8; 32]) -> Vec<String> {
+        self.devices
+            .iter()
+            .filter(|device| device.verify_inviter(identity_ed25519_public).is_err())
+            .map(|device| device.id.clone())
+            .collect()
+    }
+
+    /// Sign this host's own entry (`own`, from `this-device.json`: the id
+    /// **and** both public keys must match) with the vault identity when its
+    /// signature does not verify. Such an entry is a first device enrolled
+    /// before rosters were signed: it holds the identity key, and the keys
+    /// are its own, so no one else's word is needed. An entry with no
+    /// signature at all is marked [`DeviceRecord::self_enrolled`]. Returns
+    /// whether the entry was signed.
+    pub(crate) fn sign_own_entry(
+        &mut self,
+        identity: &ProvenanceSigner,
+        own: Option<&ThisDevice>,
+    ) -> bool {
+        let Some(own) = own else {
+            return false;
+        };
+        let identity_ed25519_public = identity.verifying_key().to_bytes();
+        let Some(entry) = self.devices.iter_mut().find(|device| {
+            device.id == own.id
+                && device.x25519_public == own.x25519_public
+                && device.ed25519_public == own.ed25519_public
+        }) else {
+            return false;
+        };
+        if entry.verify_inviter(&identity_ed25519_public).is_ok() {
+            return false;
+        }
+        if entry.inviter_signature.is_empty() {
+            entry.self_enrolled = true;
+        }
+        entry.inviter_signature =
+            sign_device_invite(identity, &entry.x25519_public, &entry.ed25519_public).to_vec();
+        true
+    }
+
+    /// Drop every entry whose inviter signature does not verify against the
+    /// vault identity, returning what was dropped. A dropped entry may hold
+    /// the current UMK (a revocation made before revocations checked
+    /// signatures wrapped it to every entry), so every caller rotates the
+    /// UMK after dropping one.
+    pub(crate) fn retain_verified(
+        &mut self,
+        identity_ed25519_public: &[u8; 32],
+    ) -> Vec<DroppedDevice> {
+        let mut dropped = Vec::new();
+        self.devices.retain(|device| {
+            let verified = device.verify_inviter(identity_ed25519_public).is_ok();
+            if !verified {
+                dropped.push(DroppedDevice::of(device));
+            }
+            verified
+        });
+        dropped
+    }
+
+    /// What a check of this roster finds, entry by entry, without changing
+    /// anything: whether each entry's signature verifies against the vault
+    /// identity (`own` is this host's device, whose unsigned entry is the
+    /// next signed change's to sign), and whether the roster as a whole is
+    /// signed. See [`RosterAudit`].
+    pub fn audit(
+        &self,
+        identity_x25519_public: &[u8; 32],
+        identity_ed25519_public: &[u8; 32],
+        own: Option<&ThisDevice>,
+    ) -> RosterAudit {
+        let entries = self
+            .devices
+            .iter()
+            .map(|device| {
+                let status = if device.verify_inviter(identity_ed25519_public).is_ok() {
+                    EntryStatus::Verified
+                } else if own.is_some_and(|own| {
+                    own.id == device.id
+                        && own.x25519_public == device.x25519_public
+                        && own.ed25519_public == device.ed25519_public
+                }) {
+                    EntryStatus::OwnEntryUnsigned
+                } else {
+                    EntryStatus::Unverified
+                };
+                RosterEntryAudit {
+                    id: device.id.clone(),
+                    name: device.name.clone(),
+                    fingerprint: device.fingerprint(),
+                    status,
+                }
+            })
+            .collect();
+        let signature = if self.signature.is_empty() {
+            RosterSignatureStatus::Missing
+        } else if self.verify_signature(identity_x25519_public, identity_ed25519_public).is_ok() {
+            RosterSignatureStatus::Valid
+        } else {
+            RosterSignatureStatus::DoesNotVerify
+        };
+        RosterAudit {
+            roster_version: self.roster_version,
+            umk_epoch: self.umk_epoch,
+            signed_by: self.signed_by.clone(),
+            signature,
+            entries,
+        }
+    }
+}
+
+/// A roster entry a revocation or a repair dropped because its inviter
+/// signature did not verify (see [`DeviceRoster::retain_verified`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DroppedDevice {
+    /// The entry's device id, as the roster listed it.
+    pub id: String,
+    /// The entry's name, as the roster listed it (free text a relay may have
+    /// chosen: escape it before printing).
+    pub name: String,
+    /// The fingerprint of the entry's keys.
+    pub fingerprint: Fingerprint,
+}
+
+impl DroppedDevice {
+    fn of(device: &DeviceRecord) -> Self {
+        Self {
+            id: device.id.clone(),
+            name: device.name.clone(),
+            fingerprint: device.fingerprint(),
+        }
+    }
+}
+
+/// How one roster entry fares against the vault identity ([`RosterAudit`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryStatus {
+    /// The vault identity signed this device's keys.
+    Verified,
+    /// This host's own entry, without a signature that verifies: a first
+    /// device enrolled before rosters were signed. The next approval,
+    /// revocation or repair on this host signs it.
+    OwnEntryUnsigned,
+    /// Nothing proves the vault invited this device: planted by a relay
+    /// before joins checked every entry, or the unsigned first device of
+    /// another host. It never receives a UMK; a revocation or a repair
+    /// drops it (a repair keeps it if the operator vouches for its
+    /// fingerprint).
+    Unverified,
+}
+
+/// Whether a roster carries a whole-roster signature of the vault identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RosterSignatureStatus {
+    /// Signed, and the signature verifies.
+    Valid,
+    /// Written before rosters were signed.
+    Missing,
+    /// Signed, but changed since: a rename made while the vault was locked
+    /// (the next signed change signs it again), or an edit of the file.
+    DoesNotVerify,
+}
+
+/// One entry of a [`RosterAudit`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RosterEntryAudit {
+    /// The device id.
+    pub id: String,
+    /// The device name (free text: escape it before printing).
+    pub name: String,
+    /// The fingerprint of the device's keys, to compare with the real device.
+    pub fingerprint: Fingerprint,
+    /// Whether the vault identity vouched for it.
+    pub status: EntryStatus,
+}
+
+/// What [`Vault::audit_device_roster`](crate::vault::Vault::audit_device_roster)
+/// finds: the roster's version and epoch, its whole-roster signature, and
+/// every entry's standing. It changes nothing and needs no unlock (only
+/// public keys are involved), so `device list` can show it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RosterAudit {
+    /// [`DeviceRoster::roster_version`].
+    pub roster_version: u64,
+    /// [`DeviceRoster::umk_epoch`].
+    pub umk_epoch: u64,
+    /// [`DeviceRoster::signed_by`].
+    pub signed_by: String,
+    /// The whole-roster signature.
+    pub signature: RosterSignatureStatus,
+    /// Every entry, in roster order.
+    pub entries: Vec<RosterEntryAudit>,
+}
+
+impl RosterAudit {
+    /// The entries nothing proves the vault invited.
+    pub fn unverified(&self) -> impl Iterator<Item = &RosterEntryAudit> {
+        self.entries.iter().filter(|entry| entry.status == EntryStatus::Unverified)
+    }
+}
+
+/// What [`Vault::repair_device_roster`](crate::vault::Vault::repair_device_roster) did.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RosterRepair {
+    /// The roster version the repair wrote.
+    pub roster_version: u64,
+    /// The UMK epoch after the repair.
+    pub umk_epoch: u64,
+    /// The entries the repair signed with the vault identity: this host's own
+    /// unsigned entry, and the entries the operator vouched for.
+    pub signed: Vec<String>,
+    /// The entries it dropped: their signature did not verify and nobody
+    /// vouched for them.
+    pub dropped: Vec<DroppedDevice>,
+    /// Whether the UMK was rotated: always when an entry was dropped, since
+    /// it may have held the UMK.
+    pub rotated: bool,
+}
+
+/// What [`Vault::revoke_device_reporting`](crate::vault::Vault::revoke_device_reporting) did.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Revocation {
+    /// The revoked device id.
+    pub revoked: String,
+    /// The roster version the revocation wrote.
+    pub roster_version: u64,
+    /// The new UMK epoch.
+    pub umk_epoch: u64,
+    /// The devices the new UMK was wrapped to.
+    pub remaining: Vec<String>,
+    /// Entries dropped beside the revoked device because their inviter
+    /// signature did not verify: they did not receive the new UMK.
+    pub dropped_unverified: Vec<DroppedDevice>,
 }
 
 /// An invited device's public keys and the vault identity's signature over
@@ -744,8 +1229,9 @@ pub struct EnrollmentUpload {
     /// The UMK wrapped to this device's X25519 public key (opaque ciphertext).
     #[serde(with = "crate::hex::vec")]
     pub wrapped_umk: Vec<u8>,
-    /// The inviter's Ed25519 signature over the device public keys (empty for a
-    /// self-enrolled first device).
+    /// The vault identity's Ed25519 signature over the device public keys
+    /// (for the first device, the signature it makes over its own keys at
+    /// creation; see [`DeviceRecord::inviter_signature`]).
     #[serde(with = "crate::hex::vec")]
     pub inviter_signature: Vec<u8>,
     /// The user identity X25519 public key (published with the first device).
@@ -1197,5 +1683,192 @@ mod tests {
             v1.revoke_device(&dev1_id),
             Err(VaultError::LastDevice)
         ));
+    }
+
+    // --- Signed, versioned roster ---------------------------------------------
+
+    /// A vault identity for roster tests: its signer and an X25519 public key.
+    fn test_identity() -> (ProvenanceSigner, [u8; 32]) {
+        let mut x25519_public = [0u8; 32];
+        OsRng.fill_bytes(&mut x25519_public);
+        (ProvenanceSigner::generate(), x25519_public)
+    }
+
+    /// An entry for a fresh device, signed by `identity` (or unsigned).
+    fn test_entry(identity: Option<&ProvenanceSigner>, name: &str) -> DeviceRecord {
+        let device = generate_device();
+        let inviter_signature = identity
+            .map(|identity| {
+                sign_device_invite(identity, &device.x25519_public(), &device.ed25519_public())
+                    .to_vec()
+            })
+            .unwrap_or_default();
+        DeviceRecord {
+            id: device.id.clone(),
+            name: name.to_string(),
+            x25519_public: device.x25519_public(),
+            ed25519_public: device.ed25519_public(),
+            wrapped_umk: vec![7; 80],
+            inviter_signature,
+            self_enrolled: false,
+        }
+    }
+
+    /// Sign `roster` as a whole without the vault's own refusal to sign over
+    /// an unverified entry: what a roster that lists one would look like if a
+    /// holder of the identity key signed it anyway.
+    fn sign_regardless(roster: &mut DeviceRoster, identity: &ProvenanceSigner, x25519: &[u8; 32]) {
+        roster.roster_version += 1;
+        let ed25519 = identity.verifying_key().to_bytes();
+        let context = roster.signed_context(x25519, &ed25519);
+        roster.signature = identity.sign_context(ROSTER_SIGN_LABEL, &context).to_vec();
+    }
+
+    /// `verify` checks every entry on its own: a roster signed as a whole by
+    /// the vault identity is still refused when one of its entries carries no
+    /// signature of that identity (and the refusal names that entry), and
+    /// when an entry carries a signature of another identity.
+    #[test]
+    fn roster_verify_checks_every_entry_even_under_a_valid_roster_signature() {
+        let (identity, x25519) = test_identity();
+        let ed25519 = identity.verifying_key().to_bytes();
+        let stranger = ProvenanceSigner::generate();
+        for planted in [
+            test_entry(None, "planted"),
+            test_entry(Some(&stranger), "planted"),
+        ] {
+            let mut roster = DeviceRoster::default();
+            roster.devices.push(test_entry(Some(&identity), "genuine"));
+            roster.devices.push(planted.clone());
+            sign_regardless(&mut roster, &identity, &x25519);
+            roster
+                .verify_signature(&x25519, &ed25519)
+                .expect("the roster signature verifies");
+            let refused = roster.verify(&x25519, &ed25519);
+            assert!(
+                matches!(&refused, Err(VaultError::RosterRefused(reason)) if reason.contains(&planted.id)),
+                "{refused:?}"
+            );
+        }
+        let mut clean = DeviceRoster::default();
+        clean.devices.push(test_entry(Some(&identity), "a"));
+        clean.devices.push(test_entry(Some(&identity), "b"));
+        clean.advance_and_sign(&identity, &x25519, "a").expect("sign");
+        clean
+            .verify(&x25519, &ed25519)
+            .expect("a roster the vault signed throughout verifies");
+    }
+
+    /// The whole-roster signature covers every field: changing any one of
+    /// them, or checking it against another vault's identity, fails it; and
+    /// an unsigned roster, a roster of another format, and one that lists a
+    /// device id twice are refused.
+    #[test]
+    fn roster_signature_covers_every_field() {
+        let (identity, x25519) = test_identity();
+        let ed25519 = identity.verifying_key().to_bytes();
+        let mut roster = DeviceRoster::default();
+        roster.devices.push(test_entry(Some(&identity), "a"));
+        roster.devices.push(test_entry(Some(&identity), "b"));
+        roster.devices[0].self_enrolled = true;
+        roster.advance_and_sign(&identity, &x25519, "signer").expect("sign");
+        roster.verify(&x25519, &ed25519).expect("verifies as signed");
+
+        type Change = fn(&mut DeviceRoster);
+        let changes: [(&str, Change); 12] = [
+            ("format version", |r| r.version = r.version.wrapping_add(1)),
+            ("roster version", |r| r.roster_version += 1),
+            ("umk epoch", |r| r.umk_epoch += 1),
+            ("signer", |r| r.signed_by.push('x')),
+            ("device id", |r| r.devices[1].id.push('0')),
+            ("device name", |r| r.devices[1].name.push('x')),
+            ("x25519 key", |r| r.devices[1].x25519_public[0] ^= 1),
+            ("ed25519 key", |r| r.devices[1].ed25519_public[0] ^= 1),
+            ("wrapped UMK", |r| r.devices[1].wrapped_umk[0] ^= 1),
+            ("inviter signature", |r| {
+                r.devices[1].inviter_signature[0] ^= 1
+            }),
+            ("self-enrolled marker", |r| {
+                r.devices[0].self_enrolled = false
+            }),
+            ("entry order", |r| r.devices.swap(0, 1)),
+        ];
+        for (what, change) in changes {
+            let mut changed = roster.clone();
+            change(&mut changed);
+            assert!(
+                changed.verify_signature(&x25519, &ed25519).is_err(),
+                "changing the {what} must break the roster signature"
+            );
+        }
+        let (_, other_x25519) = test_identity();
+        assert!(
+            roster.verify_signature(&other_x25519, &ed25519).is_err(),
+            "another vault"
+        );
+        let other = ProvenanceSigner::generate().verifying_key().to_bytes();
+        assert!(roster.verify(&x25519, &other).is_err(), "another identity");
+
+        let mut unsigned = roster.clone();
+        unsigned.signature.clear();
+        assert!(matches!(
+            unsigned.verify(&x25519, &ed25519),
+            Err(VaultError::RosterRefused(_))
+        ));
+        let mut duplicated = roster.clone();
+        let copy = duplicated.devices[1].clone();
+        duplicated.devices.push(copy);
+        sign_regardless(&mut duplicated, &identity, &x25519);
+        assert!(
+            matches!(duplicated.verify(&x25519, &ed25519), Err(VaultError::RosterRefused(r)) if r.contains("twice"))
+        );
+    }
+
+    /// The vault never signs a roster that lists an entry it did not sign,
+    /// and the version only grows by one per signed change.
+    #[test]
+    fn roster_signing_refuses_an_unverified_entry_and_advances_the_version() {
+        let (identity, x25519) = test_identity();
+        let mut roster = DeviceRoster::default();
+        roster.devices.push(test_entry(Some(&identity), "a"));
+        roster.advance_and_sign(&identity, &x25519, "a").expect("sign");
+        assert_eq!(roster.roster_version, 1);
+        roster.advance_and_sign(&identity, &x25519, "a").expect("sign");
+        assert_eq!(roster.roster_version, 2);
+
+        let planted = test_entry(None, "planted");
+        roster.devices.push(planted.clone());
+        let before = roster.clone();
+        let refused = roster.advance_and_sign(&identity, &x25519, "a");
+        assert!(
+            matches!(&refused, Err(VaultError::UnverifiedDevices(ids)) if ids == &vec![planted.id.clone()]),
+            "{refused:?}"
+        );
+        assert_eq!(
+            roster.roster_version, before.roster_version,
+            "nothing changed"
+        );
+        assert_eq!(roster.signature, before.signature, "nothing changed");
+    }
+
+    /// A first device signs its own entry at creation and is marked
+    /// self-enrolled, so every entry verifies, while the roster pin
+    /// (`invited_device_keys`) still counts only invited devices.
+    #[test]
+    fn roster_of_a_new_vault_is_signed_throughout() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut vault = Vault::open(dir.path().join("credentials"));
+        vault.create_first_device("roster-first-device", "laptop").expect("create");
+        let wrapped = vault.read_wrapped().expect("wrapped");
+        let roster = vault.read_devices().expect("roster");
+        assert_eq!(roster.roster_version, 1);
+        assert!(roster.devices[0].self_enrolled);
+        roster
+            .verify(&wrapped.x25519_public, &wrapped.ed25519_public)
+            .expect("verifies");
+        assert!(
+            roster.invited_device_keys().is_empty(),
+            "the first device was not invited"
+        );
     }
 }
