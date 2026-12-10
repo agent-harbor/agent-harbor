@@ -727,16 +727,21 @@ struct FormSignIn {
 
 #[async_trait::async_trait]
 impl EmailSignIn for FormSignIn {
-    async fn sign_in(&mut self) -> anyhow::Result<Result<ClaudeLoginReport, ClaudeLoginError>> {
+    async fn sign_in(
+        &mut self,
+        force: bool,
+    ) -> anyhow::Result<Result<ClaudeLoginReport, ClaudeLoginError>> {
         self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let browser = FormBrowser::with_cookies()?;
+        let mut options = self.options.clone();
+        options.force_sign_in |= force;
         Ok(drive_claude_email_login(
             &self.channel,
             &browser,
             &SilentPrompter,
             &SetupCancel::new(),
             &self.site,
-            &self.options,
+            &options,
         )
         .await)
     }

@@ -153,6 +153,9 @@ fn pending_request(row: &LoginRequestRow) -> Option<PendingLinkRequest> {
         account: row.account.clone(),
         allowed_sender_domains: row.allowed_sender_domains.clone(),
         subject_contains: row.subject_contains.clone(),
+        // The inbound address the mail arrived on already identifies the
+        // account.
+        recipient: None,
         issued_at: from_millis(row.issued_at),
         expires_at: from_millis(row.expires_at),
     })
@@ -470,6 +473,7 @@ mod tests {
             subject: "Sign in to Claude".to_string(),
             body: "Open https://claude.ai/magic-link#abc to sign in.".to_string(),
             received_at: Utc::now(),
+            recipients: Vec::new(),
         }
     }
 
