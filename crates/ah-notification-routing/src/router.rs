@@ -1965,4 +1965,32 @@ mod tests {
             "nothing is stored"
         );
     }
+
+    /// A reassign (`POST /notifications/{id}/reassign`) delivers the item
+    /// again but must leave a condition mirror live: a reassigned item that
+    /// settled in `Completed` would be recreated, and alert again, on the
+    /// source's next pass.
+    #[tokio::test]
+    async fn router_reassign_keeps_a_level_triggered_item_live() {
+        let (router, store, _tmp) = fresh_router().await;
+        let first = router.publish_level_triggered(condition_body("pass 1")).await.expect("pass 1");
+        assert!(first.created);
+
+        router.reassign_deliveries(&first.notification).await.expect("reassign");
+        let after = store
+            .get_notification("tenant-A", first.notification.id)
+            .await
+            .expect("get")
+            .expect("row");
+        assert!(
+            !after.state.is_terminal(),
+            "a reassign keeps it live, got {:?}",
+            after.state
+        );
+
+        let next = router.publish_level_triggered(condition_body("pass 2")).await.expect("pass 2");
+        assert!(!next.created, "the next pass updates the reassigned item");
+        assert_eq!(next.notification.id, first.notification.id);
+        assert_eq!(all_for_recipient(&store).await.len(), 1);
+    }
 }
