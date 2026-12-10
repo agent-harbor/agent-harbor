@@ -1,0 +1,108 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The call history's rows (specs/WebUI-PRD.md WCALL-AREQ7; Voice-Channel.md
+ * § Records), from the hub's call records:
+ *
+ * - urgent calls apart from call requests, each newest first;
+ * - each with its time, its Why now (an urgent call) or situation, its outcome
+ *   (answered, declined, later, text, unanswered), its duration, its
+ *   decisions and its verdict's state;
+ * - an urgent call's "was this urgent?" mark, asked once: of an answered
+ *   urgent call that has ended and has no mark yet.
+ */
+
+import type { VoiceCallRecord, VoiceUrgentMark } from '@agent-harbor/rest-client';
+
+/** One row of the history. */
+export interface HistoryRow {
+  /** The call request's or urgent call's id: `/calls/{id}` opens it. */
+  id: string;
+  kind: VoiceCallRecord['kind'];
+  title: string;
+  rangAt: Date;
+  /** The urgent call's Why now, else its situation. */
+  detail: string | undefined;
+  /** The outcome's word; "Ringing" while it rings. */
+  outcome: string;
+  /** From the answer to the end, as "4:30"; absent for a call never answered or not ended. */
+  duration: string | undefined;
+  decisions: number;
+  /** The last verdict's state, in words. */
+  verdict: string | undefined;
+  /** Whether to ask "Was this urgent?". */
+  askMark: boolean;
+  mark: VoiceUrgentMark | undefined;
+}
+
+/** The history: urgent calls apart from call requests. */
+export interface History {
+  urgent: HistoryRow[];
+  requests: HistoryRow[];
+}
+
+/** The outcomes' words (WCALL-AREQ7's list). */
+export const OUTCOME_LABEL: Record<string, string> = {
+  answered: 'Answered',
+  declined: 'Declined',
+  later: 'Later',
+  text_me: 'Text',
+  unanswered: 'Unanswered',
+};
+
+/** The verdict states' words (WCALL-AREQ5). */
+export const VERDICT_LABEL: Record<string, string> = {
+  to_confirm: 'To confirm',
+  confirmed: 'Confirmed',
+  discarded: 'Discarded',
+  delegated: 'Recorded as decided',
+  failed: 'Failed',
+};
+
+function time(value: string | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  const ms = Date.parse(value);
+  return Number.isNaN(ms) ? undefined : ms;
+}
+
+/** `ms` as "m:ss", or "h:mm:ss" from an hour. */
+export function formatDuration(ms: number): string {
+  const total = Math.max(0, Math.round(ms / 1000));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = String(total % 60).padStart(2, '0');
+  return hours > 0
+    ? `${hours}:${String(minutes).padStart(2, '0')}:${seconds}`
+    : `${minutes}:${seconds}`;
+}
+
+function row(record: VoiceCallRecord): HistoryRow {
+  const answered = time(record.answeredAt);
+  const ended = time(record.endedAt);
+  const last = record.verdicts.at(-1);
+  const urgent = record.kind === 'urgent_call';
+  return {
+    id: record.recordId,
+    kind: record.kind,
+    title: record.title,
+    rangAt: new Date(time(record.rangAt) ?? 0),
+    detail: (urgent ? record.whyNow : undefined) ?? record.situation,
+    outcome: record.outcome ? (OUTCOME_LABEL[record.outcome] ?? record.outcome) : 'Ringing',
+    duration:
+      answered !== undefined && ended !== undefined ? formatDuration(ended - answered) : undefined,
+    decisions: record.decisions.length,
+    verdict: last ? (VERDICT_LABEL[last.state] ?? last.state) : undefined,
+    askMark: urgent && record.outcome === 'answered' && ended !== undefined && !record.urgentMark,
+    mark: record.urgentMark,
+  };
+}
+
+/** The history's rows, urgent calls apart, each group newest first. */
+export function callHistory(records: readonly VoiceCallRecord[]): History {
+  const rows = records.map(row).sort((a, b) => b.rangAt.getTime() - a.rangAt.getTime());
+  return {
+    urgent: rows.filter(r => r.kind === 'urgent_call'),
+    requests: rows.filter(r => r.kind === 'call_request'),
+  };
+}

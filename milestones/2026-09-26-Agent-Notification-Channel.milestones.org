@@ -3969,7 +3969,9 @@
       =ah agent notifications=, waking or not), a session idle at its prompt
       with no turn started since a =session.messaged= event was appended,
       for =notifications.idle-backstop=, has the event typed once by TUI
-      injection, in the channel's frame with the event's id and no tag.
+      injection, in the channel's frame with the event's id (ANC-AREQ5's
+      =id= attribute) and no tag. The recorder advances its =tui-inject=
+      cursor after typing, so it never types an event twice.
     - [ ] It types through the fallback's gate: only into an empty composer,
       never over the operator's typing.
     - [ ] A turn that starts for another reason before the wait ends cancels
@@ -3987,11 +3989,11 @@
 
 *** Verification
     - test_name: an_agent_message_to_an_idle_native_hook_session_is_typed_once
-      file: crates/ah-rest-server/tests/
+      file: tests/e2e-tests/acp-client-runs-scenario/notification_inject_matrix.rs
       description: A peer session's message to a =native-hook= session idle at its prompt is typed there once, after the idle wait, as the event with its id, and starts a turn. A turn started before the wait ends cancels the typing. ANC-AREQ7's observed line for idle sessions.
       status: pending
     - test_name: an_agent_message_to_an_idle_proxy_inject_session_is_typed_once
-      file: crates/ah-rest-server/tests/
+      file: tests/e2e-tests/acp-client-runs-scenario/notification_inject_matrix.rs
       description: The same for =proxy-inject=, and for an attached =ah agent notifications= whose harness does not wake the agent; the typed text carries the same event id the monitor wrote.
       status: pending
 
